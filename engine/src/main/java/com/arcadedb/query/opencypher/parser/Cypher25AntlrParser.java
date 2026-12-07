@@ -21,16 +21,23 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.utility.StringUtils;
+import org.antlr.v4.runtime.BailErrorStrategy;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.DefaultErrorStrategy;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.atn.PredictionMode;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
 import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.util.ArrayDeque;
@@ -39,6 +46,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
@@ -48,6 +56,8 @@ import java.util.regex.Pattern;
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public class Cypher25AntlrParser {
+  /** Slack over the guard's limit: this count also sees brackets the guard does not count, and the guard stays the one that words the limit. */
+  private static final int PRE_CHECK_SLACK = 20;
 
   // The database whose configuration the per-database parse limits are read from (issue #7922). Null for a
   // syntax-only parse with no database in hand, which keeps the JVM-wide defaults.
@@ -83,8 +93,12 @@ public class Cypher25AntlrParser {
    *                                user-defined function, so they are resolved before every execution, where an
    *                                unknown one is refused as an unknown plain function is at parse time (issue #11115);
    *                                empty for the common query that calls none
+   * @param bulk                    whether the text holds more literals than a shape records
+   *                                ({@link LiteralParameterizer#MAX_LITERALS}): the data of a bulk write written in, kept out of
+   *                                the statement cache (issue #12350) and out of the plan cache, whose key would be the whole
+   *                                text (issue #12605)
    */
-  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls) {
+  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls, boolean bulk) {
   }
 
   /**
@@ -164,18 +178,15 @@ public class Cypher25AntlrParser {
       // token stream, so no second lex. The catch below re-throws CommandParsingException as-is.
       checkDeprecatedSyntax(query, tokens);
 
+      // linear, before either parse stage: a statement that fails to parse is parsed again in full LL, whose cost on a nested searched CASE
+      // grows with the square of the depth, so a deep one is refused here instead (issue #14148)
+      checkNestingBeforeParsing(tokens, maxExpressionDepth);
+
       final Cypher25Parser parser = new Cypher25Parser(tokens);
 
-      // Custom error handling
-      parser.removeErrorListeners();
-      parser.addErrorListener(errorListener);
-
-      // Bound expression nesting depth so a pathologically nested/long query fails with a normal parse
-      // error instead of a StackOverflowError (issue #5851)
-      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
-
       // Parse the statement
-      final Cypher25Parser.StatementContext statementContext = parser.statement();
+      final Cypher25Parser.StatementContext statementContext = parseInTwoStages(parser, tokens, errorListener, maxExpressionDepth,
+          maxClauses, Cypher25Parser::statement);
 
       // Ensure all input was consumed (no trailing tokens)
       final Token nextToken = parser.getTokenStream().LT(1);
@@ -208,7 +219,12 @@ public class Cypher25AntlrParser {
 
       // Build AST using visitor
       final CypherASTBuilder astBuilder = new CypherASTBuilder();
-      final CypherStatement statement = astBuilder.visitStatement(statementContext);
+      final CypherStatement statement;
+      try {
+        statement = astBuilder.visitStatement(statementContext);
+      } catch (final UnconfirmedSubqueryCallException e) {
+        throw unknownNameOrRefusal(e, statementContext);
+      }
 
       CypherSemanticValidator.validate(statement);
       // After validation too, which reports what the query wrote; the star of RETURN *, expr AS alias becomes the variables it
@@ -217,11 +233,14 @@ public class Cypher25AntlrParser {
 
       // After validation, so that an error names the query as written (issue #9598)
       return new ParsedTree(new ParsedQuery(OptionalMatchAntiJoinRewriter.rewrite(statement), collectParameterNames(statementContext, query),
-          collectNamespacedFunctionCalls(statementContext)), statementContext);
+          collectNamespacedFunctionCalls(statementContext), holdsMoreLiteralsThanAShape(tokens)), statementContext);
 
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message
       // (e.g. AmbiguousAggregationExpression, UndefinedVariable, "Unexpected input ...") - surface it
+      throw e;
+    } catch (final UnknownProcedureException e) {
+      // the procedure a refused subquery body names, which nothing answers: reported as CallStep reports it (issue #13808)
       throw e;
     } catch (final StackOverflowError e) {
       // Safety net for a nesting the guard does not count: a client error, never a raw Error out of db.query() (issue #9051)
@@ -231,6 +250,15 @@ public class Cypher25AntlrParser {
     } finally {
       ExpressionRewriter.restoreMaxExpressionDepth(previousMaxDepth);
     }
+  }
+
+  /**
+   * Whether the query holds more literals than a shape records, counted as the openCypher literal scan counts them (see
+   * {@link LiteralParameterizer#holdsMoreLiteralsThanAShape}, issue #12605). Called once the parser has read the whole query, so
+   * every token is in the stream.
+   */
+  private static boolean holdsMoreLiteralsThanAShape(final CommonTokenStream tokens) {
+    return LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), CypherLiteralParameterizer::isCandidate);
   }
 
   /**
@@ -254,11 +282,7 @@ public class Cypher25AntlrParser {
 
       final CommonTokenStream tokens = new CommonTokenStream(lexer);
       final Cypher25Parser parser = new Cypher25Parser(tokens);
-      parser.removeErrorListeners();
-      parser.addErrorListener(errorListener);
-      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
-
-      parser.showCommandYield();
+      parseInTwoStages(parser, tokens, errorListener, maxExpressionDepth, maxClauses, Cypher25Parser::showCommandYield);
 
       final Token next = tokens.LT(1);
       if (next.getType() != Token.EOF)
@@ -268,6 +292,190 @@ public class Cypher25AntlrParser {
     } catch (final StackOverflowError e) {
       throw new CommandParsingException("Query is too deeply nested to be parsed (stack exhausted); simplify the query", e);
     }
+  }
+
+  /**
+   * The database a {@code SHOW DATABASE[S]} command selects.
+   *
+   * @param name      the name as written, without its backticks, or the name of the parameter it is read from
+   * @param parameter whether {@code name} is the name of a parameter ({@code $name}) rather than of a database
+   */
+  public record ShowDatabaseTarget(String name, boolean parameter) {
+  }
+
+  /**
+   * Checks that {@code head} is exactly {@code SHOW DATABASE[S]} followed by at most one database name or parameter, which is what the
+   * grammar allows in front of the {@code YIELD}/{@code WHERE} tail of that command, and nothing else.
+   *
+   * @param head the command without its tail
+   *
+   * @return the database the command selects, or null when it selects none and lists them all
+   *
+   * @throws CommandParsingException if the text is not that command
+   */
+  public ShowDatabaseTarget parseShowDatabaseHead(final String head) {
+    final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
+    final int maxClauses = maxClauses(database);
+
+    try {
+      final CypherErrorListener errorListener = new CypherErrorListener();
+      final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(head));
+      lexer.removeErrorListeners();
+      lexer.addErrorListener(errorListener);
+
+      final CommonTokenStream tokens = new CommonTokenStream(lexer);
+      final Cypher25Parser parser = new Cypher25Parser(tokens);
+      final Cypher25Parser.ShowCommandContext command = parseInTwoStages(parser, tokens, errorListener, maxExpressionDepth, maxClauses,
+          Cypher25Parser::showCommand);
+
+      final Token next = tokens.LT(1);
+      if (next.getType() != Token.EOF)
+        throw new CommandParsingException(String.format(Locale.ROOT,
+            "Unexpected input '%s' at line %d, column %d: SHOW DATABASES takes one database name, then YIELD or WHERE", next.getText(),
+            next.getLine(), next.getCharPositionInLine()));
+
+      final Cypher25Parser.ShowDatabaseContext show = command.showDatabase();
+      if (show == null)
+        throw new CommandParsingException("Not a SHOW DATABASES command: " + head);
+
+      final Cypher25Parser.SymbolicAliasNameOrParameterContext selected = show.symbolicAliasNameOrParameter();
+      if (selected == null)
+        return null;
+      if (selected.parameter() != null)
+        return new ShowDatabaseTarget(ParserUtils.stripBackticks(selected.parameter().parameterName().getText()), true);
+
+      final StringBuilder name = new StringBuilder();
+      for (final Cypher25Parser.SymbolicNameStringContext segment : selected.symbolicAliasName().symbolicNameString()) {
+        if (!name.isEmpty())
+          name.append('.');
+        name.append(ParserUtils.stripBackticks(segment.getText()));
+      }
+      return new ShowDatabaseTarget(name.toString(), false);
+    } catch (final StackOverflowError e) {
+      throw new CommandParsingException("Query is too deeply nested to be parsed (stack exhausted); simplify the query", e);
+    }
+  }
+
+  /**
+   * Runs {@code rule} the way ANTLR recommends for a grammar whose prediction can need the whole input: first in SLL mode with a
+   * bail-out error strategy and no error listener, which is linear in the input, then, only when that fails, in full LL mode with the
+   * listener that words the error. The generated parser's own default (full LL) takes time that grows with the square of the depth on
+   * a searched {@code CASE} nested in a {@code THEN}, where {@code caseExpression} and {@code extendedCaseExpression} share their first
+   * token and {@code WHEN} is also a variable name: depth 200 took four seconds to parse, and a depth that was refused still paid for
+   * the prediction of the levels before the guard (issue #14148). {@code SQLAntlrParser} parses the same way.
+   * <p>
+   * A statement SLL accepts has the parse tree LL gives it; one SLL refuses, rightly or by a conflict LL resolves, is parsed again by
+   * LL, so every error message and every accepted statement is the one the single LL pass produced. The depth guard is installed per
+   * stage, as its counters belong to one pass.
+   */
+  private static <T> T parseInTwoStages(final Cypher25Parser parser, final CommonTokenStream tokens, final CypherErrorListener listener,
+      final int maxExpressionDepth, final int maxClauses, final Function<Cypher25Parser, T> rule) {
+    parser.removeErrorListeners();
+    parser.removeParseListeners();
+    parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
+    parser.getInterpreter().setPredictionMode(PredictionMode.SLL);
+    parser.setErrorHandler(new BailErrorStrategy());
+    try {
+      return rule.apply(parser);
+    } catch (final ParseCancellationException e) {
+      tokens.seek(0);
+      parser.reset();
+      parser.removeParseListeners();
+      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
+      parser.addErrorListener(listener);
+      parser.setErrorHandler(new DefaultErrorStrategy());
+      parser.getInterpreter().setPredictionMode(PredictionMode.LL);
+      return rule.apply(parser);
+    }
+  }
+
+  /**
+   * Refuses, in one pass over the tokens, a nesting far beyond what the guard accepts, before either parse stage pays for it. {@code CASE}
+   * and {@code END} are names as well as keywords (a property, map key, label, parameter or alias), so they count only where they are the
+   * keyword (see {@link #isCaseName} and {@link #isEndName}), and an {@code END} closes a level only while a {@code CASE} is open: a
+   * statement naming a property {@code case} three hundred times is not nested, and a name {@code end} cannot close a level it did not
+   * open.
+   */
+  private static void checkNestingBeforeParsing(final CommonTokenStream tokens, final int maxExpressionDepth) {
+    final int limit = maxExpressionDepth + PRE_CHECK_SLACK;
+    // checkDeprecatedSyntax fills the stream only for a query holding '{' or PERIODIC: without this the count read an empty list
+    tokens.fill();
+    final List<Token> all = tokens.getTokens();
+    int depth = 0;
+    int openCases = 0;
+    int previousType = Token.INVALID_TYPE;
+    int beforePreviousType = Token.INVALID_TYPE;
+    for (int i = 0; i < all.size(); i++) {
+      final Token token = all.get(i);
+      if (token.getChannel() != Token.DEFAULT_CHANNEL)
+        continue;
+
+      final int type = token.getType();
+      switch (type) {
+      case Cypher25Lexer.LPAREN, Cypher25Lexer.LBRACKET, Cypher25Lexer.LCURLY -> depth = checkedDepth(depth + 1, limit, maxExpressionDepth);
+      case Cypher25Lexer.CASE -> {
+        if (!isCaseName(all, i, previousType, beforePreviousType)) {
+          depth = checkedDepth(depth + 1, limit, maxExpressionDepth);
+          ++openCases;
+        }
+      }
+      case Cypher25Lexer.RPAREN, Cypher25Lexer.RBRACKET, Cypher25Lexer.RCURLY -> depth = Math.max(0, depth - 1);
+      case Cypher25Lexer.END -> {
+        if (openCases > 0 && !isEndName(previousType, beforePreviousType)) {
+          --openCases;
+          depth = Math.max(0, depth - 1);
+        }
+      }
+      default -> {
+      }
+      }
+      beforePreviousType = previousType;
+      previousType = type;
+    }
+  }
+
+  private static int checkedDepth(final int depth, final int limit, final int maxExpressionDepth) {
+    if (depth > limit)
+      throw new CommandParsingException("Expression is too deeply nested (parentheses, list/map literals, function arguments, pattern "
+          + "parentheses, subqueries and CASE expressions nested inside one another) - exceeds the maximum allowed depth of "
+          + maxExpressionDepth + ". This protects the server against a stack overflow from a pathologically nested or long query; "
+          + "raise 'arcadedb.cypher.maxExpressionDepth' if this is a legitimate query.");
+    return depth;
+  }
+
+  /**
+   * Whether the {@code CASE} at {@code index} is a name: a property ({@code n.case}), a parameter ({@code $case}), an alias
+   * ({@code AS case}) or a map key ({@code {case: 1}}). A label {@code case} ({@code n:case}) cannot be told from a map value
+   * ({@code {a: CASE ...}}) by its neighbours and counts as the keyword, as does a bare variable {@code case}: both can only refuse a
+   * statement holding more of them than the depth limit plus the slack.
+   */
+  private static boolean isCaseName(final List<Token> all, final int index, final int previousType, final int beforePreviousType) {
+    if (previousType == Cypher25Lexer.DOT || previousType == Cypher25Lexer.DOLLAR || isAliasKeyword(previousType, beforePreviousType))
+      return true;
+    for (int i = index + 1; i < all.size(); i++) {
+      final Token next = all.get(i);
+      if (next.getChannel() == Token.DEFAULT_CHANNEL)
+        return next.getType() == Cypher25Lexer.COLON;
+    }
+    return false;
+  }
+
+  /**
+   * Whether an {@code END} is a name: a property ({@code n.end}), a parameter ({@code $end}), a label ({@code n:end}), an alias
+   * ({@code AS end}) or a map key ({@code {end: 1}}, {@code {a: 1, end: 2}}). The keyword always follows an expression, never one of these
+   * tokens, so a following colon says nothing ({@code CASE ... END:Label} is a label predicate).
+   */
+  private static boolean isEndName(final int previousType, final int beforePreviousType) {
+    return switch (previousType) {
+      case Cypher25Lexer.DOT, Cypher25Lexer.DOLLAR, Cypher25Lexer.COLON, Cypher25Lexer.LCURLY, Cypher25Lexer.COMMA -> true;
+      default -> isAliasKeyword(previousType, beforePreviousType);
+    };
+  }
+
+  /** Whether an {@code AS} is the alias keyword, not itself a name ({@code m.as}, {@code $as}, a label {@code as}). */
+  private static boolean isAliasKeyword(final int previousType, final int beforePreviousType) {
+    return previousType == Cypher25Lexer.AS && beforePreviousType != Cypher25Lexer.DOT && beforePreviousType != Cypher25Lexer.DOLLAR
+        && beforePreviousType != Cypher25Lexer.COLON;
   }
 
   private static boolean containsToken(final CommonTokenStream tokens, final int type) {
@@ -293,6 +501,24 @@ public class Cypher25AntlrParser {
       for (int i = 0; i < node.getChildCount(); i++)
         pending.push(node.getChild(i));
     }
+  }
+
+  /**
+   * What refuses a statement whose {@code EXISTS}, {@code COUNT} or {@code COLLECT} body holds no update clause but names a
+   * function or a procedure no built-in answers (issue #13808). A name nothing answers in this database is reported as the
+   * unknown function or procedure it is, as it is outside a subquery. A name that resolves is a user-defined function, whose
+   * body may write (issue #6418): the body keeps the refusal of an update clause.
+   * <p>
+   * The function names are read off the whole statement, in the order they are written, so the first unknown one is
+   * reported wherever it is. With no database (a syntax-only parse) nothing can be resolved and the refusal stands.
+   */
+  private CommandParsingException unknownNameOrRefusal(final UnconfirmedSubqueryCallException refusal,
+      final Cypher25Parser.StatementContext statementContext) {
+    if (database != null)
+      // throws when a name does not resolve
+      OpenCypherQueryEngine.checkCalledNamesResolve(collectNamespacedFunctionCalls(statementContext), refusal.getBody(),
+          database);
+    return new CommandParsingException(refusal.getMessage());
   }
 
   private static int maxClauses(final Database database) {

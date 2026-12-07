@@ -70,6 +70,8 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
   // subIndexLoadError it is kept after it is logged: the index serves its mutable pages only while it is set, and CHECK DATABASE
   // reports it as a corrupted index for as long as it is, so FIX rebuilds it (issue #12348)
   private volatile String detachedSubIndex;
+  // Run by a range cursor between its seek in a page and the walk of that page, so a test can commit in between (issue #13925)
+  private volatile Runnable afterRangeSeekForTest;
 
   /**
    * Called at creation time.
@@ -259,7 +261,7 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
       LogManager.instance()
           .log(this, Level.FINE, "Scheduled compaction of index '%s' (currentMutablePages=%d totalPages=%d)", null, componentName,
               currentMutablePages, getTotalPages());
-      ((DatabaseAsyncExecutorImpl) database.async()).compact(mainIndex);
+      DatabaseAsyncExecutorImpl.compactUnlessClosing(database, mainIndex);
     }
   }
 
@@ -336,8 +338,26 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
   public LSMTreeIndexUnderlyingPageCursor newPageIterator(final int pageId, final int currentEntryInPage,
       final boolean ascendingOrder) throws IOException {
     final BasePage page = database.getTransaction().getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageId), pageSize);
-    return new LSMTreeIndexUnderlyingPageCursor(this, page, currentEntryInPage, getHeaderSize(pageId), storageKeyTypes,
-        getCount(page), ascendingOrder);
+    return newPageIterator(page, currentEntryInPage, ascendingOrder);
+  }
+
+  /**
+   * An iterator over {@code page} as it was read, starting at {@code currentEntryInPage}. A position found by a seek in a page is
+   * only valid in that same read of it: a commit can put a smaller key on a mutable page at any moment and shift every entry after
+   * it, so walking a fresh read from the old position starts on the wrong key (issue #13925).
+   */
+  public LSMTreeIndexUnderlyingPageCursor newPageIterator(final BasePage page, final int currentEntryInPage,
+      final boolean ascendingOrder) {
+    return new LSMTreeIndexUnderlyingPageCursor(this, page, currentEntryInPage, getHeaderSize(page.getPageId().getPageNumber()),
+        storageKeyTypes, getCount(page), ascendingOrder);
+  }
+
+  void setAfterRangeSeekForTest(final Runnable hook) {
+    afterRangeSeekForTest = hook;
+  }
+
+  Runnable getAfterRangeSeekForTest() {
+    return afterRangeSeekForTest;
   }
 
   public LSMTreeIndexCompacted getSubIndex() {

@@ -382,6 +382,15 @@ public class BaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isPlainMemberRead()
+   */
+  @Override
+  public boolean isPlainMemberRead() {
+    return identifier != null && modifier == null && identifier.levelZero == null && identifier.suffix != null
+        && identifier.suffix.isMemberAccess();
+  }
+
+  /**
    * @see Expression#isEarlyCalculated(CommandContext) for what "early calculated" does and does not promise.
    */
   @Override
@@ -404,6 +413,28 @@ public class BaseExpression extends MathExpression {
       return true;
 
     return identifier != null && identifier.isEarlyCalculated(context);
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the modifier is part of the expression: `'Mr.'.append(surname)` is a literal only up to the dot, and
+    // evaluating the whole of it without a record silently resolves `surname` to null (issue #6179)
+    if (modifier != null && !modifier.isEarlyCalculated(context))
+      return false;
+
+    if (number != null || inputParam != null || string != null)
+      return true;
+
+    if (expression != null)
+      return expression.isIndexKeyResolvable(context);
+
+    if (isPostgresPositionalParameter(context))
+      return true;
+
+    return identifier != null && identifier.isIndexKeyResolvable(context);
   }
 
   /**
@@ -644,6 +675,11 @@ public class BaseExpression extends MathExpression {
   public void extractSubQueries(final SubQueryCollector collector) {
     if (this.identifier != null)
       this.identifier.extractSubQueries(collector);
+    // A PARENTHESIZED EXPRESSION ((SELECT max(x) FROM U)[0].m + 1) OR A MAP LITERAL: ITS
+    // SUB-QUERIES RAN ONCE PER ROW, UNSEEN BY THE PLANNER (ISSUE #12714). CASE BRANCHES AND ARRAY ITEMS ARE NOT REACHED
+    // THROUGH HERE: THEIR NODES DO NOT LIFT, SO A BRANCH NOT TAKEN STILL RUNS NOTHING
+    if (this.expression != null)
+      this.expression.extractSubQueries(collector);
   }
 
   /**

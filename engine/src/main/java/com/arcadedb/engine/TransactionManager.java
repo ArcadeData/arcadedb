@@ -1767,8 +1767,14 @@ public class TransactionManager {
 
   /** Writes a page the crash recovery repaired and publishes its image to the read cache, as the replay does for an applied one. */
   private void writeRecoveredPage(final PaginatedComponentFile file, final MutablePage page) throws IOException {
-    database.getPageManager().writePageWithLock(file, page);
-    database.getPageManager().putPageInReadCache(new CachedPage(page, true));
+    final PageManager pageManager = database.getPageManager();
+    final int stripe = pageManager.beginVersionPublication(page.getPageId());
+    try {
+      pageManager.writePageWithLock(file, page);
+      pageManager.putPageInReadCache(new CachedPage(page, true));
+    } finally {
+      pageManager.endVersionPublication(stripe);
+    }
     ++recoveryPageWrites;
   }
 
@@ -2268,9 +2274,10 @@ public class TransactionManager {
     boolean versionAdvanced = false;
     boolean involveDictionary = false;
     List<SparsePostingLog> appliedPostingLogs = null;
-    // The pages of a dense vector index and the index each updates, in the order of the entry: decoded once the whole entry is
-    // applied, as the postings are, so a search does not answer a vector before the page of its record is there (issue #13323)
-    List<AppliedVectorPage> appliedVectorPages = null;
+    // The pages of each dense vector index the entry wrote: decoded once the whole entry is applied, as the postings are, so a
+    // search does not answer a vector before the page of its record is there (issue #13323), and in page order, not in the order
+    // of the entry, so a live entry is never applied after the tombstone that supersedes it (issue #13216)
+    Map<LSMVectorIndex, List<MutablePage>> appliedVectorPages = null;
 
     final int dictionaryId =
         database.getSchema().getDictionary() != null ? database.getSchema().getDictionary().file.getFileId() : -1;
@@ -2479,22 +2486,28 @@ public class TransactionManager {
 
         // Write under the per-page I/O lock so concurrent readers never observe partially-written bytes during
         // replicated/recovery replay (forceApply).
-        database.getPageManager().writePageWithLock(file, modifiedPage);
-        if (recovery) {
-          ++recoveryPageWrites;
-          if (pendingRepair != null) {
-            // THE REPAIRS REACHED THE FILE WITH THIS ENTRY
-            recoveryPendingRepairs.remove(pageKey(txPage.fileId, txPage.pageNumber));
-            recoveryPendingRepairBytes -= pendingRepair.getPhysicalSize();
+        final PageManager applyPageManager = database.getPageManager();
+        final int applyStripe = applyPageManager.beginVersionPublication(modifiedPage.getPageId());
+        try {
+          applyPageManager.writePageWithLock(file, modifiedPage);
+          if (recovery) {
+            ++recoveryPageWrites;
+            if (pendingRepair != null) {
+              // THE REPAIRS REACHED THE FILE WITH THIS ENTRY
+              recoveryPendingRepairs.remove(pageKey(txPage.fileId, txPage.pageNumber));
+              recoveryPendingRepairBytes -= pendingRepair.getPhysicalSize();
+            }
           }
-        }
 
-        // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
-        // page from disk just before the write caches its image only after releasing the I/O lock: with the page
-        // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
-        // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
-        // modifiedPage.
-        database.getPageManager().putPageInReadCache(new CachedPage(modifiedPage, true));
+          // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
+          // page from disk just before the write caches its image only after releasing the I/O lock: with the page
+          // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
+          // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
+          // modifiedPage.
+          applyPageManager.putPageInReadCache(new CachedPage(modifiedPage, true));
+        } finally {
+          applyPageManager.endVersionPublication(applyStripe);
+        }
 
         final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(txPage.fileId);
         if (component != null) {
@@ -2519,9 +2532,7 @@ public class TransactionManager {
                 (LSMVectorIndexMutable) component;
             final LSMVectorIndex mainIndex = vectorMutable.getMainIndex();
             if (mainIndex != null) {
-              if (appliedVectorPages == null)
-                appliedVectorPages = new ArrayList<>(2);
-              appliedVectorPages.add(new AppliedVectorPage(mainIndex, modifiedPage));
+              appliedVectorPages = addAppliedVectorPage(appliedVectorPages, mainIndex, modifiedPage);
             } else {
               LogManager.instance().log(this, Level.WARNING,
                   "LSMVectorIndexMutable has null mainIndex for fileId=%d", null, txPage.fileId);
@@ -2530,9 +2541,7 @@ public class TransactionManager {
             final LSMVectorIndex mainIndex =
                 (LSMVectorIndex) ((LSMVectorIndexCompacted) component).getMainComponent();
             if (mainIndex != null) {
-              if (appliedVectorPages == null)
-                appliedVectorPages = new ArrayList<>(2);
-              appliedVectorPages.add(new AppliedVectorPage(mainIndex, modifiedPage));
+              appliedVectorPages = addAppliedVectorPage(appliedVectorPages, mainIndex, modifiedPage);
             }
           }
         }
@@ -2594,8 +2603,8 @@ public class TransactionManager {
         postingLog.onPagesApplied();
 
     if (appliedVectorPages != null)
-      for (final AppliedVectorPage applied : appliedVectorPages)
-        applied.index().applyReplicatedPageUpdate(applied.page(), !recovery);
+      for (final Map.Entry<LSMVectorIndex, List<MutablePage>> applied : appliedVectorPages.entrySet())
+        applied.getKey().applyReplicatedPageUpdates(applied.getValue(), !recovery);
 
     if (involveDictionary) {
       try {
@@ -2611,8 +2620,13 @@ public class TransactionManager {
     return (changed ? APPLIED_PAGES : 0) | (versionAdvanced ? APPLIED_NEW_CONTENT : 0);
   }
 
-  /** A page of a dense vector index an entry applied, decoded into the index once the whole entry is applied (issue #13323). */
-  private record AppliedVectorPage(LSMVectorIndex index, MutablePage page) {
+  /** Records a page of a dense vector index an entry applied, decoded into the index once the whole entry is applied. */
+  private static Map<LSMVectorIndex, List<MutablePage>> addAppliedVectorPage(Map<LSMVectorIndex, List<MutablePage>> appliedVectorPages,
+      final LSMVectorIndex index, final MutablePage page) {
+    if (appliedVectorPages == null)
+      appliedVectorPages = new LinkedHashMap<>(2);
+    appliedVectorPages.computeIfAbsent(index, k -> new ArrayList<>(2)).add(page);
+    return appliedVectorPages;
   }
 
   public void kill() {
@@ -2668,7 +2682,9 @@ public class TransactionManager {
   }
 
   /**
-   * Returns the highest transaction id that has been assigned (and therefore persisted to the WAL when committed).
+   * Returns the highest transaction id that has been assigned. A logged commit writes its id to the WAL; a commit made with
+   * the WAL off takes an id too (issue #14341) but writes it nowhere, so the counter moves across every commit that changed
+   * pages and a file kept beside the database with this value as its freshness certificate cannot outlive such a commit.
    * After WAL recovery on database open this reflects the last persisted transaction; while the database is
    * actively writing it tracks the next-to-assign counter minus one. Used by the HA bootstrap path
    * (see {@code arcadedb.ha.bootstrapFromLocalDatabase}, issue #4147) as the recency / freshness signal

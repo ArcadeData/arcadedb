@@ -117,6 +117,9 @@ public class InExpression implements BooleanExpression {
    */
   private final boolean constantPerExecution;
 
+  /** Whether the right side is one value whose type is only known at run time, see {@link #listOperand(Object, boolean)}. */
+  private final boolean rightSideTypedAtRunTime;
+
   /**
    * The list the last row was asked about, and its lookup once built; see {@link #lookupFor}. One immutable holder in a
    * volatile field, because the node of a cached plan is shared by concurrent executions, and the rows of one execution can
@@ -153,6 +156,7 @@ public class InExpression implements BooleanExpression {
     this.list = list;
     this.literalList = literalList(list);
     this.constantPerExecution = literalList == null && isConstantPerExecution(list);
+    this.rightSideTypedAtRunTime = list.size() == 1 && isTypedAtRunTime(list.get(0));
   }
 
   @Override
@@ -196,7 +200,7 @@ public class InExpression implements BooleanExpression {
             return known;
         }
       }
-      valuesToCheck = listOperand(listValue);
+      valuesToCheck = listOperand(listValue, rightSideTypedAtRunTime);
     } else {
       // Multiple expressions (parsed list literal items)
       final List<Object> evaluated = new ArrayList<>(list.size());
@@ -283,6 +287,47 @@ public class InExpression implements BooleanExpression {
       return MultiValue.getMultiValueAsList(listValue);
     throw new IllegalArgumentException(
         "InvalidArgumentType: IN requires a list on the right side, got " + listValue.getClass().getSimpleName());
+  }
+
+  /**
+   * {@link #listOperand(Object)} for a right side whose type may only be known at run time (see {@link #isTypedAtRunTime}): Neo4j
+   * cannot type {@code n.p} before it runs, so {@code x IN n.p} compares a scalar {@code p} with x as a one-element list, where a
+   * literal or a parameter, whose type it does know, is refused (issues #10541, #13563). Shared with the index seek, so that the
+   * seek and this node answer {@code b.k IN $m.k} alike.
+   *
+   * @param listValue      the right side, not {@code null}
+   * @param typedAtRunTime whether the expression the value comes from is typed at run time only
+   *
+   * @throws IllegalArgumentException when the value is not a list and its type is known before the run, or it is a BINARY value
+   */
+  public static Iterable<?> listOperand(final Object listValue, final boolean typedAtRunTime) {
+    // A BINARY value stays refused: it is one opaque value that is no list (issue #8098)
+    if (typedAtRunTime && !(listValue instanceof Collection<?>) && !(listValue instanceof byte[]) && !MultiValue.isSequenceArray(
+        listValue))
+      return List.of(listValue);
+    return listOperand(listValue);
+  }
+
+  /**
+   * Whether a value that is neither a collection nor a sequence array, read for the list operand of a list comprehension, a list
+   * predicate ({@code any/all/none/single}) or {@code reduce()}, is a one-element list rather than refused: the rule of
+   * {@link #listOperand(Object, boolean)}, so that {@code [x IN n.p | x]} and {@code x IN n.p} read a stored scalar alike (issues
+   * #13563, #13851). Neo4j cannot type {@code n.p} before it runs, where a literal or a parameter, whose type it knows, is refused.
+   * A BINARY value stays one opaque value that is no list (issue #8098).
+   *
+   * @param listExpression the expression the value was read from
+   * @param listValue      the value, not {@code null}
+   */
+  public static boolean isReadAsOneElementList(final Expression listExpression, final Object listValue) {
+    return isTypedAtRunTime(listExpression) && !(listValue instanceof byte[]);
+  }
+
+  /**
+   * Whether the right side of an {@code IN} reads a value out of a record, a map or a list ({@code n.p}, {@code n['p']},
+   * {@code m.k}, {@code a.b.c}, {@code $m.k}, {@code $ids[0]}), whose type is only known at run time.
+   */
+  public static boolean isTypedAtRunTime(final Expression rightSide) {
+    return rightSide instanceof PropertyReadExpression;
   }
 
   /**
@@ -463,9 +508,17 @@ public class InExpression implements BooleanExpression {
    * parameter is not one: it is one object already, which {@link #lookupFor} recognizes on its own.
    */
   private static boolean isConstantPerExecution(final List<Expression> list) {
-    if (list.size() != 1)
-      return false;
-    final Expression rightSide = list.get(0);
+    return list.size() == 1 && isConstantList(list.get(0));
+  }
+
+  /**
+   * Whether {@code rightSide}, the whole right side of an IN, gives the same list on every row of an execution and is built only
+   * from literals, parameters, the {@link #PURE_EXPRESSIONS} and the {@link #PURE_FUNCTIONS}: {@code range(1, 3)},
+   * {@code [1, 2] + [3]}, {@code [x IN range(1, 3) | x * 10]}. The rule this node evaluates such a right side once per execution
+   * by, shared with the planner, which seeks an index with it (issue #11890). Its items are numbers, texts, booleans or what the
+   * parameters hold: none of the {@link #PURE_FUNCTIONS} builds a Cypher temporal. A bare parameter is not one.
+   */
+  public static boolean isConstantList(final Expression rightSide) {
     if (rightSide instanceof ListExpression literal && onlyLiteralsAndParameters(literal))
       return true;
     if (!(rightSide instanceof ListExpression) && !(rightSide instanceof ListComprehensionExpression)
@@ -535,6 +588,59 @@ public class InExpression implements BooleanExpression {
         return (long) asDouble;
     }
     return null;
+  }
+
+  /**
+   * Whether {@code x IN rightSide} is answered in constant time per record by the filter of a scan that reads a property indexed
+   * with {@code keyType}: a range from its bounds, any other list from the hash {@link ListLookup} builds of it once the filter has
+   * met it twice. A scan that trades a long computed list for a seek asks this first, as the filter otherwise pays the walk of the
+   * list for every record it reads (issue #13966). That takes:
+   * <ul>
+   * <li>a right side the filter does not build again for every record: a pure one it evaluates once per execution
+   * ({@link #isConstantList}), or a variable or a parameter, whose list is the same object on every record. A comprehension that reads the row
+   * ({@code [x IN range(0, 9) | x + n.offset]}) is built anew for every record;</li>
+   * <li>a range for any property but a {@code DOUBLE}, {@code FLOAT} or {@code DECIMAL} one, whose values from {@code 2^53} up
+   * {@link #rangeMembership} leaves to the walk;</li>
+   * <li>a list of texts only for a {@code STRING} property, or of booleans and numbers {@link #hashKey} keys only for an integral
+   * or boolean one. A list holding a null, a NaN, a fraction, a temporal, a list or a map, mixing texts with other values, or of
+   * another kind than the values of the property (a text meeting a number is compared as the declared property stores it), is
+   * walked for every record instead, at a cost of its length.</li>
+   * </ul>
+   * Walks the list once and allocates nothing for a collection.
+   *
+   * @param rightSide the whole right side of the IN
+   * @param listValue its value, a list
+   * @param keyType   the type of the property the index keys, null when unknown: only a range is answered then
+   */
+  public static boolean isAnsweredInConstantTime(final Expression rightSide, final Object listValue, final Type keyType) {
+    if (listValue instanceof LongRangeList)
+      // A fractional property can hold a number from 2^53 up, which rangeMembership leaves to the walk of the range
+      return keyType != Type.DOUBLE && keyType != Type.FLOAT && keyType != Type.DECIMAL;
+    if (keyType == null || !(rightSide instanceof VariableExpression) && !(rightSide instanceof ParameterExpression) && !isConstantList(
+        rightSide))
+      return false;
+    boolean hasText = false;
+    boolean hasNonText = false;
+    for (final Object element : listOperand(listValue)) {
+      if (element instanceof String text) {
+        if (ListLookup.hasIsolatedSurrogate(text))
+          return false;
+        hasText = true;
+      } else if (hashKey(element) == null)
+        return false;
+      else
+        hasNonText = true;
+      if (hasText && hasNonText)
+        return false;
+    }
+    if (hasText)
+      return keyType == Type.STRING;
+    if (hasNonText)
+      return switch (keyType) {
+        case LONG, INTEGER, SHORT, BYTE, BOOLEAN -> true;
+        default -> false;
+      };
+    return true;
   }
 
   /**

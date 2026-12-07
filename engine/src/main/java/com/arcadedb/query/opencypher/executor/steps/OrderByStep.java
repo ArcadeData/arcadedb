@@ -121,11 +121,13 @@ public class OrderByStep extends AbstractExecutionStep {
    * once per row, although the row already held it under {@code external_id}; a key that only contains a projected expression
    * ({@code ORDER BY coalesce(rel.confidence, -1.0)} next to {@code rel.confidence AS confidence}) reads that part from its column.
    * <p>
-   * The value is the same: the projection evaluated the same expression against the same input row. Where the two could differ
-   * - a projected name that shadows a variable the expression reads, as in {@code RETURN n.y AS n, n.x AS x ORDER BY n.x}, where
-   * the {@code n} of the ORDER BY is the column {@code n} - the key is evaluated as written, so the mapping never changes what a
-   * key means. This is done here, at execution, and not in the parsed ORDER BY, which the planner reads to answer the sort from an
-   * index and EXPLAIN prints as written.
+   * The value is the same: the projection evaluated the same expression against the same input row. A key that repeats a whole
+   * projected expression is read from its column also when a projected name shadows a variable the expression reads (issue
+   * #13806): in {@code RETURN n.y AS n, n.x AS x ORDER BY n.x} the key is the column {@code x}, as the reference implementation
+   * reads it. Only a projected expression found <em>inside</em> a key keeps the shadowing exclusion
+   * ({@link ProjectedOrderByNormalizer#newPlainProjectionSubstituter}): there the rest of the key reads the shadowing column, so
+   * the substitution is skipped and the key is evaluated as written. This is done here, at execution, and not in the parsed ORDER
+   * BY, which the planner reads to answer the sort from an index and EXPLAIN prints as written.
    * <p>
    * A collapsing projection (DISTINCT, aggregation) had its ORDER BY rewritten at parse time already
    * ({@link ProjectedOrderByNormalizer}), so for it this finds nothing more to do.
@@ -144,7 +146,7 @@ public class OrderByStep extends AbstractExecutionStep {
     ProjectedExpressionSubstituter substituter = null;
     for (int i = 0; i < items.size(); i++) {
       final OrderByClause.OrderByItem item = items.get(i);
-      final String column = ProjectedOrderByNormalizer.findPlainProjectedOutputName(projected, item.getExpression());
+      final String column = ProjectedOrderByNormalizer.findProjectedOutputName(projected, item.getExpression());
       if (column != null) {
         if (columns == null)
           columns = new String[items.size()];
@@ -299,10 +301,11 @@ public class OrderByStep extends AbstractExecutionStep {
         // Priority queue with reversed comparator: worst elements bubble to top. Each entry carries the keys of its row,
         // evaluated once when the row was read: re-evaluated at every offer, ORDER BY rand() LIMIT k drew new keys for the
         // rows already kept, so the later rows won far more often than the earlier ones (issue #12341)
-        final PriorityQueue<Keyed> topK = new PriorityQueue<>(Math.min(k + 1, 1000), comparator.reversed());
+        final PriorityQueue<Keyed> topK = new PriorityQueue<>(Math.min(k, 999) + 1, comparator.reversed());
 
-        // Pull all results and maintain a top-K heap
-        final int batchSize = Math.max(1000, k * 10);
+        // Pull all results and maintain a top-K heap. 10 rows a heap slot, up to a million: a K near Integer.MAX_VALUE (a LIMIT that
+        // keeps every row) wrapped k * 10 negative (#12757)
+        final int batchSize = (int) Math.min(Math.max(1000L, k * 10L), 1_000_000L);
         final ResultSet prevResults = prev.syncPull(context, batchSize);
         final WorkGuard guard = WorkGuard.forCommandDeadline(context);
         final boolean charging = heapLimit.isCharging();
@@ -554,7 +557,7 @@ public class OrderByStep extends AbstractExecutionStep {
        * Compares two values for sorting.
        * In Cypher, null is considered the largest value: nulls sort last in ASC, first in DESC.
        * NaN sorts between null and all other values.
-       * Type ordering: Map < Node < Relationship < List < Path < Temporal < String < Boolean < Number
+       * Type ordering: Map < Node < Relationship < List < Path < Point < Temporal < String < Boolean < Number
        */
       @SuppressWarnings({"unchecked", "rawtypes"})
       private int compareValues(final Object v1, final Object v2) {
@@ -587,7 +590,9 @@ public class OrderByStep extends AbstractExecutionStep {
           return Integer.compare(l1.size(), l2.size());
         }
 
-        // Maps by size, keys, then values, as min() and max() order them: their toString() put {a: 10} before {a: 9}
+        // Maps by size, keys, then values, as min() and max() order them: their toString() put {a: 10} before {a: 9}. Points are
+        // maps too: compareMaps orders two points as points and a map before a point, the order their type ranks give (issue
+        // #11949), without ranking every pair of maps first
         if (v1 instanceof Map<?, ?> m1 && v2 instanceof Map<?, ?> m2)
           return CypherFunctionHelper.compareMaps(m1, m2, this::compareValues);
 
@@ -710,7 +715,7 @@ public class OrderByStep extends AbstractExecutionStep {
       this.k = k;
       this.comparator = comparator;
       this.heapLimit = heapLimit;
-      this.heap = new PriorityQueue<>(Math.min(k + 1, 1000), comparator.reversed());
+      this.heap = new PriorityQueue<>(Math.min(k, 999) + 1, comparator.reversed());
     }
 
     /**

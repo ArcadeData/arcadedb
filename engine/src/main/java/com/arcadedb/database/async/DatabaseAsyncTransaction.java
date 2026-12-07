@@ -95,25 +95,23 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
   private void executeTransaction(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
     ArcadeDBException lastException = null;
 
-    if (database.isTransactionActive()) {
-      try {
-        database.commit();
-        // #6470/#7673: the flush above is a real, durable commit of the worker's shared batch (not of THIS
-        // task's own transaction, which reports through onOkCallback below), so the executor-wide durability
-        // signal fires here too, exactly as at the periodic boundary (commitBatch()).
-        async.onOk();
-        // #7615: those commands are durably committed now - drop the stale references so a LATER periodic
-        // boundary commit that fails and retries by replay (commitBatch()) cannot replay them a second time.
-        async.clearPendingBatchCommands();
-      } catch (final Throwable e) {
-        // #7615: this commit flushes out whatever DatabaseAsyncCommand tasks this worker had already run
-        // against its shared batch transaction before this transaction() task arrived - none of them are
-        // this task's own doing, so their failure must not become an implicit CME retry of THIS task's
-        // tx.execute() below. Told individually instead of vanishing silently; propagates unchanged
-        // otherwise, exactly as an uncaught commit failure here always has.
-        async.notifyPendingBatchCommandsAndAbandon(e);
-        throw e;
-      }
+    try {
+      // The tasks this worker ran before this one are still in its open batch. A failure to commit them is theirs: it must
+      // not become a retry of THIS block, nor drop this task, which used to end here without running and without telling
+      // its callbacks (#14450). The block runs in a transaction of its own right after
+      async.flushBatchBeforeTask();
+    } catch (final Error e) {
+      async.notifyPendingBatchCommandsAndAbandon(e);
+      // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
+      // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
+      // takes a transaction that never ran for one that committed. A callback that fails must not replace the Error
+      if (onErrorCallback != null)
+        try {
+          onErrorCallback.call(e);
+        } catch (final Throwable callbackError) {
+          LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
+        }
+      throw e;
     }
 
     final ContextConfiguration configuration = database.getConfiguration();
@@ -161,7 +159,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
                   + "already durable half a second time. Propagating the conflict to the caller",
               null, database.getName());
           // Not as the retryable conflict it is, which the caller would retry anyway (#13251)
-          lastException = TransactionContext.notReplayable(e, "Async transaction");
+          lastException = TransactionContext.notReplayable(e, "Async transaction", txAtStart, commitCountAtStart);
           break;
         }
 

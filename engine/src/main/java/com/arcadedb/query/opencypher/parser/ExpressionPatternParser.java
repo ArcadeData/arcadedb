@@ -149,8 +149,16 @@ final class ExpressionPatternParser {
     if (ctx.properties() != null) {
       if (ctx.properties().parameter() != null)
         propertiesParameterName = CypherASTBuilder.stripBackticks(ctx.properties().parameter().parameterName().getText());
-      else if (ctx.properties().map() != null)
+      else if (ctx.properties().map() != null) {
         properties = parseMapProperties(ctx.properties().map());
+        // A key the map repeats is a further predicate on the node, as in a MATCH (issue #14038)
+        if (ParserUtils.repeatsAKey(ctx.properties().map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, ctx.properties().map(), expressions::parseExpression));
+        }
+      }
     }
 
     // Inline WHERE predicate, e.g. the WHERE x.v = 2 in [(a)-[:E]->(x:A WHERE x.v = 2) | x]. Parsed
@@ -159,7 +167,10 @@ final class ExpressionPatternParser {
     BooleanExpression whereExpression = null;
     if (ctx.expression() != null) {
       BooleanExpressionBuilder.rejectNonBooleanPatternExpressions(ctx.expression());
-      whereExpression = new BooleanCoercionExpression(expressions.parseExpression(ctx.expression()));
+      final Expression inlineCondition = expressions.parseExpression(ctx.expression());
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(inlineCondition);
+      whereExpression = new BooleanCoercionExpression(inlineCondition);
     }
     whereExpression = ParserUtils.andLabelCheck(labelCheck, whereExpression);
 
@@ -205,8 +216,16 @@ final class ExpressionPatternParser {
     if (ctx.properties() != null) {
       if (ctx.properties().parameter() != null)
         propertiesParameterName = CypherASTBuilder.stripBackticks(ctx.properties().parameter().parameterName().getText());
-      else if (ctx.properties().map() != null)
+      else if (ctx.properties().map() != null) {
         properties = parseMapProperties(ctx.properties().map());
+        // A key the map repeats is a further predicate on the relationship, as in a MATCH (issue #14038)
+        if (ParserUtils.repeatsAKey(ctx.properties().map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, ctx.properties().map(), expressions::parseExpression));
+        }
+      }
     }
 
     // Path length (variable-length relationships), read through the one place that knows what [*] means.
@@ -236,7 +255,10 @@ final class ExpressionPatternParser {
     BooleanExpression whereExpression = null;
     if (ctx.expression() != null) {
       BooleanExpressionBuilder.rejectNonBooleanPatternExpressions(ctx.expression());
-      whereExpression = new BooleanCoercionExpression(expressions.parseExpression(ctx.expression()));
+      final Expression inlineCondition = expressions.parseExpression(ctx.expression());
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(inlineCondition);
+      whereExpression = new BooleanCoercionExpression(inlineCondition);
     }
     whereExpression = ParserUtils.andLabelCheck(labelCheck, whereExpression);
 
@@ -268,6 +290,9 @@ final class ExpressionPatternParser {
 
     for (int i = 0; i < keys.size() && i < values.size(); i++) {
       final String key = CypherASTBuilder.stripBackticks(keys.get(i).getText());
+      // The first entry of a repeated key is kept, the others are checked as predicates by the caller (issue #14038)
+      if (map.containsKey(key))
+        continue;
       final Expression expr = expressions.parseExpression(values.get(i));
       if (expr instanceof LiteralExpression) {
         map.put(key, ((LiteralExpression) expr).getValue());

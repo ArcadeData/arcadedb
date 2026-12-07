@@ -47,20 +47,43 @@ public class BetweenCondition extends BooleanExpression {
    */
   private          byte   lowerLiteralState = ConstantOperandConversion.UNKNOWN;
   private          byte   upperLiteralState = ConstantOperandConversion.UNKNOWN;
+  /**
+   * Each bound, evaluated once per execution when it is a call over constants that answers one value for the execution, such as
+   * {@code date('2024-06-01', 'yyyy-MM-dd')} (issue #13523). Built at first use.
+   */
+  private transient volatile ConstantCallOperand lowerOperand;
+  private transient volatile ConstantCallOperand upperOperand;
 
   public BetweenCondition() {
   }
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    return evaluate(first.execute(currentRecord, context), second.execute(currentRecord, context), third.execute(currentRecord, context),
-        context);
+    return evaluate(first.execute(currentRecord, context), boundOperand(true).execute(currentRecord, context),
+        boundOperand(false).execute(currentRecord, context), context);
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    return evaluate(first.execute(currentRecord, context), second.execute(currentRecord, context), third.execute(currentRecord, context),
-        context);
+    return evaluate(first.execute(currentRecord, context), boundOperand(true).execute(currentRecord, context),
+        boundOperand(false).execute(currentRecord, context), context);
+  }
+
+  /**
+   * The operand a bound is evaluated through: once per execution when it is a call over constants (issue #13523).
+   *
+   * @param lower true for the lower bound, false for the upper one
+   */
+  ConstantCallOperand boundOperand(final boolean lower) {
+    final ConstantCallOperand current = lower ? lowerOperand : upperOperand;
+    final ConstantCallOperand operand = ConstantCallOperand.of(current, lower ? second : third);
+    if (operand != current) {
+      if (lower)
+        lowerOperand = operand;
+      else
+        upperOperand = operand;
+    }
+    return operand;
   }
 
   /**
@@ -85,8 +108,13 @@ public class BetweenCondition extends BooleanExpression {
     // A number against a datetime is compared as epoch milliseconds, exactly, as >= and <= compare it (issue #10560)
     final int lowerOrder = secondValue == null ? DateUtils.NOT_NUMBER_AND_TEMPORAL : DateUtils.compareNumberAndTemporal(firstValue, secondValue);
     final int upperOrder = thirdValue == null ? DateUtils.NOT_NUMBER_AND_TEMPORAL : DateUtils.compareNumberAndTemporal(firstValue, thirdValue);
+    // A DECIMAL that = calls equal to a DOUBLE bound (or a DOUBLE to a DECIMAL one) is at the bound, as >= and <= say, not converted to
+    // the class of the value and compared exactly: it would be above the bound and equal to it at once (issue #14700)
+    final boolean atLower = equalsLooserThanOrder(firstValue, secondValue);
+    final boolean atUpper = equalsLooserThanOrder(firstValue, thirdValue);
     Object lowerValue = firstValue;
-    if (secondValue != null && lowerOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue, secondValue)) {
+    if (secondValue != null && !atLower && lowerOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL
+        && !comparedAsNumbers(firstValue, integralValue, secondValue)) {
       lowerValue = DateUtils.dateAsMidnightAgainst(firstValue, secondValue);
       secondValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, secondValue) && isBoundConstant(true) ? boundConversion(context, true) : null,
@@ -95,7 +123,8 @@ public class BetweenCondition extends BooleanExpression {
         return false;
     }
     Object upperValue = firstValue;
-    if (thirdValue != null && upperOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue, thirdValue)) {
+    if (thirdValue != null && !atUpper && upperOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL
+        && !comparedAsNumbers(firstValue, integralValue, thirdValue)) {
       upperValue = DateUtils.dateAsMidnightAgainst(firstValue, thirdValue);
       thirdValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, thirdValue) && isBoundConstant(false) ? boundConversion(context, false) : null,
@@ -105,12 +134,17 @@ public class BetweenCondition extends BooleanExpression {
     }
 
     final Boolean lower = secondValue == null ? null :
-        lowerOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? lowerOrder >= 0 : isOnTheRightSide(lowerValue, secondValue, 1);
+        atLower || (lowerOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? lowerOrder >= 0 : isOnTheRightSide(lowerValue, secondValue, 1));
     final Boolean upper = thirdValue == null ? null :
-        upperOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? upperOrder <= 0 : isOnTheRightSide(upperValue, thirdValue, -1);
+        atUpper || (upperOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? upperOrder <= 0 : isOnTheRightSide(upperValue, thirdValue, -1));
     if (Boolean.FALSE.equals(lower) || Boolean.FALSE.equals(upper))
       return false;
     return lower == null || upper == null ? null : Boolean.TRUE;
+  }
+
+  /** Whether {@code value} and {@code bound} are two numbers that {@link Type#equalsLooserThanOrder} calls equal. */
+  private static boolean equalsLooserThanOrder(final Object value, final Object bound) {
+    return value instanceof Number number && bound instanceof Number number1 && Type.equalsLooserThanOrder(number, number1);
   }
 
   /**

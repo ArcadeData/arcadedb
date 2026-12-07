@@ -19,6 +19,7 @@
 package com.arcadedb.function.convert;
 
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -57,10 +58,10 @@ public class ToIntegerFunction implements StatelessFunction {
       return ((Number) args[0]).longValue();
     if (args[0] instanceof String s)
       return parseInteger(s);
-    // Unsupported types: List, Map, Node, Relationship, Path. A client-side type error, so throw a
-    // CommandSemanticException to surface it as a 400 client error instead of a 500 transaction-commit
-    // failure. Same pattern as toString() (see issue #5203). See issue #5294.
-    throw new CommandSemanticException("TypeError: InvalidArgumentValue - toInteger() cannot convert " + args[0].getClass().getSimpleName());
+    // Unsupported types: List, Map, Node, Relationship, Path. A client-side type error: a TypeMismatchException, which
+    // every protocol answers as a client error (HTTP 400, Neo4j's Statement.TypeError over Bolt, issue #13726) instead of
+    // a 500 transaction-commit failure. Same pattern as toString() (see issue #5203). See issue #5294.
+    throw new TypeMismatchException("TypeError: InvalidArgumentValue - toInteger() cannot convert " + args[0].getClass().getSimpleName());
   }
 
   /**
@@ -83,6 +84,8 @@ public class ToIntegerFunction implements StatelessFunction {
       return null;
     }
 
+    // Deliberately not the TypeMismatchException of a value of the wrong kind (issue #13726): the text is of a kind toInteger()
+    // converts, it is its value that does not fit
     if (value.compareTo(LONG_MAX) > 0 || value.compareTo(LONG_MIN) < 0)
       throw new CommandSemanticException("TypeError: integer, " + text + ", is too large");
 

@@ -32,9 +32,12 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.io.IOException;
-import java.util.Collection;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Refuses to declare a constraint over records that already violate it (#8943, #9112). A record written before the
@@ -123,8 +126,29 @@ public final class ExistingRecordsCheck {
    * the type.
    */
   public static void requireDeclaration(final Database db, final DocumentType type, final Property property) {
+    requireDeclaration(db, type, property, "Cannot create property '" + type.getName() + "." + property.getName() + "'",
+        "Fix or delete the non-conforming records first");
+  }
+
+  /**
+   * The declaration a rename moves to the new name, held to what the records store under it (issue #12930). A rename relabels the
+   * schema and leaves every value under the old name (#7589), so a MANDATORY property of a type with records, or a constraint a
+   * value already stored under the new name breaks, would leave records violating it, each of them refused at its next update.
+   *
+   * @param renamed the property as it would be after the rename, carrying the new name and every constraint of the old one. Asked
+   *                before the rename changes anything, so it must be a copy that did not register the new name in the dictionary
+   *                (a commit of its own that a refusal would leave behind, issues #12958, #13092)
+   */
+  public static void requireRename(final Database db, final DocumentType type, final String oldName, final Property renamed) {
+    requireDeclaration(db, type, renamed, "Cannot rename property '" + type.getName() + "." + oldName + "' to '" + renamed.getName() + "'",
+        "A rename leaves the values under '" + oldName + "': copy them first (UPDATE `" + type.getName() + "` SET `" + renamed.getName()
+            + "` = `" + oldName + "`), or fix or delete the non-conforming records");
+  }
+
+  private static void requireDeclaration(final Database db, final DocumentType type, final Property property, final String refused,
+      final String remedy) {
     final DocumentValidator.StoredValueConstraints constraints = DocumentValidator.StoredValueConstraints.of(db, property);
-    // Nothing a stored record holds can violate this declaration (e.g. a plain LINK with no flags): skip the full read
+    // Nothing a stored record holds can violate this declaration (e.g. a BINARY with no flags): skip the full read
     if (!property.isMandatory() && !property.isNotNull() && !constraints.canBeViolatedOn(property))
       return;
 
@@ -135,11 +159,11 @@ public final class ExistingRecordsCheck {
       final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, property);
       if (unmet != null)
         throw new ValidationException(kindOf(unmet),
-            createRefusal(type, property, document, DocumentValidator.describeUnmetExistenceConstraint(document, property)));
+            refusal(refused, document, DocumentValidator.describeUnmetExistenceConstraint(document, property), remedy));
       try {
         DocumentValidator.validateStoredValue(document, property, constraints);
       } catch (final ValidationException e) {
-        throw new ValidationException(e.getKind(), createRefusal(type, property, document, e.getMessage()), e);
+        throw new ValidationException(e.getKind(), refusal(refused, document, e.getMessage(), remedy), e);
       }
     }
   }
@@ -151,9 +175,10 @@ public final class ExistingRecordsCheck {
    * at the first record violating any of {@code properties} and names it, as the other checks of this class do: the scan runs under the
    * write lock of the schema change, so it must not pay for every offender of a type whose records all violate.
    * <p>
-   * A record whose own type already sees a property is governed by that declaration, not by the inherited one, and is passed over for
-   * it. "Sees" is what the write path validates, the polymorphic properties of the record's type, a set that holds one entry for the
-   * properties that are equal (same name, declared type and element type) and both of two that differ in the declared type.
+   * A record is passed over for a declaration its type already sees (the very declaration, compared by identity: an equal one inherited
+   * from another super type is a constraint of its own, #14766), and for one whose name a type between it and {@code type} redeclares
+   * on every path up, whose declaration keeps governing it. That is what the write path will validate once the link holds, see
+   * {@link DocumentType#getPolymorphicProperties()}.
    *
    * @param superTypeName the super type about to be linked, for the message
    * @param properties    the properties of the super type the type does not see yet
@@ -186,9 +211,10 @@ public final class ExistingRecordsCheck {
 
       final DocumentType recordType = document.getType();
       if (recordType != seenBy) {
-        final Collection<? extends Property> visible = recordType.getPolymorphicProperties();
+        final Set<Property> visible = Collections.newSetFromMap(new IdentityHashMap<>());
+        visible.addAll(recordType.getPolymorphicProperties());
         for (int i = 0; i < count; i++)
-          seen[i] = visible.contains(checked[i]);
+          seen[i] = visible.contains(checked[i]) || redeclaredOnEveryPath(recordType, type, checked[i].getName());
         seenBy = recordType;
       }
 
@@ -208,6 +234,28 @@ public final class ExistingRecordsCheck {
         }
       }
     }
+  }
+
+  /**
+   * Whether every path up from {@code from} to {@code to} meets a type that declares {@code propertyName} before reaching {@code to}
+   * ({@code from} included): such a declaration shadows the ones {@code to} brings for the records of {@code from}.
+   */
+  private static boolean redeclaredOnEveryPath(final DocumentType from, final DocumentType to, final String propertyName) {
+    final Set<DocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final ArrayDeque<DocumentType> pending = new ArrayDeque<>();
+    pending.push(from);
+    visited.add(from);
+    while (!pending.isEmpty()) {
+      final DocumentType type = pending.pop();
+      if (type == to)
+        return false;
+      if (type.getPropertyIfExists(propertyName) != null)
+        continue;
+      for (final DocumentType superType : type.getSuperTypes())
+        if (visited.add(superType))
+          pending.push(superType);
+    }
+    return true;
   }
 
   /**
@@ -299,10 +347,8 @@ public final class ExistingRecordsCheck {
         + " violates the properties it would inherit, " + reason + ". Fix or delete the non-conforming records first";
   }
 
-  private static String createRefusal(final DocumentType type, final Property property, final Document document,
-      final String reason) {
-    return "Cannot create property '" + type.getName() + "." + property.getName() + "': record " + document.getIdentity()
-        + " violates it, " + reason + ". Fix or delete the non-conforming records first";
+  private static String refusal(final String refused, final Document document, final String reason, final String remedy) {
+    return refused + ": record " + document.getIdentity() + " violates it, " + reason + ". " + remedy;
   }
 
   private static ValidationException.Kind kindOf(final DocumentValidator.ExistenceConstraint unmet) {

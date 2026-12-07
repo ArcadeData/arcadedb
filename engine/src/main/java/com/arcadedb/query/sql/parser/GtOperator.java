@@ -41,8 +41,9 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
 
     if (!left.getClass().equals(right.getClass())) {
       if (left instanceof Number number && right instanceof Number number1) {
-        // a FLOAT is equal to the double that narrows to it (issue #8882), so it is neither below nor above it (issue #8919)
-        if (Type.floatNarrowsToOperand(number, number1))
+        // a FLOAT is equal to the double that narrows to it (issue #8882), so it is neither below nor above it (issue #8919), and so is a
+        // DECIMAL of at most 17 digits to the DOUBLE that it narrows to (issue #14700)
+        if (Type.equalsLooserThanOrder(number, number1))
           return false;
         final Number[] couple = Type.castComparableNumber(number, number1);
         left = couple[0];
@@ -93,6 +94,11 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
   @Override
   public GtOperator copy() {
     return this;
+  }
+
+  @Override
+  public LtOperator mirrored() {
+    return new LtOperator();
   }
 
   @Override

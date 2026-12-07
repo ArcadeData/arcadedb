@@ -92,6 +92,9 @@ public class RetryStep extends AbstractExecutionStep {
       // up to (see BatchStep.commitBoundary).
       final TransactionContext txAtStart = ctx != null ? ctx.getDatabase().getTransactionIfExists() : null;
       final long commitCountAtStart = txAtStart != null ? txAtStart.getCommitCount() : 0;
+      // How many transaction levels belong to the caller: the attempt rolls back the levels above it and never the caller's own
+      // (#14549, as LocalDatabase.transaction() does for the same reason, #10135)
+      final int callerLevels = ctx != null ? activeTransactionLevels(ctx.getDatabase()) : 0;
 
       try {
         final ScriptExecutionPlan plan = initPlan(body, ctx);
@@ -124,38 +127,34 @@ public class RetryStep extends AbstractExecutionStep {
         // rolled back - is more work the operator asked us not to do; and returning the empty result set
         // `ELSE ... AND CONTINUE` asks for would leave the caller unable to tell a block that legitimately
         // produced nothing from one the deadline cut off, which is the silent failure issue #6322 named.
-        rollbackQuietly(ctx);
+        rollbackQuietly(ctx, callerLevels);
         if (commandDeadlineReached(ctx))
           throw ex;
         if (partiallyCommitted(txAtStart, commitCountAtStart, attempt, ex))
           throw ex;
 
-        final ResultSet finished = giveUpOrBackOff(ctx, nRecords, attempt, ex);
+        final ResultSet finished = giveUpOrBackOff(ctx, nRecords, attempt, attempt >= retries - 1, ex);
         if (finished != null)
           return finished;
-      } catch (final NeedRetryException | DuplicatedKeyException ex) {
-        // A write conflict clears on its own, so this is the retry the user asked for - unless the
-        // command's deadline has passed, in which case the remaining attempts cannot even start their
-        // work. The deadline, not the conflict, is what ended the block, and saying so is the whole
-        // point: the conflict alone would leave a COMMIT RETRY 10 that made one attempt unexplained.
-        rollbackQuietly(ctx);
-        // Neither as the retryable conflict it is, nor with it as the cause, which the error classification finds along the chain
-        // (#13251)
-        if (commandDeadlineReached(ctx))
-          throw new TimeoutException(
-              "COMMIT RETRY gave up after " + (attempt + 1) + " of " + retries + " attempts: the command exceeded the "
-                  + ctx.getCommandDeadlineDescription(),
-              partiallyCommitted(txAtStart, commitCountAtStart, attempt, ex) ? TransactionContext.notReplayable(ex, "COMMIT RETRY block") : ex);
-        if (partiallyCommitted(txAtStart, commitCountAtStart, attempt, ex))
-          throw TransactionContext.notReplayable(ex, "COMMIT RETRY block");
+      } catch (final NeedRetryException ex) {
+        endConflictedAttempt(ctx, attempt, txAtStart, commitCountAtStart, callerLevels, ex);
         // A refusal this node repeats until something outside it changes (a follower naming the leader) is not a conflict
         // that clears on its own: every remaining attempt would fail the same way, and an ELSE body would run on a block
-        // that never had a chance (issue #9995). A duplicated key gets one retry, for a commit that raced the attempt (an
-        // UPSERT that lost to a concurrent insert becomes an update), as in every other retry loop (#4959, #10759)
+        // that never had a chance (issue #9995)
         if (!retryPolicy.mayRetry(ex))
           throw ex;
 
-        final ResultSet finished = giveUpOrBackOff(ctx, nRecords, attempt, ex);
+        final ResultSet finished = giveUpOrBackOff(ctx, nRecords, attempt, attempt >= retries - 1, ex);
+        if (finished != null)
+          return finished;
+      } catch (final DuplicatedKeyException ex) {
+        endConflictedAttempt(ctx, attempt, txAtStart, commitCountAtStart, callerLevels, ex);
+        // A duplicated key gets one retry, for a commit that raced the attempt (an UPSERT that lost to a concurrent insert becomes
+        // an update), as in every other retry loop (#4959, #10759). The retry the policy refuses leaves the block out of attempts,
+        // whatever n says: the ELSE body runs, as it does with RETRY 1 (#14549). Not a refusal like the one above, which the block
+        // never had a chance at: the block ran and the key is taken
+        final boolean mayRetry = retryPolicy.mayRetry(ex);
+        final ResultSet finished = giveUpOrBackOff(ctx, nRecords, attempt, !mayRetry || attempt >= retries - 1, ex);
         if (finished != null)
           return finished;
       }
@@ -166,15 +165,45 @@ public class RetryStep extends AbstractExecutionStep {
   }
 
   /**
+   * Takes back an attempt that failed with a conflict, and ends the block when the conflict is not the one to retry.
+   * <p>
+   * A write conflict clears on its own, so retrying is what the user asked for - unless the command's deadline has passed, in
+   * which case the remaining attempts cannot even start their work. The deadline, not the conflict, is what ended the block, and
+   * saying so is the whole point: the conflict alone would leave a COMMIT RETRY 10 that made one attempt unexplained. Neither as
+   * the retryable conflict it is, nor with it as the cause, which the error classification finds along the chain (#13251).
+   * <p>
+   * The attempt that already published part of its work is not retried either, see {@link #partiallyCommitted}.
+   *
+   * @throws TimeoutException when the command's deadline has passed
+   */
+  private void endConflictedAttempt(final CommandContext ctx, final int attempt, final TransactionContext txAtStart,
+      final long commitCountAtStart, final int callerLevels, final ArcadeDBException ex) {
+    rollbackQuietly(ctx, callerLevels);
+    if (commandDeadlineReached(ctx))
+      throw new TimeoutException(
+          "COMMIT RETRY gave up after " + (attempt + 1) + " of " + retries + " attempts: the command exceeded the "
+              + ctx.getCommandDeadlineDescription(),
+          partiallyCommitted(txAtStart, commitCountAtStart, attempt, ex) ?
+              TransactionContext.notReplayable(ex, "COMMIT RETRY block", txAtStart, commitCountAtStart) :
+              ex);
+    if (partiallyCommitted(txAtStart, commitCountAtStart, attempt, ex))
+      throw TransactionContext.notReplayable(ex, "COMMIT RETRY block", txAtStart, commitCountAtStart);
+  }
+
+  /**
    * Ends the attempt that just failed: either the block is out of attempts - in which case the {@code ELSE}
    * body runs and {@code ELSE FAIL} decides between raising {@code ex} and answering an empty result set - or
    * the backoff interval is slept and the loop goes round again.
    *
+   * @param attempt       zero-based index of the attempt that just failed
+   * @param outOfAttempts whether the block gives up: {@code n} attempts were made, or the retry policy refuses another one for
+   *                      {@code ex} (a duplicated key is retried once, whatever {@code n} says)
+   *
    * @return the result set the block finished with, or {@code null} when another attempt is due
    */
-  private ResultSet giveUpOrBackOff(final CommandContext ctx, final int nRecords, final int attempt,
+  private ResultSet giveUpOrBackOff(final CommandContext ctx, final int nRecords, final int attempt, final boolean outOfAttempts,
       final ArcadeDBException ex) {
-    if (attempt >= retries - 1) {
+    if (outOfAttempts) {
       if (elseBody != null && !elseBody.isEmpty()) {
         final ScriptExecutionPlan plan = initPlan(elseBody, ctx);
         final ExecutionStepInternal result = plan.executeFull();
@@ -222,13 +251,34 @@ public class RetryStep extends AbstractExecutionStep {
     return true;
   }
 
-  /** Discards the failed attempt's transaction. A rollback that itself fails changes nothing the caller can act on. */
-  private static void rollbackQuietly(final CommandContext ctx) {
+  /**
+   * Discards the failed attempt's transaction: the levels above the {@code callerLevels} the caller had open when the attempt began.
+   * A rollback that itself fails changes nothing the caller can act on.
+   * <p>
+   * Not one rollback unconditionally. A COMMIT that fails ends the block's own transaction and pops it (see
+   * {@code LocalDatabase.commit()}), so when the script runs under a caller's transaction the one left on top is the caller's: the
+   * unconditional rollback discarded the work the caller did before the block, and the {@code ELSE} body and the rest of the script
+   * ran without a transaction (issue #14549). The levels the attempt opened and left open (a failure before its COMMIT) are all
+   * taken back, as {@code LocalDatabase.transaction()} does (#10135).
+   */
+  private static void rollbackQuietly(final CommandContext ctx, final int callerLevels) {
     try {
-      ctx.getDatabase().rollback();
+      final DatabaseInternal database = ctx.getDatabase();
+      int levels;
+      while ((levels = activeTransactionLevels(database)) > callerLevels) {
+        database.rollback();
+        // No progress: stop instead of spinning on a transaction that cannot be rolled back
+        if (activeTransactionLevels(database) >= levels)
+          break;
+      }
     } catch (Exception e) {
       // IGNORE IT
     }
+  }
+
+  /** The nesting depth of the active transaction on this thread, 0 without one. */
+  private static int activeTransactionLevels(final DatabaseInternal database) {
+    return database.isTransactionActive() ? database.getNestedTransactions() : 0;
   }
 
   /**

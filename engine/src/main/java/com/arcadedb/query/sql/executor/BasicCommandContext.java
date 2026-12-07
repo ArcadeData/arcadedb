@@ -60,6 +60,8 @@ public class BasicCommandContext implements CommandContext {
    * every record they hold (issue #12565). False, the safe answer, unless the command's planner sets it.
    */
   protected          boolean              currentRecordsOnly      = false;
+  /** Whether the statement runs for a query, which only reads. See {@link #isReadOnly()}. */
+  protected          boolean              readOnly                = false;
   /**
    * {@link Long#MIN_VALUE} means "not resolved yet" for the two fields below.
    * <p>
@@ -312,9 +314,13 @@ public class BasicCommandContext implements CommandContext {
   @Override
   public long getCommandTimeout() {
     if (commandTimeout == UNRESOLVED) {
-      if (parent != null)
-        commandTimeout = parent.getCommandTimeout();
-      else
+      if (parent != null) {
+        final long inherited = parent.getCommandTimeout();
+        // The contexts above know no database, so they could not read the setting: this one can
+        commandTimeout = inherited <= 0 && readsBudgetFromItsOwnDatabase() ?
+            CommandTimeoutOverride.effectiveTimeout(database, forwardedTimeout) :
+            inherited;
+      } else
         // The budget a peer forwarded this request with takes the place of this node's own setting, so the node that
         // forwarded it and this one enforce the same number (issue #8313).
         commandTimeout = CommandTimeoutOverride.effectiveTimeout(getDatabase(), forwardedTimeout);
@@ -327,7 +333,17 @@ public class BasicCommandContext implements CommandContext {
     if (commandDeadline == UNRESOLVED) {
       if (parent != null) {
         commandDeadlinePartial = parent.isCommandDeadlinePartial();
-        commandDeadline = parent.getCommandDeadline();
+        final long inherited = parent.getCommandDeadline();
+        if (inherited == Long.MAX_VALUE && readsBudgetFromItsOwnDatabase()) {
+          // The contexts above know no database, so nothing they hold is a bound: this context starts the clock
+          final long timeout = getCommandTimeout();
+          if (timeout > 0) {
+            commandDeadlineDescription = GlobalConfiguration.COMMAND_TIMEOUT.getKey() + " of " + timeout + "ms";
+            commandDeadline = System.currentTimeMillis() + timeout;
+          } else
+            commandDeadline = Long.MAX_VALUE;
+        } else
+          commandDeadline = inherited;
       } else {
         final long timeout = getCommandTimeout();
         // The clock is read here and never again: everything downstream compares against this one instant, so
@@ -336,6 +352,16 @@ public class BasicCommandContext implements CommandContext {
       }
     }
     return commandDeadline;
+  }
+
+  /**
+   * Whether this context knows a database that the contexts above it do not: a statement run under a root context that was
+   * never given one. Such a root resolves every setting against no database, which reads as "no bound" for the command
+   * timeout, so a context in that position resolves the budgets itself instead of inheriting them. A context that has a
+   * database above it inherits as always, so the command still has one clock, started at its root.
+   */
+  private boolean readsBudgetFromItsOwnDatabase() {
+    return database != null && parent != null && parent.getDatabase() == null;
   }
 
   @Override
@@ -371,7 +397,7 @@ public class BasicCommandContext implements CommandContext {
   @Override
   public long getRegexDeadline() {
     if (regexDeadline == UNRESOLVED) {
-      if (parent != null)
+      if (parent != null && !readsBudgetFromItsOwnDatabase())
         regexDeadline = parent.getRegexDeadline();
       else
         // Same lazy check-then-set on a volatile as the two resolvers above, and tolerated for the same reason.
@@ -644,6 +670,17 @@ public class BasicCommandContext implements CommandContext {
   }
 
   @Override
+  public boolean isReadOnly() {
+    return readOnly || (parent != null && parent.isReadOnly());
+  }
+
+  /** Marks the statement that runs in this context as one of a query. A context nested in this one is marked by it. */
+  public BasicCommandContext setReadOnly(final boolean readOnly) {
+    this.readOnly = readOnly;
+    return this;
+  }
+
+  @Override
   public CommandContext copy() {
     return copyInto(new BasicCommandContext());
   }
@@ -664,6 +701,7 @@ public class BasicCommandContext implements CommandContext {
     copy.child = child;
     copy.profiling = profiling;
     copy.currentRecordsOnly = currentRecordsOnly;
+    copy.readOnly = readOnly;
     // The deadline is the command's, not the context's: a parallel bucket-scan worker that gets its own copy
     // must share the budget rather than restart it. Resolved here rather than copied as-is, because copying an
     // unresolved deadline is the same thing as not copying one - every worker would then read the clock for

@@ -97,28 +97,30 @@
         <maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
         <maven-source-plugin.version>3.4.0</maven-source-plugin.version>
         <maven-gpg-plugin.version>3.2.8</maven-gpg-plugin.version>
-        <maven-versions-plugin.version>2.25.2</maven-versions-plugin.version>
+        <maven-versions-plugin.version>2.25.3</maven-versions-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
         <maven-shade-plugin.version>3.6.2</maven-shade-plugin.version>
         <maven-install-plugin.version>3.2.0</maven-install-plugin.version>
         <maven-clean-plugin.version>3.5.0</maven-clean-plugin.version>
         <maven-dependency-plugin.version>3.11.0</maven-dependency-plugin.version>
         <maven-central-publishing-plugin.version>0.12.0</maven-central-publishing-plugin.version>
+        <cyclonedx-maven-plugin.version>2.9.3</cyclonedx-maven-plugin.version>
+        <exec-maven-plugin.version>3.8.0</exec-maven-plugin.version>
         <license-maven-plugin.version>5.1.2</license-maven-plugin.version>
         <maven-install-plugin.version>3.2.0</maven-install-plugin.version>
         <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
 
         <testcontainers.version>2.0.5</testcontainers.version>
-        <logback-classic.version>1.6.7</logback-classic.version>
-        <micrometer.version>1.17.2</micrometer.version>
-        <micrometer-tracing.version>1.7.2</micrometer-tracing.version>
+        <logback-classic.version>1.6.8</logback-classic.version>
+        <micrometer.version>1.18.0</micrometer.version>
+        <micrometer-tracing.version>1.8.0</micrometer-tracing.version>
         <opentelemetry.version>1.68.0</opentelemetry.version>
-        <postgres.version>42.7.14</postgres.version>
+        <postgres.version>42.7.15</postgres.version>
         <jackson.version>2.23.0</jackson.version>
 
         <assertj-core.version>3.27.7</assertj-core.version>
         <junit.jupiter.version>6.1.3</junit.jupiter.version>
-        <awaitility.version>4.3.0</awaitility.version>
+        <awaitility.version>4.4.0</awaitility.version>
         <json-path.version>3.0.0</json-path.version>
         <slf4j.version>2.0.20</slf4j.version>
         <!-- PostBatchHandler depends on two behaviours of this version that are not part of any published contract:
@@ -130,10 +132,14 @@
              #8081). A bump that renames them degrades the reset to CANCEL and fails
              HttpBodySizeLimitTest#http2BodyWithoutContentLengthOverLimitIsRefused. -->
         <undertow-core.version>2.4.4.Final</undertow-core.version>
-        <jboss-threads.version>3.11.1</jboss-threads.version>
-        <mockito-core.version>5.24.0</mockito-core.version>
-        <neo4j-driver.version>6.3.0</neo4j-driver.version>
-        <byte-buddy.version>1.17.7</byte-buddy.version>
+        <jboss-threads.version>3.12.0</jboss-threads.version>
+        <mockito-core.version>5.25.0</mockito-core.version>
+        <neo4j-driver.version>6.4.0</neo4j-driver.version>
+        <!-- The byte-buddy-agent the surefire/failsafe argLine loads as -javaagent by its path in the local repository. It must
+             be the version mockito-core depends on: nothing else downloads the jar, so a mockito bump that moves to a newer
+             byte-buddy leaves the path pointing at a jar that is not there and every test JVM dies at startup ("Error opening
+             zip file or JAR manifest missing"). mockito-core 5.25.0 depends on 1.18.17. -->
+        <byte-buddy.version>1.18.17</byte-buddy.version>
         <!-- ArcadeGremlin.parse() instanceof-checks TinkerPop's AddVertexStepContract/AddEdgeStepContract/
              AddPropertyStepContract interfaces (not the concrete step classes) to classify OperationType,
              because 3.8.1's gremlin-lang parser hands it GValue placeholder steps that only these contract
@@ -143,10 +149,10 @@
              PR #5903 and
              gremlin/src/test/java/com/arcadedb/gremlin/ArcadeGremlinAnalyzeTest.java. See also gremlin/pom.xml's
              own comment on the paired antlr version (issue #5535). -->
-        <gremlin.version>3.8.2</gremlin.version>
+        <gremlin.version>3.8.3</gremlin.version>
 
 
-        <protobuf-maven-plugin.version>5.1.12</protobuf-maven-plugin.version>
+        <protobuf-maven-plugin.version>5.1.13</protobuf-maven-plugin.version>
         <grpc.version>1.84.0</grpc.version>
         <protoc.version>4.33.0</protoc.version>
         <protobuf-java.version>4.36.2</protobuf-java.version>
@@ -531,7 +537,7 @@
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>license-maven-plugin</artifactId>
-                <version>2.9.0</version>
+                <version>2.10.0</version>
                 <configuration>
                     <licenseMerges>
                         <!-- Group similar licenses to avoid duplicates in the human-facing report -->
@@ -830,6 +836,34 @@
                                 <id>attach-javadocs</id>
                                 <goals>
                                     <goal>jar</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <!-- Per-module CycloneDX SBOM, attached with classifier "cyclonedx" so it is GPG-signed and
+                             bundled by central-publishing like any other artifact. Without it, consumers of a
+                             published module cannot see its transitive dependencies without resolving them again. -->
+                        <groupId>org.cyclonedx</groupId>
+                        <artifactId>cyclonedx-maven-plugin</artifactId>
+                        <version>${cyclonedx-maven-plugin.version}</version>
+                        <configuration>
+                            <projectType>library</projectType>
+                            <schemaVersion>1.6</schemaVersion>
+                            <outputFormat>all</outputFormat>
+                            <includeTestScope>false</includeTestScope>
+                            <includeProvidedScope>false</includeProvidedScope>
+                            <includeSystemScope>false</includeSystemScope>
+                            <includeLicenseText>false</includeLicenseText>
+                            <skipNotDeployed>false</skipNotDeployed>
+                            <outputName>${project.build.finalName}-cyclonedx</outputName>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>make-sbom</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>makeBom</goal>
                                 </goals>
                             </execution>
                         </executions>

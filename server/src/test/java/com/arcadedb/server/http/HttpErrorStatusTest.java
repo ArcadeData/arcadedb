@@ -18,17 +18,40 @@
  */
 package com.arcadedb.server.http;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.DeletedEntityException;
+import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.util.Base64;
-import java.util.List;
+import com.arcadedb.server.ServerControlPlane;
+import com.arcadedb.server.StaticBaseServerTest;
+import com.arcadedb.utility.FileUtils;
+import org.assertj.core.api.AbstractStringAssert;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -347,6 +370,654 @@ class HttpErrorStatusTest {
         return new JSONObject(body);
       } finally {
         connection.disconnect();
+      }
+    }
+  }
+
+  // Regression: #12795 eight caller mistakes answered 500
+  /**
+   * Issue #12795 over HTTP, the surface the fuzzer found it on: statement shapes that are the caller's mistake, or forms the
+   * engine refuses on purpose, answered 500. Each now answers 400 with the exception that names the kind of mistake, and
+   * {@code FROM []}, the empty target the grammar accepts, answers 200 with no rows.
+   */
+  @Nested
+  class CallerMistakes extends BaseGraphServerTest {
+
+    @Test
+    void callerMistakesAreClientErrors() throws Exception {
+      testEachServer(serverIndex -> {
+        executeCommand(serverIndex, "sql", "CREATE VERTEX TYPE P12795");
+        executeCommand(serverIndex, "sql", "CREATE PROPERTY P12795.name STRING");
+        executeCommand(serverIndex, "sql", "CREATE INDEX ON P12795 (name) FULL_TEXT");
+        executeCommand(serverIndex, "sql", "INSERT INTO P12795 SET id = 1, name = 'a b', tags = ['a'], n = 1");
+
+        expect(serverIndex, "sql", "UPDATE P12795 ADD tags = 'x' WHERE id = 1", null, CommandSemanticException.class)
+            .contains("SET tags = tags || 'x'");
+        expect(serverIndex, "sql", "SELECT FROM P12795 WHERE distinct(n) = 1", null, CommandSemanticException.class);
+        expect(serverIndex, "sql", "SELECT FROM :p", new JSONObject().put("p", 1), TypeMismatchException.class);
+        expect(serverIndex, "sql", "INSERT INTO P12795 CONTENT :p", new JSONObject().put("p", 1), TypeMismatchException.class)
+            .contains("INSERT");
+        expect(serverIndex, "sql", "SELECT expand(@this) FROM P12795", null, TypeMismatchException.class).doesNotContain("a b");
+        expect(serverIndex, "sql", "SELECT FROM P12795 WHERE SEARCH_INDEX(@type, 'a') = true", null, SchemaException.class);
+        expect(serverIndex, "opencypher", "LOAD CSV FROM null AS row RETURN row", null, InvalidArgumentException.class);
+
+        final JSONObject empty = post(serverIndex, "sql", "SELECT FROM []", null, 200);
+        assertThat(empty.getJSONArray("result").length()).isZero();
+      });
+    }
+
+    /** Asserts a 400 carrying the exception, and returns an assertion on its detail. */
+    private AbstractStringAssert<?> expect(final int serverIndex, final String language, final String command,
+        final JSONObject params, final Class<? extends Throwable> exception) throws Exception {
+      final JSONObject error = post(serverIndex, language, command, params, 400);
+      assertThat(error.getString("exception")).as(command).isEqualTo(exception.getName());
+      return assertThat(error.getString("detail")).as(command);
+    }
+
+    /** Posts a statement to the command endpoint, asserts the HTTP status, and returns the parsed body. */
+    private JSONObject post(final int serverIndex, final String language, final String command, final JSONObject params,
+        final int expectedStatus) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URL(getServerHttpUrl(serverIndex, "/api/v1/command/graph"))
+          .openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+
+      final JSONObject payload = new JSONObject();
+      payload.put("language", language);
+      payload.put("command", command);
+      if (params != null)
+        payload.put("params", params);
+      formatPayload(connection, payload);
+      connection.connect();
+
+      try {
+        final int status = connection.getResponseCode();
+        final String body = status < 400 ? readResponse(connection) : readError(connection);
+        assertThat(status).as("HTTP status for `%s`; body: %s", command, body).isEqualTo(expectedStatus);
+        return new JSONObject(body);
+      } finally {
+        connection.disconnect();
+      }
+    }
+  }
+
+  // Regression: #11974
+  // Three openCypher user errors answered HTTP 500 (a {@code CommandExecutionException} no arm classified). They
+  // are the caller's: a DELETE of a node that still has relationships is 409, a use of a node the statement deleted is 404, and a
+  // {@code LOAD CSV} URL that cannot be opened is 400.
+  @Nested
+  class CypherUserErrors extends BaseGraphServerTest {
+    @BeforeEach
+    void createGraph() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.transaction(() -> database.command("opencypher", "CREATE (:Issue11974A {x: 1})-[:Issue11974R]->(:Issue11974B), (:Issue11974C {x: 1})"));
+    }
+
+    @Test
+    void deletingANodeThatStillHasRelationshipsIs409() throws Exception {
+      assertAnswer("MATCH (n:Issue11974A) DELETE n", 409, ObjectInUseException.class, "DeleteConnectedNode");
+    }
+
+    @Test
+    void usingANodeDeletedEarlierInTheStatementIs404() throws Exception {
+      assertAnswer("MATCH (n:Issue11974C) DELETE n RETURN n.x AS x", 404, DeletedEntityException.class, "DeletedEntityAccess");
+      assertAnswer("MATCH (n:Issue11974C) DELETE n CREATE (n)-[:Issue11974R]->(:Issue11974B)", 404, DeletedEntityException.class,
+          "DeletedEntityAccess");
+      assertThat(getServerDatabase(0, getDatabaseName()).countType("Issue11974C", false)).isEqualTo(1);
+    }
+
+    @Test
+    void aLoadCsvFileThatDoesNotExistIs400() throws Exception {
+      assertAnswer("LOAD CSV FROM 'file:///Issue11974-no-such-file.csv' AS l RETURN l", 400, ExternalResourceException.class,
+          "Error opening CSV file");
+    }
+
+    private void assertAnswer(final String statement, final int status, final Class<? extends Throwable> exception, final String detail)
+        throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URI(
+          getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, "opencypher", statement, null, Map.of());
+      connection.connect();
+      try {
+        assertThat(connection.getResponseCode()).as(statement).isEqualTo(status);
+        final String body;
+        try (final InputStream in = connection.getErrorStream()) {
+          body = FileUtils.readStreamAsString(in, "UTF-8");
+        }
+        final JSONObject answer = new JSONObject(body);
+        assertThat(answer.getString("exception", "")).as(statement).isEqualTo(exception.getName());
+        assertThat(answer.getString("detail", "")).as(statement).contains(detail);
+      } finally {
+        connection.disconnect();
+      }
+    }
+  }
+
+  // Regression: #12904
+  // Four caller mistakes answered HTTP 500 - a polyglot statement sent to {@code /query}, {@code connect} /
+  // {@code disconnect cluster} on a server without HA, a function returning no record used as a FROM target, and a write on a
+  // type whose trigger body did not parse, which CREATE TRIGGER had accepted. Each is the caller's, so each answers 400, and the
+  // trigger is refused where it is created rather than on every later write.
+  @Nested
+  class ServerCommandAndTriggerMistakes extends BaseGraphServerTest {
+    @BeforeEach
+    void createType() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      if (!database.getSchema().existsType("Issue12904P"))
+        database.command("sql", "CREATE DOCUMENT TYPE Issue12904P");
+      if (!database.getSchema().existsType("Issue12904Log"))
+        database.command("sql", "CREATE DOCUMENT TYPE Issue12904Log");
+    }
+
+    @Test
+    void aPolyglotStatementSentToQueryIs400() throws Exception {
+      final JSONObject answer = post("/api/v1/query/" + getDatabaseName(),
+          new JSONObject().put("language", "js").put("command", "1 + 1"), 400);
+      assertThat(answer.getString("exception", "")).isEqualTo(QueryNotIdempotentException.class.getName());
+      assertThat(answer.getString("detail", "")).contains("Use command instead");
+    }
+
+    @Test
+    void clusterCommandsWithoutHAAre400() throws Exception {
+      for (final String command : new String[] { "disconnect cluster", "connect cluster x" }) {
+        final JSONObject answer = post("/api/v1/server", new JSONObject().put("command", command), 400);
+        assertThat(answer.getString("exception", "")).as(command)
+            .isEqualTo(ServerControlPlane.OperationNotAvailableException.class.getName());
+        assertThat(answer.getString("detail", "")).as(command).contains("High Availability");
+      }
+    }
+
+    @Test
+    void aFunctionReturningNoRecordUsedAsTargetIs400() throws Exception {
+      final JSONObject answer = post("/api/v1/query/" + getDatabaseName(),
+          new JSONObject().put("language", "sql").put("command", "SELECT FROM date('2024-01-01', 'yyyy-MM-dd')"), 400);
+      assertThat(answer.getString("exception", "")).isEqualTo(CommandSemanticException.class.getName());
+      assertThat(answer.getString("detail", "")).contains("did not return a record or RID");
+    }
+
+    @Test
+    void createTriggerWithAnSqlBodyThatDoesNotParseIs400AndWritesKeepWorking() throws Exception {
+      final JSONObject answer = command(
+          "CREATE TRIGGER issue12904bad BEFORE CREATE ON TYPE Issue12904P EXECUTE SQL 'THIS IS NOT SQL'", 400);
+      assertThat(answer.getString("exception", "")).isEqualTo(CommandSQLParsingException.class.getName());
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsTrigger("issue12904bad")).isFalse();
+
+      command("INSERT INTO Issue12904P SET k = 1", 200);
+    }
+
+    @Test
+    void createTriggerWithAJavaScriptBodyThatDoesNotParseIs400AndWritesKeepWorking() throws Exception {
+      final JSONObject answer = command(
+          "CREATE TRIGGER issue12904badjs BEFORE CREATE ON TYPE Issue12904P EXECUTE JAVASCRIPT 'var = ;'", 400);
+      assertThat(answer.getString("exception", "")).isEqualTo(CommandParsingException.class.getName());
+      assertThat(answer.getString("detail", "")).contains("issue12904badjs");
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsTrigger("issue12904badjs")).isFalse();
+
+      command("INSERT INTO Issue12904P SET k = 3", 200);
+    }
+
+    @Test
+    void createTriggerWithAnSqlBodyThatParsesIsStillAccepted() throws Exception {
+      command("CREATE TRIGGER issue12904ok AFTER CREATE ON TYPE Issue12904P EXECUTE SQL \"INSERT INTO Issue12904Log SET what = 'x'\"",
+          200);
+      try {
+        command("INSERT INTO Issue12904P SET k = 2", 200);
+        assertThat(getServerDatabase(0, getDatabaseName()).countType("Issue12904Log", false)).isEqualTo(1);
+      } finally {
+        command("DROP TRIGGER issue12904ok", 200);
+      }
+    }
+
+    private JSONObject command(final String sql, final int status) throws Exception {
+      return post("/api/v1/command/" + getDatabaseName(), new JSONObject().put("language", "sql").put("command", sql), status);
+    }
+
+    private JSONObject post(final String path, final JSONObject payload, final int status) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl(0, path)).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, payload);
+      connection.connect();
+      try {
+        final int code = connection.getResponseCode();
+        final String body;
+        try (final InputStream in = code >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
+          body = FileUtils.readStreamAsString(in, "UTF-8");
+        }
+        assertThat(code).as(path + " " + payload + " -> " + body).isEqualTo(status);
+        return new JSONObject(body);
+      } finally {
+        connection.disconnect();
+      }
+    }
+  }
+
+  // Regression: #12425
+  // The graph statements answered HTTP 500 for a mistake of the caller, and one of them leaked a raw
+  // {@code java.lang.ClassCastException}. The HTTP API reference reserves 500 for a failure of the server itself and lists 400
+  // for a statement the server refuses to run. Nothing is written by any of them.
+  @Nested
+  class GraphStatementMistakes extends BaseGraphServerTest {
+    @Test
+    void anEndpointThatIsADocumentIsRefusedWithAMessageAndNothingIsWritten() throws Exception {
+      final String documentRid = createFixtures();
+
+      final Response response = command("sql", "CREATE EDGE Link12425 FROM " + documentRid + " TO " + vertexRid);
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).as("the answer names the cause").contains("Invalid vertex for edge creation");
+      assertThat(response.body).as("the answer names the record").contains(documentRid);
+      assertThat(response.body).as("no Java class name reaches the client").doesNotContain("java.lang.ClassCastException");
+      assertThat(edgeCount()).as("nothing is written").isZero();
+    }
+
+    @Test
+    void anEndpointThatIsADocumentRidGivenAsAStringIsRefusedNotAnsweredAsMissing() throws Exception {
+      final String documentRid = createFixtures();
+
+      final Response response = command("sql", "CREATE EDGE Link12425 FROM :from TO :to",
+          new JSONObject().put("from", documentRid).put("to", vertexRid));
+
+      assertThat(response.status).as("the record exists, so 404 would be a wrong answer: " + response.body).isEqualTo(400);
+      assertThat(response.body).contains("Invalid vertex for edge creation");
+      assertThat(response.body).contains(documentRid);
+      assertThat(edgeCount()).as("nothing is written").isZero();
+    }
+
+    @Test
+    void aQueryThatReturnsADocumentAsAnEndpointIsRefusedWithAMessageAndNothingIsWritten() throws Exception {
+      createFixtures();
+
+      final Response from = command("sql", "CREATE EDGE Link12425 FROM (SELECT FROM Doc12425) TO (SELECT FROM V12425)");
+      assertThat(from.status).as(from.body).isEqualTo(400);
+      assertThat(from.body).contains("Invalid vertex for edge creation");
+
+      final Response to = command("sql", "CREATE EDGE Link12425 FROM (SELECT FROM V12425) TO (SELECT FROM Doc12425)");
+      assertThat(to.status).as(to.body).isEqualTo(400);
+      assertThat(to.body).contains("Invalid vertex for edge creation");
+
+      assertThat(edgeCount()).as("nothing is written").isZero();
+    }
+
+    @Test
+    void aRidThatIsNotARidIsRefusedWithAMessage() throws Exception {
+      createFixtures();
+
+      final Response response = command("sql", "MATCH {rid: 'garbage', as: p} RETURN p");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).contains("Cannot convert to RID: garbage");
+    }
+
+    @Test
+    void aBareRidOrderByOnTheRowsOfAMatchIsRefusedWithAMessage() throws Exception {
+      createFixtures();
+
+      final Response response = command("sql", "MATCH {type: V12425, as: p} RETURN p.k AS k ORDER BY @rid");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).contains("ORDER BY @rid has no meaning on the rows of this MATCH");
+    }
+
+    @Test
+    void aValidEdgeBetweenTwoVerticesIsStillCreated() throws Exception {
+      createFixtures();
+
+      final Response response = command("sql", "CREATE EDGE Link12425 FROM " + vertexRid + " TO " + vertexRid);
+
+      assertThat(response.status).as(response.body).isEqualTo(200);
+      assertThat(edgeCount()).isEqualTo(1L);
+    }
+
+    private String vertexRid;
+
+    /** Creates the types and one record of each kind; answers the RID of the document and keeps the RID of the vertex. */
+    private String createFixtures() throws Exception {
+      for (final String sql : new String[] { "CREATE VERTEX TYPE V12425", "CREATE PROPERTY V12425.k STRING",
+          "CREATE EDGE TYPE Link12425", "CREATE DOCUMENT TYPE Doc12425" })
+        assertThat(command("sql", sql).status).as(sql).isEqualTo(200);
+
+      vertexRid = ridOf(command("sql", "INSERT INTO V12425 SET k = 'a'"));
+      return ridOf(command("sql", "INSERT INTO Doc12425 SET k = 'd'"));
+    }
+
+    private static String ridOf(final Response response) {
+      assertThat(response.status).as(response.body).isEqualTo(200);
+      return new JSONObject(response.body).getJSONArray("result").getJSONObject(0).getString("@rid");
+    }
+
+    private long edgeCount() throws Exception {
+      final Response response = command("sql", "SELECT count(@rid) AS n FROM Link12425");
+      assertThat(response.status).as(response.body).isEqualTo(200);
+      return new JSONObject(response.body).getJSONArray("result").getJSONObject(0).getLong("n");
+    }
+
+    private Response command(final String language, final String command) throws Exception {
+      return command(language, command, null);
+    }
+
+    private Response command(final String language, final String command, final JSONObject params) throws Exception {
+      final HttpURLConnection connection =
+          (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Content-Type", "application/json");
+      final String credentials =
+          Base64.getEncoder().encodeToString(("root:" + StaticBaseServerTest.DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8));
+      connection.setRequestProperty("Authorization", "Basic " + credentials);
+      connection.setDoOutput(true);
+      final JSONObject request = new JSONObject().put("language", language).put("command", command);
+      if (params != null)
+        request.put("params", params);
+      final byte[] payload = request.toString().getBytes(StandardCharsets.UTF_8);
+      try (final OutputStream out = connection.getOutputStream()) {
+        out.write(payload);
+      }
+      try {
+        final int status = connection.getResponseCode();
+        final InputStream in = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        final String body = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        return new Response(status, body);
+      } finally {
+        connection.disconnect();
+      }
+    }
+
+    private record Response(int status, String body) {
+    }
+  }
+
+  // Regression: #12436
+  // DDL statements that fail on a caller's mistake answered HTTP 500 "Internal error", and one of them crashed with a
+  // raw {@code NullPointerException}. The HTTP API reference lists 400 for a statement the server refuses to run and reserves 500
+  // for a failure of the server itself. Every refusal here is a 400 with the message that names the problem, as the issue expects:
+  // a bad value in the statement, a bucket a type owns, and records or samples that break the constraint being declared, whether
+  // it is a missing MANDATORY/NOTNULL or a value over a MAX (which already answered 400).
+  @Nested
+  class DdlMistakes extends BaseGraphServerTest {
+    @Test
+    void aBucketNamedByIdDoesNotCrashTheStatement() throws Exception {
+      final Response unknown = command("CREATE DOCUMENT TYPE WithBuckets12436 BUCKET 999999");
+
+      assertThat(unknown.status).as(unknown.body).isEqualTo(400);
+      assertThat(unknown.body).as("no Java crash reaches the client").doesNotContain("NullPointerException");
+      assertThat(command("SELECT FROM schema:types WHERE name = 'WithBuckets12436'").body).as("the type is not created")
+          .contains("\"result\":[]");
+    }
+
+    @Test
+    void aBareWordAsAnAttributeValueIsRefusedWithAMessage() throws Exception {
+      setUpType();
+
+      final Response mandatory = command("CREATE PROPERTY T12436.bad STRING (mandatory maybe)");
+      assertThat(mandatory.status).as(mandatory.body).isEqualTo(400);
+      assertThat(mandatory.body).contains("field reference");
+
+      final Response regexp = command("CREATE PROPERTY T12436.bad2 STRING (regexp abc)");
+      assertThat(regexp.status).as(regexp.body).isEqualTo(400);
+      assertThat(regexp.body).contains("field reference");
+    }
+
+    @Test
+    void aBoundThatCannotBeReadIsRefusedWithAMessage() throws Exception {
+      setUpType();
+
+      final Response response = command("ALTER PROPERTY T12436.x MIN 'abc'");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).contains("cannot be read as a number");
+    }
+
+    @Test
+    void aConstraintTheStoredRecordsBreakIsRefusedAndThePropertyIsNotCreated() throws Exception {
+      setUpType();
+
+      final Response response = command("CREATE PROPERTY T12436.m STRING (mandatory true)");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).as("the constraint is named for production mode").contains("Constraint violated (MANDATORY)");
+      assertThat(response.body).contains("violates it").contains("Fix or delete the non-conforming records first");
+      assertThat(command("SELECT FROM schema:types WHERE name = 'T12436'").body).as("the property is not created")
+          .doesNotContain("\"name\":\"m\"");
+    }
+
+    @Test
+    void aBucketATypeOwnsCannotBeDropped() throws Exception {
+      setUpType();
+
+      final Response response = command("DROP BUCKET T12436_0");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).contains("because used by type 'T12436'");
+      assertThat(command("SELECT count(@rid) AS n FROM T12436").body).as("the records are still there").contains("\"n\":1");
+    }
+
+    /** Control: a value constraint the stored records break (#12037) already answered 400 and is not changed by this fix. */
+    @Test
+    void aMaxTheStoredValuesBreakStillAnswers400() throws Exception {
+      setUpType();
+
+      final Response response = command("ALTER PROPERTY T12436.x MAX 0");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+    }
+
+    /** The same refusal on a TIMESERIES type: a value that breaks the bound is the caller's mistake (400). */
+    @Test
+    void aMaxTheStoredSamplesBreakIsAnswered400() throws Exception {
+      for (final String sql : new String[] { "CREATE TIMESERIES TYPE M12436 TIMESTAMP ts TAGS (h STRING) FIELDS (v LONG) SHARDS 1",
+          "INSERT INTO M12436 SET ts = 1000, h = 'a', v = 10" })
+        assertThat(command(sql).status).as(sql).isEqualTo(200);
+
+      final Response response = command("ALTER PROPERTY M12436.v MAX 5");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).contains("violates it");
+    }
+
+    /** A MANDATORY the stored samples lack is the same 400 as the value bound above, and as the one over document records. */
+    @Test
+    void aMandatoryTheStoredSamplesLackIsAnswered400() throws Exception {
+      for (final String sql : new String[] { "CREATE TIMESERIES TYPE S12436 TIMESTAMP ts TAGS (h STRING) FIELDS (v LONG) SHARDS 1",
+          "INSERT INTO S12436 SET ts = 1000, h = 'a'" })
+        assertThat(command(sql).status).as(sql).isEqualTo(200);
+
+      final Response response = command("ALTER PROPERTY S12436.v MANDATORY true");
+
+      assertThat(response.status).as(response.body).isEqualTo(400);
+      assertThat(response.body).contains("violates it").contains("Constraint violated (MANDATORY)");
+    }
+
+    @Test
+    void aValidPropertyIsStillCreated() throws Exception {
+      setUpType();
+
+      final Response response = command("CREATE PROPERTY T12436.ok STRING (mandatory false)");
+
+      assertThat(response.status).as(response.body).isEqualTo(200);
+    }
+
+    private void setUpType() throws Exception {
+      for (final String sql : new String[] { "CREATE DOCUMENT TYPE T12436", "CREATE PROPERTY T12436.x STRING",
+          "INSERT INTO T12436 SET x = 'a'" })
+        assertThat(command(sql).status).as(sql).isEqualTo(200);
+    }
+
+    private Response command(final String command) throws Exception {
+      final HttpURLConnection connection =
+          (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Content-Type", "application/json");
+      final String credentials =
+          Base64.getEncoder().encodeToString(("root:" + StaticBaseServerTest.DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8));
+      connection.setRequestProperty("Authorization", "Basic " + credentials);
+      connection.setDoOutput(true);
+      final byte[] payload = new JSONObject().put("language", "sql").put("command", command).toString().getBytes(StandardCharsets.UTF_8);
+      try (final OutputStream out = connection.getOutputStream()) {
+        out.write(payload);
+      }
+      try {
+        final int status = connection.getResponseCode();
+        final InputStream in = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        final String body = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        return new Response(status, body);
+      } finally {
+        connection.disconnect();
+      }
+    }
+
+    private record Response(int status, String body) {
+    }
+  }
+
+  // Regression: #12847
+  // Issue #12847, over the wire: a function or procedure argument the caller got wrong answers 400 naming it, never 500. The engine
+  // half is {@code CypherFunctionArgumentValidationTest.FunctionArgumentMistakes}; this pins the status
+  // {@code AbstractServerHttpHandler} answers each with.
+  @Nested
+  class FunctionArgumentMistakes extends BaseGraphServerTest {
+    // already fixed by #12744: kept as a guard for the shape the issue lists
+    @Test
+    void trimWithANullModeAnswersNull() throws Exception {
+      testEachServer(serverIndex -> {
+        final JSONObject json = execute(serverIndex, "RETURN trim(null, 'P', 'x') AS v", 200);
+        assertThat(json.getJSONArray("result").getJSONObject(0).isNull("v")).isTrue();
+      });
+    }
+
+    @Test
+    void argumentMistakesReturn400() throws Exception {
+      testEachServer(serverIndex -> {
+        createSchema(serverIndex);
+        assertAnswer(serverIndex, "MATCH (n:P12847 {id: 1}) CALL algo.randomWalk(n, 'x', 'K12847') YIELD * RETURN count(*)",
+            IllegalArgumentException.class, "algo.randomWalk(): steps must be a number, got String");
+        assertAnswer(serverIndex, "MATCH (n:P12847 {id: 1}) CALL algo.randomWalk(n, [[1]], [null]) YIELD * RETURN count(*)",
+            IllegalArgumentException.class, "algo.randomWalk(): steps must be a number");
+        assertAnswer(serverIndex, "MATCH (n:P12847 {id: 1}) CALL algo.randomWalk(n, null, 'K12847') YIELD * RETURN count(*)",
+            IllegalArgumentException.class, "algo.randomWalk(): steps cannot be null");
+        assertAnswer(serverIndex, "MATCH (n:P12847 {id: 1}) CALL path.expand(n, 'K12847>', '', 'x', 2) YIELD path RETURN count(*)",
+            IllegalArgumentException.class, "path.expand(): minDepth must be a number, got String");
+        assertAnswer(serverIndex, "RETURN facet.searchValues('P12847', 'name', 'a', 5) AS v", InvalidArgumentException.class,
+            "facet.searchValues: no COLUMNAR index on P12847.name");
+        assertAnswer(serverIndex, "CALL db.index.fulltext.queryRelationships('K12847[x]', null) YIELD * RETURN count(*)",
+            InvalidArgumentException.class, "db.index.fulltext.queryRelationships(): queryString cannot be null");
+        assertAnswer(serverIndex, "CALL db.index.fulltext.queryRelationships('P12847[id]', 'a') YIELD * RETURN count(*)",
+            InvalidArgumentException.class, "Index 'P12847[id]' is not a full-text index");
+        assertAnswer(serverIndex, "CALL fulltext.searchIndex('P12847[id]', 'alpha') YIELD * RETURN count(*)",
+            InvalidArgumentException.class, "Index 'P12847[id]' is not a full-text index");
+      });
+    }
+
+    private void createSchema(final int serverIndex) throws Exception {
+      for (final String statement : new String[] { "CREATE VERTEX TYPE P12847 IF NOT EXISTS",
+          "CREATE PROPERTY P12847.id IF NOT EXISTS INTEGER", "CREATE PROPERTY P12847.name IF NOT EXISTS STRING",
+          "CREATE INDEX IF NOT EXISTS ON P12847 (name) FULL_TEXT", "CREATE INDEX IF NOT EXISTS ON P12847 (id) UNIQUE",
+          "CREATE EDGE TYPE K12847 IF NOT EXISTS", "CREATE PROPERTY K12847.x IF NOT EXISTS STRING",
+          "CREATE INDEX IF NOT EXISTS ON K12847 (x) NOTUNIQUE", "DELETE FROM P12847",
+          "INSERT INTO P12847 SET id = 1, name = 'alpha'" }) {
+        final HttpURLConnection connection = post(serverIndex, "sql", statement);
+        try {
+          final int statusCode = connection.getResponseCode();
+          assertThat(statusCode).as("%s: %s", statement, statusCode < 400 ? "" : readError(connection)).isEqualTo(200);
+        } finally {
+          connection.disconnect();
+        }
+      }
+    }
+
+    private void assertAnswer(final int serverIndex, final String command, final Class<? extends Throwable> expectedException,
+        final String expectedDetail) throws Exception {
+      final JSONObject json = execute(serverIndex, command, 400);
+      assertThat(json.getString("exception")).as(command).isEqualTo(expectedException.getName());
+      assertThat(json.getString("detail")).as(command).contains(expectedDetail);
+    }
+
+    private JSONObject execute(final int serverIndex, final String command, final int expectedStatus) throws Exception {
+      final HttpURLConnection connection = post(serverIndex, "opencypher", command);
+      try {
+        final int statusCode = connection.getResponseCode();
+        final String response = statusCode < 400 ? readResponse(connection) : readError(connection);
+        assertThat(statusCode).as("%s: expected %d, got %d (body=%s)", command, expectedStatus, statusCode, response)
+            .isEqualTo(expectedStatus);
+        return new JSONObject(response);
+      } finally {
+        connection.disconnect();
+      }
+    }
+
+    private HttpURLConnection post(final int serverIndex, final String language, final String command) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URL(getServerHttpUrl(serverIndex, "/api/v1/command/graph"))
+          .openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      connection.setDoOutput(true);
+      final JSONObject payload = new JSONObject().put("language", language).put("command", command);
+      try (final PrintWriter pw = new PrintWriter(new OutputStreamWriter(connection.getOutputStream()))) {
+        pw.write(payload.toString());
+      }
+      return connection;
+    }
+  }
+
+  // Regression: #13240
+  // Issue #13240 over {@code /api/v1/command}: a SQL UPSERT or a Cypher MERGE whose key is null is refused with a client error
+  // (400), however many times it is sent, and stores nothing. The gRPC InsertStream upsert and the {@code /ws} insert session
+  // were aligned with this.
+  @Nested
+  class UpsertOnANullKey extends BaseGraphServerTest {
+    @Test
+    void anUpsertOrMergeOnANullKeyIsRefusedAndStoresNothing() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE VERTEX TYPE T13240");
+      database.command("sql", "CREATE PROPERTY T13240.k STRING");
+      database.command("sql", "CREATE INDEX ON T13240 (k) UNIQUE");
+      database.command("sql", "CREATE VERTEX TYPE C13240");
+      database.command("sql", "CREATE PROPERTY C13240.a INTEGER");
+      database.command("sql", "CREATE PROPERTY C13240.b INTEGER");
+      database.command("sql", "CREATE INDEX ON C13240 (a, b) UNIQUE");
+
+      final Map<String, Object> nullParam = new HashMap<>();
+      nullParam.put("p", null);
+
+      for (int i = 0; i < 2; i++) {
+        assertRefused("sql", "UPDATE T13240 SET x = 1 UPSERT WHERE k = null", Map.of(), "non-null equality");
+        assertRefused("sql", "UPDATE T13240 SET x = 1 UPSERT WHERE k = :p", nullParam, "non-null equality");
+        assertRefused("sql", "UPDATE C13240 SET x = 1 UPSERT WHERE a = 1 AND b = :p", nullParam, "non-null equality");
+        assertRefused("opencypher", "MERGE (n:T13240 {k: null}) SET n.x = 1", Map.of(), "MergeReadOwnWrites");
+        assertRefused("opencypher", "MERGE (n:T13240 {k: $p}) SET n.x = 1", nullParam, "MergeReadOwnWrites");
+        assertRefused("opencypher", "MERGE (n:C13240 {a: 1, b: $p})", nullParam, "MergeReadOwnWrites");
+      }
+
+      assertThat(count(database, "T13240")).isZero();
+      assertThat(count(database, "C13240")).isZero();
+    }
+
+    private void assertRefused(final String language, final String command, final Map<String, Object> params,
+        final String detail) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName()))
+          .toURL().openConnection();
+      try {
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Authorization",
+            "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+        formatPayload(connection, language, command, null, params);
+        final int status = connection.getResponseCode();
+        final String body = status < 400 ? readResponse(connection) : readError(connection);
+        assertThat(status).as("%s: %s -> %s", language, command, body).isEqualTo(400);
+        assertThat(new JSONObject(body).getString("detail", "")).as(command).contains(detail);
+      } finally {
+        connection.disconnect();
+      }
+    }
+
+    private static long count(final Database database, final String type) {
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS cnt FROM " + type)) {
+        return rs.next().<Number>getProperty("cnt").longValue();
       }
     }
   }

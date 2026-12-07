@@ -19,8 +19,8 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.GlobalConfiguration;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ExternalResourceException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.opencypher.LoadCSVRowContext;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -32,12 +32,15 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
 
 import java.io.BufferedReader;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -84,6 +87,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
       private Result currentInputRow = null;
       private String currentUrl = null;
       private int currentLineNumber = 0;
+      private final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+      private final int maxRecordLength = context.getDatabase().getConfiguration()
+          .getValueAsInteger(GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH);
 
       @Override
       public boolean hasNext() {
@@ -138,7 +144,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
           if (currentReader != null) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
             try {
-              final String line = readCSVLine(currentReader);
+              guard.check();
+              final String line = readRecord();
               if (line != null) {
                 currentLineNumber++;
                 if (context.isProfiling())
@@ -163,6 +170,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
             } catch (final IOException e) {
               closeReader();
               throw new ExternalResourceException("Error reading CSV file: " + currentUrl, e);
+            } catch (final RuntimeException e) {
+              // The command deadline and a termination end here too: release the source with the statement
+              closeReader();
+              throw e;
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - begin;
@@ -178,16 +189,19 @@ public class LoadCSVStep extends AbstractExecutionStep {
           currentInputRow = prevResults.next();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
+            guard.check();
             final Expression urlExpr = loadCSVClause.getUrlExpression();
             final Object urlValue = evaluator.evaluate(urlExpr, currentInputRow, context);
+            // the caller's value, not a server fault: a client error (HTTP 400, issue #12795)
             if (urlValue == null)
-              throw new CommandExecutionException("LOAD CSV URL expression evaluated to null");
+              throw new InvalidArgumentException(
+                  "LOAD CSV FROM needs a URL, and `" + InvalidArgumentException.quote(urlExpr.getText()) + "` evaluated to null");
             currentUrl = urlValue.toString();
             currentLineNumber = 0;
             currentReader = openReader(currentUrl, context);
 
             if (loadCSVClause.isWithHeaders()) {
-              final String headerLine = readCSVLine(currentReader);
+              final String headerLine = readRecord();
               if (headerLine != null) {
                 currentLineNumber++;
                 final List<String> headerFields = parseCSVLine(headerLine, loadCSVClause.getFieldTerminator());
@@ -200,6 +214,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
           } catch (final IOException e) {
             closeReader();
             throw new ExternalResourceException("Error opening CSV file: " + currentUrl, e);
+          } catch (final RuntimeException e) {
+            closeReader();
+            throw e;
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -211,6 +228,11 @@ public class LoadCSVStep extends AbstractExecutionStep {
       public void close() {
         closeReader();
         LoadCSVStep.this.close();
+      }
+
+      private String readRecord() throws IOException {
+        return readCSVLine(currentReader, loadCSVClause.getFieldTerminator(), maxRecordLength, guard, currentUrl,
+            currentLineNumber + 1);
       }
 
       private void closeReader() {
@@ -265,7 +287,36 @@ public class LoadCSVStep extends AbstractExecutionStep {
       filePath = url;
 
     filePath = resolveAndValidatePath(filePath, context);
-    return new FileInputStream(filePath);
+
+    // The same rule as IMPORT DATABASE (LocalSourceAccess): the directories listed in importAllowedLocalPaths confine every user,
+    // and with none listed a user that is not the server administrator has no local file. Checked on the path as it will be
+    // opened, and before anything is opened, so the answer does not depend on the file being there. The list is a server setting,
+    // so it is read from the configuration the command runs with (the server's own, for a command a server runs) and not from
+    // the database's: a database the server opens inherits none of the server's configuration, and ALTER DATABASE sets none
+    LocalSourceAccess.check("LOAD CSV", filePath,
+        context.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS),
+        LocalSourceAccess.currentUser(context.getDatabase()));
+    return checkingBeforeRead(new FileInputStream(filePath), WorkGuard.forCommandDeadline(context));
+  }
+
+  /** A local file is read on the calling thread: checking the guard before each read is what stops it. */
+  private static InputStream checkingBeforeRead(final InputStream in, final WorkGuard guard) {
+    if (!guard.canAbort())
+      return in;
+
+    return new FilterInputStream(in) {
+      @Override
+      public int read() throws IOException {
+        guard.check();
+        return super.read();
+      }
+
+      @Override
+      public int read(final byte[] b, final int off, final int len) throws IOException {
+        guard.check();
+        return super.read(b, off, len);
+      }
+    };
   }
 
   /**
@@ -292,14 +343,13 @@ public class LoadCSVStep extends AbstractExecutionStep {
         context.getDatabase().getConfiguration().getValueAsString(GlobalConfiguration.OPENCYPHER_LOAD_CSV_BLOCKED_IP_RANGES));
 
     // An empty block-list is the configured opt-out from the address check; scheme and redirect handling still apply.
-    // body() and not getInputStream(): a source that stops sending mid-stream is bounded by the configured read
-    // timeout, and body() is what turns the JDK's bare "Read timed out" into an error naming the setting (#7500).
+    // openBody() and not getInputStream(): a source that stops sending mid-stream is bounded by the configured read
+    // timeout, with an error naming the setting (#7500), and the fetch ends with the statement's deadline or termination.
     // THE DATABASE'S OWN CONFIGURATION, NOT THE GlobalConfiguration ENUM: BOTH TIMEOUTS ARE SCOPE.SERVER AND A
     // ContextConfiguration NEVER WRITES THROUGH TO THE ENUM, SO A SERVER-CONFIGURED VALUE IS INVISIBLE TO A FETCH
     // THAT READS THE ENUM ALONE (PR #7755 REVIEW) - THE SAME OVERLAY THE BLOCK-LIST ABOVE IS READ FROM
-    return SafeHttpFetcher.body(
-        SafeHttpFetcher.open(url, address -> !blocklist.isEmpty() && blocklist.isBlocked(address), "LOAD CSV",
-            context.getDatabase().getConfiguration()), "LOAD CSV");
+    return SafeHttpFetcher.openBody(url, address -> !blocklist.isEmpty() && blocklist.isBlocked(address), "LOAD CSV",
+        context.getDatabase().getConfiguration(), WorkGuard.forCommandDeadline(context));
   }
 
   /**
@@ -372,50 +422,86 @@ public class LoadCSVStep extends AbstractExecutionStep {
   }
 
   /**
-   * Reads a single CSV logical line from the reader, handling quoted fields that span multiple lines.
-   * Returns null at end of stream.
+   * Reads a single CSV record from the reader. A record is one line, unless a quoted field is still open at its end: the
+   * following lines then belong to it, up to the one that closes the field or to the end of the source. Every line is scanned
+   * once, and the guard is checked after each further line (the caller checks it before the first one).
+   *
+   * @param maxLength    longest record in characters that may span lines, zero or less for no limit
+   * @param url          the source, named in the error of a record longer than that
+   * @param recordNumber 1-based number of the record being read, named in the same error
+   *
+   * @return the record, {@code null} at the end of the source
    */
-  static String readCSVLine(final BufferedReader reader) throws IOException {
+  static String readCSVLine(final BufferedReader reader, final String delimiter, final int maxLength, final WorkGuard guard,
+      final String url, final int recordNumber) throws IOException {
     final String firstLine = reader.readLine();
     if (firstLine == null)
       return null;
 
-    // Check if we have an odd number of unescaped quotes (meaning multiline field)
-    if (countUnescapedQuotes(firstLine) % 2 == 0)
+    if (!isQuotedFieldOpen(firstLine, delimiter, false))
       return firstLine;
 
-    // Multiline field: keep reading
-    final StringBuilder sb = new StringBuilder(firstLine);
-    while (true) {
-      final String nextLine = reader.readLine();
-      if (nextLine == null)
-        return sb.toString(); // Unterminated quote — return what we have
-      sb.append('\n').append(nextLine);
-      if (countUnescapedQuotes(sb.toString()) % 2 == 0)
-        return sb.toString();
+    final StringBuilder record = new StringBuilder(firstLine);
+    String line;
+    while ((line = reader.readLine()) != null) {
+      guard.check();
+      if (maxLength > 0 && (long) record.length() + 1 + line.length() > maxLength)
+        throw new ExternalResourceException(
+            "Error reading CSV file: " + url + ": record " + recordNumber + " spans lines and is longer than " + maxLength
+                + " characters. Check for a quoted field that is not closed, or raise '"
+                + GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey() + "'");
+      record.append('\n').append(line);
+      if (!isQuotedFieldOpen(line, delimiter, true))
+        break;
     }
+    return record.toString();
   }
 
   /**
-   * Counts unescaped quotes in a string, accounting for both "" and \" escape sequences.
+   * Whether a quoted field is still open at the end of {@code line}, read with the rules of {@link #parseCSVLine}: a quote
+   * opens a quoted field only where a field starts, and inside one {@code ""} and {@code \"} stand for a quote.
+   *
+   * @param quoted whether the line starts inside a field opened by an earlier one
    */
-  private static int countUnescapedQuotes(final String s) {
-    int count = 0;
-    for (int i = 0; i < s.length(); i++) {
-      if (s.charAt(i) == '\\' && i + 1 < s.length() && s.charAt(i + 1) == '"') {
-        i++; // Skip backslash-escaped quote
-      } else if (s.charAt(i) == '"') {
-        count++;
-        if (i + 1 < s.length() && s.charAt(i + 1) == '"')
-          i++; // Skip double-quote escape
+  private static boolean isQuotedFieldOpen(final String line, final String delimiter, boolean quoted) {
+    final int len = line.length();
+    final int delimLen = delimiter.length();
+    int i = 0;
+    while (i < len) {
+      final char c = line.charAt(i);
+      if (quoted) {
+        if (c == '"') {
+          if (i + 1 < len && line.charAt(i + 1) == '"')
+            i += 2;
+          else {
+            quoted = false;
+            i++;
+            if (line.startsWith(delimiter, i))
+              i += delimLen;
+          }
+        } else if (c == '\\' && i + 1 < len && line.charAt(i + 1) == '"')
+          i += 2;
+        else
+          i++;
+      } else if (c == '"') {
+        quoted = true;
+        i++;
+      } else {
+        // An unquoted field runs to the next terminator, any quote in it included
+        final int next = delimLen > 0 ? line.indexOf(delimiter, i) : -1;
+        if (next < 0)
+          return false;
+        i = next + delimLen;
       }
     }
-    return count;
+    return quoted;
   }
 
   /**
    * Parses a CSV line into fields following RFC 4180 (handles quoted fields with embedded
    * delimiters, newlines, and escaped quotes). Also supports backslash escaping (\").
+   * <p>
+   * {@link #isQuotedFieldOpen} applies the same quoting rules to find where a record ends: change the two together.
    */
   static List<String> parseCSVLine(final String line, final String delimiter) {
     final List<String> fields = new ArrayList<>();
