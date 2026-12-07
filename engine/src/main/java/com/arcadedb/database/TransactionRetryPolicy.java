@@ -41,12 +41,15 @@ import java.util.Set;
  *   retry that fails on a different key (index or value) than the one retried before is a commit that raced it and
  *   took that key, not a duplicate that repeats, so every key earns a retry of its own. A block that writes several keys
  *   (an upsert of a batch: {@code UNWIND ... MERGE}, several {@code UPDATE ... UPSERT}) meets one raced key per
- *   attempt, and gave up after the second although every attempt made progress;</li>
+ *   attempt, and gave up after the second although every attempt made progress. The attempt count still bounds the loop:
+ *   a genuine duplicate that names another key on every attempt (several duplicates met in a different order) runs out
+ *   of attempts instead of stopping at the second one. A client that only sees concealed keys (a server in production
+ *   mode) keeps one retry per index;</li>
  *   <li>on the node that refused it, a {@link NeedRetryException} that holds there until something outside the node
  *   changes ({@link NeedRetryException#isRetryableOnThisNode()} false, a follower naming the leader) is not retried
  *   (#9995). A client that can go elsewhere still retries it there.</li>
  * </ul>
- * One instance per run of a loop: it remembers the duplicated-key retry. Not thread-safe, a loop runs on one thread.
+ * One instance per run of a loop: it remembers the duplicated keys it retried. Not thread-safe, a loop runs on one thread.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */

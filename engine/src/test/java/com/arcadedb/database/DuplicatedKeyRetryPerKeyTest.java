@@ -23,11 +23,16 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.schema.Schema;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A duplicated key is retried once (#4959), and the once is per key: a block that writes several keys (an upsert of a
@@ -35,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * after the second attempt while it still has attempts left. A duplicate that repeats on the same key stays a genuine
  * one and is not retried again.
  */
+@Timeout(value = 5, unit = TimeUnit.MINUTES) // hang detector for the racing thread, not a latency bound
 class DuplicatedKeyRetryPerKeyTest extends TestHelper {
 
   @Override
@@ -78,7 +84,7 @@ class DuplicatedKeyRetryPerKeyTest extends TestHelper {
 
     database.transaction(() -> {
       final int attempt = attempts.incrementAndGet();
-      database.command("opencypher", "UNWIND $keys AS x MERGE (n:UpsertDoc {k: x})", Map.of("keys", java.util.List.of(1, 2, 3))).close();
+      database.command("opencypher", "UNWIND $keys AS x MERGE (n:UpsertDoc {k: x})", Map.of("keys", List.of(1, 2, 3))).close();
       raceCommit(attempt == 1 ? 1 : attempt == 2 ? 2 : attempt == 3 ? 3 : -1);
     }, false, 10);
 
@@ -94,7 +100,7 @@ class DuplicatedKeyRetryPerKeyTest extends TestHelper {
     });
 
     final AtomicInteger attempts = new AtomicInteger();
-    org.assertj.core.api.Assertions.assertThatThrownBy(() -> database.transaction(() -> {
+    assertThatThrownBy(() -> database.transaction(() -> {
       attempts.incrementAndGet();
       database.newVertex("UpsertDoc").set("k", 1).save();
       database.newVertex("UpsertDoc").set("k", 2).save();
@@ -107,14 +113,23 @@ class DuplicatedKeyRetryPerKeyTest extends TestHelper {
   private void raceCommit(final int key) {
     if (key < 0)
       return;
-    final Thread racer = new Thread(() -> database.transaction(() -> database.newVertex("UpsertDoc").set("k", key).save()));
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread racer = new Thread(() -> {
+      try {
+        database.transaction(() -> database.newVertex("UpsertDoc").set("k", key).save());
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    });
     racer.start();
     try {
-      racer.join();
+      racer.join(TimeUnit.MINUTES.toMillis(1));
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IllegalStateException(e);
     }
+    assertThat(racer.isAlive()).as("the racing commit of k = %d ended", key).isFalse();
+    assertThat(failure.get()).as("the racing commit of k = %d", key).isNull();
   }
 
   private void assertOneRowPerKey(final int... keys) {
