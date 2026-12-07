@@ -2677,7 +2677,9 @@ public class TransactionManager {
   }
 
   /**
-   * Returns the highest transaction id that has been assigned (and therefore persisted to the WAL when committed).
+   * Returns the highest transaction id that has been assigned. A logged commit writes its id to the WAL; a commit made with
+   * the WAL off takes an id too (issue #14341) but writes it nowhere, so the counter moves across every commit that changed
+   * pages and a file kept beside the database with this value as its freshness certificate cannot outlive such a commit.
    * After WAL recovery on database open this reflects the last persisted transaction; while the database is
    * actively writing it tracks the next-to-assign counter minus one. Used by the HA bootstrap path
    * (see {@code arcadedb.ha.bootstrapFromLocalDatabase}, issue #4147) as the recency / freshness signal

@@ -5133,6 +5133,14 @@ public class TransactionContext implements Transaction {
         txId = database.getTransactionManager().getNextTransactionId();
         //LogManager.instance().log(this, Level.FINE, "Creating buffer for TX %d (threadId=%d)", txId, Thread.currentThread().threadId());
         result = database.getTransactionManager().createTransactionBuffer(txId, pages);
+      } else {
+        // A commit that is not logged still takes an id, and the id is simply not written anywhere (txId stays -1, so phase 2 and
+        // the fence reason are untouched). The counter is the freshness certificate of a Graph Analytical View's persisted CSR, and
+        // a counter that stood still across such a commit lets a file that does not hold its records be reused as current after
+        // the next reopen. Skipped ids cost nothing: recovery only raises the counter past the highest id the WAL holds. A commit
+        // applied from the replication log (TransactionManager.applyChanges) does not pass here either way, and is covered by
+        // GraphAnalyticalView.isBehindReplicatedCommits().
+        database.getTransactionManager().getNextTransactionId();
       }
 
       return new TransactionPhase1(result, pages);
