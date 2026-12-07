@@ -100,22 +100,6 @@ final class FlatVectorCache {
    */
   private static final int                SLOT_SHIFT  = SIMD_COSINE ? 1 : 0;
 
-  private static boolean simdCosine() {
-    if (!VectorApiSupport.isVectorApiCompiled() || !(VTS.createFloatVector(1) instanceof ArrayVectorFloat))
-      return false;
-    try {
-      if (SimdCosineKernels.selfTest())
-        return true;
-      LogManager.instance().log(FlatVectorCache.class, Level.WARNING,
-          "Cosine search kernels disabled, scoring through jvector's own: their self test returned other sums than a plain loop");
-      return false;
-    } catch (final LinkageError | RuntimeException e) {
-      LogManager.instance().log(FlatVectorCache.class, Level.INFO,
-          "Cosine search kernels disabled, scoring through jvector's own (reason: %s). Add '--add-modules jdk.incubator.vector' to the JVM flags", e.toString());
-      return false;
-    }
-  }
-
   /** Longs per counter stripe: one 64-byte cache line, as in {@link VectorCache}. */
   private static final int STRIPE_LONGS = 8;
   private static final int HITS         = 0;
@@ -136,6 +120,22 @@ final class FlatVectorCache {
   private final int                                 chunkMask;
   private final AtomicReferenceArray<VectorFloat<?>> chunks;
   private final long[]                              counters = new long[STRIPES * STRIPE_LONGS];
+
+  private static boolean simdCosine() {
+    if (!VectorApiSupport.isVectorApiCompiled() || !(VTS.createFloatVector(1) instanceof ArrayVectorFloat))
+      return false;
+    try {
+      if (SimdCosineKernels.selfTest())
+        return true;
+      LogManager.instance().log(FlatVectorCache.class, Level.WARNING,
+          "Cosine search kernels disabled, scoring through jvector's own: their self test returned other sums than a plain loop");
+      return false;
+    } catch (final LinkageError | RuntimeException e) {
+      LogManager.instance().log(FlatVectorCache.class, Level.INFO,
+          "Cosine search kernels disabled, scoring through jvector's own (reason: %s). Add '--add-modules jdk.incubator.vector' to the JVM flags", e.toString());
+      return false;
+    }
+  }
 
   /**
    * @param dimensions        the width of the vectors
