@@ -19,17 +19,20 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13949: {@code ltrim(s, c)}, {@code rtrim(s, c)} and {@code btrim(s, c)} remove the characters of the set {@code c}. An empty
  * set removes nothing, so {@code s} comes back unchanged, as Neo4j answers; it used to strip the whitespace instead, as the
- * one-argument forms do.
+ * one-argument forms do. In the SQL-style form {@code trim(mode c FROM s)} a written empty {@code c} is the argument error Neo4j
+ * raises; it used to strip the whitespace, because the parser also passed {@code ''} for "no trim character written".
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -70,9 +73,37 @@ class CypherTrimEmptyCharacterSetIssue13949Test extends TestHelper {
   }
 
   @Test
+  void theSqlStyleFormRefusesAWrittenEmptyTrimCharacter() {
+    // Neo4j raises an argument error: '' is not a trim character, and the form strips the whitespace only when none is written
+    assertEmptyTrimCharacterRefused("RETURN trim(BOTH '' FROM ' x ') AS x", Map.of());
+    assertEmptyTrimCharacterRefused("RETURN trim(LEADING '' FROM ' x ') AS x", Map.of());
+    assertEmptyTrimCharacterRefused("RETURN trim(TRAILING '' FROM ' x ') AS x", Map.of());
+    assertEmptyTrimCharacterRefused("RETURN trim(BOTH $c FROM ' x ') AS x", Map.of("c", ""));
+    // the function-call spelling of the same form, as written by hand
+    assertEmptyTrimCharacterRefused("RETURN trim('BOTH', '', ' x ') AS x", Map.of());
+  }
+
+  @Test
+  void theSqlStyleFormWithoutATrimCharacterStillStripsTheWhitespace() {
+    assertThat(value("RETURN trim(LEADING FROM '\t x \n') AS x")).isEqualTo("x \n");
+    assertThat(value("RETURN trim(TRAILING FROM '\t x \n') AS x")).isEqualTo("\t x");
+    assertThat(value("RETURN trim(BOTH FROM '\t x \n') AS x")).isEqualTo("x");
+    assertThat(value("RETURN trim(FROM '  x  ') AS x")).isEqualTo("x");
+    assertThat(value("RETURN trim(BOTH FROM null) AS x")).isNull();
+    assertThat(value("RETURN trim(BOTH null FROM ' x ') AS x")).isNull();
+    assertThat(value("RETURN trim(BOTH $c FROM 'xxaxx') AS x", Map.of("c", "x"))).isEqualTo("a");
+  }
+
+  @Test
   void aStoredValueKeepsItsWhitespace() {
     database.transaction(() -> database.command("opencypher", "CREATE (:N {s: '  x  ', c: ''})"));
     assertThat(value("MATCH (n:N) RETURN btrim(n.s, n.c) AS x")).isEqualTo("  x  ");
+  }
+
+  private void assertEmptyTrimCharacterRefused(final String query, final Map<String, Object> params) {
+    assertThatThrownBy(() -> value(query, params))
+        .isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("trimCharacterString");
   }
 
   private Object value(final String query) {
