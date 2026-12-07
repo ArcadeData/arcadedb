@@ -66,7 +66,7 @@ class LabelWriteNeighbourMovedConcurrentlyTest extends TestHelper {
                 Map.of("id", random.nextInt(VERTICES))).close());
             done.incrementAndGet();
           } catch (final NeedRetryException e) {
-            // CONTENTION: THE DOCUMENTED, RETRYABLE OUTCOME
+            // Contention: the documented, retryable outcome
           } catch (final Throwable e) {
             failures.add(e);
           }
