@@ -1402,7 +1402,7 @@ public class DocumentValidator {
       final float value = ((Number) fieldValue).floatValue();
       if (value > maxAsFloat)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
-      // NaN is above no bound and below none, so no comparison above refuses it: it is not within a range
+      // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
       if (Float.isNaN(value))
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
@@ -1411,6 +1411,7 @@ public class DocumentValidator {
       final double value = ((Number) fieldValue).doubleValue();
       if (value > maxAsDouble)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
+      // as for FLOAT: NaN is within no range (#14251)
       if (Double.isNaN(value))
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
@@ -1491,7 +1492,7 @@ public class DocumentValidator {
         final float value = ((Number) fieldValue).floatValue();
         if (value < minAsFloat)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
-        // NaN is above no bound and below none, so the comparison above never refuses it: it is not within a range
+        // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
         if (Float.isNaN(value))
           yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
@@ -1501,6 +1502,7 @@ public class DocumentValidator {
         final double value = ((Number) fieldValue).doubleValue();
         if (value < minAsDouble)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        // as for FLOAT: NaN is within no range (#14251)
         if (Double.isNaN(value))
           yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
