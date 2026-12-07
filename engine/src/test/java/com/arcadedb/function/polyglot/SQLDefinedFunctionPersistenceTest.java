@@ -19,7 +19,7 @@
 package com.arcadedb.function.polyglot;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.function.FunctionExecutionException;
+import com.arcadedb.exception.CommandParsingException;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -91,7 +91,7 @@ class SQLDefinedFunctionPersistenceTest extends TestHelper {
 
     // Invalid JS body: unbalanced parenthesis -> compilation error.
     assertThatThrownBy(() -> database.command("sql", "define function t.bad \"return (\" language js"))
-        .isInstanceOf(FunctionExecutionException.class);
+        .isInstanceOf(CommandParsingException.class);
 
     // The broken function must NOT be registered in the library.
     assertThat(database.getSchema().getFunctionLibrary("t").hasFunction("bad")).isFalse();
@@ -132,7 +132,7 @@ class SQLDefinedFunctionPersistenceTest extends TestHelper {
   void brokenDefinitionIsNotPersisted() {
     database.command("sql", "define function t.f1 \"return 1;\" language js");
     assertThatThrownBy(() -> database.command("sql", "define function t.bad \"return (\" language js"))
-        .isInstanceOf(FunctionExecutionException.class);
+        .isInstanceOf(CommandParsingException.class);
     database.command("sql", "define function t.good \"return 2;\" language js");
 
     reopenDatabase();
