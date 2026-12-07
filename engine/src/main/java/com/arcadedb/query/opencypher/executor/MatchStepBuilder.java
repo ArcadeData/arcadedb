@@ -51,6 +51,7 @@ import com.arcadedb.query.opencypher.executor.steps.OptionalMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
 import com.arcadedb.query.opencypher.executor.steps.UniqueKeyAnchor;
+import com.arcadedb.query.opencypher.executor.steps.UnsatisfiableMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
@@ -132,6 +133,14 @@ final class MatchStepBuilder {
     if (!matchClause.hasPathPatterns()) {
       return currentStep;
     }
+
+    // A relationship variable named by two patterns of this clause is a relationship that would be in the row twice, which
+    // relationship uniqueness forbids: the clause cannot match, and answers no row (issue #13867). Decided here, before any
+    // scan is built, rather than by binding the variable again in the second pattern, which answered the same edge twice.
+    // CypherExecutionPlanner.shouldUseOptimizer() keeps such a clause off the optimizer, so this is its only plan.
+    final String repeatedRelationshipVariable = matchClause.unsatisfiableRepeatedRelationshipVariable();
+    if (repeatedRelationshipVariable != null)
+      return buildUnsatisfiableMatchStep(matchClause, repeatedRelationshipVariable, currentStep, context, boundVariables);
 
     final AbstractExecutionStep stepBeforeMatch = currentStep;
     // Handed to every relationship step of this clause BY REFERENCE, never copied: a step built for an early
@@ -673,6 +682,39 @@ final class MatchStepBuilder {
     boundVariables.addAll(matchVariables);
 
     return currentStep;
+  }
+
+  /**
+   * Plans a MATCH clause that cannot match by its semantics (issue #13867): one {@link UnsatisfiableMatchStep} in place of
+   * the scans and expansions of its patterns, which would only produce rows to throw away. Under OPTIONAL MATCH it is the
+   * whole optional chain, so each input row comes out once with the clause's variables null; under MATCH no row comes out.
+   */
+  private AbstractExecutionStep buildUnsatisfiableMatchStep(final MatchClause matchClause, final String repeatedVariable,
+      final AbstractExecutionStep currentStep, final CommandContext context, final Set<String> boundVariables) {
+    final Set<String> matchVariables = new HashSet<>();
+    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      if (pathPattern.hasPathVariable())
+        matchVariables.add(pathPattern.getPathVariable());
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.getVariable() != null && !boundVariables.contains(node.getVariable()))
+          matchVariables.add(node.getVariable());
+      for (final RelationshipPattern relationship : pathPattern.getRelationships())
+        if (relationship.getVariable() != null && !relationship.getVariable().isEmpty()
+            && !boundVariables.contains(relationship.getVariable()))
+          matchVariables.add(relationship.getVariable());
+    }
+
+    final UnsatisfiableMatchStep noMatch = new UnsatisfiableMatchStep(repeatedVariable, context);
+    final AbstractExecutionStep step;
+    if (matchClause.isOptional())
+      step = new OptionalMatchStep(noMatch, noMatch, matchVariables, context);
+    else
+      step = noMatch;
+    if (currentStep != null)
+      step.setPrevious(currentStep);
+
+    boundVariables.addAll(matchVariables);
+    return step;
   }
 
   /**

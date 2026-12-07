@@ -205,6 +205,13 @@ public class CypherExecutionPlanner {
             if (node.getVariable() != null && node.hasLabels())
               labeledVariables.add(node.getVariable());
 
+    // A clause that names one relationship variable in two of its patterns cannot match (issue #13867): the step path plans it to no
+    // row without building its scans (MatchStepBuilder), and is the only one that does. Checked for variable-length hops as well,
+    // which the rule below lets through: a fully labelled [r*1..2] repeated in one clause would otherwise reach the optimizer.
+    for (final MatchClause match : statement.getMatchClauses())
+      if (match.hasPathPatterns() && match.unsatisfiableRepeatedRelationshipVariable() != null)
+        return false;
+
     // A relationship variable that two fixed-length hops name denotes one relationship: the second hop keeps only the rows whose
     // relationship is the bound one, in the direction and with the endpoint labels it declares. The logical plan lowers every hop as an
     // independent expansion and the ExpandInto of the second one sets the variable again, so rows came out twice and an edge of another
