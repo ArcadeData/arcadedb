@@ -21,23 +21,39 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
+import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13872: CALL { ... } IN TRANSACTIONS inside a transaction its caller owns is refused when a row reaches the CALL (Neo4j),
- * not when the statement is planned: a statement whose MATCH or UNWIND yields no row starts no batch and is accepted. The neo4j
- * JDBC driver clears the database with {@code MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS} in an explicit
- * transaction, on an empty graph at the start of every test.
+ * not when the statement is planned: a statement whose MATCH or UNWIND yields no row starts no batch and is accepted, such as
+ * {@code MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS} in an explicit transaction on an empty graph. What a refused
+ * statement wrote before the CALL is taken back with it, and only the outermost IN TRANSACTIONS of the statement asks.
  */
 class CallInTransactionsLazyRefusalIssue13872Test extends TestHelper {
 
   @Override
   protected void beginTest() {
     database.transaction(() -> database.getSchema().createVertexType("X"));
+    CypherProcedureRegistry.registerOrReplace(new RunInTransactionsProcedure());
+  }
+
+  @AfterEach
+  void unregisterProcedure() {
+    CypherProcedureRegistry.unregister(RunInTransactionsProcedure.NAME);
   }
 
   @Test
@@ -107,6 +123,79 @@ class CallInTransactionsLazyRefusalIssue13872Test extends TestHelper {
   }
 
   @Test
+  void aWriteBeforeTheCallIsTakenBackWithTheRefusedStatementAndTheCallersOwnWritesStay() {
+    // The refusal now comes after the clauses in front of the CALL ran: what they wrote goes with the failed statement, what the
+    // caller wrote before it stays, so a client that carries on and commits keeps exactly its own writes
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+    try {
+      database.command("opencypher", "CREATE (:X {i: 100})").close();
+      assertThatThrownBy(() -> database.command("opencypher",
+          "CREATE (:X {i: 0}) WITH 1 AS one UNWIND [1, 2] AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 1 ROWS").close())
+          .isInstanceOf(ImplicitTransactionRequiredException.class);
+      assertThat(database.isTransactionActive()).as("the refusal leaves the caller's transaction open").isTrue();
+      assertThat(countX()).isEqualTo(1L);
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    assertThat(countX()).isEqualTo(1L);
+    try (final ResultSet rs = database.query("opencypher", "MATCH (x:X) RETURN x.i AS i")) {
+      assertThat(rs.next().<Number>getProperty("i").intValue()).isEqualTo(100);
+    }
+  }
+
+  @Test
+  void aWriteBeforeAnInTransactionsNestedInAPlainCallIsTakenBackWithTheRefusedStatement() {
+    inClientTransaction(() -> {
+      assertThatThrownBy(() -> database.command("opencypher",
+          "UNWIND [1] AS i CALL { WITH i CREATE (:X {i: i}) } WITH i CALL { WITH i CREATE (:X {i: i + 10}) } IN TRANSACTIONS OF 1 ROWS").close())
+          .isInstanceOf(ImplicitTransactionRequiredException.class);
+      assertThat(countX()).isZero();
+    });
+  }
+
+  @Test
+  void aReadOnlyBodyIsRefusedWhenARowReachesTheCallAndAcceptedWithoutOne() {
+    // Accepted before #13872 because the statement writes nothing; refused when a row reaches the CALL, as Neo4j does
+    inClientTransaction(() -> {
+      assertThatThrownBy(() -> count("UNWIND [1, 2] AS i CALL { WITH i RETURN i * 2 AS j } IN TRANSACTIONS OF 1 ROWS RETURN j"))
+          .isInstanceOf(ImplicitTransactionRequiredException.class);
+      assertThat(count("UNWIND [] AS i CALL { WITH i RETURN i * 2 AS j } IN TRANSACTIONS OF 1 ROWS RETURN j")).isZero();
+    });
+  }
+
+  @Test
+  void aNestedInTransactionsReachedByARowRunsInsideTheOuterBatch() {
+    // No caller's transaction: the outer batches ask once, the nested IN TRANSACTIONS runs inside the batch's own transaction. The
+    // property names are known up front, or registering them would take one more nested transaction than the default limit allows
+    database.transaction(() -> database.newVertex("X").set("i", 0).set("k", 0).save().delete());
+    database.command("opencypher",
+        "UNWIND [1, 2] AS i CALL { WITH i UNWIND [1, 2] AS k CALL { WITH i, k CREATE (:X {i: i, k: k}) } IN TRANSACTIONS OF 1 ROWS }"
+            + " IN TRANSACTIONS OF 1 ROWS").close();
+
+    assertThat(countX()).isEqualTo(4L);
+  }
+
+  @Test
+  void aSeparateStatementRunFromInsideABatchBodyIsStillAsked() {
+    // The mark of a running batch belongs to its statement, not to the thread: a statement a procedure runs from inside a batch
+    // body runs in the batch's transaction, which is not implicit, and is refused as it is anywhere else
+    final List<String> outcomes = new ArrayList<>();
+    try (final ResultSet rs = database.command("opencypher",
+        "UNWIND [1] AS i CALL { WITH i CALL test.issue13872.runInTransactions() YIELD outcome RETURN outcome } IN TRANSACTIONS OF 1 ROWS"
+            + " RETURN outcome")) {
+      while (rs.hasNext())
+        outcomes.add(rs.next().getProperty("outcome"));
+    }
+
+    assertThat(outcomes).containsExactly("refused");
+    assertThat(countX()).isZero();
+  }
+
+  @Test
   void withoutATransactionTheStatementStillRunsInBatches() {
     database.command("opencypher", "UNWIND range(1, 25) AS i CALL { WITH i CREATE (:X {i: i}) } IN TRANSACTIONS OF 10 ROWS").close();
 
@@ -136,6 +225,53 @@ class CallInTransactionsLazyRefusalIssue13872Test extends TestHelper {
   }
 
   private long countX() {
-    return database.query("opencypher", "MATCH (x:X) RETURN count(x) AS c").next().<Number>getProperty("c").longValue();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (x:X) RETURN count(x) AS c")) {
+      return rs.next().<Number>getProperty("c").longValue();
+    }
+  }
+
+  /** Runs a separate CALL { ... } IN TRANSACTIONS statement on the database of its caller and answers whether it was refused. */
+  private static final class RunInTransactionsProcedure implements CypherProcedure {
+    private static final String NAME = "test.issue13872.runInTransactions";
+
+    @Override
+    public String getName() {
+      return NAME;
+    }
+
+    @Override
+    public int getMinArgs() {
+      return 0;
+    }
+
+    @Override
+    public int getMaxArgs() {
+      return 0;
+    }
+
+    @Override
+    public String getDescription() {
+      return "Runs a statement with CALL { ... } IN TRANSACTIONS";
+    }
+
+    @Override
+    public List<String> getYieldFields() {
+      return List.of("outcome");
+    }
+
+    @Override
+    public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
+      String outcome;
+      try {
+        context.getDatabase()
+            .command("opencypher", "UNWIND [1, 2] AS j CALL { WITH j CREATE (:X {j: j}) } IN TRANSACTIONS OF 1 ROWS").close();
+        outcome = "accepted";
+      } catch (final ImplicitTransactionRequiredException e) {
+        outcome = "refused";
+      }
+      final ResultInternal row = new ResultInternal();
+      row.setProperty("outcome", outcome);
+      return Stream.of(row);
+    }
   }
 }

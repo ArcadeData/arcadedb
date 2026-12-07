@@ -90,11 +90,13 @@ import java.util.function.UnaryOperator;
  */
 public class SubqueryStep extends AbstractExecutionStep {
   /**
-   * Set while the bodies of an IN TRANSACTIONS batch run on this thread: a subquery nested in one runs inside that batch's own
-   * transaction, which is not the caller's, so only the outermost IN TRANSACTIONS of a statement asks whether the caller owns its
-   * transaction (issue #13872).
+   * Marks the context of the bodies an IN TRANSACTIONS batch runs, and through {@link #inheritInsideBatch} the context of every
+   * plan nested in them: a subquery nested in a batch runs inside that batch's own transaction, which is not the caller's, so only
+   * the outermost IN TRANSACTIONS of a statement asks whether the caller owns its transaction (issue #13872). It is scoped to the
+   * statement, not to the thread: a separate statement a procedure runs from inside a batch body starts from a context of its own
+   * and is asked again.
    */
-  private static final ThreadLocal<Boolean> INSIDE_BATCH = new ThreadLocal<>();
+  private static final String INSIDE_BATCH_KEY = "$cypher.insideInTransactionsBatch";
 
   private static final String STAR_SCOPE = "*";
   private static final BigDecimal MAX_BATCH_SIZE = BigDecimal.valueOf(Integer.MAX_VALUE);
@@ -515,7 +517,7 @@ public class SubqueryStep extends AbstractExecutionStep {
         // The first row that reaches the CALL is what refuses a transaction its caller owns, as in Neo4j: a statement whose rows never
         // arrive starts no batch and is accepted (issue #13872)
         if (batchNumber == 0)
-          requireImplicitTransaction();
+          requireImplicitTransaction(context);
 
         // Execute the batch in its own transaction
         long innerRows = 0L;
@@ -531,6 +533,10 @@ public class SubqueryStep extends AbstractExecutionStep {
         database.begin();
         final LabelReplacements.Snapshot labelReplacements =
             innerMayWrite && onError != SubqueryClause.OnError.FAIL ? LabelReplacements.of(context).copy() : null;
+        // The plans of the bodies inherit the mark from this context while the batch runs (issue #13872)
+        final boolean outermostBatch = context.getCachedValue(INSIDE_BATCH_KEY) == null;
+        if (outermostBatch)
+          context.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
         try {
           for (final Result outerRow : batch) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -540,15 +546,7 @@ public class SubqueryStep extends AbstractExecutionStep {
 
               reloadCommittedRecords(outerRow, committedWrites);
               // The outer rows of the batch are held while their bodies answer, so they count with the rows already answered
-              final boolean outermost = INSIDE_BATCH.get() == null;
-              INSIDE_BATCH.set(Boolean.TRUE);
-              final List<Result> innerResults;
-              try {
-                innerResults = executeInnerQuery(outerRow, context, batch.size() + innerRows);
-              } finally {
-                if (outermost)
-                  INSIDE_BATCH.remove();
-              }
+              final List<Result> innerResults = executeInnerQuery(outerRow, context, batch.size() + innerRows);
               innerRows += innerResults.size();
               servedRows += innerResults.isEmpty() ? (subqueryClause.isOptional() ? 1 : 0) : innerResults.size();
               innerResultsPerRow.add(innerResults);
@@ -606,6 +604,8 @@ public class SubqueryStep extends AbstractExecutionStep {
             finished = true;
           return;
         } finally {
+          if (outermostBatch)
+            context.setCachedValue(INSIDE_BATCH_KEY, null);
           // The batch either committed or was taken back: its notes can no longer be restored
           if (labelReplacements != null)
             LabelReplacements.of(context).release(labelReplacements);
@@ -661,18 +661,28 @@ public class SubqueryStep extends AbstractExecutionStep {
    * Postgres pipeline, issue #13222), so the message names that cause and the cure.
    * <p>
    * Asked when a row reaches the CALL and not when the statement is planned, as Neo4j does: a statement that matches nothing starts
-   * no batch (issue #13872).
+   * no batch (issue #13872). What the statement wrote before the CALL is in the caller's transaction by then, and taken back with
+   * the rest of the failed statement by its statement savepoint ({@code LocalDatabase.command}), so the caller keeps none of it.
    */
-  private void requireImplicitTransaction() {
+  private void requireImplicitTransaction(final CommandContext context) {
     // A subquery nested in the batch of an enclosing one runs inside that batch's own transaction, which is not the caller's: the
     // enclosing step asked once for the whole statement
-    if (INSIDE_BATCH.get() != null)
+    if (context.getCachedValue(INSIDE_BATCH_KEY) != null)
       return;
     if (database.isTransactionActive() && !database.getTransaction().isImplicit())
       throw new ImplicitTransactionRequiredException(
           "A query with 'CALL { ... } IN TRANSACTIONS' can only be executed in an implicit transaction, but tried to execute in an explicit transaction"
               + " or in one already holding the writes of earlier statements (such as an earlier statement of the same Postgres pipeline):"
               + " commit those first (COMMIT, or Sync for a pipeline)");
+  }
+
+  /**
+   * Passes the mark of a running IN TRANSACTIONS batch from the context of the plan that runs a body to the context of the body's
+   * own plan, so a subquery nested at any depth of the batch knows it is not the outermost one (issue #13872).
+   */
+  public static void inheritInsideBatch(final CommandContext inner, final CommandContext outer) {
+    if (outer != null && outer.getCachedValue(INSIDE_BATCH_KEY) != null)
+      inner.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
   }
 
   /**
@@ -683,9 +693,10 @@ public class SubqueryStep extends AbstractExecutionStep {
    * batch are produced after the earlier batches committed.
    * <p>
    * Only the implicit transaction at the first level is committed: a caller's transaction is refused with IN TRANSACTIONS before
-   * the first batch (issue #11588, {@link #requireImplicitTransaction()}), and a deeper level belongs to someone else. A transaction a server shares between several
-   * statements stops being implicit once an earlier one wrote into it, so it is refused there too: the Postgres implicit block of
-   * a pipeline does so (issue #13222), and the multi-statement simple query declares its block the client's.
+   * the first batch (issue #11588, {@link #requireImplicitTransaction}), and a deeper level belongs to someone else. A transaction
+   * a server shares between several statements stops being implicit once an earlier one wrote into it, so it is refused there too:
+   * the Postgres implicit block of a pipeline does so (issue #13222), and the multi-statement simple query declares its block the
+   * client's.
    * <p>
    * It runs outside the batch's error handling: a failed commit fails the statement whatever ON ERROR says, since no batch ran.
    * <p>
