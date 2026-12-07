@@ -27,18 +27,24 @@ import java.util.Map;
 /**
  * ROUTE message for cluster routing information.
  * Signature: 0x66
- * Fields: routing (Map), bookmarks (List), database (String)
+ * Fields: routing (Map), bookmarks (List), database (String, or the extra Map {db, imp_user} from Bolt 4.4)
  */
 public class RouteMessage extends BoltMessage {
   private final Map<String, Object> routing;
   private final List<String>        bookmarks;
   private final String              database;
+  private final Object              impUser;
 
   public RouteMessage(final Map<String, Object> routing, final List<String> bookmarks, final String database) {
+    this(routing, bookmarks, database, null);
+  }
+
+  public RouteMessage(final Map<String, Object> routing, final List<String> bookmarks, final String database, final Object impUser) {
     super(ROUTE);
     this.routing = routing != null ? routing : Map.of();
     this.bookmarks = bookmarks != null ? bookmarks : List.of();
     this.database = database;
+    this.impUser = impUser;
   }
 
   public Map<String, Object> getRouting() {
@@ -51,6 +57,14 @@ public class RouteMessage extends BoltMessage {
 
   public String getDatabase() {
     return database;
+  }
+
+  /**
+   * The {@code imp_user} of the Bolt 4.4+ extra map, the user the request names to run as, exactly as it was decoded: null when the
+   * request carries none (the pre-4.4 shape has no such field).
+   */
+  public Object getImpUser() {
+    return impUser;
   }
 
   @Override
