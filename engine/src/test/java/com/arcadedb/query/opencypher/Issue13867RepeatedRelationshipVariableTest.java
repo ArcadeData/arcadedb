@@ -24,6 +24,9 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -61,6 +64,116 @@ class Issue13867RepeatedRelationshipVariableTest extends TestHelper {
     try (final ResultSet rs = database.query("opencypher",
         "MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN a.nid AS id, b.nid AS b, c.nid AS c, d.nid AS d, r.rid AS rid")) {
       assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /**
+   * The labelled spelling, which the optimizer would otherwise be allowed to plan.
+   */
+  @Test
+  void aLabelledRepeatedVariableAnswersNoRows() {
+    assertThat(count("MATCH (a:RepeatedRel)-[r:RR]->(b:RepeatedRel), (c:RepeatedRel)-[r:RR]->(d:RepeatedRel) RETURN count(*) AS c"))
+        .isZero();
+  }
+
+  /**
+   * The variable-length spelling: the second [r*1..2] was not checked against the list the first one bound, and the
+   * clause answered the whole cross product of the two patterns.
+   */
+  @Test
+  void aVariableLengthVariableRepeatedInOneClauseAnswersNoRows() {
+    assertThat(count("MATCH (a)-[r*1..2]->(b), (c)-[r*1..2]->(d) RETURN count(*) AS c")).isZero();
+  }
+
+  /**
+   * The variable-length spelling with every node labelled, which the planner's optimizer gate let through to the
+   * optimizer, so a check on the step path alone missed it.
+   */
+  @Test
+  void aLabelledVariableLengthVariableRepeatedInOneClauseAnswersNoRows() {
+    assertThat(count("""
+        MATCH (a:RepeatedRel)-[r:RR*1..2]->(b:RepeatedRel), (c:RepeatedRel)-[r:RR*1..2]->(d:RepeatedRel)
+        RETURN count(*) AS c""")).isZero();
+  }
+
+  /**
+   * A variable-length repetition where only one occurrence allows zero hops: the other needs a relationship, so the
+   * list cannot be empty, and a non-empty list cannot be in the row twice.
+   */
+  @Test
+  void aVariableLengthRepetitionWithOneNonEmptyOccurrenceAnswersNoRows() {
+    assertThat(count("MATCH (a)-[r*0..2]->(b), (c)-[r*1..2]->(d) RETURN count(*) AS c")).isZero();
+  }
+
+  /**
+   * Under OPTIONAL MATCH the clause matches nothing, so each input row comes out once with the clause's variables null.
+   */
+  @Test
+  void anOptionalMatchAnswersOneNullRowPerInputRow() {
+    final List<Object[]> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", """
+        MATCH (n:RepeatedRel)
+        OPTIONAL MATCH (n)-[r]->(b), (c)-[r]->(d)
+        RETURN n.nid AS nid, r AS r, b AS b, c AS c, d AS d ORDER BY nid""")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(new Object[] { row.getProperty("nid"), row.getProperty("r"), row.getProperty("b"), row.getProperty("c"),
+            row.getProperty("d") });
+      }
+    }
+    assertThat(rows).hasSize(3);
+    for (int i = 0; i < rows.size(); i++) {
+      assertThat(((Number) rows.get(i)[0]).intValue()).isEqualTo(i);
+      assertThat(rows.get(i)[1]).isNull();
+      assertThat(rows.get(i)[2]).isNull();
+      assertThat(rows.get(i)[3]).isNull();
+      assertThat(rows.get(i)[4]).isNull();
+    }
+  }
+
+  /**
+   * A leading OPTIONAL MATCH that cannot match answers one row of nulls.
+   */
+  @Test
+  void aLeadingOptionalMatchAnswersOneRowOfNulls() {
+    try (final ResultSet rs = database.query("opencypher", "OPTIONAL MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN a AS a, r AS r")) {
+      assertThat(rs.hasNext()).isTrue();
+      final Result row = rs.next();
+      assertThat((Object) row.getProperty("a")).isNull();
+      assertThat((Object) row.getProperty("r")).isNull();
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /**
+   * The clause answers no row, but a write before it still runs for every row it was handed.
+   */
+  @Test
+  void aWriteBeforeTheClauseStillRunsForEveryRow() {
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", """
+          UNWIND range(1, 3) AS i
+          CREATE (m:RepeatedRelMarker {i: i})
+          WITH m
+          MATCH (a)-[r]->(b), (c)-[r]->(d)
+          RETURN count(*) AS c""")) {
+        assertThat(((Number) rs.next().getProperty("c")).longValue()).isZero();
+      }
+    });
+    assertThat(count("MATCH (m:RepeatedRelMarker) RETURN count(m) AS c")).isEqualTo(3);
+  }
+
+  /**
+   * The clause is planned to no row without building the scans of its patterns.
+   */
+  @Test
+  void theClauseBuildsNoScan() {
+    try (final ResultSet rs = database.query("opencypher",
+        "PROFILE MATCH (a:RepeatedRel)-[r:RR]->(b:RepeatedRel), (c:RepeatedRel)-[r:RR]->(d:RepeatedRel) RETURN a")) {
+      assertThat(rs.hasNext()).isFalse();
+      final String plan = rs.getExecutionPlan().get().prettyPrint(0, 2);
+      assertThat(plan).contains("NO MATCH");
+      assertThat(plan).doesNotContain("MATCH NODE").doesNotContain("MATCH RELATIONSHIP");
     }
   }
 

@@ -278,23 +278,13 @@ public final class ShowCommandTail {
     }
 
     final List<String> yielded = projectedNames(query, itemsOf(yieldClause), fields);
-    if (yielded == null) {
-      // A bare YIELD * projects the columns the command declares, in the order it declares them. The engine
-      // answers the columns of a RETURN * sorted by name, which is what Neo4j does for the variables of a scope,
-      // but the columns of a SHOW command are not the variables of a scope: they are the ones the command
-      // declares, and a client that reads them positionally reads the wrong value under the wrong name when
-      // they are sorted (issue #13861).
-      rewritten.append(" RETURN ").append(backticked(fields));
-      return new Rewrite(rewritten.toString(), fields);
-    }
-    rewritten.append(" RETURN ").append(backticked(yielded));
+    rewritten.append(" RETURN ").append(yielded != null ? backticked(yielded) : "*");
     return new Rewrite(rewritten.toString(), yielded);
   }
 
   /**
    * The names the projection produces, in order, or null when it is a bare {@code *} - whose columns are whatever
-   * is in scope. The {@code YIELD} of a SHOW command projects the columns the command declares instead, in the
-   * order it declares them (issue #13861); a {@code RETURN *} leaves them to the engine.
+   * is in scope, which only the engine can say.
    */
   private static List<String> projectedNames(final String query, List<Token> items, final List<String> fields) {
     // DISTINCT belongs to the clause, not to the item after it: RETURN DISTINCT name projects a column called

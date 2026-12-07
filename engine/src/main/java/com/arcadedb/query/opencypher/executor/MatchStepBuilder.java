@@ -51,10 +51,10 @@ import com.arcadedb.query.opencypher.executor.steps.OptionalMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
 import com.arcadedb.query.opencypher.executor.steps.UniqueKeyAnchor;
+import com.arcadedb.query.opencypher.executor.steps.UnsatisfiableMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
-import com.arcadedb.query.sql.executor.EmptyStep;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -132,6 +132,14 @@ final class MatchStepBuilder {
     if (!matchClause.hasPathPatterns()) {
       return currentStep;
     }
+
+    // A relationship variable named by two patterns of this clause is a relationship that would be in the row twice, which
+    // relationship uniqueness forbids: the clause cannot match, and answers no row (issue #13867). Decided here, before any
+    // scan is built, rather than by binding the variable again in the second pattern, which answered the same edge twice.
+    // CypherExecutionPlanner.shouldUseOptimizer() keeps such a clause off the optimizer, so this is its only plan.
+    final String repeatedRelationshipVariable = matchClause.unsatisfiableRepeatedRelationshipVariable();
+    if (repeatedRelationshipVariable != null)
+      return buildUnsatisfiableMatchStep(matchClause, repeatedRelationshipVariable, currentStep, context, boundVariables);
 
     final AbstractExecutionStep stepBeforeMatch = currentStep;
     // Handed to every relationship step of this clause BY REFERENCE, never copied: a step built for an early
@@ -655,16 +663,6 @@ final class MatchStepBuilder {
       }
     }
 
-    // A relationship variable named by two patterns of this clause is a relationship that would be in the row
-    // twice, which Cypher's relationship uniqueness forbids, so the clause cannot match: Neo4j answers it with
-    // no rows at all (issue #13867). The clause is built as it is and answers none, rather than binding the
-    // variable again in the second pattern and answering rows that carry the same edge twice.
-    if (repeatedRelationshipVariable(matchClause) != null && currentStep != null) {
-      final EmptyStep emptyStep = new EmptyStep(context);
-      emptyStep.setPrevious(currentStep);
-      currentStep = emptyStep;
-    }
-
     // Wrap in OptionalMatchStep if this is an OPTIONAL MATCH
     if (isOptional && matchChainStart != null) {
       final OptionalMatchStep optionalStep =
@@ -684,27 +682,36 @@ final class MatchStepBuilder {
   }
 
   /**
-   * The relationship variable two patterns of the same MATCH clause name, or null when they name none.
-   * <p>
-   * Cypher's relationship uniqueness says that a relationship must not occur more than once in a result, so a
-   * variable that names an edge in two patterns of one clause is a contradiction: the clause cannot match, and
-   * Neo4j answers it with no rows (issue #13867).
+   * Plans a MATCH clause that cannot match by its semantics (issue #13867): one {@link UnsatisfiableMatchStep} in place of
+   * the scans and expansions of its patterns, which would only produce rows to throw away. Under OPTIONAL MATCH it is the
+   * whole optional chain, so each input row comes out once with the clause's variables null; under MATCH no row comes out.
    */
-  private static String repeatedRelationshipVariable(final MatchClause matchClause) {
-    final Set<String> seen = new HashSet<>();
+  private AbstractExecutionStep buildUnsatisfiableMatchStep(final MatchClause matchClause, final String repeatedVariable,
+      final AbstractExecutionStep currentStep, final CommandContext context, final Set<String> boundVariables) {
+    final Set<String> matchVariables = new HashSet<>();
     for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
-      final List<RelationshipPattern> relationships = pathPattern.getRelationships();
-      if (relationships == null)
-        continue;
-      for (final RelationshipPattern relationship : relationships) {
-        final String variable = relationship.getVariable();
-        if (variable == null || variable.isEmpty())
-          continue;
-        if (!seen.add(variable))
-          return variable;
-      }
+      if (pathPattern.hasPathVariable())
+        matchVariables.add(pathPattern.getPathVariable());
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.getVariable() != null && !boundVariables.contains(node.getVariable()))
+          matchVariables.add(node.getVariable());
+      for (final RelationshipPattern relationship : pathPattern.getRelationships())
+        if (relationship.getVariable() != null && !relationship.getVariable().isEmpty()
+            && !boundVariables.contains(relationship.getVariable()))
+          matchVariables.add(relationship.getVariable());
     }
-    return null;
+
+    final UnsatisfiableMatchStep noMatch = new UnsatisfiableMatchStep(repeatedVariable, context);
+    final AbstractExecutionStep step;
+    if (matchClause.isOptional())
+      step = new OptionalMatchStep(noMatch, noMatch, matchVariables, context);
+    else
+      step = noMatch;
+    if (currentStep != null)
+      step.setPrevious(currentStep);
+
+    boundVariables.addAll(matchVariables);
+    return step;
   }
 
   /**
