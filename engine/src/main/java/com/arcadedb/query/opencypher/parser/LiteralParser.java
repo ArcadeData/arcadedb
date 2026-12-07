@@ -209,6 +209,13 @@ final class LiteralParser {
       final boolean negative, final String originalText) {
     // a misplaced separator is a NumberFormatException, read by the caller as an invalid literal rather than an overflow
     final String plain = stripDigitSeparators(digits, radix);
+    // the lexer takes any letter after 0x / 0o into the token: a digit of another radix (0x1G, 0o18) or no digit at all is an
+    // invalid literal, not an overflow
+    if (plain.isEmpty())
+      throw new NumberFormatException(originalText);
+    for (int i = 0; i < plain.length(); i++)
+      if (!isDigit(plain.charAt(i), radix))
+        throw new NumberFormatException(originalText);
     final long val;
     try {
       val = Long.parseUnsignedLong(plain, radix);

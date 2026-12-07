@@ -166,6 +166,15 @@ class CypherLiteralAndBoundRegressionTest {
       for (final String literal : new String[] { "1__0", "1_", "0x1F_", "0x1__F", "0x_", "0o_", "1_e5", "1.5_" })
         assertRefused(database, "RETURN " + literal + " AS x", CommandParsingException.class, "InvalidNumberLiteral");
     }
+
+    // Regression: #13858
+    /** A digit of another radix after the prefix was reported as the misleading "Integer literal is too large". */
+    @Test
+    void hexadecimalAndOctalWithAForeignDigitAreInvalidNotTooLarge() {
+      for (final String literal : new String[] { "0x1G", "0xZZ", "0o18", "0o9", "-0x1G" })
+        assertRefused(database, "RETURN " + literal + " AS x", CommandParsingException.class, "InvalidNumberLiteral");
+      assertRefused(database, "RETURN 0x10000000000000000 AS x", CommandParsingException.class, "IntegerOverflow");
+    }
   }
 
   /**
