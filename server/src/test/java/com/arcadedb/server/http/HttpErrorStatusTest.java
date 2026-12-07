@@ -406,6 +406,25 @@ class HttpErrorStatusTest {
       });
     }
 
+    /**
+     * Issue #14114: an UPDATE ... MERGE payload that is not a map answered 500. A value of the wrong kind answers 400 as the same
+     * value under CONTENT does, and a list of other than one item as an invalid argument.
+     */
+    @Test
+    void mergePayloadThatIsNotAMapIsAClientError() throws Exception {
+      testEachServer(serverIndex -> {
+        executeCommand(serverIndex, "sql", "CREATE DOCUMENT TYPE P14114");
+        executeCommand(serverIndex, "sql", "INSERT INTO P14114 SET a = 1");
+
+        expect(serverIndex, "sql", "UPDATE P14114 MERGE 5", null, TypeMismatchException.class).contains("UPDATE MERGE");
+        expect(serverIndex, "sql", "UPDATE P14114 MERGE :p", new JSONObject().put("p", "x"), TypeMismatchException.class)
+            .contains("UPDATE MERGE");
+        expect(serverIndex, "sql", "UPDATE P14114 MERGE [1, 2]", null, InvalidArgumentException.class).contains("2 items");
+
+        post(serverIndex, "sql", "UPDATE P14114 MERGE {\"b\": 2}", null, 200);
+      });
+    }
+
     /** Asserts a 400 carrying the exception, and returns an assertion on its detail. */
     private AbstractStringAssert<?> expect(final int serverIndex, final String language, final String command,
         final JSONObject params, final Class<? extends Throwable> exception) throws Exception {
