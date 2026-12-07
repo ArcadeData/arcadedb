@@ -222,9 +222,17 @@ public class BoltStatementErrorReleaseIT extends BaseBoltServerTest {
     assertThat(String.valueOf(summary.message())).as("the statement itself is valid").doesNotContain("nknown function", "arity", "Failed to parse");
   }
 
-  /** The slot, the entry in the list of running statements and the result set are given back: waited for, as a dying thread does it last. */
+  /**
+   * The slot, the entry in the list of running statements and the result set are given back: waited for, as a dying thread does it last.
+   * <p>
+   * Awaitility's default replaces the JVM-wide uncaught exception handler while it polls and rethrows any {@link Throwable} that
+   * reaches it from ANY thread. A connection thread that ends with an {@link Error} is the outcome one test of this class asks for,
+   * and that thread hands its Error to the uncaught exception handler only after it closed the socket: when the dispatch lands
+   * inside the wait, Awaitility would report the very Error the test caused as the test's own failure. The wait leaves the
+   * handler alone, and asserts only what it names.
+   */
   private void assertResourcesGivenBack() {
-    await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+    await().atMost(Duration.ofSeconds(30)).dontCatchUncaughtExceptions().untilAsserted(() -> {
       assertThat(gate.getRunning()).as("admission slots in use").isZero();
       assertThat(getServer(0).getRunningQueries().getRunning()).as("running statements listed").noneMatch(q -> "bolt".equals(q.getProtocol()));
     });

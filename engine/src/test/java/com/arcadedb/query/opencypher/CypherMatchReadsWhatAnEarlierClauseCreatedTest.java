@@ -34,6 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * (a)-[:K]->(b)} created no relationship where Neo4j 5.26 creates 50. Every expected count below is the Neo4j 5.26 answer.
  */
 class CypherMatchReadsWhatAnEarlierClauseCreatedTest extends TestHelper {
+  private static final String EAGER = "EAGER (read/write barrier)";
 
   private final int bulkCreateBatchSize = (Integer) GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.getValue();
 
@@ -89,6 +90,39 @@ class CypherMatchReadsWhatAnEarlierClauseCreatedTest extends TestHelper {
     assertThat(count("UNWIND range(1, 300) AS i MERGE (a:P {id: i}) WITH a, i MATCH (b:Other {id: i}) MERGE (a)-[:K]->(b) "
         + "RETURN count(*) AS c")).isEqualTo(300L);
     assertThat(count("MATCH (a:P)-[r:K]->(b:Other) RETURN count(r) AS c")).isEqualTo(300L);
+  }
+
+  @Test
+  void aMatchOfACreatedLabelHasTheBarrierAndAMatchOfAnotherLabelKeepsStreaming() {
+    assertThat(explain("UNWIND range(1, 150) AS i MERGE (a:P {id: i}) WITH a MATCH (b:P) RETURN count(*)")).contains(EAGER);
+    assertThat(explain("UNWIND range(1, 150) AS i CREATE (a:P {id: i}) WITH a MATCH (b:P) RETURN count(*)")).contains(EAGER);
+    assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:P {id: i}) } MATCH (b:P) RETURN count(*)")).contains(EAGER);
+    assertThat(explain("UNWIND range(1, 150) AS i MERGE (a:P {id: i}) WITH a MATCH (b:Other) RETURN count(*)"))
+        .doesNotContain(EAGER);
+    assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:P {id: i}) } MATCH (b:Other) RETURN count(*)"))
+        .doesNotContain(EAGER);
+  }
+
+  @Test
+  void aMatchWhosePatternPredicateReadsACreatedLabelHasTheBarrier() {
+    assertThat(explain("UNWIND range(1, 150) AS i CREATE (:P {id: i}) WITH i MATCH (o:Other) "
+        + "WHERE EXISTS { MATCH (p:P {id: o.id}) } RETURN count(*)")).contains(EAGER);
+  }
+
+  @Test
+  void aMatchOfANodeBoundBeforeConflictsWithNothing() {
+    assertThat(explain("UNWIND range(1, 150) AS i MERGE (a:P {id: i}) WITH a MATCH (a) RETURN count(*)")).doesNotContain(EAGER);
+  }
+
+  @Test
+  void aCreateThatStartsTheStatementRunsOnceAndPlantsNoBarrier() {
+    assertThat(explain("CREATE (a:P {id: 1}) WITH a MATCH (b:P) RETURN count(*)")).doesNotContain(EAGER);
+  }
+
+  private String explain(final String cypher) {
+    try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + cypher)) {
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
   }
 
   private long count(final String cypher) {

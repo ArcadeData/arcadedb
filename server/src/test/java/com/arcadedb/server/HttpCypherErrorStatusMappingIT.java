@@ -22,6 +22,7 @@ import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
@@ -103,7 +104,7 @@ class HttpCypherErrorStatusMappingIT extends BaseGraphServerTest {
   void toStringOnListReturns400() throws Exception {
     testEachServer(serverIndex -> {
       final JSONObject json = executeCypher(serverIndex, "RETURN toString([1, 2, 3]) AS result", 400);
-      assertThat(json.getString("exception")).isEqualTo(CommandSemanticException.class.getName());
+      assertThat(json.getString("exception")).isEqualTo(TypeMismatchException.class.getName());
       // The real type message must reach the client, not "Error on transaction commit".
       assertThat(json.getString("detail")).contains("toString").contains("List");
       assertThat(json.getString("error")).doesNotContain("Error on transaction commit");
@@ -115,7 +116,7 @@ class HttpCypherErrorStatusMappingIT extends BaseGraphServerTest {
   void toStringOnEmptyListReturns400() throws Exception {
     testEachServer(serverIndex -> {
       final JSONObject json = executeCypher(serverIndex, "RETURN toString([]) AS result", 400);
-      assertThat(json.getString("exception")).isEqualTo(CommandSemanticException.class.getName());
+      assertThat(json.getString("exception")).isEqualTo(TypeMismatchException.class.getName());
       assertThat(json.getString("error")).doesNotContain("Error on transaction commit");
     });
   }
@@ -344,7 +345,7 @@ class HttpCypherErrorStatusMappingIT extends BaseGraphServerTest {
   void toFloatOnBooleanTrueReturns400() throws Exception {
     testEachServer(serverIndex -> {
       final JSONObject json = executeCypher(serverIndex, "RETURN toFloat(true) AS r", 400);
-      assertThat(json.getString("exception")).isEqualTo(CommandSemanticException.class.getName());
+      assertThat(json.getString("exception")).isEqualTo(TypeMismatchException.class.getName());
       assertThat(json.getString("detail")).contains("toFloat").contains("Boolean");
       assertThat(json.getString("error")).doesNotContain("Error on transaction commit");
     });
@@ -355,7 +356,7 @@ class HttpCypherErrorStatusMappingIT extends BaseGraphServerTest {
   void toFloatOnBooleanFalseReturns400() throws Exception {
     testEachServer(serverIndex -> {
       final JSONObject json = executeCypher(serverIndex, "RETURN toFloat(false) AS r", 400);
-      assertThat(json.getString("exception")).isEqualTo(CommandSemanticException.class.getName());
+      assertThat(json.getString("exception")).isEqualTo(TypeMismatchException.class.getName());
       assertThat(json.getString("error")).doesNotContain("Error on transaction commit");
     });
   }
@@ -365,7 +366,7 @@ class HttpCypherErrorStatusMappingIT extends BaseGraphServerTest {
   void toBooleanOnFloatReturns400() throws Exception {
     testEachServer(serverIndex -> {
       final JSONObject json = executeCypher(serverIndex, "RETURN toBoolean(1.5) AS r", 400);
-      assertThat(json.getString("exception")).isEqualTo(CommandSemanticException.class.getName());
+      assertThat(json.getString("exception")).isEqualTo(TypeMismatchException.class.getName());
       assertThat(json.getString("error")).doesNotContain("Error on transaction commit");
     });
   }

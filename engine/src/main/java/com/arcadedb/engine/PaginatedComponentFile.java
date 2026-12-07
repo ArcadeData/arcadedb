@@ -64,7 +64,8 @@ public class PaginatedComponentFile extends ComponentFile {
    * <p>
    * It is EXACT rather than an estimate, and the argument is short: a paginated component file is extended by
    * exactly one operation, {@link #write(MutablePage)}, which always writes one whole page at
-   * {@code pageNumber * pageSize}; nothing truncates it, and nothing else writes to the channel. Seeded from the
+   * {@code pageNumber * pageSize}, preceded by whole pages of zeros when that page lies past the end of the file
+   * ({@link #extendLock}, #14427); nothing truncates it, and nothing else writes to the channel. Seeded from the
    * real length at {@link #open}, advanced past every successful write, and re-seeded whenever the channel is
    * reopened or renamed, it therefore says exactly what {@code channel.size() / pageSize} says. The monotonic
    * {@code max} is not an approximation either: the value it maxes against is the file's own length, which only
@@ -142,6 +143,27 @@ public class PaginatedComponentFile extends ComponentFile {
    * because it is held across an fsync: a virtual thread blocked on a monitor pins its carrier thread.
    */
   private final ReentrantLock forceLock = new ReentrantLock();
+
+  /**
+   * Held by every {@link #write(MutablePage)} of a page at or past the end of the file, across the zeros it writes in
+   * front of the page and the page itself (issue #14427). Page numbers are handed out in one order and written in
+   * another (a transaction that rolled back never writes the page it reserved, the flush writes pages out of order), so a
+   * page can land past the end of the file. Written alone, it would leave the pages between the end and itself as a
+   * never-written, sparse region, which some storage (a network file system seen in production) reads back wrong, the
+   * real pages next to it included. So the gap is written with zeros first, which is exactly what a never-written page
+   * reads as everywhere else: nothing reads differently, the file just has no hole.
+   * <p>
+   * Why this cannot overwrite a page: a write below {@link #totalPages} never takes this lock, and a page at or past it
+   * is written only under it, with {@link #totalPages} raised past the page before the lock is released. So the gap,
+   * which starts at {@link #totalPages} read under the lock, holds no page anybody wrote. Taken BEFORE the channel read
+   * lock: {@link #reopenAndRetry} trades that read lock for the write lock, which a thread holding the read lock while
+   * waiting here would block forever. A ReentrantLock and not a monitor, like {@link #forceLock}: it is held across I/O.
+   */
+  private final ReentrantLock extendLock = new ReentrantLock();
+
+  /** The zeros a gap is written with, {@link #ZEROS_CHUNK} bytes at a time; read-only, shared through duplicates. */
+  private static final int        ZEROS_CHUNK = 64 * 1024;
+  private static final ByteBuffer ZEROS       = ByteBuffer.allocateDirect(ZEROS_CHUNK).asReadOnlyBuffer();
 
   /**
    * Metadata forces of this file against the directory forces that covered them, as generations (issue #11932).
@@ -293,6 +315,22 @@ public class PaginatedComponentFile extends ComponentFile {
   private void writeFully(final ByteBuffer buf, long pos) throws IOException {
     while (buf.hasRemaining())
       pos += channel.write(buf, pos);
+  }
+
+  /**
+   * Writes zeros from the end of the last whole page of the file up to {@code pageNumber}, so a page written past the end
+   * leaves no never-written region in front of it (issue #14427). A torn tail shorter than a page is overwritten too, as
+   * the page appended there would have done. Called with {@link #extendLock} and the channel read lock held.
+   */
+  private void writeZerosUpTo(final int pageNumber) throws IOException {
+    long pos = pageSize * (long) totalPages;
+    final long end = pageSize * (long) pageNumber;
+    while (pos < end) {
+      final ByteBuffer zeros = ZEROS.duplicate();
+      zeros.limit((int) Math.min(ZEROS_CHUNK, end - pos));
+      writeFully(zeros, pos);
+      pos += zeros.limit();
+    }
   }
 
   /** {@code channel.size()} with the same reopen as every other channel operation. Read lock held. */
@@ -577,6 +615,20 @@ public class PaginatedComponentFile extends ComponentFile {
     if (pageNumber < 0)
       throw new IllegalArgumentException("Invalid page number to write: " + pageNumber);
 
+    // A PAGE INSIDE THE FILE IS WRITTEN AS IT ALWAYS WAS. ONE AT OR PAST ITS END EXTENDS IT, UNDER THE LOCK THAT KEEPS THE
+    // ZEROS WRITTEN IN FRONT OF IT OFF EVERY PAGE ANOTHER THREAD WRITES (ISSUE #14427)
+    if (pageNumber < totalPages)
+      return writePage(page, pageNumber, false);
+
+    extendLock.lock();
+    try {
+      return writePage(page, pageNumber, true);
+    } finally {
+      extendLock.unlock();
+    }
+  }
+
+  private int writePage(final MutablePage page, final int pageNumber, final boolean extending) throws IOException {
     channelLock.readLock().lock();
     try {
       if (channel == null)
@@ -589,9 +641,14 @@ public class PaginatedComponentFile extends ComponentFile {
       buffer.clear();
       final long pos = page.getPhysicalSize() * (long) pageNumber;
       try {
+        if (extending)
+          writeZerosUpTo(pageNumber);
         writeFully(buffer, pos);
       } catch (final ClosedChannelException e) {
         reopenAndRetry("write", () -> {
+          // THE GAP IS MEASURED AGAIN: THE REOPEN RE-SEEDED THE PAGE COUNT FROM THE FILE, WHICH MAY ALREADY HOLD PART OF IT
+          if (extending)
+            writeZerosUpTo(pageNumber);
           buffer.clear();
           writeFully(buffer, pos);
         });
