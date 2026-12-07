@@ -19,7 +19,7 @@
 package com.arcadedb.query.opencypher.functions;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -91,7 +91,7 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
   @Test
   void avgRejectsNonNumericStrings() {
     assertThatThrownBy(() -> consume("UNWIND ['a', 'b'] AS val RETURN avg(val) AS result"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("avg()")
         .hasMessageContaining("STRING");
   }
@@ -99,7 +99,7 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
   @Test
   void avgRejectsBoolean() {
     assertThatThrownBy(() -> consume("UNWIND [true, 1] AS val RETURN avg(val) AS result"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("avg()")
         .hasMessageContaining("BOOLEAN");
   }
@@ -109,7 +109,7 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
     // avg() aggregates one scalar expression per row; handing it a LIST directly (rather than an
     // UNWOUND scalar) is the same out-of-domain mistake, not an implicit "sum the list" request.
     assertThatThrownBy(() -> consume("RETURN avg(['a', 'b']) AS result"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("avg()")
         .hasMessageContaining("LIST");
   }
@@ -436,10 +436,10 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
 
   @Test
   void sumRejectsNonNumericListLiteral() {
-    // sum(<list>) sums the list's own elements (unlike avg(), which has no such fallback), so each
-    // element is still held to the numeric domain.
+    // A LIST operand is a type error of its own, whatever its elements: sum() does not add the elements of a list, as avg()
+    // does not and as Neo4j answers (issue #13516). CypherNumericAggregateListOperandTest covers the list of numbers too.
     assertThatThrownBy(() -> consume("RETURN sum(['1', '2']) AS result"))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 

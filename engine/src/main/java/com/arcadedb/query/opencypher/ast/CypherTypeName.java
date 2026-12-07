@@ -82,8 +82,8 @@ public record CypherTypeName(String name, String elementName, boolean nonNull, b
 
   /**
    * Reduces a type name, its tokens upper-cased and separated by one space, to the canonical name of the type. The integer
-   * and float widths stay apart, because ArcadeDB stores each at its own width: {@code INT} is {@code INT32}, while
-   * {@code INTEGER} is the 64-bit generic Cypher integer.
+   * and float widths stay apart, because ArcadeDB stores each at its own width: {@code INT32} is the 32-bit integer, while
+   * {@code INTEGER} is the 64-bit generic Cypher integer, which {@code INT} is a synonym of, as in Neo4j (issue #14314).
    */
   public static String canonical(final String name) {
     return switch (name) {
@@ -91,8 +91,8 @@ public record CypherTypeName(String name, String elementName, boolean nonNull, b
       case "VARCHAR" -> "STRING";
       case "INTEGER8" -> "INT8";
       case "INTEGER16" -> "INT16";
-      case "INT", "INTEGER32" -> "INT32";
-      case "SIGNED INTEGER", "INT64", "INTEGER64" -> "INTEGER";
+      case "INTEGER32" -> "INT32";
+      case "INT", "SIGNED INTEGER", "INT64", "INTEGER64" -> "INTEGER";
       case "FLOAT64" -> "FLOAT";
       case "LOCAL TIMESTAMP", "TIMESTAMP WITHOUT TIMEZONE", "TIMESTAMP WITHOUT TIME ZONE" -> "LOCAL DATETIME";
       case "ZONED TIMESTAMP", "TIMESTAMP WITH TIMEZONE", "TIMESTAMP WITH TIME ZONE" -> "ZONED DATETIME";
@@ -106,5 +106,14 @@ public record CypherTypeName(String name, String elementName, boolean nonNull, b
       case "ANY MAP" -> "MAP";
       default -> name;
     };
+  }
+
+  /**
+   * {@link #canonical} for the coordinate type of a vector. An unsuffixed {@code INT} stays the 32-bit coordinate it was before
+   * {@code INT} became the 64-bit integer of the scalar type: the vector spelling is stored at its own width, and an index or a
+   * constraint declared with it keeps the {@code int[]} it holds.
+   */
+  public static String canonicalCoordinate(final String name) {
+    return "INT".equals(name) ? "INT32" : canonical(name);
   }
 }
