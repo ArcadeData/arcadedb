@@ -566,12 +566,14 @@ public enum Type {
       case BinaryTypes.TYPE_MAP -> value instanceof Map;
       // a LINK is read from a record or a RID, or from the text of a RID
       case BinaryTypes.TYPE_RID, BinaryTypes.TYPE_COMPRESSED_RID -> value instanceof Identifiable || value instanceof String text && RID.is(text);
-      case BinaryTypes.TYPE_BINARY -> value instanceof byte[] || value instanceof Binary;
+      // a BINARY is also read from a list of numbers, the form a JSON array of bytes arrives in (issue #6061 follow-up)
+      case BinaryTypes.TYPE_BINARY -> value instanceof byte[] || value instanceof Binary
+          || (value instanceof Collection<?> || value instanceof JSONArray) && areNumbers((Iterable<?>) value, false);
       case BinaryTypes.TYPE_DURATION -> value instanceof CypherDuration || value instanceof Duration || value instanceof Period
           || value instanceof String text && isDurationText(text);
-      case BinaryTypes.TYPE_ARRAY_OF_SHORTS, BinaryTypes.TYPE_ARRAY_OF_INTEGERS, BinaryTypes.TYPE_ARRAY_OF_LONGS,
-           BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED, BinaryTypes.TYPE_ARRAY_OF_DOUBLES,
-           BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> isArrayOfNumbers(value);
+      case BinaryTypes.TYPE_ARRAY_OF_SHORTS, BinaryTypes.TYPE_ARRAY_OF_INTEGERS, BinaryTypes.TYPE_ARRAY_OF_LONGS -> canBeNumberArrayKey(value, true);
+      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED, BinaryTypes.TYPE_ARRAY_OF_DOUBLES,
+           BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> canBeNumberArrayKey(value, false);
       default -> true;
     };
   }
@@ -584,24 +586,49 @@ public enum Type {
     }
   }
 
-  /** A primitive array or an array or collection of numbers: what an ARRAY_OF_* key is read from. */
-  private static boolean isArrayOfNumbers(final Object value) {
+  /**
+   * A primitive numeric array, or an array, a collection or a JSON array of numbers: what {@link #convert} reads an ARRAY_OF_* key
+   * from. A null or non-numeric element is refused, as the conversion refuses it. For an integral key type a fractional element is
+   * refused too: the conversion truncates it (1.5 to 1) and the lookup found a key the same predicate does not match without the
+   * index.
+   */
+  private static boolean canBeNumberArrayKey(final Object value, final boolean integral) {
+    if (value instanceof double[] doubles) {
+      if (integral)
+        for (final double element : doubles)
+          if (element != Math.rint(element))
+            return false;
+      return true;
+    }
+    if (value instanceof float[] floats) {
+      if (integral)
+        for (final float element : floats)
+          if (element != Math.rint(element))
+            return false;
+      return true;
+    }
     if (value.getClass().isArray()) {
       final Class<?> component = value.getClass().getComponentType();
       if (component.isPrimitive())
         return component != boolean.class && component != char.class;
-      for (final Object element : (Object[]) value)
-        if (!(element instanceof Number))
-          return false;
-      return true;
+      return areNumbers(Arrays.asList((Object[]) value), integral);
     }
-    if (value instanceof Collection<?> collection) {
-      for (final Object element : collection)
-        if (!(element instanceof Number))
-          return false;
-      return true;
-    }
-    return false;
+    return (value instanceof Collection<?> || value instanceof JSONArray) && areNumbers((Iterable<?>) value, integral);
+  }
+
+  private static boolean areNumbers(final Iterable<?> elements, final boolean integral) {
+    for (final Object element : elements)
+      if (!(element instanceof Number number) || integral && !isWholeNumber(number))
+        return false;
+    return true;
+  }
+
+  private static boolean isWholeNumber(final Number number) {
+    if (number instanceof Double || number instanceof Float)
+      return number.doubleValue() == Math.rint(number.doubleValue());
+    if (number instanceof BigDecimal decimal)
+      return decimal.signum() == 0 || decimal.stripTrailingZeros().scale() <= 0;
+    return true;
   }
 
   /**
