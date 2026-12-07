@@ -22,8 +22,10 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -235,6 +237,11 @@ public class Importer extends AbstractImporter {
     if (sourceSchema == null)
       throw new ImportException("Unable to determine the schema of the source '" + url + "'");
 
+    if (entityType == AnalyzedEntity.EntityType.DOCUMENT || entityType == AnalyzedEntity.EntityType.DATABASE)
+      checkDocumentsCarryTheTypeIdProperty(sourceSchema.getSchema());
+    if (entityType == AnalyzedEntity.EntityType.DOCUMENT)
+      createDeferredTypeIdProperty();
+
     updateDatabaseSchema(sourceSchema.getSchema());
 
     // THE SOURCE IS OWNED BY THIS SCOPE, NOT BY THE FIELD: AN IMPORT READS UP TO FOUR SOURCES (url, documents, vertices,
@@ -264,6 +271,36 @@ public class Importer extends AbstractImporter {
       if (context.getCreatedTotal() == createdBefore)
         context.addWarning("No record was created from the source '" + url + "', read as " + format.getFormat());
     }
+  }
+
+  /**
+   * Refuses a {@code typeIdProperty} the documents of a pure documents import would not carry: one their header has no column for,
+   * or one {@code documentPropertiesInclude} leaves out. The vertices route refuses it in {@code loadVertices()}; the documents route
+   * created the property and its unique index anyway and imported every document without a key, answering OK (issue #14273).
+   * <p>
+   * Checked here, after the analysis and before {@link #updateDatabaseSchema}, so a refused import creates no type, property or
+   * index on the url route, and no property or index on the documents route (see {@link #typeIdPropertyDeferredOn}). Against the
+   * columns the header declares, not the properties the analysis derived: a header-only source derives none, and a sample of short
+   * rows only some. Only formats that record a header (CSV) are checked; with vertices or edges in the same import the
+   * {@code typeIdProperty} is theirs.
+   */
+  private void checkDocumentsCarryTheTypeIdProperty(final AnalyzedSchema schema) {
+    if (settings.typeIdProperty == null || settings.vertices != null || settings.edges != null)
+      return;
+
+    final List<String> headerNames = schema.getHeaderNames(settings.documentTypeName);
+    if (headerNames == null)
+      return;
+
+    if (!headerNames.contains(settings.typeIdProperty))
+      throw new IllegalArgumentException(
+          "Property Id '" + settings.documentTypeName + "." + settings.typeIdProperty + "' is null. Importing is aborted");
+
+    if (settings.documentPropertiesInclude != null && !"*".equalsIgnoreCase(settings.documentPropertiesInclude) && !Arrays.asList(settings.documentPropertiesInclude.split(","))
+        .contains(settings.typeIdProperty))
+      throw new IllegalArgumentException(
+          "Property Id '" + settings.documentTypeName + "." + settings.typeIdProperty + "' is not in documentPropertiesInclude '"
+              + settings.documentPropertiesInclude + "'. Importing is aborted");
   }
 
   /** How many of the four sources of an import are set. */

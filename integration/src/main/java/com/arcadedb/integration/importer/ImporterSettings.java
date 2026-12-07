@@ -268,9 +268,10 @@ public class ImporterSettings {
     case "parallel" -> {
       // IT IS THE NUMBER OF BUCKETS OF EVERY TYPE THE IMPORT CREATES AND THE SIZE OF THE ASYNC POOL: 0 OR LESS CREATED A TYPE WITH NO
       // BUCKET AND THEN FAILED ON THE FIRST RECORD, "Cannot retrieve a bucket for type"
-      parallel = Integer.parseInt(value);
-      if (parallel < 1)
+      final int parsed = Integer.parseInt(value);
+      if (parsed < 1)
         throw new IllegalArgumentException("Invalid value '" + value + "' for -parallel. It must be at least 1");
+      parallel = parsed;
     }
     case "typeIdProperty" -> typeIdProperty = value;
     case "typeIdUnique" -> typeIdPropertyIsUnique = parseStrictBoolean(name, value);

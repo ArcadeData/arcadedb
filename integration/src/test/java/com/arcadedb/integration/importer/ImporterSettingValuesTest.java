@@ -18,8 +18,12 @@
  */
 package com.arcadedb.integration.importer;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.integration.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -107,5 +111,92 @@ class ImporterSettingValuesTest {
 
     assertThatThrownBy(() -> importDocumentsOf("name,id\nA\nB,2\n", "-typeIdProperty", "nosuch", "-analysisLimitEntries", "1"))
         .hasStackTraceContaining("Property Id 'Doc.nosuch' is null");
+  }
+
+  @Test
+  void aRefusedTypeIdPropertyLeavesNoPropertyNorIndexBehind() {
+    assertThatThrownBy(() -> importDocuments("-typeIdProperty", "nosuch", "-typeIdUnique", "true")).hasStackTraceContaining(
+        "Property Id 'Doc.nosuch' is null");
+
+    try (final Database database = new DatabaseFactory(DATABASE).open()) {
+      final DocumentType type = database.getSchema().getType("Doc");
+      assertThat(type.existsProperty("nosuch")).isFalse();
+      assertThat(type.getAllIndexes(false)).isEmpty();
+      assertThat(database.countType("Doc", false)).isZero();
+    }
+  }
+
+  @Test
+  void aTypeIdPropertyOfTheHeaderGetsItsIndex() throws Exception {
+    importDocuments("-typeIdProperty", "id", "-typeIdUnique", "true", "-typeIdType", "String");
+
+    try (final Database database = new DatabaseFactory(DATABASE).open()) {
+      final DocumentType type = database.getSchema().getType("Doc");
+      assertThat(type.existsProperty("id")).isTrue();
+      assertThat(type.getProperty("id").getType()).isEqualTo(Type.STRING);
+      assertThat(type.getAllIndexes(false)).hasSize(1);
+      assertThat(type.getAllIndexes(false).iterator().next().isUnique()).isTrue();
+      assertThat(database.countType("Doc", false)).isEqualTo(2L);
+      assertThat(database.query("sql", "select from Doc where id = '2'").next().<String>getProperty("name")).isEqualTo("B");
+    }
+  }
+
+  @Test
+  void aTypeIdPropertyLeftOutByThePropertiesIncludeIsRefused() {
+    assertThatThrownBy(() -> importDocuments("-typeIdProperty", "id", "-documentPropertiesInclude", "name")).hasStackTraceContaining(
+        "Property Id 'Doc.id' is not in documentPropertiesInclude 'name'");
+  }
+
+  @Test
+  void anUnknownVerticesFileTypeIsRefused() throws Exception {
+    Files.writeString(FILE.toPath(), "id,name\n1,A\n", StandardCharsets.UTF_8);
+    assertThatThrownBy(() -> new Importer(
+        new String[] { "-vertices", "file://" + FILE.getAbsolutePath(), "-database", DATABASE, "-forceDatabaseCreate", "true",
+            "-typeIdProperty", "id", "-verticesFileType", "csvx" }).load()).hasStackTraceContaining("File type 'csvx' is not supported");
+  }
+
+  @Test
+  void aSourceWithNoKnownExtensionIsStillSniffed() throws Exception {
+    final File unnamed = new File("target/importer-setting-values.dat");
+    try {
+      Files.writeString(unnamed.toPath(), "id,name\n1,A\n2,B\n", StandardCharsets.UTF_8);
+      new Importer(new String[] { "-documents", "file://" + unnamed.getAbsolutePath(), "-database", DATABASE, "-forceDatabaseCreate",
+          "true", "-documentType", "Doc" }).load();
+
+      try (final Database database = new DatabaseFactory(DATABASE).open()) {
+        assertThat(database.countType("Doc", false)).isEqualTo(2L);
+      }
+    } finally {
+      unnamed.delete();
+    }
+  }
+
+  /** The route of the issue: IMPORT DATABASE with documentType, where the type is created from the analysis of the url source. */
+  @Test
+  void theSqlImportRefusesEachSettingAndCreatesNoSchema() throws Exception {
+    Files.writeString(FILE.toPath(), "id,name\n1,A\n2,B\n", StandardCharsets.UTF_8);
+    final String importSql = "IMPORT DATABASE file://" + FILE.getAbsolutePath() + " WITH documentType = D, ";
+
+    final Database database = new DatabaseFactory(DATABASE).create();
+    try {
+      assertThatThrownBy(() -> database.command("sql", importSql + "fileType = 'csvx'")).hasStackTraceContaining(
+          "File type 'csvx' is not supported");
+      // A SETTING REFUSED WITH IllegalArgumentException IS ANSWERED AS A FAIL RESULT, NOT THROWN (ImportDatabaseStatement)
+      final Result refusedParallel = database.command("sql", importSql + "`parallel` = 0").next();
+      assertThat(refusedParallel.<String>getProperty("result")).isEqualTo("FAIL");
+      assertThat(refusedParallel.<String>getProperty("reason")).contains("Invalid value '0' for -parallel");
+      assertThatThrownBy(() -> database.command("sql", importSql + "typeIdProperty = nosuch, typeIdUnique = true"))
+          .hasStackTraceContaining("Property Id 'D.nosuch' is null");
+
+      assertThat(database.getSchema().existsType("D")).isFalse();
+
+      database.command("sql", importSql + "typeIdProperty = id, typeIdUnique = true");
+      assertThat(database.countType("D", false)).isEqualTo(2L);
+      assertThat(database.getSchema().getType("D").getAllIndexes(false)).hasSize(1);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+      database.drop();
+    }
   }
 }
