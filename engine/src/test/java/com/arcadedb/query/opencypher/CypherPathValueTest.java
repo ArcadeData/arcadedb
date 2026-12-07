@@ -23,7 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -454,20 +454,20 @@ class CypherPathValueTest {
     void pathFunctionsRefuseANonPath() {
       for (final String function : new String[] { "nodes", "relationships", "length" })
         assertThatThrownBy(() -> single("RETURN " + function + "({a: 1}) AS x"))
-            .isInstanceOf(CommandSemanticException.class)
+            .isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("PATH");
 
       // a list is not a path either, even a one-element list of a node, which used to read as a zero-length path
       assertThatThrownBy(() -> single("MATCH (n:City {name: 'A'}) RETURN length([n]) AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("PATH");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("PATH");
       assertThatThrownBy(() -> single("MATCH (n:City {name: 'A'}) RETURN nodes([n]) AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("PATH");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("PATH");
       assertThatThrownBy(() -> single("MATCH p = (:City {name: 'A'})-[:ROAD]->() RETURN apoc.path.slice(p, 'one') AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("INTEGER");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("INTEGER");
 
       // a {_type: 'path'} map whose counts do not make a path is not one
       assertThatThrownBy(() -> single("MATCH (n:City {name: 'A'}) RETURN nodes({_type: 'path', nodes: [n, n], relationships: []}) AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("PATH");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("PATH");
 
       // length() of a string keeps answering its length, as it always has
       assertThat(single("RETURN length('abc') AS l").<Long>getProperty("l")).isEqualTo(3L);
@@ -743,7 +743,7 @@ class CypherPathValueTest {
     @Test
     void aNonPathArgumentIsStillRefused() {
       assertThatThrownBy(() -> single("RETURN path.elements(1) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("PATH");
     }
 
