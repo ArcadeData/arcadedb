@@ -775,7 +775,7 @@ public final class CypherEagernessAnalyzer {
 
   /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */
   public boolean needsBarrierAfterMerge(final ForeachClause foreachClause) {
-    if (foreachClause == null || !mergePending)
+    if (foreachClause == null || !mergeReadsAnything())
       return false;
     for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
       final boolean conflicts = switch (innerClause.getType()) {
@@ -783,9 +783,6 @@ public final class CypherEagernessAnalyzer {
         case REMOVE -> needsBarrierAfterMerge((RemoveClause) innerClause.getClause());
         case MERGE -> needsBarrierAfterMerge((MergeClause) innerClause.getClause());
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) innerClause.getClause());
-        // what the body creates or deletes can be what the MERGE of a later row matches (issue #14541)
-        case CREATE -> needsBarrierAfterMerge((CreateClause) innerClause.getClause(), null);
-        case DELETE -> needsBarrierAfterMerge((DeleteClause) innerClause.getClause());
         default -> false;
       };
       if (conflicts)

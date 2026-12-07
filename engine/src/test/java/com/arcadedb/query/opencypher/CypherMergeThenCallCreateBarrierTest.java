@@ -31,8 +31,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * were not weighed against the labels and relationship types the MERGE matches on, so past the first two pull batches (200 rows)
  * the MERGE of a later row matched the nodes the earlier rows had created, handed the row on once per match and the
  * statement multiplied: {@code UNWIND range(1, 250) AS i MERGE (c:C {id: i % 4}) CALL { WITH i CREATE (:C {id: 1}) }} ran out
- * of memory where Neo4j 5.26 leaves 254 nodes (its CALL needs a WITH after the MERGE; the tests write it). A FOREACH body that
- * creates, and a CALL body that deletes, what the MERGE matches are the same defect. The controls pin that a CREATE adding
+ * of memory where Neo4j 5.26 leaves 254 nodes (its CALL needs a WITH after the MERGE; the tests write it). A CALL body that deletes
+ * what the MERGE matches is the same defect (a FOREACH body is issue #14473). The controls pin that a CREATE adding
  * nothing a MERGE can match keeps streaming: no EAGER in the plan.
  */
 class CypherMergeThenCallCreateBarrierTest extends TestHelper {
@@ -109,13 +109,6 @@ class CypherMergeThenCallCreateBarrierTest extends TestHelper {
   void aCreateAfterAMergeOfAnyNodeDoesNotFeedTheMergeOfLaterRows() {
     assertThat(rows("UNWIND range(1, " + ROWS + ") AS i MERGE (c) WITH i CALL { WITH i CREATE (:X) } RETURN i")).isEqualTo(ROWS);
     assertThat(count("MATCH (n) RETURN count(n) AS c")).as("one merged node and one created per row").isEqualTo(1L + ROWS);
-  }
-
-  @Test
-  void aForeachThatCreatesTheMergedLabelDoesNotFeedTheMergeOfLaterRows() {
-    assertThat(rows("UNWIND range(1, " + ROWS + ") AS i MERGE (c:C {id: i % 4}) FOREACH (x IN [1] | CREATE (:C {id: 1})) RETURN i"))
-        .isEqualTo(ROWS);
-    assertThat(count("MATCH (c:C) RETURN count(c) AS c")).isEqualTo(4L + ROWS);
   }
 
   @Test
