@@ -1300,7 +1300,9 @@ public class MatchExecutionPlanner {
     final String typeName = aliasTypes.get(alias);
     final String bucketName = aliasBuckets.get(alias);
     final Rid rid = aliasRids.get(alias);
-    final WhereClause filter = aliasFilters.get(alias);
+    // WHAT THE NODE IS FILTERED BY BEFORE ANY WALK HAS GIVEN $depth A VALUE: THE where: OF A RECURSIVE HOP THAT READS $depth BELONGS TO THAT HOP AND
+    // IS APPLIED TO THE NODES IT RETURNS. IT WOULD BE FALSE FOR EVERY ROOT CANDIDATE HERE WHEN THE HOP'S SOURCE AND TARGET ARE THE SAME ALIAS
+    final WhereClause filter = aliasDepthFreeFilters.get(alias);
 
     final FromItem fromItem = new FromItem();
     if (rid != null)
@@ -1452,9 +1454,11 @@ public class MatchExecutionPlanner {
    * {@code $depth} is the one exception: it belongs to the recursive hop it is written on (the depth of its walk), and means nothing on
    * another occurrence of the alias, where no walk has given {@code $depth} a value.
    * <p>
-   * {@code aliasFilters} (see {@link #addAliases}) holds the same merge once per alias, {@code $depth} included, and is what the root
-   * fetch and the dependencies read. {@code aliasDepthFreeFilters} is that merge without the occurrences that read {@code $depth}, by the
-   * same rule as here, and is what the reverse walk applies to the node it arrives at ({@code EdgeTraversal.leftFilter}, issue #12960).
+   * {@code aliasFilters} (see {@link #addAliases}) holds the same merge once per alias, {@code $depth} included, and is what the
+   * dependencies read. {@code aliasDepthFreeFilters} is that merge without the occurrences that read {@code $depth}, by the
+   * same rule as here, and is what the root fetch applies to the node it binds (a hop whose source and target are the same alias gives
+   * the root a {@code where:} that reads {@code $depth}) and what the reverse walk applies to the node it arrives at
+   * ({@code EdgeTraversal.leftFilter}, issue #12960).
    * They have to answer the same where: for a node, so a change to how the where:s of an alias are combined belongs in all of them.
    */
   private void rebindFilters() {
