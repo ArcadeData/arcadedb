@@ -64,6 +64,24 @@ class ServerSecurityDatabaseUserGroupAccessTest {
       assertThat(user.requestAccessOnDatabase(access)).isFalse();
   }
 
+  /**
+   * An element that is not a string at all is the same hand-editing mistake: it grants nothing and does not take the
+   * accesses written next to it down with it.
+   */
+  @Test
+  void nonStringDatabaseAccessElementGrantsNothingAndKeepsTheOthers() {
+    final ServerSecurityDatabaseUser user = new ServerSecurityDatabaseUser("testdb", "testuser", new String[] { "writers" });
+
+    final JSONObject groups = new JSONObject(
+        "{\"writers\":{\"access\":[null,5,{\"name\":\"updateSecurity\"},[\"updateSecurity\"],\"updateSchema\"]}}");
+
+    assertThatCode(() -> user.updateDatabaseConfiguration(groups)).doesNotThrowAnyException();
+
+    assertThat(user.requestAccessOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA)).isTrue();
+    assertThat(user.requestAccessOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY)).isFalse();
+    assertThat(user.requestAccessOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_DATABASE_SETTINGS)).isFalse();
+  }
+
   @Test
   void knownDatabaseAccessNameIsGranted() {
     final ServerSecurityDatabaseUser user = new ServerSecurityDatabaseUser("testdb", "testuser", new String[] { "writers" });

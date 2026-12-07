@@ -139,9 +139,8 @@ public class ServerControlPlane {
       .map(v -> v.name).toList();
 
   /**
-   * The record-level access names a group's {@code types} may carry. They are the four the permission map reads, not
-   * the four of {@link com.arcadedb.security.SecurityDatabaseUser#ACCESS}: the delete one is spelled
-   * {@code deleteRecord} there.
+   * The record-level access names a group's {@code types} or a token's permissions may carry: the four the permission
+   * map reads.
    */
   private static final List<String> RECORD_ACCESS_NAMES = List.of("createRecord", "readRecord", "updateRecord", "deleteRecord");
 
@@ -1663,8 +1662,10 @@ public class ServerControlPlane {
    */
   private static JSONArray validateDatabaseAccess(final JSONArray access) {
     for (int i = 0; i < access.length(); i++) {
-      final String value = access.getString(i);
-      if (!DATABASE_ACCESS_NAMES.contains(value))
+      // NOT getString(): it answers a JSON object or a null with a JSONException about the array position, and turns a
+      // number into its text. Anything that is not one of the known names is the same mistake and gets the same message
+      final Object value = access.get(i);
+      if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
         throw new IllegalArgumentException("Unknown database access '" + value + "': the allowed values are "
             + String.join(", ", DATABASE_ACCESS_NAMES) + ". The record-level accesses (" + String.join(", ", RECORD_ACCESS_NAMES)
             + ") belong under the 'types' key of the group");
@@ -1820,9 +1821,6 @@ public class ServerControlPlane {
       throw new NotFoundException("Token not found");
   }
 
-  private static final Set<String> VALID_TOKEN_ACCESS_VALUES = Set.of(
-      "createRecord", "readRecord", "updateRecord", "deleteRecord");
-
   /**
    * Checks the shape of a token's permission document, returning the complaint or null. It is a
    * shape check, not a semantic one: an unknown type name is allowed - the type may be created later -
@@ -1844,9 +1842,9 @@ public class ServerControlPlane {
 
           for (int i = 0; i < access.length(); i++) {
             final String value = access.getString(i);
-            if (!VALID_TOKEN_ACCESS_VALUES.contains(value))
+            if (!RECORD_ACCESS_NAMES.contains(value))
               return "Invalid access value '" + value + "' in permissions.types." + typeName
-                  + ". Valid values: " + VALID_TOKEN_ACCESS_VALUES;
+                  + ". Valid values: " + RECORD_ACCESS_NAMES;
           }
         }
       }

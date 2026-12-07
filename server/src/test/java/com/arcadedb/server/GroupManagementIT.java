@@ -410,6 +410,34 @@ class GroupManagementIT extends BaseGraphServerTest {
     });
   }
 
+  /**
+   * Issue #14077, the same mistake in another shape: an {@code access} element that is not a string (a number, a JSON
+   * null, an object) is not a known access either, and is refused with the same message instead of being stored.
+   */
+  @Test
+  void groupWithNonStringDatabaseAccessIsRefused() throws Exception {
+    testEachServer(serverIndex -> {
+      for (final String access : new String[] { "[5]", "[null]", "[{\"name\":\"updateSchema\"}]", "[\"updateSchema\",true]" }) {
+        final HttpURLConnection connection = (HttpURLConnection) new URL(
+            "http://127.0.0.1:" + getServerHttpPort(serverIndex) + "/api/v1/server/groups").openConnection();
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Authorization", basicAuth());
+        connection.setDoOutput(true);
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.getOutputStream().write(("{\"database\":\"*\",\"name\":\"badshape\",\"access\":" + access + "}").getBytes());
+        connection.connect();
+
+        try {
+          assertThat(connection.getResponseCode()).as(access).isEqualTo(400);
+          assertThat(new JSONObject(readError(connection)).getString("error")).as(access).contains("Unknown database access")
+              .contains("updateSchema");
+        } finally {
+          connection.disconnect();
+        }
+      }
+    });
+  }
+
   private void postGroup(final int serverIndex, final JSONObject payload) throws Exception {
     final HttpURLConnection connection = (HttpURLConnection) new URL(
         "http://127.0.0.1:" + getServerHttpPort(serverIndex) + "/api/v1/server/groups").openConnection();

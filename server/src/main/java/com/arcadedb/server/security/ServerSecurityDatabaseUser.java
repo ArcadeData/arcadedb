@@ -346,14 +346,20 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     if (access != null) {
       // UPDATE THE ARRAY WITH LATEST CONFIGURATION
       for (int i = 0; i < access.length(); i++) {
-        final DATABASE_ACCESS value = DATABASE_ACCESS.getByName(access.getString(i));
         // A NAME THE ENGINE DOES NOT KNOW GRANTS NOTHING: the group can also come from a hand-edited
         // server-groups.json, so the lookup here has no answer for a name that is not one of ours, and the
         // request that asked for the access used to die with a NullPointerException instead of being denied
-        // (issue #14077). The route that creates a group refuses such a name before it is stored; here the safe
-        // direction is to deny.
-        if (value == null)
+        // (issue #14077). The same holds for an element that is not a string at all, which getString() refuses with
+        // an exception. The route that creates a group refuses both before they are stored; here the safe direction
+        // is to deny, and to say so in the log, because a group that silently grants nothing is hard to diagnose.
+        final Object name = access.get(i);
+        final DATABASE_ACCESS value = name instanceof final String string ? DATABASE_ACCESS.getByName(string) : null;
+        if (value == null) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Ignoring unknown database access '%s' in the groups of user '%s' on database '%s': it grants nothing", name,
+              userName, databaseName);
           continue;
+        }
         newDatabaseAccessMap[value.ordinal()] = true;
       }
     }
