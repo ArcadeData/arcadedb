@@ -173,6 +173,10 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     super(mainIndex, database, name, unique, filePath, id, mode, pageSize, version);
   }
 
+  /**
+   * The live entries of the key in the compacted series. A key no page holds answers with the immutable
+   * {@link Collections#emptySet()} (issue #13243): callers must not modify the returned set.
+   */
   public Set<IndexCursorEntry> get(final Object[] keys, final int limit) {
     checkForNulls(keys);
 
@@ -181,12 +185,12 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       return Collections.emptySet();
 
     try {
-      final Set<IndexCursorEntry> set = new HashSet<>();
+      final EntryCollector sink = resultSetSink(keys, convertedKeys, limit);
 
       // SEARCH IN COMPACTED INDEX
-      searchInCompactedIndex(convertedKeys, resultSetSink(keys, convertedKeys, limit, set));
+      searchInCompactedIndex(convertedKeys, sink);
 
-      return set;
+      return sink.entries();
 
     } catch (final IOException e) {
       throw new DatabaseOperationException("Cannot lookup key '" + Arrays.toString(keys) + "' in index '" + componentName + "'", e);
