@@ -30,6 +30,7 @@ import com.arcadedb.function.agg.CollectFunction;
 import com.arcadedb.function.agg.CypherAvgFunction;
 import com.arcadedb.function.agg.CypherMaxFunction;
 import com.arcadedb.function.agg.CypherMinFunction;
+import com.arcadedb.function.agg.CypherSumFunction;
 import com.arcadedb.function.agg.DistinctAggregationWrapper;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
@@ -49,6 +50,7 @@ import com.arcadedb.function.convert.ToStringListFunction;
 import com.arcadedb.function.convert.ValueTypeFunction;
 import com.arcadedb.function.cypher.CustomFunctionAdapter;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherFunctionHelper.Clock;
 import com.arcadedb.function.cypher.CypherNumericAggregateBridge;
 import com.arcadedb.function.cypher.LoadCSVFileFunction;
 import com.arcadedb.function.cypher.LoadCSVLineNumberFunction;
@@ -190,7 +192,7 @@ public class CypherFunctionFactory {
 
     // Aggregation functions
     mapping.put("count", "count");
-    mapping.put("sum", "sum");
+    // sum is handled as Cypher-specific: an INTEGER total past the long range is a long overflow, not a DECIMAL (issue #12993)
     // avg is handled as Cypher-specific (always returns Double, matching Neo4j)
     // min/max handled as Cypher-specific to support mixed-type comparison
     mapping.put("stdev", "stddev");
@@ -373,7 +375,7 @@ public class CypherFunctionFactory {
    * Whether {@code lowercaseName} is one of APOC's aggregating {@code apoc.agg.*} functions, unless an application registered a
    * function of its own under the name (issue #12102).
    */
-  private static boolean isApocAggregate(final String lowercaseName) {
+  public static boolean isApocAggregate(final String lowercaseName) {
     return lowercaseName.startsWith(ApocAggregates.PREFIX) && ApocAggregates.isAggregate(lowercaseName)
         && CypherFunctionRegistry.isBuiltInOrUnregistered(lowercaseName);
   }
@@ -410,8 +412,8 @@ public class CypherFunctionFactory {
    * Reads the statement's own calls, the ones of every statement nested in it ({@code CALL { ... }} subqueries and
    * {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expressions, at any depth) and of the branches of a UNION or a
    * conditional query. The resolution is the chain of {@code CallStep.executeCall}: a
-   * registered procedure, a registered function, a user-defined function of {@code database}, then the SQL function the name
-   * spells in full or behind the {@code sql.} prefix.
+   * registered procedure, a registered function, the SQL function the name spells in full or behind the {@code sql.} prefix, then
+   * a user-defined function of {@code database}: a built-in is always the one a call by its name runs.
    */
   public void checkCalledProceduresResolve(final CypherStatement statement, final Database database) {
     if (statement instanceof UnionStatement union) {
@@ -467,11 +469,14 @@ public class CypherFunctionFactory {
     if (call.resolveProcedure() != null)
       return true;
     final String name = call.getProcedureName();
-    if (CypherFunctionRegistry.get(name) != null || CustomFunctionAdapter.exists(database.getSchema(), name))
+    if (CypherFunctionRegistry.get(name) != null)
       return true;
-    return sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
+    // in the order CallStep.executeCall resolves them: the SQL function before a user-defined one
+    if (sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
         name.substring(SQL_PREFIX.length()) :
-        name);
+        name))
+      return true;
+    return CustomFunctionAdapter.exists(database.getSchema(), name);
   }
 
   private StatelessFunction getOrCreateCustomFunctionAdapter(final String functionName) {
@@ -497,6 +502,17 @@ public class CypherFunctionFactory {
    */
   private boolean isCypherSpecificFunction(final String functionName) {
     return CypherBuiltinFunctions.isBuiltin(functionName);
+  }
+
+  /**
+   * The openCypher {@code sum()}: an integral total past the {@code long} range is a {@code long overflow} (issue #12993), and a
+   * LIST or MAP operand is a type error, as for the other numeric aggregations (issue #13516), so it goes through the same bridge
+   * with the domain of {@link #NUMERIC_AGGREGATE_DOMAINS}.
+   */
+  private static StatelessFunction createCypherSum(final boolean distinct) {
+    final StatelessFunction sum = new CypherNumericAggregateBridge(new CypherSumFunction(), "sum",
+        NUMERIC_AGGREGATE_DOMAINS.get("sum"));
+    return distinct ? new DistinctAggregationWrapper(sum) : sum;
   }
 
   /**
@@ -601,6 +617,7 @@ public class CypherFunctionFactory {
       case "valuetype" -> new ValueTypeFunction();
       // Aggregation functions
       case "avg" -> distinct ? new DistinctAggregationWrapper(new CypherAvgFunction()) : new CypherAvgFunction();
+      case "sum" -> createCypherSum(distinct);
       case "collect", "collect_list" -> distinct ? new CollectDistinctFunction() : new CollectFunction();
       case "min" -> distinct ? new DistinctAggregationWrapper(new CypherMinFunction()) : new CypherMinFunction();
       case "max" -> distinct ? new DistinctAggregationWrapper(new CypherMaxFunction()) : new CypherMaxFunction();
@@ -655,13 +672,23 @@ public class CypherFunctionFactory {
       case "duration.inmonths" -> new DurationInMonthsFunction();
       case "duration.indays" -> new DurationInDaysFunction();
       case "duration.inseconds" -> new DurationInSecondsFunction();
-      // Temporal clock functions (aliases for no-arg constructors)
-      case "date.realtime", "date.statement", "date.transaction" -> new DateConstructorFunction();
-      case "localtime.realtime", "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
-      case "time.realtime", "time.statement", "time.transaction" -> new TimeConstructorFunction();
-      case "localdatetime.realtime", "localdatetime.statement", "localdatetime.transaction" ->
-          new LocalDateTimeConstructorFunction();
-      case "datetime.realtime", "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      // Temporal clock functions (aliases for no-arg constructors). X.statement answers the statement's pinned instant,
+      // X.transaction the transaction's (issue #13852), X.realtime reads the wall clock at each evaluation (issue #13853)
+      case "date.statement" -> new DateConstructorFunction();
+      case "date.transaction" -> new DateConstructorFunction(Clock.TRANSACTION);
+      case "date.realtime" -> new DateConstructorFunction(Clock.REALTIME);
+      case "localtime.statement" -> new LocalTimeConstructorFunction();
+      case "localtime.transaction" -> new LocalTimeConstructorFunction(Clock.TRANSACTION);
+      case "localtime.realtime" -> new LocalTimeConstructorFunction(Clock.REALTIME);
+      case "time.statement" -> new TimeConstructorFunction();
+      case "time.transaction" -> new TimeConstructorFunction(Clock.TRANSACTION);
+      case "time.realtime" -> new TimeConstructorFunction(Clock.REALTIME);
+      case "localdatetime.statement" -> new LocalDateTimeConstructorFunction();
+      case "localdatetime.transaction" -> new LocalDateTimeConstructorFunction(Clock.TRANSACTION);
+      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(Clock.REALTIME);
+      case "datetime.statement" -> new DateTimeConstructorFunction();
+      case "datetime.transaction" -> new DateTimeConstructorFunction(Clock.TRANSACTION);
+      case "datetime.realtime" -> new DateTimeConstructorFunction(Clock.REALTIME);
       default -> throw new CommandExecutionException("Cypher function not implemented: " + functionName);
     };
   }

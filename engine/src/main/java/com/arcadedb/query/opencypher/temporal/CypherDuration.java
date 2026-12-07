@@ -59,7 +59,7 @@ public class CypherDuration implements CypherTemporalValue {
   private static final BigInteger SECONDS_PER_DAY           = BigInteger.valueOf(86_400L);
   private static final BigInteger NANOS_PER_SECOND_BIG      = BigInteger.valueOf(NANOS_PER_SECOND);
   private static final String[] WHOLE_UNIT_KEYS = { "years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds" };
-  private static final Set<String> DURATION_KEYS = Set.of("years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds",
+  static final Set<String> DURATION_KEYS = Set.of("years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds",
       "milliseconds", "microseconds", "nanoseconds");
 
   private final long months;
@@ -195,10 +195,12 @@ public class CypherDuration implements CypherTemporalValue {
   }
 
   public static CypherDuration fromMap(final Map<String, Object> map) {
+    // The keys are read case-insensitively, as Neo4j reads them (issue #13923)
+    final Map<String, Object> fields = TemporalMapFields.canonicalKeys(map);
     try {
-      return fromMapInternal(map);
+      return fromMapInternal(fields);
     } catch (final ArithmeticException e) {
-      throw new ArithmeticErrorException("Duration fields overflow: " + map);
+      throw new ArithmeticErrorException("Duration fields overflow: " + fields);
     }
   }
 
@@ -573,8 +575,17 @@ public class CypherDuration implements CypherTemporalValue {
   }
 
   private long subSecondTotal(final long unitsPerSecond, final long fraction, final String name) {
+    // A negative duration is a negative 'seconds' plus a positive fraction, so 'seconds * unitsPerSecond' alone can pass
+    // Long.MIN_VALUE while the total does not (the duration of exactly Long.MIN_VALUE nanoseconds, issue #13715). Borrowing
+    // one second makes both terms non-positive: then an overflow can only mean the total itself does not fit
+    long wholeSeconds = seconds;
+    long rest = fraction;
+    if (wholeSeconds < 0 && rest > 0) {
+      ++wholeSeconds;
+      rest -= unitsPerSecond;
+    }
     try {
-      return Math.addExact(Math.multiplyExact(seconds, unitsPerSecond), fraction);
+      return Math.addExact(Math.multiplyExact(wholeSeconds, unitsPerSecond), rest);
     } catch (final ArithmeticException e) {
       throw new ArithmeticErrorException("Duration " + this + " does not fit the '" + name + "' accessor");
     }
