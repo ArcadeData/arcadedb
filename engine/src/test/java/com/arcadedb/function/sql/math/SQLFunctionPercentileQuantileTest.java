@@ -61,6 +61,19 @@ class SQLFunctionPercentileQuantileTest extends TestHelper {
     assertThat(single("SELECT percentile(v, '0.5') AS p FROM Score")).isEqualTo(3.0);
   }
 
+  /**
+   * ts.percentile() documents the same 0..1 range, but its range check let NaN through: the position of the percentile was NaN,
+   * which the cast to int turned into 0, so it silently answered the smallest value.
+   */
+  @Test
+  void tsPercentileRefusesANaNQuantile() {
+    assertThatThrownBy(() -> drain("SELECT ts.percentile(v, (0.0 / 0)) AS p FROM Score")).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Percentile must be between 0.0 and 1.0")
+        .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.VALIDATION));
+
+    assertThat(single("SELECT ts.percentile(v, 0.5) AS p FROM Score")).isEqualTo(3.0);
+  }
+
   private void drain(final String sql) {
     try (final ResultSet rs = database.query("sql", sql)) {
       while (rs.hasNext())
