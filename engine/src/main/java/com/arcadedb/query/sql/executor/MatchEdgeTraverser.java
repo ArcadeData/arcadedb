@@ -39,6 +39,12 @@ public class MatchEdgeTraverser {
   protected final Result        sourceRecord;
   protected       EdgeTraversal edge;
   protected final MatchPathItem item;
+  /**
+   * Whether the rows of a {@code while:}/{@code maxDepth:} walk carry their {@code $matchPath}, the vertices crossed to reach
+   * them. Building it costs the length of the path for every row, so a walk down a chain of n vertices allocates n squared
+   * slots: it is built only when someone reads it, the {@code pathAlias:} of the item (issue #14294).
+   */
+  private final boolean        collectsPath;
 
   Iterator<ResultInternal> downstream;
 
@@ -46,11 +52,26 @@ public class MatchEdgeTraverser {
     this.sourceRecord = lastUpstreamRecord;
     this.edge = edge;
     this.item = edge.edge.item;
+    this.collectsPath = declaresPathAlias(item);
   }
 
   public MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item) {
+    this(lastUpstreamRecord, item, true);
+  }
+
+  /**
+   * The walk of one sub-item of a multi-hop item, whose rows are read by {@link MatchMultiEdgeTraverser}: {@code collectsPath}
+   * says whether their {@code $matchPath} reaches the {@code pathAlias:} of the multi-hop item, which only holds for its last
+   * sub-item.
+   */
+  MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item, final boolean collectsPath) {
     this.sourceRecord = lastUpstreamRecord;
     this.item = item;
+    this.collectsPath = collectsPath;
+  }
+
+  static boolean declaresPathAlias(final MatchPathItem item) {
+    return item != null && item.getFilter() != null && item.getFilter().getPathAlias() != null;
   }
 
   public boolean hasNext(final CommandContext context) {
@@ -214,16 +235,6 @@ public class MatchEdgeTraverser {
     }
   }
 
-  /**
-   * Whether the rows of a {@code while:}/{@code maxDepth:} walk have to carry their {@code $matchPath}: only {@link #next} reads
-   * it, and only for the {@code pathAlias:} of the item. Building it costs the length of the path for every row, so a walk down
-   * a chain of n vertices allocated n squared slots to fill a metadata nobody read. A traverser built without an edge is the
-   * walk of one step of a multi-hop item, whose rows are read through the alias of the item it belongs to: it keeps building it.
-   */
-  private boolean readsMatchPath() {
-    return edge == null || (edge.edge.item.getFilter() != null && edge.edge.item.getFilter().getPathAlias() != null);
-  }
-
   protected Iterable<ResultInternal> executeTraversal(final CommandContext iCommandContext, final MatchPathItem item,
       final Identifiable startingPoint, final int depth, final List<Identifiable> pathToHere) {
 
@@ -325,7 +336,6 @@ public class MatchEdgeTraverser {
       final String theClassName = className;
       final Integer theClusterId = clusterId;
       final Rid theTargetRid = targetRid;
-      final boolean collectsPath = readsMatchPath();
       result = () -> new DepthFirstPaths(iCommandContext, startingPoint, depth, pathToHere, theFilter, theWhileCondition,
           theMaxDepth, theClassName, theClusterId, theTargetRid, collectsPath);
     }

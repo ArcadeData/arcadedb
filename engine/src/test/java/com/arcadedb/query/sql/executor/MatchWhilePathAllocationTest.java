@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
 import com.arcadedb.graph.MutableVertex;
 import com.sun.management.ThreadMXBean;
 import org.junit.jupiter.api.Test;
@@ -39,8 +40,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * path of every row quadruples them.
  */
 class MatchWhilePathAllocationTest extends TestHelper {
-  private final List<Integer> lengths = new ArrayList<>();
-
   private void createChain(final String type, final int length) {
     database.command("sql", "CREATE VERTEX TYPE " + type);
     database.command("sql", "CREATE EDGE TYPE " + type + "Next");
@@ -53,7 +52,6 @@ class MatchWhilePathAllocationTest extends TestHelper {
         previous = v;
       }
     });
-    lengths.add(length);
   }
 
   @Test
@@ -79,6 +77,71 @@ class MatchWhilePathAllocationTest extends TestHelper {
         smallMax).isLessThan(smallMax * 13 / 5);
   }
 
+  /**
+   * A {@code while:} sub-item of a multi-hop item collects its rows into a list for the next sub-item: building the path of every
+   * row made that list hold n squared slots too, while only the last sub-item's rows can reach the {@code pathAlias:} of the
+   * multi-hop item.
+   */
+  @Test
+  void aWhileSubItemOfAMultiHopItemAllocatesInProportionToItsLength() {
+    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled(),
+        "this JVM does not count the bytes a thread allocates");
+
+    final int small = 4_000;
+    createChain("Small", small);
+    createChain("Large", 2 * small);
+
+    // THE FIRST RUN SETTLES THE CLASS LOADING AND THE PLAN CACHE
+    countMulti("Small");
+    final long smallBytes = allocated(threads, () -> assertThat(countMulti("Small")).isEqualTo(small));
+    final long largeBytes = allocated(threads, () -> assertThat(countMulti("Large")).isEqualTo(2L * small));
+    assertThat(largeBytes).as("multi-hop while: bytes allocated by a chain of %d against one of %d (%d against %d)", 2 * small,
+        small, largeBytes, smallBytes).isLessThan(smallBytes * 13 / 5);
+  }
+
+  @Test
+  void aPathAliasOfAMultiHopItemStillReportsTheVerticesItsLastWhileSubItemCrossed() {
+    createChain("Short", 6);
+
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql",
+        "MATCH {type: Short, as: a, where: (k = 0)}.(out('ShortNext').out('ShortNext'){while: ($depth < 2)}){as: b, pathAlias: p} "
+            + "RETURN b.k AS k, p")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.<Integer>getProperty("k") + "," + keys(row.getProperty("p")));
+      }
+    }
+    assertThat(rows).containsExactly("1,[]", "2,[2]", "3,[2, 3]");
+
+    // A WHILE SUB-ITEM THAT IS NOT THE LAST ONE NEVER REACHED THE pathAlias: ITS ROWS ARE THE STARTING POINTS OF THE NEXT ONE
+    rows.clear();
+    try (final ResultSet rs = database.query("sql",
+        "MATCH {type: Short, as: a, where: (k = 0)}.(out('ShortNext'){while: ($depth < 1)}.out('ShortNext')){as: b, pathAlias: p} "
+            + "RETURN b.k AS k, p")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.<Integer>getProperty("k") + "," + row.getProperty("p"));
+      }
+    }
+    assertThat(rows).containsExactly("1,null", "2,null");
+  }
+
+  private List<Integer> keys(final List<?> path) {
+    final List<Integer> ks = new ArrayList<>();
+    for (final Object rid : path)
+      ks.add(database.lookupByRID((RID) rid, true).asVertex().getInteger("k"));
+    return ks;
+  }
+
+  private long countMulti(final String type) {
+    try (final ResultSet rs = database.query("sql",
+        "MATCH {type: " + type + ", as: a, where: (k = 0)}.(out('" + type + "Next'){while: (true)}){as: b} RETURN count(*) AS c")) {
+      return rs.next().<Number>getProperty("c").longValue();
+    }
+  }
+
   @Test
   void aPathAliasStillReportsTheVerticesCrossedAndTheDepthAlias() {
     createChain("Short", 6);
@@ -92,7 +155,7 @@ class MatchWhilePathAllocationTest extends TestHelper {
         final List<?> path = row.getProperty("p");
         final List<Integer> ks = new ArrayList<>();
         for (final Object rid : path)
-          ks.add(database.lookupByRID((com.arcadedb.database.RID) rid, true).asVertex().getInteger("k"));
+          ks.add(database.lookupByRID((RID) rid, true).asVertex().getInteger("k"));
         rows.add(row.<Integer>getProperty("k") + "," + row.<Integer>getProperty("d") + "," + ks);
       }
     }
