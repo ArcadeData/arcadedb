@@ -117,7 +117,8 @@ final class FilterPushdown {
       final Set<String> vars = WhereClause.collectVariables(conjunct);
       // a conjunct that reads the path, or the relationships of the path, limits the search (a WHERE all(x IN r WHERE ...) is read by Neo4j as
       // part of the shortest-path search, not as a filter of the one path found first: issue #13944)
-      if (!(hasPath && vars.contains(pathVariable) || hasRelationships && vars.contains(relationshipVariable)) || !available.containsAll(vars))
+      final boolean readsThePath = hasPath && vars.contains(pathVariable) || hasRelationships && vars.contains(relationshipVariable);
+      if (!readsThePath || !available.containsAll(vars))
         continue;
       // A conjunct that may answer differently on a second evaluation (rand(), a pattern or subquery that reads the graph) is
       // left to the clause's filter alone: the search and the filter would otherwise decide it twice, and could disagree

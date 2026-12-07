@@ -111,11 +111,13 @@ class CypherShortestPathRelationshipVariableIssue13944Test extends TestHelper {
   void aRelationshipVariableBoundBeforeIsRefused() {
     assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) WITH a, b, r "
         + "MATCH p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
-        .hasMessageContaining("'r'");
+        .hasMessageContaining("VariableAlreadyBound").hasMessageContaining("'r'");
     assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) "
-        + "MATCH p = allShortestPaths((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class);
-    assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}), p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v"))
-        .isInstanceOf(CommandParsingException.class);
+        + "MATCH p = allShortestPaths((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("VariableAlreadyBound");
+    assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}), "
+        + "p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("VariableAlreadyBound");
     // a name the WITH dropped is free again
     assertThat(value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) WITH DISTINCT a, b "
         + "MATCH p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isEqualTo(2L);

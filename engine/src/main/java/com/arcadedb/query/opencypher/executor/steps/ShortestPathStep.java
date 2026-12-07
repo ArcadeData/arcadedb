@@ -128,9 +128,11 @@ public class ShortestPathStep extends AbstractExecutionStep {
     if (this.pathPredicate != null) {
       final Set<String> read = WhereClause.collectVariables(this.pathPredicate);
       // a predicate whose variables cannot be told (neither name found) is given both
-      final boolean unknown = !(hasPath && read.contains(pathVariable)) && !(relationshipVariable != null && read.contains(relationshipVariable));
-      this.predicateReadsPath = hasPath && (unknown || read.contains(pathVariable));
-      this.predicateReadsRelationships = relationshipVariable != null && (unknown || read.contains(relationshipVariable));
+      final boolean readsPath = hasPath && read.contains(pathVariable);
+      final boolean readsRelationships = relationshipVariable != null && read.contains(relationshipVariable);
+      final boolean unknown = !readsPath && !readsRelationships;
+      this.predicateReadsPath = readsPath || unknown && hasPath;
+      this.predicateReadsRelationships = readsRelationships || unknown && relationshipVariable != null;
     } else {
       this.predicateReadsPath = false;
       this.predicateReadsRelationships = false;
@@ -156,11 +158,6 @@ public class ShortestPathStep extends AbstractExecutionStep {
       throw new CommandParsingException("VariableAlreadyBound: Variable '" + variable
           + "' already declared, the relationship variable of shortestPath()/allShortestPaths() cannot refer to a bound variable");
     return variable;
-  }
-
-  /** The variable of the pattern's relationship, which the step binds to the relationships of the path it finds, or {@code null}. */
-  public String getRelationshipVariable() {
-    return relationshipVariable;
   }
 
   @Override

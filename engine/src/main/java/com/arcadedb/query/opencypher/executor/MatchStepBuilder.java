@@ -305,17 +305,17 @@ final class MatchStepBuilder {
 
         // Now add the ShortestPathStep to compute the path. A WHERE conjunct on the path variable restricts the paths the search
         // may answer, not only the one it found first (issue #13574)
-        final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
-            shortestPathPattern, FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable,
-            ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables), boundVariables, matchVariables), context);
+        final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
+        final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
+            FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, relationshipVariable, boundVariables, matchVariables), context);
         if (currentStep != null) {
           shortestStep.setPrevious(currentStep);
         }
         currentStep = shortestStep;
         if (pathVariable != null)
           matchVariables.add(pathVariable);
-        if (shortestStep.getRelationshipVariable() != null)
-          matchVariables.add(shortestStep.getRelationshipVariable());
+        if (relationshipVariable != null)
+          matchVariables.add(relationshipVariable);
 
         if (isOptional && matchChainStart == null) {
           matchChainStart = shortestStep;
