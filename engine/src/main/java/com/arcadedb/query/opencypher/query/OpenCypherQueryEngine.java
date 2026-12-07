@@ -941,6 +941,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final Schema schema = database.getSchema();
     final QueryStatistics stats = new QueryStatistics();
 
+    // A schema that names a label or a property twice is refused before anything is looked up or created, IF NOT EXISTS
+    // included, as Neo4j's semantic check does (issue #13952)
+    if (ddl.getKind() == CypherDDLStatement.Kind.CREATE_CONSTRAINT || ddl.getKind() == CypherDDLStatement.Kind.CREATE_INDEX)
+      CypherSchemaRuleConflicts.requireNoRepeatedComponent(ddl);
+
     // What the statement changes in the schema no rollback takes back, so the retry of the block that ran it must not replay it
     // (issue #15233, as #14550 for the SQL schema statements). Reported also when the statement failed half way. A statement that
     // finds the schema as it wants it (CREATE ... IF NOT EXISTS of what is there) saves nothing and reports nothing
