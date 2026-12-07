@@ -43,6 +43,12 @@ public class IsNotNullCondition extends BooleanExpression {
     return expression.execute(currentRecord, context) != null;
   }
 
+  /** A null or definedness test of a {@link Expression#isPlainMemberRead() plain member read} (issue #13962). */
+  @Override
+  public boolean isCheapAndInfallible() {
+    return expression != null && expression.isPlainMemberRead();
+  }
+
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
     expression.toString(params, builder);
     builder.append(" IS NOT NULL");

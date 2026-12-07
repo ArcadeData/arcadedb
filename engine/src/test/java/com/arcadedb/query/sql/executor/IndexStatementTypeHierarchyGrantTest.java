@@ -144,6 +144,28 @@ class IndexStatementTypeHierarchyGrantTest {
     assertThat(rows("SELECT min(code) AS code FROM Sibling").getFirst().<String>getProperty("code")).isEqualTo("sibling");
   }
 
+  /** Several aggregates in one row are each read from the index: every one of them asks the grants (issue #12284). */
+  @Test
+  void maxMinAndCountTogetherAskTheReadGrantOfEveryTypeTheyRead() {
+    assertThat(explain("SELECT min(code), max(code) FROM Parent")).contains("MIN FROM INDEX").contains("MAX FROM INDEX");
+    assertThat(explain("SELECT count(*), max(code) FROM Child")).contains("COUNT FROM TYPE").contains("MAX FROM INDEX");
+    // planned, and cached, by a user with every grant
+    assertThat(rows("SELECT min(code) AS lo, max(code) AS hi FROM Parent")).hasSize(1);
+
+    bindUserWithout("Child", ACCESS.READ_RECORD);
+
+    for (final String query : List.of("SELECT min(code) AS lo, max(code) AS hi FROM Parent",
+        "SELECT min(code) AS lo, max(code) AS hi FROM Child", "SELECT count(*) AS n, max(code) AS hi FROM Child",
+        "SELECT count(*) AS n, min(code) AS lo, max(code) AS hi FROM Parent"))
+      assertThatThrownBy(() -> rows(query)).as(query).isInstanceOf(SecurityException.class);
+
+    // The same index answers for a type whose entries the user may read
+    final Result sibling = rows("SELECT min(code) AS lo, max(code) AS hi, count(*) AS n FROM Sibling").getFirst();
+    assertThat(sibling.<String>getProperty("lo")).isEqualTo("sibling");
+    assertThat(sibling.<String>getProperty("hi")).isEqualTo("sibling");
+    assertThat(sibling.<Long>getProperty("n")).isEqualTo(1L);
+  }
+
   @Test
   void aTypeAddedUnderTheIndexedTypeLaterIsAskedToo() {
     database.command("sql", "CREATE DOCUMENT TYPE Linked");

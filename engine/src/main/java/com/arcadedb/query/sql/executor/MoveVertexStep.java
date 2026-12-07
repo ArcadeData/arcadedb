@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Vertex;
@@ -25,37 +26,45 @@ import com.arcadedb.query.sql.parser.Bucket;
 import com.arcadedb.query.sql.parser.Identifier;
 
 /**
+ * The second half of {@code MOVE VERTEX}, after {@link MoveVertexReplacementStep} and the {@code SET / REMOVE / MERGE / CONTENT} steps
+ * that write to the record each vertex becomes (#14552): deletes the vertex and saves that record, where it is validated by the
+ * target type with everything the statement gave it.
+ * <p>
  * Created by luigidellaquila on 14/02/17.
  */
 public class MoveVertexStep extends AbstractExecutionStep {
-  private       String targetBucket;
+  private final String targetBucket;
   private final String targetType;
 
   public MoveVertexStep(final Identifier targetType, final Bucket targetBucket, final CommandContext ctx) {
     super(ctx);
     this.targetType = targetType == null ? null : targetType.getStringValue();
-    if (targetBucket != null) {
-      this.targetBucket = targetBucket.getBucketName();
-      if (this.targetBucket == null) {
-        this.targetBucket = ctx.getDatabase().getSchema().getBucketById(targetBucket.getBucketNumber()).getName();
-      }
-    }
+    this.targetBucket = bucketNameOf(targetBucket, ctx);
+  }
+
+  /** The name of the bucket the statement moves to, which it can name by its number; null when it moves to a type. */
+  static String bucketNameOf(final Bucket bucket, final CommandContext ctx) {
+    if (bucket == null)
+      return null;
+    final String name = bucket.getBucketName();
+    return name != null ? name : ctx.getDatabase().getSchema().getBucketById(bucket.getBucketNumber()).getName();
   }
 
   @Override
   public ResultSet syncPull(final CommandContext ctx, final int records) throws TimeoutException {
     final ResultSet prevResult = getPrev().syncPull(ctx, records);
 
-    // The moved vertices are re-created under the target type/bucket with a brand-new RID. Replace each input result with an
-    // updatable result wrapping the new record so that any following SET/REMOVE/MERGE/CONTENT operations and the final save act
-    // on the moved vertex, and so the new RID is returned to the caller.
+    // The moved vertices are re-created under the target type/bucket with a brand-new RID, from the record each one became under the
+    // SET/REMOVE/MERGE/CONTENT operations of the statement (#14552), so the vertex is validated in the target type with them
+    // applied. Replace each input result with an updatable result wrapping the new record, so that the final save acts on the moved
+    // vertex and the new RID is returned to the caller.
+    final DatabaseInternal database = ctx.getDatabase();
     final InternalResultSet result = new InternalResultSet();
     while (prevResult.hasNext()) {
       final Result item = prevResult.next();
-      final Vertex v = item.getVertex().orElse(null);
-      if (v != null) {
-        final RID newIdentity = targetBucket != null ? v.moveToBucket(targetBucket) : v.moveToType(targetType);
-        final Vertex moved = ctx.getDatabase().lookupByRID(newIdentity, true).asVertex();
+      if (item instanceof MovingVertexResult moving) {
+        final RID newIdentity = database.getGraphEngine().moveTo(moving.source(), moving.replacement(), targetBucket);
+        final Vertex moved = database.lookupByRID(newIdentity, true).asVertex();
         result.add(new UpdatableResult(moved.modify()));
       } else
         result.add(item);

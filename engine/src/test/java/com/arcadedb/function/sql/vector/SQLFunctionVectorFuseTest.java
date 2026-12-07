@@ -28,9 +28,14 @@ import com.arcadedb.schema.Type;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -380,6 +385,170 @@ class SQLFunctionVectorFuseTest extends TestHelper {
     final List<RID> expected = new ArrayList<>(rids);
     expected.sort(null);
     assertThat(ranked).containsExactlyElementsOf(expected);
+  }
+
+  /**
+   * Issue #13453: documents whose ranks across three sources are permutations of each other (A: 1,2,3; B: 2,3,1; C: 3,1,2)
+   * have exactly the same RRF score, 1/61 + 1/62 + 1/63. Summed term by term in float in source order, the three sums differed
+   * in the last bit, so the order of the tie was decided by rounding and not by the RID tie-break.
+   */
+  @Test
+  void rrfAnalyticTieOfPermutedRanksIsRankedByRid() {
+    final List<RID> rids = createTiedDocs(3);
+    final RID a = rids.get(0), b = rids.get(1), c = rids.get(2);
+
+    final List<RID> ranked = new ArrayList<>();
+    final List<Float> scores = new ArrayList<>();
+    fuse("{ fusion: 'RRF' }", ranked, scores, rows(a, b, c), rows(c, a, b), rows(b, c, a));
+
+    assertThat(scores).as("an analytic tie must fuse to the same float").containsOnly((float) (1.0 / 61 + 1.0 / 62 + 1.0 / 63));
+    assertThat(ranked).containsExactly(a, b, c);
+  }
+
+  /**
+   * Issue #13453, LINEAR: each source normalizes its rows to 1, 0.7 and 0.2 (a fourth row scoring 0 holds the bottom of the
+   * range) and the three documents take those values in permuted order. Summed in float in source order, 1 + 0.7 + 0.2 and
+   * 0.7 + 0.2 + 1 are not the same float.
+   */
+  @Test
+  void linearAnalyticTieOfPermutedScoresIsRankedByRid() {
+    final List<RID> rids = createTiedDocs(4);
+    final RID a = rids.get(0), b = rids.get(1), c = rids.get(2), z = rids.get(3);
+
+    final List<RID> ranked = new ArrayList<>();
+    final List<Float> scores = new ArrayList<>();
+    fuse("{ fusion: 'LINEAR' }", ranked, scores, //
+        scored(a, 1.0f, b, 0.7f, c, 0.2f, z, 0f), //
+        scored(b, 1.0f, c, 0.7f, a, 0.2f, z, 0f), //
+        scored(c, 1.0f, a, 0.7f, b, 0.2f, z, 0f));
+
+    assertThat(scores.subList(0, 3)).as("an analytic tie must fuse to the same float").containsOnly(scores.getFirst());
+    assertThat(ranked).containsExactly(a, b, c, z);
+  }
+
+  /**
+   * Issue #13453, review of PR #14022: accumulating in double is not enough on its own. A takes 1, 2^-24, 2^-53, 2^-53 from the
+   * four sources and B takes the same values in reverse order, so both total exactly 1 + 2^-24 + 2^-52. Summed left to right in
+   * double, A loses both 2^-53 terms to round-half-even and narrows to 1.0f, while B keeps them and narrows to the next float up,
+   * so B outranked A. The sum must be exact, so that only the multiset of contributions decides the fused score.
+   */
+  @Test
+  void linearAnalyticTieIsRankedByRidWhateverTheSummationOrder() {
+    final List<RID> rids = createTiedDocs(4);
+    final RID a = rids.get(0), b = rids.get(1), c = rids.get(2), z = rids.get(3);
+    final float tiny = Math.scalb(1.0f, -53);
+    final float small = Math.scalb(1.0f, -24);
+
+    // Every source spans [0, 1] (z holds 0, the 1.0 row holds the top), so the normalized value equals the raw score
+    final List<RID> ranked = new ArrayList<>();
+    final List<Float> scores = new ArrayList<>();
+    fuse("{ fusion: 'LINEAR' }", ranked, scores, //
+        scored(a, 1.0f, b, tiny, z, 0f), //
+        scored(c, 1.0f, a, small, b, tiny, z, 0f), //
+        scored(c, 1.0f, b, small, a, tiny, z, 0f), //
+        scored(b, 1.0f, a, tiny, z, 0f));
+
+    assertThat(scores.get(1)).as("an analytic tie must fuse to the same float").isEqualTo(scores.get(2));
+    assertThat(ranked).containsExactly(c, a, b, z);
+  }
+
+  /**
+   * The accumulator behind every strategy: its sum is the exact sum of the terms rounded once to a double (checked against
+   * BigDecimal), so a shuffle of the same terms always gives the same double.
+   */
+  @Test
+  void exactSumIsCorrectlyRoundedAndIndependentOfTheOrder() {
+    final Random random = new Random(13453);
+    for (int round = 0; round < 2_000; round++) {
+      final List<Double> terms = new ArrayList<>();
+      final int count = 1 + random.nextInt(8);
+      for (int i = 0; i < count; i++)
+        terms.add(Math.scalb(random.nextDouble() - 0.25, -random.nextInt(60)));
+
+      BigDecimal exact = BigDecimal.ZERO;
+      for (final double t : terms)
+        exact = exact.add(new BigDecimal(t));
+
+      final double first = exactSum(terms);
+      assertThat(first).isEqualTo(exact.doubleValue());
+      Collections.shuffle(terms, random);
+      assertThat(exactSum(terms)).isEqualTo(first);
+    }
+
+    // The case of the review: summed left to right in double, the two orders give different doubles
+    final double tiny = Math.scalb(1.0, -53);
+    final double small = Math.scalb(1.0, -24);
+    assertThat(exactSum(List.of(1.0, small, tiny, tiny))).isEqualTo(exactSum(List.of(tiny, tiny, small, 1.0)));
+    assertThat(exactSum(List.of(1.0, small, tiny, tiny))).isEqualTo(1.0 + small + 2 * tiny);
+  }
+
+  @Test
+  void exactSumOfNonFiniteTermsIsTheirPlainSum() {
+    assertThat(exactSum(List.of())).isEqualTo(0.0);
+    assertThat(exactSum(List.of(1.0, Double.POSITIVE_INFINITY, 2.0))).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(exactSum(List.of(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY))).isNaN();
+    assertThat(exactSum(List.of(1.0, Double.NaN))).isNaN();
+  }
+
+  private static double exactSum(final List<Double> terms) {
+    final SQLFunctionVectorFuse.ExactSum sum = new SQLFunctionVectorFuse.ExactSum();
+    for (final double t : terms)
+      sum.add(t);
+    return sum.sum();
+  }
+
+  private List<RID> createTiedDocs(final int count) {
+    database.getSchema().createDocumentType("PermTied");
+    final List<RID> rids = new ArrayList<>();
+    database.transaction(() -> {
+      for (int i = 0; i < count; i++) {
+        final MutableDocument doc = database.newDocument("PermTied");
+        doc.set("n", i);
+        doc.save();
+        rids.add(doc.getIdentity());
+      }
+    });
+    return rids;
+  }
+
+  @SafeVarargs
+  private void fuse(final String options, final List<RID> ranked, final List<Float> scores,
+      final List<Map<String, Object>>... sources) {
+    final StringBuilder sql = new StringBuilder("SELECT @rid AS rid, score FROM (SELECT expand(`vector.fuse`(");
+    final Map<String, Object> params = new HashMap<>();
+    for (int i = 0; i < sources.length; i++) {
+      sql.append(":s").append(i).append(", ");
+      params.put("s" + i, sources[i]);
+    }
+    sql.append(options).append(")))");
+    try (final ResultSet rs = database.query("sql", sql.toString(), params)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        ranked.add((RID) row.getProperty("rid"));
+        scores.add(((Number) row.getProperty("score")).floatValue());
+      }
+    }
+  }
+
+  private static List<Map<String, Object>> rows(final RID... rids) {
+    final List<Map<String, Object>> out = new ArrayList<>();
+    for (final RID rid : rids) {
+      final Map<String, Object> m = new HashMap<>();
+      m.put("@rid", rid);
+      out.add(m);
+    }
+    return out;
+  }
+
+  private static List<Map<String, Object>> scored(final Object... ridScorePairs) {
+    final List<Map<String, Object>> out = new ArrayList<>();
+    for (int i = 0; i < ridScorePairs.length; i += 2) {
+      final Map<String, Object> m = new HashMap<>();
+      m.put("@rid", ridScorePairs[i]);
+      m.put("score", ridScorePairs[i + 1]);
+      out.add(m);
+    }
+    return out;
   }
 
   @Test
