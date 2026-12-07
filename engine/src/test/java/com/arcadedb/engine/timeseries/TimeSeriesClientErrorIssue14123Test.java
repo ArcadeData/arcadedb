@@ -77,6 +77,6 @@ class TimeSeriesClientErrorIssue14123Test extends TestHelper {
     assertThat(database.getSchema().existsType("T3")).isFalse();
     assertThat(database.getSchema().existsType("T4")).isFalse();
     assertThat(database.getSchema().existsType("T5")).isFalse();
-    assertThat(database.query("sql", "SELECT count(*) AS c FROM T1").next().<Long>getProperty("c")).isEqualTo(1L);
+    assertThat(database.query("sql", "SELECT count() AS c FROM T1").next().<Long>getProperty("c")).isEqualTo(1L);
   }
 }
