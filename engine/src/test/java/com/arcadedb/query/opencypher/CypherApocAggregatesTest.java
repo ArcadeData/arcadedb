@@ -21,7 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -150,7 +150,7 @@ class CypherApocAggregatesTest {
       assertThatThrownBy(() -> single("UNWIND [9223372036854775807, 2] AS x RETURN apoc.agg.product(x) AS r"))
           .hasMessageContaining("apoc.agg.product");
       assertThatThrownBy(() -> single("UNWIND [2, 'a'] AS x RETURN apoc.agg.product(x) AS r"))
-          .isInstanceOf(CommandSemanticException.class);
+          .isInstanceOf(TypeMismatchException.class);
     }
 
     @Test

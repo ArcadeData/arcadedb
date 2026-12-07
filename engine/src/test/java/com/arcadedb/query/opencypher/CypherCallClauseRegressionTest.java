@@ -930,4 +930,152 @@ class CypherCallClauseRegressionTest {
       }
     }
   }
+
+  /**
+   * Issue #13798: {@code apoc.util.validate} is a void procedure in APOC (it raises, or answers nothing), but ArcadeDB runs it as
+   * a function that answers {@code true}, so a standalone {@code CALL apoc.util.validate(false, ...)} answered a row where APOC's
+   * answers none. Called as a procedure it answers nothing, as {@code apoc.util.sleep} does (issue #13537); its function form,
+   * {@code apoc.util.validatePredicate}, keeps answering {@code true}.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ValidateIsAVoidProcedure extends TestHelper {
+
+    // Regression: #13798
+    @Test
+    void aPassingGuardThatEndsTheQueryAnswersNoRow() {
+      assertThat(query("CALL apoc.util.validate(false, 'boom', [])")).isEmpty();
+      assertThat(query("CALL apoc.util.validate(false, 'boom')")).isEmpty();
+      assertThat(query("CALL util.validate(false, 'boom', [])")).isEmpty();
+      assertThat(query("UNWIND [1, 2, 3] AS i CALL apoc.util.validate(i > 5, 'too big: %s', [i])")).isEmpty();
+    }
+
+    // Regression: #13798
+    @Test
+    void aPassingGuardKeepsTheRowsOfTheClausesAroundIt() {
+      // a void call leaves its input rows alone when another clause follows (issue #13537), the guard in front of a write included
+      assertThat(query("CALL apoc.util.validate(false, 'boom', []) RETURN 1 AS x")).hasSize(1);
+      assertThat(query("UNWIND [1, 2, 3] AS i CALL apoc.util.validate(i > 5, 'too big: %s', [i]) RETURN i")).hasSize(3);
+    }
+
+    // Regression: #13798
+    @Test
+    void aFailingGuardStillRaisesItsMessage() {
+      assertThatThrownBy(() -> query("CALL apoc.util.validate(true, 'boom %s', ['x'])")).hasMessageContaining("boom x");
+      assertThatThrownBy(() -> query("UNWIND [1, 9] AS i CALL apoc.util.validate(i > 5, 'too big: %s', [i]) RETURN i"))
+          .hasMessageContaining("too big: 9");
+    }
+
+    // Regression: #13798
+    @Test
+    void theFunctionFormStillAnswersTrue() {
+      final List<Result> rows = query("RETURN apoc.util.validatePredicate(false, 'boom', []) AS ok");
+      assertThat(rows).hasSize(1);
+      assertThat((Boolean) rows.getFirst().getProperty("ok")).isTrue();
+    }
+
+    private List<Result> query(final String cypher) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", cypher)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+  }
+
+  /**
+   * Issue #13929: a backtick-quoted name is the escaped spelling of the same identifier, and {@code CALL ... YIELD} kept the
+   * backticks of both the output name and the alias, so {@code YIELD `label`} was refused or left the variable unbound, and
+   * {@code YIELD label AS `x y`} bound a name nothing could read (the column of a terminal call carried the backticks).
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class CallYieldQuotedNames extends TestHelper {
+
+    @Override
+    public void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createVertexType("P13929");
+        database.getSchema().createEdgeType("K13929");
+      });
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedOutputNameIsTheSameNameAsTheBareOne() {
+      assertThat(strings("CALL db.labels() YIELD label RETURN label", "label")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD `label` RETURN label", "label")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD `label` RETURN `label`", "label")).containsExactly("P13929");
+      assertThat(strings("CALL db.relationshipTypes() YIELD `relationshipType` RETURN relationshipType", "relationshipType"))
+          .containsExactly("K13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedOutputNameOfATerminalCallIsAColumnOfTheCall() {
+      final List<Result> rows = rows("CALL db.labels() YIELD `label`");
+      assertThat(rows).hasSize(1);
+      assertThat(rows.getFirst().getPropertyNames()).containsExactly("label");
+      assertThat((String) rows.getFirst().getProperty("label")).isEqualTo("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedOutputNameWithAnAliasBindsTheAlias() {
+      assertThat(strings("CALL db.labels() YIELD `label` AS x RETURN x", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD `label` AS `x` RETURN `x`", "x")).containsExactly("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedAliasThatNeedsNoQuotingIsTheBareName() {
+      assertThat(strings("CALL db.labels() YIELD label AS `x` RETURN x", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD label AS `x` RETURN `x`", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD label AS `x` WHERE x = 'P13929' RETURN x", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD label AS `x` WHERE x = 'nothing' RETURN x", "x")).isEmpty();
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedAliasThatNeedsQuotingBindsItsUnquotedName() {
+      assertThat(strings("CALL db.labels() YIELD label AS `my lab` RETURN `my lab`", "my lab")).containsExactly("P13929");
+      assertThat(strings("CALL { CALL db.labels() YIELD label AS `x y` RETURN `x y` } RETURN `x y`", "x y")).containsExactly("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void theColumnOfATerminalCallCarriesNoBackticks() {
+      final List<Result> rows = rows("CALL db.labels() YIELD label AS `x y`");
+      assertThat(rows).hasSize(1);
+      assertThat(rows.getFirst().getPropertyNames()).containsExactly("x y");
+      assertThat((String) rows.getFirst().getProperty("x y")).isEqualTo("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedNameThatIsNotAnOutputIsStillRefusedByItsUnquotedName() {
+      // the message quotes the name once: it used to quote the backticks of the name as well (``nothing``)
+      assertThatThrownBy(() -> rows("CALL db.labels() YIELD `nothing`")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("Unknown procedure output: `nothing`.").hasMessageNotContaining("``");
+    }
+
+    private List<String> strings(final String cypher, final String column) {
+      final List<String> values = new ArrayList<>();
+      for (final Result row : rows(cypher))
+        values.add(row.getProperty(column));
+      return values;
+    }
+
+    private List<Result> rows(final String cypher) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", cypher)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+  }
 }

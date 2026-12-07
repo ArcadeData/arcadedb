@@ -42,7 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * reference a caller holds stops tracking {@code ALTER PROPERTY} (issue #12188).
  * <p>
  * The types are built from the records the server answers, with no connection: the end-to-end behaviour is covered by
- * {@code Issue12189RemoteArrayPropertyIT}.
+ * {@code RemoteTypeFidelityIT.PrimitiveArrayProperty}.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */

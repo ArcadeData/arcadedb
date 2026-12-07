@@ -712,8 +712,8 @@ class CypherPointTest {
     // Regression: #12274
     @Test
     void ordinaryMapsAreNotPointsUnderInclusiveComparison() {
-      assertThat(value("RETURN {x:1,y:2} <= {x:1,y:2} AS v")).isNull();
-      assertThat(value("RETURN {x:1,y:2} >= {x:1,y:2} AS v")).isNull();
+      assertThat(value("RETURN {x:1,y:2} <= {x:1,y:2} AS v")).isEqualTo(true);
+      assertThat(value("RETURN {x:1,y:2} >= {x:1,y:2} AS v")).isEqualTo(true);
     }
 
     // Regression: #12274
@@ -746,7 +746,7 @@ class CypherPointTest {
       }
       try (final ResultSet rs = database.query("opencypher", "RETURN $a <= $b AS v",
           Map.of("a", integerKeys, "b", new TreeMap<>(integerKeys)))) {
-        assertThat(rs.next().<Object>getProperty("v")).isNull();
+        assertThat(rs.next().<Object>getProperty("v")).isEqualTo(true);
       }
     }
   }
@@ -1203,7 +1203,7 @@ class CypherPointTest {
     @Test
     void toStringStillRefusesAPlainMap() {
       assertThatThrownBy(() -> database.query("cypher", "RETURN toString({a: 1}) AS v").next())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("cannot convert");
     }
 

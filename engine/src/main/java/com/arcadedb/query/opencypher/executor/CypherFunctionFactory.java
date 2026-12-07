@@ -50,6 +50,7 @@ import com.arcadedb.function.convert.ToStringListFunction;
 import com.arcadedb.function.convert.ValueTypeFunction;
 import com.arcadedb.function.cypher.CustomFunctionAdapter;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherFunctionHelper.Clock;
 import com.arcadedb.function.cypher.CypherNumericAggregateBridge;
 import com.arcadedb.function.cypher.LoadCSVFileFunction;
 import com.arcadedb.function.cypher.LoadCSVLineNumberFunction;
@@ -131,13 +132,16 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
+import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.SQLFunction;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Level;
 
 /**
@@ -399,41 +403,68 @@ public class CypherFunctionFactory {
 
   /**
    * Refuses a statement whose {@code CALL} names a procedure that nothing answers, as {@code CallStep} refuses it once a row
-   * reaches the call: Neo4j's {@code ProcedureNotFound}, naming it as written. Asked where a statement is about to be refused
-   * as a write, and only there: a dotted {@code CALL} target no registry answers counts as a possible write, because it can
-   * be a {@code DEFINE FUNCTION} whose body writes (issue #6418), so a name that is simply unknown used to be answered "not
-   * idempotent" by {@code Database.query()} and "Writing in read access mode not allowed" by Bolt, hiding the mistake behind
-   * a write the statement does not make (issue #13564). A name that resolves keeps the refusal.
+   * reaches the call: Neo4j's {@code ProcedureNotFound}, naming it as written. Neo4j resolves the name while it plans, so the
+   * refusal does not wait for a row: an {@code EXPLAIN} runs nothing (issue #13721), and a misspelt name after a {@code MATCH}
+   * that finds nothing used to read as "no data" (issue #13919). It also keeps a dotted name that is simply unknown from being
+   * refused as the write it might have been, a {@code DEFINE FUNCTION} whose body writes (issues #6418, #13564).
    * <p>
-   * Also asked for every {@code EXPLAIN}, which runs nothing and so never reaches a {@code CALL}: Neo4j resolves the name
-   * while it plans (issue #13721).
-   * <p>
-   * Reads the statement's own calls, the ones of every statement nested in it ({@code CALL { ... }} subqueries and
-   * {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expressions, at any depth) and of the branches of a UNION or a
-   * conditional query. The resolution is the chain of {@code CallStep.executeCall}: a
-   * registered procedure, a registered function, a user-defined function of {@code database}, then the SQL function the name
-   * spells in full or behind the {@code sql.} prefix.
+   * The names are collected once per parse ({@link #collectCalledProcedures}, carried by {@code ParsedQuery.calledProcedures()}),
+   * so a statement with no {@code CALL} costs one size test per execution. They are resolved on every execution, since a
+   * user-defined function can be defined or dropped after the parse. The resolution is the chain of
+   * {@code CallStep.executeCall}: a registered procedure, a registered function, the SQL function the name spells in full or
+   * behind the {@code sql.} prefix, then a user-defined function of {@code database}: a built-in is always the one a call by
+   * its name runs.
+   *
+   * @param calledProcedures the procedure names of every {@code CALL} of the statement, as written
+   */
+  public void checkCalledProceduresResolve(final List<String> calledProcedures, final Database database) {
+    for (int i = 0; i < calledProcedures.size(); i++) {
+      final String name = calledProcedures.get(i);
+      if (!answersCall(name, database))
+        throw new UnknownProcedureException(name, "Unknown procedure/function: " + name);
+    }
+  }
+
+  /**
+   * The same for a statement that was not parsed with its names collected, such as the body of an {@code EXISTS},
+   * {@code COUNT} or {@code COLLECT} subquery the parse is about to refuse as a possible write (issue #13808).
    */
   public void checkCalledProceduresResolve(final CypherStatement statement, final Database database) {
+    checkCalledProceduresResolve(collectCalledProcedures(statement), database);
+  }
+
+  /**
+   * The procedure names of every {@code CALL} of {@code statement}, as written, without duplicates, in the order they are
+   * met: the statement's own calls, the ones of every statement nested in it ({@code CALL { ... }} subqueries and
+   * {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expressions, at any depth) and of the branches of a UNION or a
+   * conditional query. Empty, and shared, for a statement that calls none. A clause bound to its procedure by the AST, not by
+   * name, is left out: nothing can make it unknown.
+   */
+  public static List<String> collectCalledProcedures(final CypherStatement statement) {
+    final Set<String> names = new LinkedHashSet<>();
+    collectCalledProcedures(statement, names);
+    return names.isEmpty() ? List.of() : List.copyOf(names);
+  }
+
+  private static void collectCalledProcedures(final CypherStatement statement, final Set<String> names) {
     if (statement instanceof UnionStatement union) {
       final List<CypherStatement> queries = union.getQueries();
       for (int i = 0; i < queries.size(); i++)
-        checkCalledProceduresResolve(queries.get(i), database);
+        collectCalledProcedures(queries.get(i), names);
       return;
     }
     if (statement instanceof ConditionalStatement conditional) {
       final List<CypherStatement> branches = conditional.getAllBranches();
       for (int i = 0; i < branches.size(); i++)
-        checkCalledProceduresResolve(branches.get(i), database);
+        collectCalledProcedures(branches.get(i), names);
       return;
     }
 
-    checkOwnCallsResolve(statement, database);
+    collectOwnCalls(statement, names);
 
     // Every statement nested in this one, at any depth: a CALL { ... } body, and the body of an EXISTS / COUNT / COLLECT
     // subquery expression wherever it is written (a WHERE, a projection, an argument), which no clause list shows. The walk
-    // is the one every "wherever it appears" check of the parse goes through, so the EXPLAIN of such a CALL is refused as
-    // the run refuses it (issue #13721)
+    // is the one every "wherever it appears" check of the parse goes through (issue #13721)
     CypherExpressionWalker.walk(statement, new CypherExpressionWalker.Visitor() {
       @Override
       public void visit(final Expression expression) {
@@ -444,35 +475,40 @@ public class CypherFunctionFactory {
       public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
         if (nested instanceof ConditionalStatement) {
           // the walk does not open a conditional query's branches
-          checkCalledProceduresResolve(nested, database);
+          collectCalledProcedures(nested, names);
           return null;
         }
         // a UNION's own calls are its branches', which the walk enters one by one
         if (!(nested instanceof UnionStatement))
-          checkOwnCallsResolve(nested, database);
+          collectOwnCalls(nested, names);
         return this;
       }
     });
   }
 
-  private void checkOwnCallsResolve(final CypherStatement statement, final Database database) {
+  private static void collectOwnCalls(final CypherStatement statement, final Set<String> names) {
     final List<CallClause> calls = statement.getCallClauses();
     for (int i = 0; i < calls.size(); i++) {
       final CallClause call = calls.get(i);
-      if (!answersCall(call, database))
-        throw new UnknownProcedureException(call.getProcedureName(), "Unknown procedure/function: " + call.getProcedureName());
+      // a clause that carries its procedure itself, not by a name the registry looks up (the SEARCH clause, issue #10776),
+      // always answers: its name is no registry's
+      if (call.resolveProcedure() != null && CypherProcedureRegistry.get(call.getProcedureName()) == null)
+        continue;
+      names.add(call.getProcedureName());
     }
   }
 
-  private boolean answersCall(final CallClause call, final Database database) {
-    if (call.resolveProcedure() != null)
+  private boolean answersCall(final String name, final Database database) {
+    if (CypherProcedureRegistry.get(name) != null)
       return true;
-    final String name = call.getProcedureName();
-    if (CypherFunctionRegistry.get(name) != null || CustomFunctionAdapter.exists(database.getSchema(), name))
+    if (CypherFunctionRegistry.get(name) != null)
       return true;
-    return sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
+    // in the order CallStep.executeCall resolves them: the SQL function before a user-defined one
+    if (sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
         name.substring(SQL_PREFIX.length()) :
-        name);
+        name))
+      return true;
+    return CustomFunctionAdapter.exists(database.getSchema(), name);
   }
 
   private StatelessFunction getOrCreateCustomFunctionAdapter(final String functionName) {
@@ -668,18 +704,23 @@ public class CypherFunctionFactory {
       case "duration.inmonths" -> new DurationInMonthsFunction();
       case "duration.indays" -> new DurationInDaysFunction();
       case "duration.inseconds" -> new DurationInSecondsFunction();
-      // Temporal clock functions (aliases for no-arg constructors). X.statement and X.transaction answer the statement's pinned
-      // instant; X.realtime reads the wall clock at each evaluation (issue #13853)
-      case "date.statement", "date.transaction" -> new DateConstructorFunction();
-      case "date.realtime" -> new DateConstructorFunction(true);
-      case "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
-      case "localtime.realtime" -> new LocalTimeConstructorFunction(true);
-      case "time.statement", "time.transaction" -> new TimeConstructorFunction();
-      case "time.realtime" -> new TimeConstructorFunction(true);
-      case "localdatetime.statement", "localdatetime.transaction" -> new LocalDateTimeConstructorFunction();
-      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(true);
-      case "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
-      case "datetime.realtime" -> new DateTimeConstructorFunction(true);
+      // Temporal clock functions (aliases for no-arg constructors). X.statement answers the statement's pinned instant,
+      // X.transaction the transaction's (issue #13852), X.realtime reads the wall clock at each evaluation (issue #13853)
+      case "date.statement" -> new DateConstructorFunction();
+      case "date.transaction" -> new DateConstructorFunction(Clock.TRANSACTION);
+      case "date.realtime" -> new DateConstructorFunction(Clock.REALTIME);
+      case "localtime.statement" -> new LocalTimeConstructorFunction();
+      case "localtime.transaction" -> new LocalTimeConstructorFunction(Clock.TRANSACTION);
+      case "localtime.realtime" -> new LocalTimeConstructorFunction(Clock.REALTIME);
+      case "time.statement" -> new TimeConstructorFunction();
+      case "time.transaction" -> new TimeConstructorFunction(Clock.TRANSACTION);
+      case "time.realtime" -> new TimeConstructorFunction(Clock.REALTIME);
+      case "localdatetime.statement" -> new LocalDateTimeConstructorFunction();
+      case "localdatetime.transaction" -> new LocalDateTimeConstructorFunction(Clock.TRANSACTION);
+      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(Clock.REALTIME);
+      case "datetime.statement" -> new DateTimeConstructorFunction();
+      case "datetime.transaction" -> new DateTimeConstructorFunction(Clock.TRANSACTION);
+      case "datetime.realtime" -> new DateTimeConstructorFunction(Clock.REALTIME);
       default -> throw new CommandExecutionException("Cypher function not implemented: " + functionName);
     };
   }
