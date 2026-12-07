@@ -70,8 +70,8 @@ public class CypherTrimFunction implements StatelessFunction {
       final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
       if (source == null || trimChar == null)
         return null;
-      if (trimChar.isEmpty())
-        return source.strip();
+      // an empty set removes nothing: the source comes back unchanged, as Neo4j answers (issue #13949). The 3-argument form
+      // below keeps reading '' as whitespace: that is how the parser says no trim character was written
       return TrimFunction.strip(source, trimChar, true, true);
     }
 
