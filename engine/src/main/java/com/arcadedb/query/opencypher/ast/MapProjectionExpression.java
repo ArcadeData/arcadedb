@@ -40,6 +40,12 @@ import java.util.Map;
  */
 public class MapProjectionExpression implements Expression {
 
+  private final String variableName;
+  private final List<ProjectionElement> elements;
+  private final String text;
+  // True when any element is .*: all properties are copied once, before every other item, wherever .* is written (issue #14017)
+  private final boolean includeAllProperties;
+
   /**
    * Represents a single element in the map projection.
    */
@@ -97,12 +103,6 @@ public class MapProjectionExpression implements Expression {
       return expression;
     }
   }
-
-  private final String variableName;
-  private final List<ProjectionElement> elements;
-  private final String text;
-  // True when any element is .*: all properties are copied once, before every other item, wherever .* is written (issue #14017)
-  private final boolean includeAllProperties;
 
   public MapProjectionExpression(final String variableName, final List<ProjectionElement> elements, final String text) {
     this.variableName = variableName;
