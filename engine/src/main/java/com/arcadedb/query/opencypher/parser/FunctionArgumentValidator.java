@@ -148,13 +148,26 @@ final class FunctionArgumentValidator {
     public void visitPattern(final PathPattern path) {
       if (declaringPatterns.contains(path))
         return;
-      if (path.isSingleNode())
+      if (path.isSingleNode()) {
         checkSingleNodePredicate(path.getFirstNode());
+        final NodePattern node = path.getFirstNode();
+        // (name) with no label and no property map is a parenthesized variable when the name holds a value (issue #9542)
+        if (!node.hasLabels() && !node.hasProperties())
+          return;
+      }
+      checkPatternUses(path);
+    }
+
+    /**
+     * Checks every node and relationship variable {@code path} names against the kind the name has in scope: the pattern refers to
+     * a name in scope, as {@code MATCH (a)-[r]->(b)} refers to a bound {@code a}.
+     */
+    private void checkPatternUses(final PathPattern path) {
       for (final NodePattern node : path.getNodes())
         checkUsedAs(node.getVariable(), VarType.NODE);
       for (final RelationshipPattern rel : path.getRelationships())
         if (!(rel instanceof QuantifiedPathPattern))
-          checkUsedAs(rel.getVariable(), VarType.RELATIONSHIP);
+          checkUsedAs(rel.getVariable(), rel.isVariableLength() ? VarType.RELATIONSHIP_LIST : VarType.RELATIONSHIP);
     }
 
     /**
@@ -176,23 +189,19 @@ final class FunctionArgumentValidator {
     }
 
     /**
-     * A name already bound as a node cannot be a relationship in a later pattern, nor the reverse. Only that pair is
-     * checked: the other kinds a {@code WITH} can leave behind are approximations, and guessing there is how a check
-     * starts rejecting valid queries.
+     * A name already bound as one kind cannot be another kind in a later pattern: a node, a relationship, the list a
+     * variable-length relationship binds, a path, or a value that is plainly no graph element (SCALAR, issue #14193). A name of no
+     * known kind is not checked: the other kinds a {@code WITH} can leave behind are approximations, and guessing there is how a
+     * check starts rejecting valid queries.
      */
     private void checkUsedAs(final String name, final VarType used) {
       if (name == null)
         return;
       final VarType declared = scope.get(name);
-      // a variable-length relationship's variable is a relationship kind too: reusing it as a node is the same conflict
-      if (declared == VarType.NODE ? used != VarType.NODE : isRelationshipKind(declared) && !isRelationshipKind(used))
+      if (declared != null && declared != used)
         throw new CommandParsingException(
             "VariableTypeConflict: Variable '" + name + "' already defined as " + declared + ", cannot redefine as "
                 + used);
-    }
-
-    private static boolean isRelationshipKind(final VarType type) {
-      return type == VarType.RELATIONSHIP || type == VarType.RELATIONSHIP_LIST;
     }
 
     /**
@@ -253,6 +262,15 @@ final class FunctionArgumentValidator {
       // validateVariableTypes, for a subquery body by validateNestedStatements (both run as their own phases of
       // CypherSemanticValidator#validate, seeing every clause of their scope, not just the one this call was handed).
       // This walk only needs the resulting kinds, not to re-decide a question those phases already settle.
+      // A MATCH refers to the names in scope: in the body of an EXISTS / COUNT / COLLECT, which sees the whole outer row, a name the
+      // enclosing query bound is that variable, so using it as another kind is a conflict as it is in a later clause of the same
+      // statement. The body's own declarations shadow nothing there; a CALL { } body only holds what it imports (issue #14179)
+      if (entry.getType() == ClauseEntry.ClauseType.MATCH) {
+        final MatchClause match = entry.getTypedClause();
+        if (match.hasPathPatterns())
+          for (final PathPattern path : match.getPathPatterns())
+            checkPatternUses(path);
+      }
       final Map<String, VarType> advanced = new HashMap<>(scope);
       CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, new HashSet<>());
       return new FunctionArgumentChecks(advanced, declaredPatterns(entry));
