@@ -241,6 +241,36 @@ class CypherEagernessAnalyzerTest {
     assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isFalse();
   }
 
+  // Issue #15226: any clause that reads the graph per row after a DELETE, not only a MATCH
+
+  @Test
+  void aMergeLookupAfterADeleteNeedsABarrierButACreateDoesNot() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    final ClauseEntry merge = new ClauseEntry(ClauseEntry.ClauseType.MERGE, mergeOf(new PathPattern(node("A", "b"))), 0);
+    final ClauseEntry create = new ClauseEntry(ClauseEntry.ClauseType.CREATE, createOf(node("A", "b")), 0);
+    final ClauseEntry boundMerge = new ClauseEntry(ClauseEntry.ClauseType.MERGE, mergeOf(new PathPattern(node("A", "a"))), 0);
+    assertThat(analyzer.needsBarrierForDeletedReads(merge, NOTHING_BOUND)).as("no DELETE before it").isFalse();
+
+    analyzer.observeDeletion(deleteOf("a"));
+
+    assertThat(analyzer.needsBarrierForDeletedReads(merge, NOTHING_BOUND)).isTrue();
+    assertThat(analyzer.needsBarrierForDeletedReads(create, NOTHING_BOUND)).as("what a CREATE writes is not read").isFalse();
+    assertThat(analyzer.needsBarrierForDeletedReads(boundMerge, Set.of("a"))).as("a bound node is no read").isFalse();
+
+    analyzer.observeBarrier();
+    assertThat(analyzer.needsBarrierForDeletedReads(merge, NOTHING_BOUND)).isFalse();
+  }
+
+  @Test
+  void aSubqueryThatDeletesMakesTheReadAfterItWaitForEveryRow() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    final ClauseEntry match = new ClauseEntry(ClauseEntry.ClauseType.MATCH, matchOf(node("A", "b")), 0);
+
+    analyzer.observeSubqueryDeletion();
+
+    assertThat(analyzer.needsBarrierForDeletedReads(match, NOTHING_BOUND)).isTrue();
+  }
+
   // Issue #14569: a MERGE that looks up what a MERGE before it creates
 
   @Test
