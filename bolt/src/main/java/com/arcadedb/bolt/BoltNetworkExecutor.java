@@ -912,7 +912,17 @@ public class BoltNetworkExecutor extends Thread {
    * Handle RUN message - execute a Cypher query.
    */
   private void handleRun(final RunMessage message) throws IOException {
-    // Before anything is asked of the message: a RUN that names a user to run as is refused, inside a transaction as in auto-commit
+    // A RUN whose statement is missing or not a string is not a request the server can run (issue #13826). Neo4j refuses it as an
+    // invalid request and answers the next request as usual, so the state is left as it is: a client that sent one by mistake goes
+    // on without a RESET. Answered before anything else is read from the message, so no stream is opened and no query is run
+    final String rawStatement = message.getQuery();
+    if (rawStatement == null) {
+      sendFailure(BoltErrorCodes.PROTOCOL_ERROR,
+          "Illegal value for field \"statement\": Unexpected type: Expected STRING but got " + message.getStatementType());
+      return;
+    }
+
+    // A RUN that names a user to run as is refused, inside a transaction as in auto-commit
     if (!acceptsNoUserToRunAs(message.getImpUser()))
       return;
 
@@ -954,7 +964,7 @@ public class BoltNetworkExecutor extends Thread {
 
     // Neo4j's `CYPHER 5` preparser prefix selects nothing here: dropped before the query is analyzed, so it is classified as a read
     // or a write like the statement it prefixes
-    final String query = OpenCypherQueryEngine.stripCypherPreparser(message.getQuery());
+    final String query = OpenCypherQueryEngine.stripCypherPreparser(rawStatement);
 
     final BoltQueryStream stream = new BoltQueryStream(nextQid);
 
