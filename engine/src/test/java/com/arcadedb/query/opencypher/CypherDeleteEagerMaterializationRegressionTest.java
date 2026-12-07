@@ -1300,6 +1300,130 @@ class CypherDeleteEagerMaterializationRegressionTest {
       assertThat(planOf("MATCH (n:l10) DETACH DELETE n")).containsExactly(false, false);
     }
 
+    // Regression: #13673
+    @Test
+    void failureAfterTheDeleteIsNotReplacedByTheDelayedDeletes() {
+      // the RETURN reads a node the row deleted and fails the statement. The nodes the rows noted must not be deleted after that
+      // failure: the rest of the input was read again for nothing, and the connected node then replaced the failure with
+      // DeleteConnectedNode
+      assertThatThrownBy(() -> run("UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.k2 OR n.i = x % 33 + 1 DELETE n RETURN n.i AS x"))
+          .hasMessageContaining("deleted")
+          .hasMessageNotContaining("DeleteConnectedNode");
+      assertThat(countNodes("l10")).isEqualTo(L10_NODES + 1L);
+    }
+
+    // Regression: #13673
+    @Test
+    void profiledLimitStillDeletesEveryNode() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "PROFILE UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x LIMIT 5")) {
+          int count = 0;
+          while (rs.hasNext()) {
+            rs.next();
+            count++;
+          }
+          assertThat(count).isEqualTo(5);
+          assertThat(rs.getStatistics().orElseThrow().getNodesDeleted()).isEqualTo(L10_NODES);
+        }
+      });
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void limitOfAPlainDeleteOfAConnectedNodeStillFails() {
+      // the rows the LIMIT leaves unread are still read for what they delete, and the connected node one of them names fails it
+      assertThatThrownBy(
+          () -> run("UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 OR (x = 150 AND n.k2) DELETE n RETURN x LIMIT 5"))
+          .hasMessageContaining("DeleteConnectedNode");
+      assertThat(countNodes("l10")).isEqualTo(L10_NODES + 1L);
+    }
+
+    // Regression: #13673
+    @Test
+    void secondMatchClauseOverACrossProduct() {
+      // 7 x 33 = 231 rows, more than one pull batch: the MATCH of the second clause runs again for every node of the first
+      database.transaction(() -> database.command("opencypher", "UNWIND range(1, 7) AS i CREATE (:A {i: i})"));
+
+      final List<String> rows = run("MATCH (a:A) MATCH (n:l10) WHERE n.i IS NOT NULL DETACH DELETE n RETURN a.i AS x");
+
+      assertThat(rows).hasSize(7 * L10_NODES);
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void secondMatchClauseConnectedToTheFirst() {
+      // every A reaches every l10 node: 7 x 33 = 231 rows, each node bound again by the MATCH of the rows of every other A
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(1, 7) AS i CREATE (:A {i: i})");
+        database.command("opencypher", "MATCH (a:A), (n:l10) WHERE n.i IS NOT NULL CREATE (a)-[:R]->(n)");
+      });
+
+      final List<String> rows = run("MATCH (a:A) MATCH (a)-[:R]->(n:l10) DETACH DELETE n RETURN a.i AS x");
+
+      assertThat(rows).hasSize(7 * L10_NODES);
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void createValueReadingTheGraphAfterTheDeleteSeesNoDeletedNode() {
+      // Neo4j: the CREATE runs after every row deleted its node, so each count sees only the node left
+      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n "
+          + "CREATE (:Audit {c: COUNT { MATCH (m:l10) }}) RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS total, sum(c) AS counted FROM Audit")) {
+        final Result row = rs.next();
+        assertThat(row.<Number>getProperty("total").longValue()).isEqualTo(ROWS);
+        assertThat(row.<Number>getProperty("counted").longValue()).isEqualTo(ROWS);
+      }
+    }
+
+    // Regression: #13673
+    @Test
+    void limitStillDeletesEveryParallelLightweightRelationship() {
+      // two lightweight twins from every A to every l10 node: 7 x 33 x 2 = 462 rows. The first twin read pins the rows the
+      // upstream still holds, and the rows a LIMIT leaves unread are still read for what they delete
+      database.command("sql", "CREATE EDGE TYPE LINK LIGHTWEIGHT");
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(1, 7) AS i CREATE (:A {i: i})");
+        database.command("opencypher", "MATCH (a:A), (n:l10) WHERE n.i IS NOT NULL CREATE (a)-[:LINK]->(n), (a)-[:LINK]->(n)");
+      });
+
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "UNWIND [1] AS u MATCH (a:A) MATCH (a)-[r:LINK]->(n:l10) DELETE r RETURN a.i AS x LIMIT 5")) {
+          int count = 0;
+          while (rs.hasNext()) {
+            rs.next();
+            count++;
+          }
+          assertThat(count).isEqualTo(5);
+          assertThat(rs.getStatistics().orElseThrow().getRelationshipsDeleted()).isEqualTo(7 * L10_NODES * 2);
+        }
+      });
+      try (final ResultSet rs = database.query("opencypher", "MATCH ()-[r:LINK]->() RETURN count(r) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+      }
+    }
+
+    // Regression: #13673
+    @Test
+    void secondMatchClauseOverACrossProductWithoutReturn() {
+      database.transaction(() -> database.command("opencypher", "UNWIND range(1, 7) AS i CREATE (:A {i: i})"));
+
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "MATCH (a:A) MATCH (n:l10) WHERE n.i IS NOT NULL DETACH DELETE n")) {
+          assertThat(rs.getStatistics().orElseThrow().getNodesDeleted()).isEqualTo(L10_NODES);
+        }
+      });
+      assertOnlyUnmatchedLeft();
+    }
+
     private List<String> expectedRows() {
       final List<String> expected = new ArrayList<>(ROWS);
       for (int x = 1; x <= ROWS; x++)
