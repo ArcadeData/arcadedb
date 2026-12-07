@@ -23,6 +23,7 @@ import com.arcadedb.exception.ValidationException;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.Date;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,6 +39,15 @@ class DateTimeSubMillisecondBoundsTest extends TestHelper {
   private static final String MAX_NANOS  = "2020-01-01 00:00:00.000000900";
   private static final String MIN_MICROS = "2020-01-01 00:00:00.000500";
   private static final String MAX_MICROS = "2020-01-01 00:00:00.000900";
+
+  /**
+   * The bounds are read in the database's zone and the values below are written as UTC instants, so the database is pinned to UTC:
+   * this test is about the digits below the millisecond, not about the zone, and must not depend on the zone of the JVM running it.
+   */
+  @Override
+  protected void beginTest() {
+    database.getSchema().setZoneId(ZoneOffset.UTC);
+  }
 
   @Test
   void nanosecondBoundsAreEnforcedBelowTheMillisecond() {
@@ -101,6 +111,35 @@ class DateTimeSubMillisecondBoundsTest extends TestHelper {
 
     assertThat(save("Millis", new Date(1_577_836_800_001L))).as("the MAX itself").isTrue();
     assertThat(save("Millis", new Date(1_577_836_800_002L))).as("one millisecond above the MAX").isFalse();
+  }
+
+  @Test
+  void aValueWithNoDigitsBelowTheMillisecondIsComparedAsZeroOfThem() {
+    database.command("sql", "CREATE DOCUMENT TYPE MillisValueMin");
+    database.command("sql", "CREATE PROPERTY MillisValueMin.at DATETIME_NANOS");
+    database.command("sql", "ALTER PROPERTY MillisValueMin.at MIN '" + MIN_NANOS + "'");
+
+    assertThat(save("MillisValueMin", new Date(1_577_836_800_000L))).as("a Date in the millisecond of the MIN, before it").isFalse();
+    assertThat(save("MillisValueMin", 1_577_836_800_000L)).as("milliseconds in the millisecond of the MIN, before it").isFalse();
+    assertThat(save("MillisValueMin", new Date(1_577_836_800_001L))).as("a Date in the next millisecond").isTrue();
+
+    database.command("sql", "CREATE DOCUMENT TYPE MillisValueMax");
+    database.command("sql", "CREATE PROPERTY MillisValueMax.at DATETIME_NANOS");
+    database.command("sql", "ALTER PROPERTY MillisValueMax.at MAX '" + MAX_NANOS + "'");
+
+    assertThat(save("MillisValueMax", new Date(1_577_836_800_000L))).as("a Date in the millisecond of the MAX, before it").isTrue();
+    assertThat(save("MillisValueMax", 1_577_836_800_000L)).as("milliseconds in the millisecond of the MAX, before it").isTrue();
+    assertThat(save("MillisValueMax", new Date(1_577_836_800_001L))).as("a Date in the next millisecond").isFalse();
+  }
+
+  @Test
+  void aNanosecondBoundOnAMicrosecondPropertyIsComparedAtItsNanoseconds() {
+    database.command("sql", "CREATE DOCUMENT TYPE MicrosNanoBound");
+    database.command("sql", "CREATE PROPERTY MicrosNanoBound.at DATETIME_MICROS");
+    database.command("sql", "ALTER PROPERTY MicrosNanoBound.at MAX '" + MAX_NANOS + "'");
+
+    assertThat(save("MicrosNanoBound", LocalDateTime.of(2020, 1, 1, 0, 0, 0, 0))).as("below the MAX").isTrue();
+    assertThat(save("MicrosNanoBound", LocalDateTime.of(2020, 1, 1, 0, 0, 0, 1_000))).as("the first microsecond above the MAX").isFalse();
   }
 
   private boolean save(final String type, final Object value) {

@@ -1582,10 +1582,22 @@ public class DocumentValidator {
    * into {@code LocalDateTime} instead does NOT agree: that conversion is a wall clock for one side and a UTC
    * rendering for the other, and the comparison comes out skewed by the offset.
    * <p>
-   * The cost is that a bound is compared at millisecond precision even on a {@code DATETIME_MICROS} property.
-   * Tightening that means settling which frame a date bound is written in, which is a question of its own and not
-   * one this fix answers.
+   * A {@code Date} holds milliseconds only, so on a {@code DATETIME_MICROS} or {@code DATETIME_NANOS} property the
+   * digits below the millisecond are compared apart, by {@link #compareToDateBound} (issue #14249), and only when the
+   * milliseconds tie. That does not bring the frame skew above back: a zone offset is a whole number of seconds, so
+   * the part of an instant below the millisecond is the same in every frame either side may be read in.
    */
+  private static Date boundAsDate(final Document document, final Property p, final Object value, final String side) {
+    try {
+      return (Date) Type.convert(document.getDatabase(), value, Date.class);
+    } catch (final IllegalArgumentException e) {
+      // an unreadable value is the caller's, an unreadable bound is the schema's own and violates no constraint
+      throwValidationException(document.getType(), p, "value".equals(side) ? ValidationException.Kind.TYPE : null,
+          "has a " + side + " that is not a readable date: " + value);
+      return null; // unreachable: throwValidationException always throws
+    }
+  }
+
   /**
    * Orders a date value against the MIN or MAX bound of its property: by milliseconds, which is what a {@link Date} holds, and, for
    * a type that stores finer digits (DATETIME_MICROS, DATETIME_NANOS), by those digits when both fall in the same millisecond.
@@ -1600,6 +1612,10 @@ public class DocumentValidator {
     return Integer.compare(nanosBelowTheMillisecond(document, fieldValue), nanosBelowTheMillisecond(document, bound));
   }
 
+  /**
+   * The nanoseconds of a date value below its millisecond, 0 for a form that carries none. Only asked on a millisecond tie of
+   * a DATETIME_MICROS/DATETIME_NANOS property, so the conversion it allocates stays off the common validation path.
+   */
   private static int nanosBelowTheMillisecond(final Document document, final Object value) {
     try {
       return Type.convert(document.getDatabase(), value, LocalDateTime.class) instanceof LocalDateTime time ?
@@ -1608,17 +1624,6 @@ public class DocumentValidator {
     } catch (final IllegalArgumentException e) {
       // a form with no digits below the millisecond to read (the date part alone, a number of milliseconds): the milliseconds decided
       return 0;
-    }
-  }
-
-  private static Date boundAsDate(final Document document, final Property p, final Object value, final String side) {
-    try {
-      return (Date) Type.convert(document.getDatabase(), value, Date.class);
-    } catch (final IllegalArgumentException e) {
-      // an unreadable value is the caller's, an unreadable bound is the schema's own and violates no constraint
-      throwValidationException(document.getType(), p, "value".equals(side) ? ValidationException.Kind.TYPE : null,
-          "has a " + side + " that is not a readable date: " + value);
-      return null; // unreachable: throwValidationException always throws
     }
   }
 
