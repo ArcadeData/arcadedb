@@ -60,9 +60,7 @@ final class SubqueryExpressionParser {
         ctx.whereClause());
 
     // Check for update clauses inside EXISTS (not allowed)
-    if (containsUpdateClause(parsedBody, subquery))
-      throw new CommandParsingException(
-          "InvalidClauseComposition: Existential subquery cannot contain update clauses");
+    checkNoUpdateClause(parsedBody, subquery, "Existential");
 
     // If it's a pattern without MATCH, add MATCH prefix
     if (!CorrelatedSubqueryRewriter.startsWithClauseKeyword(subquery)) {
@@ -89,7 +87,7 @@ final class SubqueryExpressionParser {
   }
 
   /**
-   * Tells whether a subquery body writes, which the three read-only subquery expressions must reject.
+   * Refuses a subquery body that writes, which the three read-only subquery expressions must reject.
    * <p>
    * Answered from the parse tree when there is one: a clause is a clause because of where it sits, which is what the
    * statement already recorded in {@link CypherStatement#isReadOnly()}. The text scan it replaces had to guess from
@@ -97,11 +95,62 @@ final class SubqueryExpressionParser {
    * and {@code WITH 1 AS set RETURN set} is lexically indistinguishable from {@code SET n.x = 1} (issue #5541 fixed
    * the third, {@code WHERE n.name = 'SET x'}, by teaching the scan about string literals). It stays as the fallback
    * for a body the statement builder declined, where there is nothing else to answer from.
+   * <p>
+   * The flag is also false for a body that holds no update clause and names a function or a procedure no built-in answers,
+   * since the name can be a {@code DEFINE FUNCTION} whose body writes (issue #6418). That body is refused too, and with
+   * the same words when the name resolves, but a name nothing answers is the mistake to report, not an update clause the
+   * body does not hold (issue #13808). Only the database tells the two apart, so that refusal is thrown as an
+   * {@link UnconfirmedSubqueryCallException}, which {@link Cypher25AntlrParser} resolves.
+   *
+   * @param kind how the refusal names the subquery: {@code Existential}, {@code COUNT} or {@code COLLECT}
    */
-  private static boolean containsUpdateClause(final CypherStatement parsedBody, final String bodyText) {
-    if (parsedBody != null)
-      return !parsedBody.isReadOnly();
-    return CorrelatedSubqueryRewriter.containsUpdateClause(bodyText);
+  private static void checkNoUpdateClause(final CypherStatement parsedBody, final String bodyText, final String kind) {
+    if (parsedBody != null ? parsedBody.isReadOnly() : !CorrelatedSubqueryRewriter.containsUpdateClause(bodyText))
+      return;
+
+    final String message = "InvalidClauseComposition: " + kind + " subquery cannot contain update clauses";
+    if (parsedBody != null && !hasUpdateClause(parsedBody))
+      throw new UnconfirmedSubqueryCallException(message, parsedBody);
+    throw new CommandParsingException(message);
+  }
+
+  /**
+   * Whether {@code statement} writes by what is written in it: an update clause, at any depth of its {@code CALL { ... }}
+   * subqueries and in any branch, or a {@code CALL} of a registered procedure that writes. Every reason
+   * {@link CypherStatement#isReadOnly()} is false for, but the names no built-in answers.
+   */
+  private static boolean hasUpdateClause(final CypherStatement statement) {
+    if (statement instanceof UnionStatement union) {
+      for (final CypherStatement query : union.getQueries())
+        if (hasUpdateClause(query))
+          return true;
+      return false;
+    }
+    if (statement instanceof ConditionalStatement conditional) {
+      for (final CypherStatement branch : conditional.getAllBranches())
+        if (hasUpdateClause(branch))
+          return true;
+      return false;
+    }
+    if (!(statement instanceof SimpleCypherStatement))
+      // no other statement is a subquery body: whatever makes it a write is taken as written in it
+      return !statement.isReadOnly();
+
+    if (statement.hasCreate() || statement.hasMerge() || statement.hasDelete() || statement.hasSet() || statement.hasRemove())
+      return true;
+    for (final ClauseEntry entry : statement.getClausesInOrder()) {
+      if (entry.getType() == ClauseEntry.ClauseType.FOREACH)
+        return true;
+      if (entry.getType() == ClauseEntry.ClauseType.SUBQUERY) {
+        final CypherStatement inner = entry.<SubqueryClause>getTypedClause().getInnerStatement();
+        if (inner != null && hasUpdateClause(inner))
+          return true;
+      }
+    }
+    for (final CallClause call : statement.getCallClauses())
+      if (call.resolveProcedure() != null && SimpleCypherStatement.isWriteProcedureCall(call))
+        return true;
+    return false;
   }
 
   /**
@@ -154,11 +203,12 @@ final class SubqueryExpressionParser {
       builder.addMatch(CypherASTBuilder.newMatchClause(astBuilder.visitPatternList(patternCtx), false,
           whereCtx != null ? astBuilder.visitWhereClause(whereCtx) : null));
       return builder.build();
-    } catch (final FeatureNotImplementedException | NonBooleanPatternExpressionException e) {
+    } catch (final FeatureNotImplementedException | NonBooleanPatternExpressionException | UnconfirmedSubqueryCallException e) {
       // A construct the engine refuses by name is refused in a body too. Falling back to the text deferred it to the first
       // row, where the body is rewritten before it is parsed again, and the refusal came out as an unrelated syntax error
       // (issue #9940). A pattern expression used outside a boolean position (issue #11888) would come out at the first row
-      // too, or never when the boolean simplifier drops the subquery (true OR EXISTS { ... }).
+      // too, or never when the boolean simplifier drops the subquery (true OR EXISTS { ... }). And a nested body refused for
+      // a name no built-in answers goes up to the parser, which has the database that resolves the name (issue #13808).
       throw e;
     } catch (final CommandParsingException e) {
       // The builder refusing a body it does not support is the case this fallback is for, and it is not news.
@@ -196,9 +246,7 @@ final class SubqueryExpressionParser {
     final CypherStatement parsedBody = parseSubqueryBody(ctx.queryWithLocalDefinitions(), null, null);
 
     // Update clauses are not allowed inside a COLLECT subquery
-    if (containsUpdateClause(parsedBody, subquery))
-      throw new CommandParsingException(
-          "InvalidClauseComposition: COLLECT subquery cannot contain update clauses");
+    checkNoUpdateClause(parsedBody, subquery, "COLLECT");
 
     // No pattern/where context to pass, and none to miss: the grammar gives COLLECT one alternative where EXISTS and
     // COUNT have two - "collectExpression: COLLECT LCURLY queryWithLocalDefinitions RCURLY" against
@@ -230,9 +278,7 @@ final class SubqueryExpressionParser {
     final CypherStatement parsedBody = parseSubqueryBody(ctx.queryWithLocalDefinitions(), ctx.patternList(),
         ctx.whereClause());
 
-    if (containsUpdateClause(parsedBody, subquery))
-      throw new CommandParsingException(
-          "InvalidClauseComposition: COUNT subquery cannot contain update clauses");
+    checkNoUpdateClause(parsedBody, subquery, "COUNT");
 
     // Pattern-only form: wrap with MATCH and add RETURN 1 so the outer evaluator can count rows.
     if (!CorrelatedSubqueryRewriter.startsWithClauseKeyword(subquery)) {

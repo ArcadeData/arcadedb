@@ -1494,6 +1494,14 @@ public class DateUtils {
     if (date.getClass().equals(dateImplementation))
       return date;
 
+    // the same instant, nanoseconds included, in the zone dateTime() reads a stored DATETIME into: these classes had no arm, so
+    // a number came back as the number and a LocalDateTime as a LocalDateTime (issue #14649)
+    if (dateImplementation.equals(Instant.class) || dateImplementation.equals(ZonedDateTime.class)) {
+      final Instant dateInstant = toInstant(date);
+      final Instant instant = dateInstant != null ? dateInstant : Instant.ofEpochMilli(dateTimeToTimestampExact(null, date, ChronoUnit.MILLIS));
+      return dateImplementation.equals(Instant.class) ? instant : ZonedDateTime.ofInstant(instant, UTC_ZONE_ID);
+    }
+
     // dateTimeToTimestamp() saturates a DATE past the millisecond range, which orders it right in a comparison but is another
     // instant as a converted value (issue #11625): a date-time takes the date's midnight exactly, and a Date or a Calendar,
     // which hold milliseconds, refuse it as they did before

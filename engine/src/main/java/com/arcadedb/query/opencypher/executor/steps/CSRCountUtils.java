@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphViewPins;
@@ -43,6 +44,26 @@ import java.util.List;
 public final class CSRCountUtils {
 
   private CSRCountUtils() {
+  }
+
+  /**
+   * Loads the vertex {@code rid} names, or answers {@code null} when a commit deleted it since the scan, or the adjacency, that
+   * named it was read. A count answered by a push-down is not a snapshot under READ_COMMITTED: a vertex the statement no longer
+   * finds adds no path, as the scan itself skips it and as {@link VertexPredicate} treats it, instead of failing the whole count
+   * with a {@link RecordNotFoundException} that nothing retries (issue #14052). Only the lookup is guarded, so an error raised
+   * while the caller walks the vertex it got still reaches the statement.
+   *
+   * @param db  the database the count runs on
+   * @param rid the vertex to load
+   *
+   * @return the vertex, or {@code null} when it no longer exists
+   */
+  public static Vertex lookupVertexOrNull(final Database db, final RID rid) {
+    try {
+      return (Vertex) db.lookupByRID(rid, true);
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
   }
 
   /**
