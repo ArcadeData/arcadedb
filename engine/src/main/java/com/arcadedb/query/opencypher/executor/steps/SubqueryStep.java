@@ -170,7 +170,11 @@ public class SubqueryStep extends AbstractExecutionStep {
     return collectImportingWithVariables(clause.getInnerStatement());
   }
 
-  private static Set<String> collectImportingWithVariables(final CypherStatement statement) {
+  /**
+   * The outer variables the importing {@code WITH} that opens {@code statement} imports, or {@code null} for an importing
+   * {@code WITH *}, which imports every outer variable. Shared with the planner, which decides what such a body reads.
+   */
+  public static Set<String> collectImportingWithVariables(final CypherStatement statement) {
     if (statement instanceof UnionStatement union) {
       final Set<String> combined = new LinkedHashSet<>();
       for (final CypherStatement branch : union.getQueries()) {
@@ -897,7 +901,8 @@ public class SubqueryStep extends AbstractExecutionStep {
     if (innerMayWrite)
       refreshWrittenBindings(outerRow);
     if (innerPlan == null) {
-      innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, database.getConfiguration(),
+      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
+      innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator);
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports
       if (innerMayWrite)

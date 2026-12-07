@@ -19,7 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -483,7 +483,7 @@ class CypherApocTextFunctionsTest {
     @Test
     void aBooleanWhereAStringGoesIsATypeMismatch() {
       for (final String expression : BOOLEAN_FIRST_ARGUMENT)
-        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(CommandSemanticException.class)
+        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("Type mismatch");
     }
 
@@ -491,7 +491,7 @@ class CypherApocTextFunctionsTest {
     @Test
     void anyOtherWrongTypeIsATypeMismatchToo() {
       for (final String expression : OTHER_WRONG_TYPES)
-        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(CommandSemanticException.class)
+        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("Type mismatch");
     }
 
@@ -509,8 +509,8 @@ class CypherApocTextFunctionsTest {
     @Test
     void aVariableHoldingTheWrongTypeIsRefusedAtRunTime() {
       // the value is only known when the row reaches the call, so it is the function that has to refuse it
-      assertThatThrownBy(() -> value("apoc.text.capitalize($v)", "v", false)).isInstanceOf(CommandSemanticException.class);
-      assertThatThrownBy(() -> value("apoc.text.levenshteinDistance($v, 'a')", "v", 42L)).isInstanceOf(CommandSemanticException.class);
+      assertThatThrownBy(() -> value("apoc.text.capitalize($v)", "v", false)).isInstanceOf(TypeMismatchException.class);
+      assertThatThrownBy(() -> value("apoc.text.levenshteinDistance($v, 'a')", "v", 42L)).isInstanceOf(TypeMismatchException.class);
     }
 
     // Regression: #13812

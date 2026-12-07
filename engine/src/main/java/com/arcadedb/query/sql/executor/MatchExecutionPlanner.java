@@ -209,6 +209,8 @@ public class MatchExecutionPlanner {
       }
 
       if (this.orderBy != null) {
+        // these rows have no select list a position could count (issue #14590): ORDER BY 1 is refused, not sorted by a constant
+        SelectExecutionPlanner.resolveSelectListPositions(null, orderBy, null, context);
         result.chain(new OrderByStep(orderBy, context, -1));
       }
 
@@ -240,6 +242,8 @@ public class MatchExecutionPlanner {
 
       info.groupBy = this.groupBy;
       info.orderBy = this.orderBy;
+      // ORDER BY 1 / GROUP BY 1 name a column of the RETURN, as in SELECT (issue #14590)
+      SelectExecutionPlanner.resolveSelectListPositions(info.projection, info.orderBy, info.groupBy, context);
       info.unwind = this.unwind;
       info.skip = this.skip;
       info.limit = this.limit;
@@ -392,6 +396,9 @@ public class MatchExecutionPlanner {
         }
       }
 
+      // THE ALIASES THE STEPS CHAINED SO FAR BIND: EVERY HOP IS WALKED FROM ONE OF THEM, OR IT WALKS FROM NOTHING AND ANSWERS NO ROWS
+      final Set<String> boundAliases = new HashSet<>();
+
       // Try to fuse consecutive simple hops into GAV fused steps
       int i = 0;
       while (i < sortedEdges.size()) {
@@ -399,18 +406,28 @@ public class MatchExecutionPlanner {
 
         if (first) {
           addStepsFor(plan, edge, context, true, correlated);
+          boundAliases.add(startAlias(edge));
+          boundAliases.add(endpointAlias(edge));
           first = false;
           i++;
           continue;
+        }
+
+        if (!boundAliases.contains(startAlias(edge))) {
+          joinRootOf(plan, edge, context);
+          boundAliases.add(startAlias(edge));
         }
 
         // Detect a chain of consecutive fusible edges
         final List<EdgeTraversal> chain = collectFusibleChain(sortedEdges, i, context);
         if (chain.size() >= 2) {
           plan.chain(new MatchGAVFusedStep(context, chain, chain.get(0).gavProvider, hopTypes(chain), hopBuckets(chain)));
+          for (final EdgeTraversal fused : chain)
+            boundAliases.add(endpointAlias(fused));
           i += chain.size();
         } else {
           addStepsFor(plan, edge, context, false, correlated);
+          boundAliases.add(endpointAlias(edge));
           i++;
         }
       }
@@ -490,6 +507,29 @@ public class MatchExecutionPlanner {
   /** The alias the traversal of {@code et} binds: the edge's in-side when walked forward, its out-side when walked backwards. */
   private static String endpointAlias(final EdgeTraversal et) {
     return et.out ? et.edge.in.alias : et.edge.out.alias;
+  }
+
+  /** The alias the traversal of {@code et} is walked from: the edge's out-side when walked forward, its in-side when walked backwards. */
+  private static String startAlias(final EdgeTraversal et) {
+    return et.out ? et.edge.out.alias : et.edge.in.alias;
+  }
+
+  /**
+   * Binds the alias a scheduled hop is walked from when no step before it has: a later pass of the schedule starts there, which happens
+   * when edges walked only forward converge on a node (issue #15140). Its candidates are fetched like a root and joined to the rows
+   * matched so far, so the hop is walked from a bound alias instead of from nothing. An optional node is never a root, so a hop walked
+   * from an unbound optional one is refused rather than planned to answer silently empty.
+   */
+  private void joinRootOf(final SelectExecutionPlan plan, final EdgeTraversal edge, final CommandContext context) {
+    final PatternNode source = edge.out ? edge.edge.out : edge.edge.in;
+    if (source.isOptionalNode())
+      throw new CommandExecutionException("""
+          This query contains MATCH conditions that cannot be evaluated, \
+          like an undefined alias or a circular dependency on a $matched condition.""");
+    final String alias = source.alias;
+    final boolean readsMatched = collectMatchedAliases(aliasFilters.get(alias), new HashSet<>()) > 0 || ridReadsMatched(alias);
+    plan.chain(new MatchJoinRootStep(context, source, createRootPlan(alias, context),
+        readsMatched ? perRowContext -> createRootPlan(alias, perRowContext) : null));
   }
 
   /** Per hop of a fused chain, the type the pattern gives the node it reaches, null where it gives none. */
@@ -615,9 +655,11 @@ public class MatchExecutionPlanner {
       // Start a new depth-first pass, adding all nodes with satisfied dependencies.
       // 1. Find a starting vertex for the depth-first pass. A node that an edge walked only forward leads to waits for that
       //    edge's source when the source can be a root itself: started from, the node would have to walk the edge backwards
-      //    (issue #10216). It is taken anyway when nothing else can start
+      //    (issue #10216). The first pass prefers a start from which the schedule reaches every node; when none does (edges walked
+      //    only forward that converge on one node, issue #15140) the cheapest start that does not wait is taken, and only when
+      //    nothing else can start one that waits. A source left to a later pass is joined to the rows matched before it
       PatternNode startingNode = null;
-      for (int pass = 0; pass < 2 && startingNode == null; pass++) {
+      for (int pass = 0; pass < 3 && startingNode == null; pass++) {
         final List<String> startsToRemove = new ArrayList<>();
         for (final String currentAlias : remainingStarts) {
           final PatternNode currentNode = pattern.aliasToNode.get(currentAlias);
@@ -629,8 +671,9 @@ public class MatchExecutionPlanner {
             // If a previous traversal already visited this alias, remove it from further consideration.
             startsToRemove.add(currentAlias);
           } else if ((remainingDependencies.get(currentAlias) == null || remainingDependencies.get(currentAlias).isEmpty())
-              && (pass > 0 || (!waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates)
-              && (!visitedNodes.isEmpty() || reachesEveryNodeKeepingForwardOnlyEdgesForward(currentNode, pattern))))) {
+              && (pass > 1 || (!waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates)
+              && (pass > 0 || !visitedNodes.isEmpty()
+              || reachesEveryNodeKeepingForwardOnlyEdgesForward(currentNode, pattern, remainingDependencies, rootCandidates))))) {
             // If it hasn't been visited, and has all dependencies satisfied, visit it.
             startsToRemove.add(currentAlias);
             startingNode = currentNode;
@@ -660,7 +703,8 @@ public class MatchExecutionPlanner {
             satisfiedByStart = new ArrayList<>(2);
           satisfiedByStart.add(dependencies);
         }
-      updateScheduleStartingAt(startingNode, visitedNodes, visitedEdges, remainingDependencies, resultingSchedule, rootCandidates);
+      updateScheduleStartingAt(startingNode, visitedNodes, visitedEdges, remainingDependencies, resultingSchedule, rootCandidates,
+          !visitedNodes.isEmpty());
       if (resultingSchedule.size() == scheduledBefore) {
         // A pass that schedules no edge binds nothing (only the first scheduled edge gets a root step): left visited, the node
         // would have a later edge walked from it unbound (issue #12943). The pass never recursed, so this undoes all it changed.
@@ -771,10 +815,14 @@ public class MatchExecutionPlanner {
    * @param remainingDependencies dependency map including only the dependencies that haven't yet been satisfied (mutated in this
    *                              function)
    * @param resultingSchedule     the schedule being computed i.e. appended to (mutated in this function)
+   * @param boundNeighboursFirst  true for the start of a pass after the first: nothing has bound it, so its edges to nodes an earlier
+   *                              pass visited are scheduled first, and a hop walked from such a neighbour binds it. Otherwise the first
+   *                              hop of the pass is walked from it, and it has to be fetched and joined to the rows matched so far
+   *                              (issue #15140)
    */
   private void updateScheduleStartingAt(final PatternNode startNode, final Set<PatternNode> visitedNodes,
       final Set<PatternEdge> visitedEdges, final Map<String, Set<String>> remainingDependencies,
-      final List<EdgeTraversal> resultingSchedule, final Set<String> rootCandidates) {
+      final List<EdgeTraversal> resultingSchedule, final Set<String> rootCandidates, final boolean boundNeighboursFirst) {
     // Arcadedb requires the schedule to contain all edges present in the query, which is a stronger condition
     // than simply visiting all nodes in the query. Consider the following example query:
     //     MATCH {
@@ -802,6 +850,16 @@ public class MatchExecutionPlanner {
     }
 
     final Map<PatternEdge, Boolean> edges = new LinkedHashMap<>();
+    if (boundNeighboursFirst) {
+      // Only the edges walked FROM the visited neighbour bind the start: an in-edge (walked from its source) and a bidirectional out-edge
+      // (flipped below). A plain out-edge to a visited node is walked from the start, so it must not come first
+      for (final PatternEdge inEdge : startNode.in)
+        if (inEdge.out != startNode && visitedNodes.contains(inEdge.out))
+          edges.put(inEdge, false);
+      for (final PatternEdge outEdge : startNode.out)
+        if (outEdge.in != startNode && visitedNodes.contains(outEdge.in) && (startNode.optional || outEdge.item.isBidirectional()))
+          edges.put(outEdge, true);
+    }
     for (final PatternEdge outEdge : startNode.out) {
       edges.put(outEdge, true);
     }
@@ -862,7 +920,7 @@ public class MatchExecutionPlanner {
         visitedEdges.add(edge);
         resultingSchedule.add(new EdgeTraversal(edge, isOutbound));
         updateScheduleStartingAt(neighboringNode, visitedNodes, visitedEdges, remainingDependencies, resultingSchedule,
-            rootCandidates);
+            rootCandidates, false);
       }
     }
   }
@@ -899,26 +957,45 @@ public class MatchExecutionPlanner {
   }
 
   /**
-   * Whether a depth-first pass started at {@code start} reaches every node of {@code pattern} without walking an edge that is walked only
-   * forward from its target. Only the first edge of the schedule gets a root step: a node that no walk from the start reaches would
-   * be left to a later pass, which starts at an alias nothing has bound, so its edge would be walked from nothing and the pattern would answer
-   * no rows. A start that cannot reach every node that way is skipped while another start can.
+   * Whether the depth-first pass {@link #updateScheduleStartingAt} makes from {@code start} reaches every node of {@code pattern}, so that
+   * no node is left to a later pass. Such a pass starts at an alias nothing has bound, which then has to be fetched again and joined to
+   * the rows matched so far (issue #15140), where a start reaching every node walks each edge from what the walk has bound. The walk
+   * follows the rules of the schedule: an edge walked only forward is not walked backwards from its target when its source can be a
+   * root (the source starts a later pass instead), an optional node is entered but not expanded, and a node is entered only once every
+   * alias its {@code $matched} reads has been reached.
    */
-  private boolean reachesEveryNodeKeepingForwardOnlyEdgesForward(final PatternNode start, final Pattern pattern) {
+  private boolean reachesEveryNodeKeepingForwardOnlyEdgesForward(final PatternNode start, final Pattern pattern,
+      final Map<String, Set<String>> remainingDependencies, final Set<String> rootCandidates) {
     final Set<PatternNode> reached = new HashSet<>();
+    final Set<String> reachedAliases = new HashSet<>();
     final ArrayDeque<PatternNode> queue = new ArrayDeque<>();
     reached.add(start);
+    reachedAliases.add(start.alias);
     queue.add(start);
     while (!queue.isEmpty()) {
       final PatternNode current = queue.poll();
+      if (current.optional)
+        continue;
       for (final PatternEdge edge : current.out)
-        if (reached.add(edge.in))
-          queue.add(edge.in);
+        enter(edge.in, reached, reachedAliases, queue, remainingDependencies);
       for (final PatternEdge edge : current.in)
-        if (!walksOnlyForward(edge) && reached.add(edge.out))
-          queue.add(edge.out);
+        if (!walksOnlyForward(edge) || !rootCandidates.contains(edge.out.alias))
+          enter(edge.out, reached, reachedAliases, queue, remainingDependencies);
     }
     return reached.size() == pattern.aliasToNode.size();
+  }
+
+  /** Enters {@code node} in the walk of {@link #reachesEveryNodeKeepingForwardOnlyEdgesForward}, unless it waits for an alias not reached. */
+  private static void enter(final PatternNode node, final Set<PatternNode> reached, final Set<String> reachedAliases,
+      final ArrayDeque<PatternNode> queue, final Map<String, Set<String>> remainingDependencies) {
+    if (reached.contains(node))
+      return;
+    final Set<String> dependencies = remainingDependencies.get(node.alias);
+    if (dependencies != null && !reachedAliases.containsAll(dependencies))
+      return;
+    reached.add(node);
+    reachedAliases.add(node.alias);
+    queue.add(node);
   }
 
   /**

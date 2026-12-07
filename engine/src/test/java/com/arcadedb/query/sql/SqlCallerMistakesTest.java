@@ -29,6 +29,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
@@ -224,8 +225,7 @@ class SqlCallerMistakesTest extends TestHelper {
     createStatementErrorsSchema();
     // stored as links already; the statement that wrote the link also returns it, and writing its JSON never ended
     for (final String cypher : new String[] { "MATCH (n:P {i: 1}) SET n.z = n RETURN n.z AS z, n",
-        "MATCH (n:P {i: 1}) SET n.z = [1, n] RETURN n.z AS z, n", "MATCH (n:P {i: 1}) SET n += {z: n} RETURN n.z AS z, n",
-        "MATCH p = (n:P {i: 1})-[:K]->() SET n.z = p RETURN n.z AS z, n" })
+        "MATCH (n:P {i: 1}) SET n.z = [1, n] RETURN n.z AS z, n", "MATCH (n:P {i: 1}) SET n += {z: n} RETURN n.z AS z, n" })
       database.transaction(() -> {
         try (final ResultSet rs = database.command("opencypher", cypher)) {
           final Result row = rs.next();
@@ -236,6 +236,11 @@ class SqlCallerMistakesTest extends TestHelper {
               .contains(node.getIdentity().toString());
         }
       });
+
+    // a path holding the node is no property value at all: refused as a type error, as in Neo4j (issue #15012)
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("opencypher", "MATCH p = (n:P {i: 1})-[:K]->() SET n.z = p RETURN n.z AS z, n").close()))
+        .isInstanceOf(InvalidPropertyTypeException.class).hasMessageContaining("Encountered a path");
   }
 
   // Regression: #11850
@@ -262,7 +267,7 @@ class SqlCallerMistakesTest extends TestHelper {
       }).as(cypher).isInstanceOf(TypeMismatchException.class);
     // a MERGE property that is null at run time: nothing can match it (Neo4j: SemanticError)
     assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "WITH null AS x MERGE (n:P {i: x}) RETURN n")
-        .close())).isInstanceOf(InvalidArgumentException.class).hasMessageContaining("MergeReadOwnWrites");
+        .close())).isInstanceOf(CommandSemanticException.class).hasMessageContaining("MergeReadOwnWrites");
     // a relationship endpoint bound to null
     assertThatThrownBy(() -> database.transaction(
         () -> database.command("opencypher", "OPTIONAL MATCH (x:P {i: 99}) CREATE (x)-[:K]->(:P {i: 3})").close())).isInstanceOf(

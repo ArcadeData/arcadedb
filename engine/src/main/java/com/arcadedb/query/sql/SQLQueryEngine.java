@@ -490,56 +490,55 @@ public class SQLQueryEngine implements QueryEngine {
     if (sqlFunction == null) {
       final int pos = name.indexOf(".");
       if (pos > -1) {
-        final String libraryName = name.substring(0, pos);
-        final String fnName = name.substring(pos + 1);
+        // LOOK INTO UNIFIED FUNCTION REGISTRY (stateless functions: text, math, convert, date, util, etc.) BEFORE THE USER-DEFINED
+        // LIBRARIES: a built-in is always the one a call by its name runs
+        final StatelessFunction statelessFn = FunctionRegistry.getStateless(name);
+        if (statelessFn != null) {
+          sqlFunction = new SQLFunctionAbstract(name) {
+            @Override
+            public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
+                final Object[] params, final CommandContext context) {
+              return statelessFn.execute(params, context);
+            }
 
-        // LOOK INTO USER-DEFINED FUNCTION LIBRARY
-        if (database.getSchema().hasFunctionLibrary(libraryName)) {
-          final FunctionDefinition function = database.getSchema().getFunction(libraryName, fnName);
-          if (function != null) {
-            // WRAP LIBRARY FUNCTION TO SQL FUNCTION TO BE EXECUTED BY SQL ENGINE
-            sqlFunction = new SQLFunctionAbstract(name) {
-              @Override
-              public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
-                  final Object[] params,
-                  final CommandContext context) {
-                return ReadOnlyScope.call(function, params, context);
-              }
+            @Override
+            public int getMinArgs() {
+              return statelessFn.getMinArgs();
+            }
 
-              @Override
-              public String getSyntax() {
-                return null;
-              }
-            };
-          }
-        }
+            @Override
+            public int getMaxArgs() {
+              return statelessFn.getMaxArgs();
+            }
 
-        // LOOK INTO UNIFIED FUNCTION REGISTRY (stateless functions: text, math, convert, date, util, etc.)
-        if (sqlFunction == null) {
-          final StatelessFunction statelessFn = FunctionRegistry.getStateless(name);
-          if (statelessFn != null) {
-            sqlFunction = new SQLFunctionAbstract(name) {
-              @Override
-              public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
-                  final Object[] params, final CommandContext context) {
-                return statelessFn.execute(params, context);
-              }
+            @Override
+            public String getSyntax() {
+              return statelessFn.getName() + "(...)";
+            }
+          };
+        } else {
+          final String libraryName = name.substring(0, pos);
+          final String fnName = name.substring(pos + 1);
 
-              @Override
-              public int getMinArgs() {
-                return statelessFn.getMinArgs();
-              }
+          // LOOK INTO USER-DEFINED FUNCTION LIBRARY
+          if (database.getSchema().hasFunctionLibrary(libraryName)) {
+            final FunctionDefinition function = database.getSchema().getFunction(libraryName, fnName);
+            if (function != null) {
+              // WRAP LIBRARY FUNCTION TO SQL FUNCTION TO BE EXECUTED BY SQL ENGINE
+              sqlFunction = new SQLFunctionAbstract(name) {
+                @Override
+                public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
+                    final Object[] params,
+                    final CommandContext context) {
+                  return ReadOnlyScope.call(function, params, context);
+                }
 
-              @Override
-              public int getMaxArgs() {
-                return statelessFn.getMaxArgs();
-              }
-
-              @Override
-              public String getSyntax() {
-                return statelessFn.getName() + "(...)";
-              }
-            };
+                @Override
+                public String getSyntax() {
+                  return null;
+                }
+              };
+            }
           }
         }
       }

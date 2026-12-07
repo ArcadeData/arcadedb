@@ -150,6 +150,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/ServerControlPlane#resolveBackupFile", FILE),
       Map.entry("server/monitor/ServerQueryProfiler#loadSavedRun", FILE),
       Map.entry("server/grpc/GrpcServerPlugin#resolveTlsCertKey", FILE),
+      Map.entry("server/grpc/GrpcServerPlugin#resolveTrustCertificate", FILE),
       Map.entry("utility/FileUtils#resolveAsTheFileSystemDoes", FILE),
       Map.entry("serializer/BinarySerializer#toClass", DEPLOYMENT),
       Map.entry("schema/trigger/JavaClassTriggerExecutor#<init>", DEPLOYMENT),
@@ -201,7 +202,7 @@ class MissingObjectRefusalCensusTest {
           "a column the YIELD names that the procedure (which exists) does not declare: the statement's own syntax error, worded "
               + "as Neo4j words it (Unknown procedure output), not a missing procedure (issue #11975)"),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkExpressionScope", VARIABLE),
-      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariables", VARIABLE),
+      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariable", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkVarNotShadowed", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateDeleteClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateRemoveClauseScope", VARIABLE),

@@ -72,7 +72,7 @@ class ValidationExceptionKindCensusTest {
     final Map<String, Set<String>> withKind = constructions(classes, true);
     // the scan still reaches the authority: the property validator, which raises every declared constraint through one helper
     assertThat(withKind).as("the census no longer reaches the constructions of " + AUTHORITY + " that pass a kind")
-        .containsKey("database/DocumentValidator#throwValidationException");
+        .containsKey("database/DocumentValidator#validationException");
     // and the one that keeps the refusal it was raised from as the cause (issue #12037): a stored value refused by a declaration
     assertThat(withKind).as("the census no longer reaches the constructions of " + AUTHORITY + " that pass a kind and a cause")
         .containsKey("database/ExistingRecordsCheck#requireValues");
