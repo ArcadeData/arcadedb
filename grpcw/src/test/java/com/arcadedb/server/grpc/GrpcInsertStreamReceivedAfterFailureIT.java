@@ -118,11 +118,8 @@ public class GrpcInsertStreamReceivedAfterFailureIT extends BaseGrpcServerTest {
     return chunk.build();
   }
 
-  @Test
-  void chunksDrainedAfterAFailureAreCountedAsReceivedAndFailed() throws Exception {
-    final String type = uniqueType("DrainedChunks");
-    final InsertOptions options = InsertOptions.newBuilder().setDatabase(getDatabaseName()).setTargetClass(type)
-        .setTransactionMode(InsertOptions.TransactionMode.PER_ROW).build();
+  /** Sends the chunks as one stream and answers its summary; a stream that ends in an error answers none. */
+  private InsertSummary insertStream(final InsertChunk... chunks) throws InterruptedException {
     final AtomicReference<InsertSummary> summary = new AtomicReference<>();
     final CountDownLatch done = new CountDownLatch(1);
     final StreamObserver<InsertChunk> request = asyncStub.insertStream(new StreamObserver<>() {
@@ -141,19 +138,68 @@ public class GrpcInsertStreamReceivedAfterFailureIT extends BaseGrpcServerTest {
         done.countDown();
       }
     });
-    // PER_ROW: the key 0 is stored by the first row, the second row repeats it and fails the stream at its commit; the two
-    // chunks after that are drained
-    request.onNext(chunk(options, 0, 0));
-    request.onNext(chunk(null, 1, 2, 3));
-    request.onNext(chunk(null, 4, 5));
+    for (final InsertChunk chunk : chunks)
+      request.onNext(chunk);
     request.onCompleted();
     assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+    return summary.get();
+  }
 
-    final InsertSummary s = summary.get();
+  @Test
+  void chunksDrainedAfterAFailureAreCountedAsReceivedAndFailed() throws Exception {
+    final String type = uniqueType("DrainedChunks");
+    final InsertOptions options = InsertOptions.newBuilder().setDatabase(getDatabaseName()).setTargetClass(type)
+        .setTransactionMode(InsertOptions.TransactionMode.PER_ROW).build();
+    // PER_ROW: the key 0 is stored by the first row, the second row repeats it and fails the stream at its commit; the two
+    // chunks after that are drained
+    final InsertSummary s = insertStream(chunk(options, 0, 0), chunk(null, 1, 2, 3), chunk(null, 4, 5));
+
     assertThat(s).isNotNull();
     assertThat(s.getReceived()).as("rows sent").isEqualTo(7);
     assertThat(s.getInserted()).isEqualTo(1);
     assertThat(s.getFailed()).as("rows not applied").isEqualTo(6);
     assertThat(stored(type)).isEqualTo(1);
+  }
+
+  /**
+   * A first chunk naming a transaction the server does not know fails the stream before any row is applied. Its rows were
+   * counted as received and as one failure only, so the summary did not balance: every row of the refused chunk is not applied,
+   * as the rows of the chunks drained after it are not.
+   */
+  @Test
+  void theRowsOfAChunkRefusedForAnUnknownTransactionAreCountedAsFailed() throws Exception {
+    final String type = uniqueType("UnknownTx");
+    final InsertOptions options = InsertOptions.newBuilder().setDatabase(getDatabaseName()).setTargetClass(type)
+        .setTransactionMode(InsertOptions.TransactionMode.PER_ROW).build();
+    final InsertChunk refused = chunk(options, 0, 1, 2).toBuilder().setTransaction(
+        TransactionContext.newBuilder().setTransactionId("no-such-transaction").setDatabase(getDatabaseName())).build();
+
+    final InsertSummary s = insertStream(refused, chunk(null, 3, 4));
+
+    assertThat(s).isNotNull();
+    assertThat(s.getErrorsList()).hasSize(1);
+    assertThat(s.getErrors(0).getCode()).isEqualTo("UNKNOWN_TRANSACTION");
+    assertThat(s.getReceived()).as("rows sent").isEqualTo(5);
+    assertThat(s.getInserted()).isZero();
+    assertThat(s.getFailed()).as("rows not applied").isEqualTo(5);
+    assertThat(stored(type)).isZero();
+  }
+
+  /**
+   * A first chunk the stream cannot open a context for (here: no such database) fails the stream before any row is applied: its
+   * rows are received and not applied, like the rows of the chunks drained after it.
+   */
+  @Test
+  void theRowsOfAFirstChunkThatCannotBeOpenedAreCountedAsFailed() throws Exception {
+    final InsertOptions options = InsertOptions.newBuilder().setDatabase("NoSuchDatabase14288").setTargetClass("Whatever")
+        .setTransactionMode(InsertOptions.TransactionMode.PER_ROW).build();
+
+    final InsertSummary s = insertStream(chunk(options, 0, 1, 2), chunk(null, 3, 4));
+
+    assertThat(s).isNotNull();
+    assertThat(s.getErrorsList()).hasSize(1);
+    assertThat(s.getReceived()).as("rows sent").isEqualTo(5);
+    assertThat(s.getInserted()).isZero();
+    assertThat(s.getFailed()).as("rows not applied").isEqualTo(5);
   }
 }

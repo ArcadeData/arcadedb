@@ -3316,6 +3316,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               streamFailed.set(true);
               totals.received += c.getRowsCount();
               totals.err(-1, "UNKNOWN_TRANSACTION", "Unknown or expired transaction id: " + incomingTxId, "");
+              // No row of the refused chunk is applied: the error is the failure of the first, the others are counted here, so
+              // the summary balances as it does for the chunks drained after it (issue #14288)
+              totals.failed += Math.max(c.getRowsCount() - 1, 0);
               if (!cancelled.get())
                 call.request(1);
               return;
@@ -3446,8 +3449,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (failedCtx != null)
             // The rows of the failed transaction, from this chunk and from earlier ones alike, are gone
             recordTransactionFailure(totals, failedCtx, c.getRowsCount() - chunk.received, insertError(-1, commitErrorCode(e), e));
-          else
+          else {
+            // No context: the first chunk could not be opened, so none of its rows is applied. The error is the failure of
+            // the first, the others are counted here (issue #14288)
             totals.err(insertError(-1, commitErrorCode(e), e));
+            totals.failed += Math.max(c.getRowsCount() - chunk.received - 1, 0);
+          }
         } finally {
           bound.close();
           if (entry.isTerminated())
