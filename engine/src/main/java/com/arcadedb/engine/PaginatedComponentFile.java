@@ -161,9 +161,13 @@ public class PaginatedComponentFile extends ComponentFile {
    */
   private final ReentrantLock extendLock = new ReentrantLock();
 
-  /** The zeros a gap is written with, {@link #ZEROS_CHUNK} bytes at a time; read-only, shared through duplicates. */
+  /**
+   * The zeros a gap is written with, {@link #ZEROS_CHUNK} bytes at a time; read-only, shared through duplicates. On the
+   * heap, not direct: in a GraalVM native image a direct buffer is native memory that nothing frees when the isolate is
+   * torn down, so a static one leaked in every process embedding the engine as a native library (issue #15325).
+   */
   private static final int        ZEROS_CHUNK = 64 * 1024;
-  private static final ByteBuffer ZEROS       = ByteBuffer.allocateDirect(ZEROS_CHUNK).asReadOnlyBuffer();
+  private static final ByteBuffer ZEROS       = ByteBuffer.allocate(ZEROS_CHUNK).asReadOnlyBuffer();
 
   /**
    * Metadata forces of this file against the directory forces that covered them, as generations (issue #11932).
