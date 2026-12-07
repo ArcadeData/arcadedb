@@ -1220,10 +1220,10 @@ final class MatchStepBuilder {
    * map or the {@code WHERE} clause) whose values are literals, parameters or variables an earlier clause bound. The seek is
    * estimated as the optimizer estimates it (one row of a unique index, a tenth of the label's vertices otherwise), and the
    * chain is reversed only when that is fewer than the vertices of the first node's labels, which the written order starts
-   * from. Every hop is typed and of a bidirectional type, so the reversed walk reads a stored incoming list. Not for an OPTIONAL MATCH, a path variable or a path
-   * mode, which bind the pattern in the order written, nor for a first node that carries what only a node step checks (an
-   * inline WHERE, dynamic labels, a parameter map, properties, an id or a WHERE predicate of its own), nor for a variable-length
-   * or quantified hop.
+   * from. Every hop is typed and of a bidirectional type, so the reversed walk reads a stored incoming list. Not for an
+   * OPTIONAL MATCH, a path variable or a path mode, which bind the pattern in the order written, nor for a first node that
+   * carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map, properties, an id or a WHERE
+   * predicate of its own), nor for a variable-length or quantified hop.
    */
   private boolean startsFromIndexedLastNode(final PathPattern pathPattern, final boolean isOptional, final WhereClause whereClause,
       final Set<String> boundVariables, final Set<String> matchVariables) {
@@ -1269,7 +1269,7 @@ final class MatchStepBuilder {
     if (pinned.isEmpty())
       return false;
     // An IN-list seeks once per element, and the size of a parameter's or variable's list is not known when the plan is made: a key it pins
-    // is not the one row a seek of an equality reads, so it does not make the seek cheaper than the scan (a review of #13710)
+    // is not the one row a seek of an equality reads, so it does not make the seek cheaper than the scan
     final Set<String> listed = lastVar != null ? whereListedProperties(lastVar, where) : Set.of();
     boolean unique = false;
     boolean seekable = false;
@@ -1296,6 +1296,7 @@ final class MatchStepBuilder {
         scanned += database.countType(type.getName(), false);
       scanRows = scanned;
     } catch (final SecurityException e) {
+      // a type whose buckets the user may not count gives no estimate to compare, so the chain keeps the order it was written in
       return false;
     }
     return seekRows < scanRows;
