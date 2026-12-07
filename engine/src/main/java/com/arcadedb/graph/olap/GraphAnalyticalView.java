@@ -1966,12 +1966,18 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     if (requested.length == 1)
       return expandEdgeType(requested[0]);
 
+    // A type named twice is one set of edges, as a type and one of its sub-types is: both rewrite the request into a set
     boolean expanded = false;
-    for (final String type : requested)
-      if (expandEdgeType(type).length > 1) {
+    for (int i = 0; i < requested.length && !expanded; i++) {
+      if (expandEdgeType(requested[i]).length > 1)
         expanded = true;
-        break;
-      }
+      else
+        for (int j = 0; j < i; j++)
+          if (java.util.Objects.equals(requested[i], requested[j])) {
+            expanded = true;
+            break;
+          }
+    }
     if (!expanded)
       return requested;
 
