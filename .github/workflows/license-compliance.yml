@@ -60,7 +60,17 @@ jobs:
         with:
           java-version: '21'
           distribution: 'temurin'
-          cache: 'maven'
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Buid jars
         run: ./mvnw clean install  -DskipTests --batch-mode --errors  --show-version
