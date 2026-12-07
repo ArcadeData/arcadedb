@@ -43,6 +43,57 @@ class CypherUnknownProcedureAtPlanTimeIssue13919Test extends TestHelper {
   }
 
   @Test
+  void anUnknownProcedureIsRefusedInAnyBranchOrNestedStatement() {
+    for (final String query : new String[] {
+        "MATCH (n:NoSuchLabelAtAll) RETURN n.name AS x UNION MATCH (m:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN x",
+        "MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN x UNION ALL RETURN 1 AS x",
+        "MATCH (n:NoSuchLabelAtAll) WHERE EXISTS { MATCH (m:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN x } RETURN n",
+        "MATCH (n:NoSuchLabelAtAll) CALL { WITH n MATCH (m:NoSuchLabelAtAll) CALL { CALL my.procedure() YIELD x RETURN x } RETURN m } RETURN n" })
+      assertThatThrownBy(() -> database.query("opencypher", query).close()).as(query).isInstanceOf(UnknownProcedureException.class);
+  }
+
+  @Test
+  void anExplainOfAnUnknownProcedureIsRefused() {
+    // the case the EXPLAIN-only guard covered before (issue #13721)
+    assertThatThrownBy(() -> database.query("opencypher", "EXPLAIN MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close())
+        .isInstanceOf(UnknownProcedureException.class);
+  }
+
+  @Test
+  void aWriteFollowedByAnUnknownProcedureIsRefusedForTheNameNotForTheWrite() {
+    // query(): the unknown name is reported, not that the statement writes
+    assertThatThrownBy(() -> database.query("opencypher",
+        "MATCH (n:NoSuchLabelAtAll) CREATE (:Issue13919Written) WITH n CALL my.procedure() YIELD x RETURN n").close())
+        .isInstanceOf(UnknownProcedureException.class);
+
+    // command(): refused before anything runs, so the CREATE writes nothing although no row ever reaches the CALL
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher",
+        "CREATE (w:Issue13919Written) WITH w MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close()))
+        .isInstanceOf(UnknownProcedureException.class);
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher",
+        "MERGE (w:Issue13919Written {id: 1}) WITH w MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close()))
+        .isInstanceOf(UnknownProcedureException.class);
+    assertThat(database.getSchema().existsType("Issue13919Written")
+        && database.countType("Issue13919Written", true) > 0).isFalse();
+  }
+
+  @Test
+  void theNamesAreResolvedOnEveryExecutionNotOnlyAtTheParse() {
+    // the parse of the statement is cached with its CALL names; a function defined after it is answered, one dropped is refused.
+    // A command, because a user-defined function called as a procedure may write
+    final String query = "MATCH (n:NoSuchLabelAtAll) CALL planlib13919.later(1) YIELD value RETURN n";
+    assertThatThrownBy(() -> database.command("opencypher", query).close()).isInstanceOf(UnknownProcedureException.class);
+
+    database.command("sql", "DEFINE FUNCTION planlib13919.later \"SELECT :x * 2\" PARAMETERS [x] LANGUAGE sql");
+    try (final ResultSet rs = database.command("opencypher", query)) {
+      assertThat(rs.hasNext()).isFalse();
+    }
+
+    database.command("sql", "DELETE FUNCTION planlib13919.later");
+    assertThatThrownBy(() -> database.command("opencypher", query).close()).isInstanceOf(UnknownProcedureException.class);
+  }
+
+  @Test
   void anUnknownProcedureIsRefusedInACommandToo() {
     assertThatThrownBy(() -> database.command("opencypher", "MATCH (n:NoSuchLabelAtAll) CALL my.procedure() YIELD x RETURN n").close())
         .isInstanceOf(UnknownProcedureException.class);
