@@ -96,14 +96,23 @@ final class FunctionArgumentValidator {
     // never checked against them. Everything else reached here is a pattern that only uses names (a WHERE predicate,
     // a pattern comprehension) and must agree with the kind each name was declared as (issue #9292).
     private final Set<PathPattern> declaringPatterns;
+    // The CALL { } clause whose body the walk is about to enter, null everywhere else: that body sees only the names it imports, so
+    // the kinds it starts with are not the whole outer scope's (issue #14194)
+    private final SubqueryClause   callSubquery;
 
     private FunctionArgumentChecks(final Map<String, VarType> scope) {
       this(scope, Set.of());
     }
 
     private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns) {
+      this(scope, declaringPatterns, null);
+    }
+
+    private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns,
+        final SubqueryClause callSubquery) {
       this.scope = scope;
       this.declaringPatterns = declaringPatterns;
+      this.callSubquery = callSubquery;
     }
 
     @Override
@@ -201,7 +210,40 @@ final class FunctionArgumentValidator {
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
-      return new FunctionArgumentChecks(new HashMap<>(scope));
+      if (callSubquery == null)
+        return new FunctionArgumentChecks(new HashMap<>(scope));
+      // A UNION body is entered as a whole and then once per branch, and it is the branch that opens with an importing WITH or not
+      if (nested instanceof UnionStatement)
+        return this;
+      return new FunctionArgumentChecks(importedKinds(nested));
+    }
+
+    /**
+     * A {@code CALL { }} body sees the names it imports and no others, where the three subquery expressions see the whole outer row.
+     * What a pattern of the body uses a name of the outside for, it uses as the kind it has there only when the body imports that
+     * name: otherwise the name is the body's own (a new variable of a pattern comprehension or predicate) and Neo4j answers,
+     * wherever the outer one is a node and the body's a relationship (issue #14194). Importing is the scope clause of the call, with
+     * {@code (*)} for all of them, or the {@code WITH} that opens an implicit-scope body - which keeps only what it names, so the
+     * body opens on the whole scope and the {@code WITH} narrows it; a body with neither imports nothing.
+     */
+    private Map<String, VarType> importedKinds(final CypherStatement branch) {
+      final List<String> imported = callSubquery.getScopeVariables();
+      if (imported == null)
+        return VariableScopeValidator.startsWithImportingWith(branch) ? new HashMap<>(scope) : new HashMap<>();
+      if (imported.size() == 1 && "*".equals(imported.get(0)))
+        return new HashMap<>(scope);
+      final Map<String, VarType> kinds = new HashMap<>();
+      for (final String name : imported) {
+        final VarType kind = scope.get(name);
+        if (kind != null)
+          kinds.put(name, kind);
+      }
+      return kinds;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forCallSubquery(final SubqueryClause clause) {
+      return new FunctionArgumentChecks(scope, declaringPatterns, clause);
     }
 
     @Override
@@ -284,6 +326,15 @@ final class FunctionArgumentValidator {
     final CypherFunctionHelper.NumericSignature numeric = CypherFunctionHelper.NUMERIC_ARGUMENT_FUNCTIONS.get(name);
     if (numeric != null)
       checkStaticallyKnownNumericArgs(numeric, args);
+    // range() takes INTEGER arguments, and Neo4j refuses a FLOAT literal before the query runs, from the type of the expression
+    // (issue #5477). A FLOAT that arrives at run time - a parameter - is accepted when it is whole, so the refusal of a literal
+    // is made here, where a literal can be told from a run-time value, and not inside RangeFunction (issue #13830).
+    if ("range".equals(name))
+      for (final Expression arg : args) {
+        final Double literal = floatLiteralValue(arg);
+        if (literal != null)
+          throw CypherFunctionHelper.staticTypeMismatch("range", "an INTEGER", literal);
+      }
     if (args.size() == 1) {
       final Expression arg = args.get(0);
       if (numeric == null)
@@ -324,6 +375,22 @@ final class FunctionArgumentValidator {
   }
 
   /**
+   * The value of a FLOAT written in the query text, or {@code null} when the argument is not one: a float literal, or one with a
+   * sign ({@code -3.0}, which the builder reads as {@code 0 - 3.0}). A signed value that arrives at run time ({@code -$f}) is not
+   * one.
+   */
+  private static Double floatLiteralValue(final Expression arg) {
+    if (arg instanceof LiteralExpression literal)
+      return literal.getValue() instanceof Double || literal.getValue() instanceof Float ? ((Number) literal.getValue()).doubleValue() : null;
+    if (arg instanceof ArithmeticExpression arithmetic && arithmetic.getOperator() == ArithmeticExpression.Operator.SUBTRACT
+        && arithmetic.getLeft() instanceof LiteralExpression zero && Long.valueOf(0L).equals(zero.getValue())) {
+      final Double operand = floatLiteralValue(arithmetic.getRight());
+      return operand != null ? -operand : null;
+    }
+    return null;
+  }
+
+  /**
    * Rejects an argument whose type is already readable in the query text - a literal or a map constructor - when it falls
    * outside the function's input domain. The functions repeat the check at runtime for values known only then; doing it here
    * as well matches Neo4j, which fails {@code MATCH (n:Nothing) RETURN size(42)} even though the query matches no row and the
@@ -348,13 +415,13 @@ final class FunctionArgumentValidator {
       case "size":
         // size() counts characters of a STRING and entries of a LIST or a MAP.
         if (!isMap && !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
+          throw CypherFunctionHelper.staticTypeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
         break;
       case "head":
       case "last":
       case "tail":
         // LIST-only: even a string literal is a type error.
-        throw CypherFunctionHelper.typeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
       case "toupper":
       case "upper":
       case "tolower":
@@ -368,7 +435,7 @@ final class FunctionArgumentValidator {
         // same spelling the runtime check in CypherFunctionHelper#requireStringArgument uses, so the client sees one
         // message whichever path caught the mistake.
         if (isMap || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
+          throw CypherFunctionHelper.staticTypeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
               isMap ? Map.of() : literal);
         break;
       default:
@@ -426,10 +493,10 @@ final class FunctionArgumentValidator {
 
       if (signature.isNumericPosition(i)) {
         if (isMap || isList || !(literal instanceof Number))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
       } else if (i < signature.startArg()) {
         if (isMap || isList || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
       } else if ("round".equals(signature.name()))
         // A map or list literal names no rounding mode either, so it is rejected here too rather than only once the
         // query runs.

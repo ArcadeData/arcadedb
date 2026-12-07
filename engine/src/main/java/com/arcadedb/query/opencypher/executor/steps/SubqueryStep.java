@@ -45,6 +45,7 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -98,6 +99,8 @@ public class SubqueryStep extends AbstractExecutionStep {
   private final Set<String> importedVariables;
   private final boolean importAllVariables;
   private final boolean innerMayWrite;
+  // The predicates in force at the CALL (issue #12593)
+  private final SelectionPredicates enclosing;
   // SET BY THE PLANNER FOR A STATEMENT THAT CANNOT WRITE: THE BODY'S ROWS ARE THEN HANDED ON AS THEY ARE READ
   private boolean streamBody;
   // THE BODY RESULT SET BEING STREAMED, CLOSED WHEN IT ENDS OR WHEN THE CONSUMER STOPS EARLY
@@ -113,10 +116,15 @@ public class SubqueryStep extends AbstractExecutionStep {
   // THE ROWS OF AN IN TRANSACTIONS BATCH, MERGED AND WAITING TO BE SERVED
   private OperationHeapLimit servedHeapLimit;
 
+  /**
+   * @param enclosing the predicates in force at the CALL, which selected the records a write of the body may target: the body checks
+   *                  its writes against those of them it can see, as the same write outside a CALL does (issue #12593)
+   */
   public SubqueryStep(final SubqueryClause subqueryClause, final CommandContext context,
                        final DatabaseInternal database, final Map<String, Object> parameters,
-                       final ExpressionEvaluator expressionEvaluator) {
+                       final ExpressionEvaluator expressionEvaluator, final SelectionPredicates enclosing) {
     super(context);
+    this.enclosing = enclosing;
     this.subqueryClause = subqueryClause;
     this.database = database;
     this.parameters = parameters;
@@ -162,7 +170,11 @@ public class SubqueryStep extends AbstractExecutionStep {
     return collectImportingWithVariables(clause.getInnerStatement());
   }
 
-  private static Set<String> collectImportingWithVariables(final CypherStatement statement) {
+  /**
+   * The outer variables the importing {@code WITH} that opens {@code statement} imports, or {@code null} for an importing
+   * {@code WITH *}, which imports every outer variable. Shared with the planner, which decides what such a body reads.
+   */
+  public static Set<String> collectImportingWithVariables(final CypherStatement statement) {
     if (statement instanceof UnionStatement union) {
       final Set<String> combined = new LinkedHashSet<>();
       for (final CypherStatement branch : union.getQueries()) {
@@ -888,9 +900,14 @@ public class SubqueryStep extends AbstractExecutionStep {
   private ResultSet executeBody(final Result outerRow, final CommandContext context, final int batchSize) {
     if (innerMayWrite)
       refreshWrittenBindings(outerRow);
-    if (innerPlan == null)
-      innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, database.getConfiguration(),
+    if (innerPlan == null) {
+      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
+      innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator);
+      // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports
+      if (innerMayWrite)
+        innerPlan.setEnclosingSelection(enclosing.inBody(importAllVariables ? null : importedVariables, null));
+    }
     return innerPlan.executeWithSeedRow(filterSeedRow(outerRow), context, batchSize);
   }
 

@@ -21,12 +21,14 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.utility.StringUtils;
 import org.antlr.v4.runtime.BailErrorStrategy;
@@ -217,7 +219,12 @@ public class Cypher25AntlrParser {
 
       // Build AST using visitor
       final CypherASTBuilder astBuilder = new CypherASTBuilder();
-      final CypherStatement statement = astBuilder.visitStatement(statementContext);
+      final CypherStatement statement;
+      try {
+        statement = astBuilder.visitStatement(statementContext);
+      } catch (final UnconfirmedSubqueryCallException e) {
+        throw unknownNameOrRefusal(e, statementContext);
+      }
 
       CypherSemanticValidator.validate(statement);
       // After validation too, which reports what the query wrote; the star of RETURN *, expr AS alias becomes the variables it
@@ -231,6 +238,9 @@ public class Cypher25AntlrParser {
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message
       // (e.g. AmbiguousAggregationExpression, UndefinedVariable, "Unexpected input ...") - surface it
+      throw e;
+    } catch (final UnknownProcedureException e) {
+      // the procedure a refused subquery body names, which nothing answers: reported as CallStep reports it (issue #13808)
       throw e;
     } catch (final StackOverflowError e) {
       // Safety net for a nesting the guard does not count: a client error, never a raw Error out of db.query() (issue #9051)
@@ -279,6 +289,68 @@ public class Cypher25AntlrParser {
         throw new CommandParsingException(String.format(Locale.ROOT,
             "Unexpected input '%s' at line %d, column %d: only YIELD, WHERE and RETURN may follow a SHOW command", next.getText(),
             next.getLine(), next.getCharPositionInLine()));
+    } catch (final StackOverflowError e) {
+      throw new CommandParsingException("Query is too deeply nested to be parsed (stack exhausted); simplify the query", e);
+    }
+  }
+
+  /**
+   * The database a {@code SHOW DATABASE[S]} command selects.
+   *
+   * @param name      the name as written, without its backticks, or the name of the parameter it is read from
+   * @param parameter whether {@code name} is the name of a parameter ({@code $name}) rather than of a database
+   */
+  public record ShowDatabaseTarget(String name, boolean parameter) {
+  }
+
+  /**
+   * Checks that {@code head} is exactly {@code SHOW DATABASE[S]} followed by at most one database name or parameter, which is what the
+   * grammar allows in front of the {@code YIELD}/{@code WHERE} tail of that command, and nothing else.
+   *
+   * @param head the command without its tail
+   *
+   * @return the database the command selects, or null when it selects none and lists them all
+   *
+   * @throws CommandParsingException if the text is not that command
+   */
+  public ShowDatabaseTarget parseShowDatabaseHead(final String head) {
+    final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
+    final int maxClauses = maxClauses(database);
+
+    try {
+      final CypherErrorListener errorListener = new CypherErrorListener();
+      final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(head));
+      lexer.removeErrorListeners();
+      lexer.addErrorListener(errorListener);
+
+      final CommonTokenStream tokens = new CommonTokenStream(lexer);
+      final Cypher25Parser parser = new Cypher25Parser(tokens);
+      final Cypher25Parser.ShowCommandContext command = parseInTwoStages(parser, tokens, errorListener, maxExpressionDepth, maxClauses,
+          Cypher25Parser::showCommand);
+
+      final Token next = tokens.LT(1);
+      if (next.getType() != Token.EOF)
+        throw new CommandParsingException(String.format(Locale.ROOT,
+            "Unexpected input '%s' at line %d, column %d: SHOW DATABASES takes one database name, then YIELD or WHERE", next.getText(),
+            next.getLine(), next.getCharPositionInLine()));
+
+      final Cypher25Parser.ShowDatabaseContext show = command.showDatabase();
+      if (show == null)
+        throw new CommandParsingException("Not a SHOW DATABASES command: " + head);
+
+      final Cypher25Parser.SymbolicAliasNameOrParameterContext selected = show.symbolicAliasNameOrParameter();
+      if (selected == null)
+        return null;
+      if (selected.parameter() != null)
+        return new ShowDatabaseTarget(ParserUtils.stripBackticks(selected.parameter().parameterName().getText()), true);
+
+      final StringBuilder name = new StringBuilder();
+      for (final Cypher25Parser.SymbolicNameStringContext segment : selected.symbolicAliasName().symbolicNameString()) {
+        if (!name.isEmpty())
+          name.append('.');
+        name.append(ParserUtils.stripBackticks(segment.getText()));
+      }
+      return new ShowDatabaseTarget(name.toString(), false);
     } catch (final StackOverflowError e) {
       throw new CommandParsingException("Query is too deeply nested to be parsed (stack exhausted); simplify the query", e);
     }
@@ -429,6 +501,24 @@ public class Cypher25AntlrParser {
       for (int i = 0; i < node.getChildCount(); i++)
         pending.push(node.getChild(i));
     }
+  }
+
+  /**
+   * What refuses a statement whose {@code EXISTS}, {@code COUNT} or {@code COLLECT} body holds no update clause but names a
+   * function or a procedure no built-in answers (issue #13808). A name nothing answers in this database is reported as the
+   * unknown function or procedure it is, as it is outside a subquery. A name that resolves is a user-defined function, whose
+   * body may write (issue #6418): the body keeps the refusal of an update clause.
+   * <p>
+   * The function names are read off the whole statement, in the order they are written, so the first unknown one is
+   * reported wherever it is. With no database (a syntax-only parse) nothing can be resolved and the refusal stands.
+   */
+  private CommandParsingException unknownNameOrRefusal(final UnconfirmedSubqueryCallException refusal,
+      final Cypher25Parser.StatementContext statementContext) {
+    if (database != null)
+      // throws when a name does not resolve
+      OpenCypherQueryEngine.checkCalledNamesResolve(collectNamespacedFunctionCalls(statementContext), refusal.getBody(),
+          database);
+    return new CommandParsingException(refusal.getMessage());
   }
 
   private static int maxClauses(final Database database) {
