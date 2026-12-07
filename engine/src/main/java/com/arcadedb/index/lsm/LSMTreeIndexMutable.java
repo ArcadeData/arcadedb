@@ -32,6 +32,7 @@ import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.index.EmptyIndexCursor;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
@@ -52,6 +53,7 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
   public static final int                   CURRENT_VERSION     = 1;
   public static final String                UNIQUE_INDEX_EXT    = "umtidx";
   public static final String                NOTUNIQUE_INDEX_EXT = "numtidx";
+  private static final IndexCursor          EMPTY_CURSOR        = new EmptyIndexCursor();
   private             LSMTreeIndexCompacted subIndex            = null;
   private             int                   minPagesToScheduleACompaction;
   private             int                   currentMutablePages = 0;
@@ -68,6 +70,8 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
   // subIndexLoadError it is kept after it is logged: the index serves its mutable pages only while it is set, and CHECK DATABASE
   // reports it as a corrupted index for as long as it is, so FIX rebuilds it (issue #12348)
   private volatile String detachedSubIndex;
+  // Run by a range cursor between its seek in a page and the walk of that page, so a test can commit in between (issue #13925)
+  private volatile Runnable afterRangeSeekForTest;
 
   /**
    * Called at creation time.
@@ -257,7 +261,7 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
       LogManager.instance()
           .log(this, Level.FINE, "Scheduled compaction of index '%s' (currentMutablePages=%d totalPages=%d)", null, componentName,
               currentMutablePages, getTotalPages());
-      ((DatabaseAsyncExecutorImpl) database.async()).compact(mainIndex);
+      DatabaseAsyncExecutorImpl.compactUnlessClosing(database, mainIndex);
     }
   }
 
@@ -334,8 +338,26 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
   public LSMTreeIndexUnderlyingPageCursor newPageIterator(final int pageId, final int currentEntryInPage,
       final boolean ascendingOrder) throws IOException {
     final BasePage page = database.getTransaction().getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageId), pageSize);
-    return new LSMTreeIndexUnderlyingPageCursor(this, page, currentEntryInPage, getHeaderSize(pageId), storageKeyTypes,
-        getCount(page), ascendingOrder);
+    return newPageIterator(page, currentEntryInPage, ascendingOrder);
+  }
+
+  /**
+   * An iterator over {@code page} as it was read, starting at {@code currentEntryInPage}. A position found by a seek in a page is
+   * only valid in that same read of it: a commit can put a smaller key on a mutable page at any moment and shift every entry after
+   * it, so walking a fresh read from the old position starts on the wrong key (issue #13925).
+   */
+  public LSMTreeIndexUnderlyingPageCursor newPageIterator(final BasePage page, final int currentEntryInPage,
+      final boolean ascendingOrder) {
+    return new LSMTreeIndexUnderlyingPageCursor(this, page, currentEntryInPage, getHeaderSize(page.getPageId().getPageNumber()),
+        storageKeyTypes, getCount(page), ascendingOrder);
+  }
+
+  void setAfterRangeSeekForTest(final Runnable hook) {
+    afterRangeSeekForTest = hook;
+  }
+
+  Runnable getAfterRangeSeekForTest() {
+    return afterRangeSeekForTest;
   }
 
   public LSMTreeIndexCompacted getSubIndex() {
@@ -356,14 +378,16 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
 
     final Object[] convertedKeys = convertKeys(keys, binaryKeyTypes);
     if (convertedKeys == null && nullStrategy == NULL_STRATEGY.SKIP)
-      return new TempIndexCursor(Collections.emptyList());
+      return EMPTY_CURSOR;
 
-    final Set<IndexCursorEntry> set = new HashSet<>();
+    final EntryCollector sink = resultSetSink(keys, convertedKeys, limit);
 
     // NON COMPACTED INDEX, SEARCH IN ALL THE PAGES
-    searchInNonCompactedIndex(convertedKeys, resultSetSink(keys, convertedKeys, limit, set));
+    searchInNonCompactedIndex(convertedKeys, sink);
 
-    return new TempIndexCursor(set);
+    final Set<IndexCursorEntry> entries = sink.entries();
+    // A probe that found nothing answers with the shared empty cursor: a type with many buckets probes them all and all but one miss
+    return entries.isEmpty() ? EMPTY_CURSOR : new TempIndexCursor(entries);
   }
 
   /**

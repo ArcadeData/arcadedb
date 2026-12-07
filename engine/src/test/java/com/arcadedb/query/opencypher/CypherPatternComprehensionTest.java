@@ -18,25 +18,35 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.utility.StallAwareStopwatch;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Pattern comprehensions: scope, COUNT in WHERE, all() and undirected self loops.
+ * Pattern comprehensions: scope, COUNT in WHERE, all(), undirected self loops, start labels, a null or uncorrelated leading node
+ * and inline relationship property filters.
  * <p>
  * Each nested class holds the regression tests of the GitHub issue its name carries.
  */
@@ -514,6 +524,662 @@ class CypherPatternComprehensionTest {
       rs.close();
       assertThat(value).isInstanceOf(List.class);
       return (List<Object>) value;
+    }
+  }
+
+  /**
+   * Regression test for issue #6374: a pattern comprehension whose leading node reuses an
+   * outer-bound variable ignored any label or inline-property constraint declared on that leading
+   * node, expanding the bound vertex's edges regardless. The sibling {@code exists(...)} pattern
+   * predicate already enforces the same constraint on a bound start vertex (issue #5095), so the two
+   * constructs disagreed.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ComprehensionBoundStartLabel {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/cypher-comprehension-bound-start-6374");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.transaction(() -> database.command("opencypher", "CREATE (p:Person {name:'P'})-[:KNOWS]->(:Person {name:'F'})"));
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #6374
+    @Test
+    void aLabelConstraintOnACorrelatedBoundStartIsEnforced() {
+      // p is a Person, not a Company: the :Company constraint on the bound p must fail the whole
+      // comprehension, matching what exists(...) already answers for the same pattern.
+      assertThat(listOf("MATCH (p:Person {name:'P'}) RETURN [(p:Company)-[:KNOWS]->(x) | x.name] AS r")).isEmpty();
+      assertThat(booleanOf("MATCH (p:Person {name:'P'}) RETURN exists((p:Company)-[:KNOWS]->()) AS r")).isFalse();
+    }
+
+    // Regression: #6374
+    @Test
+    void anInlinePropertyConstraintOnACorrelatedBoundStartIsEnforced() {
+      assertThat(listOf("MATCH (p:Person {name:'P'}) RETURN [(p {name:'WRONG'})-[:KNOWS]->(x) | x.name] AS r")).isEmpty();
+      assertThat(booleanOf("MATCH (p:Person {name:'P'}) RETURN exists((p {name:'WRONG'})-[:KNOWS]->()) AS r")).isFalse();
+    }
+
+    // Regression: #6374
+    @Test
+    void aMatchingLabelOnACorrelatedBoundStartStillWorks() {
+      assertThat(listOf("MATCH (p:Person {name:'P'}) RETURN [(p:Person)-[:KNOWS]->(x) | x.name] AS r"))
+          .containsExactly("F");
+    }
+
+    // Regression: #6374
+    @Test
+    void anInlineWhereOnACorrelatedBoundStartIsStillEnforced() {
+      // The inline-WHERE check was already correct before the fix; pinned here so the restructuring
+      // that folds it together with the label/property checks does not regress it.
+      assertThat(listOf("MATCH (p:Person {name:'P'}) RETURN [(p WHERE p.name = 'WRONG')-[:KNOWS]->(x) | x.name] AS r")).isEmpty();
+      assertThat(listOf("MATCH (p:Person {name:'P'}) RETURN [(p WHERE p.name = 'P')-[:KNOWS]->(x) | x.name] AS r"))
+          .containsExactly("F");
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> listOf(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return (List<Object>) rs.next().getProperty("r");
+      }
+    }
+
+    private boolean booleanOf(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return (Boolean) rs.next().getProperty("r");
+      }
+    }
+  }
+
+  /**
+   * Regression test for issue #6352: the start node of a pattern comprehension that binds no outer variable picked its
+   * scan root by taking the first label and nothing else, so {@code [(y:Author|Topic)-->() | y.k]} only ever saw the
+   * {@code :Author} vertices, and an alternative naming a type nobody created emptied the whole comprehension.
+   * <p>
+   * Same failure mode as issue #6338, one code path over: the per-candidate filter honours the disjunction, but a vertex
+   * carrying only the second alternative was never handed to it because it was never scanned. The MATCH spelling of each
+   * query is asserted alongside the comprehension, since the two are the same question and must give the same answer -
+   * which is also what Neo4j does.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ComprehensionStartLabelScan {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/cypher-comprehension-start-label-6352");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Author {k:'a1'})");
+        database.command("opencypher", "CREATE (:Topic {k:'t1'})");
+        database.command("opencypher", "CREATE (:Sink {k:'s1'})");
+        database.command("opencypher", "CREATE (:Author:Topic {k:'b1'})");
+        database.command("opencypher", "MATCH (a:Author {k:'a1'}), (s:Sink) CREATE (a)-[:E]->(s)");
+        database.command("opencypher", "MATCH (t:Topic {k:'t1'}), (s:Sink) CREATE (t)-[:E]->(s)");
+        database.command("opencypher", "MATCH (b {k:'b1'}), (s:Sink) CREATE (b)-[:E]->(s)");
+      });
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #6352
+    @Test
+    void anUncorrelatedStartScansEveryAlternativeOfADisjunction() {
+      // Only the :Author vertices used to be scanned, so 't1' was missing without any error or warning.
+      assertThat(listKeys("RETURN [(y:Author|Topic)-->() | y.k] AS l")).containsExactlyInAnyOrder("a1", "t1", "b1");
+      assertThat(keys("MATCH (y:Author|Topic)-->() RETURN y.k AS k")).containsExactlyInAnyOrder("a1", "t1", "b1");
+    }
+
+    // Regression: #6352
+    @Test
+    void anAlternativeTheSchemaDoesNotHaveDoesNotEmptyTheComprehension() {
+      // The first alternative naming a type nobody created took an early return out of the whole comprehension.
+      assertThat(listKeys("RETURN [(y:NoSuchLabel|Topic)-->() | y.k] AS l")).containsExactlyInAnyOrder("t1", "b1");
+      assertThat(listKeys("RETURN [(y:Topic|NoSuchLabel)-->() | y.k] AS l")).containsExactlyInAnyOrder("t1", "b1");
+      assertThat(keys("MATCH (y:NoSuchLabel|Topic)-->() RETURN y.k AS k")).containsExactlyInAnyOrder("t1", "b1");
+    }
+
+    // Regression: #6352
+    @Test
+    void aDisjunctionOfLabelsNoneOfWhichExistsMatchesNothing() {
+      assertThat(listKeys("RETURN [(y:NoSuchLabel|NorThisOne)-->() | y.k] AS l")).isEmpty();
+    }
+
+    // Regression: #6352
+    @Test
+    void aConjunctionOnTheUncorrelatedStartStillRequiresEveryLabel() {
+      assertThat(listKeys("RETURN [(y:Author:Topic)-->() | y.k] AS l")).containsExactly("b1");
+      assertThat(keys("MATCH (y:Author:Topic)-->() RETURN y.k AS k")).containsExactly("b1");
+
+      // A conjunction with an alternative the schema does not have can match nothing, unlike a disjunction.
+      assertThat(listKeys("RETURN [(y:Author:NoSuchLabel)-->() | y.k] AS l")).isEmpty();
+    }
+
+    // Regression: #6352
+    @Test
+    void aSingleLabelStartStillScansItsSubtypesOnly() {
+      // Polymorphic: the Author~Topic composite type is a subtype of both, so it answers to either single label.
+      assertThat(listKeys("RETURN [(y:Author)-->() | y.k] AS l")).containsExactlyInAnyOrder("a1", "b1");
+      assertThat(listKeys("RETURN [(y:Topic)-->() | y.k] AS l")).containsExactlyInAnyOrder("t1", "b1");
+      assertThat(listKeys("RETURN [(y:NoSuchLabel)-->() | y.k] AS l")).isEmpty();
+    }
+
+    // Regression: #6352
+    @Test
+    void anUnlabelledStartStillScansEveryVertex() {
+      assertThat(listKeys("RETURN [(y)-->() | y.k] AS l")).containsExactlyInAnyOrder("a1", "t1", "b1");
+    }
+
+    // Regression: #6352
+    @Test
+    void inlinePropertiesAndWhereStillNarrowADisjunctionStart() {
+      assertThat(listKeys("RETURN [(y:Author|Topic {k:'t1'})-->() | y.k] AS l")).containsExactly("t1");
+      assertThat(listKeys("RETURN [(y:Author|Topic WHERE y.k = 'a1')-->() | y.k] AS l")).containsExactly("a1");
+    }
+
+    // Regression: #6352
+    @Test
+    void aDisjunctionStartWorksInsideACorrelatedComprehensionToo() {
+      // The comprehension is evaluated once per outer row: the start node is still uncorrelated, the target is not.
+      assertThat(listKeys("MATCH (s:Sink) RETURN [(y:Author|Topic)-->(s) | y.k] AS l"))
+          .containsExactlyInAnyOrder("a1", "t1", "b1");
+    }
+
+    // Regression: #6352
+    @Test
+    void aTypeExtendingACompositeCarriesItsLabelsEverywhere() {
+      // The label constraint is answered by type inheritance, so a type extending the Author~Topic composite is an
+      // Author and a Topic even though neither is listed as its own supertype. MERGE used to compare label lists
+      // instead of asking the type, so it missed such a node and created a duplicate where MATCH found one.
+      database.command("sql", "CREATE VERTEX TYPE Special EXTENDS `Author~Topic`");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO Special SET k = 'sp1'");
+        database.command("opencypher", "MATCH (n {k:'sp1'}), (s:Sink) CREATE (n)-[:E]->(s)");
+      });
+
+      assertThat(keys("MATCH (y:Author:Topic) RETURN y.k AS k")).containsExactlyInAnyOrder("b1", "sp1");
+      assertThat(listKeys("RETURN [(y:Author:Topic)-->() | y.k] AS l")).containsExactlyInAnyOrder("b1", "sp1");
+      assertThat(listKeys("RETURN [(y:Author|Topic)-->() | y.k] AS l"))
+          .containsExactlyInAnyOrder("a1", "t1", "b1", "sp1");
+
+      database.transaction(() -> database.command("opencypher", "MERGE (n:Author:Topic {k:'sp1'})"));
+      assertThat(keys("MATCH (y {k:'sp1'}) RETURN y.k AS k")).containsExactly("sp1");
+    }
+
+    // Regression: #6352
+    @Test
+    void theOptimizerDisjunctionScanReturnsEveryAlternativeToo() {
+      // The MATCH spellings above are answered by whichever path the planner picks; this pins the cost-based one,
+      // whose NodeByLabelDisjunctionScan operator now shares the scan with everything else and lost its own copy
+      // of the walk in the process.
+      final String plan = explain("MATCH (y:Author|Topic) RETURN y.k AS k");
+      assertThat(plan).contains("NodeByLabelDisjunctionScan(y:Author|Topic)");
+
+      assertThat(keys("MATCH (y:Author|Topic) RETURN y.k AS k")).containsExactlyInAnyOrder("a1", "t1", "b1");
+      assertThat(keys("MATCH (y:NoSuchLabel|Topic) RETURN y.k AS k")).containsExactlyInAnyOrder("t1", "b1");
+      assertThat(keys("MATCH (y:NoSuchLabel|NorThisOne) RETURN y.k AS k")).isEmpty();
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<String> listKeys(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return (List<String>) rs.next().getProperty("l");
+      }
+    }
+
+    private List<String> keys(final String query) {
+      final List<String> keys = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          keys.add(row.getProperty("k"));
+        }
+      }
+      return keys;
+    }
+  }
+
+  /**
+   * Regression test for issue #11685: a pattern comprehension whose leading node variable is bound to null (an OPTIONAL
+   * MATCH miss, or {@code WITH null AS a}) was treated as an unbound variable and scanned the whole graph, instead of
+   * producing an empty list.
+   */
+  @Nested
+  class ComprehensionNullLeadingNode {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/cypher-comprehension-null-leading-11685");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:Node {id:1}), (b:Node {id:2}), (c:Node {id:3}),
+                 (a)-[:R {k:1}]->(b), (b)-[:R {k:2}]->(c)"""));
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #11685
+    @Test
+    void optionalMatchMissYieldsEmptyList() {
+      try (final ResultSet rs = database.query("opencypher",
+          "OPTIONAL MATCH (a:Node {id: 999}) RETURN a, [(a)-[:R]->(b) | b.id] AS targets")) {
+        final Result row = rs.next();
+        assertThat((Object) row.getProperty("a")).isNull();
+        assertThat((List<?>) row.getProperty("targets")).isEmpty();
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    // Regression: #11685
+    @Test
+    void withNullLeadingNodeYieldsEmptyList() {
+      assertThat(single("WITH null AS a RETURN [(a)-[:R]->(b) | b.id] AS r")).isEqualTo(List.of());
+    }
+
+    // Regression: #11685
+    @Test
+    void sizeOfNullLeadingComprehensionIsZero() {
+      assertThat(((Number) single("OPTIONAL MATCH (a:Node {id: 999}) RETURN size([(a)-[:R]->(b) | b.id]) AS r")).longValue())
+          .isEqualTo(0L);
+    }
+
+    // Regression: #11685
+    @Test
+    void nullBoundEndNodeYieldsEmptyList() {
+      assertThat(single("MATCH (a:Node {id: 1}) WITH a, null AS b RETURN [(a)-[:R]->(b) | 1] AS r")).isEqualTo(List.of());
+    }
+
+    // Regression: #11685
+    @Test
+    void boundControlsAreUnchanged() {
+      assertThat(single("MATCH (a:Node {id: 1}) RETURN [(a)-[:R]->(b) | b.id] AS r")).isEqualTo(List.of(2));
+      assertThat(single("MATCH (a:Node {id: 3}) RETURN [(a)-[:R]->(b) | b.id] AS r")).isEqualTo(List.of());
+      assertThat(((List<?>) single("RETURN [(a)-[:R]->(b) | b.id] AS r"))).hasSize(2);
+    }
+
+    private Object single(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return rs.next().getProperty("r");
+      }
+    }
+  }
+
+  /**
+   * A pattern comprehension whose start node no outer variable binds walked the pattern from every vertex of its label, also when
+   * its {@code WHERE} pinned that node to an indexed property ({@code a.id = startNode(r).id}, LDBC Interactive IC14), and the walk
+   * never noticed {@code arcadedb.command.timeout}: it runs inside one row, where no step checks the deadline (issue #13622).
+   * <p>
+   * The start is now sought through the index, as the MATCH spelling is. Whether a candidate was visited is observed with a
+   * "poison" person whose inline {@code WHERE} raises a division by zero: a scan reaches it and fails, a seek of other ids never
+   * does. Each seek test is paired with the shape that cannot be sought, which still fails on it, so the probe can fail.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class PatternComprehensionUncorrelatedStart extends TestHelper {
+    /** The IC14 weight of a relationship r, as the LDBC Interactive implementation writes it. */
+    private static final String IC14_WEIGHT = """
+        [(a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b:Person)
+         WHERE (a.id = startNode(r).id AND b.id = endNode(r).id) OR (a.id = endNode(r).id AND b.id = startNode(r).id)
+         | 1.0]""";
+
+    private static final String WEIGHTS = "MATCH (p:Person)-[r:KNOWS]->(q:Person) RETURN p.id AS p, q.id AS q, size(" + IC14_WEIGHT
+        + ") AS w ORDER BY p, q";
+
+    /** The same weights with MATCH: the reference the comprehension must agree with. */
+    private static final String WEIGHTS_BY_MATCH = """
+        MATCH (p:Person)-[r:KNOWS]->(q:Person)
+        OPTIONAL MATCH (a:Person)<-[:HAS_CREATOR]-(c:Comment)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b:Person)
+        WHERE (a.id = p.id AND b.id = q.id) OR (a.id = q.id AND b.id = p.id)
+        RETURN p.id AS p, q.id AS q, count(c) AS w ORDER BY p, q""";
+
+    /** Raises "/ by zero" for the poison person, and is true for every other one. */
+    private static final String POISON_CHECK = "(a:Person WHERE 10 / a.d > 0)";
+
+    @Override
+    protected void beginTest() {
+      final VertexType person = database.getSchema().createVertexType("Person");
+      person.createProperty("id", Long.class);
+      person.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+      database.getSchema().createVertexType("Comment");
+      database.getSchema().createVertexType("Post");
+      database.getSchema().createEdgeType("KNOWS");
+      database.getSchema().createEdgeType("HAS_CREATOR");
+      database.getSchema().createEdgeType("REPLY_OF");
+
+      database.transaction(() -> {
+        final List<MutableVertex> persons = new ArrayList<>();
+        for (long i = 1; i <= 6; i++)
+          persons.add(database.newVertex("Person").set("id", i).set("d", 1).save());
+        // Reached by nothing the tests seek: only a scan of :Person meets it
+        database.newVertex("Person").set("id", 99L).set("d", 0).save();
+
+        for (int i = 0; i < persons.size(); i++)
+          for (int j = 1; j <= 2; j++)
+            persons.get(i).newEdge("KNOWS", persons.get((i + j) % persons.size())).save();
+
+        // Posts by persons i % 6, comments by person (i * 5) % 6 replying to post i % 4: several directions and counts per pair
+        final List<MutableVertex> posts = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+          final MutableVertex post = database.newVertex("Post").set("id", (long) i).save();
+          post.newEdge("HAS_CREATOR", persons.get(i % persons.size())).save();
+          posts.add(post);
+        }
+        for (int i = 0; i < 24; i++) {
+          final MutableVertex comment = database.newVertex("Comment").set("id", (long) i).save();
+          comment.newEdge("HAS_CREATOR", persons.get((i * 5) % persons.size())).save();
+          comment.newEdge("REPLY_OF", posts.get(i % posts.size())).save();
+        }
+      });
+    }
+
+    // Regression: #13622
+    @Test
+    void ic14WeightsAgreeWithTheMatchSpellingWithAndWithoutTheIndex() {
+      final List<Map<String, Object>> expected = rows(WEIGHTS_BY_MATCH);
+      assertThat(expected).hasSize(12);
+      assertThat(expected).anySatisfy(row -> assertThat(((Number) row.get("w")).longValue()).isGreaterThan(0L));
+
+      assertThat(weights(rows(WEIGHTS))).isEqualTo(weights(expected));
+
+      // The scan the comprehension falls back to without an index answers the same
+      dropPersonIdIndex();
+      assertThat(weights(rows(WEIGHTS))).isEqualTo(weights(expected));
+    }
+
+    // Regression: #13622
+    @Test
+    void anEqualityOnTheIndexedPropertySeeksTheStart() {
+      // The poison person is never visited: a scan would raise the division by zero
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = 2 | b.id] AS l")).containsExactlyInAnyOrder(3L, 4L);
+      // Either side of =, and a value read from the outer row
+      assertThat(list("WITH 3 AS x RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE x = a.id | b.id] AS l"))
+          .containsExactlyInAnyOrder(4L, 5L);
+      // The probe can fail: without the index the same comprehension scans and meets the poison person
+      dropPersonIdIndex();
+      assertThatThrownBy(() -> list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = 2 | b.id] AS l"))
+          .hasStackTraceContaining("/ by zero");
+    }
+
+    // Regression: #13622
+    @Test
+    void eachBranchOfAnOrPinningTheSamePropertyIsSought() {
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE (a.id = 1 AND b.id = 2) OR (a.id = 5 AND b.id = 1) | b.id] AS l"))
+          .containsExactlyInAnyOrder(2L, 1L);
+      // A branch that does not pin a.id leaves every person a candidate: the scan answers, and meets the poison person
+      assertThatThrownBy(() -> list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = 1 OR b.id = 2 | b.id] AS l"))
+          .hasStackTraceContaining("/ by zero");
+    }
+
+    // Regression: #13622
+    @Test
+    void aValueReadingAVariableOfThePatternIsNotSought() {
+      // b is bound by the pattern, so b.id is not known before the walk: the start is scanned
+      assertThatThrownBy(() -> list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = b.id - 1 | b.id] AS l"))
+          .hasStackTraceContaining("/ by zero");
+    }
+
+    // Regression: #13622
+    @Test
+    void anInListAndAnInlinePropertyAreSought() {
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id IN [1, 6] | b.id] AS l"))
+          .containsExactlyInAnyOrder(2L, 3L, 1L, 2L);
+      assertThat(list("WITH [2, null, 2] AS ids RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id IN ids | b.id] AS l"))
+          .containsExactlyInAnyOrder(3L, 4L);
+      assertThat(list("RETURN [(a:Person {id: 4} WHERE 10 / a.d > 0)-[:KNOWS]->(b) | b.id] AS l")).containsExactlyInAnyOrder(5L, 6L);
+      // A null value equals nothing: nothing is walked and nothing matches
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = null | b.id] AS l")).isEmpty();
+    }
+
+    // Regression: #13622
+    @Test
+    void anAndPinningTheSamePropertyTwiceSeeksAndKeepsBothPredicates() {
+      // Both sides pin a.id: the seek takes the fewer values, every predicate is still evaluated on each candidate
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id IN [1, 2, 3] AND a.id = 2 | b.id] AS l"))
+          .containsExactlyInAnyOrder(3L, 4L);
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = 2 AND a.id IN [1, 2, 3] | b.id] AS l"))
+          .containsExactlyInAnyOrder(3L, 4L);
+      // Disjoint pins: the seek yields candidates, the predicates reject them all
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = 2 AND a.id = 3 | b.id] AS l")).isEmpty();
+      // An inline pin and a WHERE pin on the same property
+      assertThat(list("RETURN [(a:Person {id: 2} WHERE 10 / a.d > 0)-[:KNOWS]->(b) WHERE a.id IN [2, 3] | b.id] AS l"))
+          .containsExactlyInAnyOrder(3L, 4L);
+    }
+
+    // Regression: #13622
+    @Test
+    void aNegatedInequalityIsSoughtAsTheEquality() {
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE NOT (a.id <> 2) | b.id] AS l")).containsExactlyInAnyOrder(3L, 4L);
+    }
+
+    // Regression: #13622
+    @Test
+    void aPinOnAPropertyWithNoIndexIsSkippedForTheIndexedOne() {
+      // a.d has no index: the seek uses a.id
+      assertThat(list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.d = 1 AND a.id = 2 | b.id] AS l"))
+          .containsExactlyInAnyOrder(3L, 4L);
+      // Only a.d is pinned: nothing to seek with, the scan meets the poison person
+      assertThatThrownBy(() -> list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.d = 1 | b.id] AS l"))
+          .hasStackTraceContaining("/ by zero");
+    }
+
+    // Regression: #13622
+    @Test
+    void shapesThatPinNothingExactlyAreScanned() {
+      // XOR pins nothing
+      assertThatThrownBy(() -> list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = 2 XOR b.id = 3 | b.id] AS l"))
+          .hasStackTraceContaining("/ by zero");
+      // An IN element that reads a variable of the pattern
+      assertThatThrownBy(() -> list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id IN [2, b.id] | b.id] AS l"))
+          .hasStackTraceContaining("/ by zero");
+      // A value that can change between two evaluations
+      assertThatThrownBy(() -> list("RETURN [" + POISON_CHECK + "-[:KNOWS]->(b) WHERE a.id = toInteger(rand() * 0) + 2 | b.id] AS l"))
+          .hasStackTraceContaining("/ by zero");
+      // The same inline: the inline map rejects the poison person before its WHERE runs, so only the answer can be checked
+      assertThat(list("RETURN [(a:Person {id: toInteger(rand() * 0) + 2})-[:KNOWS]->(b) | b.id] AS l")).containsExactlyInAnyOrder(3L, 4L);
+    }
+
+    // Regression: #13622
+    @Test
+    void anUnknownLabelAnswersNoMatch() {
+      assertThat(list("RETURN [(a:Nobody)-[:KNOWS]->(b) WHERE a.id = 2 | b.id] AS l")).isEmpty();
+    }
+
+    // Regression: #13622
+    @Test
+    void aSubtypeIsSoughtThroughTheIndexOfItsSupertype() {
+      database.getSchema().createVertexType("Student").addSuperType("Person");
+      database.transaction(() -> {
+        final MutableVertex student = database.newVertex("Student").set("id", 7L).set("d", 1).save();
+        student.newEdge("KNOWS", database.query("opencypher", "MATCH (p:Person {id: 1}) RETURN p").next().getVertex().get()).save();
+      });
+      // The index of Person holds the persons 2 and 7: only the Student is a candidate
+      assertThat(list("RETURN [(a:Student)-[:KNOWS]->(b) WHERE a.id IN [2, 7] | b.id] AS l")).containsExactly(1L);
+    }
+
+    // Regression: #13622
+    @Test
+    void theWalkOfAComprehensionStopsAtTheCommandTimeout() {
+      // Persons with no index on x, 30 KNOWS each: the 4-hop walk from every one of them is ~800M expansions
+      database.getSchema().createVertexType("Walker");
+      database.transaction(() -> {
+        final List<MutableVertex> walkers = new ArrayList<>();
+        for (int i = 0; i < 1000; i++)
+          walkers.add(database.newVertex("Walker").set("x", i).save());
+        for (int i = 0; i < walkers.size(); i++)
+          for (int j = 1; j <= 30; j++)
+            walkers.get(i).newEdge("KNOWS", walkers.get((i * 31 + j * 17) % walkers.size())).save();
+      });
+
+      database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 500L);
+      try {
+        final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+        assertThatThrownBy(() -> list(
+            "RETURN [(a:Walker)-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->(b:Walker) WHERE a.x = b.x + 1000 | 1] AS l"))
+            .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey());
+        stopwatch.assertGaveUpWithin(30_000L, "a comprehension walk aborted from inside, not run to the end");
+      } finally {
+        database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, GlobalConfiguration.COMMAND_TIMEOUT.getDefValue());
+      }
+    }
+
+    private void dropPersonIdIndex() {
+      for (final TypeIndex index : database.getSchema().getType("Person").getAllIndexes(false))
+        database.getSchema().dropIndex(index.getName());
+    }
+
+    private List<Object> list(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        final List<Object> values = rs.next().getProperty("l");
+        final List<Object> normalized = new ArrayList<>(values.size());
+        for (final Object value : values)
+          normalized.add(value instanceof Number n ? (Object) n.longValue() : value);
+        return normalized;
+      }
+    }
+
+    private List<Map<String, Object>> rows(final String query) {
+      final List<Map<String, Object>> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          rows.add(row.toMap());
+        }
+      }
+      return rows;
+    }
+
+    private static List<String> weights(final List<Map<String, Object>> rows) {
+      final List<String> weights = new ArrayList<>(rows.size());
+      for (final Map<String, Object> row : rows)
+        weights.add(row.get("p") + "-" + row.get("q") + ":" + ((Number) row.get("w")).longValue());
+      return weights;
+    }
+  }
+
+  /**
+   * Regression test for issue #5111: a single-hop pattern comprehension must honor the inline
+   * relationship property filter {@code {prop: value}}. The reported query
+   * {@code [(a)-[:R {w: 1}]->(b) | b.name]} returned every neighbor instead of applying the filter.
+   * This is the same defect as issue #5139 (fixed in PatternComprehensionExpression.matchesEdgeProperties);
+   * this test pins the exact scenario from the bug report. Neo4j 5.26 returns an empty list here.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class PatternComprehensionInlineRelProperty extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.getSchema().createVertexType("Person");
+      database.getSchema().createEdgeType("R");
+
+      // Alice -[R {w: 3}]-> Bob
+      // Alice -[R {w: 5}]-> Dave
+      // No relationship from Alice has w = 1.
+      database.command("opencypher",
+          """
+          CREATE (alice:Person {name: 'Alice'}), \
+          (bob:Person {name: 'Bob'}), \
+          (dave:Person {name: 'Dave'}), \
+          (alice)-[:R {w: 3}]->(bob), \
+          (alice)-[:R {w: 5}]->(dave)""");
+    }
+
+    // Regression: #5111
+    @Test
+    void inlineRelPropertyFilterWithNoMatchReturnsEmpty() {
+      // w = 1 matches no relationship, so the comprehension must be empty (Neo4j returns []).
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Person {name: 'Alice'})
+          RETURN [(a)-[:R {w: 1}]->(b) | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).isEmpty();
+    }
+
+    // Regression: #5111
+    @Test
+    void inlineRelPropertyFilterWithOneMatchReturnsSubset() {
+      // Only Alice -[R {w: 3}]-> Bob qualifies.
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Person {name: 'Alice'})
+          RETURN [(a)-[:R {w: 3}]->(b) | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).containsExactly("Bob");
+    }
+
+    // Regression: #5111
+    @Test
+    void explicitWhereFilterStillWorks() {
+      // Control: the documented workaround must keep returning empty.
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Person {name: 'Alice'})
+          RETURN [(a)-[r:R]->(b) WHERE r.w = 1 | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).isEmpty();
+    }
+
+    // Regression: #5111
+    @Test
+    void noInlineFilterReturnsAllNeighbors() {
+      // Sanity: without the inline filter both neighbors are returned.
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Person {name: 'Alice'})
+          RETURN [(a)-[:R]->(b) | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).containsExactlyInAnyOrder("Bob", "Dave");
     }
   }
 }

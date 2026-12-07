@@ -194,8 +194,7 @@ public class SuffixIdentifier extends SimpleNode {
       // The one caller that must not read "no record" as null: the default value of a property, which is evaluated with no record
       // for every record created, so the null would be stored on each of them without a word (issue #6134)
       if (context != null && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) != null)
-        throw new CommandExecutionException(
-            "The record attribute '" + recordAttribute.name + "' cannot be resolved because there is no current record");
+        throw needsARecord(recordAttribute);
       return null;
     }
     if (recordAttribute != null) {
@@ -268,10 +267,19 @@ public class SuffixIdentifier extends SimpleNode {
 
     // No row has always been null here. Only a caller that asks about every read is refused
     if (recordAttribute != null && context != null && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ)
-      throw new CommandExecutionException(
-          "The record attribute '" + recordAttribute.name + "' cannot be resolved because there is no current record");
+      throw needsARecord(recordAttribute);
 
     return null;
+  }
+
+  /**
+   * The refusal of a record attribute read where there is no record, for a caller that asked for it ({@link
+   * #RECORD_ATTRIBUTE_NEEDS_RECORD}). The statement or the property definition is what is wrong, and no record would change that, so
+   * it is a {@link CommandSemanticException} and every protocol answers it as the caller's mistake (issue #12809).
+   */
+  private static CommandSemanticException needsARecord(final RecordAttribute recordAttribute) {
+    return new CommandSemanticException("The record attribute '" + recordAttribute.name
+        + "' cannot be resolved because there is no current record: the value must be a constant, not read from a record");
   }
 
   public Object execute(final Map currentRecord, final CommandContext context) {
@@ -432,6 +440,13 @@ public class SuffixIdentifier extends SimpleNode {
 
   public boolean isEarlyCalculated(final CommandContext ctx) {
     return identifier != null && identifier.isEarlyCalculated(ctx);
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  public boolean isIndexKeyResolvable(final CommandContext ctx) {
+    return identifier != null && identifier.isIndexKeyResolvable(ctx);
   }
 
   public void aggregate(final Object value, final CommandContext context) {
