@@ -63,6 +63,15 @@ class MCPRequestLogMaskingTest {
   }
 
   @Test
+  void theValuesAreMaskedThroughCommentsQuotedKeysAndAPasswordChange() {
+    for (final String command : new String[] {//
+        "CREATE USER bob SET PASSWORD /* note */ '" + VALUE + "'",//
+        "ALTER CURRENT USER SET PASSWORD FROM '" + VALUE + "' TO '" + VALUE + "'",//
+        "MATCH (u:User) SET u.`password` = '" + VALUE + "'" })
+      assertThat(MCPDispatcher.formatArgs("execute_command", new JSONObject().put("command", command))).as(command).doesNotContain(VALUE);
+  }
+
+  @Test
   void theQueryToolIsMaskedLikeTheCommandTool() {
     final String logged = MCPDispatcher.formatArgs("query", new JSONObject()
         .put("database", "db")
