@@ -22,11 +22,9 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
-import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.utility.NumberUtils;
 
 import java.lang.reflect.Array;
@@ -136,10 +134,8 @@ public class ArraySelector extends SimpleNode {
       idx = integer.getValue();
     }
 
-    // The write lands in a LIST by position, or in a MAP or an embedded document by key. A target that is none of them
-    // cannot receive it: a null target (the property has no value) used to answer a raw NullPointerException, and a
-    // target of another kind (or a list addressed by a key that is not a number) used to be dropped in silence while
-    // the statement still answered "count: 1" (issue #14041). Both are refused now, naming the cause.
+    // A null target answered an NPE, any other target the branches below do not take was dropped in silence while the
+    // statement reported "count: 1" (#14041)
     if (target == null)
       throw new CommandSemanticException(
           "Cannot set the element " + indexName(idx) + ": the property it belongs to has no value. Set it to a LIST or a MAP first");
@@ -157,22 +153,12 @@ public class ArraySelector extends SimpleNode {
       setArrayValue(target, ((Number) idx).intValue(), value, context);
     else if (target instanceof Map map)
       setValue(map, idx, value, context);
-    else if (idx instanceof String key && (target instanceof Document || target instanceof Result))
-      // e['k'] = v writes what e.k = v writes (SuffixIdentifier), and what e['k'] reads: it used to be dropped in silence
-      setDocumentValue(target, key, value);
+    else if (target instanceof Document || target instanceof Result)
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx)
+          + ": the value it belongs to is a document, write its property with the dotted form instead (SET e.k = ...)");
     else
       throw new CommandSemanticException("Cannot set the element " + indexName(idx) + ": the value it belongs to is of type "
-          + target.getClass().getSimpleName() + ", and only a LIST, a MAP or an embedded document can be written into");
-  }
-
-  /** The same write {@link SuffixIdentifier#setValue(Object, Object, CommandContext)} makes for the dotted form. */
-  private static void setDocumentValue(final Object target, final String key, final Object value) {
-    if (target instanceof ResultInternal result)
-      result.setProperty(key, value);
-    else if (target instanceof Document document)
-      (document instanceof MutableDocument mutable ? mutable : document.modify()).set(key, value);
-    else
-      throw new CommandSemanticException("Cannot set the element [" + key + "]: the value it belongs to cannot be modified");
+          + target.getClass().getSimpleName() + ", and only a LIST or a MAP can be written into");
   }
 
   /** The index the selector addresses, for the messages that refuse a write that cannot land. */

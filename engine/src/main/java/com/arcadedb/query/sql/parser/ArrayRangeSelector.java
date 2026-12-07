@@ -186,8 +186,7 @@ public class ArrayRangeSelector extends SimpleNode {
   }
 
   public void setValue(final Object target, final Object value, final CommandContext context) {
-    // A range is written into a LIST (or an array). Any other target, or none, used to be dropped in silence while the
-    // statement still answered "count: 1" (issue #14041): it is refused now, naming the cause, as ArraySelector does
+    // any other target, or none, was dropped in silence while the statement reported "count: 1" (#14041)
     if (target == null)
       throw new CommandSemanticException(
           "Cannot set the elements [" + this + "]: the property they belong to has no value. Set it to a LIST first");
@@ -214,9 +213,7 @@ public class ArrayRangeSelector extends SimpleNode {
       target.clear();
       return;
     }
-    // a range past the end grows the list up to it, as a single index does (ArraySelector): the gap is padded with null.
-    // It used to call set() past the end and answer an IndexOutOfBoundsException (issue #14041). The elements before
-    // the range are left untouched
+    // past the end the list grows, padded with null, as for a single index: set() past the end answered an IOOBE (#14041)
     while (target.size() <= to)
       target.add(null);
     for (int i = Math.max(from, 0); i <= to; i++)

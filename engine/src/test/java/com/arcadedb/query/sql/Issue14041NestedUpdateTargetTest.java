@@ -106,19 +106,52 @@ class Issue14041NestedUpdateTargetTest extends TestHelper {
   }
 
   @Test
-  void writingIntoAnEmbeddedDocumentByKeyLandsAsTheDottedFormDoes() {
+  void anEmbeddedDocumentIsWrittenAndLosesAPropertyThroughTheDottedFormOnly() {
     database.command("sql", "CREATE DOCUMENT TYPE E");
     database.command("sql", "CREATE PROPERTY D.e EMBEDDED OF E");
-    database.transaction(() -> database.command("sql", "INSERT INTO D SET n = 7, e = {\"@type\": \"E\", \"k\": 1}"));
+    database.transaction(() -> database.command("sql", "INSERT INTO D SET n = 7, e = {\"@type\": \"E\", \"k\": 1, \"r\": 2}"));
 
-    database.transaction(() -> database.command("sql", "UPDATE D SET e['kk'] = 2 WHERE n = 7"));
+    // the bracket form used to be dropped in silence while the statement reported the record as updated
+    assertRefused("UPDATE D SET e['kk'] = 2 WHERE n = 7", "[kk]", "document", "SET e.k");
+
     database.transaction(() -> database.command("sql", "UPDATE D SET e.kd = 3 WHERE n = 7"));
+    database.transaction(() -> database.command("sql", "UPDATE D REMOVE e.r WHERE n = 7"));
 
-    try (final var rs = database.query("sql", "SELECT e.k AS k, e.kk AS kk, e.kd AS kd FROM D WHERE n = 7")) {
+    try (final var rs = database.query("sql", "SELECT e.k AS k, e.kk AS kk, e.kd AS kd, e.r AS r FROM D WHERE n = 7")) {
       final var row = rs.next();
       assertThat(row.<Integer>getProperty("k")).isEqualTo(1);
-      assertThat(row.<Integer>getProperty("kk")).isEqualTo(2);
+      assertThat(row.<Integer>getProperty("kk")).isNull();
       assertThat(row.<Integer>getProperty("kd")).isEqualTo(3);
+      assertThat(row.<Integer>getProperty("r")).isNull();
+    }
+  }
+
+  @Test
+  void removingFromAPropertyThatHasNoValueStaysANoOp() {
+    // nothing to remove is not an error: the removal is idempotent
+    database.transaction(() -> database.command("sql", "UPDATE D REMOVE l[0] WHERE n = 6"));
+    database.transaction(() -> database.command("sql", "UPDATE D REMOVE l[0..1] WHERE n = 6"));
+    database.transaction(() -> database.command("sql", "UPDATE D REMOVE m.k WHERE n = 6"));
+
+    try (final var rs = database.query("sql", "SELECT l, m FROM D WHERE n = 6")) {
+      final var row = rs.next();
+      assertThat(row.<Object>getProperty("l")).isNull();
+      assertThat(row.<Object>getProperty("m")).isNull();
+    }
+  }
+
+  @Test
+  void aVertexPropertyPathIsStillWrittenAndRemoved() {
+    database.command("sql", "CREATE VERTEX TYPE V14041");
+    database.transaction(() -> database.command("sql", "CREATE VERTEX V14041 SET name = 'a', m = {k: 1, r: 2}, l = ['x']"));
+
+    database.transaction(() -> database.command("sql", "UPDATE V14041 SET m.kk = 3, l[1] = 'y' WHERE name = 'a'"));
+    database.transaction(() -> database.command("sql", "UPDATE V14041 REMOVE m.r, l[0] WHERE name = 'a'"));
+
+    try (final var rs = database.query("sql", "SELECT m, l FROM V14041 WHERE name = 'a'")) {
+      final var row = rs.next();
+      assertThat(row.<Map<String, Object>>getProperty("m")).containsOnlyKeys("k", "kk");
+      assertThat(row.<List<Object>>getProperty("l")).containsExactly("y");
     }
   }
 
