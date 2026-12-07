@@ -267,7 +267,7 @@ public class RemoveStep extends AbstractExecutionStep {
         if (keys == null)
           keys = new String[items.size()];
         final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
-        keys[i] = keyValue != null ? keyValue.toString() : null; // a null key is a no-op
+        keys[i] = SetClauseApplier.propertyKey(keyValue); // a null key is a no-op
       }
     }
 
