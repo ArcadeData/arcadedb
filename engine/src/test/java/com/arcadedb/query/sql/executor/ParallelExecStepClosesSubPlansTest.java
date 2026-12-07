@@ -28,8 +28,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A statement whose plan is a PARALLEL step (an index read plus the scan for the records the index does not hold, or several
@@ -102,6 +105,98 @@ class ParallelExecStepClosesSubPlansTest extends TestHelper {
     result.close();
 
     assertThat(compacted.countActiveCursors()).as("the closed result set must not leave the index scan registered").isZero();
+  }
+
+  /**
+   * One branch failing to close must not strand the branches behind it, nor the step before the PARALLEL: they hold index
+   * cursors of their own. The first failure surfaces once everything was released.
+   */
+  @Test
+  void aBranchThatFailsToCloseDoesNotStrandTheOthers() {
+    final CommandContext context = new BasicCommandContext();
+    final List<String> closed = new ArrayList<>();
+    final RuntimeException firstFailure = new IllegalStateException("branch0 failed");
+    final RuntimeException laterFailure = new IllegalStateException("previous failed");
+
+    final ParallelExecStep step = new ParallelExecStep(
+        List.of(new RecordingPlan("branch0", closed, firstFailure), new RecordingPlan("branch1", closed, null)), context);
+    step.setPrevious(new RecordingStep(context, closed, laterFailure));
+
+    assertThatThrownBy(step::close).isSameAs(firstFailure);
+    assertThat(closed).containsExactly("branch0", "branch1", "previous");
+  }
+
+  /** Minimal plan that records its own release and can be told to fail while doing so. */
+  private static class RecordingPlan implements InternalExecutionPlan {
+    private final String           name;
+    private final List<String>     closed;
+    private final RuntimeException failure;
+
+    RecordingPlan(final String name, final List<String> closed, final RuntimeException failure) {
+      this.name = name;
+      this.closed = closed;
+      this.failure = failure;
+    }
+
+    @Override
+    public void close() {
+      closed.add(name);
+      if (failure != null)
+        throw failure;
+    }
+
+    @Override
+    public ResultSet fetchNext(final int n) {
+      return new InternalResultSet();
+    }
+
+    @Override
+    public void reset(final CommandContext context) {
+    }
+
+    @Override
+    public boolean canBeCached() {
+      return false;
+    }
+
+    @Override
+    public List<ExecutionStep> getSteps() {
+      return List.of();
+    }
+
+    @Override
+    public String prettyPrint(final int depth, final int indent) {
+      return name;
+    }
+
+    @Override
+    public Result toResult() {
+      return null;
+    }
+  }
+
+  /** The step before the PARALLEL, recording its release. */
+  private static class RecordingStep extends AbstractExecutionStep {
+    private final List<String>     closed;
+    private final RuntimeException failure;
+
+    RecordingStep(final CommandContext context, final List<String> closed, final RuntimeException failure) {
+      super(context);
+      this.closed = closed;
+      this.failure = failure;
+    }
+
+    @Override
+    public ResultSet syncPull(final CommandContext context, final int nRecords) {
+      return new InternalResultSet();
+    }
+
+    @Override
+    public void close() {
+      closed.add("previous");
+      if (failure != null)
+        throw failure;
+    }
   }
 
   private int drain(final String sql) {

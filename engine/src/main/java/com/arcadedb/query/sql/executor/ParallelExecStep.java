@@ -83,12 +83,30 @@ public class ParallelExecStep extends AbstractExecutionStep {
    * Closes every branch, the one being read included: a branch holds the index cursor of its scan, and one stopped short of
    * exhaustion by a LIMIT, or by a result set closed early, would otherwise keep it until the garbage collector reached it
    * (the same hole #5662 closed in {@link SubQueryStep}). Idempotent, as {@link ExecutionStepInternal#close()} requires.
+   * A branch that fails to close strands neither the others nor the previous step: every one is released, then the first
+   * failure is thrown.
    */
   @Override
   public void close() {
-    for (final InternalExecutionPlan plan : subExecutionPlans)
-      plan.close();
-    super.close();
+    RuntimeException error = null;
+    for (final InternalExecutionPlan plan : subExecutionPlans) {
+      try {
+        plan.close();
+      } catch (final RuntimeException e) {
+        if (error == null)
+          error = e;
+      }
+    }
+
+    try {
+      super.close();
+    } catch (final RuntimeException e) {
+      if (error == null)
+        error = e;
+    }
+
+    if (error != null)
+      throw error;
   }
 
   void fetchNext(final CommandContext context, final int nRecords) {
