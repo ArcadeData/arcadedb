@@ -31,12 +31,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -97,7 +95,7 @@ class Issue14000CloseBeforeBuildSubmitTest {
     withIndex(index -> {
       final List<String> lines = new CopyOnWriteArrayList<>();
       // Shut the pool down without closing the index: nothing invalidated it, so the refusal is not a close
-      index.setAfterBuildPoolTakenForTest(() -> buildPool(index).shutdownNow());
+      index.setAfterBuildPoolTakenForTest(() -> index.getGraphBuildPoolForTest().shutdownNow());
       final Logger original = LogManager.instance().getLogger();
       LogManager.instance().setLogger(new CapturingLogger(lines, original));
       try {
@@ -139,16 +137,6 @@ class Issue14000CloseBeforeBuildSubmitTest {
       } finally {
         db.drop();
       }
-    }
-  }
-
-  private static ForkJoinPool buildPool(final LSMVectorIndex index) {
-    try {
-      final Field field = LSMVectorIndex.class.getDeclaredField("graphBuildPool");
-      field.setAccessible(true);
-      return (ForkJoinPool) field.get(index);
-    } catch (final ReflectiveOperationException e) {
-      throw new IllegalStateException(e);
     }
   }
 

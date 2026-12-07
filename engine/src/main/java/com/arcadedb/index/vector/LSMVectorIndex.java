@@ -15512,6 +15512,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
     afterBuildPoolTakenForTest = hook;
   }
 
+  /** The pool graph builds run on, or null before the first build created it (issue #14000). */
+  ForkJoinPool getGraphBuildPoolForTest() {
+    return graphBuildPool;
+  }
+
   /**
    * Visible for tests: re-arms the issue #3722 document scan as a fresh load of the index does. A test that makes the pages lose
    * an entry after the index was loaded models what a load would find (issue #11938).
