@@ -18,134 +18,168 @@
  */
 package com.arcadedb.database;
 
-import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.ImmutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.sun.management.ThreadMXBean;
 import org.junit.jupiter.api.Test;
 
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * The read of a record allocated two buffers and two record ids it did not need.
+ * The read of a record allocated two buffers and two record ids it did not need (#14033).
  * <p>
  * A record read hands out a view of the page it lives in: the view is a {@link Binary} over a slice of the page's buffer,
  * and the slice was built by duplicating the buffer and slicing the duplicate - two {@link ByteBuffer}s where one says the
- * same thing. A vertex record then builds the record id of each of its two edge lists, and throws away the one of a list
- * the vertex does not have: the id is built first, and the bucket id it carries is what says whether the list exists.
+ * same thing. A vertex record then built the record id of each of its two edge lists, and threw away the one of a list
+ * the vertex does not have.
  * <p>
- * The cost is measured in the bytes the thread allocates, not in time: the allocations are a fixed size each, so the bytes
- * per read say what a clock cannot say without one, and they do not move with the load of the machine.
+ * The allocation checks never pin an absolute byte count, which depends on the JVM's object layout: each one compares two
+ * shapes measured the same way in the same JVM, and the margin is smaller than the smallest object the fix removes.
  */
 class RecordReadAllocationTest {
 
-  private static final int WARMUP_ROUNDS = 20;
+  private static final int WARMUP_ROUNDS   = 2_000;
   private static final int MEASURED_ROUNDS = 20_000;
+  // NO RID AND NO BYTE BUFFER FITS IN 16 BYTES, WHATEVER THE HEADER AND OOP LAYOUT
+  private static final int SMALLEST_REMOVED_OBJECT = 16;
 
-  /**
-   * The bytes one view of a buffer costs: one buffer, not two.
-   */
   @Test
-  void aViewOfABufferAllocatesOneBuffer() {
+  void aViewOfABufferAllocatesOneBufferNotTwo() {
     assumeTrue(allocatedBytesAreAvailable());
 
-    final byte[] content = new byte[4096];
-    final Binary binary = new Binary(ByteBuffer.wrap(content));
+    final ByteBuffer page = ByteBuffer.wrap(new byte[4096]);
+    final Binary binary = new Binary(page);
 
-    // THE VIEWS ARE KEPT, SO THE JIT CANNOT REPLACE THE ALLOCATIONS WITH VALUES
-    final Binary[] views = new Binary[MEASURED_ROUNDS];
-    for (int i = 0; i < WARMUP_ROUNDS; i++)
-      views[i] = binary.slice(64, 128);
+    // THE REFERENCE IS THE COST OF A BINARY OVER ONE BUFFER; THE OLD DUPLICATE + SLICE COST ONE MORE BUFFER ON TOP OF IT
+    final double oneBuffer = bytesPerCall(() -> new Binary(page.slice(64, 128)));
+    final double view = bytesPerCall(() -> binary.slice(64, 128));
+    final double viewFromPosition = bytesPerCall(() -> binary.slice(64));
+    final double wholeView = bytesPerCall(binary::slice);
 
-    final long before = allocatedBytes();
-    for (int i = 0; i < MEASURED_ROUNDS; i++)
-      views[i] = binary.slice(64, 128);
-    final long after = allocatedBytes();
-
-    assertThat(views[MEASURED_ROUNDS - 1].size()).isEqualTo(128);
-
-    final double bytesPerView = (after - before) / (double) MEASURED_ROUNDS;
-    assertThat(bytesPerView).as("bytes allocated by one view of a buffer").isLessThan(120);
+    assertThat(view).as("bytes of slice(position, length) against a Binary over one buffer (%s)", oneBuffer)
+        .isLessThan(oneBuffer + SMALLEST_REMOVED_OBJECT);
+    assertThat(viewFromPosition).as("bytes of slice(position) against a Binary over one buffer (%s)", oneBuffer)
+        .isLessThan(oneBuffer + SMALLEST_REMOVED_OBJECT);
+    assertThat(wholeView).as("bytes of slice() against a Binary over one buffer (%s)", oneBuffer)
+        .isLessThan(oneBuffer + SMALLEST_REMOVED_OBJECT);
   }
 
-  /**
-   * A view of a buffer outside it is refused, as it was when the slice was built by duplicating the buffer.
-   */
+  @Test
+  void aViewHoldsTheBytesAskedForAndLeavesTheSharedBufferAlone() {
+    final byte[] content = new byte[64];
+    for (int i = 0; i < content.length; i++)
+      content[i] = (byte) i;
+    final Binary binary = new Binary(ByteBuffer.wrap(content));
+    // A READER OF THE SHARED BUFFER LEFT ITS POSITION SOMEWHERE ELSE: NO VIEW MAY DEPEND ON IT OR MOVE IT (#1509)
+    binary.position(33);
+
+    final Binary whole = binary.slice();
+    assertThat(whole.size()).isEqualTo(64);
+    assertThat(whole.getByteBuffer().position()).isZero();
+    for (int i = 0; i < 64; i++)
+      assertThat(whole.getByte(i)).isEqualTo((byte) i);
+
+    final Binary tail = binary.slice(10);
+    assertThat(tail.size()).isEqualTo(54);
+    assertThat(tail.getByteBuffer().position()).isZero();
+    for (int i = 0; i < 54; i++)
+      assertThat(tail.getByte(i)).isEqualTo((byte) (i + 10));
+
+    final Binary window = binary.slice(20, 5);
+    assertThat(window.size()).isEqualTo(5);
+    assertThat(window.getByteBuffer().position()).isZero();
+    assertThat(window.getByteBuffer().limit()).isEqualTo(5);
+    for (int i = 0; i < 5; i++)
+      assertThat(window.getByte(i)).isEqualTo((byte) (i + 20));
+
+    // THE VIEWS SHARE THE BYTES, NOT THE POSITION
+    window.getByteBuffer().get();
+    assertThat(binary.position()).isEqualTo(33);
+    assertThat(binary.getByteBuffer().limit()).isEqualTo(64);
+
+    assertThat(binary.slice(64).size()).isZero();
+    assertThat(binary.slice(64, 0).size()).isZero();
+  }
+
   @Test
   void aViewOutsideTheBufferIsRefused() {
-    final byte[] content = new byte[64];
-    final Binary binary = new Binary(ByteBuffer.wrap(content));
+    final Binary binary = new Binary(ByteBuffer.wrap(new byte[64]));
 
     assertThatThrownBy(() -> binary.slice(-1)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> binary.slice(65)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> binary.slice(60, 5)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> binary.slice(65, 0)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> binary.slice(-1, 1)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> binary.slice(0, -1)).isInstanceOf(IllegalArgumentException.class);
+    // POSITION + LENGTH OVERFLOWS AN INT: STILL THE SAME REFUSAL, NOT AN INDEX OUT OF BOUNDS FROM THE JDK
+    assertThatThrownBy(() -> binary.slice(10, Integer.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
+  }
 
-    // THE VALID ONES STILL ANSWER A VIEW OF WHAT WAS ASKED FOR
-    assertThat(binary.slice(10).size()).isEqualTo(54);
-    assertThat(binary.slice(10, 5).size()).isEqualTo(5);
-    assertThat(binary.slice().size()).isEqualTo(64);
+  @Test
+  void aVertexReadsItsEdgeListHeadsAsBefore() {
+    final ImmutableVertex noEdges = new ImmutableVertex(null, null, null, vertexPrefix(-1, -1L, -1, -1L));
+    assertThat(noEdges.peekOutEdgesHeadChunk()).isNull();
+    assertThat(noEdges.peekInEdgesHeadChunk()).isNull();
+
+    final ImmutableVertex outOnly = new ImmutableVertex(null, null, null, vertexPrefix(3, 7L, -1, -1L));
+    assertThat(outOnly.peekOutEdgesHeadChunk()).isEqualTo(new RID(3, 7L));
+    assertThat(outOnly.peekInEdgesHeadChunk()).isNull();
+
+    final ImmutableVertex inOnly = new ImmutableVertex(null, null, null, vertexPrefix(-1, -1L, 4, 9L));
+    assertThat(inOnly.peekOutEdgesHeadChunk()).isNull();
+    assertThat(inOnly.peekInEdgesHeadChunk()).isEqualTo(new RID(4, 9L));
+
+    final ImmutableVertex both = new ImmutableVertex(null, null, null, vertexPrefix(3, 7L, 4, 9L));
+    assertThat(both.peekOutEdgesHeadChunk()).isEqualTo(new RID(3, 7L));
+    assertThat(both.peekInEdgesHeadChunk()).isEqualTo(new RID(4, 9L));
+  }
+
+  @Test
+  void aVertexWithNoEdgeListsBuildsNoRecordIdForThem() {
+    assumeTrue(allocatedBytesAreAvailable());
+
+    final Binary withEdges = vertexPrefix(3, 7L, 4, 9L);
+    final Binary withoutEdges = vertexPrefix(-1, -1L, -1, -1L);
+
+    final double bytesWithEdges = bytesPerCall(() -> new ImmutableVertex(null, null, null, withEdges));
+    final double bytesWithoutEdges = bytesPerCall(() -> new ImmutableVertex(null, null, null, withoutEdges));
+
+    // THE TWO SHAPES DIFFER ONLY IN THE TWO RECORD IDS OF THE EDGE LISTS: A VERTEX WITHOUT THEM MUST NOT PAY FOR THEM
+    assertThat(bytesWithEdges - bytesWithoutEdges)
+        .as("bytes a vertex with both edge lists (%s) costs more than one without (%s)", bytesWithEdges, bytesWithoutEdges)
+        .isGreaterThanOrEqualTo(2.0 * SMALLEST_REMOVED_OBJECT);
+  }
+
+  private static Binary vertexPrefix(final int outBucket, final long outPosition, final int inBucket, final long inPosition) {
+    final ByteBuffer buffer = ByteBuffer.allocate(Binary.BYTE_SERIALIZED_SIZE + 2 * (Binary.INT_SERIALIZED_SIZE
+        + Binary.LONG_SERIALIZED_SIZE));
+    buffer.put(Vertex.RECORD_TYPE).putInt(outBucket).putLong(outPosition).putInt(inBucket).putLong(inPosition);
+    buffer.flip();
+    return new Binary(buffer);
   }
 
   /**
-   * The bytes one read of a record of a type with no edges costs: the record id of an edge list the vertex does not have
-   * is not built.
+   * The bytes one call allocates on this thread. The results are kept, so the JIT cannot replace the allocations with
+   * values.
    */
-  @Test
-  void aRecordOfATypeWithNoEdgesCostsNoRecordIdForItsEdgeLists() {
-    assumeTrue(allocatedBytesAreAvailable());
+  private static double bytesPerCall(final Supplier<Object> call) {
+    final Object[] kept = new Object[MEASURED_ROUNDS];
+    for (int i = 0; i < WARMUP_ROUNDS; i++)
+      kept[i] = call.get();
 
-    final String path = "./target/databases/" + getClass().getSimpleName();
-    final DatabaseFactory factory = new DatabaseFactory(path);
-    if (factory.exists())
-      factory.open().drop();
+    final long before = allocatedBytes();
+    for (int i = 0; i < MEASURED_ROUNDS; i++)
+      kept[i] = call.get();
+    final long after = allocatedBytes();
 
-    try (final Database database = factory.create()) {
-      database.command("sql", "CREATE VERTEX TYPE NoEdges").close();
-      database.command("sql", "CREATE PROPERTY NoEdges.name STRING").close();
-
-      database.begin();
-      for (int i = 0; i < 100; i++) {
-        final MutableVertex vertex = database.newVertex("NoEdges");
-        vertex.set("name", "v" + i);
-        vertex.save();
-      }
-      database.commit();
-
-      // THE FIRST READS WARM THE PAGE CACHE AND THE JIT UP
-      for (int i = 0; i < WARMUP_ROUNDS; i++)
-        readAll(database);
-
-      final long before = allocatedBytes();
-      long records = 0;
-      for (int i = 0; i < 20; i++)
-        records += readAll(database);
-      final long after = allocatedBytes();
-
-      assertThat(records).isEqualTo(2_000L);
-      final double bytesPerRecord = (after - before) / (double) records;
-      assertThat(bytesPerRecord).as("bytes allocated by the read of one record").isLessThan(640);
-    } finally {
-      if (factory.exists())
-        factory.open().drop();
-    }
-  }
-
-  private static long readAll(final Database database) {
-    final long[] records = new long[1];
-    database.begin();
-    database.scanType("NoEdges", true, record -> {
-      final ImmutableDocument document = (ImmutableDocument) record;
-      for (final String property : document.getPropertyNames())
-        document.get(property);
-      records[0]++;
-      return true;
-    });
-    database.commit();
-    return records[0];
+    assertThat(kept[MEASURED_ROUNDS - 1]).isNotNull();
+    return (after - before) / (double) MEASURED_ROUNDS;
   }
 
   private static boolean allocatedBytesAreAvailable() {

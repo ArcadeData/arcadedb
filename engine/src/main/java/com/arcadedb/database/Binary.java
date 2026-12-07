@@ -865,7 +865,7 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    */
   public Binary slice(final int position, final int length) {
     // THE ABSOLUTE SLICE, AS ABOVE: ONE BUFFER INSTEAD OF TWO, AND THE SHARED BUFFER'S POSITION IS NOT MOVED
-    if (position < 0 || length < 0 || position + length > buffer.limit())
+    if (position < 0 || length < 0 || length > buffer.limit() - position)
       // THE SAME REFUSAL THE POSITION AND THE LIMIT OF A DUPLICATE GAVE
       throw new IllegalArgumentException("new position (" + position + ") is not less than or equal to limit (" + buffer.limit() + ")");
     return new Binary(buffer.slice(position, length));
