@@ -22,6 +22,12 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.sql.Timestamp;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -80,6 +86,44 @@ class CypherListComparisonNaNIssue13856Test extends TestHelper {
   void aFilterOnAListOrderingThatIsNullKeepsNothing() {
     try (final ResultSet resultSet = database.query("opencypher", "UNWIND [[1], [2]] AS l WITH l WHERE l > [" + NAN + "] RETURN count(*) AS v")) {
       assertThat(resultSet.next().<Long>getProperty("v")).isEqualTo(0L);
+    }
+  }
+
+  /**
+   * Each nesting level used to ask =, < and then > of the nested pair, each recursing on its own, so the work grew as 3^depth: depth 30
+   * did not finish. The timeout is a hang detector, not a latency bound.
+   */
+  @Test
+  @Timeout(value = 60, unit = TimeUnit.SECONDS)
+  void deeplyNestedListsAreOrderedInLinearTime() {
+    final int depth = 30;
+    assertThat(scalar("RETURN " + nested("2", depth) + " > " + nested("1", depth) + " AS v")).isEqualTo(true);
+    assertThat(scalar("RETURN " + nested("2", depth) + " < " + nested("1", depth) + " AS v")).isEqualTo(false);
+    assertThat(scalar("RETURN " + nested("1", depth) + " >= " + nested("1", depth) + " AS v")).isEqualTo(true);
+    assertThat(scalar("RETURN " + nested("2", depth) + " > " + nested(NAN, depth) + " AS v")).isNull();
+  }
+
+  /**
+   * The list elements are compared through comparators shared by every query, whose temporal memos key a java.util.Date by its
+   * millis: a java.sql.Timestamp moved below the millisecond between two queries was answered from the memo with its old value.
+   */
+  @Test
+  void aTimestampMovedBelowTheMillisecondIsComparedAgain() {
+    final Timestamp timestamp = new Timestamp(0L);
+    timestamp.setNanos(100_000);
+    final String query = "RETURN $xs = [datetime('1970-01-01T00:00:00.000100Z')] AS v";
+    assertThat(scalar(query, Map.of("xs", List.of(timestamp)))).isEqualTo(true);
+    timestamp.setNanos(200_000);
+    assertThat(scalar(query, Map.of("xs", List.of(timestamp)))).isEqualTo(false);
+  }
+
+  private static String nested(final String value, final int depth) {
+    return "[".repeat(depth) + value + "]".repeat(depth);
+  }
+
+  private Object scalar(final String query, final Map<String, Object> parameters) {
+    try (final ResultSet resultSet = database.query("opencypher", query, parameters)) {
+      return resultSet.next().getProperty("v");
     }
   }
 
