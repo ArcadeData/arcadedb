@@ -283,8 +283,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       Set<Identifiable> result = null;
 
       // #14553: a duplicate of a committed key stays pending until the uniqueness check of the commit, so while the transaction
-      // holds entries for this index a unique key can have more than one record
-      final boolean mayHoldPendingDuplicate = holdsPendingEntries();
+      // has added an entry of this key the key can have more than one record. Every other key keeps the single-entry lookup
+      final boolean mayHoldPendingDuplicate = isUnique() && holdsPendingAddition(keys);
       for (final Index index : getIndexesByKeys(keys)) {
         // an all-null key is exempt from uniqueness, so a unique index holds an entry per record that has it (issue #9237)
         final boolean unique = index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keys) && !mayHoldPendingDuplicate;
@@ -307,17 +307,46 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     }
   }
 
-  /** Whether the transaction of the current thread holds index entries it has not committed for one of the bucket indexes. */
-  private boolean holdsPendingEntries() {
+  /**
+   * Whether the transaction of the current thread has added, and not committed yet, an entry of {@code keys} to one of the bucket
+   * indexes (issue #14553): only such a key can have a second holder before the uniqueness check of the commit. A pending removal
+   * adds no holder. Costs nothing beyond the thread-local lookup of the transaction while it holds no entry for this index.
+   */
+  private boolean holdsPendingAddition(final Object[] keys) {
     final TransactionContext tx = ((DatabaseInternal) type.getSchema().getEmbedded().getDatabase()).getTransactionIfExists();
     if (tx == null || !tx.isActive())
       return false;
     final TransactionIndexContext changes = tx.getIndexChanges();
     if (changes.isEmpty())
       return false;
-    for (final IndexInternal index : indexesOnBuckets)
-      if (changes.getIndexKeys(index.getName()) != null)
-        return true;
+    for (final IndexInternal index : indexesOnBuckets) {
+      final Map<TransactionIndexContext.ComparableKey, Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey>> keysOfIndex =
+          changes.getIndexKeys(index.getName());
+      if (keysOfIndex == null || keysOfIndex.isEmpty())
+        continue;
+
+      final Object[] convertedKeys;
+      try {
+        // the pending entries are held under the keys as the bucket index converted them on put()
+        convertedKeys = index.convertLookupKeys(keys);
+      } catch (final IllegalArgumentException e) {
+        // a key the declared type cannot read equals no indexed key, pending or not (issue #8888)
+        return false;
+      }
+      // nor does a key of a kind the declared type cannot hold (issue #10541), which the key comparison of the map would cast
+      final byte[] keyTypes = index.getBinaryKeyTypes();
+      if (keys != null && convertedKeys != null && keyTypes != null)
+        for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
+          if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]))
+            return false;
+
+      final Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey> entries = keysOfIndex.get(
+          new TransactionIndexContext.ComparableKey(convertedKeys));
+      if (entries != null)
+        for (final TransactionIndexContext.IndexKey entry : entries.values())
+          if (entry != null && entry.operation != TransactionIndexContext.IndexKey.IndexKeyOperation.REMOVE)
+            return true;
+    }
     return false;
   }
 

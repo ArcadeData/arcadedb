@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -115,8 +116,70 @@ class Issue14553UniqueLookupPendingDuplicateTest extends TestHelper {
     database.transaction(() -> {
       database.newDocument("U").set("k", 3).save("U_2");
       assertThat(tags("SELECT tag FROM U WHERE k = 2")).containsExactly("old");
+
+      // a key the INTEGER key cannot hold matches no pending entry either, and is never compared with one (issue #10541)
+      try (final IndexCursor cursor = database.getSchema().getIndexByName("U[k]").get(new Object[] { LocalDate.of(2020, 1, 1) })) {
+        assertThat(cursor.hasNext()).isFalse();
+      }
     });
     assertThat(tags("SELECT tag FROM U WHERE k = 2")).containsExactly("old");
+  }
+
+  /** A UNIQUE HASH index answers the committed record beside the pending duplicate as the LSM tree does. */
+  @ParameterizedTest
+  @ValueSource(strings = { "H_0", "H_1" })
+  void aHashIndexAnswersTheCommittedRecordBesideThePendingDuplicate(final String bucket) {
+    database.transaction(() -> {
+      final DocumentType type = database.getSchema().createDocumentType("H", 2);
+      type.createProperty("k", Type.INTEGER);
+      type.createTypeIndex(Schema.INDEX_TYPE.HASH, true, "k");
+      database.newDocument("H").set("k", 2).set("tag", "old").save("H_0");
+    });
+
+    database.transaction(() -> {
+      database.newDocument("H").set("k", 2).set("tag", "new").save(bucket);
+      assertThat(tags("SELECT tag FROM H WHERE k = 2")).containsExactlyInAnyOrder("old", "new");
+      try (final ResultSet rs = database.command("sql", "DELETE FROM H WHERE k = 2")) {
+        assertThat(rs.next().<Number>getProperty("count").longValue()).isEqualTo(2L);
+      }
+    });
+    assertThat(tags("SELECT tag FROM H WHERE k + 0 = 2")).isEmpty();
+  }
+
+  /**
+   * The openCypher chain count pinned to the one vertex of a UNIQUE key looks the vertex up when it runs: with a pending duplicate
+   * the key has two vertices, and the count walks the paths of both, as the row pipeline does.
+   */
+  @Test
+  void theCountPinnedByAUniqueKeyCountsThePathsOfThePendingDuplicate() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("R", 2).createProperty("k", Type.STRING);
+      database.getSchema().getType("R").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "k");
+      database.getSchema().createVertexType("C");
+      database.getSchema().createEdgeType("OF");
+      database.command("opencypher", "CREATE (:C)-[:OF]->(:R {k: 'a'})").close();
+    });
+
+    final String counted = "MATCH (c:C)-[:OF]->(r:R {k: 'a'}) RETURN count(*) AS n";
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + counted)) {
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("seeded anchor: unique key R[k]");
+    }
+
+    database.transaction(() -> {
+      database.command("opencypher", "CREATE (r:R {k: 'a'}) CREATE (:C)-[:OF]->(r) CREATE (:C)-[:OF]->(r)").close();
+      assertThat(cypherCount("MATCH (c:C)-[:OF]->(r:R {k: 'a'}) RETURN sum(1) AS n")).isEqualTo(3L);
+      assertThat(cypherCount(counted)).isEqualTo(3L);
+      database.rollback();
+    });
+
+    assertThat(cypherCount(counted)).isEqualTo(1L);
+  }
+
+  private long cypherCount(final String query) {
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      final Number n = rs.next().getProperty("n");
+      return n == null ? 0L : n.longValue();
+    }
   }
 
   private List<Object> tags(final String sql) {
