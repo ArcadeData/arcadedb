@@ -85,13 +85,16 @@ final class ExpressionPatternParser {
     final List<NodePattern> nodes = new ArrayList<>();
     final List<RelationshipPattern> relationships = new ArrayList<>();
 
-    // Two node patterns written next to each other are refused, as the MATCH-side builder does (issue #14037): the trailing one was discarded
+    // The loop below reads the node and relationship patterns by position, so anything else in the element would be lost
     for (int i = 0; i < ctx.getChildCount(); i++) {
-      // a parenthesized path was never read here: it was discarded, with anything it held, and the pattern ran without it
+      // A parenthesized or quantified path was never read here: it was discarded with everything it held and the
+      // shortest path ran without it. Neo4j refuses both forms inside shortestPath()/allShortestPaths() too
       if (ctx.getChild(i) instanceof Cypher25Parser.ParenthesizedPathContext)
-        throw new CommandParsingException("InvalidSyntax: shortestPath(...) requires a pattern containing a single relationship");
-      if (i > 0 && ctx.getChild(i) instanceof Cypher25Parser.NodePatternContext && ctx.getChild(i - 1) instanceof Cypher25Parser.NodePatternContext)
-        throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
+        throw new CommandParsingException(
+            "InvalidSyntax: shortestPath(...) and allShortestPaths(...) do not support a parenthesized or quantified path pattern, they require a pattern containing a single relationship");
+      // (a) (b): refused as the clause builder does, nodePattern(i + 1) below would pair the wrong node with each
+      // relationship and drop the trailing one (issue #14037)
+      ParserUtils.refuseJuxtaposedNodePattern(ctx, i);
     }
 
     // First node

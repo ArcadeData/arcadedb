@@ -201,6 +201,19 @@ public class ParserUtils {
   }
 
   /**
+   * Refuses the child at {@code index} of a pattern element when it is a node pattern written straight after another
+   * node pattern, {@code (a) (b)}. Juxtaposition is only valid around a parenthesized path; taking the second node as one
+   * more node of the chain silently dropped it with the labels and properties it carried (issue #14037). Both
+   * consumers of {@code patternElement}, the clause builder and the expression {@code shortestPath()} parser, call this
+   * so the rule and its message cannot drift apart.
+   */
+  public static void refuseJuxtaposedNodePattern(final Cypher25Parser.PatternElementContext ctx, final int index) {
+    if (index > 0 && ctx.getChild(index) instanceof Cypher25Parser.NodePatternContext
+        && ctx.getChild(index - 1) instanceof Cypher25Parser.NodePatternContext)
+      throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
+  }
+
+  /**
    * A fresh name for a pattern element the query left anonymous but whose label expression has to be evaluated as a
    * predicate over it. The {@link InternalVariables#PREFIX} keeps it out of {@code RETURN *} and out of the scope
    * checks; the counter is global because a subquery body is built by a builder of its own, and two clauses binding

@@ -1226,10 +1226,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     for (int i = 0; i < childCount; i++) {
       final ParseTree child = ctx.getChild(i);
       if (child instanceof Cypher25Parser.NodePatternContext) {
-        // Two node patterns written next to each other, (a) (b), are only valid around a parenthesized path: Neo4j refuses them, and
-        // taking the second one as one more node of the chain silently dropped it, with everything it carried (issue #14037)
-        if (i > 0 && ctx.getChild(i - 1) instanceof Cypher25Parser.NodePatternContext)
-          throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
+        // (a) (b): refused as in Neo4j, the second node used to be dropped silently (issue #14037)
+        ParserUtils.refuseJuxtaposedNodePattern(ctx, i);
         final NodePattern node = visitNodePattern((Cypher25Parser.NodePatternContext) child);
         // A node pattern written right after an unquantified parenthesized path is that path's last node (GQL
         // juxtaposition): the two are one node, not two consecutive ones

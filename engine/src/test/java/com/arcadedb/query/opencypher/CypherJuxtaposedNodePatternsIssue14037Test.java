@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CypherJuxtaposedNodePatternsIssue14037Test extends TestHelper {
   @Override
   protected void beginTest() {
-    run("CREATE (:JXA {a: 1}), (:JXB {b: 2})");
+    run("CREATE (:JXA {a: 1})-[:JXR]->(:JXB {b: 2})");
   }
 
   @Test
@@ -50,14 +50,22 @@ class CypherJuxtaposedNodePatternsIssue14037Test extends TestHelper {
 
   @Test
   void aParenthesizedPathInsideShortestPathIsRefusedNotDiscarded() {
-    for (final String statement : new String[] { "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c) (d))) AS c", "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c)-[:JXR]->(d))) AS c" })
-      assertThatThrownBy(() -> run(statement)).as(statement).hasMessageContaining("single relationship");
+    for (final String statement : new String[] { "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c) (d))) AS c",
+        "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c)-[:JXR]->(d))) AS c", "RETURN allShortestPaths((a:JXA)-[:JXR]->(b:JXB) ((c)-[:JXR]->(d))) AS c",
+        "RETURN shortestPath((a:JXA) ((c)-[:JXR]->(d)){1,2} (b:JXB)) AS c" })
+      assertThatThrownBy(() -> run(statement)).as(statement).hasMessageContaining("parenthesized or quantified path pattern");
+  }
+
+  @Test
+  void aShortestPathWithoutJuxtapositionStillRuns() {
+    assertThat(run("MATCH (a:JXA), (b:JXB) RETURN length(shortestPath((a)-[:JXR*]->(b))) AS c")).isEqualTo(1L);
+    assertThat(run("MATCH p = shortestPath((a:JXA)-[:JXR*]->(b:JXB)) RETURN length(p) AS c")).isEqualTo(1L);
   }
 
   @Test
   void commasAndQuantifiedPathPatternsStayValid() {
     assertThat(run("MATCH (a:JXA), (b:JXB) RETURN count(*) AS c")).isEqualTo(1L);
-    assertThat(run("MATCH (a:JXA) ((x)-[:JXR]->(y)){0,2} (b:JXB) RETURN count(*) AS c")).isNotNull();
+    assertThat(run("MATCH (a:JXA) ((x)-[:JXR]->(y)){0,2} (b:JXB) RETURN count(*) AS c")).isEqualTo(1L);
   }
 
   private Object run(final String statement) {
