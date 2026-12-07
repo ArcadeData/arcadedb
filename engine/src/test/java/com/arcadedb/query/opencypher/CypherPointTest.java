@@ -208,11 +208,10 @@ class CypherPointTest {
       assertThat(p.get("srid")).isEqualTo(9999);
     }
 
+    // A null z is a null value of the map: the point is null, as in Neo4j (issue #14064)
     @Test
-    void nullZIsTwoDimensional() {
-      final Map<?, ?> p = point("point({x: 1, y: 2, z: null, srid: 4326})");
-      assertThat(p.get("crs")).isEqualTo("wgs-84");
-      assertThat(p.containsKey("z")).isFalse();
+    void nullZIsANullPoint() {
+      assertThat(point("point({x: 1, y: 2, z: null, srid: 4326})")).isNull();
     }
 
     @Test
@@ -230,11 +229,11 @@ class CypherPointTest {
       assertThat(p.get("srid")).isEqualTo(4326);
     }
 
+    // A null crs or srid is a null value of the map: the point is null, as in Neo4j (issue #14064)
     @Test
-    void nullCrsIsAbsentAndNullSridIsRejected() {
-      assertThat(point("point({x: 1, y: 2, crs: null})").get("srid")).isEqualTo(7203);
-      assertThatThrownBy(() -> point("point({x: 1, y: 2, srid: null})")).isInstanceOf(CommandSemanticException.class)
-          .hasMessageContaining("srid");
+    void nullCrsOrNullSridIsANullPoint() {
+      assertThat(point("point({x: 1, y: 2, crs: null})")).isNull();
+      assertThat(point("point({x: 1, y: 2, srid: null})")).isNull();
     }
   }
 
@@ -861,14 +860,14 @@ class CypherPointTest {
     }
 
     // Regression: #12276
-    // z wins over height when a map holds both, and a null z suppresses the height, as the map always read
+    // z wins over height when a map holds both; a null z makes the whole point null, as in Neo4j (issue #14064)
     @Test
     void zWinsOverHeight() {
       assertThat(value("point({x: 1, y: 2, z: 3, height: 4, srid: 4979}).height")).isEqualTo(3.0);
       assertThat(value("point({longitude: 1, latitude: 2, z: 3, height: 4}).height")).isEqualTo(3.0);
       assertThat(value("point({longitude: 1, latitude: 2, z: 3, height: 4}).z")).isEqualTo(3.0);
       assertThat(value("point({longitude: 1, latitude: 2, height: 4}).z")).isEqualTo(4.0);
-      assertThat(value("point({longitude: 1, latitude: 2, z: null, height: 4}).crs")).isEqualTo("wgs-84");
+      assertThat(value("point({longitude: 1, latitude: 2, z: null, height: 4})")).isNull();
     }
 
     // Regression: #12276
@@ -1036,6 +1035,63 @@ class CypherPointTest {
       assertThat(value("point.withinBBox({x:1, y:1, z:null}, point({x:0,y:0,z:0}), point({x:2,y:2,z:2}))")).isNull();
       assertThat(value("point.withinBBox({x:1, y:1, z:'a'}, point({x:0,y:0,z:0}), point({x:2,y:2,z:2}))")).isNull();
       assertThat(value("point.withinBBox({x:1, y:1, z:null}, point({x:0,y:0}), point({x:2,y:2}))")).isEqualTo(true);
+    }
+  }
+
+  /**
+   * Issue #14064: {@code point()} of a map holding a null value under any key, an optional component or an unknown key, is
+   * null, as in Neo4j ("If any argument provided to point() is null, null will be returned"), and that is decided before any
+   * other validation of the map. A null optional component used to be dropped, and a null srid refused.
+   */
+  @Nested
+  class Issue14064PointNullComponent extends TestHelper {
+
+    private Object value(final String expression) {
+      try (final ResultSet rs = database.query("opencypher", "RETURN " + expression + " AS v")) {
+        return rs.next().getProperty("v");
+      }
+    }
+
+    // Regression: #14064
+    @Test
+    void aNullOptionalComponentIsANullPoint() {
+      assertThat(value("point({x: 1, y: 2, z: null})")).isNull();
+      assertThat(value("point({x: 1, y: 2, z: 3, crs: null})")).isNull();
+      assertThat(value("point({x: 1, y: 2, srid: null})")).isNull();
+      assertThat(value("point({x: 1, y: 2, height: null})")).isNull();
+      assertThat(value("point({longitude: 1, latitude: 2, height: null})")).isNull();
+      assertThat(value("point({longitude: 1, latitude: 2, z: null})")).isNull();
+      assertThat(value("point({longitude: 1, latitude: 2, crs: null})")).isNull();
+      assertThat(value("point({longitude: 1, latitude: 2, srid: null})")).isNull();
+    }
+
+    // Regression: #14064
+    @Test
+    void aNullUnderAnUnknownKeyIsANullPoint() {
+      assertThat(value("point({x: 1, y: 2, foo: null})")).isNull();
+      assertThat(value("point({longitude: 1, latitude: 2, foo: null})")).isNull();
+    }
+
+    // Regression: #14064
+    /** The null is decided before the map is validated: an invalid value, a missing coordinate, a duplicate field. */
+    @Test
+    void theNullIsDecidedBeforeAnyOtherCheck() {
+      assertThat(value("point({x: null, y: 'a'})")).isNull();
+      assertThat(value("point({x: 1, y: 2, srid: 'a', z: null})")).isNull();
+      assertThat(value("point({y: 2, z: null})")).isNull();
+      assertThat(value("point({foo: null})")).isNull();
+      assertThat(value("point({x: 1, X: null, y: 2})")).isNull();
+    }
+
+    // Regression: #14064
+    /** The controls: an unknown key with a value is still ignored, and a complete map still builds its point. */
+    @Test
+    void aMapWithoutNullStillBuildsItsPoint() {
+      assertThat(value("point({x: 1, y: 2, foo: 3}).crs")).isEqualTo("cartesian");
+      assertThat(value("point({x: 1, y: 2, z: 3}).z")).isEqualTo(3.0);
+      assertThat(value("point({longitude: 1, latitude: 2, height: 3}).crs")).isEqualTo("wgs-84-3d");
+      assertThatThrownBy(() -> value("point({x: 1, y: 2, srid: 'a'})")).isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("srid");
     }
   }
 
