@@ -22,16 +22,18 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Issues #13915 and #13923: the components of a temporal value are read case-insensitively in Neo4j ({@code date().YEAR} is the year); the accessors
- * switched on the exact lower-camel spelling and answered null for any other. The neo4j JDBC driver's EXTRACT translation writes
+ * Issue #13915: the components of a temporal value are read case-insensitively in Neo4j ({@code date().YEAR} is the year); the accessors
+ * switched on the exact lower-camel spelling, and since #13811 any other spelling was a type error. The neo4j JDBC driver's EXTRACT translation writes
  * {@code $d.SECOND}.
  */
 class CypherTemporalComponentNameCaseIssue13915Test extends TestHelper {
@@ -65,57 +67,23 @@ class CypherTemporalComponentNameCaseIssue13915Test extends TestHelper {
   @Test
   void anUpperCaseComponentOfAParameterIsRead() {
     try (final ResultSet rs = database.query("opencypher", "RETURN $now.SECOND AS s, $now.Hour AS h",
-        Map.of("now", java.time.LocalDateTime.of(2026, 11, 30, 4, 19, 16)))) {
+        Map.of("now", LocalDateTime.of(2026, 11, 30, 4, 19, 16)))) {
       final var row = rs.next();
       assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(16L);
       assertThat(row.<Number>getProperty("h").longValue()).isEqualTo(4L);
     }
   }
 
-  /** Issue #13923: the keys of the map that builds a temporal value are read the same way. */
   @Test
-  void everySpellingOfAConstructorKeyBuildsTheSameValue() {
-    final String[][] pairs = {
-        { "datetime({epochMillis: 1700000000000})", "datetime({epochmillis: 1700000000000})", "datetime({EPOCHMILLIS: 1700000000000})" },
-        { "datetime({year: 2020, month: 3, timezone: 'UTC'})", "datetime({year: 2020, MONTH: 3, Timezone: 'UTC'})" },
-        { "date({year: 2020, week: 3, dayOfWeek: 2})", "date({YEAR: 2020, WEEK: 3, DAYOFWEEK: 2})" },
-        { "localdatetime({year: 2020, month: 2, day: 3, hour: 3, minute: 4, second: 5, millisecond: 6})",
-            "localdatetime({Year: 2020, MONTH: 2, Day: 3, HOUR: 3, Minute: 4, SECOND: 5, MilliSecond: 6})" },
-        { "time({hour: 3, minute: 4, timezone: '+01:00'})", "time({Hour: 3, MINUTE: 4, TimeZone: '+01:00'})" },
-        { "localtime({hour: 3, minute: 4, second: 5, nanosecond: 7})", "localtime({HOUR: 3, Minute: 4, SECOND: 5, NANOSECOND: 7})" },
-        { "duration({days: 2, hours: 5})", "duration({DAYS: 2, Hours: 5})" },
-        { "duration({minutes: 90, seconds: 30, milliseconds: 5})", "duration({MINUTES: 90, SECONDS: 30, MILLISECONDS: 5})" },
-        { "datetime.truncate('day', datetime('2020-05-06T10:11:12Z'), {hour: 3, timezone: '+01:00'})",
-            "datetime.truncate('day', datetime('2020-05-06T10:11:12Z'), {HOUR: 3, Timezone: '+01:00'})" },
-        { "time.truncate('hour', time('10:11:12+02:00'), {minute: 5, timezone: '+01:00'})",
-            "time.truncate('hour', time('10:11:12+02:00'), {MINUTE: 5, TimeZone: '+01:00'})" },
-        { "date.truncate('month', date('2020-05-06'), {day: 9})", "date.truncate('month', date('2020-05-06'), {DAY: 9})" },
-        { "localdatetime.truncate('day', localdatetime('2020-05-06T10:11:12'), {hour: 3})",
-            "localdatetime.truncate('day', localdatetime('2020-05-06T10:11:12'), {Hour: 3})" } };
-    for (final String[] spellings : pairs) {
-      final Object expected = value(spellings[0]);
-      assertThat(expected).as(spellings[0]).isNotNull();
-      for (int i = 1; i < spellings.length; i++)
-        assertThat(value(spellings[i])).as(spellings[i]).isEqualTo(expected);
-    }
+  void anUpperCaseComponentIsReadByTheMapIndexForm() {
+    assertThat(value("date('2020-03-04')['YEAR']")).isEqualTo(2020L);
+    assertThat(value("duration('PT90M')['MinutesOfHour']")).isEqualTo(30L);
   }
 
   @Test
-  void anUnknownKeyIsStillRefusedWhateverItsCase() {
-    org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("date({YEAR: 2020, FOO: 3})")).hasMessageContaining("FOO");
-    org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("duration({DAYZ: 2})")).hasMessageContaining("DAYZ");
-  }
-
-  @Test
-  void aTimezoneOnlyMapIsReadWhateverTheCaseOfItsKey() {
-    for (final String function : new String[] { "date", "datetime", "localdatetime", "localtime", "time" })
-      assertThat(value(function + "({TIMEZONE: 'UTC'})")).as(function).isNotNull();
-  }
-
-  @Test
-  void twoSpellingsOfOneKeyAreRefused() {
-    org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("duration({seconds: 1, SECONDS: 2})")).hasMessageContaining("re-assign seconds");
-    org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("date({year: 2020, YEAR: 2021})")).hasMessageContaining("re-assign year");
+  void anUnknownComponentIsStillATypeErrorWhateverItsCase() {
+    for (final String name : new String[] { "name", "NAME", "Years", "FOO" })
+      assertThatThrownBy(() -> value("date('2020-03-04')." + name)).as(name).hasMessageContaining("No such field: " + name);
   }
 
   private Object value(final String expression) {
