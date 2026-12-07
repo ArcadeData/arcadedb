@@ -1497,7 +1497,8 @@ public class ServerControlPlane {
     final JSONObject json = new JSONObject(user.toString());
 
     final String name = json.getString("name");
-    final String userPassword = json.getString("password");
+    // A body without a password is refused by the validation below, like any other password a user cannot be created with
+    final String userPassword = json.getString("password", null);
 
     // The same validation both routes that create a user apply, so they cannot drift apart (issue #14075).
     validateNewUser(name, userPassword);
@@ -1533,6 +1534,11 @@ public class ServerControlPlane {
     final String nameProblem = UserNameCheck.storedNameProblem(name);
     if (nameProblem != null)
       throw new IllegalArgumentException("The user name " + nameProblem);
+
+    // Not left to the policy below, which is pluggable: a user is never created without a password, whatever the
+    // validator in force accepts.
+    if (password == null || password.isEmpty())
+      throw new IllegalArgumentException("User password is required");
 
     try {
       // The server's own credentials policy - the length of the name and of the password among it - is a pluggable validator,

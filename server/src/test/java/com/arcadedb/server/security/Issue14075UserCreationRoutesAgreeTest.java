@@ -78,12 +78,20 @@ class Issue14075UserCreationRoutesAgreeTest extends BaseGraphServerTest {
   }
 
   @Test
-  void aBodyWithoutNameOrPasswordIsAMalformedRequestOnTheRestRoute() throws Exception {
+  void aBodyWithoutNameOrPasswordIsAMalformedRequestOnBothRoutes() throws Exception {
     final Answer noName = post("/api/v1/server/users", new JSONObject().put("password", PASSWORD));
     assertThat(noName.status()).as(noName.body()).isEqualTo(400);
+    assertThat(new JSONObject(noName.body()).getString("error")).isEqualTo("User name is required");
 
     final Answer noPassword = post("/api/v1/server/users", new JSONObject().put("name", "issue14075ok"));
     assertThat(noPassword.status()).as(noPassword.body()).isEqualTo(400);
+    assertThat(new JSONObject(noPassword.body()).getString("error")).isEqualTo("User password is required");
+
+    for (final JSONObject body : new JSONObject[] { new JSONObject().put("password", PASSWORD),
+        new JSONObject().put("name", "issue14075ok"), new JSONObject().put("name", "issue14075ok").put("password", "") }) {
+      final Answer command = post("/api/v1/server", new JSONObject().put("command", "create user " + body));
+      assertThat(command.status()).as("%s -> %s", body, command.body()).isEqualTo(400);
+    }
     assertThat(getServer(0).getSecurity().existsUser("issue14075ok")).isFalse();
   }
 
