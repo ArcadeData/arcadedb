@@ -23,6 +23,7 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TrackableBinary;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFile;
@@ -123,6 +124,14 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
    * count that drifted could make one start early or late, never lose an entry.
    */
   private volatile long entryCount = -1;
+
+  /**
+   * The page count a failed compaction round was rolled back from ({@link #rollbackPageCountTo}), 0 when none was. The pages
+   * below it and from the rolled-back count on are in the file at the version that round wrote, and the next round writes them
+   * again: a new image of one of them takes that version over, or the write is refused as a concurrent modification, and so
+   * is every later round (issue #14462). Only the compaction of the owning index writes it.
+   */
+  private volatile int rolledBackPagesHorizon = 0;
 
   /**
    * Scratch buffer for the bloom key hash, one per THREAD and shared by every index - deliberately static.
@@ -407,7 +416,17 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     // NEW FILE, CREATE HEADER PAGE
     final int txPageCounter = getTotalPages();
 
-    final MutablePage currentPage = new MutablePage(new PageId(database, getFileId(), txPageCounter), pageSize);
+    final PageId pageId = new PageId(database, getFileId(), txPageCounter);
+    final MutablePage currentPage;
+    if (txPageCounter < rolledBackPagesHorizon)
+      // a page a rolled-back round wrote: written again over the version that round left, or it is refused (issue #14462)
+      try {
+        currentPage = new MutablePage(pageId, pageSize, database.getPageManager().getMostRecentVersionOfPage(pageId, pageSize));
+      } catch (final IOException e) {
+        throw new IndexException("Error on reusing page " + pageId + " of compacted index '" + getName() + "'", e);
+      }
+    else
+      currentPage = new MutablePage(pageId, pageSize);
 
     int pos = 0;
     pos += currentPage.writeInt(pos, currentPage.getMaxContentSize());
@@ -651,6 +670,9 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   }
 
   protected void searchInCompactedIndex(final Object[] convertedKeys, final KeyLookupSink sink) throws IOException {
+    // ONE LOOKUP OF THE TRANSACTION OF THE THREAD, NOT ONE PER PAGE
+    final TransactionContext transaction = database.getTransaction();
+
     // JUMP TO ROOT PAGES BEFORE LOADING THE PAGE WITH THE KEY/VALUES
     final BasePage mainPage = getHeaderPage();
     final int mainPageCount = getCompactedPageNumberOfSeries(mainPage);
@@ -712,7 +734,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     }
 
     for (int pageNumber = effectivePageCount - 1; pageNumber > 0; ) {
-      final BasePage lastPage = database.getTransaction().getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNumber), pageSize);
+      final BasePage lastPage = transaction.getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNumber), pageSize);
 
       final int rootPageCount = getCompactedPageNumberOfSeries(lastPage);
 
@@ -737,7 +759,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       }
 
       final PageId pageId = new PageId(database, file.getFileId(), pageNumber);
-      final BasePage rootPage = database.getTransaction().getPageForAbsoluteReads(pageId, pageSize);
+      final BasePage rootPage = transaction.getPageForAbsoluteReads(pageId, pageSize);
 
       if (pageId.getPageNumber() > 0) {
         final int rootPageId = getCompactedPageNumberOfSeries(rootPage);
@@ -783,7 +805,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
             if (pageNum < 1)
               continue;
 
-            final BasePage currentPage = database.getTransaction()
+            final BasePage currentPage = transaction
                 .getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNum), pageSize);
             final Binary currentPageBuffer = new Binary(currentPage.slice());
             final int count = getCount(currentPage);
@@ -793,7 +815,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
           }
         } else {
           final int pageNum = rootPage.getPageId().getPageNumber() + 1 + pageInSeries;
-          final BasePage currentPage = database.getTransaction().getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNum), pageSize);
+          final BasePage currentPage = transaction.getPageForAbsoluteReads(new PageId(database, file.getFileId(), pageNum), pageSize);
           final Binary currentPageBuffer = new Binary(currentPage.slice());
           final int count = getCount(currentPage);
 
@@ -806,7 +828,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
         // is reachable only through the immediately preceding leaf. The result set removes any overlap.
         if (firstMatchingRootEntry > 0) {
           final int precedingPageNum = rootPage.getPageId().getPageNumber() + firstMatchingRootEntry;
-          final BasePage precedingPage = database.getTransaction()
+          final BasePage precedingPage = transaction
               .getPageForAbsoluteReads(new PageId(database, file.getFileId(), precedingPageNum), pageSize);
           final Binary precedingPageBuffer = new Binary(precedingPage.slice());
           final int precedingCount = getCount(precedingPage);
@@ -1211,13 +1233,29 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
    * successful round no longer publishes them (they are overwritten by that round's own pages instead).
    */
   void rollbackPageCountTo(final int pages) {
+    rolledBackPagesHorizon = Math.max(rolledBackPagesHorizon, pageCount.get());
     pageCount.set(pages);
   }
 
   protected MutablePage setCompactedTotalPages() throws IOException {
+    return setCompactedTotalPages(getTotalPages());
+  }
+
+  /**
+   * The header page naming {@code totalPages} as the published pages. Besides the swap that publishes a round, used to put back
+   * what the header named before a swap that could not be made durable (issue #14462), so the pages of that round stay
+   * unpublished and are overwritten by the next one (#4946).
+   */
+  protected MutablePage setCompactedTotalPages(final int totalPages) throws IOException {
     final MutablePage mainPage = database.getPageManager()
         .getMutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, true);
-    mainPage.writeInt(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE, getTotalPages());
+    mainPage.writeInt(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE, totalPages);
     return mainPage;
+  }
+
+  /** The pages the header page publishes now, read before a swap rewrites it so a failed swap can put it back (issue #14462). */
+  protected int getPublishedTotalPages() throws IOException {
+    return getCompactedPageNumberOfSeries(
+        database.getPageManager().getImmutablePage(new PageId(database, file.getFileId(), 0), pageSize, false, true));
   }
 }

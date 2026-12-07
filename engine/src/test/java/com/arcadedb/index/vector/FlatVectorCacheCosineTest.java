@@ -229,8 +229,10 @@ class FlatVectorCacheCosineTest {
     final FlatVectorCache.Query query = FlatVectorCache.Query.of(queryVector);
     for (final VectorSimilarityFunction function : new VectorSimilarityFunction[] { VectorSimilarityFunction.EUCLIDEAN,
         VectorSimilarityFunction.DOT_PRODUCT }) {
-      assertSameScore(cache.similarity(3, query, function), function.compare(queryVector, stored), function.name());
-      assertSameScore(FlatVectorCache.similarity(function, query, stored, 0, dimensions), function.compare(queryVector, stored), function.name());
+      // The engine's formulas, EUCLIDEAN included (1 / d^2, issue #14155), as jvector's kernels compute them
+      final float expected = FlatVectorCache.similarity(function, queryVector, stored);
+      assertSameScore(cache.similarity(3, query, function), expected, function.name());
+      assertSameScore(FlatVectorCache.similarity(function, query, stored, 0, dimensions), expected, function.name());
     }
   }
 

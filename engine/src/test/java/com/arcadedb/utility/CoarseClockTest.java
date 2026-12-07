@@ -49,6 +49,7 @@ class CoarseClockTest {
 
   @Test
   void aTickerThreadThatIsInterruptedKeepsTicking() {
+    CoarseClock.currentTimeMillis(); // starts the ticker when this test runs before any other reader of the clock
     final Thread ticker = Thread.getAllStackTraces().keySet().stream().filter(t -> TICKER.equals(t.getName())).findFirst()
         .orElseThrow(() -> new AssertionError("the ticker thread of the coarse clock is not running"));
 
@@ -60,5 +61,34 @@ class CoarseClockTest {
       assertThat(CoarseClock.currentTimeMillis()).as("the clock must keep advancing after the ticker was interrupted")
           .isGreaterThan(afterInterrupt);
     });
+  }
+
+  /**
+   * In a native image the interrupt comes from the isolate tear-down (graal_tear_down_isolate and
+   * graal_detach_all_threads_and_tear_down_isolate), which interrupts every Java thread, daemons included, and waits for each to
+   * exit: a ticker that consumed it would hang the tear-down, and the process calling it, forever.
+   */
+  @Test
+  void aNativeImageTickerExitsOnInterrupt() throws InterruptedException {
+    final Thread ticker = new Thread(CoarseClock.ticker(true), "CoarseClockTest-native-ticker");
+    ticker.setDaemon(true);
+    ticker.start();
+
+    ticker.interrupt();
+    ticker.join(Duration.ofSeconds(30));
+
+    assertThat(ticker.isAlive()).as("the isolate tear-down waits for the ticker: it must exit on the interrupt").isFalse();
+  }
+
+  @Test
+  void aJvmTickerKeepsTickingOnInterrupt() throws InterruptedException {
+    final Thread ticker = new Thread(CoarseClock.ticker(false), "CoarseClockTest-jvm-ticker");
+    ticker.setDaemon(true);
+    ticker.start();
+
+    ticker.interrupt();
+    ticker.join(Duration.ofMillis(CoarseClock.RESOLUTION_MS * 20));
+
+    assertThat(ticker.isAlive()).as("on the JVM nothing owns the ticker: an interrupt must not kill it").isTrue();
   }
 }

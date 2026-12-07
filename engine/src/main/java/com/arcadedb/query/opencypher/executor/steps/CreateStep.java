@@ -22,8 +22,11 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredExistenceChecks;
+import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
@@ -36,12 +39,14 @@ import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.schema.DocumentType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -70,6 +75,9 @@ public class CreateStep extends AbstractExecutionStep {
   // The items of the SET clause that follows this CREATE and that this step writes with the node they name, by node
   // variable (issue #8735); null when no SET was absorbed
   private       Map<String, List<SetClause.SetItem>> absorbedSetItems;
+  // The statement's record of the nodes and relationships it created whose type has a READONLY property (issue #14551), resolved on
+  // the first creation
+  private       CreatedReadonlyRecords               createdRecords;
 
   // Detailed profiling metrics
   private long vertexCreationTime = 0;
@@ -116,7 +124,8 @@ public class CreateStep extends AbstractExecutionStep {
           created.add(pattern.getRelationship(i).getVariable());
     }
 
-    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created))
+    // A label is not folded into a CREATE, whose own pattern can name it: MERGE only (issue #13481)
+    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, false))
       return false;
 
     final Map<String, List<SetClause.SetItem>> byVariable = new HashMap<>();
@@ -339,6 +348,12 @@ public class CreateStep extends AbstractExecutionStep {
     return createdResults;
   }
 
+  private CreatedReadonlyRecords createdRecords() {
+    if (createdRecords == null)
+      createdRecords = CreatedReadonlyRecords.of(context);
+    return createdRecords;
+  }
+
   /**
    * Creates a complete path (vertices and edges).
    * <p>
@@ -461,15 +476,18 @@ public class CreateStep extends AbstractExecutionStep {
     }
 
     final int patternProperties = vertex.getPropertyNames().size();
-    int assignedBySet = 0;
-    if (absorbedSetItems != null && nodePattern.getVariable() != null) {
-      final List<SetClause.SetItem> folded = absorbedSetItems.get(nodePattern.getVariable());
-      if (folded != null)
-        assignedBySet = NewNodeSetFolding.apply(folded, vertex, currentResult, evaluator, context);
-    }
+    final List<SetClause.SetItem> folded =
+        absorbedSetItems != null && nodePattern.getVariable() != null ? absorbedSetItems.get(nodePattern.getVariable()) : null;
 
     final long startSave = context.isProfiling() ? System.nanoTime() : 0;
-    vertex.save();
+    final int assignedBySet;
+    if (folded != null)
+      assignedBySet = NewNodeSetFolding.applyAndSave(folded, vertex, currentResult, evaluator, context);
+    else {
+      assignedBySet = 0;
+      vertex.save();
+    }
+    createdRecords().register(vertex);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incNodesCreated();
@@ -511,9 +529,11 @@ public class CreateStep extends AbstractExecutionStep {
     final Object[] edgeProperties;
     if (relPattern.hasProperties()) {
       if (relPattern.getPropertiesParameterName() != null)
-        edgeProperties = buildPropertiesFromParameter(relPattern.getPropertiesParameterName());
+        edgeProperties = buildPropertiesFromParameter(context.getDatabase().getSchema().getType(type),
+            relPattern.getPropertiesParameterName());
       else
-        edgeProperties = buildEdgeProperties(relPattern.getProperties(), currentResult);
+        edgeProperties = buildEdgeProperties(context.getDatabase().getSchema().getType(type), relPattern.getProperties(),
+            currentResult);
     } else
       edgeProperties = null;
     if (context.isProfiling())
@@ -523,6 +543,7 @@ public class CreateStep extends AbstractExecutionStep {
     final MutableEdge edge = edgeProperties != null
         ? fromVertex.newEdge(type, toVertex, edgeProperties)
         : fromVertex.newEdge(type, toVertex);
+    createdRecords().register(edge);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incRelationshipsCreated();
@@ -571,9 +592,12 @@ public class CreateStep extends AbstractExecutionStep {
           value = expr.evaluate(currentResult, context);
       }
 
-      // In Cypher, null property values are not stored
+      // In Cypher, null property values are not stored, so a null for a NOTNULL property is refused here: the validator
+      // would never see it (issue #13227)
       if (value != null)
         document.set(key, convertTemporalForStorage(value, key, rawValue));
+      else
+        DocumentValidator.requireNullAllowed(document.getType(), key, null);
     }
   }
 
@@ -581,16 +605,33 @@ public class CreateStep extends AbstractExecutionStep {
    * Sets properties on a document from a parameter that resolves to a map at runtime.
    * Used for bare parameter properties syntax (e.g., CREATE (n:User $props)).
    */
-  @SuppressWarnings("unchecked")
   private void setPropertiesFromParameter(final MutableDocument document, final String parameterName) {
-    final Object paramValue = context.getInputParameters().get(parameterName);
-    if (paramValue instanceof Map) {
-      for (final Map.Entry<String, Object> entry : ((Map<String, Object>) paramValue).entrySet()) {
-        final Object value = entry.getValue();
-        if (value != null)
-          document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
-      }
+    for (final Map.Entry<String, Object> entry : propertiesParameter(parameterName, "node").entrySet()) {
+      final Object value = entry.getValue();
+      if (value != null)
+        document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
+      else
+        DocumentValidator.requireNullAllowed(document.getType(), entry.getKey(), null);
     }
+  }
+
+  /**
+   * The map a bare parameter property pattern ({@code CREATE (n $p)}, {@code CREATE ()-[:R $p]->()}) takes its properties
+   * from. A value that is not a map, null included, is refused as Neo4j refuses it, before the element is created, instead of
+   * creating it without properties (issue #13288). A parameter the caller did not bind at all is refused earlier.
+   *
+   * @param element "node" or "relationship", for the message
+   */
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> propertiesParameter(final String parameterName, final String element) {
+    final Object paramValue = context.getInputParameters().get(parameterName);
+    if (paramValue instanceof Map)
+      return (Map<String, Object>) paramValue;
+    if (paramValue == null)
+      throw new TypeMismatchException(
+          "Parameter '" + parameterName + "' provided for " + element + " creation is not a Map, instead got NO_VALUE");
+    throw new TypeMismatchException(
+        "Type mismatch for parameter '" + parameterName + "': expected Map but was " + CypherFunctionHelper.cypherTypeName(paramValue));
   }
 
   /**
@@ -614,7 +655,8 @@ public class CreateStep extends AbstractExecutionStep {
    * - ParameterReference objects (to be resolved from context parameters)
    * - Expression objects (to be evaluated in the context of the current result)
    */
-  private Object[] buildEdgeProperties(final Map<String, Object> properties, final Result currentResult) {
+  private Object[] buildEdgeProperties(final DocumentType edgeType, final Map<String, Object> properties,
+      final Result currentResult) {
     final List<Object> keyValues = new ArrayList<>(properties.size() * 2);
     for (final Map.Entry<String, Object> entry : properties.entrySet()) {
       // Intern property names to reduce string allocations in bulk operations
@@ -641,11 +683,12 @@ public class CreateStep extends AbstractExecutionStep {
           value = expr.evaluate(currentResult, context);
       }
 
-      // In Cypher, null property values are not stored
+      // In Cypher, null property values are not stored, and one for a NOTNULL property is refused (issue #13227)
       if (value != null) {
         keyValues.add(key);
         keyValues.add(convertTemporalForStorage(value, key, rawValue));
-      }
+      } else
+        DocumentValidator.requireNullAllowed(edgeType, key, null);
     }
     return keyValues.toArray();
   }
@@ -654,19 +697,16 @@ public class CreateStep extends AbstractExecutionStep {
    * Builds an alternating key/value array of properties from a parameter that resolves to a map at
    * runtime. Used for bare parameter properties syntax (e.g., CREATE (a)-[:REL $props]->(b)).
    */
-  @SuppressWarnings("unchecked")
-  private Object[] buildPropertiesFromParameter(final String parameterName) {
-    final Object paramValue = context.getInputParameters().get(parameterName);
-    if (!(paramValue instanceof Map))
-      return null;
-    final Map<String, Object> map = (Map<String, Object>) paramValue;
+  private Object[] buildPropertiesFromParameter(final DocumentType edgeType, final String parameterName) {
+    final Map<String, Object> map = propertiesParameter(parameterName, "relationship");
     final List<Object> keyValues = new ArrayList<>(map.size() * 2);
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
       final Object value = entry.getValue();
       if (value != null) {
         keyValues.add(entry.getKey());
         keyValues.add(convertTemporalForStorage(value, entry.getKey(), parameterName));
-      }
+      } else
+        DocumentValidator.requireNullAllowed(edgeType, entry.getKey(), null);
     }
     return keyValues.toArray();
   }

@@ -20,7 +20,6 @@ package com.arcadedb.bolt;
 
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
-import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -61,7 +60,16 @@ final class BoltQueryStream {
   /** Rows of a system query (SHOW DATABASES, CALL dbms.components(), ...) answered without the engine. */
   List<List<Object>> syntheticResults;
 
+  /**
+   * The columns of {@link #syntheticResults} that a {@code WHERE} with no {@code YIELD} answers: the ones the bare command does, a
+   * subset of {@link #fields} when the command has more columns than those (issue #13924). Null when {@link #fields} are all of them.
+   */
+  List<String> syntheticDefaultFields;
+
+  /** The statement writes, or could not be analyzed (which counts as a write): what the summary's query type is read from. */
   boolean writeOperation;
+  /** An index or constraint statement, reported with the query type {@code s} (issue #11972). */
+  boolean schemaOperation;
 
   long queryStartTime;  // System.nanoTime() when execution started, for the t_first/t_last metadata
   long firstRecordTime; // System.nanoTime() when the first row became available, 0 if there was none
@@ -70,8 +78,11 @@ final class BoltQueryStream {
   Map<String, Object> planMetadata;
   String              planMetadataKey;
 
-  /** The query admission slot this stream holds (issue #9518), given back by {@link #close}. Null for a synthetic stream. */
-  QueryAdmissionGate.Ticket admission;
+  /**
+   * True when RUN ran the statement to its end and holds every row it answers, as it does for a write. PULL and DISCARD then
+   * only hand those rows out, and do it without a query admission slot (issue #9518).
+   */
+  boolean materialized;
 
   /**
    * The registry entry of the statement (issue #9689): listed by {@code list queries} / {@code SHOW TRANSACTIONS} and
@@ -95,33 +106,35 @@ final class BoltQueryStream {
   }
 
   /**
-   * Releases the engine resources behind this stream. Never throws: it runs on the teardown paths (PULL
-   * completion, DISCARD, RESET, ROLLBACK, LOGOFF, connection close) where a failure to close one stream must
-   * not stop the others from being released.
+   * Releases the engine resources behind this stream. Never throws for a failure to close the result set: it runs on the
+   * teardown paths (PULL completion, DISCARD, RESET, ROLLBACK, LOGOFF, connection close) where a failure to close one stream
+   * must not stop the others from being released. The entry of the statement goes whatever the result set did when it was
+   * closed, an {@link Error} included, and closing a stream twice is harmless.
    */
   void close(final Object requester, final String phase) {
-    if (resultSet != null) {
-      try {
-        resultSet.close();
-      } catch (final Exception e) {
-        LogManager.instance().log(requester, Level.WARNING, "Failed to close ResultSet during " + phase, e);
-      }
-      resultSet = null;
-    }
+    final ResultSet toClose = resultSet;
+    final RunningQuery entry = runningQuery;
+    resultSet = null;
     fields = null;
     firstResult = null;
     syntheticResults = null;
+    syntheticDefaultFields = null;
     planMetadata = null;
     planMetadataKey = null;
-    if (admission != null) {
-      // AFTER THE RESULT SET: THE NEXT QUERY STARTS ONCE THIS ONE HAS GIVEN BACK THE HEAP ITS BUFFERS RESERVED
-      admission.close();
-      admission = null;
-    }
-    if (runningQuery != null) {
+    runningQuery = null;
+
+    try {
+      if (toClose != null) {
+        try {
+          toClose.close();
+        } catch (final Exception e) {
+          LogManager.instance().log(requester, Level.WARNING, "Failed to close ResultSet during " + phase, e);
+        }
+      }
+    } finally {
       // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER (issue #9689)
-      runningQuery.close();
-      runningQuery = null;
+      if (entry != null)
+        entry.close();
     }
   }
 

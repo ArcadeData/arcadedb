@@ -80,7 +80,7 @@ final class FlatVectorCache {
    * capacity floor provides for (8,192 slots of 1536 dimensions would be 50 MB).
    */
   static final int MAX_CHUNK_FLOATS = 1 << 20;
-  /** Largest capacity, in vectors: a slot is two longs of {@link #slots}, whose length must fit an int. */
+  /** Largest capacity, in vectors: a slot is up to two longs of {@link #slots}, whose length must fit an int. */
   static final int MAX_CAPACITY     = 1 << 29;
 
   private static final VarHandle         STAMPS = MethodHandles.arrayElementVarHandle(long[].class);
@@ -94,12 +94,21 @@ final class FlatVectorCache {
    * (the native one), none of which the kernels can read.
    */
   private static final boolean            SIMD_COSINE = simdCosine();
+  /**
+   * Longs of {@link #slots} per slot, as a shift: two (the stamp and the squared norm) when {@link #SIMD_COSINE}, else one, so a
+   * cache that keeps no norm does not pay for it.
+   */
+  private static final int                SLOT_SHIFT  = SIMD_COSINE ? 1 : 0;
 
   private static boolean simdCosine() {
     if (!VectorApiSupport.isVectorApiCompiled() || !(VTS.createFloatVector(1) instanceof ArrayVectorFloat))
       return false;
     try {
-      return SimdCosineKernels.selfTest();
+      if (SimdCosineKernels.selfTest())
+        return true;
+      LogManager.instance().log(FlatVectorCache.class, Level.WARNING,
+          "Cosine search kernels disabled, scoring through jvector's own: their self test returned other sums than a plain loop");
+      return false;
     } catch (final LinkageError | RuntimeException e) {
       LogManager.instance().log(FlatVectorCache.class, Level.INFO,
           "Cosine search kernels disabled, scoring through jvector's own (reason: %s). Add '--add-modules jdk.incubator.vector' to the JVM flags", e.toString());
@@ -118,10 +127,10 @@ final class FlatVectorCache {
 
   private final int                                 dimensions;
   private final int                                 capacity;
-  // Two longs per slot, at 2 * slot and 2 * slot + 1, so a lookup that reads the stamp finds the norm in the same cache line.
-  // The first is the stamp, version << 32 | id; version even: the slot is stable, odd: a writer owns it. The second is the
-  // squared norm of the slot's vector as the bits of a float, kept only when SIMD_COSINE: written by the writer that owns the
-  // slot, before it publishes the stamp, and read between two reads of the stamp, like the components
+  // One long per slot, or two when SIMD_COSINE (SLOT_SHIFT), at 2 * slot and 2 * slot + 1, so a lookup that reads the stamp
+  // finds the norm in the same cache line. The first is the stamp, version << 32 | id; version even: the slot is stable, odd: a
+  // writer owns it. The second is the squared norm of the slot's vector as the bits of a float: written by the writer that owns
+  // the slot, before it publishes the stamp, and read between two reads of the stamp, like the components
   private final long[]                              slots;
   private final int                                 chunkShift;
   private final int                                 chunkMask;
@@ -142,9 +151,9 @@ final class FlatVectorCache {
       throw new IllegalArgumentException("dimensions must be positive, got " + dimensions);
     this.dimensions = dimensions;
     this.capacity = Math.min(MAX_CAPACITY, Math.max(1, requestedCapacity));
-    this.slots = new long[2 * capacity];
+    this.slots = new long[capacity << SLOT_SHIFT];
     for (int slot = 0; slot < capacity; slot++)
-      slots[slot << 1] = EMPTY;
+      slots[slot << SLOT_SHIFT] = EMPTY;
 
     // Slots per chunk: the largest power of two whose components fit a chunk, never more than the capacity needs. One slot
     // when a single vector is wider than a chunk: its chunk is then exactly one vector. The last chunk is cut to the slots
@@ -156,9 +165,14 @@ final class FlatVectorCache {
     this.chunks = new AtomicReferenceArray<>((capacity + slotsPerChunk - 1) / slotsPerChunk);
   }
 
-  /** @return the heap one cached vector costs: its components, its stamp and its squared norm. */
+  /** @return the heap one cached vector costs: its components, its stamp and, when the cache keeps it, its squared norm. */
   static long bytesPerVector(final int dimensions) {
-    return (long) dimensions * Float.BYTES + 2L * Long.BYTES;
+    return (long) dimensions * Float.BYTES + ((long) Long.BYTES << SLOT_SHIFT);
+  }
+
+  /** @return true when a cosine is scored from the squared norms the cache keeps, by {@link SimdCosineKernels}. */
+  static boolean isSimdCosine() {
+    return SIMD_COSINE;
   }
 
   int capacity() {
@@ -176,7 +190,7 @@ final class FlatVectorCache {
   float similarity(final int vectorId, final Query query, final VectorSimilarityFunction function) {
     if (vectorId >= 0) {
       final int slot = slotOf(vectorId);
-      final int at = slot << 1;
+      final int at = slot << SLOT_SHIFT;
       final long stamp = (long) STAMPS.getAcquire(slots, at);
       if ((int) stamp == vectorId && (stamp & (1L << 32)) == 0) {
         // Plain read: the writer that published this stamp took the chunk from the array before its release, and the
@@ -213,19 +227,19 @@ final class FlatVectorCache {
 
   /**
    * @return a copy of the cached vector of {@code vectorId}, or {@code null} when it is not resident. For the callers that
-   * need the vector itself rather than a score; a search scores through {@link #similarity(int, VectorFloat, VectorSimilarityFunction)}.
+   * need the vector itself rather than a score; a search scores through {@link #similarity(int, Query, VectorSimilarityFunction)}.
    */
   VectorFloat<?> get(final int vectorId) {
     if (vectorId >= 0) {
       final int slot = slotOf(vectorId);
-      final long stamp = (long) STAMPS.getAcquire(slots, slot << 1);
+      final long stamp = (long) STAMPS.getAcquire(slots, slot << SLOT_SHIFT);
       if ((int) stamp == vectorId && (stamp & (1L << 32)) == 0) {
         final VectorFloat<?> chunk = chunks.getPlain(slot >>> chunkShift);
         if (chunk != null) {
           final VectorFloat<?> copy = VTS.createFloatVector(dimensions);
           copy.copyFrom(chunk, (slot & chunkMask) * dimensions, 0, dimensions);
           VarHandle.acquireFence();
-          if ((long) STAMPS.getOpaque(slots, slot << 1) == stamp) {
+          if ((long) STAMPS.getOpaque(slots, slot << SLOT_SHIFT) == stamp) {
             count(HITS);
             return copy;
           }
@@ -246,7 +260,7 @@ final class FlatVectorCache {
     if (vectorId < 0 || vector == null || vector.length() != dimensions)
       return;
     final int slot = slotOf(vectorId);
-    final int at = slot << 1;
+    final int at = slot << SLOT_SHIFT;
     final long stamp = (long) STAMPS.getVolatile(slots, at);
     final long version = stamp >>> 32;
     if ((version & 1) != 0 || (int) stamp == vectorId)
@@ -272,7 +286,7 @@ final class FlatVectorCache {
   void remove(final int vectorId) {
     if (vectorId < 0)
       return;
-    final int at = slotOf(vectorId) << 1;
+    final int at = slotOf(vectorId) << SLOT_SHIFT;
     while (true) {
       final long stamp = (long) STAMPS.getVolatile(slots, at);
       final long version = stamp >>> 32;
@@ -299,7 +313,7 @@ final class FlatVectorCache {
    */
   void clear() {
     for (int slot = 0; slot < capacity; slot++) {
-      final int at = slot << 1;
+      final int at = slot << SLOT_SHIFT;
       while (true) {
         final long stamp = (long) STAMPS.getVolatile(slots, at);
         final long version = stamp >>> 32;
@@ -317,7 +331,7 @@ final class FlatVectorCache {
   int size() {
     int count = 0;
     for (int slot = 0; slot < capacity; slot++)
-      if ((int) (long) STAMPS.getOpaque(slots, slot << 1) != -1)
+      if ((int) (long) STAMPS.getOpaque(slots, slot << SLOT_SHIFT) != -1)
         ++count;
     return count;
   }
@@ -356,6 +370,15 @@ final class FlatVectorCache {
    * kernels, called on the provider's {@link VectorUtilSupport} directly. The {@code VectorUtil} facade would add an assertion
    * that the result is finite, which a score taken over a slot a writer is rewriting may not be - and that score is thrown
    * away by the stamp check anyway.
+   * <p>
+   * EUCLIDEAN is the exception to "the formulas of {@code compare}": jvector scores it {@code 1 / (1 + d^2)}, and a float
+   * cannot hold {@code 1 + x} for {@code x} below about 6e-8, so every pair closer than about 3e-4 scored exactly
+   * {@code 1.0f} and the graph walk, the build and the delta scan could not tell them apart (issue #14155). The engine
+   * scores EUCLIDEAN as the reciprocal squared distance {@code 1 / d^2} instead: larger is still closer, every real
+   * score stays positive (which is what jvector's {@code 0.0f} search threshold and the unreadable-node score rely on),
+   * and a float holds {@code 1 / d^2} to about seven significant digits, so distinct vectors stay distinguishable down
+   * to squared distances of about 3e-39. Identical vectors score {@code +Infinity} and a squared distance that overflows
+   * the float scores {@code 0.0f}, which {@code LSMVectorIndex.scoreToDistance} reads back as {@code Float.MAX_VALUE}.
    */
   static float similarity(final VectorSimilarityFunction function, final Query query, final VectorFloat<?> data,
       final int offset, final int dimensions) {
@@ -374,7 +397,7 @@ final class FlatVectorCache {
   private static float jvectorSimilarity(final VectorSimilarityFunction function, final VectorFloat<?> query,
       final VectorFloat<?> data, final int offset, final int dimensions) {
     return switch (function) {
-      case EUCLIDEAN -> 1 / (1 + UTIL.squareDistance(query, 0, data, offset, dimensions));
+      case EUCLIDEAN -> 1 / UTIL.squareDistance(query, 0, data, offset, dimensions);
       case DOT_PRODUCT -> (1 + UTIL.dotProduct(query, 0, data, offset, dimensions)) / 2;
       case COSINE -> (1 + UTIL.cosine(query, 0, data, offset, dimensions)) / 2;
     };
@@ -414,6 +437,39 @@ final class FlatVectorCache {
       }
       return new Query(vector, null, Float.NaN);
     }
+  }
+
+  /**
+   * The similarity {@code function} gives {@code query} and {@code vector}: the same number as
+   * {@link #similarity(VectorSimilarityFunction, Query, VectorFloat, int, int)} over the whole vector, for a search that
+   * holds a vector just read from its page rather than a slice of flat storage.
+   */
+  static float similarity(final VectorSimilarityFunction function, final Query query, final VectorFloat<?> vector) {
+    return similarity(function, query, vector, 0, vector.length());
+  }
+
+  /**
+   * The similarity {@code function} gives {@code query} and {@code vector} by jvector's kernels, with the engine's EUCLIDEAN
+   * formula, for the callers that hold both vectors and score them once, outside a search.
+   */
+  static float similarity(final VectorSimilarityFunction function, final VectorFloat<?> query, final VectorFloat<?> vector) {
+    return jvectorSimilarity(function, query, vector, 0, vector.length());
+  }
+
+  /**
+   * The distance {@code LSMVectorIndex.scoreToDistance} makes of {@link #similarity(VectorSimilarityFunction, VectorFloat,
+   * VectorFloat)}, for the callers that report the distance of a stored vector they hold. EUCLIDEAN is the squared distance
+   * itself rather than the reciprocal of its reciprocal, which in float does not always give the squared distance back
+   * (issue #14155).
+   */
+  static float distance(final VectorSimilarityFunction function, final VectorFloat<?> query, final VectorFloat<?> vector) {
+    if (function == VectorSimilarityFunction.EUCLIDEAN) {
+      // A squared distance that overflows the float reads back as Float.MAX_VALUE, as a non-positive score does in
+      // scoreToDistance, so the exact path and the score path agree on the same pair.
+      final float distance = UTIL.squareDistance(query, 0, vector, 0, vector.length());
+      return Float.isInfinite(distance) ? Float.MAX_VALUE : distance;
+    }
+    return LSMVectorIndex.scoreToDistance(function, similarity(function, query, vector));
   }
 
   /**

@@ -19,8 +19,16 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.database.BasicDatabase;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandParameterMissingException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
+import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.parser.ParserUtils;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.antlr.v4.runtime.CharStreams;
@@ -50,6 +58,11 @@ import java.util.StringJoiner;
  * and the whole of {@code WHERE}, {@code ORDER BY}, {@code SKIP}, {@code LIMIT}, {@code RETURN}, every operator,
  * function and parameter binding comes from the engine and cannot drift from what the same expression means
  * anywhere else in a query.
+ * <p>
+ * The tail of a {@code SHOW} or {@code TERMINATE} command is the clause the grammar defines and nothing else: it is checked
+ * against {@code showCommandYield} before the query is rewritten. A command that starts with {@code CALL} may be followed by
+ * the clauses of any query. The rows the rewritten query produces are held as the table this class answers, and count against
+ * the element cap and the heap budget of the queries.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -57,9 +70,18 @@ public final class ShowCommandTail {
   /** Name of the parameter the rewritten query reads the {@code SHOW} rows from. */
   private static final String ROWS_PARAMETER = "__showRows";
   private static final String ROW_VARIABLE   = "__showRow";
+  /** What the rows of a tail are accounted as, in the message of a limit they exceed. */
+  private static final String OPERATION      = "SHOW command result";
 
-  /** The rows of a {@code SHOW} command: the column names, and one list of values per row, positionally aligned. */
-  public record Table(List<String> fields, List<List<Object>> rows) {
+  /**
+   * The rows of a {@code SHOW} command: the column names, and one list of values per row, positionally aligned.
+   * {@code defaultFields} are the columns the bare command answers, which a {@code WHERE} with no {@code YIELD} answers too (issue
+   * #13924): {@code fields} when the command has no more columns than those.
+   */
+  public record Table(List<String> fields, List<List<Object>> rows, List<String> defaultFields) {
+    public Table(final List<String> fields, final List<List<Object>> rows) {
+      this(fields, rows, fields);
+    }
   }
 
   private ShowCommandTail() {
@@ -70,7 +92,48 @@ public final class ShowCommandTail {
    * for the far more common bare {@code SHOW ...}.
    */
   public static boolean hasTail(final String query) {
-    return tailOf(query) != null;
+    return query != null && tailOf(tokenize(query)) != null;
+  }
+
+  /**
+   * The database a {@code SHOW DATABASE[S] [name | $parameter]} command selects: what stands between the keywords and the
+   * {@code YIELD}/{@code WHERE} tail, which is checked against the grammar, so text that is no part of the command is refused
+   * rather than ignored.
+   *
+   * @param database   the database whose parse limits check the command
+   * @param query      the {@code SHOW DATABASE[S]} command as the client wrote it
+   * @param parameters the parameters the client bound, which name the database of {@code SHOW DATABASES $name}
+   *
+   * @return the name of the database the command selects, or null when it selects none and lists them all
+   *
+   * @throws CommandParsingException if what follows the command's keywords is not a single name or parameter, or the parameter is
+   *                                 bound to something that is not a string
+   * @throws CommandParameterMissingException if the parameter is not bound
+   */
+  public static String namedDatabase(final BasicDatabase database, final String query, final Map<String, Object> parameters) {
+    final List<Token> tokens = tokenize(query);
+    if (tokens.isEmpty())
+      return null;
+
+    // The head is the command itself: everything in front of the tail, or the whole text when it has none, less the semicolon that
+    // ends it. A UNION has no single tail (see tailOf) and so stays in the head, where the grammar refuses it
+    final List<Token> tail = tailOf(tokens);
+    final Token last = tokens.getLast();
+    final int end = tail != null ? charOffsetOf(query, tail.getFirst().getStartIndex()) :
+        last.getType() == Cypher25Lexer.SEMICOLON ? charOffsetOf(query, last.getStartIndex()) : query.length();
+
+    final Cypher25AntlrParser.ShowDatabaseTarget target = new Cypher25AntlrParser(database instanceof Database db ? db : null)
+        .parseShowDatabaseHead(query.substring(charOffsetOf(query, tokens.getFirst().getStartIndex()), end));
+    if (target == null || !target.parameter())
+      return target != null ? target.name() : null;
+
+    final Object value = parameters != null ? parameters.get(target.name()) : null;
+    if (value == null)
+      throw new CommandParameterMissingException(target.name());
+    if (!(value instanceof String name))
+      throw new CommandSemanticException(
+          "Parameter $" + target.name() + " names a database and must be a string, not a " + value.getClass().getSimpleName());
+    return name;
   }
 
   /**
@@ -87,13 +150,33 @@ public final class ShowCommandTail {
    */
   public static Table apply(final BasicDatabase database, final String query, final List<String> fields,
       final List<List<Object>> rows, final Map<String, Object> parameters) {
-    if (database == null)
+    return apply(database, query, fields, rows, parameters, fields);
+  }
+
+  /**
+   * {@link #apply(BasicDatabase, String, List, List, Map)} for a command whose default columns are fewer than the ones it can
+   * answer. A tail that starts with {@code WHERE} and has no {@code YIELD} is evaluated over every column of {@code fields}, so the
+   * predicate may read any of them, and answers {@code defaultFields} only, as the bare command does (issue #13924). A {@code YIELD}
+   * chooses its own columns, whatever the defaults are.
+   *
+   * @param defaultFields the columns the bare command answers, a subset of {@code fields} in the order they are answered; null for
+   *                      all of {@code fields}
+   */
+  public static Table apply(final BasicDatabase database, final String query, final List<String> fields,
+      final List<List<Object>> rows, final Map<String, Object> parameters, final List<String> defaultFields) {
+    if (database == null || query == null)
       return new Table(fields, rows);
 
-    final List<Token> tail = tailOf(query);
+    final List<Token> tokens = tokenize(query);
+    final List<Token> tail = tailOf(tokens);
     if (tail == null)
       return new Table(fields, rows);
 
+    // A SHOW or TERMINATE command ends in the YIELD/WHERE clause its grammar defines, and nothing after it. A CALL is the start of
+    // a query, which may go on with the clauses of any other (CALL dbms.components() YIELD versions UNWIND versions AS version
+    // RETURN version)
+    if (!startsWithCall(tokens))
+      new Cypher25AntlrParser(database instanceof Database db ? db : null).checkShowCommandYield(textOf(query, tail));
 
     // The rows travel as a parameter, under a name the client cannot already have bound: putting it in last would
     // silently shadow a client parameter of the same name, and while __showRows is not a name anyone is likely to
@@ -113,12 +196,16 @@ public final class ShowCommandTail {
     while (mentions(tail, rowVariable))
       rowVariable = rowVariable + "_";
 
-    final Rewrite rewrite = rewrite(query, tail, fields, rowsParameter, rowVariable);
+    final Rewrite rewrite = rewrite(query, tail, fields, defaultFields != null ? defaultFields : fields, rowsParameter, rowVariable);
 
     final List<List<Object>> filtered = new ArrayList<>();
     List<String> rowFields = null;
     List<String> outFields = rewrite.projected();
 
+    // The rows the engine streams are held here as a table, so they count against the element cap and the heap budget like the
+    // rows any other operation buffers. The charge is given back when the table is handed over: what the caller does with it
+    // is its own to account
+    final OperationHeapLimit limit = heapLimitOf(database);
     try (final ResultSet resultSet = database.query("opencypher", rewrite.query(), effectiveParameters)) {
       while (resultSet.hasNext()) {
         final Result row = resultSet.next();
@@ -135,10 +222,27 @@ public final class ShowCommandTail {
         for (final String field : outFields)
           values.add(row.getProperty(field));
         filtered.add(values);
+        limit.add(filtered.size(), values);
       }
+    } finally {
+      limit.release();
     }
 
     return new Table(outFields != null ? outFields : fields, filtered);
+  }
+
+  /** The element cap and heap budget the rows of a tail are accounted against. */
+  private static OperationHeapLimit heapLimitOf(final BasicDatabase database) {
+    if (!(database instanceof DatabaseInternal internal))
+      return OperationHeapLimit.of((Database) null, OPERATION);
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(internal);
+    return OperationHeapLimit.of(context, "rows", OPERATION);
+  }
+
+  private static boolean startsWithCall(final List<Token> tokens) {
+    return !tokens.isEmpty() && tokens.getFirst().getType() == Cypher25Lexer.CALL;
   }
 
   /** The rewritten query and the columns it returns, or null for those a {@code *} leaves to the first row. */
@@ -146,7 +250,7 @@ public final class ShowCommandTail {
   }
 
   private static Rewrite rewrite(final String query, final List<Token> tail, final List<String> fields,
-      final String rowsParameter, final String rowVariable) {
+      final List<String> defaultFields, final String rowsParameter, final String rowVariable) {
     final StringBuilder rewritten = new StringBuilder(query.length() + 64);
     rewritten.append("UNWIND $").append(rowsParameter).append(" AS ").append(rowVariable).append(" WITH ");
 
@@ -157,9 +261,9 @@ public final class ShowCommandTail {
 
     final Token first = tail.getFirst();
     if (first.getType() == Cypher25Lexer.WHERE) {
-      // WHERE alone keeps every column the command declares.
-      rewritten.append(' ').append(textOf(query, tail)).append(" RETURN ").append(backticked(fields));
-      return new Rewrite(rewritten.toString(), fields);
+      // WHERE alone reads every column the command declares and answers the default ones (issue #13924)
+      rewritten.append(' ').append(textOf(query, tail)).append(" RETURN ").append(backticked(defaultFields));
+      return new Rewrite(rewritten.toString(), defaultFields);
     }
 
     // YIELD: its items, ORDER BY, SKIP, LIMIT and WHERE are WITH's, one keyword apart.
@@ -251,12 +355,7 @@ public final class ShowCommandTail {
    * Found with the openCypher lexer rather than by searching the text, so a {@code WHERE} inside a string literal,
    * a comment or a backquoted name is a value and not a clause.
    */
-  private static List<Token> tailOf(final String query) {
-    if (query == null)
-      return null;
-
-    final List<Token> tokens = tokenize(query);
-
+  private static List<Token> tailOf(final List<Token> tokens) {
     // A UNION is not one command with a tail, it is several commands each with their own - the shape Neo4j Desktop
     // sends to read the schema, "CALL db.labels() YIELD label RETURN ... UNION CALL db.relationshipTypes() ...".
     // Its parts are answered one by one by whoever produced the rows, so there is no single table here for a
@@ -274,7 +373,9 @@ public final class ShowCommandTail {
     int depth = 0;
     for (int i = 0; i < end; i++) {
       final Token token = tokens.get(i);
-      if (depth == 0 && (token.getType() == Cypher25Lexer.YIELD || token.getType() == Cypher25Lexer.WHERE))
+      // The keyword after a dollar sign is the name of a parameter ($where, $yield), not a clause
+      if (depth == 0 && (token.getType() == Cypher25Lexer.YIELD || token.getType() == Cypher25Lexer.WHERE)
+          && (i == 0 || tokens.get(i - 1).getType() != Cypher25Lexer.DOLLAR))
         return tokens.subList(i, end);
       depth = nextDepth(depth, token);
     }
@@ -335,7 +436,16 @@ public final class ShowCommandTail {
   private static String textOf(final String query, final List<Token> tokens) {
     if (tokens.isEmpty())
       return "";
-    return query.substring(tokens.getFirst().getStartIndex(), tokens.getLast().getStopIndex() + 1);
+    final int from = charOffsetOf(query, tokens.getFirst().getStartIndex());
+    return query.substring(from, query.offsetByCodePoints(from, tokens.getLast().getStopIndex() + 1 - tokens.getFirst().getStartIndex()));
+  }
+
+  /**
+   * The index in {@code query} of the character a token index names. A token index counts code points, as the lexer reads the text,
+   * and a character outside the Basic Multilingual Plane (an emoji, in a comment or in a name) takes two chars of the string.
+   */
+  private static int charOffsetOf(final String query, final int codePointIndex) {
+    return query.offsetByCodePoints(0, codePointIndex);
   }
 
   private static List<Token> tokenize(final String query) {

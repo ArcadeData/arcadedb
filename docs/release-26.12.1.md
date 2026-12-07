@@ -118,6 +118,75 @@ only by the scan truncation and now reads every record: `resultSetLimit` does no
 record of the type, where the scan cap used to stop it early. Only the group's `readTimeout` bounds that work: a group with a
 `resultSetLimit` and no `readTimeout` has no protection against a long scan, so set both.
 
+### openCypher: `map.groupBy` answers one element per key, as APOC does (#12107)
+
+`map.groupBy(list, key)` (and `apoc.map.groupBy`) maps each value of the key to the LAST element that holds it, as APOC does.
+It used to map each value to the list of every element holding it, and grouped the elements without the key under `"null"`.
+Those elements are now skipped, a null key answers `{}` instead of failing, and a node or a relationship is grouped by its
+property (it used to be ignored). The list-per-key form is the new `map.groupByMulti(list, key)` (and
+`apoc.map.groupByMulti`), APOC's function for it.
+
+Four more `map.*` functions answer as APOC does:
+
+- `map.sortedProperties(map, ignoreCase = true)` sorts the keys case-insensitively unless the new second argument is
+  `false`, and a null value stays null instead of becoming the string `"null"`;
+- `map.values(map, keys = [], addNullsForMissing = false)` skips a key the map does not hold unless the new third argument
+  is `true` (it used to answer null for it), and a null map holds no key;
+- `map.clean(map, keys, values)` also drops the null values and the values whose string form is listed
+  (`map.clean({a: 2, b: true}, [], ['2', 'true'])` is `{}`);
+- `map.fromPairs(pairs)` maps a pair holding only a key to null instead of skipping it.
+
+Every `map.*` function that takes a map also takes a node or a relationship, as the map of its properties.
+
+**Who sees a different answer.** A query that reads lists out of `map.groupBy`: call `map.groupByMulti` instead, which answers
+the same lists without the `"null"` group. A query that expects `map.values` to keep one slot per key: pass `true` as the third
+argument. A query that relied on the case-sensitive order of `map.sortedProperties`: pass `false` as the second argument.
+
+### IMPORT DATABASE and LOAD CSV: local files for users other than root
+
+`IMPORT DATABASE` and `LOAD CSV` now apply one rule to a path on the disk of the server (`file://` or a plain path), taken from
+`arcadedb.server.security.importAllowedLocalPaths`:
+
+- with directories listed, a path outside them is refused to every user, root included (`LOAD CSV` used not to read the list);
+- with the list empty, which is the default, a path is available to root and to an embedded application with no user, and
+  every other user of a server is refused with an error that names the setting. It used to be available to every user holding
+  the `updateSecurity` permission of the database.
+
+`http(s)://` sources and `classpath://` resources of `IMPORT DATABASE` are not affected.
+
+**Who sees a different answer.** A user other than root that reads local files with these two statements: list the
+directories it may read in `arcadedb.server.security.importAllowedLocalPaths` (a list holding `/` restores every path).
+
+### openCypher: `INT` is the 64-bit `INTEGER` in a type predicate and a property type constraint (#14314)
+
+`x IS :: INT`, `x IS TYPED INT` and `LIST<INT>` read the unsuffixed `INT` as a synonym of `INTEGER`, the 64-bit integer, as Neo4j
+5.26 and 2025.10 do. `INT` was read as `INT32`, so `1 IS :: INT` answered `false` for every integer an expression produces
+(they are all 64-bit), `WHERE n.age IS :: INT` matched nothing and `IS NOT :: INT` matched everything. `INT32` and `INTEGER32`
+still name the 32-bit integer, and so does the coordinate type of a vector: `VECTOR<INT>(n)` and `vector(list, n, INT)` stay the
+32-bit `INT32` vector.
+
+A property type constraint follows: `REQUIRE n.age IS :: INT` declares a LONG property and `LIST<INT>` a list of LONG, where
+they declared an INTEGER (32-bit) one.
+
+**Who sees a different answer.** A query that filtered on `IS :: INT` and relied on it being false for every integer: write
+`IS :: INT32` for the 32-bit integer. A schema created by an earlier release with `IS :: INT` holds a 32-bit INTEGER property
+and is not migrated; a constraint written with `IS :: INT32` declares that width explicitly in every release.
+
+### Bolt: a UNIQUE key is checked at each write of a transaction opened with `BEGIN` (#13573)
+
+In a transaction opened with a Bolt `BEGIN`, a write of a key that a committed node holds in a UNIQUE index is refused by the
+statement that writes it (`Neo.ClientError.Schema.ConstraintValidationFailed`), as Neo4j does, instead of by `COMMIT`, whose
+failure a driver cannot map to a constraint error. The key is checked at each write, in the order of the writes: a key freed
+first and taken next is accepted.
+
+**Who sees a different answer.** This is a breaking change for a Bolt transaction that takes a key while its committed holder
+still has it and frees it with a later write of the same statement or transaction: two nodes swapping their keys, the taker
+written first. It used to succeed at `COMMIT` and is now refused at the write. Write the node that gives the key up first.
+A duplicate that used to fail `COMMIT` now fails the statement that writes it.
+
+Each write of a non-null UNIQUE key in such a transaction costs one more lookup of the index. HTTP, gRPC, the Postgres wire
+and embedded transactions are unchanged: they check at commit.
+
 ## Fixes
 
 - **#11956** A DATE parameter reaches the engine as the `LocalDate` it names, as a Bolt date does, over gRPC (a
@@ -165,3 +234,11 @@ record of the type, where the scan cap used to stop it early. Only the group's `
   release keeps those few tokens (a token that reads `<property>:...`) unescaped until `REBUILD INDEX <name>`: until then
   `title:java` can still match a record that holds that text in another field, and an unqualified search for that literal
   token misses it. The wrong prefix, wildcard, fuzzy and regexp answers are fixed at once, with no rebuild.
+- **#14038** openCypher: a node or relationship pattern of a read clause (`MATCH`, `OPTIONAL MATCH`, a pattern predicate or a
+  pattern comprehension) whose property map repeats a key reads every entry as a predicate, as Neo4j does, instead of keeping
+  the last one: `MATCH (b:B {id: 1, id: 2})` matches nothing, where it answered the node with `id = 2`. `CREATE` and `MERGE` keep
+  the last value of a repeated key, as before.
+- **#14476** openCypher: a `FOREACH` whose body only runs `SET` and `REMOVE`, followed by a clause that writes and with no clause
+  after it reading what it writes, runs the rows in order, as a `SET` does since #13120. The first `FOREACH` of a later row no
+  longer runs before the second `FOREACH` of an earlier row, and the same holds with a `WITH` or an `UNWIND` between the two
+  clauses, or between a `SET` and the `FOREACH` after it.

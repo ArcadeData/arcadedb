@@ -39,8 +39,10 @@ import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionEndedException;
 import com.arcadedb.server.http.HttpSessionException;
 import com.arcadedb.server.http.HttpSessionManager;
+import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
+import io.undertow.util.HeaderMap;
 import io.undertow.util.HeaderValues;
 import io.undertow.util.HttpString;
 
@@ -129,8 +131,13 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     final DatabaseInternal database;
     HttpSession activeSession = null;
     boolean atomicTransaction = false;
+    final int retries;
 
     DatabaseContext.DatabaseContextTL current;
+
+    // Read BEFORE the database is resolved: a database resolved while the flag is false is the HA wrapped one, and one resolved while
+    // it is true may be the plain instance, which a read that asks for more than EVENTUAL consistency must not be served from
+    final boolean haWrapperPending = httpServer.getServer().isAwaitingHAWrapper();
 
     if (requiresDatabase()) {
       final Deque<String> databaseName = exchange.getQueryParameters().get("database");
@@ -150,73 +157,81 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         cleanTL(database, current);
       }
 
-      activeSession = setTransactionInThreadLocal(exchange, database, user);
-      if (activeSession == null)
-        // A transaction control of its own acts on this request's transaction alone: refused before anything runs (issue #12202)
-        refuseOutsideSession(database, payload);
+      // EVERYTHING BETWEEN BINDING THE REQUEST TO THIS POOLED WORKER THREAD AND THE TRY BLOCK BELOW THAT ALWAYS UNBINDS IT RUNS HERE:
+      // A REQUEST REFUSED ON ANY VALUE OF ITS BODY LEAVES NOTHING OF ITSELF ON THE THREAD FOR THE NEXT ONE TO FIND
+      try {
+        activeSession = setTransactionInThreadLocal(exchange, database, user);
+        if (activeSession == null)
+          // A transaction control of its own acts on this request's transaction alone: refused before anything runs (issue #12202)
+          refuseOutsideSession(database, payload);
 
-      // #8062: the session's transaction is the object a BATCH boundary commits and re-begins under this
-      // request, and its commit counter is the only witness that it happened - LocalDatabase.begin() reuses the
-      // same context object for the next transaction and the counter is never reset. Sampled here, before a
-      // single byte of the body runs, and compared when the response is committed. A response-commit listener
-      // rather than the finally block below, so the answer is read at the last possible moment and the header
-      // still lands on a response the handler wrote itself (the NDJSON streaming encoding of issue #7306),
-      // exactly as the read-your-writes bookmark does.
-      //
-      // That costs one captured lambda per SESSION-BOUND request - deliberately, and it is the reason the
-      // registration sits behind the activeSession null check rather than inside the listener: a request with
-      // no session (the overwhelming majority, every auto-commit command and every read) allocates nothing and
-      // pays one reference comparison. For a request that does have one, the allocation buys a verdict that
-      // survives a handler writing its own response, which the finally block cannot give: the alternative is a
-      // signal that is simply missing whenever the response was streamed. A session-bound request has already
-      // parsed a JSON body and will build a JSON response, so this is not the allocation that decides its cost
-      // (code review on PR #8138).
-      if (activeSession != null && reportsSessionPartialCommit()) {
-        final TransactionContext sessionTxAtStart = activeSession.transaction;
-        final long sessionCommitCountAtStart = sessionTxAtStart != null ? sessionTxAtStart.getCommitCount() : 0;
-        exchange.addResponseCommitListener(ex -> {
-          if (TransactionContext.isPartiallyCommitted(sessionTxAtStart, sessionCommitCountAtStart))
-            ex.getResponseHeaders().put(SESSION_PARTIAL_COMMIT_HEADER, "true");
-        });
-      }
-
-      current = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
-      if (current == null)
-        // INITIALIZE THE DATABASE CONTEXT
-        current = DatabaseContext.INSTANCE.init(database);
-
-      final SecurityDatabaseUser currentUser = current.getCurrentUser();
-      if (currentUser == null || !currentUser.equals(user.getDatabaseUser(database)))
-        current.setCurrentUser(user != null ? user.getDatabaseUser(database) : null);
-
-      // A session request attaches its QuerySession in setTransactionInThreadLocal above. A non-session
-      // request must never inherit a stale session from a thread-context reused on this pooled thread,
-      // which would leak another user's SESSION SET parameters into this request.
-      if (activeSession == null)
-        current.setQuerySession(null);
-
-      // Warn if autoCommit parameter conflicts with session
-      if (activeSession != null && payload != null && payload.has("autoCommit")) {
-        final boolean explicitAutoCommit = payload.getBoolean("autoCommit");
-        if (explicitAutoCommit) {
-          LogManager.instance().log(this, Level.WARNING,
-            "autoCommit parameter 'true' ignored: session transaction is already active (session ID: %s)",
-            activeSession.id);
+        // #8062: the session's transaction is the object a BATCH boundary commits and re-begins under this
+        // request, and its commit counter is the only witness that it happened - LocalDatabase.begin() reuses the
+        // same context object for the next transaction and the counter is never reset. Sampled here, before a
+        // single byte of the body runs, and compared when the response is committed. A response-commit listener
+        // rather than the finally block below, so the answer is read at the last possible moment and the header
+        // still lands on a response the handler wrote itself (the NDJSON streaming encoding of issue #7306),
+        // exactly as the read-your-writes bookmark does.
+        //
+        // That costs one captured lambda per SESSION-BOUND request - deliberately, and it is the reason the
+        // registration sits behind the activeSession null check rather than inside the listener: a request with
+        // no session (the overwhelming majority, every auto-commit command and every read) allocates nothing and
+        // pays one reference comparison. For a request that does have one, the allocation buys a verdict that
+        // survives a handler writing its own response, which the finally block cannot give: the alternative is a
+        // signal that is simply missing whenever the response was streamed. A session-bound request has already
+        // parsed a JSON body and will build a JSON response, so this is not the allocation that decides its cost
+        // (code review on PR #8138).
+        if (activeSession != null && reportsSessionPartialCommit()) {
+          final TransactionContext sessionTxAtStart = activeSession.transaction;
+          final long sessionCommitCountAtStart = sessionTxAtStart != null ? sessionTxAtStart.getCommitCount() : 0;
+          exchange.addResponseCommitListener(ex -> {
+            if (TransactionContext.isPartiallyCommitted(sessionTxAtStart, sessionCommitCountAtStart))
+              ex.getResponseHeaders().put(SESSION_PARTIAL_COMMIT_HEADER, "true");
+          });
         }
+
+        current = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+        if (current == null)
+          // INITIALIZE THE DATABASE CONTEXT
+          current = DatabaseContext.INSTANCE.init(database);
+
+        final SecurityDatabaseUser currentUser = current.getCurrentUser();
+        if (currentUser == null || !currentUser.equals(user.getDatabaseUser(database)))
+          current.setCurrentUser(user != null ? user.getDatabaseUser(database) : null);
+
+        // A session request attaches its QuerySession in setTransactionInThreadLocal above. A non-session
+        // request must never inherit a stale session from a thread-context reused on this pooled thread,
+        // which would leak another user's SESSION SET parameters into this request.
+        if (activeSession == null)
+          current.setQuerySession(null);
+
+        // Warn if autoCommit parameter conflicts with session
+        if (activeSession != null && payload != null && payload.has("autoCommit")) {
+          final boolean explicitAutoCommit = payload.getBoolean("autoCommit");
+          if (explicitAutoCommit) {
+            LogManager.instance().log(this, Level.WARNING,
+                "autoCommit parameter 'true' ignored: session transaction is already active (session ID: %s)",
+                activeSession.id);
+          }
+        }
+
+        final Boolean explicitAutoCommit = extractAutoCommitParameter(payload);
+        atomicTransaction = determineAtomicTransaction(explicitAutoCommit, activeSession);
+        // THE WRAPPER IS OPENED ON THE CALLER'S BEHALF, SO A COMMAND THAT COMMITS ITS OWN BATCHES GOES WITHOUT IT UNLESS THE CALLER
+        // ASKED FOR IT: INSIDE IT A WHOLE IMPORT WAS ONE TRANSACTION HELD IN MEMORY TO THE END (ISSUE #11728)
+        if (atomicTransaction && explicitAutoCommit == null && managesItsOwnTransactions(database, payload))
+          atomicTransaction = false;
+
+        retries = resolveRetries(payload, database.getConfiguration());
+      } catch (final Throwable failure) {
+        releaseThreadContext(database, activeSession);
+        throw failure;
       }
 
-      final Boolean explicitAutoCommit = extractAutoCommitParameter(payload);
-      atomicTransaction = determineAtomicTransaction(explicitAutoCommit, activeSession);
-      // THE WRAPPER IS OPENED ON THE CALLER'S BEHALF, SO A COMMAND THAT COMMITS ITS OWN BATCHES GOES WITHOUT IT UNLESS THE CALLER
-      // ASKED FOR IT: INSIDE IT A WHOLE IMPORT WAS ONE TRANSACTION HELD IN MEMORY TO THE END (ISSUE #11728)
-      if (atomicTransaction && explicitAutoCommit == null && managesItsOwnTransactions(database, payload))
-        atomicTransaction = false;
-
-    } else
+    } else {
       database = null;
-
-    final int retries = resolveRetries(payload,
-        database != null ? database.getConfiguration() : httpServer.getServer().getConfiguration());
+      retries = resolveRetries(payload, httpServer.getServer().getConfiguration());
+    }
 
     // Resolve HA database for read consistency (may be wrapped inside ServerDatabase).
     final HAReplicatedDatabase haDbForRead = resolveHAReplicatedDatabase(database);
@@ -241,19 +256,23 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       keepsTheLeadersAnswer = haDbForRead != null && activeSession == null && commandForwardIsWholeRequest();
       if (keepsTheLeadersAnswer)
         ForwardedRequestIdContext.armCommittedWriteAnswer();
+      // A server that is configured for HA but whose HA plugin has not wrapped the databases yet serves them as plain instances, from
+      // what the crash recovery left on disk and before the Raft log was replayed over it: a read that needs the Raft log to be
+      // answered correctly (LINEARIZABLE, or READ_YOUR_WRITES with a bookmark) would be answered from a copy that misses acknowledged
+      // writes. The configuration is read only inside the window, so a request outside it pays two volatile reads. The refusal is a
+      // RetryLaterException, like the ReadIndex one of the Raft layer: the 503 asks the client to wait a second instead of retrying at
+      // once, because the window lasts until the HA plugin has started Raft
+      if (database != null && haDbForRead == null && haWrapperPending
+          && asksForAConsistentRead(exchange.getRequestHeaders(), httpServer.getServer().getConfiguration()))
+        throw new RetryLaterException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
+            + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment", 1L);
       // Set read consistency context for HA follower reads.
       // Must be inside the try block so the finally always clears the ThreadLocal.
       if (haDbForRead != null) {
-        final HeaderValues readConsistencyHeader = exchange.getRequestHeaders().get("X-ArcadeDB-Read-Consistency");
-        // X-ArcadeDB-Read-After is the canonical request-side bookmark header (since v26.4.1).
-        // X-ArcadeDB-Commit-Index is accepted only as a legacy fallback; it is the response echo header.
-        HeaderValues bookmarkHeader = exchange.getRequestHeaders().get("X-ArcadeDB-Read-After");
-        if (bookmarkHeader == null || bookmarkHeader.isEmpty())
-          bookmarkHeader = exchange.getRequestHeaders().get("X-ArcadeDB-Commit-Index");
+        final HeaderMap requestHeaders = exchange.getRequestHeaders();
+        final HeaderValues bookmarkHeader = readBookmarkHeader(requestHeaders);
 
-        final String consistencyStr = readConsistencyHeader != null && !readConsistencyHeader.isEmpty()
-            ? readConsistencyHeader.getFirst()
-            : database.getConfiguration().getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
+        final Database.READ_CONSISTENCY consistency = requestedReadConsistency(requestHeaders, httpServer.getServer().getConfiguration());
 
         final long bookmarkIndex;
         try {
@@ -264,12 +283,9 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
           return new ExecutionResponse(400, "{ \"error\" : \"Invalid read-consistency bookmark header\" }");
         }
 
-        try {
-          final Database.READ_CONSISTENCY consistency = Database.READ_CONSISTENCY.valueOf(consistencyStr.toUpperCase(Locale.ROOT));
+        // A value that names no level sets no context: the read is served as EVENTUAL
+        if (consistency != null)
           haDbForRead.setReadConsistencyContext(consistency, bookmarkIndex);
-        } catch (final IllegalArgumentException ignored) {
-          // Invalid consistency level, skip
-        }
       }
       boolean finalAtomicTransaction = atomicTransaction;
       // A label that cannot be one was refused with the request envelope, before the request could take a slot it would
@@ -376,8 +392,18 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
    */
   boolean isRetryableRefusal(final Throwable failure) {
     final ErrorClassification classification = classifyError(failure);
-    return classification.status() == 503
-        && (classification.reported() instanceof NeedRetryException || classification.reported() instanceof DatabaseIsReopeningException);
+    if (classification.status() == 503
+        && (classification.reported() instanceof NeedRetryException || classification.reported() instanceof DatabaseIsReopeningException))
+      return true;
+
+    // A forwarded write counts as a commit of the block, so the retry loop around the request reports a refusal raised after it
+    // as not retryable, with the refusal suppressed (TransactionContext.notReplayable, issue #13251). That is the refusal this
+    // method is asked about, and the leader's answer still stands for the request
+    if (failure instanceof TransactionException && failure.getCause() == null)
+      for (final Throwable suppressed : failure.getSuppressed())
+        if (suppressed instanceof NeedRetryException && isRetryableRefusal(suppressed))
+          return true;
+    return false;
   }
 
   /**
@@ -533,20 +559,73 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     }
   }
 
-  private void cleanTL(final Database database, DatabaseContext.DatabaseContextTL current) {
-    if (current == null)
-      current = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+  /**
+   * The read-consistency bookmark header of a request: X-ArcadeDB-Read-After, the canonical request-side header (since v26.4.1), else
+   * X-ArcadeDB-Commit-Index, accepted only as a legacy fallback because it is the response echo header. Null or empty when the request
+   * carries none. Package-private for direct unit testing.
+   */
+  static HeaderValues readBookmarkHeader(final HeaderMap headers) {
+    final HeaderValues readAfter = headers.get("X-ArcadeDB-Read-After");
+    if (readAfter != null && !readAfter.isEmpty())
+      return readAfter;
+    return headers.get("X-ArcadeDB-Commit-Index");
+  }
 
-    if (current != null) {
-      TransactionContext tx;
-      while ((tx = current.popIfNotLastTransaction()) != null) {
-        if (tx.isActive())
-          tx.rollback();
-        else
-          break;
-      }
+  /**
+   * The read consistency a request asks for: its X-ArcadeDB-Read-Consistency header, else the default of the server
+   * ({@code arcadedb.ha.readConsistency}). Null when the value names no level: no read-consistency context is set for it, so it is
+   * served as EVENTUAL. The one definition of the level, shared by the HA branch of {@link #execute} and by the gate that refuses a
+   * read while the databases are not wrapped yet, so the two cannot disagree. Package-private for direct unit testing.
+   * <p>
+   * The default is a SCOPE.SERVER setting: {@code ALTER DATABASE} refuses it, and the configuration file and
+   * {@code SET SERVER SETTING} write the configuration of the server, which the configuration of a database never inherits. So it is
+   * read from {@code serverConfiguration}, which falls back to the process-wide value a system property or an environment variable
+   * sets, and not from {@code database.getConfiguration()}, which holds nothing an operator can put there. It is read only when the
+   * request carries no header, so a request that names its level pays no lookup.
+   */
+  static Database.READ_CONSISTENCY requestedReadConsistency(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
+    final HeaderValues header = headers.get("X-ArcadeDB-Read-Consistency");
+    final String level = header != null && !header.isEmpty() ? header.getFirst()
+        : serverConfiguration.getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
+    if (level == null)
+      return null;
+    try {
+      return Database.READ_CONSISTENCY.valueOf(level.toUpperCase(Locale.ROOT));
+    } catch (final IllegalArgumentException e) {
+      return null;
+    }
+  }
 
-      DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
+  /**
+   * Whether the request needs the Raft log to be answered correctly, which a database that is not wrapped by the HA plugin cannot do:
+   * its effective consistency (see {@link #requestedReadConsistency}) is LINEARIZABLE, or READ_YOUR_WRITES with a bookmark to wait
+   * for. READ_YOUR_WRITES without a bookmark names no write to read, and EVENTUAL promises nothing about recency, even with a
+   * bookmark: the wrapped database waits for neither, so they are served. Package-private for direct unit testing.
+   */
+  static boolean asksForAConsistentRead(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
+    final Database.READ_CONSISTENCY consistency = requestedReadConsistency(headers, serverConfiguration);
+    if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE)
+      return true;
+    if (consistency != Database.READ_CONSISTENCY.READ_YOUR_WRITES)
+      return false;
+    final HeaderValues bookmark = readBookmarkHeader(headers);
+    return bookmark != null && !bookmark.isEmpty() && !bookmark.getFirst().isBlank();
+  }
+
+  /**
+   * Unbinds from this pooled worker thread what a request bound to it before it reached the try block of {@link #execute} that
+   * always does so. The transaction of a session belongs to the session, so it is only detached from the thread, exactly as when the
+   * request ends normally; a request outside a session leaves no transaction behind. Never throws: the failure of the request is
+   * the one the caller raises.
+   */
+  private void releaseThreadContext(final DatabaseInternal database, final HttpSession activeSession) {
+    try {
+      if (activeSession != null)
+        DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
+      else
+        cleanTL(database, null);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "Error on releasing the context of the thread after a refused request", e);
     }
   }
 
@@ -827,9 +906,15 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     final HeaderValues sessionId = exchange.getRequestHeaders().get(HttpSessionManager.ARCADEDB_SESSION_ID);
     if (sessionId != null && !sessionId.isEmpty()) {
       // LOOK UP FOR THE SESSION ID
-      final HttpSession session = httpServer.getSessionManager().getSessionById(user, sessionId.getFirst());
+      HttpSession session = httpServer.getSessionManager().getSessionById(user, sessionId.getFirst());
+      // The database the session was begun on: both fields are final, read once for the two checks below
+      final DatabaseInternal sessionDatabase = session != null && session.transaction != null ?
+          session.transaction.getDatabase() :
+          null;
+      if (sessionDatabase != null && endedWithItsDatabase(session, sessionDatabase))
+        session = null;
       if (session == null) {
-        // The session id is not resolvable (committed/rolled back, expired, or owned by another principal).
+        // The session id is not resolvable (committed/rolled back, expired, its database closed, or owned by another principal).
         // A write-capable handler MUST reject it: falling through session-less would run the command in an
         // implicit auto-committing transaction while the client believes it is inside a transaction it can
         // still roll back. Read-only handlers (GET /query, and the nine read routes under /api/v1/ts that
@@ -846,17 +931,45 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         return null;
       }
 
+      // A SESSION BELONGS TO THE DATABASE (INSTANCE) IT WAS BEGUN ON: ATTACHED TO ANOTHER ONE THE ENGINE REFUSES ITS TRANSACTION LATER,
+      // AND THE FAILURE ROLLS THE SESSION BACK. THE REQUEST THAT NAMED THE WRONG DATABASE IS REFUSED HERE INSTEAD, BEFORE IT CAN
+      // TOUCH THE SESSION (issue #12810). EVERY ROUTE REFUSES, THE ONES THAT DEGRADE AN UNRESOLVABLE ID TOO: A DEGRADED /commit WOULD
+      // FIND THE SESSION BY ITS ID, COMMIT NOTHING, ANSWER 204 AND REMOVE IT
+      if (sessionDatabase != null && sessionDatabase.getEmbedded() != ((DatabaseInternal) database).getEmbedded())
+        throw new HttpSessionException("Remote transaction '" + session.id + "' was not begun on database '" + database.getName()
+            + "' and cannot run in it");
+
+      // Before the binding below, so that once the session's transaction is on the thread nothing is left to fail before the caller
+      // holds the session it has to release it with
+      exchange.getResponseHeaders().put(SESSION_ID_HEADER, session.id);
+
       // FORCE THE RESET OF TL
       final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.init((DatabaseInternal) database,
           session.transaction);
       // Attach the session to the thread context so the engine can reach it for GQL SESSION statements and
       // session-parameter merging.
       ctx.setQuerySession(session);
-      exchange.getResponseHeaders().put(SESSION_ID_HEADER, session.id);
 
       return session;
     }
     return null;
+  }
+
+  /**
+   * Ends a session whose database instance is closed (a {@code close database}, a drop, a copy replaced under it), and says
+   * whether it did (issue #12810). The transaction of such a session can never be committed: the engine refuses it on any
+   * instance but its own, and its own is gone. The session is therefore over, exactly as an expired one is, and the request
+   * that finds it is answered as one naming an id that no longer resolves. Left registered it answered every request, its
+   * {@code /rollback} included, with an error until the idle sweep, and kept the reopened database counted as in use.
+   * <p>
+   * Never waits: a request still running in the session rolls the transaction back as it lets go of it.
+   */
+  private boolean endedWithItsDatabase(final HttpSession session, final DatabaseInternal sessionDatabase) {
+    if (sessionDatabase.getEmbedded().isOpen())
+      return false;
+    if (httpServer.getSessionManager().removeSession(session.id) != null)
+      session.cancel(0);
+    return true;
   }
 
   /**
