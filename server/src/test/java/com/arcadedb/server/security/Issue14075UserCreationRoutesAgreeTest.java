@@ -39,11 +39,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class Issue14075UserCreationRoutesAgreeTest extends BaseGraphServerTest {
 
-  private static final String PASSWORD = "TestPass123!";
+  private static final String PASSWORD      = "TestPass123!";
+  /** One character under the 4 the default credentials policy asks of a user name. */
+  private static final String SHORT_NAME    = "i14";
+  private static final String RESERVED_NAME = "apitoken:issue14075";
 
   @AfterEach
   void dropTheUsersUsed() {
-    for (final String name : new String[] { "issue14075short", "issue14075reserved", "issue14075ok" })
+    for (final String name : new String[] { SHORT_NAME, RESERVED_NAME, "issue14075short", "issue14075ok" })
       try {
         getServer(0).getSecurity().dropUser(name);
       } catch (final Exception ignored) {
@@ -53,12 +56,12 @@ class Issue14075UserCreationRoutesAgreeTest extends BaseGraphServerTest {
 
   @Test
   void aNameShorterThanThePolicyAllowsIsRefusedByBothRoutes() throws Exception {
-    assertBothRoutesRefuse("issue14075short".substring(0, 3), "a name shorter than the policy allows");
+    assertBothRoutesRefuse(SHORT_NAME, "a name shorter than the policy allows");
   }
 
   @Test
   void theReservedApitokenPrefixIsRefusedByBothRoutes() throws Exception {
-    assertBothRoutesRefuse("apitoken:issue14075", "a name in the reserved namespace");
+    assertBothRoutesRefuse(RESERVED_NAME, "a name in the reserved namespace");
   }
 
   @Test
@@ -69,6 +72,7 @@ class Issue14075UserCreationRoutesAgreeTest extends BaseGraphServerTest {
         new JSONObject().put("command", "create user " + new JSONObject().put("name", name).put("password", "short")));
 
     assertThat(rest.status()).as(rest.body()).isEqualTo(400);
+    assertThat(new JSONObject(rest.body()).getString("error")).contains("User password too short");
     assertThat(command.status()).as(command.body()).isEqualTo(400);
     assertThat(getServer(0).getSecurity().existsUser(name)).isFalse();
   }
@@ -125,6 +129,8 @@ class Issue14075UserCreationRoutesAgreeTest extends BaseGraphServerTest {
         new JSONObject().put("command", "create user " + new JSONObject().put("name", name).put("password", PASSWORD)));
 
     assertThat(rest.status()).as("%s: the REST route -> %s", what, rest.body()).isEqualTo(400);
+    // The REST route says what to fix in 'error' itself, which production mode does not conceal as it does 'detail'
+    assertThat(new JSONObject(rest.body()).getString("error")).as(what).containsIgnoringCase("user name");
     assertThat(command.status()).as("%s: the server command -> %s", what, command.body()).isEqualTo(400);
     assertThat(getServer(0).getSecurity().existsUser(name)).as("%s: no user may be stored", what).isFalse();
   }

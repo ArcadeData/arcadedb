@@ -74,9 +74,20 @@ public class PostUserHandler extends AbstractServerHttpHandler {
     // client document would start persisting whatever else it carries into the users file. A missing name or
     // password is passed on as empty, so the shared validation refuses it with a 400 like any other bad value.
     final String name = payload.getString("name", "");
+    final String password = payload.getString("password", "");
+
+    // The refusal is answered here, with its reason as the error: left to the generic mapping of an
+    // IllegalArgumentException the reason would travel in 'detail' only, which production mode conceals, and this
+    // route has always told its caller what to fix.
+    try {
+      controlPlane.validateNewUser(name, password);
+    } catch (final IllegalArgumentException e) {
+      return new ExecutionResponse(400, new JSONObject().put("error", e.getMessage()).toString());
+    }
+
     final JSONObject userConfig = new JSONObject();
     userConfig.put("name", name);
-    userConfig.put("password", payload.getString("password", ""));
+    userConfig.put("password", password);
     userConfig.put("databases", payload.has("databases") ? payload.getJSONObject("databases") : new JSONObject());
 
     // Cluster-aware: on an HA cluster this replicates as a Raft entry so every peer applies the new user.

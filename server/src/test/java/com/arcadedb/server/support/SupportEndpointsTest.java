@@ -265,7 +265,7 @@ class SupportEndpointsTest extends BaseGraphServerTest {
       for (final String[] route : routes) {
         final String body = route[0].equals("GET") || route[0].equals("DELETE") ? null : "{}";
         assertThat(call(route[0], route[1], body, null, null).status()).as("anonymous " + route[0] + " " + route[1]).isEqualTo(401);
-        assertThat(call(route[0], route[1], body, "bobby", "bobs-password-1234").status()).as("bob " + route[0] + " " + route[1])
+        assertThat(call(route[0], route[1], body, "bobby", "bobs-password-1234").status()).as("bobby " + route[0] + " " + route[1])
             .isEqualTo(403);
       }
     } finally {
