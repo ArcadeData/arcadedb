@@ -58,7 +58,7 @@ import java.util.function.Consumer;
  * the caller gates on require {@code isMatchReturnOnlyStatement()}, a subset of those four, <i>and</i> a
  * {@code RETURN} of exactly one count item, which rules out the one {@code MATCH}/{@code RETURN} shape this class
  * declines - {@code RETURN *}. So a statement they would accept is always one this collector models. Nothing in the
- * code ties the two together, so {@code CypherUncorrelatedSubqueryCountPushDownIssue5686Test} asserts it rather than
+ * code ties the two together, so {@code CypherCountPushDownRegressionTest.UncorrelatedSubqueryCountPushDown} asserts it rather than
  * assuming it.
  * <p>
  * It lives beside the AST it analyses, and beside {@link CypherStatement#getReferencedVariables()}, which returns it
