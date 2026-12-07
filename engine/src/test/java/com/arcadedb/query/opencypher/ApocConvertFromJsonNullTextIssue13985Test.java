@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -50,9 +51,9 @@ class ApocConvertFromJsonNullTextIssue13985Test extends TestHelper {
   @Test
   void documentsStillParse() {
     assertThat(value("RETURN apoc.convert.fromJsonMap('{}') AS v")).isEqualTo(Map.of());
-    assertThat(value("RETURN apoc.convert.fromJsonMap('{\"a\": {\"b\": [1, null]}}') AS v")).isEqualTo(Map.of("a", Map.of("b", java.util.Arrays.asList(1, null))));
+    assertThat(value("RETURN apoc.convert.fromJsonMap('{\"a\": {\"b\": [1, null]}}') AS v")).isEqualTo(Map.of("a", Map.of("b", Arrays.asList(1, null))));
     assertThat(value("RETURN apoc.convert.fromJsonList('[]') AS v")).isEqualTo(List.of());
-    assertThat(value("RETURN apoc.convert.fromJsonList('[1, null, {\"a\": [2]}]') AS v")).isEqualTo(java.util.Arrays.asList(1, null, Map.of("a", List.of(2))));
+    assertThat(value("RETURN apoc.convert.fromJsonList('[1, null, {\"a\": [2]}]') AS v")).isEqualTo(Arrays.asList(1, null, Map.of("a", List.of(2))));
     assertThat(value("RETURN apoc.convert.fromJsonMap(null) AS v")).isNull();
   }
 
