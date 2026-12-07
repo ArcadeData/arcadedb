@@ -19,6 +19,8 @@
 package com.arcadedb.query.opencypher.procedures.control;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
@@ -26,6 +28,7 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
@@ -41,7 +44,8 @@ import java.util.stream.Stream;
  * Procedure: do.when(condition, ifQuery, elseQuery, params = {})
  * <p>
  * Runs {@code ifQuery} when {@code condition} is true, {@code elseQuery} otherwise, both given as
- * Cypher query strings, with {@code params} bound into the sub-query as named parameters. Each row
+ * Cypher query strings, with {@code params} bound into the sub-query as named parameters and, for a branch that reads a
+ * key as a variable ({@code {n: n}} with {@code SET n.old = true}, the shape of APOC's examples), as variables too. Each row
  * the sub-query produces is yielded as a map under {@code value}. The sub-query is dispatched to
  * {@link Database#query} or {@link Database#command} depending on whether it is read-only, so both
  * read and write sub-queries work without the caller having to say which.
@@ -85,6 +89,9 @@ import java.util.stream.Stream;
  */
 public class DoWhen implements CypherProcedure {
   public static final String NAME = "do.when";
+
+  /** How the parser begins the refusal of a variable that nothing defines, followed by the name and a quote. */
+  private static final String UNDEFINED_VARIABLE = "UndefinedVariable: Variable '";
 
   @Override
   public String getName() {
@@ -263,13 +270,36 @@ public class DoWhen implements CypherProcedure {
     final String elseQuery = args[2] == null ? "" : extractString(args[2], "elseQuery");
     final Map<String, Object> params = optionalMapArg(args, 3, "params");
 
-    final String query = condition ? ifQuery : elseQuery;
-    if (query == null || query.isBlank())
+    final String branch = condition ? ifQuery : elseQuery;
+    if (branch == null || branch.isBlank())
       return Stream.empty();
 
     final Database database = context.getDatabase();
     final QueryEngine queryEngine = database.getQueryEngine("opencypher");
-    final boolean idempotent = queryEngine.analyze(query).isIdempotent();
+
+    String query = branch;
+    QueryEngine.AnalyzedQuery analyzed;
+    try {
+      analyzed = queryEngine.analyze(query);
+    } catch (final CommandSemanticException e) {
+      // The branch reads a key of params as a variable, as APOC's own examples do ({n: n} with SET n.old = true): it runs with
+      // the keys bound as variables too (issue #14662). Nothing has run yet: the refusal comes from the analysis
+      final String bound = bindParamsAsVariables(branch, params, e);
+      if (bound == null)
+        throw e;
+      try {
+        analyzed = queryEngine.analyze(bound);
+      } catch (final CommandParsingException stillRefused) {
+        // Not a statement with the keys bound either. A variable that is still undefined is the one no key names, so that
+        // refusal is the one to report; for anything else it is the refusal of the branch as it was written
+        final String message = stillRefused.getMessage();
+        if (stillRefused instanceof CommandSemanticException && message != null && message.startsWith(UNDEFINED_VARIABLE))
+          throw stillRefused;
+        throw e;
+      }
+      query = bound;
+    }
+    final boolean idempotent = analyzed.isIdempotent();
 
     final ResultSet resultSet = idempotent ?
         database.query("opencypher", query, params) :
@@ -287,6 +317,46 @@ public class DoWhen implements CypherProcedure {
       return wrapped;
     });
     return rows.stream().onClose(limit::release);
+  }
+
+  /**
+   * The branch with every key of {@code params} bound as a variable in front of it, {@code WITH $k AS k, ... <branch>}, which is
+   * how APOC runs it, or {@code null} when the refusal is not about a variable that is a key of {@code params}. An
+   * {@code EXPLAIN} or {@code PROFILE} the branch begins with stays in front of the {@code WITH}.
+   * <p>
+   * Only a branch that is refused as written for such a variable is rewritten: a branch that parses as written keeps running as
+   * written, so a name it declares itself that is also a key ({@code MATCH (n) WHERE n.age > $n}) is not bound over.
+   */
+  private static String bindParamsAsVariables(final String branch, final Map<String, Object> params, final CommandSemanticException refusal) {
+    if (params == null || params.isEmpty())
+      return null;
+    final String message = refusal.getMessage();
+    if (message == null || !message.startsWith(UNDEFINED_VARIABLE))
+      return null;
+    final int end = message.indexOf('\'', UNDEFINED_VARIABLE.length());
+    if (end < 0 || !params.containsKey(message.substring(UNDEFINED_VARIABLE.length(), end)))
+      return null;
+
+    final StringBuilder bound = new StringBuilder(branch.length() + params.size() * 16 + 16);
+    String statement = OpenCypherQueryEngine.stripLeadingComments(branch);
+    if (statement.regionMatches(true, 0, "EXPLAIN ", 0, 8) || statement.regionMatches(true, 0, "PROFILE ", 0, 8)) {
+      bound.append(statement, 0, 8);
+      statement = OpenCypherQueryEngine.stripLeadingComments(statement.substring(8));
+    }
+    bound.append("WITH ");
+    boolean first = true;
+    for (final String key : params.keySet()) {
+      if (key == null)
+        continue;
+      final String name = '`' + key.replace("`", "``") + '`';
+      if (!first)
+        bound.append(", ");
+      bound.append('$').append(name).append(" AS ").append(name);
+      first = false;
+    }
+    if (first)
+      return null;
+    return bound.append(' ').append(statement).toString();
   }
 
   private boolean extractBoolean(final Object arg) {
