@@ -20,6 +20,7 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -78,7 +79,8 @@ class ImportFailureLeavesNoTransactionTest {
   void anEdgesSourceThatIsRefusedLeavesNoTransaction() throws Exception {
     writeSources("src,dst\n1,2\n");
 
-    assertThatThrownBy(() -> database.command("sql", graphImport(EDGES.getAbsolutePath(), "nosuchfield"))).isNotNull();
+    assertThatThrownBy(() -> database.command("sql", graphImport(EDGES.getAbsolutePath(), "nosuchfield")))
+        .isInstanceOf(CommandExecutionException.class).rootCause().hasMessageContaining("edgeFromField");
 
     assertThat(database.isTransactionActive()).isFalse();
   }
@@ -87,9 +89,52 @@ class ImportFailureLeavesNoTransactionTest {
   void anEdgesSourceThatIsMissingLeavesNoTransaction() throws Exception {
     writeSources("src,dst\n1,2\n");
 
-    assertThatThrownBy(() -> database.command("sql", graphImport(EDGES.getAbsolutePath() + ".missing", "src"))).isNotNull();
+    assertThatThrownBy(() -> database.command("sql", graphImport(EDGES.getAbsolutePath() + ".missing", "src")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("the source was not found");
 
     assertThat(database.isTransactionActive()).isFalse();
+  }
+
+  /**
+   * A failure BEFORE the importer opened the database (an option that does not parse) must not roll back the transaction the caller
+   * had open on entry: the state of the caller's transaction is taken before anything in the import can throw.
+   */
+  @Test
+  void aCallerTransactionSurvivesAnImportThatFailsBeforeOpeningTheDatabase() throws Exception {
+    writeSources("src,dst\n1,2\n");
+    database.getSchema().createDocumentType("Pending");
+
+    database.begin();
+    database.newDocument("Pending").set("k", 1).save();
+
+    assertThatThrownBy(() -> database.command("sql", graphImport(EDGES.getAbsolutePath(), "src") + ", maxValueSampling = 'abc'"))
+        .isInstanceOf(CommandExecutionException.class).rootCause().hasMessageContaining("abc");
+
+    assertThat(database.isTransactionActive()).isTrue();
+    assertThat(database.getNestedTransactions()).isEqualTo(1);
+    database.commit();
+    assertThat(database.countType("Pending", false)).isEqualTo(1L);
+  }
+
+  /**
+   * A later source failing while the caller had a transaction open leaves the caller's transaction, with its pending work, at the
+   * nesting level the caller left it.
+   */
+  @Test
+  void aCallerTransactionSurvivesAnImportWhoseEdgesSourceIsMissing() throws Exception {
+    writeSources("src,dst\n1,2\n");
+    database.getSchema().createDocumentType("Pending");
+
+    database.begin();
+    database.newDocument("Pending").set("k", 1).save();
+
+    assertThatThrownBy(() -> database.command("sql", graphImport(EDGES.getAbsolutePath() + ".missing", "src")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("the source was not found");
+
+    assertThat(database.isTransactionActive()).isTrue();
+    assertThat(database.getNestedTransactions()).isEqualTo(1);
+    database.commit();
+    assertThat(database.countType("Pending", false)).isEqualTo(1L);
   }
 
   @Test
