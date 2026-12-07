@@ -829,7 +829,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // yieldItems remains empty
       } else {
         for (final Cypher25Parser.ProcedureResultItemContext itemCtx : ctx.procedureResultItem()) {
-          // The names are the unquoted ones, as every reference to them is: `l m` is the variable "l m" (issue #13723)
+          // A quoted name is the escaped spelling of the same identifier (issues #13723, #13929): the output of the procedure and the
+          // variable it binds are looked up without the backticks, as in every other clause that declares or reads a variable:
+          // `l m` is the variable "l m"
           final String fieldName = stripBackticks(itemCtx.yieldItemName.getText());
           final String alias = itemCtx.yieldItemAlias != null ? stripBackticks(itemCtx.yieldItemAlias.getText()) : null;
           yieldItems.add(new CallClause.YieldItem(fieldName, alias));
