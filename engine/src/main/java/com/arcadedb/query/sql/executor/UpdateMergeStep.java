@@ -102,7 +102,7 @@ public class UpdateMergeStep extends AbstractExecutionStep {
     if (value instanceof Collection<?> collection) {
       if (collection.size() != 1)
         throw new InvalidArgumentException(
-            "Invalid value for UPDATE MERGE, expected a single map but found " + collection.size() + " items");
+            "Invalid value for UPDATE MERGE: " + collection.size() + " items, expected a single map or document");
       value = collection.iterator().next();
     }
 
