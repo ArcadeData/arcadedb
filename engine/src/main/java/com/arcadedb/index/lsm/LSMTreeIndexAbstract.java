@@ -1320,12 +1320,12 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
    * all but one of them miss, so a collection built per probe was most of what a lookup allocated.
    */
   final class EntryCollector implements KeyLookupSink {
-    private final Object[]                                      originalKeys;
-    private final Object[]                                      convertedKeys;
-    private final int                                           limit;
-    private       Set<IndexCursorEntry>                         entries;
-    private       Set<TransactionIndexContext.ComparableKey>    removedKeys;
-    private       RidHashSet                                    deletedRIDs;
+    private final Object[]                                   originalKeys;
+    private final Object[]                                   convertedKeys;
+    private final int                                        limit;
+    private       Set<IndexCursorEntry>                      entries;
+    private       Set<TransactionIndexContext.ComparableKey> removedKeys;
+    private       RidHashSet                                 deletedRIDs;
 
     private EntryCollector(final Object[] originalKeys, final Object[] convertedKeys, final int limit) {
       this.originalKeys = originalKeys;

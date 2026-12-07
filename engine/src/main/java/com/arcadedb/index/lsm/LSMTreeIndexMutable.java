@@ -358,7 +358,7 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
 
     final Object[] convertedKeys = convertKeys(keys, binaryKeyTypes);
     if (convertedKeys == null && nullStrategy == NULL_STRATEGY.SKIP)
-      return new TempIndexCursor(Collections.emptyList());
+      return EMPTY_CURSOR;
 
     final EntryCollector sink = resultSetSink(keys, convertedKeys, limit);
 

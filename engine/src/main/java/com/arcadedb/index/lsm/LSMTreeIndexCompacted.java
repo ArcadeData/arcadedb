@@ -165,6 +165,10 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
     super(mainIndex, database, name, unique, filePath, id, mode, pageSize, version);
   }
 
+  /**
+   * The live entries of the key in the compacted series. A key no page holds answers with the immutable
+   * {@link Collections#emptySet()} (issue #13243): callers must not modify the returned set.
+   */
   public Set<IndexCursorEntry> get(final Object[] keys, final int limit) {
     checkForNulls(keys);
 

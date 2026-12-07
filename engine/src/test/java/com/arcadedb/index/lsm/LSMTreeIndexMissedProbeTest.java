@@ -40,7 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * one miss. A probe that found nothing built three collections and a cursor of its own, and the lookup of one key allocated about
  * 8 KB at 16 buckets, most of it in probes that answered nothing.
  *
- * @author Luca Garulli (l.garulli@arcadedata.com)
+ * @author robfrank (ro.franchini@gmail.com)
  */
 class LSMTreeIndexMissedProbeTest extends TestHelper {
   private static final int BUCKETS = 16;
