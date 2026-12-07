@@ -30,6 +30,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
@@ -490,6 +491,10 @@ public class MergeStep extends AbstractExecutionStep {
       // first save, instead of growing the saved record in its page with a second write.
       final List<SetClause.SetItem> folded = foldableCreateItems(nodePattern);
       final Vertex vertex = createVertex(nodePattern, baseResult, folded);
+      // A before-create listener refused the node (issue #14698): the row is dropped, as CREATE drops it and as SQL answers no row
+      // for a refused record, so no clause after this one sees a node that does not exist
+      if (vertex.getIdentity() == null)
+        return List.of();
       if (variable != null)
         baseResult.setProperty(variable, vertex);
       baseResult.setProperty(WAS_CREATED, true);
@@ -1395,6 +1400,9 @@ public class MergeStep extends AbstractExecutionStep {
 
       if (vertex == null) {
         vertex = createVertex(nodePattern, baseResult, null);
+        // The relationships of the path have no endpoint without it: the statement fails, as it does for a refused relationship
+        if (vertex.getIdentity() == null)
+          throw RecordVetoedException.ofCreate(vertex.getTypeName());
         createdHere[i] = true;
         if (nodePattern.getVariable() != null)
           baseResult.setProperty(nodePattern.getVariable(), vertex);
@@ -2023,6 +2031,10 @@ public class MergeStep extends AbstractExecutionStep {
       assignedBySet = 0;
       vertex.save();
     }
+    // A before-create listener refused the node (issue #14698): nothing was created, so nothing is counted, and the caller tells it
+    // by its missing identity
+    if (vertex.getIdentity() == null)
+      return vertex;
     createdRecords().register(vertex);
 
     final QueryStatistics stats = context.getStatistics();

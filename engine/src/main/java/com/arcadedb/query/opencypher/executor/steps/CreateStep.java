@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -230,7 +231,8 @@ public class CreateStep extends AbstractExecutionStep {
                 }
 
                 final Result createdResult = createPatterns(inputResult);
-                buffer.add(createdResult);
+                if (createdResult != null)
+                  buffer.add(createdResult);
               } finally {
                 if (context.isProfiling())
                   cost += System.nanoTime() - begin;
@@ -250,7 +252,8 @@ public class CreateStep extends AbstractExecutionStep {
                 rowCount++;
 
               final Result createdResult = createPatterns(null);
-              buffer.add(createdResult);
+              if (createdResult != null)
+                buffer.add(createdResult);
               createdStandalone = true;
             } finally {
               if (context.isProfiling())
@@ -285,7 +288,7 @@ public class CreateStep extends AbstractExecutionStep {
    * Uses database.transaction() to get automatic retry on MVCC conflicts.
    *
    * @param inputResult input result from previous step (may be null for standalone CREATE)
-   * @return result containing all created elements
+   * @return result containing all created elements, or null when the row is dropped (see {@link #createPaths})
    */
   private Result createPatterns(final Result inputResult) {
     final Database database = context.getDatabase();
@@ -309,12 +312,7 @@ public class CreateStep extends AbstractExecutionStep {
       }
       redirectToLiveRecords(result);
 
-      // Create each path pattern
-      for (final PathPattern pathPattern : createClause.getPathPatterns()) {
-        createPath(pathPattern, result);
-      }
-
-      resultRef.set(result);
+      resultRef.set(createPaths(result) ? result : null);
     }, true);
 
     return resultRef.get();
@@ -351,12 +349,8 @@ public class CreateStep extends AbstractExecutionStep {
         }
         redirectToLiveRecords(result);
 
-        // Create each path pattern
-        for (final PathPattern pathPattern : createClause.getPathPatterns()) {
-          createPath(pathPattern, result);
-        }
-
-        createdResults.add(result);
+        if (createPaths(result))
+          createdResults.add(result);
       }
     }, true);
 
@@ -376,18 +370,40 @@ public class CreateStep extends AbstractExecutionStep {
    * the statement's business until the statement ends - a {@code SET} of the same statement may be what supplies
    * the property (issue #7945). See {@link DeferredExistenceChecks#patternCreate}.
    */
-  private void createPath(final PathPattern pathPattern, final ResultInternal result) {
+  private boolean createPath(final PathPattern pathPattern, final ResultInternal result) {
     try (final DeferredExistenceChecks.PatternCreate ignored = DeferredExistenceChecks.patternCreate(
         (DatabaseInternal) context.getDatabase())) {
-      createPathElements(pathPattern, result);
+      return createPathElements(pathPattern, result);
     }
   }
 
-  private void createPathElements(final PathPattern pathPattern, final ResultInternal result) {
+  /**
+   * Creates every path pattern of the clause for one row, up to the first whose node a before-create listener refused (issue
+   * #14698). The row of a refused node is dropped, as SQL answers no row for a refused record: the clauses after this one never
+   * see a node that does not exist, and the patterns after it are not created, since one of them may name the variable the
+   * refused node was to be bound to. What the patterns before it created stays.
+   *
+   * @return false when the row is dropped
+   */
+  private boolean createPaths(final ResultInternal result) {
+    for (final PathPattern pathPattern : createClause.getPathPatterns())
+      if (!createPath(pathPattern, result))
+        return false;
+    return true;
+  }
+
+  /**
+   * @return false when a before-create listener refused the node of a single-node pattern. A refused node of a path fails the
+   *         statement with {@link RecordVetoedException}: its relationships have no endpoint, and a refused relationship fails the
+   *         statement the same way ({@code GraphEngine.newEdge})
+   */
+  private boolean createPathElements(final PathPattern pathPattern, final ResultInternal result) {
     if (pathPattern.isSingleNode()) {
       // Simple node creation: CREATE (n:Person {name: 'Alice'})
       final NodePattern nodePattern = pathPattern.getFirstNode();
       final Vertex vertex = createVertex(nodePattern, result);
+      if (vertex.getIdentity() == null)
+        return false;
       if (nodePattern.getVariable() != null)
         result.setProperty(nodePattern.getVariable(), vertex);
     } else {
@@ -408,6 +424,8 @@ public class CreateStep extends AbstractExecutionStep {
         // Create vertex if not found
         if (vertex == null) {
           vertex = createVertex(nodePattern, result);
+          if (vertex.getIdentity() == null)
+            throw RecordVetoedException.ofCreate(vertex.getTypeName());
           if (nodePattern.getVariable() != null) {
             result.setProperty(nodePattern.getVariable(), vertex);
           }
@@ -446,6 +464,7 @@ public class CreateStep extends AbstractExecutionStep {
         result.setProperty(pathPattern.getPathVariable(), path);
       }
     }
+    return true;
   }
 
   /**
@@ -454,6 +473,8 @@ public class CreateStep extends AbstractExecutionStep {
    * Supports multi-label vertices. When multiple labels are specified
    * (e.g., CREATE (n:Person:Developer)), a composite type is automatically
    * created that extends all label types.
+   *
+   * @return the vertex, with no identity when a before-create listener refused it
    */
   private Vertex createVertex(final NodePattern pattern, final Result currentResult) {
     // Dynamic labels - CREATE (n:$($label)) - are evaluated for this row first (issue #10683)
@@ -502,6 +523,10 @@ public class CreateStep extends AbstractExecutionStep {
       assignedBySet = 0;
       vertex.save();
     }
+    // A before-create listener refused the node (issue #14698): nothing was created, so nothing is counted, and the caller tells it
+    // by its missing identity
+    if (vertex.getIdentity() == null)
+      return vertex;
     createdRecords().register(vertex);
 
     final QueryStatistics stats = context.getStatistics();
