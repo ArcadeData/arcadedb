@@ -47,6 +47,14 @@ final class AggregationValidator {
       for (final ReturnClause.ReturnItem item : withClause.getItems())
         checkNestedAggregation(item.getExpression(), false);
 
+    // An UNWIND takes its list as one value per row: an aggregate there has no group to fold (issue #14327)
+    if (statement.getClausesInOrder() != null)
+      for (final ClauseEntry entry : statement.getClausesInOrder())
+        if (entry.getType() == ClauseEntry.ClauseType.UNWIND
+            && ((UnwindClause) entry.getTypedClause()).getListExpression().containsAggregation())
+          throw new CommandParsingException(
+              "InvalidAggregation: Aggregation functions are not allowed in UNWIND, compute them in a preceding WITH");
+
     // Check for aggregation in WHERE
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses != null) {
