@@ -25,11 +25,14 @@ import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.schema.VertexType;
 
@@ -61,6 +64,8 @@ public class StatisticsProvider {
   private final DatabaseInternal database;
   private final Map<String, TypeStatistics> typeStatsCache;
   private final Map<String, List<IndexStatistics>> indexStatsCache;
+  // The Cypher TEXT indexes of each type, apart from the key indexes above: they answer a trigram search, never a seek or a range
+  private final Map<String, List<IndexStatistics>> textIndexStatsCache;
   private final Map<String, Double> averageDegreeCache;
   private final Map<String, Double> meanEdgesPerConnectedPairCache;
   // Database-scoped, shared across every StatisticsProvider (i.e. every CypherOptimizer/query) on this
@@ -71,6 +76,7 @@ public class StatisticsProvider {
     this.database = database;
     this.typeStatsCache = new HashMap<>();
     this.indexStatsCache = new HashMap<>();
+    this.textIndexStatsCache = new HashMap<>();
     this.averageDegreeCache = new HashMap<>();
     this.meanEdgesPerConnectedPairCache = new HashMap<>();
     // Some tests subclass StatisticsProvider with a null database, overriding every method that would
@@ -116,6 +122,7 @@ public class StatisticsProvider {
   private void collectIndexStatistics(final DocumentType type) {
     final String typeName = type.getName();
     final List<IndexStatistics> indexStatsList = new ArrayList<>();
+    List<IndexStatistics> textIndexStatsList = null;
 
     // Polymorphic: an index declared on a supertype is inherited by this type and is just as seekable from
     // it, so leaving it out of the statistics is what made the planner fall back to a full label scan for a
@@ -126,8 +133,19 @@ public class StatisticsProvider {
       // Only a key index can anchor a seek or a range scan: a FULL_TEXT, vector or geospatial index handed an
       // equality answers by token or similarity, and misses what it cannot tokenize (issue #8439)
       final List<String> propertyNames = index.getPropertyNamesIfExactKeyLookup();
-      if (propertyNames == null)
+      if (propertyNames == null) {
+        // A TEXT index answers CONTAINS, STARTS WITH and ENDS WITH by its trigrams (issue #13472), in a list of its own
+        try {
+          if (TextTrigramAnalyzer.isTextIndex(index)) {
+            if (textIndexStatsList == null)
+              textIndexStatsList = new ArrayList<>(1);
+            textIndexStatsList.add(new IndexStatistics(typeName, index.getPropertyNames(), false, index.getName(), false, false));
+          }
+        } catch (final IndexException e) {
+          // dropped or rebuilt by a concurrent DDL while being read: not a candidate (issue #8918)
+        }
         continue;
+      }
       try {
         indexStatsList.add(new IndexStatistics(
             typeName,
@@ -138,7 +156,9 @@ public class StatisticsProvider {
             // a range over the leading column of a composite index whose other columns can leave a record without an entry
             // (one indexed BY ITEM, or null in an index that skips nulls) misses it: such an index answers its whole key only,
             // as a hash index does (issue #11576)
-            index.supportsOrderedIterations() && index.prefixReachesEveryRecord(1)
+            index.supportsOrderedIterations() && index.prefixReachesEveryRecord(1),
+            // its whole iteration is n.p IS NOT NULL (issue #12285)
+            SelectExecutionPlanner.isNotNullIndexProperty(index, type) != null
         ));
       } catch (final IndexException e) {
         // dropped or rebuilt by a concurrent DDL while being read: not a candidate (issue #8918)
@@ -146,6 +166,36 @@ public class StatisticsProvider {
     }
 
     indexStatsCache.put(typeName, indexStatsList);
+    if (textIndexStatsList != null)
+      textIndexStatsCache.put(typeName, textIndexStatsList);
+    else
+      textIndexStatsCache.remove(typeName);
+  }
+
+  /**
+   * Whether a {@code BY ITEM} index over a LIST property of the type holds its items under a key that finds every record Cypher
+   * equality finds: the list is declared of STRING or of a whole-number type, whose key is the value itself. A seek of an item
+   * may find more records than the predicate keeps (the WHERE still runs on each), never fewer. Any other list is left to the scan:
+   * <ul>
+   *   <li>an untyped list, or one of LIST, MAP or EMBEDDED, can hold a nested list or map, which is keyed by its text, and Cypher
+   *   equality does not follow it ({@code {k: 1.0}} equals {@code {k: 1}}, the keys {@code {k=1.0}} and {@code {k=1}} differ);</li>
+   *   <li>BOOLEAN, LINK, BINARY and the arrays are keyed by their text;</li>
+   *   <li>FLOAT, DOUBLE and DECIMAL are keyed by their encoding, where Cypher equality compares values ({@code 0.0 = -0.0}, and
+   *   {@code 1.0} equals {@code 1.00});</li>
+   *   <li>a temporal item is keyed at the precision of its type, which a value of another precision has to be narrowed to.</li>
+   * </ul>
+   *
+   * @param typeName     the label the index is read through
+   * @param propertyName the LIST property
+   */
+  public boolean isByItemKeyExact(final String typeName, final String propertyName) {
+    final DocumentType type = database != null ? database.getSchema().getTypeOrNull(typeName) : null;
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null || property.getType() != Type.LIST || property.getOfType() == null)
+      return false;
+    final Type itemType = Type.getTypeByName(property.getOfType());
+    return itemType == Type.STRING || itemType == Type.BYTE || itemType == Type.SHORT || itemType == Type.INTEGER
+        || itemType == Type.LONG;
   }
 
   /**
@@ -166,6 +216,17 @@ public class StatisticsProvider {
    */
   public List<IndexStatistics> getIndexesForType(final String typeName) {
     return indexStatsCache.getOrDefault(typeName, new ArrayList<>());
+  }
+
+  /**
+   * The Cypher TEXT indexes a type can be searched with, its supertypes' included (issue #13472). They are not in
+   * {@link #getIndexesForType}: a TEXT index holds the trigrams of a value, so it answers no seek and no range.
+   *
+   * @param typeName the type name
+   * @return the TEXT indexes, empty when there is none
+   */
+  public List<IndexStatistics> getTextIndexesForType(final String typeName) {
+    return textIndexStatsCache.getOrDefault(typeName, List.of());
   }
 
   /**
@@ -515,6 +576,7 @@ public class StatisticsProvider {
   public void clear() {
     typeStatsCache.clear();
     indexStatsCache.clear();
+    textIndexStatsCache.clear();
     averageDegreeCache.clear();
     meanEdgesPerConnectedPairCache.clear();
   }

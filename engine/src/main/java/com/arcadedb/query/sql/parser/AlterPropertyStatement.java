@@ -25,7 +25,6 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.DocumentValidator.StoredValueConstraints;
 import com.arcadedb.database.ExistingRecordsCheck;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
@@ -89,7 +88,7 @@ public class AlterPropertyStatement extends DDLStatement {
     if (customPropertyName != null) {
       final String customName = customPropertyName.getStringValue();
       final Object oldValue = property.getCustomValue(customName);
-      final Object finalValue = customPropertyValue.execute((Identifiable) null, context);
+      final Object finalValue = PropertyAttributeValues.evaluateConstant(customPropertyValue, context);
       property.setCustomValue(customName, finalValue);
 
       result.setProperty("operation", "alter property custom");
