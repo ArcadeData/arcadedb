@@ -56,8 +56,8 @@ public class TextLevenshteinDistance extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str1 = asString(args[0]);
-    final String str2 = asString(args[1]);
+    final String str1 = requireString(args[0]);
+    final String str2 = requireString(args[1]);
 
     if (str1 == null || str2 == null)
       return null;
