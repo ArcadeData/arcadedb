@@ -39,6 +39,7 @@ import com.arcadedb.serializer.BinaryComparator;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -85,6 +86,14 @@ public class ComparisonExpression implements BooleanExpression {
       };
     }
   }
+
+  // Element comparators of the list comparison below, shared rather than allocated per element pair: they carry no operand
+  // and their memos are immutable snapshots behind a volatile, so concurrent evaluators can use them
+  private static final ComparisonExpression ELEMENT_EQUALS       = valueComparator(Operator.EQUALS);
+  private static final ComparisonExpression ELEMENT_LESS_THAN    = valueComparator(Operator.LESS_THAN);
+  private static final ComparisonExpression ELEMENT_GREATER_THAN = valueComparator(Operator.GREATER_THAN);
+  // listOrder() answer for two lists whose first pair that is not equal has no order
+  private static final int                  UNORDERED            = 2;
 
   private final Expression left;
   private final Operator operator;
@@ -398,10 +407,7 @@ public class ComparisonExpression implements BooleanExpression {
           return operator == Operator.NOT_EQUALS;
         boolean hasNull = false;
         for (int i = 0; i < leftList.size(); i++) {
-          final Object elemResult = new ComparisonExpression(
-              new LiteralExpression(leftList.get(i), ""), Operator.EQUALS,
-              new LiteralExpression(rightList.get(i), ""))
-              .evaluateTernary(null, null);
+          final Object elemResult = ELEMENT_EQUALS.compareValuesTernary(leftList.get(i), rightList.get(i));
           if (elemResult == null)
             hasNull = true;
           else if (!Boolean.TRUE.equals(elemResult))
@@ -412,39 +418,14 @@ public class ComparisonExpression implements BooleanExpression {
         return operator == Operator.EQUALS;
       }
       // List ordering: lexicographic comparison with null propagation
-      final int minSize = Math.min(leftList.size(), rightList.size());
-      for (int i = 0; i < minSize; i++) {
-        final Object elemCmp = new ComparisonExpression(
-            new LiteralExpression(leftList.get(i), ""), Operator.EQUALS,
-            new LiteralExpression(rightList.get(i), ""))
-            .evaluateTernary(null, null);
-        if (elemCmp == null)
-          return null; // null element makes ordering undefined
-        if (Boolean.TRUE.equals(elemCmp))
-          continue; // elements are equal, compare next
-        // Elements differ: check less than
-        final Object ltResult = new ComparisonExpression(
-            new LiteralExpression(leftList.get(i), ""), Operator.LESS_THAN,
-            new LiteralExpression(rightList.get(i), ""))
-            .evaluateTernary(null, null);
-        if (ltResult == null)
-          return null;
-        final boolean isLess = Boolean.TRUE.equals(ltResult);
-        return switch (operator) {
-          case LESS_THAN -> isLess;
-          case GREATER_THAN -> !isLess;
-          case LESS_THAN_OR_EQUAL -> isLess;
-          case GREATER_THAN_OR_EQUAL -> !isLess;
-          default -> null;
-        };
-      }
-      // All compared elements are equal; compare by length
-      final int sizeCmp = Integer.compare(leftList.size(), rightList.size());
+      final int order = listOrder(leftList, rightList);
+      if (order == UNORDERED)
+        return null;
       return switch (operator) {
-        case LESS_THAN -> sizeCmp < 0;
-        case GREATER_THAN -> sizeCmp > 0;
-        case LESS_THAN_OR_EQUAL -> sizeCmp <= 0;
-        case GREATER_THAN_OR_EQUAL -> sizeCmp >= 0;
+        case LESS_THAN -> order < 0;
+        case GREATER_THAN -> order > 0;
+        case LESS_THAN_OR_EQUAL -> order <= 0;
+        case GREATER_THAN_OR_EQUAL -> order >= 0;
         default -> null;
       };
     }
@@ -511,12 +492,54 @@ public class ComparisonExpression implements BooleanExpression {
   private Object coerceTemporal(final Object value) {
     if (!TemporalUtil.isNativeTemporal(value))
       return value;
+    if (value instanceof Timestamp)
+      return TemporalUtil.fromCoreJavaType(value); // its nanos move below the millis the memo key checks, see dateMillis()
     final Object[] memo = temporalCoercionMemo;
     if (memo != null && memo[0] == value && (long) memo[2] == dateMillis(value))
       return memo[1];
     final Object coerced = TemporalUtil.fromCoreJavaType(value);
     temporalCoercionMemo = new Object[] { value, coerced, dateMillis(value) };
     return coerced;
+  }
+
+  /**
+   * Lexicographic order of two lists: -1, 0 or 1, or {@link #UNORDERED} when the first pair that is not equal has no order (a null
+   * element, NaN, values of two types). A nested pair of lists recurses here once, so the cost grows with the nesting depth and not
+   * with 2 or 3 comparisons per level, which is what asking =, < and then > of each nested pair cost.
+   */
+  private static int listOrder(final List<Object> leftList, final List<Object> rightList) {
+    final int minSize = Math.min(leftList.size(), rightList.size());
+    for (int i = 0; i < minSize; i++) {
+      final int order = elementOrder(leftList.get(i), rightList.get(i));
+      if (order != 0)
+        return order;
+    }
+    return Integer.signum(Integer.compare(leftList.size(), rightList.size()));
+  }
+
+  private static int elementOrder(final Object left, final Object right) {
+    // Two lists reach the list branch of compareValuesTernary (a BINARY value is an array, yet compared by its bytes before it)
+    if (left != null && right != null && !(left instanceof byte[]) && !(right instanceof byte[])) {
+      final List<Object> leftList = MultiValue.getMultiValueAsList(left);
+      if (leftList != null) {
+        final List<Object> rightList = MultiValue.getMultiValueAsList(right);
+        if (rightList != null)
+          return listOrder(leftList, rightList);
+      }
+    }
+    final Object equal = ELEMENT_EQUALS.compareValuesTernary(left, right);
+    if (equal == null)
+      return UNORDERED; // null element makes ordering undefined
+    if (Boolean.TRUE.equals(equal))
+      return 0;
+    final Object less = ELEMENT_LESS_THAN.compareValuesTernary(left, right);
+    if (less == null)
+      return UNORDERED;
+    if (Boolean.TRUE.equals(less))
+      return -1;
+    // Not equal and not less is greater only when the pair can be ordered at all: NaN is neither (issue #13856), and a list holding
+    // it has no order at that position, as Neo4j answers
+    return Boolean.TRUE.equals(ELEMENT_GREATER_THAN.compareValuesTernary(left, right)) ? 1 : UNORDERED;
   }
 
   /** Values of two types: never equal, and neither less nor greater than the other. */
@@ -537,6 +560,8 @@ public class ComparisonExpression implements BooleanExpression {
   }
 
   private CypherDateTime adoptZone(final Object raw, final CypherDateTime coerced, final ZoneId zone) {
+    if (raw instanceof Timestamp)
+      return new CypherDateTime(coerced.getValue().withZoneSameInstant(zone)); // not memoized, as in coerceTemporal()
     final Object[] memo = zoneAdoptionMemo;
     // A stored datetime is wrapped afresh per row: equal immutable wrappers share one adoption. equals() ignores the
     // zone-less flag, which is fine because an adoption only runs for the zone-less side of a comparison

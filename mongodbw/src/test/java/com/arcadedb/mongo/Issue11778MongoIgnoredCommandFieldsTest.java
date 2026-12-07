@@ -28,6 +28,7 @@ import com.mongodb.MongoCredential;
 import com.mongodb.MongoException;
 import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Collation;
 import com.mongodb.client.model.CollationStrength;
@@ -68,6 +69,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Issue #12625: {@code insert} and the fields around the specifications of {@code createIndexes} were left out, and the census
  * here could not tell, since it ranged over the tables of {@link MongoCommandFields} rather than over the commands
  * {@link MongoDBDatabaseWrapper#handleCommand} dispatches. It now ranges over the dispatch.
+ * <p>
+ * Issue #13532: {@code getMore} and {@code killCursors} are served by {@link MongoDBBackend} without going through that dispatch,
+ * so they were never checked and the census could not tell either. It now ranges over both routes: {@link #served()}.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -423,6 +427,90 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
     assertThat(indexedProperties("c")).contains(List.of("name"), List.of("arr"));
   }
 
+  // ---------------------------------------------------------------------------------------------------------------------------
+  // issue #13532: getMore and killCursors, served past the dispatch of the database
+  // ---------------------------------------------------------------------------------------------------------------------------
+
+  @Test
+  void getMoreRefusesAFieldItWouldIgnoreAndLeavesTheCursorWhereItWas() {
+    final long cursor = openCursor();
+
+    assertUnknownField(new Document("getMore", cursor).append("collection", "c").append("bogusOption", true), "getMore.bogusOption");
+    // a field of find is not one of getMore
+    assertUnknownField(new Document("getMore", cursor).append("collection", "c").append("filter", new Document()), "getMore.filter");
+    assertRefused(new Document("getMore", cursor).append("collection", "c").append("term", 1L), BAD_VALUE, "term");
+
+    // no refused getMore read a row: the second document is still the next one
+    final Document reply = mongoDatabase.runCommand(new Document("getMore", cursor).append("collection", "c"));
+    assertThat(reply.get("ok")).isEqualTo(1.0);
+    assertThat(((Document) reply.get("cursor")).getList("nextBatch", Document.class)).extracting(d -> d.get("_id")).containsExactly(2);
+  }
+
+  @Test
+  void getMoreRefusesAFieldItWouldIgnoreWhateverTheCursorItNames() {
+    // not a cursor of a find: the request would go to the library, which reads the fields it knows
+    assertUnknownField(new Document("getMore", 987_654_321L).append("collection", "c").append("bogusOption", true), "getMore.bogusOption");
+    assertUnknownField(new Document("killCursors", "c").append("cursors", List.of(987_654_321L)).append("bogusOption", true),
+        "killCursors.bogusOption");
+    // and on the admin namespace, whose cursors are the library's
+    final MongoDatabase admin = client.getDatabase("admin");
+    assertThatThrownBy(() -> admin.runCommand(new Document("killCursors", "c").append("cursors", List.of(987_654_321L)).append("bogusOption", true)))
+        .isInstanceOfSatisfying(MongoCommandException.class, e -> assertThat(e.getErrorCode()).isEqualTo(UNKNOWN_FIELD));
+    assertThat(admin.runCommand(new Document("killCursors", "c").append("cursors", List.of(987_654_321L))).get("ok")).isEqualTo(1.0);
+  }
+
+  @Test
+  void killCursorsRefusesAFieldItWouldIgnoreWithNoCursorKilled() {
+    final long cursor = openCursor();
+
+    assertUnknownField(new Document("killCursors", "c").append("cursors", List.of(cursor)).append("bogusOption", true),
+        "killCursors.bogusOption");
+    assertUnknownField(new Document("killCursors", "c").append("cursors", List.of(cursor)).append("batchSize", 1), "killCursors.batchSize");
+
+    // the cursor is still there
+    assertOk(new Document("getMore", cursor).append("collection", "c").append("batchSize", 1));
+  }
+
+  @Test
+  void getMoreAndKillCursorsStillTakeTheArgumentsADriverAdds() {
+    final long cursor = openCursor();
+    final Document reply = mongoDatabase.runCommand(new Document("getMore", cursor).append("collection", "c").append("batchSize", 1)
+        .append("maxTimeMS", 60_000).append("comment", "x").append("rawData", false));
+    assertThat(reply.get("ok")).isEqualTo(1.0);
+    assertThat(((Document) reply.get("cursor")).getList("nextBatch", Document.class)).hasSize(1);
+
+    final long killed = openCursor();
+    final Document kill = mongoDatabase.runCommand(new Document("killCursors", "c").append("cursors", List.of(killed)).append("comment", "x")
+        .append("maxTimeMS", 60_000));
+    assertThat(kill.get("ok")).isEqualTo(1.0);
+    assertThat(kill.getList("cursorsKilled", Long.class)).containsExactly(killed);
+  }
+
+  @Test
+  void theDriverStillReadsACursorInBatchesAndClosesIt() {
+    final List<Object> ids = new ArrayList<>();
+    for (final Document document : collection.find().batchSize(1))
+      ids.add(document.get("_id"));
+    assertThat(ids).containsExactlyInAnyOrder(1, 2);
+
+    final long closed;
+    try (final MongoCursor<Document> cursor = collection.find().batchSize(1).iterator()) {
+      cursor.next();
+      closed = cursor.getServerCursor().getId();
+    }
+    // the driver's killCursors was served: the cursor it closed is gone
+    assertThatThrownBy(() -> mongoDatabase.runCommand(new Document("getMore", closed).append("collection", "c")))
+        .isInstanceOf(MongoCommandException.class).hasMessageContaining(String.valueOf(closed));
+  }
+
+  /** A cursor of a {@code find} on the two documents of the collection with the first one read: its id. */
+  private long openCursor() {
+    final Document reply = mongoDatabase.runCommand(new Document("find", "c").append("sort", new Document("_id", 1)).append("batchSize", 1));
+    final long id = ((Number) ((Document) reply.get("cursor")).get("id")).longValue();
+    assertThat(id).as("a find that leaves a document unread answers the id of its cursor").isNotZero();
+    return id;
+  }
+
   private List<List<String>> indexedProperties(final String type) {
     final List<List<String>> properties = new ArrayList<>();
     for (final TypeIndex index : serverDatabase().getSchema().getType(type).getAllIndexes(false))
@@ -464,18 +552,26 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
         "$db", "lsid", "txnNumber"));
     documented.put("createIndexes", List.of("createIndexes", "indexes", "writeConcern", "commitQuorum", "comment", "maxTimeMS", "$db",
         "lsid"));
+    documented.put("getMore", List.of("getMore", "collection", "batchSize", "maxTimeMS", "comment", "term", "lastKnownCommittedOpTime",
+        "includeQueryStatsMetrics", "$db", "lsid"));
+    documented.put("killCursors", List.of("killCursors", "cursors", "comment", "$db", "lsid"));
     return documented;
   }
 
   @Test
   void everyDocumentedFieldIsEitherAppliedOrRefusedByNameNeverUnknown() {
     final Map<String, List<String>> documented = documentedFields();
-    // the authority is the dispatch, not the tables: a command handleCommand routes and no table knows is the defect of issue #12625
-    final Set<String> dispatched = MongoDBDatabaseWrapper.commands();
+    // the authority is the two dispatches, not the tables: a command the plugin serves and no table knows is the defect of issues
+    // #12625 (insert and createIndexes) and #13532 (getMore and killCursors, served by another route than the first census read)
+    final Set<String> dispatched = served();
     // the scan still reaches the dispatch of MongoDBDatabaseWrapper.handleCommand
-    assertThat(dispatched).as("MongoDBDatabaseWrapper.commands(): the commands handleCommand dispatches")
+    assertThat(MongoDBDatabaseWrapper.commands()).as("MongoDBDatabaseWrapper.commands(): the commands handleCommand dispatches")
         .contains("find", "count", "aggregate", "update", "delete", "create", "insert", "createIndexes");
-    assertThat(MongoCommandFields.contexts()).as("every command handleCommand dispatches has a table in MongoCommandFields")
+    // the scan still reaches getMore and killCursors, which MongoDBBackend.handleCommandOrCursor serves
+    assertThat(MongoDBBackend.cursorCommands()).as("MongoDBBackend.cursorCommands(): the commands on a cursor the backend serves itself")
+        .containsExactlyInAnyOrder("getMore", "killCursors");
+    assertThat(dispatched).as("the commands of both routes").contains("find", "getMore", "killCursors");
+    assertThat(MongoCommandFields.contexts()).as("every command the plugin serves has a table in MongoCommandFields")
         .containsAll(dispatched);
     assertThat(commandsOf(MongoCommandFields.contexts())).as("a table of MongoCommandFields no dispatched command reads is dead")
         .containsExactlyInAnyOrderElementsOf(dispatched);
@@ -498,10 +594,12 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
             .isTrue();
       }
       // a field is in one table only: what is applied is not refused
-      assertThat(MongoCommandFields.accepted(context)).as(context).doesNotContainAnyElementsOf(MongoCommandFields.unsupported(context));
+      // (noneMatch and not doesNotContainAnyElementsOf, which refuses an empty set: killCursors has no unsupported field)
+      final Set<String> unsupported = MongoCommandFields.unsupported(context);
+      assertThat(MongoCommandFields.accepted(context)).as(context).noneMatch(unsupported::contains);
       if (!statement)
         assertThat(MongoCommandFields.generic()).as(context).doesNotContainAnyElementsOf(MongoCommandFields.accepted(context))
-            .doesNotContainAnyElementsOf(MongoCommandFields.unsupported(context));
+            .noneMatch(unsupported::contains);
     }
   }
 
@@ -552,6 +650,7 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
     values.put("expireAfterSeconds", 60);
     values.put("encryptedFields", new Document("fields", List.of()));
     values.put("flags", 1);
+    values.put("lastKnownCommittedOpTime", new Document("ts", new Date()).append("t", 1L));
     values.put("commitQuorum", "majority");
     values.put("ignoreUnknownIndexOptions", true);
     return values;
@@ -594,6 +693,11 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
     values.put("documents", List.of(new Document("a", 1), new Document("a", 2)));
     values.put("indexes", List.of(new Document("key", new Document("b", 1)).append("name", "b_1")));
     values.put("v", 2);
+    // the cursor is the one with() opens
+    values.put("getMore", 0L);
+    values.put("killCursors", "c");
+    values.put("collection", "c");
+    values.put("cursors", List.of());
     return values;
   }
 
@@ -603,15 +707,16 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
     final Map<String, Object> refused = refusedValues();
     int sent = 0;
 
-    // the commands handleCommand dispatches, and the statements of the ones that have statements
-    final Set<String> dispatched = MongoDBDatabaseWrapper.commands();
+    // the commands handleCommand dispatches and the ones on a cursor, and the statements of the ones that have statements
+    final Set<String> dispatched = served();
     final List<String> contexts = new ArrayList<>(dispatched);
     for (final String context : MongoCommandFields.contexts())
       if (context.contains(".") && dispatched.contains(context.substring(0, context.indexOf('.'))))
         contexts.add(context);
-    // the scan still reaches the dispatch of MongoDBDatabaseWrapper.handleCommand, the two commands of issue #12625 included
-    assertThat(contexts).as("MongoDBDatabaseWrapper.commands() and the statements of MongoCommandFields")
-        .contains("find", "insert", "createIndexes", "update.updates", "delete.deletes");
+    // the scan still reaches the dispatch of MongoDBDatabaseWrapper.handleCommand, the two commands of issue #12625 included, and
+    // getMore and killCursors, the two MongoDBBackend.handleCommandOrCursor serves (issue #13532)
+    assertThat(contexts).as("MongoDBDatabaseWrapper.commands(), MongoDBBackend.cursorCommands() and the statements of MongoCommandFields")
+        .contains("find", "insert", "createIndexes", "update.updates", "delete.deletes", "getMore", "killCursors");
 
     for (final String context : contexts) {
       writesTo = "censusAccepted";
@@ -654,7 +759,7 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
         "autocommit", "startTransaction", "readConcern", "writeConcern", "apiVersion", "apiStrict", "apiDeprecationErrors", "comment",
         "maxTimeMS");
 
-    for (final String context : MongoDBDatabaseWrapper.commands()) {
+    for (final String context : served()) {
       final de.bwaldvogel.mongo.bson.Document command = new de.bwaldvogel.mongo.bson.Document(context, "c");
       for (final String argument : generic)
         command.put(argument, 1);
@@ -693,8 +798,28 @@ class Issue11778MongoIgnoredCommandFieldsTest extends BaseMongoServerTest {
             List.of(new Document("key", new Document("a", 1)).append("name", "a_1")));
         yield "createIndexes".equals(field) || "indexes".equals(field) ? command : command.append(field, value);
       }
+      // each on a cursor of its own, opened by a find that leaves a document unread: "getMore", "collection" and "killCursors",
+      // "cursors" are the fields of the base command itself
+      case "getMore" -> {
+        final Document command = new Document("getMore", openCursor()).append("collection", "c");
+        yield "getMore".equals(field) || "collection".equals(field) ? command : command.append(field, value);
+      }
+      case "killCursors" -> {
+        final Document command = new Document("killCursors", "c").append("cursors", List.of(openCursor()));
+        yield "killCursors".equals(field) || "cursors".equals(field) ? command : command.append(field, value);
+      }
       default -> throw new IllegalArgumentException(context);
     };
+  }
+
+  /**
+   * Every command the plugin serves itself, by whichever route: the ones {@link MongoDBDatabaseWrapper#handleCommand} dispatches,
+   * and the ones on a cursor, which {@link MongoDBBackend} serves before that dispatch is reached (issue #13532).
+   */
+  private static Set<String> served() {
+    final Set<String> served = new HashSet<>(MongoDBDatabaseWrapper.commands());
+    served.addAll(MongoDBBackend.cursorCommands());
+    return served;
   }
 
   /** The commands among the contexts of the tables: a statement of a write ({@code update.updates}) is not one. */
