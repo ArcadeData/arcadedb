@@ -62,6 +62,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1956,8 +1957,9 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
    * keeps one slice per CONCRETE type (issue #8426), so a lookup of {@code K} with {@code KC EXTENDS K} has to read
    * both slices, exactly as a query for {@code K} reads both types' buckets on the record path.
    *
-   * @return {@code requested} itself when none of its types has a sub-type to add, else a new array with each type
-   * followed by the sub-types it brought, without duplicates. Callers must not modify the result.
+   * @return {@code requested} itself when none of its types has a sub-type to add and none is repeated, else a new array with
+   * each type followed by the sub-types it brought, without duplicates: a type list is a set, so {@code [:R|R]} reads the slice of
+   * {@code R} once (issue #14111). Callers must not modify the result.
    */
   @Override
   public String[] resolveEdgeTypes(final String... requested) {
@@ -1972,13 +1974,22 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
         expanded = true;
         break;
       }
-    if (!expanded)
+    if (!expanded && !hasRepeatedType(requested))
       return requested;
 
     final Set<String> resolved = new LinkedHashSet<>();
     for (final String type : requested)
       resolved.addAll(Arrays.asList(expandEdgeType(type)));
     return resolved.toArray(new String[0]);
+  }
+
+  /** Whether a type is named twice: a handful of names, so the quadratic scan beats a set. */
+  private static boolean hasRepeatedType(final String[] types) {
+    for (int i = 1; i < types.length; i++)
+      for (int j = 0; j < i; j++)
+        if (Objects.equals(types[i], types[j]))
+          return true;
+    return false;
   }
 
   /** The types-change serial of the schema: what the expansions {@link #resolveEdgeTypes} answers are cached under. */
