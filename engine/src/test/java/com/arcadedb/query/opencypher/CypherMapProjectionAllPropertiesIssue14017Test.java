@@ -41,6 +41,8 @@ class CypherMapProjectionAllPropertiesIssue14017Test extends TestHelper {
     assertThat(value("CREATE (n:MPX {a:1, b:2}) RETURN n {a: null, .*} AS v")).isEqualTo(map("a", null, "b", 2L));
     assertThat(value("CREATE (n:MPX {a:1, b:2}) RETURN n {k: n.a + 1, .*} AS v")).isEqualTo(map("k", 2L, "a", 1L, "b", 2L));
     assertThat(value("CREATE (n:MPX {a:1, b:2}) RETURN n {.*, .a} AS v")).isEqualTo(map("a", 1L, "b", 2L));
+    // a repeated .* is still applied once, first: the entry written between the two is kept
+    assertThat(value("CREATE (n:MPX {a:1, b:2}) RETURN n {.*, a: 9, .*} AS v")).isEqualTo(map("a", 9L, "b", 2L));
   }
 
   @Test
