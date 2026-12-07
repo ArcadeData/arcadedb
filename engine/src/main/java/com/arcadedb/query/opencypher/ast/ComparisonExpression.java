@@ -588,6 +588,7 @@ public class ComparisonExpression implements BooleanExpression {
     return 0;
   }
 
+  // One key array per map and comparison: an ordering of two maps is rare and the maps are a few keys long, so no cache is kept
   private static Object[] sortedKeys(final Map<?, ?> map) {
     final Object[] keys = map.keySet().toArray();
     if (keys.length > 1)

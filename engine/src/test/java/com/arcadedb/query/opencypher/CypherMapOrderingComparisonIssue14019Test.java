@@ -65,7 +65,9 @@ class CypherMapOrderingComparisonIssue14019Test extends TestHelper {
   // An unknown value, a NaN or two values of two types where the keys are the same leave the order unknown
   @ParameterizedTest(name = "{0}")
   @ValueSource(strings = { "{a:'x'} < {a:1}", "{a:1} < {a:null}", "{a:null} >= {a:null}", "{a:null,b:1} < {a:1,b:2}",
-      "{a:(0.0/0.0)} < {a:1}", "{a:1} >= {a:(0.0/0.0)}", "{a:{b:(0.0/0.0)}} > {a:{b:1}}", "[{a:null}] < [{a:1}]" })
+      "{a:(0.0/0.0)} < {a:1}", "{a:1} >= {a:(0.0/0.0)}", "{a:{b:(0.0/0.0)}} > {a:{b:1}}", "[{a:null}] < [{a:1}]",
+      // Points nested in a map keep the point rule: no order under < and >
+      "{a:point({x:1,y:2})} < {a:point({x:1,y:3})}", "{a:point({x:1,y:2})} >= {a:point({x:1,y:3})}" })
   void anUnknownOrIncomparableValueMakesTheOrderingNull(final String expression) {
     assertThat(value(expression)).isNull();
   }
