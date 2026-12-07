@@ -128,6 +128,10 @@ class RoundExtremePrecisionTest extends TestHelper {
       assertThat(roundToWhole(value)).as("round(%s)", value).isEqualTo(SATURATED);
       assertThat(roundToWhole(-value)).as("round(%s)", -value).isEqualTo(-SATURATED);
     }
+    // NaN and the infinities are answered before the rounding, so they do not saturate
+    assertThat(roundToWhole(Double.POSITIVE_INFINITY)).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(roundToWhole(Double.NEGATIVE_INFINITY)).isEqualTo(Double.NEGATIVE_INFINITY);
+    assertThat(roundToWhole(Double.NaN)).isNaN();
     // a whole number inside the long range is answered as it is
     assertThat(roundToWhole(1.0e18)).isEqualTo(1.0e18);
     assertThat(roundToWhole(0x1p52 + 1)).isEqualTo(0x1p52 + 1);
