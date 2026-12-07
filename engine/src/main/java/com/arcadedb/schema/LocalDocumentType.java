@@ -1197,9 +1197,10 @@ public class LocalDocumentType implements DocumentType {
       // ConcurrentHashMap, so the reservation cannot silently evict whoever already holds the name - a plain
       // put() would leave two types answering to one - and the database WRITE LOCK around it, which is the lock
       // TypeBuilder.createInternal does its own check-then-put under, so a concurrent CREATE TYPE either loses
-      // the name to us or is refused by it. Everything expensive stays outside: the bucket renames above each
-      // wait for the whole database's page flush queue to drain. Refusing here unwinds through the catch below,
-      // which puts the buckets renamed above back under their old names.
+      // the name to us or is refused by it. Where the file moves run depends on the path: a TIMESERIES rename does
+      // them outside the lock, any other type inside the recording session that publishes them, so under the write
+      // lock, and each bucket rename waits for the whole database's page flush queue to drain. Refusing here
+      // unwinds through the catch below, which puts the buckets renamed above back under their old names.
       ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance().executeInWriteLock(() -> {
         final DocumentType holder = schema.typeMap().putIfAbsent(newName, this);
         if (holder != null && !(targetIsOwnReservation && holder == this))
@@ -1338,7 +1339,8 @@ public class LocalDocumentType implements DocumentType {
    * can land after it: renamed anyway, the bucket would share its name with that one in the file manager and in the schema, and the
    * next open of the database would fail. The claim is a {@code putIfAbsent} on the schema's bucket map under the database write
    * lock, the lock {@link LocalSchema#createBucket} registers a new bucket under after checking its name again, so exactly one of
-   * the two gets the name. Only the claim is under the lock: the rename itself waits for the whole database's pages to be flushed.
+   * the two gets the name. The claim alone is under the lock taken here: the rename itself waits for the whole database's pages to
+   * be flushed, and runs under the write lock too when the caller is a rename inside a recording session (any non-TIMESERIES type).
    * The claim is given back if the rename fails, and once it succeeded {@link #rekeyBucket} retires the previous key.
    *
    * @throws AlreadyExistsException if another bucket holds the name, with nothing moved

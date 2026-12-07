@@ -109,6 +109,10 @@ class TypeRenamePublishesWithItsFilesTest {
 
     replicated.getSchema().getType("T").rename("T2");
 
+    assertThat(ran.get())
+        .as("a leader check outside the recording session saw the moved files: the window between the file moves and the session that publishes them is open")
+        .isFalse();
+
     final List<List<Object>> entries = broker.calls("replicateSchema");
     assertThat(entries).isNotEmpty();
     for (final List<Object> entry : entries) {
