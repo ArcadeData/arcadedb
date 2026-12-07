@@ -333,7 +333,7 @@ final class FunctionArgumentValidator {
       for (final Expression arg : args) {
         final Double literal = floatLiteralValue(arg);
         if (literal != null)
-          throw CypherFunctionHelper.typeMismatch("range", "an INTEGER", literal);
+          throw CypherFunctionHelper.staticTypeMismatch("range", "an INTEGER", literal);
       }
     if (args.size() == 1) {
       final Expression arg = args.get(0);
