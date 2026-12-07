@@ -1270,6 +1270,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     for (int i = 0; i < childCount; i++) {
       final ParseTree child = ctx.getChild(i);
       if (child instanceof Cypher25Parser.NodePatternContext) {
+        // (a) (b): refused as in Neo4j, the second node used to be dropped silently (issue #14037)
+        ParserUtils.refuseJuxtaposedNodePattern(ctx, i);
         final NodePattern node = visitNodePattern((Cypher25Parser.NodePatternContext) child);
         // A node pattern written right after an unquantified parenthesized path is that path's last node (GQL
         // juxtaposition): the two are one node, not two consecutive ones
