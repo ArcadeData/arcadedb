@@ -29,16 +29,13 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
-import io.grpc.stub.StreamObserver;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -110,8 +107,8 @@ public class GrpcBulkInsertPartialFailureIT extends BaseGrpcServerTest {
     return stub.bulkInsert(request.build());
   }
 
-  private String uniqueType(final String prefix) {
-    final String type = prefix + System.currentTimeMillis();
+  /** A document type with a unique key. The fixture gives every test a database of its own, so the name need not be unique. */
+  private String keyedType(final String type) {
     cmd("CREATE DOCUMENT TYPE " + type);
     cmd("CREATE PROPERTY " + type + ".k LONG");
     cmd("CREATE INDEX ON " + type + " (k) UNIQUE");
@@ -120,7 +117,7 @@ public class GrpcBulkInsertPartialFailureIT extends BaseGrpcServerTest {
 
   @Test
   void aFailureAfterACommittedBatchAnswersTheCountsOfWhatStands() {
-    final String type = uniqueType("PartialBatch");
+    final String type = keyedType("PartialBatch");
 
     // batches of 3: rows 0,1,2 commit, the batch 2,3,4 is refused at its commit (the key 2 is stored), 5 and 6 are never applied
     final InsertSummary summary = bulk(type, InsertOptions.TransactionMode.PER_BATCH, 0, 1, 2, 2, 3, 4, 5, 6);
@@ -133,8 +130,34 @@ public class GrpcBulkInsertPartialFailureIT extends BaseGrpcServerTest {
   }
 
   @Test
+  void aFailureAfterACommittedRowAnswersTheCountsOfWhatStands() {
+    final String type = keyedType("PartialRow");
+
+    // every row is its own transaction: 0 and 1 commit, the second 1 is refused at its commit, 2 is never applied
+    final InsertSummary summary = bulk(type, InsertOptions.TransactionMode.PER_ROW, 0, 1, 1, 2);
+
+    assertThat(stored(type)).isEqualTo(2);
+    assertThat(summary.getReceived()).isEqualTo(4);
+    assertThat(summary.getInserted()).as("inserted counts what stands").isEqualTo(2);
+    assertThat(summary.getFailed()).isEqualTo(2);
+    assertThat(summary.getErrorsList()).hasSize(1);
+    assertThat(summary.getErrorsList()).anyMatch(e -> "CONFLICT".equals(e.getCode()) && e.getRowIndex() == -1);
+  }
+
+  @Test
+  void aFailureOfTheOnlyCommitIsStillAnErrorStatus() {
+    final String type = keyedType("PartialRequest");
+    cmd("INSERT INTO " + type + " SET k = 2");
+
+    // one transaction for the whole request: its commit is refused, so nothing of the call stands and the status says so
+    assertThatThrownBy(() -> bulk(type, InsertOptions.TransactionMode.PER_REQUEST, 0, 1, 2, 3)).isInstanceOfSatisfying(
+        StatusRuntimeException.class, e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.ALREADY_EXISTS));
+    assertThat(stored(type)).isEqualTo(1);
+  }
+
+  @Test
   void aFailureWithNothingCommittedIsStillAnErrorStatus() {
-    final String type = uniqueType("PartialNothing");
+    final String type = keyedType("PartialNothing");
     cmd("INSERT INTO " + type + " SET k = 0");
 
     assertThatThrownBy(() -> bulk(type, InsertOptions.TransactionMode.PER_BATCH, 0, 1, 2, 3)).isInstanceOfSatisfying(
