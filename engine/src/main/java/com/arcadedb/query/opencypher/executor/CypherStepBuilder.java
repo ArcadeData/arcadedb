@@ -1010,14 +1010,23 @@ final class CypherStepBuilder {
           // A MERGE before it runs for every row before the DELETE removes what it looks up for the next one (issue #14502)
           if (eagerness.needsBarrierAfterMerge(deleteClause))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
-          final boolean eagerMaterialize = EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
+          final boolean readFirst = EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
               || EagerBarriers.deleteMayTargetTaintedVariable(deleteClause, disconnectedTaintedVariables)
               || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, relationshipsWalkedBefore)
               || EagerBarriers.deleteNeedsEagerReRead(deleteClause, currentSegmentMatchClauses, currentSegmentBindings,
                   rowsMayRepeatBefore)
               // a subquery before it reads the graph again for the rows that follow (issue #13653)
               || subqueryReadsPerRow;
-          final DeleteStep deleteStep = new DeleteStep(deleteClause, context, eagerMaterialize);
+          // The MATCH binds the same node again for a row not read yet (issue #13673): the nodes are deleted once the input is
+          // used up. Not when a clause after the DELETE reads the graph, which must not find them still there, nor in a subquery
+          // body, whose rows the outer clauses read while it streams: the rows are read first there
+          final boolean nodesReadAgain = !readFirst
+              && EagerBarriers.nodesMayBeReadAgain(deleteClause, currentSegmentMatchClauses, currentSegmentBindings,
+              rowsMayRepeatBefore);
+          final boolean delayDelete = nodesReadAgain && initialStep == null
+              && !GraphReadAnalysis.graphReadFollows(clausesInOrder, entryIndex);
+          final boolean eagerMaterialize = readFirst || (nodesReadAgain && !delayDelete);
+          final DeleteStep deleteStep = new DeleteStep(deleteClause, context, eagerMaterialize, delayDelete);
           deleteStep.setPrevious(currentStep);
           currentStep = deleteStep;
           eagerness.observeWriteClause();
