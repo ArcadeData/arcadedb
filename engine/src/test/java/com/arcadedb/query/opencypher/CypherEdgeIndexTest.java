@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -738,6 +739,198 @@ class CypherEdgeIndexTest {
       try (final ResultSet rs = database.query("opencypher", query)) {
         return ((Number) rs.next().getProperty("c")).longValue();
       }
+    }
+  }
+
+  /**
+   * Issue #13268: an undirected pattern seeks the relationship index like the directed one, and answers what the expansion of the
+   * pattern answers: every edge once in each order of its endpoints, a self-loop once.
+   */
+  @Nested
+  class Issue13268UndirectedEdgeIndexSeek extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE INDEX relates_uuid IF NOT EXISTS FOR ()-[e:RELATES_TO]-() ON (e.uuid)");
+        database.command("opencypher", "CREATE (:Entity {name: 'a'}), (:Entity {name: 'b'}), (:Entity:Person {name: 'c'}), (:Other {name: 'o'})");
+        database.command("opencypher",
+            "MATCH (a {name: 'a'}), (b {name: 'b'}), (c {name: 'c'}), (o {name: 'o'}) "
+                + "CREATE (a)-[:RELATES_TO {uuid: 'e1'}]->(b), (b)-[:RELATES_TO {uuid: 'e2'}]->(a), (c)-[:RELATES_TO {uuid: 'e3'}]->(c), "
+                + "(a)-[:RELATES_TO {uuid: 'e4'}]->(c), (o)-[:RELATES_TO {uuid: 'e5'}]->(a), "
+                + "(a)-[:RELATES_TO {uuid: 'e6'}]->(b), (a)-[:RELATES_TO {uuid: 'e6'}]->(b)");
+      });
+    }
+
+    @Test
+    void everyEdgeIsBoundInBothOrdersAndASelfLoopOnce() {
+      final String plan = plan("MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN ['e1', 'e3'] RETURN e.uuid AS u");
+      assertThat(plan).contains("MATCH EDGE BY INDEX");
+      // the step describes the hop as written: no arrow head
+      assertThat(plan).contains("(n:Entity)-[e:RELATES_TO]-(m:Entity)").doesNotContain("]->");
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN ['e1', 'e3'] RETURN e.uuid + ':' + n.name + m.name AS r"))
+          .containsExactlyInAnyOrder("e1:ab", "e1:ba", "e3:cc");
+    }
+
+    @Test
+    void theSeekAnswersWhatTheExpansionAnswers() {
+      // 'e.uuid + ""' keeps the predicate away from the index: the label scan and expansion is the oracle
+      final String seek = "MATCH (n:Entity)-[e:RELATES_TO]-(m) WHERE e.uuid IN ['e1', 'e2', 'e3', 'e4', 'e5'] RETURN e.uuid + ':' + n.name + m.name AS r";
+      final String scan = "MATCH (n:Entity)-[e:RELATES_TO]-(m) WHERE e.uuid + '' IN ['e1', 'e2', 'e3', 'e4', 'e5'] RETURN e.uuid + ':' + n.name + m.name AS r";
+      assertThat(plan(seek)).contains("MATCH EDGE BY INDEX");
+      assertThat(plan(scan)).doesNotContain("MATCH EDGE BY INDEX");
+      assertThat(rows(seek)).containsExactlyInAnyOrderElementsOf(rows(scan));
+    }
+
+    @Test
+    void theEndpointLabelsFilterEachOrder() {
+      // e5 joins an Other vertex and an Entity: only the order that puts the Entity first matches (n:Entity)-[e]-(m:Other)
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m:Other) WHERE e.uuid = 'e5' RETURN e.uuid + ':' + n.name + m.name AS r"))
+          .containsExactly("e5:ao");
+      assertThat(rows("MATCH (n:Person)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid = 'e4' RETURN e.uuid + ':' + n.name + m.name AS r"))
+          .containsExactly("e4:ca");
+    }
+
+    @Test
+    void aRepeatedEndpointVariableStillMeansASelfLoop() {
+      assertThat(rows("MATCH (n)-[e:RELATES_TO]-(n) WHERE e.uuid IN ['e1', 'e3'] RETURN e.uuid AS r")).containsExactly("e3");
+    }
+
+    @Test
+    void parallelEdgesAreEachBoundInBothOrders() {
+      // e6 names two parallel edges between a and b: four rows of the pattern, two edges, one distinct uuid
+      final String match = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid = 'e6' ";
+      assertThat(plan(match + "RETURN 1 AS r")).contains("MATCH EDGE BY INDEX");
+      assertThat(rows(match + "RETURN n.name + m.name AS r")).containsExactlyInAnyOrder("ab", "ab", "ba", "ba");
+      assertThat(rows(match + "RETURN count(*) AS r")).containsExactly("4");
+      assertThat(rows(match + "RETURN count(e) + ':' + count(DISTINCT e) AS r")).containsExactly("4:2");
+      assertThat(rows(match + "RETURN DISTINCT e.uuid AS r")).containsExactly("e6");
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN ['e1', 'e3'] WITH e.uuid AS u, count(*) AS c RETURN u + ':' + c AS r"))
+          .containsExactlyInAnyOrder("e1:2", "e3:1");
+    }
+
+    @Test
+    void everyFormOfTheKeyValueSeeksAndAnswersTheSame() {
+      final String parameterList = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN $l RETURN e.uuid + ':' + n.name + m.name AS r";
+      final String parameter = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid = $u RETURN e.uuid + ':' + n.name + m.name AS r";
+      final String inline = "MATCH (n:Entity)-[e:RELATES_TO {uuid: 'e1'}]-(m:Entity) RETURN e.uuid + ':' + n.name + m.name AS r";
+      assertThat(plan(parameterList, Map.of("l", List.of("e1")))).contains("MATCH EDGE BY INDEX");
+      assertThat(plan(parameter, Map.of("u", "e1"))).contains("MATCH EDGE BY INDEX");
+      assertThat(plan(inline)).contains("MATCH EDGE BY INDEX");
+      assertThat(rows(parameterList, Map.of("l", List.of("e1", "e3", "missing")))).containsExactlyInAnyOrder("e1:ab", "e1:ba", "e3:cc");
+      assertThat(rows(parameter, Map.of("u", "e1"))).containsExactlyInAnyOrder("e1:ab", "e1:ba");
+      assertThat(rows(inline)).containsExactlyInAnyOrder("e1:ab", "e1:ba");
+    }
+
+    @Test
+    void anEmptyOrNullKeyListFindsNothing() {
+      final String in = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN $l RETURN e.uuid AS r";
+      assertThat(rows(in, Map.of("l", List.of()))).isEmpty();
+      assertThat(rows(in, Map.of("l", Collections.singletonList(null)))).isEmpty();
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid = null RETURN e.uuid AS r")).isEmpty();
+    }
+
+    @Test
+    void thePredicatesBesideTheKeyStillFilterEachOrder() {
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN ['e1', 'e4'] AND n.name = 'a' RETURN e.uuid + ':' + n.name + m.name AS r"))
+          .containsExactlyInAnyOrder("e1:ab", "e4:ac");
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN ['e1', 'e4'] AND (n.name = 'a' OR m.name = 'a') "
+          + "RETURN e.uuid + ':' + n.name + m.name AS r")).containsExactlyInAnyOrder("e1:ab", "e1:ba", "e4:ac", "e4:ca");
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE e.uuid IN ['e1', 'e6'] AND NOT m.name = 'b' "
+          + "RETURN e.uuid + ':' + n.name + m.name AS r")).containsExactlyInAnyOrder("e1:ba", "e6:ba", "e6:ba");
+      // an OR of two keys is not one key list: the seek may serve it, and must answer what the scan does
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]-(m) WHERE e.uuid = 'e1' OR e.uuid = 'e5' RETURN e.uuid + ':' + n.name + m.name AS r"))
+          .containsExactlyInAnyOrder("e1:ab", "e1:ba", "e5:ao");
+    }
+
+    @Test
+    void theDirectedFormsKeepTheirOneOrder() {
+      assertThat(rows("MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity) WHERE e.uuid = 'e1' RETURN e.uuid + ':' + n.name + m.name AS r"))
+          .containsExactly("e1:ab");
+      assertThat(rows("MATCH (n:Entity)<-[e:RELATES_TO]-(m:Entity) WHERE e.uuid = 'e1' RETURN e.uuid + ':' + n.name + m.name AS r"))
+          .containsExactly("e1:ba");
+    }
+
+    @Test
+    void anEdgeTypeDeclaredUnidirectionalAnswersBothOrdersToo() {
+      database.command("sql", "CREATE EDGE TYPE ONEWAY13268 UNIDIRECTIONAL");
+      database.command("opencypher", "CREATE INDEX FOR ()-[e:ONEWAY13268]-() ON (e.uuid)");
+      database.transaction(() -> database.command("opencypher",
+          "MATCH (a:Entity {name: 'a'}), (b:Entity {name: 'b'}) CREATE (a)-[:ONEWAY13268 {uuid: 'u1'}]->(b)"));
+      final String seek = "MATCH (n:Entity)-[e:ONEWAY13268]-(m:Entity) WHERE e.uuid = 'u1' RETURN n.name + m.name AS r";
+      final String scan = "MATCH (n:Entity)-[e:ONEWAY13268]-(m:Entity) WHERE e.uuid + '' = 'u1' RETURN n.name + m.name AS r";
+      assertThat(plan(seek)).contains("MATCH EDGE BY INDEX");
+      assertThat(rows(seek)).containsExactlyInAnyOrderElementsOf(rows(scan)).hasSize(2);
+    }
+
+    @Test
+    void theChainGoesOnFromBothEndpointsOfTheSeekAndNeverReusesItsRelationship() {
+      final String seek = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity)-[f:RELATES_TO]-(k) WHERE e.uuid IN ['e1', 'e3', 'e5'] "
+          + "RETURN e.uuid + ':' + n.name + m.name + ':' + f.uuid + k.name AS r";
+      final String scan = seek.replace("e.uuid IN", "e.uuid + '' IN");
+      assertThat(plan(seek)).contains("MATCH EDGE BY INDEX");
+      assertThat(plan(scan)).doesNotContain("MATCH EDGE BY INDEX");
+      assertThat(rows(seek)).isNotEmpty().containsExactlyInAnyOrderElementsOf(rows(scan));
+    }
+
+    @Test
+    void anUndirectedHopPinnedByIdAnswersBothOrdersOfItsEndpoints() {
+      // The seek by id (#12134) shares its binding with the seek by index: an undirected hop gets both orders there too
+      final String id = (String) database.query("opencypher", "MATCH ()-[e:RELATES_TO]->() WHERE e.uuid = 'e1' RETURN elementId(e) AS i")
+          .next().getProperty("i");
+      final String seek = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE elementId(e) = '" + id + "' RETURN n.name + m.name AS r";
+      final String scan = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE elementId(e) + '' = '" + id + "' RETURN n.name + m.name AS r";
+      assertThat(rows(seek)).containsExactlyInAnyOrder("ab", "ba");
+      assertThat(rows(scan)).containsExactlyInAnyOrder("ab", "ba");
+    }
+
+    @Test
+    void anUndirectedHopNoIndexAnswersKeepsItsPlan() {
+      // Plenty of edges and no index on them: a labelled hop whose WHERE requires a property of the relationship could start from
+      // a scan of the edge type when it is written directed (#11874). The undirected hop is not planned that way, and answers
+      // what the walk answers: every edge in both orders of its endpoints, a self-loop once
+      database.command("sql", "CREATE VERTEX TYPE Hub13268");
+      database.command("sql", "CREATE EDGE TYPE Plain13268");
+      database.transaction(() -> {
+        final List<MutableVertex> hubs = new ArrayList<>();
+        for (int i = 0; i < 60; i++)
+          hubs.add(database.newVertex("Hub13268").set("id", i).save());
+        for (int i = 0; i < 300; i++)
+          hubs.get(i % 60).newEdge("Plain13268", hubs.get((i * 7 + 1) % 60)).set("w", i % 10).save();
+        hubs.get(3).newEdge("Plain13268", hubs.get(3)).set("w", 3).save();
+      });
+
+      final String hop = "MATCH (a:Hub13268)-[e:Plain13268]-(b:Hub13268) ";
+      final String ret = "RETURN toString(a.id) + ':' + toString(b.id) + ':' + toString(id(e)) AS r";
+      final String required = hop + "WHERE e.w = 3 " + ret;
+      final String walk = hop + "WITH a, e, b WHERE e.w = 3 " + ret;
+      assertThat(plan(required)).doesNotContain("TYPE SCAN").doesNotContain("MATCH EDGE BY INDEX");
+      assertThat(rows(required)).hasSize(2 * 30 + 1).containsExactlyInAnyOrderElementsOf(rows(walk));
+      assertThat(rows(hop + "WHERE e.w >= 0 RETURN count(*) AS r")).containsExactly("601");
+    }
+
+    private String plan(final String query) {
+      return plan(query, Map.of());
+    }
+
+    private String plan(final String query, final Map<String, Object> params) {
+      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, params)) {
+        while (rs.hasNext())
+          rs.next();
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+
+    private List<String> rows(final String query) {
+      return rows(query, Map.of());
+    }
+
+    private List<String> rows(final String query, final Map<String, Object> params) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, params)) {
+        while (rs.hasNext())
+          rows.add(String.valueOf(rs.next().<Object>getProperty("r")));
+      }
+      return rows;
     }
   }
 }
