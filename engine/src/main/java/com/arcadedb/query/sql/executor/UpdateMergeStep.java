@@ -24,6 +24,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.Json;
 
@@ -114,15 +115,26 @@ public class UpdateMergeStep extends AbstractExecutionStep {
     else if (value instanceof Result result)
       // The rule every statement that writes a row follows
       return CopyDocumentStep.propertiesToWrite(result);
-    throw new InvalidArgumentException("Invalid value for UPDATE MERGE, expected a map but found: " + value);
+    throw invalidValue("value", value, "expected a map or a document");
   }
 
   @SuppressWarnings("unchecked")
   private static Map<String, Object> checkStringKeys(final Map<?, ?> map) {
     for (final Object key : map.keySet())
       if (!(key instanceof String))
-        throw new InvalidArgumentException("Invalid value for UPDATE MERGE, expected a map with string keys but found: " + key);
+        throw invalidValue("key", key, "expected a map with string keys");
     return (Map<String, Object>) map;
+  }
+
+  /**
+   * A MERGE payload (or one of its keys) of the wrong kind: the caller's mistake, a client error (issue #14114, where it answered
+   * 500). The same refusal, in the same shape, as a CONTENT payload of the wrong kind (UpdateContentStep, issue #12795): the value
+   * is quoted capped, so a large payload is never echoed back in full.
+   */
+  private static TypeMismatchException invalidValue(final String what, final Object value, final String expected) {
+    final String kind = value != null ? " (" + value.getClass().getSimpleName() + ")" : "";
+    return new TypeMismatchException(
+        "Invalid " + what + " for UPDATE MERGE: " + InvalidArgumentException.quote(value) + kind + ", " + expected);
   }
 
   @Override

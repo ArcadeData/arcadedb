@@ -5,6 +5,9 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -13,10 +16,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Test UPDATE MERGE and UPDATE CONTENT operations.
@@ -175,9 +180,11 @@ class UpdateMergeTest {
 
     database.transaction(() -> {
       assertThatThrownBy(() -> database.command("sql", "UPDATE V MERGE :payload WHERE name = 'John'", Map.of("payload", payload)))
-          .isInstanceOf(CommandExecutionException.class)
-          .hasMessageContaining("string keys");
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("string keys")
+          .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.VALIDATION));
     });
+    assertJohnUnchanged();
   }
 
   @Test
@@ -186,6 +193,90 @@ class UpdateMergeTest {
       assertThatThrownBy(() -> database.command("sql", "UPDATE V MERGE :payload WHERE name = 'John'", Map.of("payload", "not-a-map")))
           .isInstanceOf(CommandExecutionException.class);
     });
+  }
+
+  /**
+   * Issue #14114: a literal MERGE payload that is not a map is the caller's mistake, refused before anything changes. It was a
+   * plain command failure, which every protocol answered as a server fault (HTTP 500).
+   */
+  @Test
+  void updateMergeWithLiteralThatIsNotAMapIsAClientError() {
+    // A value of the wrong kind, a list of one included
+    for (final String payload : new String[] { "5", "'x'", "[1]" })
+      assertRefused(() -> database.command("sql", "UPDATE V MERGE " + payload + " WHERE name = 'John'").close(), payload,
+          TypeMismatchException.class);
+
+    // A list of other than one item: a wrong count rather than a wrong kind
+    for (final String payload : new String[] { "[1, 2]", "[{\"a\": 1}, {\"a\": 2}]" })
+      assertRefused(() -> database.command("sql", "UPDATE V MERGE " + payload + " WHERE name = 'John'").close(), payload,
+          InvalidArgumentException.class);
+  }
+
+  /**
+   * Issue #14114: the same refusals reached through a bound parameter, null included.
+   */
+  @Test
+  void updateMergeWithParameterThatIsNotAMapIsAClientError() {
+    final Map<String, Object> params = new HashMap<>();
+    for (final Object payload : new Object[] { "x", 5, null }) {
+      params.put("payload", payload);
+      assertRefused(() -> database.command("sql", "UPDATE V MERGE :payload WHERE name = 'John'", params).close(),
+          String.valueOf(payload), TypeMismatchException.class);
+    }
+
+    params.put("payload", List.of(Map.of("a", 1), Map.of("b", 2)));
+    assertRefused(() -> database.command("sql", "UPDATE V MERGE :payload WHERE name = 'John'", params).close(), "two maps",
+        InvalidArgumentException.class);
+  }
+
+  /**
+   * Issue #14114: the refusal quotes the caller's value capped, never a whole large payload.
+   */
+  @Test
+  void updateMergeRefusalDoesNotEchoALargePayloadInFull() {
+    final String large = "x".repeat(10_000);
+    final Throwable refusal = catchThrowable(
+        () -> database.transaction(() -> database.command("sql", "UPDATE V MERGE :payload", Map.of("payload", large)).close()));
+
+    assertThat(refusal).isInstanceOf(TypeMismatchException.class);
+    assertThat(refusal.getMessage()).contains("UPDATE MERGE").contains("String").doesNotContain(large);
+    assertThat(refusal.getMessage().length()).isLessThan(300);
+  }
+
+  /**
+   * Issue #14114: MOVE VERTEX ... MERGE shares the step, and so the refusal.
+   */
+  @Test
+  void moveVertexMergeWithParameterThatIsNotAMapIsAClientError() {
+    database.getSchema().createVertexType("MoveFrom");
+    database.getSchema().createVertexType("MoveTo");
+    database.transaction(() -> database.newVertex("MoveFrom").set("k", 1).save());
+
+    final Throwable refusal = catchThrowable(() -> database.transaction(
+        () -> database.command("sql", "MOVE VERTEX (SELECT FROM MoveFrom) TO TYPE:MoveTo MERGE :payload", Map.of("payload", "x"))
+            .close()));
+
+    assertThat(refusal).isInstanceOf(TypeMismatchException.class).hasMessageContaining("UPDATE MERGE");
+    assertThat(ErrorCategory.of(refusal)).isEqualTo(ErrorCategory.VALIDATION);
+    assertThat(database.countType("MoveFrom", false)).isEqualTo(1);
+    assertThat(database.countType("MoveTo", false)).isZero();
+  }
+
+  private void assertRefused(final Runnable update, final String payload, final Class<? extends Throwable> expected) {
+    final Throwable refusal = catchThrowable(() -> database.transaction(update::run));
+
+    assertThat(refusal).as(payload).isInstanceOf(expected).hasMessageContaining("UPDATE MERGE");
+    assertThat(ErrorCategory.of(refusal)).as(payload).isEqualTo(ErrorCategory.VALIDATION);
+    assertJohnUnchanged();
+  }
+
+  private void assertJohnUnchanged() {
+    try (final ResultSet rs = database.query("sql", "SELECT FROM V WHERE name = 'John'")) {
+      final Result row = rs.next();
+      assertThat(row.getPropertyNames()).containsExactlyInAnyOrder("name", "age", "city");
+      assertThat(row.<Integer>getProperty("age")).isEqualTo(30);
+      assertThat(rs.hasNext()).isFalse();
+    }
   }
 
   @Test
