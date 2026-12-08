@@ -90,7 +90,14 @@ public class LetStatement extends SimpleExecStatement {
     variableName.toString(params, builder);
     builder.append(" = ");
     if (statement != null) {
+      // a statement that other items follow is printed in parentheses: bare, the comma after it would read as the next
+      // projection (or the next target) of that statement rather than as the next item of this LET
+      final boolean parenthesize = !additionalItems.isEmpty();
+      if (parenthesize)
+        builder.append('(');
       statement.toString(params, builder);
+      if (parenthesize)
+        builder.append(')');
     } else {
       expression.toString(params, builder);
     }
@@ -106,7 +113,8 @@ public class LetStatement extends SimpleExecStatement {
     result.variableName = variableName == null ? null : variableName.copy();
     result.statement = statement == null ? null : statement.copy();
     result.expression = expression == null ? null : expression.copy();
-    result.additionalItems.addAll(additionalItems.stream().map(LetItem::copy).toList());
+    for (int i = 0; i < additionalItems.size(); i++)
+      result.additionalItems.add(additionalItems.get(i).copy());
     return result;
   }
 
@@ -153,9 +161,14 @@ public class LetStatement extends SimpleExecStatement {
 
   @Override
   public boolean refersToParent() {
-    if (statement != null)
-      return statement.refersToParent();
-    return expression != null && expression.refersToParent();
+    if (statement != null ? statement.refersToParent() : expression != null && expression.refersToParent())
+      return true;
+    for (int i = 0; i < additionalItems.size(); i++) {
+      final LetItem item = additionalItems.get(i);
+      if (item.getQuery() != null ? item.getQuery().refersToParent() : item.getExpression() != null && item.getExpression().refersToParent())
+        return true;
+    }
+    return false;
   }
 
   /**
