@@ -92,6 +92,9 @@ class HttpRequestBodyAllocationTest extends StaticBaseServerTest {
       best = Math.min(best, (after - before) / (double) MEASURED_REQUESTS);
     }
 
+    // The budget sits between the two figures measured when issue #14079 was fixed: 30,513 bytes per request with
+    // the 8 KB scratch buffer, 22,746 without it. Both move with the JDK and Undertow: measure the two again before
+    // changing it
     assertThat(best).as("bytes allocated by the server for one request").isLessThan(26_000);
   }
 

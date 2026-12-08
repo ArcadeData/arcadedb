@@ -634,7 +634,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       if (beyond == -1)
         return body;
 
-      // Longer than declared: go on in the buffered loop, with what has been read so far
+      // Longer than declared: go on in the buffered loop, with what has been read so far. That is the declared
+      // length plus the one byte of the probe above, so the cap goes on counting from the true size of the body
       total = length + 1L;
       refuseBodyOverTheCap(total, maxBodySize);
       buffered = new ByteArrayOutputStream(length + REQUEST_BODY_READ_BUFFER_SIZE);
