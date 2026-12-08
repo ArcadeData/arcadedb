@@ -59,6 +59,8 @@ import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
 
 import java.util.AbstractSet;
 import java.util.ArrayList;
@@ -100,6 +102,10 @@ import java.util.function.Consumer;
  * {@code MATCH (a)-[:KNOWS]->(b) CREATE (a)-[:SCORED]->(b)} writes a type no pattern reads, so both keep
  * their streaming, bounded-memory profile. A write procedure is opaque - it can create anything - so it
  * conflicts with any read at all.
+ * <p>
+ * <b>A read of a label reads the types under it.</b> A node of a type that extends {@code A}, or of a label combination that
+ * holds such a type, is a node of {@code A}, so the label a write gives a node is weighed with the types it extends and not by
+ * its name only (see {@link #isReadNodeLabel}).
  * <p>
  * <b>Read state is never narrowed by a WITH.</b> Rows out of a MATCH still flow one at a time through a
  * plain {@code WITH n, m}, so the enumeration behind it is just as open as before; only a WITH that
@@ -180,6 +186,8 @@ public final class CypherEagernessAnalyzer {
   // The parameters of the execution being planned, or null: an UNWIND of a parameter that holds no record binds a variable no
   // record write can change, as an UNWIND of a literal list does (issue #12640)
   private final Map<String, Object> parameters;
+  // The schema of the database the statement runs on, or null: it says which labels a node of a given label holds besides it
+  private final Schema              schema;
   // Whether observeClause() collects anything: what it collects is read only to weigh a property write against, and a statement
   // with no write clause has none, so for it the walk of every clause's expressions is pure planning cost (issue #11323)
   private final boolean             tracksPropertyReads;
@@ -197,12 +205,13 @@ public final class CypherEagernessAnalyzer {
 
   /** An analyzer that weighs every write it is asked about: the shape of a statement it is not told about. */
   public CypherEagernessAnalyzer() {
-    this(true, null);
+    this(true, null, null);
   }
 
-  private CypherEagernessAnalyzer(final boolean tracksPropertyReads, final Map<String, Object> parameters) {
+  private CypherEagernessAnalyzer(final boolean tracksPropertyReads, final Map<String, Object> parameters, final Schema schema) {
     this.tracksPropertyReads = tracksPropertyReads;
     this.parameters = parameters;
+    this.schema = schema;
     // Only observeClause() adds to these: an analyzer that tracks nothing shares the empty collections, which read as empty
     // and clear as a no-op, instead of allocating five per planning (issue #11323)
     if (tracksPropertyReads) {
@@ -234,9 +243,11 @@ public final class CypherEagernessAnalyzer {
    * execution paid about 1.2 KB and 13% of its time for it (issue #11323).
    *
    * @param parameters the parameters of the execution being planned, or null when the plan does not depend on them
+   * @param schema     the schema of the database the statement runs on, or null to weigh the labels by their names only
    */
-  public static CypherEagernessAnalyzer forStatement(final CypherStatement statement, final Map<String, Object> parameters) {
-    return new CypherEagernessAnalyzer(statement == null || !statement.isReadOnly(), parameters);
+  public static CypherEagernessAnalyzer forStatement(final CypherStatement statement, final Map<String, Object> parameters,
+      final Schema schema) {
+    return new CypherEagernessAnalyzer(statement == null || !statement.isReadOnly(), parameters, schema);
   }
 
   /**
@@ -1213,9 +1224,9 @@ public final class CypherEagernessAnalyzer {
 
   /**
    * Whether the {@code ON CREATE SET} label {@code item} relabels a node its MERGE creates, and no read in flight can meet that
-   * node with the labels it ends with. A created node holds the labels its pattern names and nothing else, so with the labels of
-   * the action it holds a set the planner knows, which is weighed as the labels of a created node are
-   * ({@link #pathPatternsConflict}). The node the MERGE matches instead ({@code ON MATCH SET}) can carry any label besides the ones
+   * node with the labels it ends with. A created node holds the labels its pattern names and the ones their types inherit, so with
+   * the labels of the action it holds a set the planner knows, which is weighed as the labels of a created node are
+   * ({@link #isReadNodeLabel}). The node the MERGE matches instead ({@code ON MATCH SET}) can carry any label besides the ones
    * of its pattern, so its relabelling is never exempt. Without this, the common shape of a MATCH feeding a MERGE that tags what
    * it creates ({@code MATCH (p:Person) MERGE (c:City {name: p.city}) ON CREATE SET c:New}) would materialise every row of the
    * MATCH for a write that the MATCH cannot see.
@@ -1232,7 +1243,7 @@ public final class CypherEagernessAnalyzer {
       if (node.hasDynamicLabels() || !node.hasLabels())
         return false;
       for (final String label : node.getLabels())
-        if (readNodeLabels.contains(label))
+        if (isReadNodeLabel(label))
           return false;
       created = true;
     }
@@ -1240,7 +1251,7 @@ public final class CypherEagernessAnalyzer {
     if (!created || item.getLabels() == null)
       return false;
     for (final String label : item.getLabels())
-      if (readNodeLabels.contains(label))
+      if (isReadNodeLabel(label))
         return false;
     return true;
   }
@@ -1392,7 +1403,8 @@ public final class CypherEagernessAnalyzer {
     if (statement != null && (statement.getLimit() != null || statement.getWhereClause() != null))
       return true;
     final ClauseEntry write = clauses.get(writeIndex);
-    final CypherEagernessAnalyzer reads = new CypherEagernessAnalyzer(true, parameters);
+    // asked only when no graph read follows the write, so there is no label read to weigh against the schema
+    final CypherEagernessAnalyzer reads = new CypherEagernessAnalyzer(true, parameters, null);
     // what the clauses up to the write bind (the variables that hold no record), without the reads they make
     for (int i = 0; i <= writeIndex; i++)
       reads.observeClause(clauses.get(i), false, EVERY_NAME_BOUND);
@@ -2552,6 +2564,24 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
+  /**
+   * Whether a node written with {@code label} is one a read in flight names: it names the label itself, or a type the label's type
+   * extends ({@code MATCH (n:A)} enumerates the nodes of a type {@code B} that extends {@code A}). A label with no type yet is
+   * created with no super type.
+   */
+  private boolean isReadNodeLabel(final String label) {
+    if (readNodeLabels.contains(label))
+      return true;
+    if (schema == null || readNodeLabels.isEmpty())
+      return false;
+    final DocumentType type = schema.getTypeOrNull(label);
+    if (type != null)
+      for (final String read : readNodeLabels)
+        if (type.instanceOf(read))
+          return true;
+    return false;
+  }
+
   private boolean pathPatternsConflict(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
     return pathPatternsConflict(pathPatterns, boundVariables, false);
   }
@@ -2574,7 +2604,7 @@ public final class CypherEagernessAnalyzer {
         if (!node.hasLabels())
           return true; // an unlabelled creation could land in any type a read pattern scans
         for (final String label : node.getLabels())
-          if (readNodeLabels.contains(label))
+          if (isReadNodeLabel(label))
             return true;
       }
       for (final RelationshipPattern relationship : pathPattern.getRelationships()) {

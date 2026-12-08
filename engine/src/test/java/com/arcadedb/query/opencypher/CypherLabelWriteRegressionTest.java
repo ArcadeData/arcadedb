@@ -445,6 +445,56 @@ class CypherLabelWriteRegressionTest extends TestHelper {
           .doesNotContain("EAGER");
     }
 
+    /**
+     * A node holds the labels its type inherits too: a node of a type that extends A is a node of A, and the scan of :A meets it.
+     * The first column is what the statement writes its nodes as.
+     */
+    // Regression: #14873
+    @ParameterizedTest
+    @CsvSource(delimiter = ';', value = {//
+        // the pattern's label extends :A, and the action is part of the save that creates the node
+        "B:New; MATCH (n:A) MERGE (m:B {k: coalesce(n.p, 0)}) ON CREATE SET m:New RETURN count(*) AS c",
+        // the label of the action brings a property of its own, so the action runs on the saved node
+        "B:Typed; MATCH (n:A) MERGE (m:B {k: coalesce(n.p, 0)}) ON CREATE SET m:Typed RETURN count(*) AS c",
+        // the label the action adds is the one that extends :A
+        "E:B; MATCH (n:A) MERGE (m:E {k: coalesce(n.p, 0)}) ON CREATE SET m:B RETURN count(*) AS c",
+        "E:Deep; MATCH (n:A) MERGE (m:E {k: coalesce(n.p, 0)}) ON CREATE SET m:Deep RETURN count(*) AS c",
+        // no label action at all
+        "B; MATCH (n:A) MERGE (m:B {k: coalesce(n.p, 0)}) RETURN count(*) AS c",
+        "B; MATCH (n:A) FOREACH (x IN [1] | CREATE (:B)) RETURN count(*) AS c",
+        "B; MATCH (n:A) CALL { CREATE (:B) } RETURN count(*) AS c" })
+    void aNodeWrittenUnderATypeThatExtendsTheScannedOneDoesNotFeedTheScan(final String written, final String statement) {
+      createTypesAroundA();
+      // the type the statement writes under has to hold pages before it starts, so its nodes land where the scan has yet to read
+      run("UNWIND range(1, 9000) AS i CREATE (:" + written + " {tmp: true})");
+      run("MATCH (n {tmp: true}) DELETE n");
+
+      assertThat(count(statement)).isEqualTo((long) SIZE);
+      assertThat(explain(statement)).contains("EAGER");
+    }
+
+    // Regression: #14873
+    @Test
+    void aNodeWrittenUnderATypeThatDoesNotExtendTheScannedOneKeepsStreaming() {
+      createTypesAroundA();
+      // the type of :A:New extends both, which does not make a :New node an :A node
+      run("CREATE (:A:New {tmp: true})");
+      run("MATCH (n {tmp: true}) DELETE n");
+
+      assertThat(explain("MATCH (n:A) MERGE (m:E {k: n.p}) ON CREATE SET m:New RETURN count(*) AS c")).doesNotContain("EAGER");
+      // a node of the super type is not a node of the sub type
+      assertThat(explain("MATCH (n:B) MERGE (m:A {k: n.p}) ON CREATE SET m:New RETURN count(*) AS c")).doesNotContain("EAGER");
+    }
+
+    private void createTypesAroundA() {
+      database.command("sql", "CREATE VERTEX TYPE B EXTENDS A");
+      database.command("sql", "CREATE VERTEX TYPE Deep EXTENDS B");
+      database.command("sql", "CREATE VERTEX TYPE E");
+      database.command("sql", "CREATE VERTEX TYPE New");
+      database.command("sql", "CREATE VERTEX TYPE Typed");
+      database.command("sql", "CREATE PROPERTY Typed.extra STRING");
+    }
+
     private void run(final String cypher) {
       database.transaction(() -> database.command("opencypher", cypher).close());
     }
