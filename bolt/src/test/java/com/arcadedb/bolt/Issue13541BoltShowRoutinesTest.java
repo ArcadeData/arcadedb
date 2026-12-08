@@ -91,6 +91,9 @@ class Issue13541BoltShowRoutinesTest {
     assertThat(components.get(5)).isEqualTo("DBMS");
     assertThat(components.get(6)).isNotNull();
     assertThat(components.get(7)).isNull();
+    // the procedure's own columns, not those of the SHOW CURRENT USER command (#13921)
+    final List<Object> currentUser = merged.stream().filter(r -> "dbms.showCurrentUser".equals(r.get(1))).findFirst().orElseThrow();
+    assertThat(currentUser.get(0)).isEqualTo("dbms.showCurrentUser() :: (username :: ANY, roles :: ANY, flags :: ANY)");
   }
 
   /** The functions table has no {@code mode} column: nothing of the Bolt layer is added, and the order is the engine's. */
