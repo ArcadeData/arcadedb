@@ -511,7 +511,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     // For STICKY strategy: pin to a concrete cluster member before the HTTP call so
     // that begin, command, and commit all reach the same physical node. Prefer the
-    // leader (already resolved from the cluster topology) to avoid an extra LB hop.
+    // leader (already resolved from the cluster topology) to avoid an extra LB hop. The other strategies pin the transaction to the
+    // server that answers the begin (see sendBegin()).
     if (getConnectionStrategy() == CONNECTION_STRATEGY.STICKY)
       setStickyTransactionServer(resolveStickyTargetServer());
 
@@ -560,9 +561,12 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
    * The FIXED strategy keeps to its server, as it does for every other request.
    * <p>
    * The next server is chosen the way {@code httpCommand()} chooses it ({@link #nextFailoverServer}): the one that answered the
-   * reload, else the next known replica, never the advertised leader, which during an election can still be the stopped node. The
-   * server that answers becomes the one the transaction is routed to: the sticky pin for STICKY, the current server otherwise, so
-   * that the commands, the commit and the rollback reach the node that holds the session.
+   * reload, else the next known replica, never the advertised leader, which during an election can still be the stopped node.
+   * <p>
+   * The server that answers is the one the transaction is bound to, whatever the strategy (issue #13330): the HTTP session lives on
+   * that node only, so the commands, the queries, the commit and the rollback all have to reach it. Without the pin a command, which
+   * prefers the leader, left the node that held the session. After a failover the current server moves to the answering node too, so
+   * that what follows the transaction does not start on a node that was found stopped; STICKY keeps its current server, as before.
    */
   private HttpResponse<String> sendBegin(final String payload) throws IOException, InterruptedException {
     final CONNECTION_STRATEGY strategy = getConnectionStrategy();
@@ -581,14 +585,12 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
           HttpRequest.BodyPublishers.ofString(payload)).header("Content-Type", "application/json").build();
       try {
         final HttpResponse<String> response = sendWithWatchdog(request);
-        if (failedOver) {
-          // The server answered, so it is alive: the rest of the transaction goes where the session is
-          if (strategy == CONNECTION_STRATEGY.STICKY)
-            setStickyTransactionServer(target);
-          else {
-            currentServer = target.getFirst();
-            currentPort = target.getSecond();
-          }
+        // The server answered, so it is alive and, when it opened a session, holds it: the rest of the transaction goes where the
+        // session is. begin() releases the pin again when no session came back
+        setStickyTransactionServer(target);
+        if (failedOver && strategy != CONNECTION_STRATEGY.STICKY) {
+          currentServer = target.getFirst();
+          currentPort = target.getSecond();
         }
         return response;
       } catch (final IOException e) {
