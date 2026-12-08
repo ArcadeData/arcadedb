@@ -1518,6 +1518,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           retryAfter);
     }
 
+    // 503: a write a follower had to forward found no elected leader within its wait. Nothing was executed and an election clears
+    // it. A TransactionException on purpose (not a NeedRetryException), so the retry loop of the request does not repeat the wait
+    final LeaderNotAvailableException noLeader = firstOf(e, cause, LeaderNotAvailableException.class);
+    if (noLeader != null)
+      return retryable(noLeader, RETRY_WHEN_LESS_BUSY);
+    // 503: a read that asked for a consistency level could not be confirmed against the quorum within its wait. Nothing was served.
+    // Not a NeedRetryException for the same reason: the retry loop of the request would wait for the quorum again on every attempt
+    final ReadConsistencyNotConfirmedException readNotConfirmed = firstOf(e, cause, ReadConsistencyNotConfirmedException.class);
+    if (readNotConfirmed != null)
+      return retryable(readNotConfirmed, RETRY_WHEN_LESS_BUSY);
     // 503: the conflict is transient and the same request can succeed as issued. Reached from inside the
     // auto-commit wrapper as well since #6201, which is where the engine raises most of them.
     final NeedRetryException retryable = firstOf(e, cause, NeedRetryException.class);

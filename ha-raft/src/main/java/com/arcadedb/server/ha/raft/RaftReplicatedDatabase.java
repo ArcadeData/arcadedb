@@ -66,9 +66,11 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExternalResourceException;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -3299,10 +3301,19 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     } else if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE) {
       refuseReadWhileRemovedFromConfiguration(consistency);
-      if (isLeader())
-        raftHAServer.ensureLinearizableRead(getName());
-      else
-        raftHAServer.ensureLinearizableFollowerRead(getName());
+      // A read index that could not be obtained, a leadership lost under the read and a local apply that timed out are
+      // ReplicationExceptions, which the HTTP layer answers 500 "Internal error". Nothing was served and the same read
+      // can succeed on the next try, so the caller is told to retry (503). Not a NeedRetryException: the transaction an
+      // HTTP request runs in retries those in place, and every attempt would wait the quorum timeout again
+      try {
+        if (isLeader())
+          raftHAServer.ensureLinearizableRead(getName());
+        else
+          raftHAServer.ensureLinearizableFollowerRead(getName());
+      } catch (final ReplicationException e) {
+        throw new ReadConsistencyNotConfirmedException(
+            "A LINEARIZABLE read of database '" + getName() + "' could not be confirmed against the quorum: " + e.getMessage(), e);
+      }
     }
   }
 
@@ -6271,7 +6282,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return raft.getLeaderHttpAddress();
     }, leaderWaitMs, LEADER_WAIT_POLL_INTERVAL_MS);
     if (leaderHttpAddress == null)
-      throw new TransactionException("Cannot forward command to leader: leader HTTP address is not available "
+      // Nothing was executed and an election clears the condition: retryable (503), not an internal error (500)
+      throw new LeaderNotAvailableException("Cannot forward command to leader: leader HTTP address is not available "
           + "(no leader elected within " + leaderWaitMs + "ms; tune " + GlobalConfiguration.HA_FORWARD_LEADER_WAIT_TIMEOUT_MS.getKey() + ")");
 
     // The scheme the write travels on: the leader's HTTPS endpoint when the cluster has one for it, the
