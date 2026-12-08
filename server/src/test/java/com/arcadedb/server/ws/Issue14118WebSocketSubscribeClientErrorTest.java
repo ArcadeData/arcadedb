@@ -33,8 +33,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code WebSocketReceiveListener} had no arm for either: both reached its catch-all, which answers "Internal
  * error" and logs the failure SEVERE with a stack trace. The insert half of the SAME protocol answers a wrongly
  * typed field as an "Insert session error" exactly so a client is not told the server broke.
- *
- * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class Issue14118WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
 
@@ -45,7 +43,7 @@ class Issue14118WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
           + "\",\"changeTypes\":[\"BOGUS\"]}");
 
       assertThat(json.getString("result", "")).isEqualTo("error");
-      assertThat(json.getString("error", "")).as("the mistake is the caller's, not the server's").isNotEqualTo("Internal error");
+      assertClientError(json);
       assertThat(json.getString("detail", "")).contains("is not a valid change type");
       // the Java enum class is not the client's business
       assertThat(json.getString("detail", "")).doesNotContain("ChangeEvent.TYPE");
@@ -59,7 +57,7 @@ class Issue14118WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
           + "\",\"changeTypes\":[null]}");
 
       assertThat(json.getString("result", "")).isEqualTo("error");
-      assertThat(json.getString("error", "")).isNotEqualTo("Internal error");
+      assertClientError(json);
       assertThat(json.getString("detail", "")).contains("must not contain a null value");
     }
   }
@@ -70,7 +68,18 @@ class Issue14118WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
       final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":\"\"}");
 
       assertThat(json.getString("result", "")).isEqualTo("error");
-      assertThat(json.getString("error", "")).isNotEqualTo("Internal error");
+      assertClientError(json);
+      assertThat(json.getString("detail", "")).contains("Invalid database name");
+    }
+  }
+
+  @Test
+  void aBlankDatabaseNameIsAClientError() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":\"   \"}");
+
+      assertThat(json.getString("result", "")).isEqualTo("error");
+      assertClientError(json);
       assertThat(json.getString("detail", "")).contains("Invalid database name");
     }
   }
@@ -83,6 +92,15 @@ class Issue14118WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
 
       assertThat(json.getString("result", "")).isEqualTo("ok");
     }
+  }
+
+  /**
+   * The exact label, not merely "anything but an internal error": the protocol already answers a frame it cannot use
+   * as a "Message error", and a refusal that is the caller's own carries no Java exception class.
+   */
+  private static void assertClientError(final JSONObject json) {
+    assertThat(json.getString("error", "")).as("the mistake is the caller's, not the server's").isEqualTo("Message error");
+    assertThat(json.has("exception")).as("a client error names no Java exception").isFalse();
   }
 
   private JSONObject answer(final WebSocketClientHelper client, final String frame) throws Exception {

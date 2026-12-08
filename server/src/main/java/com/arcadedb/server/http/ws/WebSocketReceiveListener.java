@@ -212,10 +212,26 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
           sendError(channel, "Security error", "User does not have access to database '%s'.".formatted(database), null);
           break;
         }
+        // The two refusals of the caller's own frame are answered HERE, as the client errors they are, and not by an
+        // IllegalArgumentException arm around the whole handler: such an arm would also relabel an
+        // IllegalArgumentException raised by the engine, on any action, as the client's mistake, and take it away from
+        // the logged and concealed "Internal error" path (issue #14118). The name is refused after the access check,
+        // so a principal with no access to it is still told so first, and with the test and the text the server uses.
+        if (database == null || database.trim().isEmpty()) {
+          sendError(channel, "Message error", "Invalid database name " + database, null);
+          break;
+        }
         final var jsonChangeTypes = !message.isNull("changeTypes") ? message.getJSONArray("changeTypes") : null;
-        final var changeTypes = jsonChangeTypes == null ?
-            null :
-            jsonChangeTypes.toList().stream().map(WebSocketReceiveListener::changeTypeOf).collect(Collectors.toSet());
+        final Set<ChangeEvent.TYPE> changeTypes;
+        try {
+          changeTypes = jsonChangeTypes == null ?
+              null :
+              jsonChangeTypes.toList().stream().map(WebSocketReceiveListener::changeTypeOf).collect(Collectors.toSet());
+        } catch (final IllegalArgumentException e) {
+          // The exception is not carried: the message IS the diagnosis
+          sendError(channel, "Message error", e.getMessage(), null);
+          break;
+        }
         this.webSocketEventBus.subscribe(database, message.getString("type", null), changeTypes, channel);
         this.sendAck(channel, action);
         break;
@@ -233,12 +249,6 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       }
     } catch (final JSONException e) {
       sendError(channel, "Unable to parse JSON", e.getMessage(), e);
-    } catch (final IllegalArgumentException e) {
-      // The mistake is the caller's: a database name that is not one, a change type that is not one. The HTTP surface
-      // answers the same mistake with a 400, and the insert half of this protocol answers a wrongly typed field as an
-      // "Insert session error" exactly so a client is not told the server broke (issue #14118). The exception is not
-      // carried: the message IS the diagnosis, and the frame renders the whole cause chain, which would repeat it.
-      sendError(channel, "Message error", e.getMessage(), null);
     } catch (final DatabaseOperationException e) {
       // Engine text, which production mode conceals like every other surface does (issue #8749)
       sendError(channel, "Database error",
@@ -270,8 +280,8 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
    * The change type a {@code changeTypes} element names, or the refusal of a value that names none.
    * <p>
    * The refusal is the caller's mistake and it is refused as one: a null element and a name that is not a change
-   * type are both an {@link IllegalArgumentException}, which the frame answers as a "Message error" and not as an
-   * internal error (issue #14118). The message names the valid values instead of the Java enum, so the client is
+   * type are both an {@link IllegalArgumentException}, which the SUBSCRIBE arm answers as a "Message error" and not
+   * as an internal error (issue #14118). The message names the valid values instead of the Java enum, so the client is
    * not given the class of an internal type.
    */
   private static ChangeEvent.TYPE changeTypeOf(final Object value) {
