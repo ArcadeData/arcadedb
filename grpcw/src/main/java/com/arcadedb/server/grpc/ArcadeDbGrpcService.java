@@ -5251,7 +5251,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   // ---------- Core insert plumbing ----------
 
-  private static final class Counts {
+  // @VisibleForTesting
+  static final class Counts {
 
     long received, inserted, updated, ignored, failed;
 
@@ -5265,10 +5266,40 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      */
     static final int MAX_REPORTED_ERRORS = 1000;
 
-    /** Lists {@code error}; a transaction-level one (row index -1) always, it explains the rows the others cannot. */
+    /**
+     * The most bytes the listed row errors take together. A count alone bounds nothing: a message echoes the record that failed
+     * ({@code ... not found on record: @D[...]}), so a thousand errors on wide records were again more than the 4 MB a default
+     * client reads. 1 MB leaves that client room for the transaction-level errors and the rest of the message.
+     */
+    static final int MAX_REPORTED_ERROR_BYTES = 1024 * 1024;
+
+    /** The serialized size of the row errors in {@link #errors}; the transaction-level ones are not charged. */
+    private int rowErrorBytes;
+
+    /**
+     * Lists {@code error}, its message cut to what an error description takes anywhere else on this transport
+     * ({@link GrpcErrorMapper#boundDescription}). A row error is listed while both bounds hold; a transaction-level one (row
+     * index -1) always, it explains the rows the others cannot and a call has about one of them.
+     */
     void addError(final InsertError error) {
-      if (errors.size() < MAX_REPORTED_ERRORS || error.getRowIndex() < 0)
-        errors.add(error);
+      final boolean rowError = error.getRowIndex() >= 0;
+      if (rowError && (errors.size() >= MAX_REPORTED_ERRORS || rowErrorBytes >= MAX_REPORTED_ERROR_BYTES))
+        return;
+
+      final String message = error.getMessage();
+      final String bounded = GrpcErrorMapper.boundDescription(message);
+      // boundDescription answers the same instance when there is nothing to cut
+      final InsertError listed = bounded == message ? error : error.toBuilder().setMessage(bounded).build();
+      if (rowError) {
+        final int size = listed.getSerializedSize();
+        if (size > MAX_REPORTED_ERROR_BYTES - rowErrorBytes) {
+          // Closes the list, so that it stays the first failed rows and a later, shorter error does not slip in
+          rowErrorBytes = MAX_REPORTED_ERROR_BYTES;
+          return;
+        }
+        rowErrorBytes += size;
+      }
+      errors.add(listed);
     }
 
     void add(Counts o) {

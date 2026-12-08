@@ -29,11 +29,14 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -48,6 +51,7 @@ public class GrpcInsertSummaryErrorCapIT extends BaseGrpcServerTest {
   private static final Metadata.Key<String> DATABASE_HEADER = Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER);
 
   private ManagedChannel                                  channel;
+  private Channel                                         authenticated;
   private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub stub;
 
   @Override
@@ -59,7 +63,7 @@ public class GrpcInsertSummaryErrorCapIT extends BaseGrpcServerTest {
   @BeforeEach
   void setupGrpcClient() {
     channel = ManagedChannelBuilder.forAddress("localhost", getServerGrpcPort()).usePlaintext().build();
-    final Channel authenticated = ClientInterceptors.intercept(channel, new ClientInterceptor() {
+    authenticated = ClientInterceptors.intercept(channel, new ClientInterceptor() {
       @Override
       public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(final MethodDescriptor<ReqT, RespT> method,
           final CallOptions callOptions, final Channel next) {
@@ -108,5 +112,60 @@ public class GrpcInsertSummaryErrorCapIT extends BaseGrpcServerTest {
     assertThat(summary.getFailed()).as("failed counts every failed row").isEqualTo(rows / 2);
     assertThat(summary.getErrorsCount()).as("errors listed").isEqualTo(1000);
     assertThat(summary.getErrors(0).getRowIndex()).as("the first failed row is listed").isEqualTo(1);
+  }
+
+  /**
+   * A count of errors bounds nothing when the rows are wide: each message echoes the record that failed, so a few hundred of them
+   * were again more than the 4 MB a default client reads, here over an {@code InsertStream} of several chunks.
+   */
+  @Test
+  void theSummaryOfAStreamOfWideFailedRowsIsReadableByADefaultClient() throws Exception {
+    final String type = "ErrorCapWide" + System.currentTimeMillis();
+    cmd("CREATE DOCUMENT TYPE " + type);
+    cmd("CREATE PROPERTY " + type + ".n INTEGER");
+    cmd("ALTER PROPERTY " + type + ".n MANDATORY true");
+    final int chunks = 4;
+    final int rowsPerChunk = 200;
+    final GrpcValue wide = GrpcValue.newBuilder().setStringValue("x".repeat(8000)).build();
+
+    final CountDownLatch done = new CountDownLatch(1);
+    final AtomicReference<InsertSummary> summaryRef = new AtomicReference<>();
+    final AtomicReference<Throwable> errorRef = new AtomicReference<>();
+    final StreamObserver<InsertChunk> request = ArcadeDbServiceGrpc.newStub(authenticated).insertStream(new StreamObserver<>() {
+      @Override
+      public void onNext(final InsertSummary summary) {
+        summaryRef.set(summary);
+      }
+
+      @Override
+      public void onError(final Throwable t) {
+        errorRef.set(t);
+        done.countDown();
+      }
+
+      @Override
+      public void onCompleted() {
+        done.countDown();
+      }
+    });
+    for (int c = 0; c < chunks; c++) {
+      final InsertChunk.Builder chunk = InsertChunk.newBuilder().setSessionId(type).setChunkSeq(c).setLast(c == chunks - 1)
+          .setOptions(InsertOptions.newBuilder().setDatabase(getDatabaseName()).setTargetClass(type)
+              .setTransactionMode(InsertOptions.TransactionMode.PER_BATCH));
+      for (int i = 0; i < rowsPerChunk; i++)
+        chunk.addRows(GrpcRecord.newBuilder().putProperties("bad", wide));
+      request.onNext(chunk.build());
+    }
+    request.onCompleted();
+
+    assertThat(done.await(60, TimeUnit.SECONDS)).as("the stream ends").isTrue();
+    assertThat(errorRef.get()).as("the summary reaches a client with the default inbound limit").isNull();
+    final InsertSummary summary = summaryRef.get();
+    assertThat(summary).isNotNull();
+    assertThat(summary.getFailed()).as("failed counts every failed row").isEqualTo(chunks * rowsPerChunk);
+    assertThat(summary.getErrorsCount()).as("errors listed").isPositive().isLessThan(chunks * rowsPerChunk);
+    assertThat(summary.getErrors(0).getRowIndex()).as("the first failed row is listed").isZero();
+    assertThat(summary.getErrors(0).getMessage()).as("the message says what failed").contains("mandatory");
+    assertThat(summary.getSerializedSize()).as("summary size").isLessThan(2 * 1024 * 1024);
   }
 }
