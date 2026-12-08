@@ -247,6 +247,7 @@ public class SelectExecutionPlanner {
     info.groupBy = this.statement.getGroupBy() == null ? null : this.statement.getGroupBy().copy();
     info.orderBy = this.statement.getOrderBy() == null ? null : this.statement.getOrderBy().copy();
     info.unwind = this.statement.getUnwind() == null ? null : this.statement.getUnwind().copy();
+    resolveSelectListPositions(info.projection, info.orderBy, info.groupBy, context);
     info.skip = this.statement.getSkip();
     info.limit = this.statement.getLimit();
     // Only the statement's own clause. SELECT used to synthesize a Timeout out of arcadedb.command.timeout when
@@ -274,6 +275,96 @@ public class SelectExecutionPlanner {
     info.writtenGroupBy = info.groupBy;
 
     initFacets(context);
+  }
+
+  /**
+   * An integer literal in ORDER BY or GROUP BY is a position in the select list ({@code ORDER BY 2 DESC}, {@code GROUP BY 1}), as in
+   * SQL-92. It was read as a constant key, so {@code ORDER BY 1} returned the rows unsorted and {@code GROUP BY 1} put every row in one
+   * group; BI tools, ORMs and dbt models that talk the Postgres protocol write {@code GROUP BY 1 ORDER BY 1}. ORDER BY then sorts by the
+   * column that item gives the row, as {@code ORDER BY <alias>} does, and GROUP BY groups by the item's expression. A position outside the
+   * list, or one counted in a select list that is not explicit (no projection, {@code *}), is refused: there is no column to use.
+   * Works on the planner's copies of the clauses, so the cached statement keeps what the user wrote. SELECT and the projection RETURN of
+   * MATCH share it.
+   * <p>
+   * An ORDER BY position becomes the item the parser builds for the column's name written out: a record attribute ({@code @rid},
+   * {@code @type}) is read as one, which reads the projected column of that name first, and any other name is a column alias.
+   */
+  static void resolveSelectListPositions(final Projection projection, final OrderBy orderBy, final GroupBy groupBy,
+      final CommandContext context) {
+    if (orderBy != null && orderBy.getItems() != null)
+      for (final OrderByItem item : orderBy.getItems()) {
+        final ProjectionItem column = selectListColumn(projection, item.expression, "ORDER BY");
+        if (column == null)
+          continue;
+        final String alias = column.getProjectionAliasAsString();
+        item.expression = null;
+        if (alias.startsWith("@"))
+          item.setRecordAttr(alias);
+        else
+          item.setAlias(alias);
+      }
+
+    if (groupBy != null && groupBy.getItems() != null) {
+      final List<Expression> keys = groupBy.getItems();
+      for (int i = 0; i < keys.size(); i++) {
+        final Expression key = keys.get(i);
+        final ProjectionItem column = selectListColumn(projection, key, "GROUP BY");
+        if (column == null)
+          continue;
+        if (column.isAggregate(context))
+          throw new CommandExecutionException("GROUP BY position " + key + " is an aggregate function of the select list");
+        keys.set(i, column.getExpression().copy());
+      }
+    }
+  }
+
+  /**
+   * The select-list item an ORDER BY or GROUP BY key names by its position, or null when the key is not a position (anything but a bare
+   * integer literal: a parameter, a parenthesized or a computed number stay constant keys). Excluded items ({@code !name}) write no
+   * column and are not counted. A select list with a {@code *}, or no projection at all, cannot be counted, and a position that names an
+   * {@code expand()} item names no column of the expanded rows: both are refused, as is a position outside the list.
+   */
+  public static ProjectionItem selectListColumn(final Projection projection, final Expression key, final String clause) {
+    final Long position = selectListPosition(key);
+    if (position == null)
+      return null;
+
+    if (position < 1)
+      throw new CommandExecutionException(clause + " position " + position + " is not in the select list: positions start at 1");
+
+    final List<ProjectionItem> items = projection == null ? null : projection.getItems();
+    ProjectionItem column = null;
+    int columns = 0;
+    if (items != null)
+      for (final ProjectionItem item : items) {
+        if (item.exclude)
+          continue;
+        // a * anywhere: the row's columns are the record's properties merged with the others, in no order a position can count
+        if (item.isAll())
+          throw new CommandExecutionException(
+              clause + " position " + position + " needs an explicit select list: name the columns instead of *");
+        if (++columns == position)
+          column = item;
+      }
+    if (columns == 0)
+      // no projection, or only exclusions (every property but those): there is no list to count
+      throw new CommandExecutionException(clause + " position " + position + " needs an explicit select list: name the columns instead");
+    if (column == null)
+      throw new CommandExecutionException(clause + " position " + position + " is not in the select list (" + columns + " columns)");
+    if (column.isExpand())
+      throw new CommandExecutionException(clause + " position " + position + " is an expand() of the select list, which has no column");
+    return column;
+  }
+
+  /** The value of {@code expression} when it is a bare integer literal, otherwise null. */
+  private static Long selectListPosition(final Expression expression) {
+    if (expression != null && expression.rid == null && expression.arrayConcatExpression == null && expression.json == null
+        && expression.booleanValue == null && expression.whereCondition == null
+        && expression.getMathExpression() instanceof final BaseExpression base && base.number != null && !base.parenthesized
+        && base.identifier == null && base.modifier == null && base.inputParam == null && base.string == null && base.expression == null
+        && (base.number.getValue() instanceof Integer || base.number.getValue() instanceof Long))
+      return base.number.getValue().longValue();
+    return null;
   }
 
   /**
@@ -4806,8 +4897,10 @@ public class SelectExecutionPlanner {
     // The keys as the query wrote them: info.groupBy has already swapped a key the projection does not show for a generated alias
     final GroupBy writtenGroupBy = ungrouped ? null : statement.getGroupBy() != null && statement.getGroupBy().getItems() != null
         && statement.getGroupBy().getItems().size() == info.groupBy.getItems().size() ? statement.getGroupBy() : info.groupBy;
-    for (final Object groupByItem : ungrouped ? List.of() : writtenGroupBy.getItems()) {
-      final String key = groupByItem.toString().trim();
+    for (final Expression groupByItem : ungrouped ? List.<Expression>of() : writtenGroupBy.getItems()) {
+      // a position (GROUP BY 1) is the column it names, by the name the projection gives it, as the bucket and the tags are known
+      final ProjectionItem positionalColumn = selectListColumn(originalProjection, groupByItem, "GROUP BY");
+      final String key = positionalColumn != null ? positionalColumn.getProjectionAliasAsString() : groupByItem.toString().trim();
       final String tagName;
       if (timeBucketAlias != null && key.equals(timeBucketAlias)) {
         if (groupsByBucket)
@@ -7748,7 +7841,8 @@ public class SelectExecutionPlanner {
               && TypeIndexBuilder.byItemValuesMayNest(clazz, baseFieldName);
           if (nestedItems)
             ((ContainsCondition) keyExp).lookUpWholeOperand = true;
-          if (nestedItems || singleExp.needsRecheckAfterIndexLookup() || (ciCollation && needsLowerCaseResidual(singleExp, info))) {
+          if (nestedItems || singleExp.needsRecheckAfterIndexLookup() || (ciCollation && needsLowerCaseResidual(singleExp, info))
+              || (byItem && comparesTheWholeValue(singleExp, baseFieldName))) {
             if (rechecks == null)
               rechecks = new ArrayList<>(2);
             rechecks.add(singleExp);
@@ -8137,6 +8231,24 @@ public class SelectExecutionPlanner {
     for (String o : index.getPropertyNames()) {
       if (o.equalsIgnoreCase(field + " by item"))
         return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether the condition compares the WHOLE value of the property with its operand ({@code tags = 'a'}, {@code tags IN ['a']}),
+   * which a BY ITEM index can only answer with a superset: it is looked up by item, so it returns every collection holding the
+   * item, while the comparison matches only the one-item collection equal to it ({@code ['a'] = 'a'}, not {@code ['a','b'] = 'a'}).
+   * Such a condition stays as a filter on what the index returns, so the index does not change the answer (issue #15219). The
+   * inverted {@code 'a' IN tags} asks for the item and is answered exactly.
+   */
+  private static boolean comparesTheWholeValue(final BooleanExpression condition, final String field) {
+    if (condition instanceof BinaryCondition binary)
+      return binary.getOperator() instanceof EqualsCompareOperator;
+    if (condition instanceof InCondition in) {
+      final Expression left = in.getLeft();
+      return left != null && ((left.isBaseIdentifier() && field.equals(left.getDefaultAlias().getStringValue()))
+          || BinaryCondition.isFieldWithLowerCaseMethod(left, field));
     }
     return false;
   }

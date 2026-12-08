@@ -57,9 +57,11 @@ import com.arcadedb.serializer.BinaryTypes;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.Consumer;
 
@@ -935,6 +937,22 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     // bound: it moves onto the key that bounds the same keys, inclusive, or matches none (issue #9021). The leading column of
     // a composite index takes it too, as a prefix bound
     final Type[] keyTypes = typeIndex.getKeyTypes();
+    // An infinite or NaN DOUBLE (FLOAT) bound has no DECIMAL key: the index would refuse to convert it and match nothing, where the
+    // comparison of the query orders it against every decimal (issue #13368). Negative infinity below and positive infinity above
+    // hold for every decimal and bound nothing, the opposite ones and NaN hold for none. A dropped bound reads the null keys no more
+    // than an absent one does
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
+      if (lowerBound instanceof Number lower && !Type.isFinite(lower)) {
+        if (lower.doubleValue() != Double.NEGATIVE_INFINITY)
+          return null;
+        lowerBound = null;
+      }
+      if (upperBound instanceof Number upper && !Type.isFinite(upper)) {
+        if (upper.doubleValue() != Double.POSITIVE_INFINITY)
+          return null;
+        upperBound = null;
+      }
+    }
     final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null);
     if (lowerBound != null && IntegralKeyBound.isInexact(leadingKeyType, lowerBound)) {
       final Number mapped = IntegralKeyBound.ceiling(leadingKeyType, (Number) lowerBound);
@@ -1139,13 +1157,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * category is treated as compatible so existing typed-index paths are never over-restricted.
    */
   private static boolean boundMatchesIndexKey(final Type indexKeyType, final Object bound) {
-    if (bound == null || indexKeyType == null)
+    if (bound == null)
       return true;
     // A duration is stored as its ISO-8601 text and the index holds that text, so its keys order lexically (P10D before
-    // P2D) where durations compare component by component: no range of keys is the range of durations (issue #9348). The
-    // enclosing filter compares the real values
-    if (bound instanceof CypherDuration || bound instanceof TemporalAmount)
+    // P2D) where durations compare component by component: no range of keys is the range of durations (issue #9348). A list
+    // or a map of an undeclared property is held as its text too, and [] < [2] is no text order (issue #14521); a declared
+    // LIST or MAP key is never a range in SQL either (SelectExecutionPlanner.isWholeCollectionKey). The enclosing filter
+    // compares the real values. Checked before the key type, so an index that reports none cannot let one through
+    if (bound instanceof CypherDuration || bound instanceof TemporalAmount || bound instanceof Collection<?>
+        || bound instanceof Map<?, ?> || bound.getClass().isArray())
       return false;
+    if (indexKeyType == null)
+      return true;
     final int keyCategory = categoryOf(indexKeyType);
     final int boundCategory = categoryOfBound(bound);
     if (keyCategory == 0 || boundCategory == 0)

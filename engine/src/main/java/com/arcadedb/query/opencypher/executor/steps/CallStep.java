@@ -34,6 +34,7 @@ import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
@@ -252,6 +253,12 @@ public class CallStep extends AbstractExecutionStep {
    */
   private ResultSet executeChainedCall(final CommandContext context, final int nRecords) {
     // Pull rows from previous step
+    // A write procedure can move a node to another type (a label write: apoc.refactor.mergeNodes does when the labels differ),
+    // which deletes the record an input row still names. Like the other label-writing steps, the CALL of one creates the
+    // statement's map when it is first pulled, and points the rows it answers at the live records. A read procedure or a
+    // function moves nothing, and its rows are passed on as they are
+    final CypherProcedure procedure = callClause.resolveProcedure();
+    final LabelReplacements replacements = procedure != null && procedure.isWriteProcedure() ? LabelReplacements.of(context) : null;
     final ResultSet prevResults = prev.syncPull(context, nRecords);
     final boolean hasYield = callClause.hasYield() && !callClause.isYieldAll();
 
@@ -327,7 +334,7 @@ public class CallStep extends AbstractExecutionStep {
               // YIELD ... WHERE sees every variable in scope, not only the yielded ones, so it is evaluated against
               // the merged row: evaluated against the yielded fields alone, a predicate on an outer variable read it
               // as null and dropped every row (issue #11008)
-              final ResultInternal merged = mergeWithInputRow(currentInputRow, projectYield(converted));
+              final ResultInternal merged = mergeWithInputRow(currentInputRow, projectYield(converted), replacements);
               if (passesYieldWhere(merged)) {
                 currentYielded = true;
                 next = merged;
@@ -335,12 +342,12 @@ public class CallStep extends AbstractExecutionStep {
               }
             } else {
               currentYielded = true;
-              next = mergeWithInputRow(currentInputRow, converted);
+              next = mergeWithInputRow(currentInputRow, converted, replacements);
               return true;
             }
           } else if (optional && currentIter != null && !currentYielded) {
             currentYielded = true;
-            next = mergeWithInputRow(currentInputRow, nullYieldRow());
+            next = mergeWithInputRow(currentInputRow, nullYieldRow(), replacements);
             return true;
           } else if (pairIter.hasNext()) {
             final Map.Entry<Result, Iterator<?>> pair = pairIter.next();
@@ -407,8 +414,11 @@ public class CallStep extends AbstractExecutionStep {
   /**
    * Merges the call result with the input row properties.
    * The input row properties are preserved, and call result properties are added.
+   *
+   * @param replacements the statement's label replacements when the CALL runs a write procedure, else {@code null}
    */
-  private ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult) {
+  private static ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult,
+      final LabelReplacements replacements) {
     final ResultInternal merged = new ResultInternal();
 
     // Copy input row properties
@@ -424,6 +434,12 @@ public class CallStep extends AbstractExecutionStep {
         merged.setProperty(prop, callResult.getProperty(prop));
       }
     }
+
+    // The call has run for every input row of this pull by now, so the row follows every move the pull made, as a row does after
+    // SET n:Label: the clauses after the CALL read the live node under the alias they were matched by. A row of an earlier pull,
+    // already handed downstream, is pointed at the live records when the write statement ends (redirectHeldRows)
+    if (replacements != null)
+      replacements.redirect(merged);
 
     return merged;
   }
@@ -568,11 +584,13 @@ public class CallStep extends AbstractExecutionStep {
       // a conflict is not "no rows" either: it keeps its type, OPTIONAL or not, for Database.transaction(..., retries) (#9487).
       // Nor is a refusal of the heap limits, which says the query asked for too much, not that the call found nothing (#10160)
       throw refusal;
-    } catch (final CommandParsingException clientError) {
+    } catch (final CommandParsingException | UnknownProcedureException clientError) {
       closeAfterFailure(resultStream, clientError);
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). So is a
+      // procedure nothing answers, named by the statement a procedure such as apoc.do.when runs: it is not a
+      // CommandParsingException, and it is rethrown as it is too (issue #13808).
       throw clientError;
     } catch (final Exception e) {
       closeAfterFailure(resultStream, e);
@@ -618,7 +636,11 @@ public class CallStep extends AbstractExecutionStep {
                                   final CommandContext context) {
     try {
       function.validateArgs(args);
-      return functionResult(function.execute(args, context));
+      final Object value = function.execute(args, context);
+      // The function of a void procedure ran for what it checks or does: what it answers in expression position is not a row of the
+      // call (issue #13798). A call that names YIELD asks for that value: answering nothing there would drop every input row, and
+      // with them the clauses behind the call, a write included.
+      return functionResult(function.isVoidProcedure() && !callClause.hasYield() ? null : value);
     } catch (final CommandParsingException | TypeMismatchException clientError) {
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result

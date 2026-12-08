@@ -143,6 +143,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -596,6 +597,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
   // Run by a full rebuild between parsing the pages and the cross-check of the live set against the records, so a test can commit
   // a record the pages lack while the records already show it
   private volatile Runnable afterPagesParsedForTest;
+  // Run by a graph build right after it took its build pool and before it submits anything to it, so a test can close the index
+  // in between (issue #14000)
+  private volatile Runnable afterBuildPoolTakenForTest;
   // Run by a storeVectorsInGraph build between publishing the on-heap graph and swapping in the on-disk one (issue #12380)
   private volatile Runnable beforeOnDiskGraphSwapForTest;
   // Run by a search before it takes the database and index read locks, after it has read the counts it bounds its allow-list with, so
@@ -1097,6 +1101,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
         ((LocalSchema) database.getSchema()).setMigratedFileId(oldFileId, newFileId);
         database.getSchema().getEmbedded().saveConfiguration();
 
+        // Issue #14213: the PQ is named after the data file, and an open looks for it under the name of the file it finds, so it
+        // follows the data file once the schema names it (a crash before this point reopens on the old file and finds its PQ).
+        // The on-disk path, not getFilePath(): that one keeps the temporary name the file was created under. The graphBuildLock
+        // this build holds serializes every PQ write, so no write races the move.
+        if (pqFile != null)
+          pqFile.relocate(newMutable.getOSFile().getPath());
+
         LogManager.instance().log(this, Level.INFO,
             "Compacted vector index '%s': %d live vectors in %d pages (was file %d, now file %d)",
             indexName, sorted.size(), newPages.size(), oldFileId, newFileId);
@@ -1148,10 +1159,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
   }
 
-  /** Delete a data file that a compaction replaced, with its pages and its schema registration. */
-  private void dropReplacedComponent(final PaginatedComponent component) {
+  /**
+   * Delete a data file that a compaction replaced, with its pages and its schema registration.
+   *
+   * @return false when the file could not be dropped and is still there (the failure is logged)
+   */
+  private boolean dropReplacedComponent(final PaginatedComponent component) {
     if (component == null)
-      return;
+      return true;
     final DatabaseInternal database = getDatabase();
     try {
       if (database.isOpen()) {
@@ -1160,12 +1175,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
         database.getSchema().getEmbedded().removeFile(component.getFileId());
       } else {
         final File file = component.getOSFile();
-        if (file != null && file.exists() && !file.delete())
+        if (file != null && file.exists() && !file.delete()) {
           LogManager.instance().log(this, Level.WARNING, "Error deleting replaced index file '%s'", file.getPath());
+          return false;
+        }
       }
+      return true;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error dropping the file replaced by the compaction of '%s': %s",
           indexName, e.getMessage());
+      return false;
     }
   }
 
@@ -1179,12 +1198,20 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * The graph file is written by the build's own transaction and never by the commits that lock it, so the migration only
    * re-points their lock set, and a page of the dropped file in a transaction is still refused by the version check as ever.
    * Registered in memory only: the graph is persisted without the WAL, so no log entry names the dropped file.
+   * <p>
+   * The manifest ({@code .vecgraphfp}) and the ordinal map ({@code .vecordmap}) of {@code replaced} go with it, the way
+   * {@link #drop()} takes them (issue #14211). They are plain files no component owns, named after the graph file, so dropping
+   * the component alone left both behind for good: neither a later {@code DROP INDEX} (it knows the new graph file only) nor a
+   * reopen reads or removes them. They are removed only once the component is gone: a graph file whose drop failed keeps the
+   * manifest that vouches for it, or refuses it ({@code markUnusable}), since a load reads a missing manifest as a graph of an
+   * older version and judges its pages by their node count alone.
    */
   private void dropReplacedGraphFile(final LSMVectorIndexGraphFile replaced, final LSMVectorIndexGraphFile replacement) {
     final DatabaseInternal database = getDatabase();
     if (database.isOpen())
       ((LocalSchema) database.getSchema()).setMigratedFileId(replaced.getFileId(), replacement.getFileId(), false);
-    dropReplacedComponent(replaced);
+    if (dropReplacedComponent(replaced))
+      replaced.getManifest().invalidate();
   }
 
   private static OrdinalLookup lookupOf(final int[] map) {
@@ -4751,6 +4778,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Build the graph index (parallel operation - no lock held)
       // Use a dedicated pool so we can cancel building on shutdown via shutdownNow()
       final ForkJoinPool buildPool = getOrCreateGraphBuildPool();
+      final Runnable afterBuildPoolTaken = afterBuildPoolTakenForTest;
+      if (afterBuildPoolTaken != null)
+        afterBuildPoolTaken.run();
       final ImmutableGraphIndex builtGraph;
       // Not a try-with-resources: releaseBackgroundResources()'s fallback (issue #5872) can force the
       // insertionTask.join() below to unblock with a CancellationException while a straggler worker is still
@@ -5328,6 +5358,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // SEVERE log, and IndexException would misreport it as one.
       LogManager.instance().log(this, Level.INFO, "Graph build for index %s cancelled: index is closing", indexName);
       throw e;
+    } catch (final RejectedExecutionException e) {
+      // The same close, one step earlier (issue #14000): releaseBackgroundResources() shut the build pool down after this build
+      // took it and before it submitted its next task, so the pool refuses the task instead of cancelling it. That close sets
+      // valid = false before its shutdownNow(), so on an invalid index this is the expected shutdown of the branch above; a pool
+      // refusing work on a valid index is a build failure and is reported as one.
+      if (valid) {
+        LogManager.instance().log(this, Level.SEVERE, "Error building graph from scratch", e);
+        throw new IndexException("Error building graph from scratch", e);
+      }
+      LogManager.instance().log(this, Level.INFO, "Graph build for index %s cancelled: index is closing", indexName);
+      final CancellationException cancelled = new CancellationException("Graph build for index " + indexName + " cancelled: index is closing");
+      cancelled.initCause(e);
+      throw cancelled;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.SEVERE, "Error building graph from scratch", e);
       throw new IndexException("Error building graph from scratch", e);
@@ -8910,12 +8953,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
   ScoreFunction.ExactScoreFunction liveOnlyScoreFunction(final VectorFloat<?> queryVector,
       final RandomAccessVectorValues vectors) {
     final VectorSimilarityFunction function = metadata.similarityFunction;
-    if (vectors instanceof final ArcadePageVectorValues pageValues)
-      // Scored where the vector lies, without materializing it (issue #11003)
+    if (vectors instanceof final ArcadePageVectorValues pageValues) {
+      // Scored where the vector lies, without materializing it (issue #11003), against a query whose norm is worked out once
+      final FlatVectorCache.Query query = FlatVectorCache.Query.of(queryVector);
       return node -> {
-        final float similarity = pageValues.similarity(node, queryVector, function);
+        final float similarity = pageValues.similarity(node, query, function);
         return Float.isNaN(similarity) ? UNREADABLE_NODE_SCORE : similarity;
       };
+    }
     return node -> {
       final VectorFloat<?> vector = vectors.getVector(node);
       if (vector == null)
@@ -8940,6 +8985,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /** The scorer of every search but a BINARY one: the configured similarity against the vectors {@code vectors} reads. */
   private CandidateScorer exactScorer(final VectorFloat<?> queryVector, final RandomAccessVectorValues vectors) {
     final ArcadePageVectorValues pageValues = vectors instanceof final ArcadePageVectorValues p ? p : null;
+    final FlatVectorCache.Query query = pageValues != null ? FlatVectorCache.Query.of(queryVector) : null;
     return new CandidateScorer() {
       @Override
       public float ordinal(final int ordinal) {
@@ -8947,7 +8993,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // removed or has the wrong type comes back as the placeholder, not as a vector. Scoring it would pair a real
         // RID with a meaningless distance, and under COSINE with a distance of minus infinity, i.e. first place.
         if (pageValues != null)
-          return pageValues.similarity(ordinal, queryVector, metadata.similarityFunction);
+          return pageValues.similarity(ordinal, query, metadata.similarityFunction);
         final VectorFloat<?> vector = vectors != null ? vectors.getVector(ordinal) : null;
         if (vector == null)
           return Float.NaN;
@@ -15483,6 +15529,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   void setAfterPagesParsedForTest(final Runnable hook) {
     afterPagesParsedForTest = hook;
+  }
+
+  void setAfterBuildPoolTakenForTest(final Runnable hook) {
+    afterBuildPoolTakenForTest = hook;
+  }
+
+  /** The pool graph builds run on, or null before the first build created it (issue #14000). */
+  ForkJoinPool getGraphBuildPoolForTest() {
+    return graphBuildPool;
   }
 
   /**

@@ -358,7 +358,8 @@ public class TransactionIndexContext {
           return 1;
         } else if (v1 instanceof List<?> list && v2 instanceof List<?> list1) {
 
-          return CollectionUtils.compare(list, list1);
+          // the order the index keys have on disk (BinaryComparator.compare), total over unorderable elements (issue #13425)
+          return CollectionUtils.compareIndexKeys(list, list1);
 
         } else if (v1 instanceof List<?> l1) {
           for (int j = 0; j < l1.size(); j++) {

@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.Result;
@@ -249,7 +250,8 @@ class CypherListRegressionTest {
         "apoc.map.removeKeys({a: 1, `3`: 5}, $l)", //
         "apoc.map.submap({a: 1, `3`: 5}, $l, [], false)", //
         "apoc.map.values({a: 1, `3`: 5}, $l)", //
-        "apoc.text.join($l, '-')", //
+        // a list of numbers is no list of strings to join (issue #13812): the strings of it are
+        "apoc.text.join(toStringList($l), '-')", //
         "apoc.util.validate(true, 'values %s %s %s', $l)" };
 
     static Stream<Arguments> cases() {
@@ -790,7 +792,7 @@ class CypherListRegressionTest {
     @Test
     void aNullElementAnswersNullAtTheFirstNullAsNeo4jDoes() {
       assertThat(split("split('a', [null, 1]) AS r")).isNull();
-      assertThatThrownBy(() -> split("split('a', [1, null]) AS r")).isInstanceOf(CommandSemanticException.class);
+      assertThatThrownBy(() -> split("split('a', [1, null]) AS r")).isInstanceOf(TypeMismatchException.class);
     }
 
     // Regression: #12396
@@ -820,20 +822,20 @@ class CypherListRegressionTest {
     @Test
     void aDelimiterThatIsNotAStringIsAClientTypeError() {
       assertThatThrownBy(() -> split("split('abc', [1]) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> split("split('abc', [1,'b']) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> split("split('abc', true) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
       // the primary argument keeps its own type check
       assertThatThrownBy(() -> split("split(5, ['1']) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
     }
@@ -947,7 +949,7 @@ class CypherListRegressionTest {
           "coll.unionAll(42, [1])" })
         assertThatThrownBy(() -> drain("RETURN " + call + " AS r"))
             .as("%s must report a client type error, not a server fault", call)
-            .isInstanceOf(CommandSemanticException.class)
+            .isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("Type mismatch")
             .hasMessageContaining("but got INTEGER");
     }
@@ -970,7 +972,7 @@ class CypherListRegressionTest {
       // Found in code review: depth silently stayed at its default of 1 instead of raising, for any argument that
       // was neither null, a Number nor a Boolean.
       assertThatThrownBy(() -> drain("RETURN coll.flatten([[1, 2], [3]], 'x') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("Type mismatch");
     }
 
@@ -985,7 +987,7 @@ class CypherListRegressionTest {
           .hasMessageContaining("out of range");
       // A non-numeric index used to reach ((Number) args[1]) and surface as a bare ClassCastException.
       assertThatThrownBy(() -> drain("RETURN coll.remove([1, 2], 'x') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("Type mismatch");
     }
 
@@ -1118,7 +1120,7 @@ class CypherListRegressionTest {
     void sizeOfNodeIsATypeError() {
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue5477 {name: 'a', age: 42})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue5477) RETURN size(n) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("size()");
     }
 
@@ -1129,7 +1131,7 @@ class CypherListRegressionTest {
       // statically-known-argument check in the validator.
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue5477 {name: 'a', age: 42})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue5477) RETURN size(n.age) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("size()")
           .hasMessageContaining("INTEGER");
     }
@@ -1199,7 +1201,7 @@ class CypherListRegressionTest {
       // isEmpty() already rejected the argument, but as a CommandExecutionException, which the HTTP layer reports as a
       // 500 server failure. An argument outside the input domain is the client's mistake: 400.
       assertThatThrownBy(() -> consume("RETURN isEmpty(42) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("isEmpty()");
     }
 
@@ -1264,7 +1266,7 @@ class CypherListRegressionTest {
     void reverseOfIntegerIsATypeError() {
       // The reproducer from the issue: RETURN reverse(5) used to answer {"value": null}.
       assertThatThrownBy(() -> consume("RETURN reverse(5) AS value"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("reverse()")
           .hasMessageContaining("INTEGER");
     }
@@ -1273,7 +1275,7 @@ class CypherListRegressionTest {
     @Test
     void reverseOfFloatIsATypeError() {
       assertThatThrownBy(() -> consume("RETURN reverse(3.14) AS value"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("reverse()")
           .hasMessageContaining("FLOAT");
     }
@@ -1282,7 +1284,7 @@ class CypherListRegressionTest {
     @Test
     void reverseOfBooleanIsATypeError() {
       assertThatThrownBy(() -> consume("RETURN reverse(true) AS value"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("reverse()")
           .hasMessageContaining("BOOLEAN");
     }
@@ -1292,7 +1294,7 @@ class CypherListRegressionTest {
     void reverseOfNodeIsATypeError() {
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue5801 {name: 'a'})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue5801) RETURN reverse(n) AS value"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("reverse()");
     }
 
@@ -1303,7 +1305,7 @@ class CypherListRegressionTest {
       // parse-time literal check.
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue5801 {name: 'a', age: 42})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue5801) RETURN reverse(n.age) AS value"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("reverse()")
           .hasMessageContaining("INTEGER");
     }

@@ -829,7 +829,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // yieldItems remains empty
       } else {
         for (final Cypher25Parser.ProcedureResultItemContext itemCtx : ctx.procedureResultItem()) {
-          // The names are the unquoted ones, as every reference to them is: `l m` is the variable "l m" (issue #13723)
+          // A quoted name is the escaped spelling of the same identifier (issues #13723, #13929): the output of the procedure and the
+          // variable it binds are looked up without the backticks, as in every other clause that declares or reads a variable:
+          // `l m` is the variable "l m"
           final String fieldName = stripBackticks(itemCtx.yieldItemName.getText());
           final String alias = itemCtx.yieldItemAlias != null ? stripBackticks(itemCtx.yieldItemAlias.getText()) : null;
           yieldItems.add(new CallClause.YieldItem(fieldName, alias));
@@ -1270,6 +1272,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     for (int i = 0; i < childCount; i++) {
       final ParseTree child = ctx.getChild(i);
       if (child instanceof Cypher25Parser.NodePatternContext) {
+        // (a) (b): refused as in Neo4j, the second node used to be dropped silently (issue #14037)
+        ParserUtils.refuseJuxtaposedNodePattern(ctx, i);
         final NodePattern node = visitNodePattern((Cypher25Parser.NodePatternContext) child);
         // A node pattern written right after an unquantified parenthesized path is that path's last node (GQL
         // juxtaposition): the two are one node, not two consecutive ones

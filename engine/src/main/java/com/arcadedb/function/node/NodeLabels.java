@@ -19,12 +19,10 @@
 package com.arcadedb.function.node;
 
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.schema.DocumentType;
 
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
 
 /**
  * node.labels(node) - Get the labels of a node.
@@ -58,15 +56,8 @@ public class NodeLabels extends AbstractNodeFunction {
     if (vertex == null)
       return Collections.emptyList();
 
-    final DocumentType type = vertex.getType();
-    final List<String> labels = new ArrayList<>();
-    labels.add(type.getName());
-
-    // Include parent types (supertypes)
-    for (final DocumentType superType : type.getSuperTypes()) {
-      labels.add(superType.getName());
-    }
-
-    return labels;
+    // The labels labels(n) answers: the synthetic composite type of a node with several labels is not one of them, and a
+    // virtual node (create.vNode) has no type to read them from (issue #14657)
+    return Labels.getLabels(vertex);
   }
 }

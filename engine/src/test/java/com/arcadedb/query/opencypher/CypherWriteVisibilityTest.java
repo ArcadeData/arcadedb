@@ -1316,12 +1316,14 @@ class CypherWriteVisibilityTest {
     }
 
     /**
-     * The CREATE of a CALL body is not a read, its MATCH is: a write of what only the CREATE names keeps streaming. A MERGE of what
-     * the body creates still looks that up, and has to find what the body created for every row (issue #15227).
+     * The CREATE of a CALL body is not a read, its MATCH is. A MERGE after it looks the label up, and with a key a row repeats it finds
+     * the nodes the rows before created, so it gets the barrier; a write of a label the body does not create keeps streaming (issue #15227).
      */
     @Test
     void callSubqueryBodyWritePatternIsNotARead() {
       assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:A {id: i}) } MERGE (:A {id: i})")).contains(EAGER);
+      assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { MATCH (b:B) CREATE (:A {id: i}) } MERGE (:A {id: i})")).contains(EAGER);
+      assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:Z {id: i}) } MERGE (:A {id: i})")).doesNotContain(EAGER);
       assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:A {id: i}) } MERGE (:C {id: i})")).doesNotContain(EAGER);
       assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { MATCH (b:B) CREATE (:A {id: i}) } MERGE (:C {id: i})")).doesNotContain(EAGER);
       assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { MATCH (b:A) CREATE (:B {id: i}) } MERGE (:A {id: i})")).contains(EAGER);

@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.Function;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
@@ -1009,7 +1010,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggNthOfNonNumericIndexIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.nth");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of("a", "b", "c"), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.nth()")
         .hasMessageContaining("LIST");
   }
@@ -1018,11 +1019,11 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggSliceOfNonNumericBoundIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.slice");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), "not-a-number", 2 }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), 0, "not-a-number" }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
   }
@@ -1031,7 +1032,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileContOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileContFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileCont()")
         .hasMessageContaining("LIST");
   }
@@ -1040,7 +1041,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileDiscOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileDiscFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileDisc()")
         .hasMessageContaining("LIST");
   }
@@ -1049,7 +1050,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void vectorCreateOfNonNumericDimensionIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new VectorCreateFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1.0, 2.0), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("vector_create()")
         .hasMessageContaining("LIST");
   }
@@ -1504,7 +1505,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.cosine");
     final double sim = (Double) fn.execute(new Object[] { List.of(1.0, 0.0), List.of(0.0, 1.0) }, null);
-    assertThat(sim).isCloseTo(0.0, within(0.001));
+    // (1 + cos) / 2, as Neo4j answers (issue #14116)
+    assertThat(sim).isCloseTo(0.5, within(0.001));
   }
 
   @Test
