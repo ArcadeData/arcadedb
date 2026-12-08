@@ -934,7 +934,11 @@ public class TransactionContext implements Transaction {
    * on their current version as a {@code READ_COMMITTED} commit does.
    */
   void releaseSnapshot() {
-    if (status != STATUS.COMMIT_1ST_PHASE || !isRepeatableRead())
+    if (status != STATUS.COMMIT_1ST_PHASE)
+      return;
+    // CHECKED AT EVERY ISOLATION LEVEL, SO ANY COMMIT OF A UNIQUE KEY IN THE TESTS CATCHES A WRITE MOVED PAST THIS POINT
+    assert updatedRecords == null : "records must be written before the unique-key check of the commit (#14899)";
+    if (!isRepeatableRead())
       return;
     immutablePages.clear();
     snapshotReleased = true;
