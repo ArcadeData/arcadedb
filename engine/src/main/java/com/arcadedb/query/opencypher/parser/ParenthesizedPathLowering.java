@@ -350,10 +350,10 @@ final class ParenthesizedPathLowering {
       min = 0;
       max = null;
     } else if (q.from != null || q.to != null) {
-      min = q.from != null ? Integer.parseInt(q.from.getText()) : 0;
-      max = q.to != null ? Integer.parseInt(q.to.getText()) : null;
+      min = q.from != null ? ParserUtils.parseHopBound(q.from.getText()) : 0;
+      max = q.to != null ? ParserUtils.parseHopBound(q.to.getText()) : null;
     } else {
-      final int exact = Integer.parseInt(q.UNSIGNED_DECIMAL_INTEGER(0).getText());
+      final int exact = ParserUtils.parseHopBound(q.UNSIGNED_DECIMAL_INTEGER(0).getText());
       min = exact;
       max = exact;
     }
