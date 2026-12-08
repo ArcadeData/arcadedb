@@ -67,6 +67,7 @@ import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactory;
 import com.arcadedb.index.IndexInternal;
@@ -7714,6 +7715,7 @@ public class LocalSchema implements Schema {
       // for the bucket of a sub type too, so the sub-index named the declaring type until the next open re-bound it, and a rename
       // or a DROP TYPE in between looked for the sub-index under the wrong type
       bindBucketIndexToItsOwner(type, getBucketOwner(bucket.getFileId()), index, bucket.getFileId(), propertyNames, propIndex);
+      IndexBuildTestHooks.bucketIndexAttached(index);
 
       // From here every write queues its entry for the index. A transaction that began before this line and has written to the
       // bucket is not one of them: the build scans the committed state and cannot see its pages, so it owes the index those entries
