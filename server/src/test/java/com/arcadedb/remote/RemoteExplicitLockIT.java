@@ -148,7 +148,7 @@ class RemoteExplicitLockIT extends BaseGraphServerTest {
       server.create(DATABASE_NAME);
 
     // A CONTENDER WAITS THIS LONG FOR A LOCK THAT IS HELD: SHORT, THE WAIT IS EXPECTED TO TIME OUT
-    getServer(0).getDatabase(DATABASE_NAME).getConfiguration().setValue(GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT, 300L);
+    getServer(0).getDatabaseForOperator(DATABASE_NAME).getConfiguration().setValue(GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT, 300L);
 
     holder = new RemoteDatabase("127.0.0.1", getServerHttpPort(), DATABASE_NAME, "root", DEFAULT_PASSWORD_FOR_TESTS);
     contender = new RemoteDatabase("127.0.0.1", getServerHttpPort(), DATABASE_NAME, "root", DEFAULT_PASSWORD_FOR_TESTS);

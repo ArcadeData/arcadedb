@@ -201,6 +201,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/opencypher/parser/CypherSemanticValidator#validateYieldedOutputs",
           "a column the YIELD names that the procedure (which exists) does not declare: the statement's own syntax error, worded "
               + "as Neo4j words it (Unknown procedure output), not a missing procedure (issue #11975)"),
+      Map.entry("query/opencypher/parser/CypherCommandBuilder#requireVariable", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkExpressionScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariable", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkVarNotShadowed", VARIABLE),

@@ -52,7 +52,7 @@ class Issue14223GrpcExplicitLockIT extends BaseGrpcClientServerTest {
   @BeforeEach
   void open() {
     // A CONTENDER WAITS THIS LONG FOR A LOCK THAT IS HELD: SHORT, THE WAIT IS EXPECTED TO TIME OUT
-    getServer(0).getDatabase(getDatabaseName()).getConfiguration().setValue(GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT, 300L);
+    getServer(0).getDatabaseForOperator(getDatabaseName()).getConfiguration().setValue(GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT, 300L);
 
     grpcServer = new RemoteGrpcServer("localhost", getServerGrpcPort(), "root", DEFAULT_PASSWORD_FOR_TESTS, true, List.of());
     holder = new RemoteGrpcDatabase(grpcServer, "localhost", getServerGrpcPort(), getServerHttpPort(), getDatabaseName(), "root",

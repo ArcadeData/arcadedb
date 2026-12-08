@@ -27,6 +27,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandScriptException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
@@ -125,6 +126,7 @@ public final class RemoteExceptionRebuilder {
   private static final Map<String, Function<String, RuntimeException>> FACTORIES = Map.ofEntries(
       // A FAILING STATEMENT
       Map.entry(CommandExecutionException.class.getName(), CommandExecutionException::new),
+      Map.entry(CommandScriptException.class.getName(), CommandScriptException::new),
       Map.entry(ArithmeticErrorException.class.getName(), ArithmeticErrorException::new),
       Map.entry(CommandParsingException.class.getName(), CommandParsingException::new),
       Map.entry(CommandSQLParsingException.class.getName(), CommandSQLParsingException::new),
