@@ -19,6 +19,7 @@
 package com.arcadedb.redis;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -42,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * {@code -ERR value is not an integer or out of range}, and the other query languages of the same endpoints answer
  * their own caller mistakes with a 400.
  *
- * @author Luca Garulli (l.garulli@arcadedata.com)
+ * @author robfrank (ro.franchini@gmail.com)
  */
 public class Issue14112RedisHttpClientErrorTest extends BaseRedisServerTest {
 
@@ -58,6 +59,60 @@ public class Issue14112RedisHttpClientErrorTest extends BaseRedisServerTest {
     assertThat(answer.body).contains("value is not an integer or out of range");
     // the text of the Redis error reply, the same one the wire sends
     assertThat(answer.body).doesNotContain("Internal error");
+
+    // the same answer the other refusals of this language give (a wrong argument count, a command that does not exist)
+    final JSONObject json = new JSONObject(answer.body);
+    assertThat(json.getString("error")).isEqualTo("Cannot execute command");
+    assertThat(json.getString("exception")).isEqualTo(CommandParsingException.class.getName());
+  }
+
+  @Test
+  void aNonNumericDecrementOverHttpAnswersAClientError() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("redis", "SET issue14112decrement 10").close();
+
+    final HttpAnswer answer = httpCommand("DECRBY issue14112decrement abc");
+
+    assertThat(answer.status).isEqualTo(400);
+    assertThat(answer.body).contains("value is not an integer or out of range");
+  }
+
+  @Test
+  void anIncrementOfAValueThatIsNotANumberOverHttpAnswersAClientError() throws Exception {
+    // here the argument is fine and the KEY holds text: the other half of the refusals the issue lists
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("redis", "SET issue14112text abc").close();
+
+    final HttpAnswer answer = httpCommand("INCR issue14112text");
+
+    assertThat(answer.status).isEqualTo(400);
+    assertThat(answer.body).contains("value is not an integer or out of range");
+  }
+
+  @Test
+  void anOverflowingIncrementOverHttpAnswersAClientError() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("redis", "SET issue14112overflow " + Long.MAX_VALUE).close();
+
+    final HttpAnswer answer = httpCommand("INCRBY issue14112overflow 1");
+
+    assertThat(answer.status).isEqualTo(400);
+    assertThat(answer.body).contains("increment or decrement would overflow");
+    assertThat(database.command("redis", "GET issue14112overflow").next().<Object>getProperty("value"))
+        .isEqualTo(String.valueOf(Long.MAX_VALUE));
+  }
+
+  @Test
+  void aRefusalInsideATransactionBlockOverHttpAnswersAClientError() throws Exception {
+    // the batch takes another path through the engine (MULTI ... EXEC runs in one transaction): the same refusal, the same answer
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("redis", "SET issue14112block 10").close();
+
+    final HttpAnswer answer = httpCommand("MULTI\nINCRBY issue14112block abc\nEXEC");
+
+    assertThat(answer.status).isEqualTo(400);
+    assertThat(answer.body).contains("value is not an integer or out of range");
+    assertThat(database.command("redis", "GET issue14112block").next().<Object>getProperty("value")).isEqualTo("10");
   }
 
   @Test
@@ -98,8 +153,11 @@ public class Issue14112RedisHttpClientErrorTest extends BaseRedisServerTest {
     final Database database = getServerDatabase(0, getDatabaseName());
     database.command("redis", "SET issue14112embedded 10").close();
 
+    // and the type is the one this engine answers every refusal of a caller's mistake with, the Redis refusal kept as its cause
     assertThatThrownBy(() -> database.command("redis", "INCRBY issue14112embedded abc"))
-        .hasMessageContaining("value is not an integer or out of range");
+        .isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("value is not an integer or out of range")
+        .hasCauseInstanceOf(RedisException.class);
   }
 
   private HttpAnswer httpCommand(final String command) throws Exception {

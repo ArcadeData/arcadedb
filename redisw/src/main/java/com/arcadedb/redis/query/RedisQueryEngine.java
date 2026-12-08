@@ -30,7 +30,6 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.HeapLimitExceededException;
-import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.SchemaException;
@@ -248,10 +247,10 @@ public class RedisQueryEngine implements QueryEngine {
       // The refusals this module raises are the CALLER's mistakes: "value is not an integer or out of range", "value is not a valid
       // float", "increment or decrement would overflow", a composite index key that is not a JSON array. The RESP wire of the same
       // server answers them with the Redis error reply, so the HTTP surface must answer them as the client errors they are instead of
-      // a 500 "Internal error" that every monitoring counts as an availability problem (issue #14112). The engine's own client-error
-      // exception is the one the HTTP ladder classifies as such, so the answer is a 400 with the same text the wire sends.
-      // The cause is not carried: the message IS the diagnosis, and the HTTP body renders the whole cause chain, which would repeat it.
-      throw new InvalidArgumentException(e.getMessage());
+      // a 500 "Internal error" that every monitoring counts as an availability problem (issue #14112). Translated the one way this
+      // engine translates every such refusal (the argument count, a malformed RID), so the exception a caller reads does not depend
+      // on which check refused the command.
+      throw badRequest(e);
     } catch (final CommandParsingException | SchemaException e) {
       // a missing index is the caller's mistake (issue #11384): neither a server error logged SEVERE nor a command that cannot be read
       throw e;
@@ -550,10 +549,6 @@ public class RedisQueryEngine implements QueryEngine {
   }
 
   /**
-   * A command the caller got wrong (argument count, malformed RID) is a client error, as the per-command checks of this engine always
-   * were: a {@link RedisException} would be answered as an internal error (HTTP 500).
-   */
-  /**
    * A RID argument, refused as a bad request when it is not one, like any other malformed argument: only the parse is converted,
    * so a failure of the lookup that follows still reaches the caller as what it is.
    */
@@ -565,6 +560,13 @@ public class RedisQueryEngine implements QueryEngine {
     }
   }
 
+  /**
+   * A command the caller got wrong (argument count, malformed RID, an amount that is not a number) is a client error, as the
+   * per-command checks of this engine always were: a {@link RedisException} would be answered as an internal error (HTTP 500).
+   * <p>
+   * Every {@link RedisException} that leaves this engine is answered this way, so only a refusal of what the caller sent may be
+   * raised as one on a path this engine reaches. A fault of the server must be another exception, or it would be answered as a 400.
+   */
   private static CommandParsingException badRequest(final RedisException e) {
     return new CommandParsingException(e.getMessage(), e);
   }
