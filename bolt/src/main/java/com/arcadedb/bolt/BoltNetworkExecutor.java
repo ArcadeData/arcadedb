@@ -2222,8 +2222,8 @@ public class BoltNetworkExecutor extends Thread {
           false, "online", "online", "", false, false, List.of()));
       return true;
 
-    } else if (normalized.startsWith("show current user") || BoltSystemProcedures.isSystemCall(normalized, "dbms.showcurrentuser")) {
-      // SHOW CURRENT USER or CALL dbms.showCurrentUser()
+    } else if (normalized.startsWith("show current user")) {
+      // SHOW CURRENT USER
       stream.fields = List.of("user", "roles", "passwordChangeRequired", "suspended", "home");
       stream.syntheticResults = new ArrayList<>();
       final List<Object> userRecord = new ArrayList<>(5);
@@ -2233,6 +2233,20 @@ public class BoltNetworkExecutor extends Thread {
       userRecord.add(false);
       userRecord.add(false);
       userRecord.add(null); // home database (null = use default)
+      stream.syntheticResults.add(userRecord);
+      return true;
+
+    } else if (BoltSystemProcedures.isSystemCall(normalized, "dbms.showcurrentuser")) {
+      // CALL dbms.showCurrentUser(): the procedure is not the SHOW CURRENT USER command and does not answer its columns. Neo4j's
+      // yields exactly (username, roles, flags), which is what a client names in its YIELD (issue #13921) and what SHOW PROCEDURES
+      // lists for it, from the same constant
+      stream.fields = BoltSystemProcedures.CURRENT_USER_PROCEDURE_COLUMNS;
+      stream.syntheticResults = new ArrayList<>();
+      final List<Object> userRecord = new ArrayList<>(3);
+      userRecord.add(user != null ? user.getName() : "anonymous");
+      userRecord.add(currentUserRoles());
+      // The flags Neo4j lists are password_change_required and is_suspended: ArcadeDB has neither state, so none is set
+      userRecord.add(List.of());
       stream.syntheticResults.add(userRecord);
       return true;
 

@@ -7868,21 +7868,32 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     final LetStatement stmt = new LetStatement();
     final SQLParser.LetStatementContext letCtx = ctx.letStatement();
 
-    // Process the first let item
-    final SQLParser.LetItemContext firstItem = letCtx.letItem(0);
-    stmt.variableName = (Identifier) visit(firstItem.identifier());
-
-    if (firstItem.expression() != null) {
-      stmt.expression = (Expression) visit(firstItem.expression());
-    } else if (firstItem.statement() != null) {
-      stmt.statement = (Statement) visit(firstItem.statement());
-    }
-
-    // Note: JavaCC LetStatement only stores one variable
-    // If there are multiple let items, we would need to create multiple LetStatements
-    // For now, matching JavaCC behavior and using only the first item
+    // Every item is built by the one helper, so the first assignment and the ones after it cannot drift apart. The items
+    // after the first one used to be dropped here: in `LET $a = 1, $b = 2` the second variable stayed undefined and every
+    // read of it answered null (issue #14045).
+    final List<SQLParser.LetItemContext> itemContexts = letCtx.letItem();
+    final LetItem first = letStatementItem(itemContexts.get(0));
+    stmt.variableName = first.getVarName();
+    stmt.expression = first.getExpression();
+    stmt.statement = first.getQuery();
+    for (int i = 1; i < itemContexts.size(); i++)
+      stmt.additionalItems.add(letStatementItem(itemContexts.get(i)));
 
     return stmt;
+  }
+
+  /**
+   * One assignment of a LET statement: the variable and what it takes, an expression or a statement. Unlike the item of a
+   * LET clause ({@link #visitLetItem}), a parenthesized statement stays the expression the grammar read it as.
+   */
+  private LetItem letStatementItem(final SQLParser.LetItemContext itemCtx) {
+    final LetItem item = new LetItem();
+    item.setVarName((Identifier) visit(itemCtx.identifier()));
+    if (itemCtx.expression() != null)
+      item.setExpression((Expression) visit(itemCtx.expression()));
+    else if (itemCtx.statement() != null)
+      item.setQuery((Statement) visit(itemCtx.statement()));
+    return item;
   }
 
   /**

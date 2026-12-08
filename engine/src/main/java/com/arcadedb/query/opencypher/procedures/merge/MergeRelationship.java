@@ -35,6 +35,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -45,6 +46,11 @@ import java.util.stream.Stream;
  * Merges a relationship between two nodes. If a relationship with the specified type
  * and matching properties exists, it returns the existing relationship. Otherwise,
  * it creates a new relationship with both matchProps and createProps.
+ * </p>
+ * <p>
+ * As a {@code MERGE (a)-[r:TYPE {matchProps}]->(b)} does, it answers every relationship that matches, one row each, and
+ * applies {@code onMatchProps} to each of them: with parallel relationships between the two nodes there can be several
+ * (issue #14168).
  * </p>
  * <p>
  * The trailing {@code onMatchProps} is applied to the relationship on the match branch only, mirroring how
@@ -139,13 +145,27 @@ public class MergeRelationship implements CypherProcedure {
     final Vertex latestEndNode = CypherVertexReload.latest(database, endNode);
 
     // Try to find existing relationship matching the criteria
-    final Edge existingEdge = findMatchingEdge(latestStartNode, latestEndNode, relType, matchProps);
+    final Object existing = findMatchingEdges(latestStartNode, latestEndNode, relType, matchProps);
 
-    if (existingEdge != null)
+    if (existing instanceof Edge existingEdge)
       // Return the existing relationship, after applying onMatchProps to it - the match branch's counterpart of the
       // createProps applied below.
       // Each map is brought to stored values on the branch that uses it only, as ON CREATE SET and ON MATCH SET are
       return createResultStream(applyOnMatchProps(existingEdge, MergeProperties.toMatch(rawOnMatchProps)));
+
+    if (existing != null) {
+      // Parallel relationships that all match: each one is a row and takes onMatchProps, as the rows of a MERGE do. The
+      // matches were collected before the first write, so no edge list is walked while its edges are being saved
+      final List<Edge> existingEdges = (List<Edge>) existing;
+      final Map<String, Object> onMatchProps = MergeProperties.toMatch(rawOnMatchProps);
+      final List<Result> rows = new ArrayList<>(existingEdges.size());
+      for (final Edge existingEdge : existingEdges) {
+        final ResultInternal row = new ResultInternal();
+        row.setProperty("rel", applyOnMatchProps(existingEdge, onMatchProps));
+        rows.add(row);
+      }
+      return rows.stream();
+    }
 
     // Create new relationship with both matchProps and createProps. A map the create branch cannot store refuses the call before the edge is made
     final Map<String, Object> createProps = MergeProperties.toCreate(rawCreateProps);
@@ -213,11 +233,15 @@ public class MergeRelationship implements CypherProcedure {
   }
 
   /**
-   * Finds an existing edge between startNode and endNode with the given type
-   * that matches all the specified properties.
+   * Finds the existing edges between startNode and endNode with the given type that match all the specified properties.
+   *
+   * @return {@code null} when no edge matches, the {@link Edge} when exactly one does - the usual case, answered without
+   * allocating a list - and a {@code List<Edge>} of them when several parallel edges match (issue #14168)
    */
-  private Edge findMatchingEdge(final Vertex startNode, final Vertex endNode,
-                                final String relType, final Map<String, Object> matchProps) {
+  private Object findMatchingEdges(final Vertex startNode, final Vertex endNode,
+                                   final String relType, final Map<String, Object> matchProps) {
+    Edge first = null;
+    List<Edge> all = null;
     // startNode must be the re-read instance, not the one the row carries - see execute() (issue #7174).
     for (final Edge edge : startNode.getEdges(Vertex.DIRECTION.OUT, relType)) {
       try {
@@ -226,31 +250,38 @@ public class MergeRelationship implements CypherProcedure {
           continue;
 
         // Check if all matchProps match
-        if (matchProps == null || matchProps.isEmpty())
-          return edge; // No props to match, found a match
-
         boolean allMatch = true;
-        for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
-          final Object matchValue = entry.getValue();
+        if (matchProps != null)
+          for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
+            final Object matchValue = entry.getValue();
 
-          // A value is compared the way a MATCH compares an inline property, so a stored FLOAT or INTEGER is found by the
-          // DOUBLE or LONG a query supplies instead of creating a duplicate (issue #9693), a declared property by what the
-          // same value was stored as (issues #9695, #9794), and a legacy temporal text by its temporal (issue #9806)
-          if (!InlineProperties.matchesProperty(edge, entry.getKey(), matchValue)) {
-            allMatch = false;
-            break;
+            // A value is compared the way a MATCH compares an inline property, so a stored FLOAT or INTEGER is found by the
+            // DOUBLE or LONG a query supplies instead of creating a duplicate (issue #9693), a declared property by what the
+            // same value was stored as (issues #9695, #9794), and a legacy temporal text by its temporal (issue #9806)
+            if (!InlineProperties.matchesProperty(edge, entry.getKey(), matchValue)) {
+              allMatch = false;
+              break;
+            }
           }
-        }
 
-        if (allMatch) {
-          return edge;
+        if (!allMatch)
+          continue;
+
+        if (first == null)
+          first = edge;
+        else {
+          if (all == null) {
+            all = new ArrayList<>();
+            all.add(first);
+          }
+          all.add(edge);
         }
       } catch (final RecordNotFoundException e) {
         GhostEdgeReporter.reportSkipped(e);
       }
     }
 
-    return null;
+    return all != null ? all : first;
   }
 
   private Stream<Result> createResultStream(final Edge edge) {
