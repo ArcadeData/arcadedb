@@ -3150,13 +3150,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // Options may be provided on the first chunk; otherwise use server defaults
             InsertOptions sent = c.hasOptions() ? c.getOptions() : InsertOptions.getDefaultInstance();
 
-            InsertOptions effective = defaults(sent); // your existing default-merging helper
-
             // Issue #6597: InsertChunk.database is documented as REQUIRED on the first chunk,
             // mirroring graphBatchLoad's chunk.getDatabase(). Honour it here, keeping
-            // InsertOptions.database as a fallback for callers that set it there instead.
-            if (!c.getDatabase().isEmpty())
-              effective = effective.toBuilder().setDatabase(c.getDatabase()).build();
+            // InsertOptions.database as a fallback for callers that set it there instead: the one rule
+            // bulkInsert and insertBidirectional follow too (issue #14284).
+            final InsertOptions effective = defaults(withDatabase(sent, c.getDatabase()));
 
             // Issue #6607: honour TransactionContext on the first chunk
             final boolean hasTx = c.hasTransaction();
@@ -5106,7 +5104,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 }
 
                 final Start startMsg = reqMsg.getStart();
-                final InsertOptions opts = defaults(withDatabase(startMsg.getOptions(), startMsg.getDatabase()));
+                final InsertOptions sent = startMsg.getOptions();
+                final InsertOptions opts = defaults(withDatabase(sent, startMsg.getDatabase()));
 
                 // Issue #6795: honour Start.transaction, mirroring insertStream/bulkInsert. Before this,
                 // insertBidirectional always began its OWN transaction (getStart().getTransaction() was never
@@ -5117,8 +5116,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 try {
                   txCtx = resolveAuthorizedTransaction(incomingTxId, startMsg.getCredentials(), startMsg.getDatabase(),
                       startMsg.getTransaction().getDatabase());
+                  // The options as the client sent them: "opts" already carries the database of START over theirs, and a
+                  // transaction refuses every database the request names that is not its own (issue #13241)
                   if (txCtx != null)
-                    requireTransactionDatabase(txCtx, opts.getDatabase());
+                    requireTransactionDatabase(txCtx, sent.getDatabase());
                 } catch (final StatusRuntimeException sre) {
                   out.onError(sre);
                   streamExecutor.shutdown();
