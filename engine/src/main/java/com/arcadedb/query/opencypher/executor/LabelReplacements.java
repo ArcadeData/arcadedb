@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -592,6 +593,19 @@ public final class LabelReplacements {
    * @return the vertex that now holds the identity of the original
    */
   public MutableVertex replace(final Vertex matched, final String newTypeName) {
+    return replace(matched, newTypeName, false);
+  }
+
+  /**
+   * {@link #replace(Vertex, String)}, optionally writing the replacement before it satisfies the existence constraints ({@code
+   * MANDATORY}, {@code NOTNULL}) of the new type (issue #14509): a SET clause moves the node at its label item, and the items that
+   * follow it are what supplies the property the new label requires. The caller owes the check back on the vertex this returns, once
+   * the clause has applied every item ({@link DocumentValidator#requireExistenceConstraints}); every other constraint is checked at
+   * the write as always.
+   *
+   * @param deferExistenceChecks whether the replacement may be written without the properties the new type requires yet
+   */
+  public MutableVertex replace(final Vertex matched, final String newTypeName, final boolean deferExistenceChecks) {
     // #8538: the rewrite copies the vertex's properties and deletes it, so it must copy the LATEST committed record,
     // not the image the row read: a commit landing in between would otherwise vanish with the deleted original, and the
     // delete, taken on a page loaded fresh, has no older image left to refuse it against. modify() pins the page and
@@ -654,36 +668,10 @@ public final class LabelReplacements {
     // The delete also deletes every edge collected above, on both of its endpoints
     vertex.delete();
 
-    newVertex.save();
-    // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
-    // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
-    // would then join the new vertex to itself, and the commit accepts them (a vertex created on a RID freed since the transaction
-    // began is taken for the transaction's own, issue #11592). The neighbour is gone: a conflict with that commit (issue #14065)
-    final RID createdRid = newVertex.getIdentity();
-    for (final EdgeToMigrate edge : toMigrate)
-      if (createdRid.equals(edge.from) || createdRid.equals(edge.to))
-        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
-            + " was moved or deleted by a concurrent transaction before its label write, and its RID taken by the moved vertex. Please retry the operation");
-    // The same holds for a RID taken by a vertex ANOTHER transaction created: a concurrent label write that moved the neighbour away
-    // and moved a vertex (the neighbour itself, or this one's previous image) onto its old RID leaves the RID naming a live vertex,
-    // so the edges below would join this vertex to whatever is there now (issue #15007). No read here can tell the two apart, and
-    // the delete can commit after this point: the commit refuses it, under its lock
-    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-    for (final EdgeToMigrate edge : toMigrate) {
-      if (edge.from != null)
-        tx.requireVertexNotDeletedSinceBegin(edge.from);
-      if (edge.to != null)
-        tx.requireVertexNotDeletedSinceBegin(edge.to);
-    }
-    for (final EdgeToMigrate edge : toMigrate) {
-      final Edge replacement;
-      if (edge.from == null)
-        // An outgoing edge, or a self-loop when it has no other endpoint
-        replacement = newVertex.newEdge(edge.typeName, edge.to != null ? edge.to : newVertex, edge.properties);
-      else
-        // The source is loaded after the delete, which rewrote its edge list
-        replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
-      track(edge.original, replacement);
+    // The records the statement created whose type has a READONLY property: a replacement of one is still being created by it (#14551)
+    final CreatedReadonlyRecords createdRecords = CreatedReadonlyRecords.existing(owner);
+    try (final DocumentValidator.ExistenceDeferral ignored = deferExistenceChecks ? DocumentValidator.deferExistenceChecks(newVertex) : null) {
+      writeReplacement(database, newVertex, originalRid, toMigrate, createdRecords);
     }
     final long migratedEdges = toMigrate.size();
 
@@ -706,6 +694,53 @@ public final class LabelReplacements {
           originalRid, originalTypeName, newTypeName, migratedEdges);
 
     return newVertex;
+  }
+
+  /** Saves the replacement of a vertex that was just deleted and re-creates its edges on it, as {@link #replace} left them to do. */
+  private void writeReplacement(final Database database, final MutableVertex newVertex, final RID originalRid,
+      final List<EdgeToMigrate> toMigrate, final CreatedReadonlyRecords createdRecords) {
+    newVertex.save();
+    if (createdRecords != null)
+      createdRecords.moved(originalRid, newVertex);
+    // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
+    // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
+    // would then join the new vertex to itself, and the commit accepts them (a vertex created on a RID freed since the transaction
+    // began is taken for the transaction's own, issue #11592). The neighbour is gone: a conflict with that commit (issue #14065)
+    final RID createdRid = newVertex.getIdentity();
+    for (final EdgeToMigrate edge : toMigrate)
+      if (createdRid.equals(edge.from) || createdRid.equals(edge.to))
+        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
+            + " was moved or deleted by a concurrent transaction before its label write, and its RID taken by the moved vertex. Please retry the operation");
+    // The same holds for a RID taken by a vertex ANOTHER transaction created: a concurrent label write that moved the neighbour away
+    // and moved a vertex (the neighbour itself, or this one's previous image) onto its old RID leaves the RID naming a live vertex,
+    // so the edges below would join this vertex to whatever is there now (issue #15007). No read here can tell the two apart, and
+    // the delete can commit after this point: the commit refuses it, under its lock
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    for (final EdgeToMigrate edge : toMigrate) {
+      if (edge.from != null)
+        tx.requireVertexNotDeletedSinceBegin(edge.from);
+      if (edge.to != null)
+        tx.requireVertexNotDeletedSinceBegin(edge.to);
+    }
+    for (final EdgeToMigrate edge : toMigrate) {
+      final Edge replacement;
+      try {
+        if (edge.from == null)
+          // An outgoing edge, or a self-loop when it has no other endpoint
+          replacement = newVertex.newEdge(edge.typeName, edge.to != null ? edge.to : newVertex, edge.properties);
+        else
+          // The source is loaded after the delete, which rewrote its edge list
+          replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
+      } catch (final RecordNotFoundException e) {
+        // The vertex at the other end was read from the edge list of the original, and a concurrent label write has moved or
+        // deleted it since: a conflict with that commit, which the retry re-runs against (issue #14066). Not a 404 nothing retries
+        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
+            + " was moved or deleted by a concurrent transaction before its label write. Please retry the operation", e);
+      }
+      track(edge.original, replacement);
+      if (createdRecords != null)
+        createdRecords.moved(edge.original.getIdentity(), replacement);
+    }
   }
 
   /**

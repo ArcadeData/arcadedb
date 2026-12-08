@@ -55,6 +55,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -907,7 +908,13 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
     final AnalyzedProperty to = entity.getProperty(settings.edgeToField);
     if (to == null)
-      throw new IllegalArgumentException("Specify -edgeToField <from-field-name>");
+      throw new IllegalArgumentException("Specify -edgeToField <to-field-name>");
+
+    // THE FROM / TO VALUES ARE MATCHED AGAINST THE VERTICES' typeIdProperty: WITHOUT ONE EVERY ROW DIED ON A NullPointerException THAT
+    // THE LOOP BELOW LOGS AND SKIPS, SO THE IMPORT ANSWERED OK WITH NO EDGE AND NO ERROR COUNTED
+    if (settings.typeIdProperty == null)
+      throw new IllegalArgumentException(
+          "Specify -typeIdProperty <vertex-id-property>: the values of -edgeFromField and -edgeToField are looked up in it");
 
     long expectedEdges = settings.expectedEdges;
     // GATED ON A MEASURED AVERAGE, NOT JUST ON A MISSING -expectedEdges: getAverageRowLength() ANSWERS 0 WHEN THE
@@ -1025,10 +1032,14 @@ public class CSVImporterFormat extends AbstractImporterFormat {
               createEdgeFromRow(database, row, properties, from, to, context, settings);
               txCount++;
             } catch (final Exception e) {
-              // Unlike loadDocuments/loadVertices, edge rows are always skipped-and-logged regardless of -onRowError:
-              // a "bad" edge row here is typically just an unresolved from/to vertex reference, expected during graph
-              // imports rather than a data-corruption case.
+              // Unlike loadDocuments/loadVertices, edge rows are always skipped-and-logged regardless of -onRowError.
+              // An unresolved from/to vertex reference never reaches this catch: createEdgeFromRow() counts it in
+              // skippedEdges and returns. What lands here is a row that could not be turned into an edge at all, such
+              // as a from/to value that does not parse under -typeIdType.
               LogManager.instance().log(this, Level.SEVERE, "Error on parsing line %d", e, line);
+              // A ROW THAT FAILED IS AN ERROR OF THE IMPORT, NOT A SILENT ONE: THE REPORT COUNTS IT LIKE THE FAILED ROWS OF DOCUMENTS
+              // AND VERTICES, SO "createdEdges" SHORT OF THE ROWS COMES WITH AN "errors" THAT SAYS WHY
+              context.errors.incrementAndGet();
             }
 
             // INSIDE THE else, SO A REFUSED ROW DOES NOT REACH IT. NO BEHAVIOUR CHANGE - txCount IS ONLY INCREMENTED
@@ -1351,6 +1362,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     }
 
     parserSettings.setReadInputOnSeparateThread(false);
+    applyTrimText(parserSettings, settings);
 
     disableComments(parserSettings);
 
@@ -1436,8 +1448,14 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           break;
 
         if (line == 0 && header == null) {
-          // READ THE HEADER FROM FILE
-          fieldNames.addAll(Arrays.asList(row));
+          // READ THE HEADER FROM FILE. trimText GOVERNS VALUES, NOT COLUMN NAMES: WITH trimText = false THE PARSER KEEPS THE
+          // WHITESPACE OF "c0, c1" TOO, WHICH WOULD NAME THE PROPERTY " c1" AND BREAK EVERY LOOKUP BY NAME (-edgeFromField,
+          // -typeIdProperty, ...), SO THE NAMES ARE TRIMMED HERE AS THE PARSER DOES BY DEFAULT (ISSUE #14172)
+          if (settings.trimText)
+            fieldNames.addAll(Arrays.asList(row));
+          else
+            for (final String name : row)
+              fieldNames.add(name != null ? name.trim() : null);
           checkHeaderNames(fieldNames, headerSetting, false);
           LogManager.instance().log(this, Level.INFO, "Reading header from 1st line in data file: %s", null, Arrays.toString(row));
         } else {
@@ -1487,6 +1505,16 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     return "CSV";
   }
 
+  /**
+   * {@code -trimText} (default true) decides whether the whitespace around an unquoted value is dropped. It was only read by the XML
+   * importer: for a CSV or TSV source the parser's own default (always trim) applied, so {@code trimText = false} was accepted and
+   * ignored and the whitespace of {@code " a "} could not be imported.
+   */
+  private static void applyTrimText(final CommonParserSettings<?> parserSettings, final ImporterSettings settings) {
+    parserSettings.setIgnoreLeadingWhitespaces(settings.trimText);
+    parserSettings.setIgnoreTrailingWhitespaces(settings.trimText);
+  }
+
   protected AbstractParser createCSVParser(final ImporterSettings settings) {
     final String delimiter = delimiterFor(settings);
 
@@ -1494,6 +1522,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(tsvParserSettings, settings);
       disableComments(tsvParserSettings);
       return new TsvParser(tsvParserSettings);
     } else {
@@ -1511,6 +1540,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(csvParserSettings, settings);
       // After setFormat() above, which brings the comment character of the detected format along.
       disableComments(csvParserSettings);
       return new CsvParser(csvParserSettings);

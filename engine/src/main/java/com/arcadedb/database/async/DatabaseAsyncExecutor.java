@@ -459,9 +459,13 @@ public interface DatabaseAsyncExecutor {
 
   /**
    * Sets the amount of operations contained in a batch to be automatically committed when the batch is full. The default value is defined in
-   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. If the size of the batch of operations is 0, then no automatic commit is performed.
+   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. A size below 1 is refused: a batch is always committed, at the latest when
+   * the worker is told to complete or to close. A worker that has had nothing to run for half a second commits the batch it holds open
+   * whatever its size, so the last operations of a load do not wait for the next one (issue #14681).
    *
    * @param commitEvery Number of operations in a batch
+   *
+   * @throws IllegalArgumentException if {@code commitEvery} is below 1
    *
    * @see #getCommitEvery()
    */
@@ -501,7 +505,8 @@ public interface DatabaseAsyncExecutor {
   /**
    * Defines a global callback invoked at every point a worker's shared batch transaction can commit: the periodic
    * {@link #setCommitEvery(int)} boundary, when a durability setting
-   * ({@link #setTransactionUseWAL(boolean)}/{@link #setTransactionSync(WALFile.FlushType)}) changes mid-batch, and
+   * ({@link #setTransactionUseWAL(boolean)}/{@link #setTransactionSync(WALFile.FlushType)}) changes mid-batch, when a
+   * worker has had nothing to run for half a second (issue #14681), and
    * the barrier {@link #waitCompletion()}/{@link #waitCompletion(long)} relies on. A worker also invokes it
    * unconditionally on shutdown, even when it had nothing left to commit, so a shutdown firing is not on its own
    * proof that a write became durable at that moment.

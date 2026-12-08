@@ -643,7 +643,7 @@ class CypherCountPushDownRegressionTest {
           "MERGE (m:Big {k: 1}) RETURN count(m)",
           "MATCH (m:Big) FOREACH (i IN [1] | SET m.k = i) RETURN count(m)",
           "MATCH (m:Big) CALL { MATCH (x:Big) RETURN count(x) AS c } RETURN c",
-          "MATCH (m:Big) CALL db.ping() YIELD ok RETURN ok")) {
+          "MATCH (m:Big) CALL db.ping() YIELD success RETURN success")) {
         final CypherReferencedVariables referenced = referencedBy(query);
         assertThat(referenced.isComplete()).as(query).isFalse();
         assertThat(referenced.referencesAny(Set.of("anything"))).as(query).isTrue();
