@@ -51,7 +51,9 @@ import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
+import com.arcadedb.server.security.UserNameCheck;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
@@ -1496,11 +1498,12 @@ public class ServerControlPlane {
 
     final JSONObject json = new JSONObject(user.toString());
 
-    final String userPassword = json.getString("password");
+    final String name = json.getString("name");
+    // A body without a password is refused by the validation below, like any other password a user cannot be created with
+    final String userPassword = json.getString("password", null);
 
-    // Enforce the single shared credentials policy (min length 8, correct message) used by the REST
-    // create-user path, instead of a divergent off-by-one length check.
-    server.getSecurity().getCredentialsValidator().validateCredentials(json.getString("name"), userPassword);
+    // The same validation both routes that create a user apply, so they cannot drift apart (issue #14075).
+    validateNewUser(name, userPassword);
 
     json.put("password", server.getSecurity().encodePassword(userPassword));
 
@@ -1508,6 +1511,46 @@ public class ServerControlPlane {
     // The HA-vs-local decision, and the read-compute-submit serialisation it needs, live in ServerSecurity
     // so the REST /api/v1/server/users handlers replicate through exactly the same path (issue #6808).
     server.getSecurity().createUserClusterWide(json);
+  }
+
+  /**
+   * The name and the password a new user must have, checked the same way by the two routes that create a user: the REST route
+   * ({@code POST /api/v1/server/users}) and the {@code create user} server command ({@code POST /api/v1/server}).
+   * <p>
+   * They are one operation with two spellings, so they must answer the same thing for the same request: a name shorter than the
+   * policy allows, a name in the reserved {@code apitoken:} namespace, a name the whitespace rules refuse - all of them were
+   * accepted by one route and refused by the other, and the one that accepted them created a user the server itself refuses to
+   * create (issue #14075).
+   * <p>
+   * Every refusal is an {@link IllegalArgumentException}, so every protocol answers it as the caller's mistake and not as a
+   * server fault.
+   *
+   * @throws IllegalArgumentException when the name or the password is not one a user can be created with
+   */
+  public void validateNewUser(final String name, final String password) {
+    if (name == null || name.isBlank())
+      throw new IllegalArgumentException("User name is required");
+
+    // The whitespace rules, the control characters and the reserved 'apitoken:' prefix: one place, so every route that
+    // stores a user name refuses the same ones.
+    final String nameProblem = UserNameCheck.storedNameProblem(name);
+    if (nameProblem != null)
+      throw new IllegalArgumentException("The user name " + nameProblem);
+
+    // Not left to the policy below, which is pluggable: a user is never created without a password, whatever the
+    // validator in force accepts.
+    if (password == null || password.isEmpty())
+      throw new IllegalArgumentException("User password is required");
+
+    try {
+      // The server's own credentials policy - the length of the name and of the password among it - is a pluggable validator,
+      // so it is asked here and not re-implemented.
+      server.getSecurity().getCredentialsValidator().validateCredentials(name, password);
+    } catch (final ServerSecurityException e) {
+      // A credential the shared policy refuses is a malformed request, not a permission the caller lacks: the caller can fix
+      // it and send it again. 400, like every other malformed body, and the same answer on both routes.
+      throw new IllegalArgumentException(e.getMessage(), e);
+    }
   }
 
   public void dropUser(final String userName) {
