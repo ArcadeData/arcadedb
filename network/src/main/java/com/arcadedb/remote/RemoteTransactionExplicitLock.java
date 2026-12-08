@@ -25,7 +25,6 @@ import com.arcadedb.query.sql.parser.Identifier;
 
 import java.util.HashSet;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * Explicit lock on a transaction to lock buckets and types in pessimistic way. This avoids the retry mechanism of default implicit locking.
@@ -64,24 +63,33 @@ public class RemoteTransactionExplicitLock implements TransactionExplicitLock {
    */
   @Override
   public void lock() {
-    final Set<String> typeNames = new HashSet<>(lockedTypeNames);
-    final Set<String> bucketNames = new HashSet<>(lockedBucketNames);
-    lockedBucketNames.clear();
-    lockedTypeNames.clear();
+    final String command;
+    try {
+      if (!database.isTransactionActive())
+        throw new TransactionException("Transaction not begun");
 
-    if (!database.isTransactionActive())
-      throw new TransactionException("Transaction not begun");
+      if (lockedTypeNames.isEmpty() && lockedBucketNames.isEmpty())
+        return;
 
-    if (typeNames.isEmpty() && bucketNames.isEmpty())
-      return;
+      if (!lockedTypeNames.isEmpty() && !lockedBucketNames.isEmpty())
+        throw new UnsupportedOperationException(
+            "The server's LOCK statement locks either types or buckets, so a remote lock cannot name both: lock the types, or the buckets");
 
-    if (!typeNames.isEmpty() && !bucketNames.isEmpty())
-      throw new UnsupportedOperationException(
-          "The server's LOCK statement locks either types or buckets, so a remote lock cannot name both: lock the types, or the buckets");
+      final boolean types = lockedBucketNames.isEmpty();
+      final StringBuilder buffer = new StringBuilder(types ? "LOCK TYPE " : "LOCK BUCKET ");
+      boolean first = true;
+      for (final String name : types ? lockedTypeNames : lockedBucketNames) {
+        if (!first)
+          buffer.append(", ");
+        first = false;
+        buffer.append(Identifier.quote(name));
+      }
+      command = buffer.toString();
+    } finally {
+      lockedBucketNames.clear();
+      lockedTypeNames.clear();
+    }
 
-    final String mode = typeNames.isEmpty() ? "BUCKET" : "TYPE";
-    final Set<String> names = typeNames.isEmpty() ? bucketNames : typeNames;
-    database.command("sql",
-        "LOCK " + mode + " " + names.stream().map(Identifier::quote).collect(Collectors.joining(", ")));
+    database.command("sql", command);
   }
 }
