@@ -393,6 +393,54 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
     assertThat(violations.get()).as("transactions that read two values of one record").isZero();
   }
 
+  /** The helper below fails a test whose worker is late, but not while the worker runs: the teardown drops the database. */
+  @Test
+  @Timeout(120)
+  void aLateWorkerHasEndedWhenTheHelperFails() {
+    final AtomicBoolean ended = new AtomicBoolean();
+    assertThatThrownBy(() -> inAnotherThread(() -> {
+      sleepUntilInterrupted();
+      // does not stop for the interrupt, and keeps going for longer than the helper gave it
+      sleep(1_000);
+      ended.set(true);
+    }, 200)).isInstanceOf(AssertionError.class).hasMessageContaining("still running");
+    assertThat(ended).isTrue();
+  }
+
+  /** Same when the wait itself is interrupted, once and then again while the helper waits for the worker to end. */
+  @Test
+  @Timeout(120)
+  void theWorkerOfAnInterruptedWaitHasEndedWhenTheHelperThrows() {
+    final Thread caller = Thread.currentThread();
+    final AtomicBoolean ended = new AtomicBoolean();
+    assertThatThrownBy(() -> inAnotherThread(() -> {
+      caller.interrupt();
+      sleepUntilInterrupted();
+      caller.interrupt();
+      sleep(1_000);
+      ended.set(true);
+    }, 30_000)).isInstanceOf(InterruptedException.class);
+    assertThat(ended).isTrue();
+    // nothing of it is left for the teardown
+    Thread.interrupted();
+  }
+
+  private static void sleepUntilInterrupted() {
+    try {
+      Thread.sleep(60_000);
+    } catch (final InterruptedException ignored) {
+      // the interrupt the worker waited for
+    }
+  }
+
+  private static void sleep(final long ms) {
+    try {
+      Thread.sleep(ms);
+    } catch (final InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   private int nOfRid(final RID rid) {
     return database.lookupByRID(rid, true).asDocument().getInteger("n");
   }
@@ -440,6 +488,15 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
 
   /** Commits {@code write} in its own transaction, on another thread, and waits for it. */
   private void inAnotherThread(final Runnable write) throws InterruptedException {
+    inAnotherThread(write, 30_000);
+  }
+
+  /**
+   * Returns or throws only once the worker has ended: the teardown drops the database, which a worker still running would be writing
+   * into. A worker that is late, or whose wait is interrupted, is interrupted and then waited for without a bound, so a worker that
+   * never ends hangs the test.
+   */
+  private void inAnotherThread(final Runnable write, final long timeoutInMs) throws InterruptedException {
     final AtomicReference<Throwable> error = new AtomicReference<>();
     final Thread writer = new Thread(() -> {
       try {
@@ -449,16 +506,27 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
       }
     });
     writer.start();
+    InterruptedException interrupted = null;
     try {
-      writer.join(30_000);
-    } finally {
-      if (writer.isAlive()) {
-        // a worker left running would write into a database the teardown drops
-        writer.interrupt();
-        writer.join(10_000);
-      }
+      writer.join(timeoutInMs);
+    } catch (final InterruptedException e) {
+      interrupted = e;
     }
-    assertThat(writer.isAlive()).isFalse();
+
+    final boolean late = writer.isAlive();
+    if (late) {
+      writer.interrupt();
+      while (writer.isAlive())
+        try {
+          writer.join();
+        } catch (final InterruptedException e) {
+          interrupted = e;
+        }
+    }
+
+    if (interrupted != null)
+      throw interrupted;
+    assertThat(late).as("the worker was still running after " + timeoutInMs + " ms").isFalse();
     assertThat(error.get()).isNull();
   }
 }
