@@ -1023,6 +1023,10 @@ const promptCases = () => {
   check("Sonnet is unchanged and Haiku is the trial", models, ["claude-sonnet-5-5", "claude-haiku-5-5"]);
   check("the tools are the same, the model the only difference", args[0].replace(models[0], "M") === args[1].replace(models[1], "M"), true);
   const text = lines.join("\n");
+  // The model reads the issue through a sandboxed shell, which ubuntu-slim could not run: every issue came out
+  // as severity:minor with no labels.
+  const job = text.slice(text.indexOf("\n  classify-issue:\n"));
+  check("the classifier runs on a full runner", /^ {4}runs-on: (\S+)/m.exec(job)?.[1], "ubuntu-latest");
   check("the trial cannot fail the job", /id: haiku\n(?:\s+if: .*\n)?\s+continue-on-error: true/.test(text), true);
   check("the apply step reads Sonnet's result only", /EXECUTION_FILE: \$\{\{ steps\.classify\.outputs\.execution_file \}\}/.test(text) && !/steps\.haiku\.outputs\.execution_file[^\n]*\n[^\n]*\n[^\n]*issue-classify-apply/.test(text), true);
 };
