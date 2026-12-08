@@ -493,8 +493,12 @@ public class MergeStep extends AbstractExecutionStep {
       final Vertex vertex = createVertex(nodePattern, baseResult, folded);
       // A before-create listener refused the node (issue #14698): the row is dropped, as CREATE drops it and as SQL answers no row
       // for a refused record, so no clause after this one sees a node that does not exist
-      if (vertex.getIdentity() == null)
+      if (vertex.getIdentity() == null) {
+        // ...and a row that answers nothing never reaches the statement's own deadline check, which is asked per answered row: the
+        // deadline and the termination are asked here, so rows that are all refused do not run past them
+        matchGuard.check();
         return List.of();
+      }
       if (variable != null)
         baseResult.setProperty(variable, vertex);
       baseResult.setProperty(WAS_CREATED, true);

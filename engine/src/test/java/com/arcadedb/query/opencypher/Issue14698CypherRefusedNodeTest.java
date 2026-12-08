@@ -18,9 +18,11 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
@@ -179,5 +181,54 @@ class Issue14698CypherRefusedNodeTest extends TestHelper {
       database.getSchema().getType("W").getEvents().unregisterListener(refuse);
     }
     assertThat(database.countType("W", false)).isZero();
+  }
+
+  /**
+   * A row that is dropped is still work of the statement: the command deadline is checked for every row the clause attempts, and
+   * not only for the rows it answers, which are the ones the statement-level check sees. The first refusal outlasts the deadline
+   * here, so the statement stops at it instead of asking the listener for every other row and answering no row as a success.
+   */
+  @Test
+  void theCommandDeadlineIsCheckedForTheRowsThatAreDropped() {
+    final int rows = 200;
+    final Object previousBatchSize = GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.getValue();
+    final AtomicInteger asked = new AtomicInteger();
+    final BeforeRecordCreateListener slowRefusal = record -> {
+      if (asked.incrementAndGet() == 1)
+        try {
+          Thread.sleep(400);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      return false;
+    };
+    database.getSchema().createVertexType("S").getEvents().registerListener(slowRefusal);
+    try {
+      for (final int batchSize : new int[] { 0, 20_000, 50 })
+        for (final String clause : new String[] { "CREATE (n:S {x: i})", "MERGE (n:S {x: i})", "MERGE (n:S {x: i}) ON CREATE SET n.y = 1" }) {
+          final String statement = "UNWIND range(1, " + rows + ") AS i " + clause;
+          GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.setValue(batchSize);
+          asked.set(0);
+          database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 100L);
+          try {
+            assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", statement).close()))
+                .as("%s with a batch of %d", statement, batchSize)
+                .satisfies(thrown -> {
+                  Throwable timeout = thrown;
+                  while (timeout != null && !(timeout instanceof TimeoutException))
+                    timeout = timeout.getCause();
+                  assertThat(timeout).as("the timeout in the causes of %s", thrown).isNotNull();
+                });
+          } finally {
+            database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 0L);
+          }
+          // Not "fewer than every row": the row that outlasted the deadline is the last one attempted
+          assertThat(asked.get()).as("rows attempted by %s with a batch of %d", statement, batchSize).isLessThanOrEqualTo(1);
+        }
+    } finally {
+      GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.setValue(previousBatchSize);
+      database.getSchema().getType("S").getEvents().unregisterListener(slowRefusal);
+    }
+    assertThat(database.countType("S", false)).isZero();
   }
 }

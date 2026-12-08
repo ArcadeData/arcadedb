@@ -80,6 +80,8 @@ public class CreateStep extends AbstractExecutionStep {
   // The statement's record of the nodes and relationships it created whose type has a READONLY property (issue #14551), resolved on
   // the first creation
   private       CreatedReadonlyRecords               createdRecords;
+  // The deadline and the termination of the statement, asked for a row that is dropped; resolved on the first one
+  private       WorkGuard                            droppedRowGuard;
 
   // Detailed profiling metrics
   private long vertexCreationTime = 0;
@@ -387,8 +389,14 @@ public class CreateStep extends AbstractExecutionStep {
    */
   private boolean createPaths(final ResultInternal result) {
     for (final PathPattern pathPattern : createClause.getPathPatterns())
-      if (!createPath(pathPattern, result))
+      if (!createPath(pathPattern, result)) {
+        // A row that answers nothing never reaches the statement's own deadline check, which is asked per answered row: the
+        // deadline and the termination are asked here, so rows that are all refused do not run past them
+        if (droppedRowGuard == null)
+          droppedRowGuard = WorkGuard.forCommandDeadline(context);
+        droppedRowGuard.check();
         return false;
+      }
     return true;
   }
 
