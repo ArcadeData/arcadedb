@@ -1264,6 +1264,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * call: {@code begin}, or the {@code commit} or {@code rollback} that ends it. A flag that ends a transaction no flag began was
    * not obeyed: the statement ran on its own and committed itself, so a {@code rollback} stored what it ran, and a {@code commit}
    * then failed with INTERNAL "Transaction not begun" after the statement had been stored.
+   * <p>
+   * The parameter type is spelled in full because the plain name is this service's nested {@code TransactionContext} class
+   * (the registry entry of a BeginTransaction), which shadows the proto message of the same package.
    */
   private static boolean opensCallTransaction(final com.arcadedb.server.grpc.TransactionContext tx) {
     return tx.getBegin() || tx.getCommit() || tx.getRollback();

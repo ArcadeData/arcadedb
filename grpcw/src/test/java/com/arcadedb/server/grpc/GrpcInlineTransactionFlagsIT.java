@@ -102,6 +102,11 @@ public class GrpcInlineTransactionFlagsIT extends BaseGrpcServerTest {
     return response.getResults(0).getRecords(0).getPropertiesMap().get("n").getInt64Value();
   }
 
+  /** The server's database itself, which answers whether any thread, a gRPC worker included, has a transaction open on it. */
+  private LocalDatabase embeddedDatabase() {
+    return (LocalDatabase) ((DatabaseInternal) getServerDatabase(0, getDatabaseName())).getEmbedded();
+  }
+
   private ExecuteCommandResponse insert(final String type, final TransactionContext transaction) {
     return stub.executeCommand(ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName())
         .setCommand("INSERT INTO " + type + " SET n = 1").setTransaction(transaction).build());
@@ -146,7 +151,26 @@ public class GrpcInlineTransactionFlagsIT extends BaseGrpcServerTest {
       while (batches.hasNext())
         rows += batches.next().getRecordsCount();
       assertThat(rows).isEqualTo(1);
+      // the call ended its own transaction before it completed the stream
+      assertThat(embeddedDatabase().hasActiveTransactionOnAnyThread()).isFalse();
     }
+  }
+
+  /**
+   * A COMMIT or ROLLBACK statement sent with only a commit or a rollback flag is still refused before anything runs, as it is
+   * with no transaction message at all: the transaction is the call's own, which the statement would end alone.
+   */
+  @Test
+  void aTransactionControlStatementWithOnlyAnEndFlagIsStillRefused() {
+    for (final TransactionContext transaction : new TransactionContext[] { TransactionContext.newBuilder().setCommit(true).build(),
+        TransactionContext.newBuilder().setRollback(true).build() })
+      for (final String statement : new String[] { "COMMIT", "ROLLBACK" }) {
+        final ExecuteCommandRequest request = ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName()).setCommand(statement)
+            .setTransaction(transaction).build();
+        assertThatThrownBy(() -> stub.executeCommand(request)).isInstanceOf(StatusRuntimeException.class)
+            .hasMessageContaining("cannot run as a command of its own outside a transaction");
+        assertThat(embeddedDatabase().hasActiveTransactionOnAnyThread()).isFalse();
+      }
   }
 
   /**
@@ -165,7 +189,7 @@ public class GrpcInlineTransactionFlagsIT extends BaseGrpcServerTest {
         TransactionContext.newBuilder().setBegin(true).setRollback(true).build(),
         TransactionContext.newBuilder().setBegin(true).build() };
 
-    final LocalDatabase database = (LocalDatabase) ((DatabaseInternal) getServerDatabase(0, getDatabaseName())).getEmbedded();
+    final LocalDatabase database = embeddedDatabase();
 
     for (final TransactionContext transaction : transactions) {
       final Iterator<QueryResult> batches = stub.streamQuery(StreamQueryRequest.newBuilder().setDatabase(getDatabaseName())
