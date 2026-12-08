@@ -49,7 +49,7 @@ import static org.awaitility.Awaitility.await;
 /**
  * A terminate reaches every pass of a {@code repeat()} loop on every way a statement reaches the server (the Gremlin Server and the
  * HTTP endpoint), and the time limit of the statement does over HTTP, as for the statements of the other languages. The loop is a
- * count of passes no traverser reaches, over a step that touches nothing: it never ends when left alone.
+ * count of passes in the billions, over a step that touches nothing: left alone it is still running long after the test has stopped it.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */

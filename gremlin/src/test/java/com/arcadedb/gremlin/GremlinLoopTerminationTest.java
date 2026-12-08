@@ -52,16 +52,19 @@ import static org.awaitility.Awaitility.await;
  * A terminate and the time limit of the statement (arcadedb.command.timeout, the readTimeout of the groups) reach every pass of a
  * {@code repeat()} loop, whatever the loop does: the body of every {@code repeat()} checks the statement it runs for.
  * <p>
- * Every loop here is given a count of passes no traverser reaches (TinkerPop keeps the passes of a loop in a short, so a count past
- * 32767 is never met) or a condition that never holds: left alone it never ends, so a run that ends can only have been stopped by the
- * check. The hang detector is the bounded wait for the thread to end, never a latency bound.
+ * Every loop here that is meant to be stopped is given a condition that never holds, or a count of passes it cannot get through while
+ * the test waits: TinkerPop counts the passes of a loop in an int, so that count is in the billions (alone, or as the product of nested
+ * ones). A smaller one is met, and the loop ends on its own. The hang detector is the bounded wait for the thread to end, never a
+ * latency bound.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 class GremlinLoopTerminationTest {
-  private static final String PATH          = "target/databases/GremlinLoopTerminationTest";
-  private static final String ENDLESS       = "g.inject(1).repeat(__.identity()).times(2000000000).count()";
-  private static final long   HANG_DETECTOR = 60_000L;
+  private static final String PATH               = "target/databases/GremlinLoopTerminationTest";
+  private static final String ENDLESS            = "g.inject(1).repeat(__.identity()).times(2000000000).count()";
+  private static final String ENDLESS_OVER_EDGES =
+      "g.V().hasLabel('Spin').has('name', 'x').repeat(__.out('Loops')).times(2000000000).count()";
+  private static final long   HANG_DETECTOR      = 60_000L;
 
   private final RunningQueryRegistry registry = new RunningQueryRegistry();
 
@@ -130,7 +133,7 @@ class GremlinLoopTerminationTest {
       "g.inject(1).repeat(__.identity()).until(__.repeat(__.identity()).times(2000000000)).count()",
       "g.inject(1).repeat(__.identity()).emit(__.repeat(__.identity()).times(2000000000)).times(2).count()",
       // A LOOP OVER EDGES WITH A COUNT TOO LARGE TO UNROLL: IT RUNS AS A LOOP
-      "g.V().hasLabel('Spin').has('name', 'x').repeat(__.out('Loops')).times(100000).count()",
+      ENDLESS_OVER_EDGES,
       "g.V().hasLabel('Spin').has('name', 'x').repeat(__.repeat(__.out('Loops')).times(100000)).times(100000).count()" })
   void everyLoopShapeStopsWhenTerminated(final String statement) throws Exception {
     assertStopsWhenTerminated(statement);
@@ -139,7 +142,7 @@ class GremlinLoopTerminationTest {
   @Test
   void aLoopOverEdgesWithAHugeCountIsNotUnrolledBeforeItRuns() throws Exception {
     // A COUNT THIS LARGE IS NOT UNROLLED INTO COPIES OF THE BODY WHEN THE STRATEGIES ARE APPLIED: THE LOOP RUNS, AND THE CHECKS APPLY
-    assertStopsWhenTerminated("g.V().hasLabel('Spin').has('name', 'x').repeat(__.out('Loops')).times(100000).count()");
+    assertStopsWhenTerminated(ENDLESS_OVER_EDGES);
   }
 
   @Test
@@ -155,7 +158,7 @@ class GremlinLoopTerminationTest {
     assertStopsAtTheTimeLimit(ENDLESS);
     assertStopsAtTheTimeLimit("g.inject(1).repeat(__.identity()).until(__.is(lt(0))).iterate()");
     assertStopsAtTheTimeLimit("g.inject(1).sideEffect(__.repeat(__.identity()).times(2000000000)).count()");
-    assertStopsAtTheTimeLimit("g.V().hasLabel('Spin').has('name', 'x').repeat(__.out('Loops')).times(100000).count()");
+    assertStopsAtTheTimeLimit(ENDLESS_OVER_EDGES);
   }
 
   @Test
@@ -202,6 +205,10 @@ class GremlinLoopTerminationTest {
     assertThat(graph.traversal().V().has("name", "a").repeat(__.out("Knows")).emit().values("name").toList()).containsExactly("b", "c");
     assertThat(graph.traversal().V().has("name", "a").repeat(__.out("Knows")).until(__.has("name", "c")).values("name").toList())
         .containsExactly("c");
+    // A COUNT TOO LARGE TO UNROLL, AND PAST WHAT A SHORT HOLDS: THE GUARDED LOOP GETS THROUGH IT AND ANSWERS (AN ODD NUMBER OF PASSES
+    // OVER THE CYCLE ENDS ON THE OTHER VERTEX)
+    assertThat(graph.traversal().V().hasLabel("Spin").has("name", "x").repeat(__.out("Loops")).times(40001).values("name").toList())
+        .containsExactly("y");
   }
 
   @Test
