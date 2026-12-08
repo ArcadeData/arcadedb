@@ -20,9 +20,12 @@ package com.arcadedb.gremlin;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.io.File;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,14 +36,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * API answers as 400, and not cast to a String, where a {@link ClassCastException} answered 500.
  */
 class GremlinPositionalParametersTest {
-  private static final String QUERY = "g.V().has('name', x).values('name')";
+  private static final String DB_PATH = "./target/test-gremlin-positional-parameters";
+  private static final String QUERY   = "g.V().has('name', x).values('name')";
 
   private ArcadeGraph graph;
   private Database    database;
 
   @BeforeEach
   void setup() {
-    graph = ArcadeGraph.open("./target/test-gremlin-positional-parameters");
+    // a run that aborted before its teardown leaves the directory behind, and the type creation below would fail on it
+    FileUtils.deleteRecursively(new File(DB_PATH));
+    graph = ArcadeGraph.open(DB_PATH);
     database = (Database) graph.getDatabase();
     database.getSchema().createVertexType("Item");
     database.transaction(() -> database.newVertex("Item").set("name", "first").save());

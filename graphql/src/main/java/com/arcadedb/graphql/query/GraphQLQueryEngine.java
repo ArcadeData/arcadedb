@@ -160,8 +160,7 @@ public class GraphQLQueryEngine implements QueryEngine {
 
     final Map<String, Object> map = new HashMap<>(parameters.length / 2);
     for (int i = 0; i < parameters.length; i += 2) {
-      // THE NAME OF A VARIABLE IS A STRING: ANYTHING ELSE IS A MISTAKE OF THE CALLER, WHICH THE HTTP API ANSWERS AS 400 (IT WAS CAST,
-      // AND A ClassCastException ANSWERED 500)
+      // A variable name is a String: anything else is a mistake of the caller, which the HTTP API answers as 400 (#14297)
       if (!(parameters[i] instanceof String name))
         throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>` where the key is a String name: the key at position "
             + i + " is " + (parameters[i] == null ? "null" : "a " + parameters[i].getClass().getSimpleName()));
