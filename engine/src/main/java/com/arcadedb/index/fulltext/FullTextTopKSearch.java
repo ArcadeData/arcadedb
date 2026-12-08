@@ -176,9 +176,10 @@ final class FullTextTopKSearch {
       if (ridFilter != null && !ridFilter.acceptsBucket(bucketId))
         continue;
       if (ridFilter != null && ridFilter.hasRecordPredicate()) {
-        // Lets an index list the predicate's candidates of the bucket, as the general path does, so that none of them is
-        // loaded. The bucket's matches are not counted here: the shortest required list bounds them from above, and without a
-        // required token the longest list bounds them from below
+        // Lets an index list the predicate's candidates of the bucket, as the general path does, so that none of them is loaded.
+        // The general path passes the bucket's matches, which are not counted here. The bound only limits how much of the index
+        // the listing may read, never which records are accepted, so an estimate is safe: the shortest required list (no fewer
+        // than the matches), or without a required token the longest list (no more than the matches)
         long shortestRequired = Long.MAX_VALUE;
         long longest = 0;
         for (int t = 0; t < tokenCount; ++t) {
@@ -188,7 +189,8 @@ final class FullTextTopKSearch {
           else
             longest = Math.max(longest, size);
         }
-        ridFilter.listBucket(bucketId, (int) Math.min(Integer.MAX_VALUE, shortestRequired != Long.MAX_VALUE ? shortestRequired : longest));
+        final long matchesBound = shortestRequired != Long.MAX_VALUE ? shortestRequired : longest;
+        ridFilter.listBucket(bucketId, (int) Math.min(Integer.MAX_VALUE, matchesBound));
       }
       scorer.scoreBucket(ftIndex, bucketId, postings[bucket]);
     }
