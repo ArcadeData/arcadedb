@@ -50,6 +50,7 @@ import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
+import com.arcadedb.server.security.SecurityDefinitionCheck;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.utility.FileUtils;
@@ -1621,6 +1622,12 @@ public class ServerControlPlane {
     if (name == null || name.isBlank())
       throw new IllegalArgumentException("Group name is required");
 
+    // Before anything is saved or replicated: a type entry the permission evaluator cannot read is not stored, because it would
+    // fail every request of the users in the group
+    final String problem = SecurityDefinitionCheck.groupTypesProblem(groupConfig);
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
+
     final JSONObject normalized = new JSONObject();
     normalized.put("resultSetLimit", groupConfig.getLong("resultSetLimit", -1L));
     normalized.put("readTimeout", groupConfig.getLong("readTimeout", -1L));
@@ -1736,7 +1743,7 @@ public class ServerControlPlane {
 
     final JSONObject effectivePermissions = permissions != null ? permissions : new JSONObject();
 
-    final String validationError = validateTokenPermissions(effectivePermissions);
+    final String validationError = SecurityDefinitionCheck.tokenPermissionsProblem(effectivePermissions);
     if (validationError != null)
       throw new IllegalArgumentException(validationError);
 
@@ -1777,44 +1784,6 @@ public class ServerControlPlane {
 
     if (!server.getSecurity().deleteApiTokenClusterWide(tokenHash))
       throw new NotFoundException("Token not found");
-  }
-
-  private static final Set<String> VALID_TOKEN_ACCESS_VALUES = Set.of(
-      "createRecord", "readRecord", "updateRecord", "deleteRecord");
-
-  /**
-   * Checks the shape of a token's permission document, returning the complaint or null. It is a
-   * shape check, not a semantic one: an unknown type name is allowed - the type may be created later -
-   * while an access verb outside the four the engine defines is not, because it would silently grant
-   * nothing.
-   */
-  private static String validateTokenPermissions(final JSONObject permissions) {
-    if (permissions.has("types")) {
-      if (!(permissions.get("types") instanceof final JSONObject types))
-        return "'permissions.types' must be a JSON object";
-
-      for (final String typeName : types.keySet()) {
-        if (!(types.get(typeName) instanceof final JSONObject typeObj))
-          return "'permissions.types." + typeName + "' must be a JSON object";
-
-        if (typeObj.has("access")) {
-          if (!(typeObj.get("access") instanceof final JSONArray access))
-            return "'permissions.types." + typeName + ".access' must be a JSON array";
-
-          for (int i = 0; i < access.length(); i++) {
-            final String value = access.getString(i);
-            if (!VALID_TOKEN_ACCESS_VALUES.contains(value))
-              return "Invalid access value '" + value + "' in permissions.types." + typeName
-                  + ". Valid values: " + VALID_TOKEN_ACCESS_VALUES;
-          }
-        }
-      }
-    }
-
-    if (permissions.has("database") && !(permissions.get("database") instanceof JSONArray))
-      return "'permissions.database' must be a JSON array";
-
-    return null;
   }
 
   /**
