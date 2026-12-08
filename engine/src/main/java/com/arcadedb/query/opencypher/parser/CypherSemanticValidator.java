@@ -701,6 +701,27 @@ public class CypherSemanticValidator {
       return new NestedStatementChecks(advanced);
     }
 
+    /** An iterator or accumulator shadows the outer name, and says nothing about the kind of what it holds. */
+    @Override
+    public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
+      final Map<String, VarType> shadowed = new HashMap<>(scope);
+      for (final String variable : variables)
+        if (variable != null)
+          shadowed.remove(variable);
+      return new NestedStatementChecks(shadowed);
+    }
+
+    /** Inside its own inline predicate a variable-length relationship is one relationship, not the list (issue #11211). */
+    @Override
+    public CypherExpressionWalker.Visitor forInlinePredicate(final RelationshipPattern relationship) {
+      final String variable = relationship.getVariable();
+      if (variable == null || scope.get(variable) != VarType.RELATIONSHIP_LIST)
+        return this;
+      final Map<String, VarType> single = new HashMap<>(scope);
+      single.put(variable, VarType.RELATIONSHIP);
+      return new NestedStatementChecks(single);
+    }
+
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
       if (nested instanceof UnionStatement union)

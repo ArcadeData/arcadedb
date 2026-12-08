@@ -83,6 +83,18 @@ class CypherSubqueryVariableKindIssue14179Test extends TestHelper {
     assertThat(count("MATCH (n:P) CALL { MATCH ()-[n]->() RETURN count(*) AS k } RETURN sum(k) AS c")).isEqualTo(3L);
   }
 
+  @Test
+  void aBodyInsideALocalBindingSeesTheKindOfThatBinding() {
+    // the iterator shadows the outer value of the same name
+    assertThat(count("MATCH (n:P) WITH n, 1 AS x WITH [x IN [n] | EXISTS { WITH x MATCH (x)-[:R]->() RETURN 1 AS one }] AS flags "
+        + "UNWIND flags AS f WITH f WHERE f RETURN count(*) AS c")).isEqualTo(1L);
+    assertThat(count("WITH 1 AS x MATCH (n:P) WHERE any(x IN [n] WHERE EXISTS { WITH x MATCH (x)-[:R]->() RETURN 1 AS one }) "
+        + "RETURN count(*) AS c")).isEqualTo(1L);
+    // inside its own inline predicate a variable-length relationship is one relationship
+    assertThat(count("MATCH ()-[r:R* WHERE EXISTS { WITH r MATCH ()-[r]->() RETURN 1 AS one }]->() WITH 1 AS k RETURN count(*) AS c"))
+        .isEqualTo(1L);
+  }
+
   private void refused(final String query) {
     assertThatThrownBy(() -> count(query)).isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableTypeConflict");
   }

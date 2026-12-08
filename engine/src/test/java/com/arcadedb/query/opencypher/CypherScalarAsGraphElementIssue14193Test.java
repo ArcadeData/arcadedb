@@ -53,6 +53,14 @@ class CypherScalarAsGraphElementIssue14193Test extends TestHelper {
   }
 
   @Test
+  void aNegativeNumberIsALiteralToo() {
+    refused("UNWIND [-1, 2] AS x MATCH (x:P) RETURN count(*) AS c");
+    refused("UNWIND [-1.5] AS x MATCH (x:P) RETURN count(*) AS c");
+    refused("WITH -1 AS x MATCH (x:P) RETURN count(*) AS c");
+    refused("WITH [-1] AS x MATCH (x:P) RETURN count(*) AS c");
+  }
+
+  @Test
   void aCollectedListIsNoNode() {
     refused("MATCH (q:P) WITH collect(q) AS x MATCH (x:P) RETURN count(*) AS c");
     refused("MATCH (q:P) WITH collect(q) AS x MATCH (a:P) WHERE COUNT { MATCH (x)-->() } > 0 RETURN count(*) AS c");
