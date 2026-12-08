@@ -636,11 +636,13 @@ public class TransactionIndexContext {
     return entries.size();
   }
 
-  public void commit() {
+  public void commit(final TransactionContext tx) {
     // REMOVE ENTRIES FOR INDEXES DROPPED DURING THE TRANSACTION (e.g. TYPE DROP)
     indexEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
     unorderedEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
 
+    if (tx.isRepeatableRead())
+      unpinUniqueCheckFiles(tx);
     checkUniqueIndexKeys();
 
     // APPEND-ONLY LANE FIRST: ITS ENTRIES CARRY NO UNIQUENESS CONSTRAINT AND REPLAY STRICTLY IN
@@ -1394,6 +1396,41 @@ public class TransactionIndexContext {
    */
   public List<IndexKey> getUnorderedIndexKeys(final String indexName) {
     return unorderedEntries.get(indexName);
+  }
+
+  /**
+   * Releases what a REPEATABLE_READ transaction pinned of the indexes the unique-key check of its commit reads, so that the check
+   * answers from the pages the commits before it left. The check reads every bucket index of the type index, and a key a concurrent
+   * transaction committed into the bucket index of ANOTHER bucket is only there in those pages: the transaction writes none of that
+   * index, so no page-version check of the commit sees it, and the copy of the page the transaction pinned with an earlier read
+   * (any lookup or scan of the index) does not hold it. The check ran on that copy and let the second record with the key in.
+   * The pages of the buckets are released too for an index that may hold old spellings, whose check reads the records.
+   * The files are locked by the commit at this point, so what the check reads is stable until it ends.
+   */
+  private void unpinUniqueCheckFiles(final TransactionContext tx) {
+    Set<Integer> files = null;
+    for (final String laneName : indexEntries.keySet()) {
+      final IndexInternal index = resolveIndex(laneName);
+      if (!index.isUnique() || isUniqueCheckDeferred(index))
+        continue;
+      if (uniqueCheckIndexOf(index, index.getTypeIndex()) instanceof final IndexInternal checked) {
+        if (files == null)
+          files = new HashSet<>();
+        files.addAll(checked.getFileIds());
+      }
+      // The check of an index that may hold entries an older build wrote under the old text of a number loads the record of each holder
+      // (LSMTreeIndex#holdsKey): from the pages of the bucket too, which the transaction pinned with an earlier read, where a record
+      // another transaction committed meanwhile is not. What the transaction wrote itself is not pinned, and stays
+      final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
+      if (withLegacyKeys != null) {
+        if (files == null)
+          files = new HashSet<>();
+        for (final LSMTreeIndex bucketIndex : withLegacyKeys)
+          files.add(bucketIndex.getAssociatedBucketId());
+      }
+    }
+    if (files != null)
+      tx.unpinFiles(files);
   }
 
   /**
