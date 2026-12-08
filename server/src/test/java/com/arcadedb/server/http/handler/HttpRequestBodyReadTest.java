@@ -108,8 +108,9 @@ class HttpRequestBodyReadTest {
   }
 
   @Test
-  void aDeclaredLengthOverTheCapReservesNothingForIt() {
-    // A cap under one read buffer: the declared length is within the pre-size ceiling and over the cap
+  void aDeclaredLengthOverTheCapIsRefused() {
+    // A cap under one read buffer: the declared length is within the pre-size ceiling and over the cap, so it must
+    // not take the exact-length path, which would answer the body without ever asking the cap
     final RecordingStream in = new RecordingStream(body(4000), Integer.MAX_VALUE);
 
     assertThatThrownBy(() -> AbstractServerHttpHandler.readBody(in, 4000, 1024)).isInstanceOf(UncheckedIOException.class)
