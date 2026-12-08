@@ -69,7 +69,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkParametersBound(statements, parameters);
 
-    final BasicCommandContext context = new BasicCommandContext();
+    final BasicCommandContext context = new BasicCommandContext().setReadOnly(true);
     context.setDatabase(database.getWrappedDatabaseInstance());
     context.setInputParameters(parameters);
     return executeInternal(statements, context, rowCap);
@@ -85,7 +85,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkPositionalParameterCount(statements, parameters == null ? 0 : parameters.length);
 
-    final BasicCommandContext context = new BasicCommandContext();
+    final BasicCommandContext context = new BasicCommandContext().setReadOnly(true);
     context.setDatabase(database.getWrappedDatabaseInstance());
     context.setInputParameters(parameters);
     return executeInternal(statements, context, rowCap);

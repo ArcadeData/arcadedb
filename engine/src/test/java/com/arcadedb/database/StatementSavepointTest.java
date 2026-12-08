@@ -180,6 +180,24 @@ class StatementSavepointTest extends TestHelper {
   }
 
   @Test
+  void theEdgeEntryLocatorIsDroppedWhenAStatementIsTakenBack() {
+    // Issue #13490: the locator may name a chunk the statement created, whose RID the next statement can be handed again
+    final DatabaseInternal db = (DatabaseInternal) database;
+    database.begin();
+    final TransactionContext tx = db.getTransaction();
+    final StatementSavepoint savepoint = tx.beginStatement();
+    assertThat(savepoint).isNotNull();
+
+    database.command("sql", "INSERT INTO T SET id = 1, k = 1").close();
+    assertThat(tx.getEdgeEntryLocator(true)).isNotNull();
+
+    assertThat(tx.rollbackStatement(savepoint)).isTrue();
+    tx.endStatement(savepoint);
+    assertThat(tx.getEdgeEntryLocator(false)).isNull();
+    database.rollback();
+  }
+
+  @Test
   void theScanForIncomingEdgesOfAStatementTakenBackIsTakenBackToo() {
     createGraphSchema();
     database.command("sql", "CREATE EDGE TYPE U UNIDIRECTIONAL").close();

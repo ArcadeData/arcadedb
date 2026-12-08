@@ -23,6 +23,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.utility.NumberUtils;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 
@@ -55,17 +56,19 @@ class GrpcTypeConverter {
    * BigDecimal of a large scale is a few bytes, but any arithmetic with it ({@code select :x + 1}) builds 10^scale, which costs
    * seconds of CPU at 10^7 and minutes at 10^8 for a request of a dozen bytes. The HTTP API refuses a JSON number whose exponent is
    * beyond 1,000 or that is longer than 1,000 characters ({@code JSONObject.parseNumber}); the widest number it accepts has up to
-   * 1,000 digits after the point and an exponent of up to 1,000, so the bound here covers both.
+   * 1,000 digits after the point and an exponent of up to 1,000, so the bound here covers both. It is
+   * {@link NumberUtils#MAX_DECIMAL_SCALE}, the bound the engine reads decimal text with, so a decimal has one width whichever
+   * protocol it arrives through.
    */
-  static final int MAX_DECIMAL_SCALE          = 2_000;
+  static final int MAX_DECIMAL_SCALE          = NumberUtils.MAX_DECIMAL_SCALE;
   /** The longest {@code unscaled_bytes} a {@code decimal_value} may carry: 512 bytes hold the 1,000 digits of the widest JSON number. */
   static final int MAX_DECIMAL_UNSCALED_BYTES = 512;
   /**
    * The longest text a decimal may arrive as. Parsing the digits is quadratic in their number, so megabytes of them cost what a
    * wide scale costs. The widest {@code decimal_value} accepted above is about 3,250 characters in plain notation (1,234 digits
-   * followed by the 2,000 zeros of a scale of -2,000).
+   * followed by the 2,000 zeros of a scale of -2,000). It is {@link NumberUtils#MAX_DECIMAL_TEXT_LENGTH}, the engine's bound.
    */
-  static final int MAX_DECIMAL_TEXT_LENGTH    = 4_096;
+  static final int MAX_DECIMAL_TEXT_LENGTH    = NumberUtils.MAX_DECIMAL_TEXT_LENGTH;
 
   private GrpcTypeConverter() {
     // Utility class - prevent instantiation

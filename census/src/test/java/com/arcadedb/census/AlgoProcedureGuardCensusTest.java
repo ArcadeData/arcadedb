@@ -77,7 +77,6 @@ class AlgoProcedureGuardCensusTest {
       Map.entry(ALGO + "AlgoDijkstraSingleSource", "single priority-queue search from one source, O((V + E) log V)"),
       Map.entry(ALGO + "AlgoGraphColoring", "single greedy pass, one node's own adjacency scanned once each, O(V + E)"),
       Map.entry(ALGO + "AlgoGraphSummary", "a handful of O(V) / O(V + E) aggregate passes over the loaded graph"),
-      Map.entry(ALGO + "AlgoKCore", "bucket-queue peeling, each vertex removed once and each edge relaxed once, O(V + E)"),
       Map.entry(ALGO + "AlgoLongestPathDAG", "topological order plus one relaxation pass over each vertex's own adjacency, O(V + E)"),
       Map.entry(ALGO + "AlgoModularityScore", "a handful of O(V) / O(V + E) passes over precomputed degree and community arrays"),
       Map.entry(ALGO + "AlgoPreferentialAttachment", "O(1) product of two precomputed degrees"),

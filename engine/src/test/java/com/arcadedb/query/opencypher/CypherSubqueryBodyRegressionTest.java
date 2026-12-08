@@ -23,7 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandParsingException;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -372,14 +372,14 @@ class CypherSubqueryBodyRegressionTest {
     void aFailingBodyRaisesInsteadOfAnsweringItsNeutralValue() {
       final String expected = "abs()";
       assertThatThrownBy(() -> names("MATCH (n:P) WHERE abs(n.name) > 0 RETURN n.name AS name"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining(expected);
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining(expected);
 
       for (final String query : List.of(
           "MATCH (n:P) WHERE EXISTS { MATCH (m:P) WHERE abs(m.name) > 0 RETURN m } RETURN n.name AS name",
           "MATCH (n:P) RETURN COUNT { MATCH (m:P) WHERE abs(m.name) > 0 RETURN m } AS c",
           "MATCH (n:P) RETURN COLLECT { MATCH (m:P) WHERE abs(m.name) > 0 RETURN m.name } AS c"))
         assertThatThrownBy(() -> names(query)).as(query)
-            .isInstanceOf(CommandSemanticException.class)
+            .isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining(expected);
     }
 
@@ -394,7 +394,7 @@ class CypherSubqueryBodyRegressionTest {
       assertThatThrownBy(() -> database.command("opencypher",
           "MATCH (n:P {name: 'a'}) WHERE NOT EXISTS { MATCH (m:P) WHERE abs(m.name) > 0 RETURN m } "
               + "CREATE (:Guarded {name: 'x'})"))
-          .isInstanceOf(CommandSemanticException.class);
+          .isInstanceOf(TypeMismatchException.class);
 
       try (final ResultSet rs = database.query("opencypher", "MATCH (g:Guarded) RETURN count(g) AS c")) {
         assertThat(((Number) rs.next().getProperty("c")).longValue()).isEqualTo(0L);

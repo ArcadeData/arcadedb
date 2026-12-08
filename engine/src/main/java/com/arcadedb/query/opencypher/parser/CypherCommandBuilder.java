@@ -455,11 +455,9 @@ final class CypherCommandBuilder {
         relPattern.symbolicNameString() :
         nodePattern.symbolicNameString();
     final List<String> labelNames = new ArrayList<>(labels.size());
-    for (final Cypher25Parser.SymbolicNameStringContext label : labels) {
-      final String labelName = CypherASTBuilder.stripBackticks(label.getText());
-      if (!labelNames.contains(labelName))
-        labelNames.add(labelName);
-    }
+    // Kept as written, repeats included: a label listed twice is refused when the statement runs, as Neo4j refuses it (#13952)
+    for (final Cypher25Parser.SymbolicNameStringContext label : labels)
+      labelNames.add(CypherASTBuilder.stripBackticks(label.getText()));
 
     Expression options = null;
     if (optionsCtx != null) {
