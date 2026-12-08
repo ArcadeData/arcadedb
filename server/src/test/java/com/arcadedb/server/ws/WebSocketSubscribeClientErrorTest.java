@@ -34,7 +34,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * error" and logs the failure SEVERE with a stack trace. The insert half of the SAME protocol answers a wrongly
  * typed field as an "Insert session error" exactly so a client is not told the server broke.
  */
-class Issue14118WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
+// Regression: #14118 a SUBSCRIBE frame with a bad field is the caller's mistake, not an "Internal error"
+class WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
 
   @Test
   void anInvalidChangeTypeIsAClientError() throws Exception {
