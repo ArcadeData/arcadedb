@@ -173,6 +173,21 @@ class ErrorCategoryTest {
   }
 
   @Test
+  void aFailureOfTheCallersOwnScriptIsTheCallersMistake() {
+    // Issue #14073: a CommandExecutionException, which no rule classifies, so a script that does not compile was a server fault
+    assertThat(ErrorCategory.of(new CommandScriptException("Error on executing user code", new RuntimeException("SyntaxError"))))
+        .isEqualTo(ErrorCategory.VALIDATION);
+    assertThat(ErrorCategory.of(new TransactionException("wrapped", new CommandScriptException("Error on executing user code"))))
+        .as("and through a wrapper").isEqualTo(ErrorCategory.VALIDATION);
+    // What the script CALLED failing is carried by the plain type, and keeps the verdict of what failed
+    assertThat(ErrorCategory.of(
+        new CommandExecutionException("Error on executing user code", new DuplicatedKeyException("idx", "k", new RID(1, 1)))))
+        .isEqualTo(ErrorCategory.DUPLICATED_KEY);
+    assertThat(ErrorCategory.of(new CommandExecutionException("Error on executing user code", new IOException("disk"))))
+        .isEqualTo(ErrorCategory.SERVER);
+  }
+
+  @Test
   void anArithmeticErrorIsNotDowngradedToItsCommandExecutionSupertype() {
     // ArithmeticErrorException extends CommandExecutionException on purpose, so the ladder has to test the
     // subtype first or every arithmetic failure silently classifies as a server fault.
