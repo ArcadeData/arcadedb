@@ -203,6 +203,77 @@ class Issue13173RetainedBlockCrcTest {
     }
   }
 
+  // ---- A block the open store already trusted when it was damaged ----
+
+  /** Every rewrite that reads the second block of {@link #writeThreeBlocks()}, to copy it or to rebuild it from some of its rows. */
+  enum Rewrite {
+    TRUNCATION_TO_A_BLOCK_COUNT(store -> store.truncateToBlockCount(2L)),
+    RETENTION(store -> store.truncateBefore(5_000L)),
+    RETENTION_THAT_REBUILDS_THE_BLOCK(store -> store.truncateBefore(11_000L)),
+    DELETE(store -> store.deleteSamples(20_000L, 30_000L, null)),
+    DELETE_THAT_REBUILDS_THE_BLOCK(store -> store.deleteSamples(11_000L, 11_000L, null)),
+    COMPACTION(store -> {
+      try {
+        store.writeTempCompactionFile(new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+      } finally {
+        // as the shard does for a compaction that failed
+        store.deleteTempFileIfExists();
+      }
+    }),
+    MERGE(store -> store.prepareMerge(100, 0L, 1)),
+    DOWNSAMPLING(store -> store.downsampleBlocks(5_000L, 3_600_000L, 0L, 0, List.of(1), List.of(2)));
+
+    private final StoreOperation operation;
+
+    Rewrite(final StoreOperation operation) {
+      this.operation = operation;
+    }
+  }
+
+  private interface StoreOperation {
+    void run(TimeSeriesSealedStore store) throws IOException;
+  }
+
+  /** A block the store wrote itself is marked as checked: the rewrite checks the bytes it reads all the same. */
+  @ParameterizedTest
+  @EnumSource(Rewrite.class)
+  void aBlockThisStoreWroteIsCheckedAgainByARewrite(final Rewrite rewrite) throws Exception {
+    try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
+      appendThreeBlocks(store);
+      store.flushHeader();
+
+      assertTheRewriteRefusesTheBlockDamagedNow(store, rewrite, Damage.PAYLOAD);
+    }
+    assertTheDamagedBlockStillFails(3);
+  }
+
+  /** The same for a block that an earlier read checked and found whole. */
+  @ParameterizedTest
+  @EnumSource(Rewrite.class)
+  void aBlockAnEarlierReadCheckedIsCheckedAgainByARewrite(final Rewrite rewrite) throws Exception {
+    writeThreeBlocks();
+
+    try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
+      assertThat(store.scanRange(Long.MIN_VALUE, Long.MAX_VALUE, null, null)).hasSize(9);
+
+      assertTheRewriteRefusesTheBlockDamagedNow(store, rewrite, Damage.METADATA);
+    }
+    assertTheDamagedBlockStillFails(3);
+  }
+
+  /** Damages the second block under the open store, without making it forget what it has checked, and runs the rewrite. */
+  private void assertTheRewriteRefusesTheBlockDamagedNow(final TimeSeriesSealedStore store, final Rewrite rewrite,
+      final Damage damage) throws IOException {
+    flip(damageOffset(store, 1, damage));
+    final byte[] before = Files.readAllBytes(sealedFile().toPath());
+
+    assertThatThrownBy(() -> rewrite.operation.run(store)).isInstanceOf(IOException.class).hasMessageContaining("CRC mismatch");
+
+    assertNothingInstalled(store, before, 3);
+    assertThatThrownBy(() -> store.scanRange(Long.MIN_VALUE, Long.MAX_VALUE, null, null))
+        .as("the store no longer trusts the block").hasStackTraceContaining("CRC mismatch");
+  }
+
   // ---- The compaction of a shard ----
 
   @Nested
@@ -243,9 +314,8 @@ class Issue13173RetainedBlockCrcTest {
       final long damagedAt = entry.columnOffsets[entry.columnOffsets.length - 1] + 1;
       final byte[] before = Files.readAllBytes(sealed.toPath());
 
+      // this process wrote the block and has it marked as checked: the compaction checks what it reads all the same
       flipByte(sealed, damagedAt);
-      // a block this process wrote is trusted without being read back: make it look at what is on disk
-      shard.getSealedStore().clearCRCValidationCache();
       try {
         assertThatThrownBy(shard::compact).isInstanceOf(IOException.class).hasMessageContaining("CRC mismatch");
 
@@ -259,7 +329,6 @@ class Issue13173RetainedBlockCrcTest {
         }
       } finally {
         flipByte(sealed, damagedAt);
-        shard.getSealedStore().clearCRCValidationCache();
       }
       assertThat(Files.readAllBytes(sealed.toPath())).as("the sealed file as it was").isEqualTo(before);
 
@@ -309,10 +378,14 @@ class Issue13173RetainedBlockCrcTest {
   /** Three blocks of three samples each, at 1 s, 10 s and 20 s. */
   private void writeThreeBlocks() throws IOException {
     try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
-      appendBlock(store, new long[] { 1_000L, 2_000L, 3_000L }, new double[] { 1, 2, 3 });
-      appendBlock(store, new long[] { 10_000L, 11_000L, 12_000L }, new double[] { 4, 5, 6 });
-      appendBlock(store, new long[] { 20_000L, 21_000L, 22_000L }, new double[] { 7, 8, 9 });
+      appendThreeBlocks(store);
     }
+  }
+
+  private static void appendThreeBlocks(final TimeSeriesSealedStore store) throws IOException {
+    appendBlock(store, new long[] { 1_000L, 2_000L, 3_000L }, new double[] { 1, 2, 3 });
+    appendBlock(store, new long[] { 10_000L, 11_000L, 12_000L }, new double[] { 4, 5, 6 });
+    appendBlock(store, new long[] { 20_000L, 21_000L, 22_000L }, new double[] { 7, 8, 9 });
   }
 
   private void writeThreeBlocksAndDamage(final int block, final Damage damage) throws IOException {
@@ -324,15 +397,19 @@ class Issue13173RetainedBlockCrcTest {
   private void damage(final int block, final Damage damage) throws IOException {
     final long offset;
     try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
-      final TimeSeriesSealedStore.BlockEntry entry = store.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().get(block);
-      final int last = entry.columnOffsets.length - 1;
-      offset = switch (damage) {
-        case PAYLOAD -> entry.columnOffsets[last] + entry.columnSizes[last] / 2;
-        // magic (4) + min timestamp (8) + max timestamp (8) + sample count (4) + the block id (8): its last byte
-        case METADATA -> entry.blockStartOffset + 4 + 8 + 8 + 4 + 7;
-      };
+      offset = damageOffset(store, block, damage);
     }
     flip(offset);
+  }
+
+  private static long damageOffset(final TimeSeriesSealedStore store, final int block, final Damage damage) {
+    final TimeSeriesSealedStore.BlockEntry entry = store.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().get(block);
+    final int last = entry.columnOffsets.length - 1;
+    return switch (damage) {
+      case PAYLOAD -> entry.columnOffsets[last] + entry.columnSizes[last] / 2;
+      // magic (4) + min timestamp (8) + max timestamp (8) + sample count (4) + the block id (8): its last byte
+      case METADATA -> entry.blockStartOffset + 4 + 8 + 8 + 4 + 7;
+    };
   }
 
   private static void flip(final long offset) throws IOException {
