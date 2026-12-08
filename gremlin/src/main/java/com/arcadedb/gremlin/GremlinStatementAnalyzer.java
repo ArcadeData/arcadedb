@@ -21,6 +21,7 @@ package com.arcadedb.gremlin;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import org.apache.commons.configuration2.Configuration;
+import org.apache.tinkerpop.gremlin.language.grammar.GraphTraversalSourceVisitor;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinAntlrToJava;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinBaseVisitor;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinParser;
@@ -63,7 +64,9 @@ import java.util.Set;
  * <li>every statement of a script counts, while the script engine answers only the last one, so a write before a read is a write</li>
  * <li>a traversal that has to run to build another one, a terminated traversal passed as an argument
  * ({@code g.V(g.V().has('name','a').id().next())}), runs only when it reads: the source it is built from carries
- * {@link WriteRefusingStrategy}, which stops one that writes before its first step, and the script is then a write</li>
+ * {@link WriteRefusingStrategy}, which stops one that writes before its first step, and the script is then a write. That holds for a
+ * statement that is a traversal source on its own too ({@code g.withSideEffect('k', g.V().count().next())}), which has no traversal but
+ * is built, with its arguments, when the script is evaluated</li>
  * <li>the strategies are not applied either, so a traversal that a strategy holds in its configuration
  * ({@code g.withStrategies(SubgraphStrategy(vertices: ...))}), which only becomes steps when they are, is read from there</li>
  * </ul>
@@ -335,7 +338,12 @@ final class GremlinStatementAnalyzer {
       else if (ctx.query() != null)
         // <query>.toString()
         visitQuery(ctx.query());
-      // A BARE TRAVERSAL SOURCE, A TRANSACTION CONTROL OR AN EMPTY STATEMENT: NOTHING THAT READS OR WRITES THE GRAPH
+      else if (ctx.traversalSource() != null)
+        // A BARE TRAVERSAL SOURCE, WITH OR WITHOUT A TRANSACTION CONTROL AFTER IT. IT HAS NO TRAVERSAL OF ITS OWN, BUT THE ARGUMENTS OF
+        // ITS CONFIGURATION METHODS ARE BUILT WITH IT, AND A TERMINATED TRAVERSAL AMONG THEM RUNS AT THAT MOMENT: THE SOURCE IS BUILT
+        // FROM THE GUARDED ONE, WHICH STOPS A TERMINATED TRAVERSAL THAT WRITES
+        new GraphTraversalSourceVisitor(this).visitTraversalSource(ctx.traversalSource());
+      // A TRANSACTION CONTROL (NEVER APPLIED) OR AN EMPTY STATEMENT: NOTHING THAT READS OR WRITES THE GRAPH
       return null;
     }
   }

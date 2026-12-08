@@ -20,6 +20,7 @@ package com.arcadedb.function.sql;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.SQLFunction;
 import com.arcadedb.serializer.BinaryComparator;
@@ -108,12 +109,13 @@ public abstract class SQLFunctionAbstract implements SQLFunction {
    *
    * @return the value as a {@link Number}, or {@code null}
    *
-   * @throws IllegalArgumentException if the value is neither null nor a number
+   * @throws TypeMismatchException if the value is neither null nor a number: a client error, reported as Neo4j's TypeError, the code of
+   *                                a value of the wrong type found while the query runs (issue #13892)
    */
   protected Number requireNumericOrNull(final Object value) {
     if (value == null || value instanceof Number)
       return (Number) value;
-    throw new IllegalArgumentException(
+    throw new TypeMismatchException(
         getName() + "() requires numeric input, but received a value of type " + value.getClass().getSimpleName());
   }
 

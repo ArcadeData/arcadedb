@@ -38,8 +38,12 @@ public class SQLMethodAsByte extends AbstractSQLMethod {
   @Override
   public Object execute(final Object value, final Identifiable currentRecord, final CommandContext context,
       final Object[] params) {
+    if (value instanceof Byte)
+      return value;
+    // The range convert('BYTE') holds, not the low 8 bits of the number: a number the type cannot hold answers null, as the
+    // same number spelled as a string does (issue #13933)
     if (value instanceof Number number)
-      return number.byteValue();
+      return convertOrNull(context, number, Byte.class);
     return parseNumberOrNull(value, Byte::valueOf);
   }
 }
