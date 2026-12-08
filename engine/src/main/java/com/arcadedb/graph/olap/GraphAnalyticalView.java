@@ -1959,7 +1959,7 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
    *
    * @return {@code requested} itself when none of its types has a sub-type to add and no type is named twice, else a new
    * array with each type followed by the sub-types it brought, without duplicates: a type named twice ({@code -[:E|E]->},
-   * {@code out('E','E')}) is one set of edges, so its slice is walked once (issue #14351). Callers must not modify the result.
+   * {@code out('E','E')}) is one set of edges, so its slice is walked once (issues #14111, #14351). Callers must not modify the result.
    */
   @Override
   public String[] resolveEdgeTypes(final String... requested) {
