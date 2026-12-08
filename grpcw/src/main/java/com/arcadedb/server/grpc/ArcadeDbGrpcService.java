@@ -3293,6 +3293,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // back. Do not insert further rows into the broken transaction; just keep draining the
         // remaining inbound chunks so the stream still reaches onCompleted and delivers the summary.
         if (streamFailed.get()) {
+          // The rows of the chunks that arrive after the failure are received and not applied: counted so, as the rows of the failing
+          // chunk the stream never reached are, or the summary reports fewer rows than the client sent
+          totals.received += c.getRowsCount();
+          totals.failed += c.getRowsCount();
           if (!cancelled.get())
             call.request(1);
           return;
@@ -3346,6 +3350,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               streamFailed.set(true);
               totals.received += c.getRowsCount();
               totals.err(-1, "UNKNOWN_TRANSACTION", "Unknown or expired transaction id: " + incomingTxId, "");
+              // No row of the refused chunk is applied: the error is the failure of the first, the others are counted here, so
+              // the summary balances as it does for the chunks drained after it (issue #14288)
+              totals.failed += Math.max(c.getRowsCount() - 1, 0);
               if (!cancelled.get())
                 call.request(1);
               return;
@@ -3476,8 +3483,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (failedCtx != null)
             // The rows of the failed transaction, from this chunk and from earlier ones alike, are gone
             recordTransactionFailure(totals, failedCtx, c.getRowsCount() - chunk.received, insertError(-1, commitErrorCode(e), e));
-          else
+          else {
+            // No context: the first chunk could not be opened, so none of its rows is applied. The error is the failure of
+            // the first, the others are counted here (issue #14288)
             totals.err(insertError(-1, commitErrorCode(e), e));
+            totals.failed += Math.max(c.getRowsCount() - chunk.received - 1, 0);
+          }
         } finally {
           bound.close();
           if (entry.isTerminated())
