@@ -256,6 +256,12 @@ a.nav-link.active.show {
   color: var(--color-on-brand);
 }
 
+/* The hover background is dark in the dark theme, so the text there stays light. */
+[data-theme="dark"] .btn-primary:hover,
+[data-theme="dark"] .page-item.active .page-link {
+  color: var(--text-primary);
+}
+
 .query-editor-container {
   display: flex;
   align-items: stretch;
