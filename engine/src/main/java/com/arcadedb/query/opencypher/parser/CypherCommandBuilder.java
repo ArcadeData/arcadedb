@@ -22,6 +22,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.CypherAdminStatement;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement;
 import com.arcadedb.query.opencypher.ast.CypherSessionStatement;
+import com.arcadedb.query.opencypher.ast.CypherShowRoutinesStatement;
 import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.CypherTransactionStatement;
@@ -123,8 +124,28 @@ final class CypherCommandBuilder {
       return new CypherAdminStatement(CypherAdminStatement.Kind.SHOW_CURRENT_USER, null, null, false, false);
     if (ctx.showTransactions() != null)
       return handleShowTransactions(ctx.showTransactions());
-    throw new CommandParsingException(
-        "Only SHOW USERS, SHOW CURRENT USER, SHOW TRANSACTIONS, SHOW CONSTRAINTS and SHOW INDEXES are currently supported");
+    if (ctx.showProcedures() != null) {
+      if (ctx.showProcedures().composableCommandClauses() != null)
+        throw new CommandParsingException("SHOW PROCEDURES cannot be followed by another command");
+      return new CypherShowRoutinesStatement(CypherShowRoutinesStatement.Kind.PROCEDURES, null);
+    }
+    if (ctx.showFunctions() != null)
+      return handleShowFunctions(ctx.showFunctions());
+    throw new CommandParsingException("Only SHOW USERS, SHOW CURRENT USER, SHOW TRANSACTIONS, SHOW CONSTRAINTS, SHOW INDEXES, "
+        + "SHOW PROCEDURES and SHOW FUNCTIONS are currently supported");
+  }
+
+  /** {@code SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS} (#13541). */
+  private CypherShowRoutinesStatement handleShowFunctions(final Cypher25Parser.ShowFunctionsContext ctx) {
+    if (ctx.composableCommandClauses() != null)
+      throw new CommandParsingException("SHOW FUNCTIONS cannot be followed by another command");
+    final Cypher25Parser.ShowFunctionsTypeContext type = ctx.showFunctionsType();
+    final CypherShowRoutinesStatement.FunctionFilter filter = type == null || type.ALL() != null ?
+        CypherShowRoutinesStatement.FunctionFilter.ALL :
+        type.BUILT() != null ?
+            CypherShowRoutinesStatement.FunctionFilter.BUILT_IN :
+            CypherShowRoutinesStatement.FunctionFilter.USER_DEFINED;
+    return new CypherShowRoutinesStatement(CypherShowRoutinesStatement.Kind.FUNCTIONS, filter);
   }
 
   /** {@code SHOW [ALL | [NODE | RELATIONSHIP] (UNIQUE | EXIST | KEY | PROPERTY TYPE)] CONSTRAINTS} (#9706). */
@@ -269,10 +290,25 @@ final class CypherCommandBuilder {
     throw new CommandParsingException("Password must be a string literal");
   }
 
+  /** The literal name of a {@code symbolicNameOrStringParameter}, or null when it is a parameter or absent. */
+  private static String literalName(final Cypher25Parser.SymbolicNameOrStringParameterContext ctx) {
+    return ctx != null && ctx.symbolicNameString() != null ? CypherASTBuilder.stripBackticks(ctx.symbolicNameString().getText()) : null;
+  }
+
+  /** The name of the parameter that names a schema command ({@code CREATE INDEX $name ...}), or null for a literal or no name. */
+  private static String nameParameterOf(final Cypher25Parser.SymbolicNameOrStringParameterContext ctx) {
+    return ctx != null && ctx.parameter() != null ? CypherASTBuilder.stripBackticks(ctx.parameter().parameterName().getText()) : null;
+  }
+
+  /** {@code ddl} named by the parameter of {@code nameCtx} when it is one. */
+  private static CypherDDLStatement named(final CypherDDLStatement ddl, final Cypher25Parser.SymbolicNameOrStringParameterContext nameCtx) {
+    final String parameter = nameParameterOf(nameCtx);
+    return parameter == null ? ddl : ddl.withNameParameter(parameter);
+  }
+
   private CypherDDLStatement handleCreateConstraint(final Cypher25Parser.CreateConstraintContext ctx) {
     // Extract optional constraint name
-    final String constraintName = ctx.symbolicNameOrStringParameter() != null
-        ? CypherASTBuilder.stripBackticks(ctx.symbolicNameOrStringParameter().getText()) : null;
+    final String constraintName = literalName(ctx.symbolicNameOrStringParameter());
 
     // IF NOT EXISTS
     final boolean ifNotExists = ctx.IF() != null && ctx.NOT() != null && ctx.EXISTS() != null;
@@ -280,19 +316,22 @@ final class CypherCommandBuilder {
     // Extract label name and determine if it's a node or relationship constraint
     final boolean forRelationship;
     final String labelName;
+    final String variable;
     if (ctx.commandNodePattern() != null) {
       forRelationship = false;
       labelName = CypherASTBuilder.stripBackticks(ctx.commandNodePattern().labelType().symbolicNameString().getText());
+      variable = ctx.commandNodePattern().variable().getText();
     } else if (ctx.commandRelPattern() != null) {
       forRelationship = true;
       labelName = CypherASTBuilder.stripBackticks(ctx.commandRelPattern().relType().symbolicNameString().getText());
+      variable = ctx.commandRelPattern().variable().getText();
     } else {
       throw new CommandParsingException("CREATE CONSTRAINT requires a node or relationship pattern");
     }
 
     // Extract property names from constraintType
     final Cypher25Parser.ConstraintTypeContext constraintType = ctx.constraintType();
-    final List<String> propertyNames = extractPropertyNames(constraintType);
+    final List<String> propertyNames = extractPropertyNames(constraintType, variable);
 
     // Determine constraint kind
     final CypherDDLStatement.ConstraintKind constraintKind;
@@ -309,20 +348,21 @@ final class CypherCommandBuilder {
     } else
       throw new CommandParsingException("Unsupported constraint type: " + constraintType.getText());
 
-    return new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_CONSTRAINT, constraintKind,
-        constraintName, labelName, propertyNames, ifNotExists, false, forRelationship, typedName);
+    return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_CONSTRAINT, constraintKind,
+        constraintName, labelName, propertyNames, ifNotExists, false, forRelationship, typedName), ctx.symbolicNameOrStringParameter());
   }
 
   private CypherDDLStatement handleDropConstraint(final Cypher25Parser.DropConstraintContext ctx) {
-    final String constraintName = CypherASTBuilder.stripBackticks(ctx.symbolicNameOrStringParameter().getText());
+    final String constraintName = literalName(ctx.symbolicNameOrStringParameter());
     final boolean ifExists = ctx.IF() != null && ctx.EXISTS() != null;
-    return new CypherDDLStatement(CypherDDLStatement.Kind.DROP_CONSTRAINT, null,
-        constraintName, null, null, false, ifExists, false);
+    return named(new CypherDDLStatement(CypherDDLStatement.Kind.DROP_CONSTRAINT, null,
+        constraintName, null, null, false, ifExists, false), ctx.symbolicNameOrStringParameter());
   }
 
   private CypherDDLStatement handleCreateIndex(final Cypher25Parser.CreateIndexContext ctx) {
     // The grammar supports: INDEX, RANGE INDEX, TEXT INDEX, POINT INDEX, VECTOR INDEX, LOOKUP INDEX, FULLTEXT INDEX.
-    // ArcadeDB maps the standard, RANGE, TEXT and POINT indexes to LSM_TREE, VECTOR to LSM_VECTOR and FULLTEXT to FULL_TEXT
+    // ArcadeDB maps the standard, RANGE and POINT indexes to LSM_TREE, VECTOR to LSM_VECTOR, FULLTEXT to FULL_TEXT and TEXT to a
+    // FULL_TEXT index over trigrams (issue #13472)
     if (ctx.createVectorIndex() != null)
       return handleCreateVectorIndex(ctx.createVectorIndex());
     if (ctx.createFulltextIndex() != null)
@@ -335,8 +375,7 @@ final class CypherCommandBuilder {
       throw new CommandParsingException("Only standard, RANGE, TEXT, VECTOR and FULLTEXT index types are supported");
 
     // Extract optional index name
-    final String indexName = indexCtx.symbolicNameOrStringParameter() != null
-        ? CypherASTBuilder.stripBackticks(indexCtx.symbolicNameOrStringParameter().getText()) : null;
+    final String indexName = literalName(indexCtx.symbolicNameOrStringParameter());
 
     // IF NOT EXISTS
     final boolean ifNotExists = indexCtx.IF() != null && indexCtx.NOT() != null && indexCtx.EXISTS() != null;
@@ -344,21 +383,32 @@ final class CypherCommandBuilder {
     // Extract label name and determine if it's for a node or relationship
     final boolean forRelationship;
     final String labelName;
+    final String variable;
     if (indexCtx.commandNodePattern() != null) {
       forRelationship = false;
       labelName = CypherASTBuilder.stripBackticks(indexCtx.commandNodePattern().labelType().symbolicNameString().getText());
+      variable = indexCtx.commandNodePattern().variable().getText();
     } else if (indexCtx.commandRelPattern() != null) {
       forRelationship = true;
       labelName = CypherASTBuilder.stripBackticks(indexCtx.commandRelPattern().relType().symbolicNameString().getText());
+      variable = indexCtx.commandRelPattern().variable().getText();
     } else {
       throw new CommandParsingException("CREATE INDEX requires a node or relationship pattern");
     }
 
     // Extract property names from propertyList
-    final List<String> propertyNames = extractIndexPropertyNames(indexCtx.propertyList());
+    final List<String> propertyNames = propertyNames(indexCtx.propertyList(), variable);
 
-    return new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null,
-        indexName, labelName, propertyNames, ifNotExists, false, forRelationship);
+    // A TEXT index is on one property, as in Neo4j, whose TEXT index has no composite form
+    if (ctx.TEXT() != null) {
+      if (propertyNames.size() != 1)
+        throw new CommandParsingException("A TEXT index is on exactly one property, found " + propertyNames.size());
+      return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null, indexName, labelName, propertyNames,
+          ifNotExists, false, forRelationship, null, CypherDDLStatement.IndexKind.TEXT, null), indexCtx.symbolicNameOrStringParameter());
+    }
+
+    return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null,
+        indexName, labelName, propertyNames, ifNotExists, false, forRelationship), indexCtx.symbolicNameOrStringParameter());
   }
 
   /**
@@ -372,7 +422,8 @@ final class CypherCommandBuilder {
    * with or without the declaration: the statements a Neo4j script runs against the index answer the same.
    */
   private CypherDDLStatement handleCreateVectorIndex(final Cypher25Parser.CreateVectorIndexContext ctx) {
-    final List<String> propertyNames = extractIndexPropertyNames(ctx.propertyList());
+    final List<String> propertyNames = propertyNames(ctx.propertyList(),
+        patternVariable(ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern()));
     if (propertyNames.size() != 1)
       throw new CommandParsingException("A vector index is on exactly one property, found " + propertyNames.size());
 
@@ -387,8 +438,8 @@ final class CypherCommandBuilder {
    */
   private CypherDDLStatement handleCreateFulltextIndex(final Cypher25Parser.CreateFulltextIndexContext ctx) {
     final List<String> propertyNames = new ArrayList<>();
-    for (final Cypher25Parser.PropertyContext prop : ctx.enclosedPropertyList().property())
-      propertyNames.add(CypherASTBuilder.stripBackticks(prop.propertyKeyName().getText()));
+    addPropertyNames(propertyNames, ctx.enclosedPropertyList(),
+        patternVariable(ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern()));
 
     return createIndexStatement(CypherDDLStatement.IndexKind.FULLTEXT, "CREATE FULLTEXT INDEX", ctx.symbolicNameOrStringParameter(),
         ctx.IF() != null && ctx.NOT() != null && ctx.EXISTS() != null, ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern(),
@@ -404,18 +455,16 @@ final class CypherCommandBuilder {
       final Cypher25Parser.SymbolicNameOrStringParameterContext nameCtx, final boolean ifNotExists,
       final Cypher25Parser.MultiLabelNodePatternContext nodePattern, final Cypher25Parser.MultiRelTypeRelPatternContext relPattern,
       final List<String> propertyNames, final Cypher25Parser.CommandOptionsContext optionsCtx) {
-    final String indexName = nameCtx != null ? CypherASTBuilder.stripBackticks(nameCtx.getText()) : null;
+    final String indexName = literalName(nameCtx);
 
     final boolean forRelationship = relPattern != null;
     final List<Cypher25Parser.SymbolicNameStringContext> labels = forRelationship ?
         relPattern.symbolicNameString() :
         nodePattern.symbolicNameString();
     final List<String> labelNames = new ArrayList<>(labels.size());
-    for (final Cypher25Parser.SymbolicNameStringContext label : labels) {
-      final String labelName = CypherASTBuilder.stripBackticks(label.getText());
-      if (!labelNames.contains(labelName))
-        labelNames.add(labelName);
-    }
+    // Kept as written, repeats included: a label listed twice is refused when the statement runs, as Neo4j refuses it (#13952)
+    for (final Cypher25Parser.SymbolicNameStringContext label : labels)
+      labelNames.add(CypherASTBuilder.stripBackticks(label.getText()));
 
     Expression options = null;
     if (optionsCtx != null) {
@@ -427,38 +476,58 @@ final class CypherCommandBuilder {
             mapOrParam.parameter().getText());
     }
 
-    return new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null, indexName, labelNames, propertyNames, ifNotExists,
-        false, forRelationship, null, indexKind, options);
+    return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null, indexName, labelNames, propertyNames, ifNotExists,
+        false, forRelationship, null, indexKind, options), nameCtx);
   }
 
   private CypherDDLStatement handleDropIndex(final Cypher25Parser.DropIndexContext ctx) {
-    final String indexName = CypherASTBuilder.stripBackticks(ctx.symbolicNameOrStringParameter().getText());
+    final String indexName = literalName(ctx.symbolicNameOrStringParameter());
     final boolean ifExists = ctx.IF() != null && ctx.EXISTS() != null;
-    return new CypherDDLStatement(CypherDDLStatement.Kind.DROP_INDEX, null,
-        indexName, null, null, false, ifExists, false);
+    return named(new CypherDDLStatement(CypherDDLStatement.Kind.DROP_INDEX, null,
+        indexName, null, null, false, ifExists, false), ctx.symbolicNameOrStringParameter());
+  }
+
+  /** The variable the FOR pattern of a vector or fulltext index declares. */
+  private static String patternVariable(final Cypher25Parser.MultiLabelNodePatternContext nodePattern,
+      final Cypher25Parser.MultiRelTypeRelPatternContext relPattern) {
+    return (nodePattern != null ? nodePattern.variable() : relPattern.variable()).getText();
+  }
+
+  /** A property of the list is read from the variable the FOR pattern declares, as Neo4j requires: another one is not defined (issue #14042). */
+  private static void requireVariable(final String declared, final Cypher25Parser.VariableContext used) {
+    if (!CypherASTBuilder.stripBackticks(used.getText()).equals(CypherASTBuilder.stripBackticks(declared)))
+      throw new CommandParsingException("Variable `" + CypherASTBuilder.stripBackticks(used.getText()) + "` not defined");
   }
 
   /**
-   * Extracts property names from a propertyList context (used by CREATE INDEX).
-   * Handles both single property (n.id) and property list ((n.first, n.last)).
+   * The property key names of a {@code propertyList}, each read from {@code variable}: a single property ({@code n.id}) or a
+   * parenthesized list ({@code (n.first, n.last)}).
    */
-  private List<String> extractIndexPropertyNames(final Cypher25Parser.PropertyListContext propList) {
+  private static List<String> propertyNames(final Cypher25Parser.PropertyListContext propList, final String variable) {
     final List<String> names = new ArrayList<>();
-    if (propList.enclosedPropertyList() != null) {
-      final Cypher25Parser.EnclosedPropertyListContext enclosed = propList.enclosedPropertyList();
-      for (final Cypher25Parser.PropertyContext prop : enclosed.property())
-        names.add(CypherASTBuilder.stripBackticks(prop.propertyKeyName().getText()));
-    } else {
+    if (propList.enclosedPropertyList() != null)
+      addPropertyNames(names, propList.enclosedPropertyList(), variable);
+    else {
+      requireVariable(variable, propList.variable());
       names.add(CypherASTBuilder.stripBackticks(propList.property().propertyKeyName().getText()));
     }
     return names;
+  }
+
+  /** Adds the property key names of an {@code enclosedPropertyList}, each read from {@code variable}, to {@code names}. */
+  private static void addPropertyNames(final List<String> names, final Cypher25Parser.EnclosedPropertyListContext enclosed,
+      final String variable) {
+    for (final Cypher25Parser.VariableContext used : enclosed.variable())
+      requireVariable(variable, used);
+    for (final Cypher25Parser.PropertyContext prop : enclosed.property())
+      names.add(CypherASTBuilder.stripBackticks(prop.propertyKeyName().getText()));
   }
 
   /**
    * Extracts property names from a constraintType context.
    * Handles both single property (p.id) and property list ((p.first, p.last)).
    */
-  private List<String> extractPropertyNames(final Cypher25Parser.ConstraintTypeContext ctx) {
+  private List<String> extractPropertyNames(final Cypher25Parser.ConstraintTypeContext ctx, final String variable) {
     // propertyList() is defined on each specific subclass, not on the base ConstraintTypeContext
     final Cypher25Parser.PropertyListContext propList;
     if (ctx instanceof Cypher25Parser.ConstraintIsUniqueContext)
@@ -472,16 +541,6 @@ final class CypherCommandBuilder {
     else
       throw new CommandParsingException("Unsupported constraint type for property extraction");
 
-    final List<String> names = new ArrayList<>();
-    if (propList.enclosedPropertyList() != null) {
-      // Parenthesized list: (p.first, p.last)
-      final Cypher25Parser.EnclosedPropertyListContext enclosed = propList.enclosedPropertyList();
-      for (final Cypher25Parser.PropertyContext prop : enclosed.property())
-        names.add(CypherASTBuilder.stripBackticks(prop.propertyKeyName().getText()));
-    } else {
-      // Single property: p.id
-      names.add(CypherASTBuilder.stripBackticks(propList.property().propertyKeyName().getText()));
-    }
-    return names;
+    return propertyNames(propList, variable);
   }
 }

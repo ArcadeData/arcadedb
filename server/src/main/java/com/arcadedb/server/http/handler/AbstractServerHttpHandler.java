@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.timeseries.TimeSeriesWalkCoarsenedException;
 import com.arcadedb.exception.*;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
@@ -86,7 +87,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -109,8 +112,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   /** Shared answer of {@link #readRequestBody} for a request that carries no body at all. */
   private static final byte[] EMPTY_REQUEST_BODY = new byte[0];
   /**
-   * Read granularity of {@link #readRequestBody}. Also the most the cap can be overshot in heap before the
-   * refusal fires, since the check runs once per read rather than once per byte.
+   * Read granularity of {@link #readRequestBody} for a body that declares no length, or one the server does not
+   * reserve up front. Also the most the cap can be overshot in heap before the refusal fires, since the check runs
+   * once per read rather than once per byte.
    */
   private static final int    REQUEST_BODY_READ_BUFFER_SIZE = 8192;
   /**
@@ -163,6 +167,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
   private static final String AUTHORIZATION_BASIC  = "Basic";
   private static final String AUTHORIZATION_BEARER = "Bearer";
+  // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
+  private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // Cached once: tryFromString scans/validates the header name, wasteful to repeat on every request.
   private static final HttpString REQUEST_ID_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REQUEST_ID);
   private static final HttpString REPLAY_PROTECTION_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REPLAY_PROTECTION);
@@ -237,9 +243,20 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // name, the same unbounded heap growth #5025 fixed for the path tag (issue #6805).
   private static final String     UNKNOWN_DB_TAG     = "unknown";
   // Constant db tag substituted once the timer cache is full, so a database name churn (create/drop in a
-  // loop) cannot grow the cache without bound either. The overflow tuple space is itself finite: method,
-  // path template and status are all small enumerations.
+  // loop) cannot grow the cache without bound either. The overflow tuple space is itself finite: the method is
+  // one of the STANDARD_METHOD_TAGS or OTHER_METHOD_TAG, the path is a route template or UNMATCHED_PATH_TAG, and
+  // the status is one the handlers answer with.
   private static final String     OVERFLOW_DB_TAG    = "other";
+  // Constant method tag used for any request method outside STANDARD_METHOD_TAGS, so the tag takes a bounded set of
+  // values like the path and db tags do.
+  private static final String     OTHER_METHOD_TAG   = "OTHER";
+  // The HTTP methods the "method" tag keeps as they are. The method token is case sensitive.
+  private static final Set<String> STANDARD_METHOD_TAGS = Set.of("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS",
+      "TRACE", "CONNECT");
+  // Maximum number of distinct values the "method" tag of arcadedb.http.requests can take: the standard methods
+  // plus OTHER_METHOD_TAG. ArcadeDBServer.startMetrics() installs the matching MeterFilter from this constant, so
+  // the registry-side bound and the normalisation above are one number rather than two independently-chosen ones.
+  public static final  int        MAX_METHOD_TAG_VALUES = STANDARD_METHOD_TAGS.size() + 1;
   // Maximum number of distinct DATABASE NAMES allowed in the "db" tag of arcadedb.http.requests.
   // ArcadeDBServer.startMetrics() installs the matching MeterFilter from this constant, so the registry-side
   // bound and the cache-side bound below are one number rather than two independently-chosen ones. Far above
@@ -262,8 +279,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // Cache of resolved arcadedb.http.requests timers keyed by the bounded tag tuple
   // (method|path|status|db). Avoids rebuilding the Timer.Builder/Tags/Meter.Id and doing a registry
   // hash lookup on every request. The key space is bounded because every tag is low-cardinality: the
-  // path is collapsed to a route template or the constant "unmatched", method and status are small
-  // enumerations, and db is either an existing database name or the constant "unknown".
+  // path is collapsed to a route template or the constant "unmatched", the method to a standard one or the
+  // constant "OTHER", the status is one the handlers answer with, and db is either an existing database
+  // name or the constant "unknown".
   private static final ConcurrentHashMap<String, Timer> HTTP_REQUEST_TIMERS = new ConcurrentHashMap<>();
   // Tracks the database whose DatabaseContext this request bound the authenticated principal onto in
   // checkAuthorizationOnDatabase, so handleRequest's finally can clear the binding on THIS pooled worker
@@ -488,7 +506,43 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
               .log(this, Level.SEVERE, "Error: handler must return true at mustExecuteOnWorkerThread() to read payload from request");
 
     final byte[] body = readRequestBody(e);
-    return body == null ? null : new String(body, DatabaseFactory.getDefaultCharset());
+    return body == null ? null : decodeRequestBody(body);
+  }
+
+  /**
+   * Decodes a request body as text in the database's charset, refusing one that is not valid in it.
+   * <p>
+   * {@code new String(bytes, charset)} replaces every malformed byte sequence with U+FFFD, which turned a body a client wrote
+   * in another encoding (the declared {@code charset} of the Content-Type is not read, JSON is UTF-8) into a successful
+   * request that stored replacement characters in place of the text: {@code "caf\xE9"} was written as {@code "caf\uFFFD"}
+   * and the caller was answered 200. The decode below is the fast one; only a result holding a U+FFFD is decoded again,
+   * strictly, to tell a replaced sequence from a U+FFFD the client really sent (which is valid UTF-8).
+   *
+   * @throws RequestRefusedBeforeExecutionException when the body has a byte sequence the charset cannot decode, mapped to a 400
+   *                                                before anything reached the engine
+   */
+  static String decodeRequestBody(final byte[] body) {
+    return decodeRequestBody(body, DatabaseFactory.getDefaultCharset());
+  }
+
+  /**
+   * The same strict decode for a route that does not go through {@link #parseRequestPayload}: the line-protocol body of the
+   * time series write route, plain or decompressed, was decoded with its own {@code new String(bytes, charset)} and stored
+   * the same replacement characters (issue #14602).
+   */
+  static String decodeRequestBody(final byte[] body, final Charset charset) {
+    final String text = new String(body, charset);
+    if (text.indexOf('\uFFFD') < 0)
+      return text;
+
+    try {
+      return charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(body)).toString();
+    } catch (final CharacterCodingException error) {
+      throw new RequestRefusedBeforeExecutionException(
+          "The request body is not valid " + charset.name() + " text (" + error.getMessage() + "): send the body as "
+              + charset.name(), error);
+    }
   }
 
   /**
@@ -525,45 +579,92 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final long maxBodySize = httpServer.getServer().getConfiguration()
         .getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE);
 
-    // Sized from the declared length where there is one, so the common case does not pay for a chain of
-    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
-    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
-    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
-    // that then sends one byte.
-    final long declaredLength = e.getRequestContentLength();
-    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
-    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
-    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
-    final long presizeCeiling = maxBodySize > 0
-        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
-        : MAX_PRESIZED_REQUEST_BODY;
-    final ByteArrayOutputStream buffered = new ByteArrayOutputStream(declaredLength > 0
-        ? (int) Math.min(declaredLength, presizeCeiling)
-        : REQUEST_BODY_READ_BUFFER_SIZE);
-    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
-    long total = 0;
     try {
-      final InputStream in = e.getInputStream();
-      int read;
-      // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
-      // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
-      // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
-      // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
-      while ((read = in.read(chunk)) != -1) {
-        total += read;
-        if (maxBodySize > 0 && total > maxBodySize)
-          throw new UncheckedIOException(new RequestTooBigException(
-              "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
-                  + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
-        buffered.write(chunk, 0, read);
-      }
+      return readBody(e.getInputStream(), e.getRequestContentLength(), maxBodySize);
     } catch (final IOException err) {
       LogManager.instance().log(this, Level.SEVERE, "Error on reading the request body: %s", err, err.getMessage());
       e.setStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
       e.getResponseSender().send("Invalid Request");
       return null;
     }
+  }
+
+  /**
+   * The read of {@link #readRequestBody}, apart from the exchange so it can be tested on a plain stream.
+   * <p>
+   * A body that declares a length the server is willing to reserve is read straight into an array of that length,
+   * and that array is the answer: one allocation per request. Before issue #14079 every body went through a scratch
+   * buffer of {@link #REQUEST_BODY_READ_BUFFER_SIZE} and a final copy, so a query of 39 bytes cost 8 KB of garbage.
+   * {@code Content-Length} stays a claim all the same: the stream is read to its end, a body that turns out shorter
+   * is handed back at its real length and one that turns out longer goes on through the buffered loop, under the cap.
+   *
+   * @param declaredLength the {@code Content-Length} of the request, or {@code -1} when it declares none
+   * @param maxBodySize    {@code arcadedb.server.httpBodyContentMaxSize}, {@code 0} or less for no cap
+   *
+   * @throws UncheckedIOException wrapping a {@link RequestTooBigException} when the body exceeds the cap
+   */
+  static byte[] readBody(final InputStream in, final long declaredLength, final long maxBodySize) throws IOException {
+    // Sized from the declared length where there is one, so the common case does not pay for a chain of
+    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
+    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
+    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
+    // that then sends one byte.
+    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
+    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
+    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
+    final long presizeCeiling = maxBodySize > 0
+        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
+        : MAX_PRESIZED_REQUEST_BODY;
+
+    final ByteArrayOutputStream buffered;
+    long total = 0;
+    if (declaredLength > 0 && declaredLength <= presizeCeiling && (maxBodySize <= 0 || declaredLength <= maxBodySize)) {
+      final int length = (int) declaredLength;
+      final byte[] body = new byte[length];
+      int filled = 0;
+      while (filled < length) {
+        final int read = in.read(body, filled, length - filled);
+        if (read == -1)
+          // Shorter than declared: the bytes that did arrive, as the buffered loop has always answered
+          return Arrays.copyOf(body, filled);
+        filled += read;
+      }
+      // Only -1 means end of body, so the stream is asked once more, as the buffered loop asks
+      final int beyond = in.read();
+      if (beyond == -1)
+        return body;
+
+      // Longer than declared: go on in the buffered loop, with what has been read so far. That is the declared
+      // length plus the one byte of the probe above, so the cap goes on counting from the true size of the body
+      total = length + 1L;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered = new ByteArrayOutputStream(length + REQUEST_BODY_READ_BUFFER_SIZE);
+      buffered.write(body, 0, length);
+      buffered.write(beyond);
+    } else
+      buffered = new ByteArrayOutputStream(declaredLength > 0
+          ? (int) Math.min(declaredLength, presizeCeiling)
+          : REQUEST_BODY_READ_BUFFER_SIZE);
+
+    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
+    int read;
+    // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
+    // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
+    // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
+    // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
+    while ((read = in.read(chunk)) != -1) {
+      total += read;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered.write(chunk, 0, read);
+    }
     return buffered.toByteArray();
+  }
+
+  private static void refuseBodyOverTheCap(final long total, final long maxBodySize) {
+    if (maxBodySize > 0 && total > maxBodySize)
+      throw new UncheckedIOException(new RequestTooBigException(
+          "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
+              + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
   }
 
   @Override
@@ -641,7 +742,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
               ctx.put(OBSERVATION_REQUEST_PATH, exchange.getRequestPath());
               return ctx;
             }, httpServer.getServer().getObservationRegistry())
-        .lowCardinalityKeyValue("method", exchange.getRequestMethod().toString())
+        .lowCardinalityKeyValue("method", methodTag(exchange.getRequestMethod().toString()))
         .lowCardinalityKeyValue("path", pathTemplate(exchange))
         .lowCardinalityKeyValue("db", databaseTag(exchange));
     observation.start();
@@ -769,9 +870,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         if (isForwardedQueryId(forwardedQuery))
           exchange.putAttachment(FORWARDED_QUERY_ID, forwardedQuery.strip());
 
-        final HeaderValues forwardedUserValues = exchange.getRequestHeaders().get(PeerRequest.FORWARDED_USER_HEADER);
-        if (forwardedUserValues != null && !forwardedUserValues.isEmpty()) {
-          user = resolveForwardedUser(exchange, forwardedUserValues.getFirst());
+        // The principal travels in one of two headers: as it is written when it is printable ASCII, encoded otherwise
+        // (issue #13941, see PeerRequest). Which one was used is the relaying node's choice and changes nothing here.
+        final String forwardedUserPlain = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER);
+        final String forwardedUserEncoded = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_ENCODED_HEADER);
+        if (forwardedUserPlain != null || forwardedUserEncoded != null) {
+          final String forwardedUserName;
+          try {
+            forwardedUserName = PeerRequest.forwardedUserOf(forwardedUserPlain, forwardedUserEncoded);
+          } catch (final IllegalArgumentException e) {
+            // Refused like a principal this node does not know: a name that cannot be read is never guessed at
+            exchange.setStatusCode(401);
+            sendErrorResponse(exchange, 401, "Malformed forwarded user", null, null);
+            return;
+          }
+          user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
         } else if (authorization == null || authorization.isEmpty()) {
@@ -823,17 +936,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 // issued by another node of the cluster - the token names it - and a copy this node holds is
                 // a lease the issuer renews (issue #7424).
                 final ClusterAuthSessionResolver clusterResolver = httpServer.getClusterAuthSessionResolver();
-                HttpAuthSession authSession = httpServer.getAuthSessionManager().getSessionByToken(token);
-                // Either call below asks the issuing node over the network. handleRequest moved the request to a
-                // worker thread before it got here whenever one of them was about to (issue #9864), so on the IO
-                // thread neither has to. What is left is the request whose answer changed in between, and mayDial
-                // keeps that one off the network too: a lease that fell due is served as it stands and renewed by
-                // the next request, a token that would now need its issuer is refused as it is when the lookups
-                // are saturated.
+                // Looking the token up may ask the issuing node over the network, to resolve a token this node has
+                // never seen or to renew a copy whose lease is due. handleRequest moved the request to a worker
+                // thread before it got here whenever one of them was about to (issue #9864), so on the IO thread
+                // neither has to. What is left is the request whose answer changed in between, and mayDial keeps
+                // that one off the network too: a lease that fell due is served as it stands and renewed by the next
+                // request, a token that would now need its issuer is refused as it is when the lookups are
+                // saturated. The same lookup serves the gRPC endpoint, so both apply one set of lease rules.
                 final boolean mayDial = !exchange.isInIoThread();
-                if (authSession == null)
-                  authSession = clusterResolver.resolve(token, mayDial);
-                if (authSession == null || !clusterResolver.renew(authSession, mayDial)) {
+                final HttpAuthSession authSession = clusterResolver.sessionFor(token, true, mayDial);
+                if (authSession == null) {
                   exchange.setStatusCode(401);
                   sendErrorResponse(exchange, 401, "Invalid or expired authentication token", null, null);
                   return;
@@ -1167,7 +1279,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // rethrows a RuntimeException unchanged rather than re-wrapping it (#6201), so a failure arrives here either
     // as itself or under a single planner/commit wrapper. That is a coupling, not a coincidence - a change that
     // reintroduces double-wrapping has to deepen the walk here too, or the mapping it buries silently degrades to
-    // the generic 500 this method exists to stop producing.
+    // the generic 500 this method exists to stop producing. The control plane's import is such a route (issue #13942):
+    // classifyBuriedFailure answers what sits deeper, before the generic arms.
     final Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
 
     final Throwable security = isSecurityFailure(e) ? e : isSecurityFailure(cause) ? cause : null;
@@ -1315,6 +1428,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
               capabilityNotReady.toExceptionArgs(), ErrorLogKind.USER);
     }
 
+    // 400: the operation cannot run on this server at all - 'connect cluster', 'disconnect cluster' or 'shutdown server <name>'
+    // with HA not enabled (issue #12904). A permanent property of the deployment, so neither the 503 of a retry nor the 500 of a
+    // server fault, which is what the generic CommandExecutionException arm below, which it extends, answered. gRPC answers it
+    // FAILED_PRECONDITION. After the arm above, whose type extends this one. The label carries the fact for production mode,
+    // where 'detail' is concealed
+    final ServerControlPlane.OperationNotAvailableException notAvailableHere = firstOf(e, cause,
+        ServerControlPlane.OperationNotAvailableException.class);
+    if (notAvailableHere != null)
+      return new ErrorClassification(400, "Operation not available on this server", notAvailableHere, null, ErrorLogKind.USER);
+
     // 409 Conflict: a backup, restore or import of this database is already running, and the per-database slot
     // BackupCoordinator hands out refused this one. The request is well formed and authorized, and retrying once
     // the other operation finishes is the fix - so it is a conflict, not a 500. 'trigger backup' answered this in
@@ -1407,6 +1530,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           retryAfter);
     }
 
+    // 503: a write a follower had to forward found no elected leader within its wait. Nothing was executed and an election clears
+    // it. A TransactionException on purpose (not a NeedRetryException), so the retry loop of the request does not repeat the wait
+    final LeaderNotAvailableException noLeader = firstOf(e, cause, LeaderNotAvailableException.class);
+    if (noLeader != null)
+      return retryable(noLeader, RETRY_WHEN_LESS_BUSY);
+    // 503: a read that asked for a consistency level could not be confirmed against the quorum within its wait. Nothing was served.
+    // Not a NeedRetryException for the same reason: the retry loop of the request would wait for the quorum again on every attempt
+    final ReadConsistencyNotConfirmedException readNotConfirmed = firstOf(e, cause, ReadConsistencyNotConfirmedException.class);
+    if (readNotConfirmed != null)
+      return retryable(readNotConfirmed, RETRY_WHEN_LESS_BUSY);
     // 503: the conflict is transient and the same request can succeed as issued. Reached from inside the
     // auto-commit wrapper as well since #6201, which is where the engine raises most of them.
     final NeedRetryException retryable = firstOf(e, cause, NeedRetryException.class);
@@ -1626,6 +1759,40 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       return new ErrorClassification(400, "Cannot execute command", badArgument, null, ErrorLogKind.USER);
     }
 
+    // 400: the statement ran out of the time its caller gave it (a TIMEOUT clause) or the operator gave the caller (the group
+    // readTimeout, arcadedb.command.timeout). Every other wire protocol answers it as its own timeout code
+    // (ErrorCategory.TIMEOUT); here it fell through to the generic 500, which monitoring counts as a server failure and a client
+    // cannot tell from one (issue #12923). The label and the exception field tell it from the other 400s.
+    //
+    // Not 408, the status that reads closest: a browser resends a request answered 408 on a reused HTTP/1.1 connection by
+    // itself, POST included, so from Studio the statement that just proved too expensive would run again, more than once. And
+    // not 504, which says the outcome is unknown (the arm above), while a timeout rolled its statement back.
+    //
+    // Decided by ErrorCategory and last among the caller's errors, as there: a chain that also carries a conflict or any other
+    // classified failure keeps that verdict (COMMIT RETRY giving up at the command deadline carries the conflict as its cause).
+    // Nor a block that committed part of its work before the deadline, which carries the TransactionException built for it
+    // under the timeout (TransactionContext.notReplayable, issue #13251): it keeps the 500 and its own message, so nothing
+    // reads it as a statement to send again with a larger limit. The chain is searched to any depth, since the engine wraps
+    // the timeout in a planner or commit failure, more than once on some paths.
+    final TimeoutException timeout = CauseChain.find(e, TimeoutException.class);
+    if (timeout != null && ErrorCategory.of(e) == ErrorCategory.TIMEOUT
+        && CauseChain.find(timeout.getCause(), TransactionException.class) == null)
+      return new ErrorClassification(400, "Timeout", timeout, null, ErrorLogKind.USER);
+
+    // A refusal the arms above did not find because it sits more than one level under the generic wrapper (issue #13942)
+    final ErrorClassification buried = classifyBuriedFailure(e, cause);
+    if (buried != null)
+      return buried;
+
+    // A failure of the caller's own script - a JavaScript one that does not compile, or that fails while it runs
+    // (issue #14073). The script is the caller's, so it is the caller's mistake, exactly like the statement that does
+    // not parse and the function that does not exist, which the arms above answer 400. After every typed arm and the
+    // buried-failure search, so a failure the chain names keeps its own answer, and ahead of the generic
+    // CommandExecutionException arm below, which it extends and which answers 500.
+    final CommandScriptException scriptFailure = firstOf(e, cause, CommandScriptException.class);
+    if (scriptFailure != null)
+      return new ErrorClassification(400, "Cannot execute command", scriptFailure, null, ErrorLogKind.USER);
+
     // From here on nothing identified the failure as a client error, so the two generic wrappers answer for
     // whatever they carry. UNEXPECTED INTERNAL ERROR: log the FULL stack trace - passing the throwable is what
     // makes the logger emit one, and without it a BufferUnderflowException from a truncated record read was not
@@ -1814,6 +1981,55 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * The answer for a failure that sits more than one level under a generic wrapper, or {@code null} when there is none to give
+   * (issue #13942). {@link #classifyError} unwraps one level, which is enough while at most one wrapper is produced, and a control
+   * plane operation produces two: {@code import database} fails with a {@link CommandExecutionException} around the importer's own
+   * wrapper around the engine's refusal (the importer wraps once more for the record it could not load), so a schema, validation,
+   * parsing, not-found, already-exists or retryable refusal raised by the importer answered the generic 500, a server fault in a
+   * client's retry policy and in the log.
+   * <p>
+   * Taken only when {@link ErrorCategory} says the chain is not a server fault, so what the engine classifies stays the engine's
+   * verdict, and answered by {@link #classifyError} itself on each layer below the wrapper, so the status, the label and the log
+   * treatment are those of the arm the refusal would have met bare. The first layer that answers anything but the generic 500
+   * decides, which is how a refusal that carries a server fault under it (a {@link SchemaException} with a cause) keeps the 500.
+   * <p>
+   * Looks only through the layers that carry no classification of their own: the generic wrappers and the importer's. Any other
+   * layer is a failure the engine raised to say what failed, and it keeps the 500 it always had, whatever refusal sits under it:
+   * the {@code BACKUP} statement raises a {@link CommandExecutionException} around the reflective call into the integration
+   * module, around a {@code BackupException}, around the {@link IllegalArgumentException} of a path it refuses, and a failed backup
+   * is an execution error, not a 400 (issue #2244).
+   *
+   * @param e     the failure that reached the request boundary
+   * @param cause {@code e} unwrapped by one level when it is a generic wrapper, {@code e} itself otherwise
+   */
+  private ErrorClassification classifyBuriedFailure(final Throwable e, final Throwable cause) {
+    // Any other type is answered as itself, cause or no cause (see classifyError)
+    if (cause == e || ErrorCategory.of(e) == ErrorCategory.SERVER)
+      return null;
+
+    int depth = 0;
+    Throwable wrapper = cause;
+    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; wrapper = layer, layer = layer.getCause()) {
+      // The layer is only looked at through a wrapper: below anything else the failure is that layer's to describe
+      if (!isGenericWrapper(wrapper) && !isImporterWrapper(wrapper))
+        return null;
+
+      final ErrorClassification classification = classifyError(layer);
+      if (classification.status() != 500)
+        return classification;
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code e} is the exception the importer wraps every failure in. Named, not referenced: the server does not depend on
+   * the integration module, which it reaches by reflection (see {@code ServerControlPlane#runImport}).
+   */
+  private static boolean isImporterWrapper(final Throwable e) {
+    return IMPORTER_WRAPPER_CLASS.equals(e.getClass().getName());
+  }
+
+  /**
    * Whether {@code e} is a security refusal the client must be told about as a 403. Two unrelated types express
    * one thing: {@link ServerSecurityException} extends {@code ServerException}, NOT {@link SecurityException}, so
    * neither {@code instanceof} implies the other and asking for one of them is always a half-answer. Written once
@@ -1893,16 +2109,31 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Returns the bounded {@code method} tag for a request: the method itself when it is one of the standard HTTP
+   * methods, {@link #OTHER_METHOD_TAG} for any other token. Idempotent. Package-private for direct unit testing.
+   */
+  static String methodTag(final String method) {
+    return STANDARD_METHOD_TAGS.contains(method) ? method : OTHER_METHOD_TAG;
+  }
+
+  // @VisibleForTesting
+  static int httpRequestTimerCacheSize() {
+    return HTTP_REQUEST_TIMERS.size();
+  }
+
+  /**
    * Resolves (and caches) the {@code arcadedb.http.requests} RED timer for the given bounded tag tuple.
    * Building the timer once per distinct {@code method|path|status|db} tuple and reusing it removes the
    * per-request {@code Timer.Builder}/{@code Tags}/{@code Meter.Id} allocation and registry hash lookup
-   * on the hot path. The cache stays bounded because every tag is low-cardinality (issue #5025), and a
+   * on the hot path. The cache stays bounded because every tag is low-cardinality (issue #5025): the method
+   * is normalised here by {@link #methodTag(String)}, so a caller can hand over the raw request method, and a
    * hard {@link #MAX_HTTP_REQUEST_TIMERS} ceiling backs that up: a registry {@code MeterFilter} can deny
    * the meter but cannot stop {@code computeIfAbsent} from retaining the key, so past the ceiling the
    * {@code db} half of the tuple collapses onto {@link #OVERFLOW_DB_TAG} (issue #6805).
    * Package-private for direct unit testing.
    */
-  static Timer httpRequestTimer(final String method, final String path, final String status, final String db) {
+  static Timer httpRequestTimer(final String requestMethod, final String path, final String status, final String db) {
+    final String method = methodTag(requestMethod);
     final String key = method + '|' + path + '|' + status + '|' + db;
     final Timer cached = HTTP_REQUEST_TIMERS.get(key);
     if (cached != null)
@@ -2325,7 +2556,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
-   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User}, answering 401 and returning
+   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User} or its encoded form, answering 401 and returning
    * null when this node does not know that user. Only ever called after {@link #isValidClusterToken} has
    * accepted the request's cluster token.
    */
@@ -2395,13 +2626,42 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Rolls back whatever is still open on {@code current} (this thread's context for {@code database} when null) and removes the
+   * context from the thread.
+   */
+  protected static void cleanTL(final DatabaseInternal database, DatabaseContext.DatabaseContextTL current) {
+    if (current == null)
+      current = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+
+    if (current != null) {
+      TransactionContext tx;
+      while ((tx = current.popIfNotLastTransaction()) != null) {
+        if (tx.isActive())
+          tx.rollback();
+        else
+          break;
+      }
+
+      DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
+    }
+  }
+
+  /**
    * Binds the authenticated principal onto this thread's {@link DatabaseContext} for {@code database}, so the engine's
-   * per-type ACL layer enforces, and marks it for {@link #handleRequest}'s finally to clear. A no-op for a null user.
+   * per-type ACL layer enforces, and marks it for {@link #handleRequest}'s finally to clear. A transaction found open on the thread
+   * is rolled back first. A no-op for a null user.
    */
   protected void bindPrincipal(final ServerSecurityUser user, final DatabaseInternal database) {
     if (user == null)
       return;
     DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (context != null && context.hasActiveTransaction()) {
+      // A transaction still open on a pooled worker thread belongs to no request in flight: this request must neither run in it nor
+      // commit it, so it is rolled back and the thread starts from a clean context
+      LogManager.instance().log(this, Level.WARNING, "Found a pending transaction from a previous operation. Rolling it back...");
+      cleanTL(database, context);
+      context = null;
+    }
     if (context == null)
       context = DatabaseContext.INSTANCE.init(database);
     context.setCurrentUser(user.getDatabaseUser(database));

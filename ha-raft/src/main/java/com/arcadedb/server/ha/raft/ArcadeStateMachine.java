@@ -38,6 +38,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ha.raft.ratis.RatisSnapshotDigestWarningFilter;
@@ -56,6 +57,7 @@ import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.exceptions.StateMachineException;
 import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.server.storage.FileInfo;
@@ -248,6 +250,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
   // Raft term seen at the last notifyLeaderChanged. Lets us tell a genuine re-election (term
   // advanced) from a same-term re-notification, so we only warn about real leader churn (#4809 follow-up).
   private volatile long                      lastNotifiedLeaderTerm = -1;
+  // Largest payload this node's Raft log accepts for one entry, resolved on first use (see replicatedPayloadLimit()); -1 = not yet.
+  private volatile long                      replicatedPayloadLimit = -1L;
 
   volatile ArcadeDBServer server;
   volatile RaftHAServer   raftHAServer;
@@ -381,7 +385,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * Not final so a test can substitute a recording seeder; production never replaces it.
    */
   private volatile MembershipSecuritySeeder membershipSecuritySeeder = new MembershipSecuritySeeder(
-      this::isLocalNodeRaftLeader, this::securitySeedRetryBudgetMs, this::seedSecurityStateClusterWide);
+      this::isLocalNodeRaftLeader, this::securitySeedRetryBudgetMs, this::seedSecurityStateClusterWide,
+      this::peersWithholdingSecurityEntries, this::securitySeedRefusal);
 
   /**
    * Records whether this node was added to the Raft configuration while running, which is what arms the
@@ -1196,10 +1201,20 @@ public class ArcadeStateMachine extends BaseStateMachine {
         .setStateMachine(this)
         .setClientRequest(request);
 
+    // An entry whose payload, once Ratis wraps it, is above this leader's own appender byte limit is refused here through the
+    // context, before it is appended. The originator already measures against its own configuration, so this covers a peer
+    // configured with a larger limit.
+    final ByteString content = request.getMessage() != null ? request.getMessage().getContent() : null;
+    final long payloadLimit = replicatedPayloadLimit();
+    if (content != null && content.size() > payloadLimit)
+      return context.build().setException(new ReplicatedEntryTooLargeException(String.format(
+          "Replicated entry size %d bytes exceeds the maximum replicated Raft entry size of %d bytes accepted by this node "
+              + "(arcadedb.ha.appendBufferSize). Reduce the batch size or the size of the records, or raise "
+              + "arcadedb.ha.appendBufferSize on every node of the cluster", content.size(), payloadLimit)));
+
     // A schema entry allocates file ids from its proposer's local file manager, so it may only enter the log from the
     // session that allocated them, on this leader, in the term that session was bound to (issue #9547). Checked only when
     // the origin of the request can be told at all: with no client of our own there is nothing to compare against.
-    final ByteString content = request.getMessage() != null ? request.getMessage().getContent() : null;
     if (localClientId != null && content != null && !content.isEmpty()
         && RaftLogEntryType.fromId(content.byteAt(0)) == RaftLogEntryType.SCHEMA_ENTRY) {
       final NeedRetryException refusal;
@@ -1407,6 +1422,38 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   int schemaChangesAppliedBetween(final String databaseName, final long fromExclusive, final long toInclusive) {
     return schemaHistory.schemaChangesAppliedBetween(databaseName, fromExclusive, toInclusive);
+  }
+
+  /**
+   * The largest payload this node's Raft log accepts for one entry: its appender byte limit less the framing Ratis wraps
+   * around the payload, or {@link Long#MAX_VALUE} while the limit cannot be read (no Raft server attached yet). Resolved once
+   * per state machine, which lives exactly as long as the Raft server whose properties it reads, so the hot path pays a
+   * volatile read.
+   */
+  private long replicatedPayloadLimit() {
+    long limit = replicatedPayloadLimit;
+    if (limit < 0L) {
+      final long appenderLimit = appenderByteLimit();
+      if (appenderLimit <= 0L)
+        return Long.MAX_VALUE;
+      limit = GlobalConfiguration.replicatedPayloadLimit(appenderLimit);
+      replicatedPayloadLimit = limit;
+    }
+    return limit;
+  }
+
+  /** The appender byte limit the Raft server of this node was built with, or {@code -1} when it cannot be read. */
+  // @VisibleForTesting
+  long appenderByteLimit() {
+    try {
+      final CompletableFuture<RaftServer> raftServer = getServer();
+      if (raftServer == null || !raftServer.isDone())
+        return -1L;
+      return RaftServerConfigKeys.Log.Appender.bufferByteLimit(raftServer.join().getProperties()).getSize();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.FINE, "Could not read the appender byte limit of the Raft server: %s", e.getMessage());
+      return -1L;
+    }
   }
 
   /** The id of the Raft client this node submits its own entries through, or {@code null} when it has none yet. */
@@ -1660,7 +1707,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
             schemaHistory.recordSchemaChangeApplied(decoded.databaseName(), index);
         }
         case INSTALL_DATABASE_ENTRY -> bootstrapInstalls.applyInstallDatabaseEntry(decoded, index);
-        case DROP_DATABASE_ENTRY -> applyDropDatabaseEntry(decoded);
+        case DROP_DATABASE_ENTRY -> dropEntries.applyDropDatabaseEntry(decoded, index);
         case SECURITY_USERS_ENTRY -> securitySuperseded[0] = !securityEntries.applySecurityUsersEntry(decoded, index);
         case SECURITY_GROUPS_ENTRY -> securitySuperseded[0] = !securityEntries.applySecurityGroupsEntry(decoded, index);
         case SECURITY_API_TOKENS_ENTRY -> securitySuperseded[0] = !securityEntries.applySecurityApiTokensEntry(decoded, index);
@@ -1672,11 +1719,15 @@ public class ArcadeStateMachine extends BaseStateMachine {
       try {
         if (ofEarlierIncarnation)
           logEntryOfEarlierIncarnation(decoded, index);
-        else if (carriedByServedCopy)
+        else if (carriedByServedCopy) {
           LogManager.instance().log(this, Level.FINE,
               "Not re-applying entry %d to database '%s': the copy installed from the leader, served at applied index %d, "
                   + "already carries it (issue #8579)", index, decoded.databaseName(), installGate.servedCopyIndex());
-        else if (namesNoDatabase)
+          // The copy carries the schema change, so the history a leader judges a transaction's prepared-at index against
+          // (#8686) and a replica re-bases a transaction with (#10067) counts it as the apply would have (issue #14422)
+          if (SchemaChangeHistory.changesSchema(decoded))
+            schemaHistory.recordSchemaChangeApplied(decoded.databaseName(), index);
+        } else if (namesNoDatabase)
           // Re-checked, and the document written, under the lock the install records its boundary under (issue #8651):
           // an install that lands between the check above and the write would otherwise let this stale document
           // overwrite what the post-install security catch-up brings, which runs after the boundary is recorded.
@@ -1741,6 +1792,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
         securityDurabilityFloor.retryIfDue(srv.getSecurity());
       // The same for a database configuration whose configuration.json could not be written (issue #10124)
       configurationEntries.retryHeldConfigurationsIfDue();
+      // And for a dropped database whose files could not be removed (issue #12611)
+      dropEntries.retryUndeletedDropsIfDue();
       // And the creation boundaries, whose last write failed (issue #11919)
       if (appliedIndexes.isCreatedIndexFilePending())
         appliedIndexes.retryCreatedIndexFile();
@@ -2605,6 +2658,15 @@ public class ArcadeStateMachine extends BaseStateMachine {
     }
   }
 
+  /**
+   * The peers the capability gate of the group and API-token entries is refusing for (issue #7511), as the seeder
+   * reads them to name the peer a failed seed waited for and to run that seed again (issue #13447).
+   */
+  private List<String> peersWithholdingSecurityEntries() {
+    final RaftHAServer raftHA = this.raftHAServer;
+    return raftHA == null ? List.of() : SecurityEntryCapabilityGate.peersWithholdingSecurityEntries(this.server, raftHA);
+  }
+
   /** The time budget {@code arcadedb.ha.securitySeedRetryTimeout} gives the membership seed. */
   long securitySeedRetryBudgetMs() {
     final ArcadeDBServer srv = this.server;
@@ -2658,6 +2720,23 @@ public class ArcadeStateMachine extends BaseStateMachine {
    */
   public List<String> seedSecurityAfterInFlightAndReport(final String reason, final long timeoutMs) {
     return membershipSecuritySeeder.seedAfterInFlightAndReport(reason, timeoutMs);
+  }
+
+  /**
+   * Why this node must not publish its own copies of the cluster security documents right now, or {@code null} when it
+   * may. The one check every leader-side seed goes through: {@link MembershipSecuritySeeder} asks it before each seed
+   * runs (configuration change, admission, catch-up, owed re-run), and {@link PostSecuritySeedHandler} asks it before it
+   * answers any request, a matching catch-up included (that answer confirms the caller's documents), with a 503 so the
+   * caller retries.
+   * <p>
+   * Today one condition: the documents have not been confirmed against a leader since the last snapshot install (see
+   * {@link SecurityCatchUp#isUnconfirmedSinceInstall}). The snapshot carries none of them, so until then they can be
+   * older than the cluster's, and a seed would replace the newer copies every other node holds. One volatile read.
+   */
+  String securitySeedRefusal() {
+    return securityCatchUp.isUnconfirmedSinceInstall()
+        ? "this node's security documents are not confirmed against a leader since its last snapshot install; retry later"
+        : null;
   }
 
   /** Installs the detector {@link RaftHAServer} owns, so it outlives this state machine (issue #7819). */
@@ -3475,6 +3554,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
    *       picks a peer that is not lagging, which rules out a peer behind on the log but NOT one that shares the same
    *       gap: lag is judged from the log index, and a gap is invisible to it. A gap every node shares is bounded by
    *       the back-off of hand-offs that moved leadership while the gap persisted, not avoided.</li>
+   *   <li>security documents not confirmed against a leader since the last snapshot install
+   *       ({@link SecurityCatchUp#isUnconfirmedSinceInstall}): no snapshot carries them, a leader is never asked to
+   *       confirm its own, and while the state holds this node refuses every seed ({@link #securitySeedRefusal}). A
+   *       peer whose documents are confirmed can serve the admissions and catch-ups this node refuses.</li>
    * </ul>
    * A quarantined database is not in the list: {@link RaftHAServer} hands that one off itself (issue #8483).
    * <p>
@@ -3482,7 +3565,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * collection or an unset floor. Only a non-empty unreconciled set costs a directory check per marked database.
    */
   boolean hasLeaderServiceGap() {
-    if (!replacement.databasesBeingReplaced.isEmpty() || staleSnapshotAppliedFloor.get() >= 0)
+    if (!replacement.databasesBeingReplaced.isEmpty() || staleSnapshotAppliedFloor.get() >= 0
+        || securityCatchUp.isUnconfirmedSinceInstall())
       return true;
     baselines.ensureBootstrapBaselinesLoaded();
     if (!bootstrapReplacementsPending.isEmpty())
@@ -3504,7 +3588,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * {@code LeadershipHandOffReachabilityTest} pins the two against each other for every condition.
    */
   List<String> describeLeaderServiceGaps() {
-    final List<String> gaps = new ArrayList<>(4);
+    final List<String> gaps = new ArrayList<>(5);
+    if (securityCatchUp.isUnconfirmedSinceInstall())
+      gaps.add("security documents not confirmed against a leader since the last snapshot install, so this node does "
+          + "not seed them");
     final List<String> replacing = replacement.getDatabasesBeingReplaced();
     if (!replacing.isEmpty())
       gaps.add("replacing " + replacing + " with the leader's copy (issue #8491)");
@@ -4125,8 +4212,24 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   // DropDatabaseApplier holds the implementation of these; they stay here for the callers outside this class.
 
+  /**
+   * For the tests that drive the drop outside the log: with no index of its own, a failed drop has no entry to hold. The
+   * hold it registers at {@link RaftLog#INVALID_LOG_INDEX} is below every install boundary, so {@link #lowestHeldEntry()}
+   * drops it and no checkpoint is lowered by it.
+   */
+  // @VisibleForTesting
   void applyDropDatabaseEntry(final RaftLogEntryCodec.DecodedEntry decoded) {
-    dropEntries.applyDropDatabaseEntry(decoded);
+    dropEntries.applyDropDatabaseEntry(decoded, RaftLog.INVALID_LOG_INDEX);
+  }
+
+  // @VisibleForTesting
+  void applyDropDatabaseEntry(final RaftLogEntryCodec.DecodedEntry decoded, final long index) {
+    dropEntries.applyDropDatabaseEntry(decoded, index);
+  }
+
+  // @VisibleForTesting
+  void setUndeletedDropRetryClock(final LongSupplier clock) {
+    dropEntries.setUndeletedDropRetryClock(clock);
   }
 
   void setLocalDropVerbs(final LocalDropVerbs localDropVerbs) {
@@ -4367,6 +4470,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   List<String> quarantineDatabasesWithIncompleteRecovery() {
     return quarantine.quarantineDatabasesWithIncompleteRecovery();
+  }
+
+  List<String> quarantineDatabasesWithAnOpenSchemaSession() {
+    return quarantine.quarantineDatabasesWithAnOpenSchemaSession();
   }
 
   boolean recheckOpenedDatabase(final String dbName, final DatabaseInternal db) {

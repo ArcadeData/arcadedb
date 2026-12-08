@@ -21,7 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
@@ -187,9 +187,16 @@ public class ArraySingleValuesSelector extends SimpleNode {
     switch (currentValue) {
     case List list -> {
       values.sort(this::compareKeysForRemoval);
+      int lastRemoved = -1;
       for (final Object val : values) {
-        if (val instanceof Integer) {
-          list.remove((int) (Integer) val);
+        if (val instanceof Integer index) {
+          // an index outside the list, negative included, reads null and so selects nothing: it removes nothing, where it
+          // used to answer an IndexOutOfBoundsException (issue #12914). The indexes are sorted descending, so a repeated one
+          // follows itself: it names the element already removed, not the one that slid into its place
+          if (index >= 0 && index < list.size() && index != lastRemoved) {
+            list.remove((int) index);
+            lastRemoved = index;
+          }
         } else {
           list.remove(val);
         }
@@ -216,15 +223,18 @@ public class ArraySingleValuesSelector extends SimpleNode {
         ((ResultInternal) currentValue).removeProperty("" + val);
       }
     }
-    default -> throw new CommandExecutionException(
-        "Trying to remove elements from " + currentValue + " (" + currentValue.getClass().getSimpleName() + ")");
+    // A value that is not a collection cannot lose elements: the refusal is a client error (issue #14041), not an
+    // internal failure.
+    default -> throw new CommandSemanticException("Cannot remove elements: the value they belong to is of type " + currentValue.getClass().getSimpleName()
+        + ", and only a LIST can lose elements");
     }
   }
 
   private int compareKeysForRemoval(final Object o1, final Object o2) {
     if (o1 instanceof Integer) {
       if (o2 instanceof Integer) {
-        return (int) o2 - (int) o1;
+        // not o2 - o1: the subtraction overflows for indexes far apart (l[-2147483648,1]) and sorts them ascending
+        return Integer.compare((int) o2, (int) o1);
       } else {
         return -1;
       }

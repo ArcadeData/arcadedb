@@ -23,20 +23,25 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.IndexCursorCollection;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -272,34 +277,18 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     final boolean isFullText = first != null && first.getType() == Schema.INDEX_TYPE.FULL_TEXT;
 
     if (isFullText) {
-      if (first instanceof final LSMTreeFullTextIndex fullTextIndex && fullTextIndex.isBM25())
-        return FullTextSearch.searchSimple(this, keys, -1);
-
-      // For full-text indexes, collect entries with scores
-      final List<IndexCursorEntry> entries = new ArrayList<>();
-
-      for (final Index index : getIndexesByKeys(keys)) {
-        try (final IndexCursor cursor = index.get(keys, -1)) {
-          while (cursor.hasNext()) {
-            final Identifiable record = cursor.next();
-            final int score = cursor.getScore();
-            entries.add(new IndexCursorEntry(keys, record, score));
-          }
-        }
-      }
-
-      // Sort by score descending
-      if (entries.size() > 1)
-        entries.sort((o1, o2) -> Integer.compare(o2.score, o1.score));
-
-      return new TempIndexCursor(entries);
+      // A caller with no command context: the guard stops a terminated statement
+      return getFullText(first, keys, -1, WorkGuard.forCommandDeadline(null));
     } else {
       // For non-full-text indexes, use the original implementation
       Set<Identifiable> result = null;
 
+      // #14553: a duplicate of a committed key stays pending until the uniqueness check of the commit, so while the transaction
+      // has added an entry of this key the key can have more than one record. Every other key keeps the single-entry lookup
+      final boolean mayHoldPendingDuplicate = isUnique() && holdsPendingAddition(keys);
       for (final Index index : getIndexesByKeys(keys)) {
         // an all-null key is exempt from uniqueness, so a unique index holds an entry per record that has it (issue #9237)
-        final boolean unique = index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keys);
+        final boolean unique = index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keys) && !mayHoldPendingDuplicate;
 
         // #5662: try-with-resources - the unique branch returns from inside the loop, abandoning the cursor partway
         try (final IndexCursor cursor = index.get(keys, unique ? 1 : -1)) {
@@ -319,6 +308,93 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     }
   }
 
+  /**
+   * Whether the transaction of the current thread has added, and not committed yet, an entry of {@code keys} to one of the bucket
+   * indexes (issue #14553): only such a key can have a second holder before the uniqueness check of the commit. A pending removal
+   * adds no holder. Costs nothing beyond the thread-local lookup of the transaction while it holds no entry for this index.
+   */
+  private boolean holdsPendingAddition(final Object[] keys) {
+    final TransactionContext tx = ((DatabaseInternal) type.getSchema().getEmbedded().getDatabase()).getTransactionIfExists();
+    if (tx == null || !tx.isActive())
+      return false;
+    final TransactionIndexContext changes = tx.getIndexChanges();
+    if (changes.isEmpty())
+      return false;
+    for (final IndexInternal index : indexesOnBuckets) {
+      final Map<TransactionIndexContext.ComparableKey, Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey>> keysOfIndex =
+          changes.getIndexKeys(index.getName());
+      if (keysOfIndex == null || keysOfIndex.isEmpty())
+        continue;
+
+      final Object[] convertedKeys;
+      try {
+        // the pending entries are held under the keys as the bucket index converted them on put()
+        convertedKeys = index.convertLookupKeys(keys);
+      } catch (final IllegalArgumentException e) {
+        // a key the declared type cannot read equals no indexed key, pending or not (issue #8888)
+        return false;
+      }
+      // nor does a key of a kind the declared type cannot hold (issue #10541), which the key comparison of the map would cast
+      final byte[] keyTypes = index.getBinaryKeyTypes();
+      if (keys != null && convertedKeys != null && keyTypes != null)
+        for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
+          if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]))
+            return false;
+
+      final Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey> entries = keysOfIndex.get(
+          new TransactionIndexContext.ComparableKey(convertedKeys));
+      if (entries != null)
+        for (final TransactionIndexContext.IndexKey entry : entries.values())
+          if (entry != null && entry.operation != TransactionIndexContext.IndexKey.IndexKeyOperation.REMOVE)
+            return true;
+    }
+    return false;
+  }
+
+  /**
+   * A probe for the uniqueness check of one commit, or null when the check must ask {@link #get(Object[], int)}: an index that is not
+   * an LSM tree of this type, or one an LSM index of this type cannot probe ({@link LSMTreeIndex#newKeyProbe()}).
+   */
+  public KeyProbe newKeyProbe() {
+    checkIsValid();
+    final IndexInternal first = firstOrNull();
+    if (first == null || first.getType() != Schema.INDEX_TYPE.LSM_TREE || isResultApproximate())
+      return null;
+    return new KeyProbe();
+  }
+
+  /**
+   * Whether {@link #get(Object[], int)} answers a key with nothing, judged from the pages of the bucket indexes without building the
+   * answer: true is a promise, false is "do not know, ask {@link #get(Object[], int)}". The bucket indexes of a key are probed one
+   * after the other and the first that cannot say ends it. Each probes a snapshot of its pages taken at the first key it is asked
+   * about ({@link LSMTreeIndex.KeyProbe}), so it must only be used for the keys of one commit, by the thread of that commit, while it
+   * holds the file locks of the commit, and never after a write to the pages it probes (the dangling-entry repair of the check).
+   */
+  public final class KeyProbe {
+    // a bucket index mapped to null cannot be probed (LSMTreeIndex.newKeyProbe() said so): asked once, not once per key
+    private final Map<LSMTreeIndex, LSMTreeIndex.KeyProbe> probes = new IdentityHashMap<>();
+
+    public boolean holdsNoEntryFor(final Object[] keys) {
+      checkIsValid();
+      for (final Index index : getIndexesByKeys(keys)) {
+        if (!(index instanceof final LSMTreeIndex lsmIndex))
+          return false;
+        LSMTreeIndex.KeyProbe probe = probes.get(lsmIndex);
+        if (probe == null) {
+          if (probes.containsKey(lsmIndex))
+            return false;
+          probe = lsmIndex.newKeyProbe();
+          probes.put(lsmIndex, probe);
+          if (probe == null)
+            return false;
+        }
+        if (!probe.holdsNoEntryFor(keys))
+          return false;
+      }
+      return true;
+    }
+  }
+
   @Override
   public IndexCursor get(final Object[] keys, final int limit) {
     checkIsValid();
@@ -328,37 +404,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     final boolean isFullText = first != null && first.getType() == Schema.INDEX_TYPE.FULL_TEXT;
 
     if (isFullText) {
-      if (first instanceof final LSMTreeFullTextIndex fullTextIndex && fullTextIndex.isBM25())
-        return FullTextSearch.searchSimple(this, keys, limit);
-
-      // For full-text indexes, collect entries with scores
-      final List<IndexCursorEntry> entries = new ArrayList<>();
-
-      for (final Index index : getIndexesByKeys(keys)) {
-        // #5662: try-with-resources - the limit breaks out of the loop, abandoning the cursor partway
-        try (final IndexCursor cursor = index.get(keys, limit > -1 ? limit - entries.size() : -1)) {
-          while (cursor.hasNext()) {
-            final Identifiable record = cursor.next();
-            final int score = cursor.getScore();
-            entries.add(new IndexCursorEntry(keys, record, score));
-
-            if (limit > -1 && entries.size() >= limit)
-              break;
-          }
-        }
-        if (limit > -1 && entries.size() >= limit)
-          break;
-      }
-
-      // Sort by score descending
-      if (entries.size() > 1)
-        entries.sort((o1, o2) -> Integer.compare(o2.score, o1.score));
-
-      // Apply limit after sorting
-      if (limit > -1 && entries.size() > limit)
-        return new TempIndexCursor(entries.subList(0, limit));
-
-      return new TempIndexCursor(entries);
+      // A caller with no command context: the guard stops a terminated statement
+      return getFullText(first, keys, limit, WorkGuard.forCommandDeadline(null));
     } else {
       // For non-full-text indexes, use the original implementation.
       // An index whose results are APPROXIMATE (a spatial grid: a cell hit is a candidate, not a match) cannot have a
@@ -389,6 +436,69 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       }
       return keyedCursor(result != null ? result : Collections.emptyList(), keys);
     }
+  }
+
+  /**
+   * {@link #get(Object[], int)} stopping through {@code guard} when the statement it runs for is terminated or past its deadline.
+   * <p>
+   * A full-text lookup reads the postings of every word of the key, and answers only once it has them all, so a check between the
+   * rows of the statement comes too late: the guard is checked inside that read. The other kinds of index answer a key from the
+   * entries it names, as {@link #get(Object[], int)} does.
+   */
+  public IndexCursor get(final Object[] keys, final int limit, final WorkGuard guard) {
+    checkIsValid();
+
+    final IndexInternal first = firstOrNull();
+    if (first != null && first.getType() == Schema.INDEX_TYPE.FULL_TEXT)
+      return getFullText(first, keys, limit, guard);
+
+    return get(keys, limit);
+  }
+
+  /**
+   * The lookup of a full-text index, over every bucket: collects the entries with their scores, ranked best first, and applies the
+   * limit after the ranking.
+   */
+  private IndexCursor getFullText(final IndexInternal first, final Object[] keys, final int limit, final WorkGuard guard) {
+    if (first instanceof final LSMTreeFullTextIndex fullTextIndex && fullTextIndex.isBM25())
+      return FullTextSearch.searchSimple(this, keys, limit, guard);
+
+    // For full-text indexes, collect entries with scores
+    final List<IndexCursorEntry> entries = new ArrayList<>();
+    int ticks = 0;
+
+    for (final Index index : getIndexesByKeys(keys)) {
+      guard.check();
+      final int bucketLimit = limit > -1 ? limit - entries.size() : -1;
+      // #5662: try-with-resources - the limit breaks out of the loop, abandoning the cursor partway
+      try (final IndexCursor cursor = index instanceof final LSMTreeFullTextIndex fullTextIndex ?
+          fullTextIndex.get(keys, bucketLimit, guard) :
+          index.get(keys, bucketLimit)) {
+        while (cursor.hasNext()) {
+          guard.checkPeriodically(++ticks);
+          final Identifiable record = cursor.next();
+          final int score = cursor.getScore();
+          entries.add(new IndexCursorEntry(keys, record, score));
+
+          if (limit > -1 && entries.size() >= limit)
+            break;
+        }
+      }
+      if (limit > -1 && entries.size() >= limit)
+        break;
+    }
+
+    // Sort by score descending
+    if (entries.size() > 1) {
+      guard.check();
+      entries.sort((o1, o2) -> Integer.compare(o2.score, o1.score));
+    }
+
+    // Apply limit after sorting
+    if (limit > -1 && entries.size() > limit)
+      return new TempIndexCursor(entries.subList(0, limit));
+
+    return new TempIndexCursor(entries);
   }
 
   /** The entries of the set, at most {@code limit} of them when the limit is set (-1 for none) */
@@ -482,6 +592,11 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   @Override
   public String getTypeName() {
     return type.getName();
+  }
+
+  /** The type this index belongs to. */
+  public DocumentType getDocumentType() {
+    return type;
   }
 
   @Override
@@ -965,7 +1080,11 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       List<IndexInternal> polymorphicIndexesOnKeys = type.getPolymorphicBucketIndexByBucketId(
           type.getBuckets(false).get(bucketIndex).getFileId(), propNames);
 
-      final List<DocumentType> subTypes = type.getSubTypes();
+      // EVERY TYPE BELOW, AT ANY DEPTH, ONCE: the records of a grandchild sit in the grandchild's own buckets, so stopping at the direct
+      // children made a lookup of a key held by a grandchild record answer nothing and the UNIQUE index of the root accept a duplicate
+      // of it. A type with two super types is below this one through two paths, and the walk meets it once, so its sub-indexes are
+      // listed once (the planner adds up the indexes of a key, and the unique check visits each of them)
+      final List<DocumentType> subTypes = TypeHierarchy.allSubTypes(type);
       if (!subTypes.isEmpty()) {
         // MODIFIABLE COPY
         polymorphicIndexesOnKeys = new ArrayList<>(polymorphicIndexesOnKeys);
@@ -1071,6 +1190,15 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    */
   public List<Bucket> getBucketsWithoutIndex() {
     return type == null ? List.of() : findBucketsWithoutIndex(type.getBuckets(true), false, false);
+  }
+
+  /**
+   * The buckets the index covers that have no FILLED bucket index in this index, the ones {@link #isComplete()} counts as missing: a
+   * bucket index created and not filled yet ({@link IndexInternal#isAwaitingFill()}) does not cover its bucket. Empty when the index
+   * is complete. This answers which buckets a read through the index would miss.
+   */
+  public List<Bucket> getBucketsWithoutFilledIndex() {
+    return type == null ? List.of() : findBucketsWithoutIndex(type.getBuckets(true), false, true);
   }
 
   /** A type index is never filled itself: its bucket indexes are, each one flagged on its own. */

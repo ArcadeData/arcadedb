@@ -31,6 +31,7 @@ import com.arcadedb.integration.importer.format.RDFImporterFormat;
 import com.arcadedb.integration.importer.format.Word2VecImporterFormat;
 import com.arcadedb.integration.importer.format.XMLImporterFormat;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.SafeHttpFetcher;
 
@@ -71,6 +72,10 @@ public class SourceDiscovery {
    * the enum for (PR #7755 review).
    */
   private              ContextConfiguration configuration;
+  /** The directories local sources may be read from, as the caller resolved them, or null to read the process-wide setting. */
+  private              String  allowedLocalPaths;
+  /** The user the import runs as, or null when none is bound (a CLI or embedded caller). */
+  private              SecurityDatabaseUser user;
   private              long    limitBytes         = 10000000;
   private              long    limitEntries       = 0;
 
@@ -129,10 +134,20 @@ public class SourceDiscovery {
       // redirects unvalidated); getSourceFromURL now validates inside the connection open itself, on every hop.
       source = getSourceFromURL(url);
     } else {
-      ImportSecurityValidator.validateLocalURL(url);
+      ImportSecurityValidator.validateLocalURL(url, allowedLocalPaths, user);
       source = getSourceFromFile(url);
     }
     return source;
+  }
+
+  /**
+   * Hands this discovery what decides which local files it may open: the directories the caller resolved from the configuration
+   * it runs with (null reads the process-wide setting) and the user the import runs as (null when none is bound).
+   */
+  public SourceDiscovery setLocalAccess(final String allowedLocalPaths, final SecurityDatabaseUser user) {
+    this.allowedLocalPaths = allowedLocalPaths;
+    this.user = user;
+    return this;
   }
 
   /**
@@ -706,14 +721,21 @@ public class SourceDiscovery {
         // CARRIES INSIDE ITS VALUES (ISSUE #6946)
         if (bestSeparator.getKey() == ' ' && userDelimiter == null) {
           // CHECK IF IS A VECTOR EMBEDDING TEXT FILE
-          final String line2 = parser.isAvailable() ? readLine(parser) : "";
+          // THE SECOND LINE IS THE NEXT ONE THAT HAS CONTENT: THE IMPORTER SKIPS BLANK LINES, SO A BLANK ONE RIGHT AFTER THE
+          // HEADER (ISSUE #12772) MUST NOT HIDE THE FIRST EMBEDDING FROM THE SNIFFING
+          String line2;
+          do {
+            line2 = parser.isAvailable() ? readLine(parser) : "";
+          } while (line2.isBlank() && parser.isAvailable());
 
-          final String[] fields1 = line.split(" ");
-          final String[] fields2 = line2.split(" ");
+          // COUNTED THE WAY THE IMPORTER SPLITS A ROW: A LEADING, DOUBLED OR TRAILING SEPARATOR IS NO FIELD. String.split(" ")
+          // KEPT THE EMPTY ONES, SO "2  3" WAS NO WORD2VEC HEADER AND TWO GLOVE ROWS SPACED DIFFERENTLY FELL BACK TO CSV
+          final int fields1 = countSpaceSeparatedTokens(line);
+          final int fields2 = countSpaceSeparatedTokens(line2);
 
-          if (fields1.length == 2 && fields2.length > 2)
+          if (fields1 == 2 && fields2 > 2)
             format = new Word2VecImporterFormat();
-          else if (fields1.length == fields2.length)
+          else if (fields1 == fields2)
             format = new GloVeImporterFormat();
         }
 
@@ -734,6 +756,26 @@ public class SourceDiscovery {
 
     // UNKNOWN
     throw new ImportException("Cannot determine the file type. If it is a CSV file, please specify the header via settings");
+  }
+
+  /**
+   * The number of non-empty space-separated tokens of {@code line}, which is how the text embeddings importer reads a row
+   * (issue #12772): a leading, doubled or trailing separator is no token, and neither is the carriage return of a CRLF line
+   * ending. Counted in place, no array of substrings is built.
+   */
+  static int countSpaceSeparatedTokens(final CharSequence line) {
+    int tokens = 0;
+    boolean insideToken = false;
+    for (int i = 0; i < line.length(); ++i) {
+      final char c = line.charAt(i);
+      if (c == ' ' || c == '\r')
+        insideToken = false;
+      else if (!insideToken) {
+        insideToken = true;
+        ++tokens;
+      }
+    }
+    return tokens;
   }
 
   /**

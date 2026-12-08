@@ -24,15 +24,17 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.database.QueryTracer;
+import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.database.TransactionContext;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.literal.LiteralParameterizer.Lookup;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -52,6 +54,7 @@ import com.arcadedb.utility.MultiIterator;
 
 import com.arcadedb.query.OperationType;
 
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -202,28 +205,41 @@ public class SQLQueryEngine implements QueryEngine {
   public ResultSet query(final String query, ContextConfiguration configuration, final Map<String, Object> parameters) {
     final Lookup<Statement> lookup = parseParameterized(query);
     final Statement statement = lookup.statement();
-    if (!statement.isIdempotent())
+    if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
       throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
 
     final Map<String, Object> bound = lookup.mergeParameters(parameters);
     statement.checkParametersBound(bound);
     final Statement executed = statement.withProfiledResultSetLimit(database, bound);
-    return executeGuarded(executed, database, bound);
+    final BasicCommandContext root = readOnlyRoot(statement);
+    return root != null ? executeGuarded(executed, database, bound, root) : executeGuarded(executed, database, bound);
+  }
+
+  /**
+   * The context a query that calls library functions runs under: it tells the functions that the statement only reads, so the
+   * scripts among them run in a {@link ReadOnlyScope}. It holds no database, so the statement resolves its budgets and settings as
+   * it does with no context at all. {@code null} for a statement that calls none, which runs with the context it makes for itself.
+   */
+  private static BasicCommandContext readOnlyRoot(final Statement statement) {
+    return statement.getDottedFunctionNames().length == 0 ? null : new BasicCommandContext().setReadOnly(true);
   }
 
   @Override
   public ResultSet query(final String query, ContextConfiguration configuration, final Object... parameters) {
     final Lookup<Statement> lookup = parseParameterized(query);
     final Statement statement = lookup.statement();
-    if (!statement.isIdempotent())
+    if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
       throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
 
     statement.checkPositionalParameterCount(parameters == null ? 0 : parameters.length);
+    final BasicCommandContext root = readOnlyRoot(statement);
     if (lookup.parameters() != null) {
       final Map<String, Object> bound = lookup.mergeParameters(positionalParameters(parameters));
-      return executeGuarded(statement.withProfiledResultSetLimit(database, bound), database, bound);
+      final Statement executed = statement.withProfiledResultSetLimit(database, bound);
+      return root != null ? executeGuarded(executed, database, bound, root) : executeGuarded(executed, database, bound);
     }
-    return executeGuarded(statement.withProfiledResultSetLimit(database, parameters), database, parameters);
+    final Statement executed = statement.withProfiledResultSetLimit(database, parameters);
+    return root != null ? executeGuarded(executed, database, parameters, root) : executeGuarded(executed, database, parameters);
   }
 
   @Override
@@ -234,11 +250,13 @@ public class SQLQueryEngine implements QueryEngine {
     statement.checkParametersBound(bound);
     final Statement executed = statement.withProfiledResultSetLimit(database, bound);
 
-    final CommandContext context = new BasicCommandContext();
+    final DatabaseInternal executionDatabase = executionDatabase();
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(executionDatabase);
     context.setInputParameters(bound);
     context.setConfiguration(configuration);
 
-    return executeGuarded(executed, executionDatabase(), bound, context);
+    return executeGuarded(executed, executionDatabase, bound, context);
   }
 
   /**
@@ -258,14 +276,16 @@ public class SQLQueryEngine implements QueryEngine {
     statement.checkParametersBound(bound);
     final Statement executed = statement.withProfiledResultSetLimit(database, bound);
 
-    final CommandContext context = new BasicCommandContext();
+    final DatabaseInternal executionDatabase = executionDatabase();
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(executionDatabase);
     context.setInputParameters(bound);
     context.setConfiguration(configuration);
     if (variables != null)
       for (final Map.Entry<String, Object> entry : variables.entrySet())
         context.setVariable(entry.getKey(), entry.getValue());
 
-    return executeGuarded(executed, executionDatabase(), bound, context);
+    return executeGuarded(executed, executionDatabase, bound, context);
   }
 
   @Override
@@ -273,14 +293,16 @@ public class SQLQueryEngine implements QueryEngine {
     final Lookup<Statement> lookup = parseParameterized(query);
     final Statement statement = lookup.statement();
     statement.checkPositionalParameterCount(parameters == null ? 0 : parameters.length);
-    final CommandContext context = new BasicCommandContext();
+    final DatabaseInternal executionDatabase = executionDatabase();
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(executionDatabase);
     context.setConfiguration(configuration);
     if (lookup.parameters() != null) {
       final Map<String, Object> bound = lookup.mergeParameters(positionalParameters(parameters));
       context.setInputParameters(bound);
-      return executeGuarded(statement.withProfiledResultSetLimit(database, bound), executionDatabase(), bound, context);
+      return executeGuarded(statement.withProfiledResultSetLimit(database, bound), executionDatabase, bound, context);
     }
-    return executeGuarded(statement.withProfiledResultSetLimit(database, parameters), executionDatabase(), parameters, context);
+    return executeGuarded(statement.withProfiledResultSetLimit(database, parameters), executionDatabase, parameters, context);
   }
 
   /**
@@ -333,19 +355,29 @@ public class SQLQueryEngine implements QueryEngine {
     return database.getWrappedDatabaseInstance();
   }
 
+  /**
+   * What the library functions the statement calls do besides reading: their bodies are not in the statement, so its own
+   * classification does not see them. Asked of the database each time, never kept with the statement, which is cached while a
+   * function can be defined again. Empty, and free, for a statement that calls none.
+   */
+  protected Set<OperationType> libraryFunctionWrites(final Statement statement) {
+    return SQLLibraryFunctionWrites.of(database, statement.getDottedFunctionNames());
+  }
+
   @Override
   public AnalyzedQuery analyze(final String query) {
     final Lookup<Statement> lookup = parseParameterized(query);
     final Statement statement = lookup.statement();
+    final Set<OperationType> libraryWrites = libraryFunctionWrites(statement);
     return new AnalyzedQuery() {
       @Override
       public boolean isIdempotent() {
-        return statement.isIdempotent();
+        return statement.isIdempotent() && libraryWrites.isEmpty();
       }
 
       @Override
       public boolean isDDL() {
-        return statement.isDDL();
+        return statement.isDDL() || libraryWrites.contains(OperationType.SCHEMA);
       }
 
       @Override
@@ -365,7 +397,13 @@ public class SQLQueryEngine implements QueryEngine {
 
       @Override
       public Set<OperationType> getOperationTypes() {
-        return statement.getOperationTypes();
+        final Set<OperationType> own = statement.getOperationTypes();
+        if (libraryWrites.isEmpty())
+          return own;
+        final EnumSet<OperationType> all = EnumSet.noneOf(OperationType.class);
+        all.addAll(own);
+        all.addAll(libraryWrites);
+        return all;
       }
 
       @Override
@@ -390,7 +428,10 @@ public class SQLQueryEngine implements QueryEngine {
         final long start = QueryMetricsRecorder.Holder.startNanos();
         final QueryTracer.Span span = QueryTracer.Holder.begin(databaseName, ENGINE_NAME, type, query);
         try {
-          return executeGuarded(executed, executionDatabase(), bound);
+          // A statement that writes nothing runs as a query does: the scripts it calls only read, whoever asks (the MCP query tool)
+          final BasicCommandContext root = writesNothing() ? readOnlyRoot(statement) : null;
+          return root != null ? executeGuarded(executed, executionDatabase(), bound, root)
+              : executeGuarded(executed, executionDatabase(), bound);
         } catch (final RuntimeException | Error e) {
           span.error(e);
           throw e;
@@ -449,64 +490,64 @@ public class SQLQueryEngine implements QueryEngine {
     if (sqlFunction == null) {
       final int pos = name.indexOf(".");
       if (pos > -1) {
-        final String libraryName = name.substring(0, pos);
-        final String fnName = name.substring(pos + 1);
+        // LOOK INTO UNIFIED FUNCTION REGISTRY (stateless functions: text, math, convert, date, util, etc.) BEFORE THE USER-DEFINED
+        // LIBRARIES: a built-in is always the one a call by its name runs
+        final StatelessFunction statelessFn = FunctionRegistry.getStateless(name);
+        if (statelessFn != null) {
+          sqlFunction = new SQLFunctionAbstract(name) {
+            @Override
+            public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
+                final Object[] params, final CommandContext context) {
+              return statelessFn.execute(params, context);
+            }
 
-        // LOOK INTO USER-DEFINED FUNCTION LIBRARY
-        if (database.getSchema().hasFunctionLibrary(libraryName)) {
-          final FunctionDefinition function = database.getSchema().getFunction(libraryName, fnName);
-          if (function != null) {
-            // WRAP LIBRARY FUNCTION TO SQL FUNCTION TO BE EXECUTED BY SQL ENGINE
-            sqlFunction = new SQLFunctionAbstract(name) {
-              @Override
-              public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
-                  final Object[] params,
-                  final CommandContext context) {
-                return function.execute(params);
-              }
+            @Override
+            public int getMinArgs() {
+              return statelessFn.getMinArgs();
+            }
 
-              @Override
-              public String getSyntax() {
-                return null;
-              }
-            };
-          }
-        }
+            @Override
+            public int getMaxArgs() {
+              return statelessFn.getMaxArgs();
+            }
 
-        // LOOK INTO UNIFIED FUNCTION REGISTRY (stateless functions: text, math, convert, date, util, etc.)
-        if (sqlFunction == null) {
-          final StatelessFunction statelessFn = FunctionRegistry.getStateless(name);
-          if (statelessFn != null) {
-            sqlFunction = new SQLFunctionAbstract(name) {
-              @Override
-              public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
-                  final Object[] params, final CommandContext context) {
-                return statelessFn.execute(params, context);
-              }
+            @Override
+            public String getSyntax() {
+              return statelessFn.getName() + "(...)";
+            }
+          };
+        } else {
+          final String libraryName = name.substring(0, pos);
+          final String fnName = name.substring(pos + 1);
 
-              @Override
-              public int getMinArgs() {
-                return statelessFn.getMinArgs();
-              }
+          // LOOK INTO USER-DEFINED FUNCTION LIBRARY
+          if (database.getSchema().hasFunctionLibrary(libraryName)) {
+            final FunctionDefinition function = database.getSchema().getFunction(libraryName, fnName);
+            if (function != null) {
+              // WRAP LIBRARY FUNCTION TO SQL FUNCTION TO BE EXECUTED BY SQL ENGINE
+              sqlFunction = new SQLFunctionAbstract(name) {
+                @Override
+                public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult,
+                    final Object[] params,
+                    final CommandContext context) {
+                  return ReadOnlyScope.call(function, params, context);
+                }
 
-              @Override
-              public int getMaxArgs() {
-                return statelessFn.getMaxArgs();
-              }
-
-              @Override
-              public String getSyntax() {
-                return statelessFn.getName() + "(...)";
-              }
-            };
+                @Override
+                public String getSyntax() {
+                  return null;
+                }
+              };
+            }
           }
         }
       }
     }
 
     if (sqlFunction == null) {
+      // a form refused on purpose, the caller's to rewrite: a semantic refusal (HTTP 400), not a server fault (issue #12795)
       if ("distinct".equalsIgnoreCase(name))
-        throw new CommandExecutionException(
+        throw new CommandSemanticException(
             "'distinct' is supported only as the whole SELECT projection (e.g. `SELECT distinct(field)` or `SELECT DISTINCT field`), "
                 + "not nested inside another function or as the base of a method");
       // its own type, so every protocol reports it as the caller's mistake rather than a server fault (issue #11314)

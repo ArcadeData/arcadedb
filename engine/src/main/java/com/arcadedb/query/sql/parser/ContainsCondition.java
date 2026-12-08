@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
@@ -43,6 +44,9 @@ public class ContainsCondition extends BooleanExpression {
    * (issue #11730).
    */
   public boolean           lookUpWholeOperand;
+  // DERIVED FROM condition ON FIRST USE: WHETHER ITS VERDICT ON A RECORD CAN BE REMEMBERED (FilterVerdictCache, ISSUE #13963).
+  // TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean conditionCacheable;
 
   public ContainsCondition() {
   }
@@ -123,7 +127,8 @@ public class ContainsCondition extends BooleanExpression {
 
     if (leftIterator != null) {
       if (!(right instanceof Iterable))
-        right = Set.of(right);
+        // singleton, not Set.of: the operand can be null, and the loop below compares two nulls as equal (#13401)
+        right = Collections.singleton(right);
 
       right = ((Iterable<?>) right).iterator();
 
@@ -152,6 +157,16 @@ public class ContainsCondition extends BooleanExpression {
       return true;
     }
     return false;
+  }
+
+  /** The verdicts of {@code condition} on records, remembered for the execution, or {@code null} when they cannot be. */
+  private FilterVerdictCache verdictCache(final CommandContext context) {
+    Boolean cacheable = conditionCacheable;
+    if (cacheable == null) {
+      cacheable = FilterVerdictCache.isCacheable(condition);
+      conditionCacheable = cacheable;
+    }
+    return cacheable ? FilterVerdictCache.of(context) : null;
   }
 
   @Override
@@ -212,10 +227,11 @@ public class ContainsCondition extends BooleanExpression {
       if (!MultiValue.isMultiValue(leftValue))
         return false;
 
+      final FilterVerdictCache verdicts = verdictCache(context);
       final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
       while (iter.hasNext()) {
         final Object item = iter.next();
-        if (item instanceof Identifiable && isTrue(condition.evaluate((Identifiable) item, context)))
+        if (item instanceof Identifiable identifiable && FilterVerdictCache.matches(condition, identifiable, verdicts, context))
           return true;
         else if (item instanceof Result && isTrue(condition.evaluate((Result) item, context)))
           return true;
@@ -236,10 +252,11 @@ public class ContainsCondition extends BooleanExpression {
       if (!MultiValue.isMultiValue(leftValue))
         return false;
 
+      final FilterVerdictCache verdicts = verdictCache(context);
       final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
       while (iter.hasNext()) {
         final Object item = iter.next();
-        if (item instanceof Identifiable && isTrue(condition.evaluate((Identifiable) item, context)))
+        if (item instanceof Identifiable identifiable && FilterVerdictCache.matches(condition, identifiable, verdicts, context))
           return true;
         else if (item instanceof Result && isTrue(condition.evaluate((Result) item, context)))
           return true;

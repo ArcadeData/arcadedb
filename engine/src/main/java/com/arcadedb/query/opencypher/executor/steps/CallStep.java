@@ -26,6 +26,7 @@ import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.StatelessFunction;
@@ -33,6 +34,7 @@ import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
@@ -81,7 +83,32 @@ public class CallStep extends AbstractExecutionStep {
   private record KnownRowCount(long rows) {
   }
 
+  /**
+   * What a void call answers: a procedure that declares no output column, or a function called with no YIELD that answered
+   * nothing (null). It adds no column and leaves the row count alone, so its input row goes on unchanged when another clause
+   * follows (issue #13537). Only a call that succeeded answers it: a failure under OPTIONAL CALL keeps answering null.
+   */
+  private static final Object VOID_CALL = new Object();
+
+  /**
+   * Marks, in the (input row, rows) pairs of a chained call, an input row a void call passes on unchanged. Its own instance,
+   * compared by identity: {@link Collections#emptyIterator()} is a shared singleton that already means "no row" there.
+   */
+  private static final Iterator<Object> PASS_INPUT_ROW = new Iterator<>() {
+    @Override
+    public boolean hasNext() {
+      return false;
+    }
+
+    @Override
+    public Object next() {
+      throw new NoSuchElementException();
+    }
+  };
+
   private boolean countOnlyOptimization = false;
+  /** Whether another clause follows this CALL, which is when a void call passes its input rows on (issue #13537). */
+  private boolean voidCallKeepsRows     = false;
   private final CallClause callClause;
   /**
    * The procedure streams this step has opened and nobody has read to the end. Concurrent because {@link #close()} may be called
@@ -183,6 +210,16 @@ public class CallStep extends AbstractExecutionStep {
     this.countOnlyOptimization = enabled;
   }
 
+  /**
+   * Tells the step that another clause follows the CALL. A void call (a procedure that declares no output column, or a function
+   * with no YIELD that answered null) then passes every input row on once, unchanged, as Neo4j does: {@code CALL
+   * apoc.util.sleep(10) RETURN 1 AS x} answers one row, where it used to answer none (issue #13537). A void call that ends the
+   * query answers no row, as a standalone {@code CALL voidProcedure()} does in Neo4j.
+   */
+  public void setVoidCallKeepsRows(final boolean keepsRows) {
+    this.voidCallKeepsRows = keepsRows;
+  }
+
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     // Check if this is a chained CALL with a previous step
@@ -192,6 +229,13 @@ public class CallStep extends AbstractExecutionStep {
 
     // Standalone CALL - execute once
     final Object result = executeCall(context);
+
+    if (result == VOID_CALL) {
+      // The CALL starts the query: the row a following clause starts from is the one empty row a void call leaves alone
+      if (!voidCallKeepsRows)
+        return createEmptyResultSet();
+      return new IteratorResultSet(Collections.singletonList(new ResultInternal()).iterator());
+    }
 
     // Convert result to ResultSet
     return convertToResultSet(result, context);
@@ -209,6 +253,12 @@ public class CallStep extends AbstractExecutionStep {
    */
   private ResultSet executeChainedCall(final CommandContext context, final int nRecords) {
     // Pull rows from previous step
+    // A write procedure can move a node to another type (a label write: apoc.refactor.mergeNodes does when the labels differ),
+    // which deletes the record an input row still names. Like the other label-writing steps, the CALL of one creates the
+    // statement's map when it is first pulled, and points the rows it answers at the live records. A read procedure or a
+    // function moves nothing, and its rows are passed on as they are
+    final CypherProcedure procedure = callClause.resolveProcedure();
+    final LabelReplacements replacements = procedure != null && procedure.isWriteProcedure() ? LabelReplacements.of(context) : null;
     final ResultSet prevResults = prev.syncPull(context, nRecords);
     final boolean hasYield = callClause.hasYield() && !callClause.isYieldAll();
 
@@ -228,6 +278,13 @@ public class CallStep extends AbstractExecutionStep {
           rowCount++;
 
         final Object callResult = executeCall(context, inputRow);
+
+        if (callResult == VOID_CALL) {
+          // The input row goes on unchanged, once, OPTIONAL or not: there is no yield column to bind
+          if (voidCallKeepsRows)
+            allPairs.add(Map.entry(inputRow, PASS_INPUT_ROW));
+          continue;
+        }
 
         if (callResult instanceof KnownRowCount known) {
           // Summed per invocation: every input row runs the procedure once and contributes its own rows
@@ -277,7 +334,7 @@ public class CallStep extends AbstractExecutionStep {
               // YIELD ... WHERE sees every variable in scope, not only the yielded ones, so it is evaluated against
               // the merged row: evaluated against the yielded fields alone, a predicate on an outer variable read it
               // as null and dropped every row (issue #11008)
-              final ResultInternal merged = mergeWithInputRow(currentInputRow, projectYield(converted));
+              final ResultInternal merged = mergeWithInputRow(currentInputRow, projectYield(converted), replacements);
               if (passesYieldWhere(merged)) {
                 currentYielded = true;
                 next = merged;
@@ -285,15 +342,22 @@ public class CallStep extends AbstractExecutionStep {
               }
             } else {
               currentYielded = true;
-              next = mergeWithInputRow(currentInputRow, converted);
+              next = mergeWithInputRow(currentInputRow, converted, replacements);
               return true;
             }
           } else if (optional && currentIter != null && !currentYielded) {
             currentYielded = true;
-            next = mergeWithInputRow(currentInputRow, nullYieldRow());
+            next = mergeWithInputRow(currentInputRow, nullYieldRow(), replacements);
             return true;
           } else if (pairIter.hasNext()) {
             final Map.Entry<Result, Iterator<?>> pair = pairIter.next();
+            if (pair.getValue() == PASS_INPUT_ROW) {
+              // A void call: the input row itself, with no column added
+              currentInputRow = null;
+              currentIter = null;
+              next = pair.getKey();
+              return true;
+            }
             currentInputRow = pair.getKey();
             currentIter = pair.getValue();
             currentYielded = false;
@@ -350,8 +414,11 @@ public class CallStep extends AbstractExecutionStep {
   /**
    * Merges the call result with the input row properties.
    * The input row properties are preserved, and call result properties are added.
+   *
+   * @param replacements the statement's label replacements when the CALL runs a write procedure, else {@code null}
    */
-  private ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult) {
+  private static ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult,
+      final LabelReplacements replacements) {
     final ResultInternal merged = new ResultInternal();
 
     // Copy input row properties
@@ -367,6 +434,12 @@ public class CallStep extends AbstractExecutionStep {
         merged.setProperty(prop, callResult.getProperty(prop));
       }
     }
+
+    // The call has run for every input row of this pull by now, so the row follows every move the pull made, as a row does after
+    // SET n:Label: the clauses after the CALL read the live node under the alias they were matched by. A row of an earlier pull,
+    // already handed downstream, is pointed at the live records when the write statement ends (redirectHeldRows)
+    if (replacements != null)
+      replacements.redirect(merged);
 
     return merged;
   }
@@ -403,20 +476,26 @@ public class CallStep extends AbstractExecutionStep {
     if (function != null)
       return executeFunction(function, args.toArray(), context);
 
-    // Try to call as custom function (DEFINE FUNCTION) first
+    // The ArcadeDB SQL function the CALL names in full ("vector.neighbors", or "abs" unqualified), or the one the explicit "sql."
+    // prefix names ("sql.abs", "sql.geo.asText"), as in expression position, answers before a user-defined function: a built-in is
+    // always the one a call by its name runs. Never the last segment of any other qualified name: CALL apoc.atomic.concat(n, 'p',
+    // 'x') ran the SQL concat() and answered no row without writing anything, and CALL nosuch.max(1, 2) answered 2, where Neo4j
+    // refuses both with ProcedureNotFound (issue #12110)
+    final String sqlFunctionName = procedureName.regionMatches(true, 0, SQL_NAMESPACE + ".", 0, SQL_NAMESPACE.length() + 1) ?
+        procedureName.substring(SQL_NAMESPACE.length() + 1) :
+        procedureName;
+    if (functionFactory.getSQLFunctionFactory().hasFunction(sqlFunctionName))
+      return callSQLFunction(sqlFunctionName, args, context);
+
+    // Try to call as custom function (DEFINE FUNCTION)
     // Decided by whether the function exists, not by what it returned: a defined function answering null used to fall through
     // to the SQL functions and be refused as unknown
     if (!namespace.isEmpty() && context.getDatabase().getSchema().hasFunctionLibrary(namespace)
         && context.getDatabase().getSchema().getFunctionLibrary(namespace).hasFunction(simpleName))
       return callCustomFunction(namespace, simpleName, args, context);
 
-    // Fall back to the ArcadeDB SQL function the CALL names in full ("vector.neighbors", or "abs" unqualified), or to the one the
-    // explicit "sql." prefix names ("sql.abs", "sql.geo.asText"), as in expression position. Never to the last segment of any other
-    // qualified name: CALL apoc.atomic.concat(n, 'p', 'x') ran the SQL concat() and answered no row without writing anything, and
-    // CALL nosuch.max(1, 2) answered 2, where Neo4j refuses both with ProcedureNotFound (issue #12110)
-    if (procedureName.regionMatches(true, 0, SQL_NAMESPACE + ".", 0, SQL_NAMESPACE.length() + 1))
-      return callSQLFunction(procedureName.substring(SQL_NAMESPACE.length() + 1), args, context);
-    return callSQLFunction(procedureName, args, context);
+    // A name nothing answers is refused as unknown
+    return callSQLFunction(sqlFunctionName, args, context);
   }
 
   /**
@@ -473,6 +552,16 @@ public class CallStep extends AbstractExecutionStep {
       resultStream = procedure.execute(args, inputRow, context, requestedYieldFields(procedure))
           .map(this::convertProcedureResultToInternal);
 
+      if (declaresNoOutput(procedure)) {
+        // A void procedure: whatever its stream holds is drained, for the work a lazy stream does while it is read, then the
+        // stream is closed. Not answered by a count either: the rows a void call leaves are its input rows (issue #13537)
+        final Iterator<ResultInternal> rows = resultStream.iterator();
+        while (rows.hasNext())
+          rows.next();
+        resultStream.close();
+        return VOID_CALL;
+      }
+
       // Count-only mode: a stream that knows its exact size answers the count without producing a single row. Only
       // for a read procedure, whose rows carry no side effect, and only without YIELD WHERE, which drops rows the
       // size still counts. An empty stream takes the ordinary path, where OPTIONAL CALL turns it into its null row.
@@ -495,11 +584,13 @@ public class CallStep extends AbstractExecutionStep {
       // a conflict is not "no rows" either: it keeps its type, OPTIONAL or not, for Database.transaction(..., retries) (#9487).
       // Nor is a refusal of the heap limits, which says the query asked for too much, not that the call found nothing (#10160)
       throw refusal;
-    } catch (final CommandParsingException clientError) {
+    } catch (final CommandParsingException | UnknownProcedureException clientError) {
       closeAfterFailure(resultStream, clientError);
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). So is a
+      // procedure nothing answers, named by the statement a procedure such as apoc.do.when runs: it is not a
+      // CommandParsingException, and it is rethrown as it is too (issue #13808).
       throw clientError;
     } catch (final Exception e) {
       closeAfterFailure(resultStream, e);
@@ -507,6 +598,21 @@ public class CallStep extends AbstractExecutionStep {
         return null;
       throw new CommandExecutionException("Error executing procedure: " + procedure.getName() + causeMessage(e), e);
     }
+  }
+
+  /** A void procedure, in Neo4j's terms: one that declares no output column. */
+  private static boolean declaresNoOutput(final CypherProcedure procedure) {
+    final List<String> fields = procedure.getYieldFields();
+    return fields == null || fields.isEmpty();
+  }
+
+  /**
+   * What a function call answers: {@link #VOID_CALL} for a call with no YIELD that answered null (a function such as
+   * {@code apoc.util.sleep} that has nothing to answer), otherwise the value. A YIELD asks for a column that a null answer does
+   * not hold, so a call under YIELD that answered null keeps answering no row.
+   */
+  private Object functionResult(final Object value) {
+    return value == null && !callClause.hasYield() ? VOID_CALL : value;
   }
 
   /**
@@ -530,11 +636,17 @@ public class CallStep extends AbstractExecutionStep {
                                   final CommandContext context) {
     try {
       function.validateArgs(args);
-      return function.execute(args, context);
-    } catch (final CommandParsingException clientError) {
+      final Object value = function.execute(args, context);
+      // The function of a void procedure ran for what it checks or does: what it answers in expression position is not a row of the
+      // call (issue #13798). A call that names YIELD asks for that value: answering nothing there would drop every input row, and
+      // with them the clauses behind the call, a write included.
+      return functionResult(function.isVoidProcedure() && !callClause.hasYield() ? null : value);
+    } catch (final CommandParsingException | TypeMismatchException clientError) {
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). A bad argument
+      // type known only at run time is a TypeMismatchException, which is not a CommandParsingException: it is rethrown as it
+      // is too, so it keeps the class every protocol maps to its type error (issue #13726).
       throw clientError;
     } catch (final NeedRetryException | HeapLimitExceededException | QueryHeapBudgetExceededException refusal) {
       // a conflict keeps its type, OPTIONAL or not: Database.transaction(..., retries) retries on it (#9487). So does a refusal of
@@ -578,9 +690,11 @@ public class CallStep extends AbstractExecutionStep {
 
       // Execute the function with arguments
       final Object result = function.execute(args.toArray());
+      if (result == null)
+        return functionResult(null);
 
       // If the function returns a scalar and YIELD is specified, wrap it with the expected field name
-      if (result != null && callClause.hasYield() && !callClause.isYieldAll()) {
+      if (callClause.hasYield() && !callClause.isYieldAll()) {
         // Check if result is already structured (Map, Document, Result)
         if (!(result instanceof Map) && !(result instanceof Document) &&
             !(result instanceof Result) && !(result instanceof Collection) &&
@@ -621,8 +735,8 @@ public class CallStep extends AbstractExecutionStep {
     if (function == null)
       throw new UnknownProcedureException(callClause.getProcedureName(), "Unknown procedure/function: " + callClause.getProcedureName());
 
-    // Execute the function
-    return function.execute(null, null, null, args.toArray(), context);
+    // Execute the function: a null answer with no YIELD is a void call
+    return functionResult(function.execute(null, null, null, args.toArray(), context));
   }
 
   /**
