@@ -26,6 +26,7 @@ import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -93,12 +94,17 @@ public class Cypher25AntlrParser {
    *                                user-defined function, so they are resolved before every execution, where an
    *                                unknown one is refused as an unknown plain function is at parse time (issue #11115);
    *                                empty for the common query that calls none
+   * @param calledProcedures        the procedure names of every {@code CALL} of the query, nested ones and every branch
+   *                                included, as written: resolved before every execution, so an unknown one is refused when
+   *                                the statement is planned, whether or not a row reaches it (issue #13919); empty for the
+   *                                common query that has no {@code CALL}
    * @param bulk                    whether the text holds more literals than a shape records
    *                                ({@link LiteralParameterizer#MAX_LITERALS}): the data of a bulk write written in, kept out of
    *                                the statement cache (issue #12350) and out of the plan cache, whose key would be the whole
    *                                text (issue #12605)
    */
-  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls, boolean bulk) {
+  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls,
+                            List<String> calledProcedures, boolean bulk) {
   }
 
   /**
@@ -232,8 +238,13 @@ public class Cypher25AntlrParser {
       ReturnScope.expandStarMixedWithItems(statement);
 
       // After validation, so that an error names the query as written (issue #9598)
-      return new ParsedTree(new ParsedQuery(OptionalMatchAntiJoinRewriter.rewrite(statement), collectParameterNames(statementContext, query),
-          collectNamespacedFunctionCalls(statementContext), holdsMoreLiteralsThanAShape(tokens)), statementContext);
+      final CypherStatement rewritten = OptionalMatchAntiJoinRewriter.rewrite(statement);
+      // Only a CALL token makes a CallClause, so the common statement with none skips the walk of the AST
+      final List<String> calledProcedures = containsToken(tokens, Cypher25Lexer.CALL) ?
+          CypherFunctionFactory.collectCalledProcedures(rewritten) :
+          List.of();
+      return new ParsedTree(new ParsedQuery(rewritten, collectParameterNames(statementContext, query),
+          collectNamespacedFunctionCalls(statementContext), calledProcedures, holdsMoreLiteralsThanAShape(tokens)), statementContext);
 
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message

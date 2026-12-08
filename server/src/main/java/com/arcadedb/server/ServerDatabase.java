@@ -818,6 +818,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public void runFileRenames(final Runnable renames) {
+    current().runFileRenames(renames);
+  }
+
+  @Override
   public boolean createMissingTypeOnTheLeader(final String typeName, final Supplier<String> createStatement) {
     return current().createMissingTypeOnTheLeader(typeName, createStatement);
   }

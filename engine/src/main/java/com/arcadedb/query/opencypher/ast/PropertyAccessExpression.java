@@ -85,9 +85,10 @@ public class PropertyAccessExpression implements PropertyReadExpression {
       // Handle temporal value property access (e.g., date.year, time.hour). A name that is not one of the
       // fields of the temporal value is a type error, as in Neo4j (issue #13811).
       return ((CypherTemporalValue) variable).getTemporalPropertyOrThrow(propertyName);
-    } else if (TemporalUtil.isNativeTemporal(variable)) {
+    } else if (TemporalUtil.isTemporalValue(variable)) {
       // Native java.time / java.util.Date value (e.g. a temporal parameter or a stored
-      // ZonedDateTime/Date) → wrap into its Cypher temporal type for component access (date.year, ...).
+      // ZonedDateTime/Date, or a java.time Duration or Period, issue #13878) → wrap into its Cypher temporal type for component
+      // access (date.year, duration.hours, ...).
       final Object coerced = TemporalUtil.fromCoreJavaType(variable);
       if (coerced instanceof CypherTemporalValue temporal)
         return temporal.getTemporalPropertyOrThrow(propertyName);

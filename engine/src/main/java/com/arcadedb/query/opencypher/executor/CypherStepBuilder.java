@@ -294,6 +294,9 @@ final class CypherStepBuilder {
           currentStep = inRowOrder(currentStep, rowOrderWrite, context);
           rowOrderWrite = null;
         }
+        // A DELETE before it must have run for every row before this clause reads the graph again (issues #14502, #15226)
+        if (eagerness.needsBarrierForDeletedReads(entry, optimizerBoundVariables))
+          currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // The physical plan runs every MATCH ahead of the clauses below: only one that starts the statement binds a row each.
         // An identity check on purpose: the loop walks the statement's own list, not a copy
         final boolean startsStatement = entry == clausesInOrder.getFirst();
@@ -463,6 +466,10 @@ final class CypherStepBuilder {
         }
       }
     }
+
+    // A RETURN that reads the graph per row after a DELETE reads it once the DELETE has run for every row (issue #15226)
+    if (currentStep != null && eagerness.needsBarrierForDeletedReadsInReturn(statement, optimizerBoundVariables))
+      currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
 
     // Statement-level WHERE clause (not scoped to any MATCH clause)
     if (statement.getWhereClause() != null && currentStep != null) {
@@ -787,6 +794,10 @@ final class CypherStepBuilder {
         currentStep = inRowOrder(currentStep, rowOrderWrite, context);
         rowOrderWrite = null;
       }
+      // A DELETE before it must have run for every row before this clause reads the graph again: a MATCH (issue #14502), but also a
+      // CALL body, an EXISTS / COUNT / COLLECT subquery, a pattern predicate or comprehension, the lookup of a MERGE (issue #15226)
+      if (currentStep != null && eagerness.needsBarrierForDeletedReads(entry, boundVariables))
+        currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
       switch (entry.getType()) {
       case UNWIND:
         final UnwindClause unwindClause = entry.getTypedClause();
@@ -1147,6 +1158,9 @@ final class CypherStepBuilder {
           if (subqueryRunsPerRow)
             eagerness.observeSubqueryCreation(subqueryClause, boundVariables);
         }
+        // a read after a body that deletes runs once that body has run for every row (issue #15226)
+        if (EagerBarriers.subqueryBodyDeletes(subqueryBody))
+          eagerness.observeSubqueryDeletion();
         eagerness.observeClause(entry, false, boundVariables);
         // What the subquery returns joins the outer scope, exactly as a CALL's YIELD names do, so a following
         // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it.
@@ -1170,6 +1184,10 @@ final class CypherStepBuilder {
       semiJoinStep.setPrevious(semiJoinOuter);
       currentStep = semiJoinStep;
     }
+
+    // A RETURN that reads the graph per row after a DELETE reads it once the DELETE has run for every row (issue #15226)
+    if (currentStep != null && eagerness.needsBarrierForDeletedReadsInReturn(statement, boundVariables))
+      currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
 
     // Apply statement-level WHERE clause if present
     if (statement.getWhereClause() != null && currentStep != null) {
@@ -1692,15 +1710,17 @@ final class CypherStepBuilder {
               // (issue #13574)
               final WhereClause pathWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
                   statement.getWhereClause();
-              final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
-                  shortestPathPattern, FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable,
-                  legacyBoundVariables, matchVariables), context);
+              final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, legacyBoundVariables, matchVariables);
+              final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
+                  FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable, relationshipVariable, legacyBoundVariables, matchVariables), context);
               if (currentStep != null) {
                 shortestStep.setPrevious(currentStep);
               }
               currentStep = shortestStep;
               if (pathVariable != null)
                 matchVariables.add(pathVariable);
+              if (relationshipVariable != null)
+                matchVariables.add(relationshipVariable);
 
               if (isOptional && matchChainStart == null) {
                 matchChainStart = shortestStep;
@@ -1859,9 +1879,15 @@ final class CypherStepBuilder {
                   for (final String groupVariable : quantified.getGroupVariables())
                     if (!legacyBoundVariables.contains(groupVariable))
                       matchVariables.add(groupVariable);
+                  final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
+                      hopNeedsEdgeTrackingLegacy[i], matchSteps::nextAnonymousId);
+                  if (anonymousRelationships != null)
+                    for (final String hidden : anonymousRelationships)
+                      if (hidden != null)
+                        matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
                       quantified, targetNode, matchVariables, clauseRelVariables,
-                      context);
+                      anonymousRelationships, context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.
@@ -2088,7 +2114,10 @@ final class CypherStepBuilder {
       final DeleteStep deleteStep = new DeleteStep(statement.getDeleteClause(), context,
           EagerBarriers.matchClausesNeedEagerDelete(statement.getMatchClauses())
               || EagerBarriers.detachDeleteNeedsEagerRead(statement.getDeleteClause(), statement.getMatchClauses(), false)
-              || EagerBarriers.deleteNeedsEagerReRead(statement.getDeleteClause(), statement.getMatchClauses(), List.of(), rowSources));
+              || EagerBarriers.deleteNeedsEagerReRead(statement.getDeleteClause(), statement.getMatchClauses(), List.of(), rowSources)
+              // a MATCH that binds a node again for a row not read yet (issue #13673): with no clause order to tell whether a
+              // later clause reads the graph, the rows are read first rather than the nodes deleted once the input is used up
+              || EagerBarriers.nodesMayBeReadAgain(statement.getDeleteClause(), statement.getMatchClauses(), List.of(), rowSources));
       deleteStep.setPrevious(currentStep);
       currentStep = deleteStep;
       eagerness.observeWriteClause();

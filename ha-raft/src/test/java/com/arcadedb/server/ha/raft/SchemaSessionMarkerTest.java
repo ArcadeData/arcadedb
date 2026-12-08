@@ -35,6 +35,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -99,6 +100,28 @@ class SchemaSessionMarkerTest {
 
     assertThat(markedInside).as("the marker while the callback changes the copy").isTrue();
     assertThat(marker()).as("the marker after the entry is published").doesNotExist();
+    assertThat(stateMachine.quarantineCause(DB)).isNull();
+  }
+
+  /** A type rename moves its files before it opens the session that publishes them (issue #14585). */
+  @Test
+  void theMarkerStandsFromTheFirstFileATypeRenameMoves() {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    final AtomicReference<Boolean> markedBeforeTheSession = new AtomicReference<>();
+    final RaftReplicatedDatabase replicated = new RaftReplicatedDatabase(server, db,
+        leader(stateMachine, new FakeRaftTransactionBroker())) {
+      @Override
+      public <RET> RET recordFileChanges(final Callable<Object> callback) {
+        // The files have moved, the session that publishes the renames is not open yet
+        markedBeforeTheSession.compareAndSet(null, Files.exists(marker()));
+        return super.recordFileChanges(callback);
+      }
+    };
+
+    replicated.command("sql", "ALTER TYPE Doc NAME Renamed");
+
+    assertThat(markedBeforeTheSession.get()).as("the marker while only the copy knows the new names").isTrue();
+    assertThat(marker()).as("the marker after the renames are published").doesNotExist();
     assertThat(stateMachine.quarantineCause(DB)).isNull();
   }
 

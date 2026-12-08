@@ -35,6 +35,7 @@ import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.sql.math.SQLFunctionSum;
 
 import org.junit.jupiter.api.Test;
 
@@ -106,6 +107,23 @@ class BoltErrorClassificationTest {
     assertThat(BoltNetworkExecutor.classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR))
         .isEqualTo(BoltErrorCodes.TYPE_ERROR);
     assertThat(BoltNetworkExecutor.classifyExecutionError(new RuntimeException("wrapped", e), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.TYPE_ERROR);
+  }
+
+  /**
+   * sum(), stDev() and stDevP() over a non-numeric value: Neo4j answers TypeError, not ArgumentError (issue #13892). The
+   * exception is the one the engine's own refusal throws, so a change of its type is seen here.
+   */
+  @Test
+  void aNumericAggregateOverANonNumericValueClassifiesAsAClientTypeError() {
+    Throwable refusal = null;
+    try {
+      new SQLFunctionSum().execute(null, null, null, new Object[] { "a" }, null);
+    } catch (final RuntimeException e) {
+      refusal = e;
+    }
+    assertThat(refusal).isNotNull();
+    assertThat(BoltNetworkExecutor.classifyExecutionError(refusal, BoltErrorCodes.DATABASE_ERROR))
         .isEqualTo(BoltErrorCodes.TYPE_ERROR);
   }
 

@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
 import java.util.AbstractSet;
@@ -647,6 +648,14 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
+   * Records that a {@code CALL { ... }} body that deletes has been planned, for {@link #needsBarrierForDeletedReads}: the body runs
+   * once per row, so a read after it scans the entities the bodies of the rows not pulled yet had not deleted (issue #15226).
+   */
+  public void observeSubqueryDeletion() {
+    deletePending = true;
+  }
+
+  /**
    * True when a MATCH needs the barrier in FRONT of it: a DELETE stands before it, with no barrier since, and the MATCH starts a
    * read of its own. It opens its scan for the first row it receives and keeps that candidate list for every other row, so
    * streamed, it still reads the entities the rows not pulled yet had not deleted: {@code MATCH (a:A) DETACH DELETE a WITH a
@@ -658,14 +667,220 @@ public final class CypherEagernessAnalyzer {
   public boolean needsBarrierForDeletedReads(final MatchClause matchClause, final Set<String> boundVariables) {
     if (!deletePending || matchClause == null)
       return false;
-    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
-      if (pathPattern.getRelationshipCount() > 0)
-        return true;
-      for (final NodePattern node : pathPattern.getNodes())
-        if (!isBound(node.getVariable(), boundVariables))
-          return true;
+    final DeletedReadDetector detector = new DeletedReadDetector(boundVariables, List.of(), new boolean[1]);
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      CypherExpressionWalker.walk(pathPattern, detector);
+    if (matchClause.hasWhereClause() && matchClause.getWhereClause().getConditionExpression() != null)
+      CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), detector);
+    return detector.found[0];
+  }
+
+  /**
+   * True when a clause of any kind needs the barrier in FRONT of it because it reads the graph once per row while a DELETE before it,
+   * with no barrier since, has not run for every row yet. A MATCH is not the only clause that does ({@link
+   * #needsBarrierForDeletedReads(MatchClause, Set)}): so do the MATCH clauses of a {@code CALL { ... }} body, the {@code EXISTS} /
+   * {@code COUNT} / {@code COLLECT} subqueries, the pattern predicates and comprehensions of any expression, and the lookup of a
+   * MERGE. Cypher runs the DELETE for every row before any of them starts, Neo4j plants its {@code Eager} there; streamed in pull
+   * batches, {@code MATCH (a:A) DETACH DELETE a WITH a RETURN sum(COUNT { MATCH (b:A) })} answered 5000 over 250 nodes where Neo4j
+   * answers 0 (issue #15226).
+   * <p>
+   * The patterns a CREATE writes are not reads. A pattern that names nothing but nodes already bound, with no relationship, reads
+   * no more than the rows carry and needs no barrier: {@code MATCH (n) DETACH DELETE n RETURN count(*)} keeps streaming. A
+   * {@code CALL} body sees only the names it imports, so the outer bindings it does not import are not bound in it.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForDeletedReads(final ClauseEntry entry, final Set<String> boundVariables) {
+    if (!deletePending || entry == null)
+      return false;
+    final DeletedReadDetector detector = new DeletedReadDetector(boundVariables, createdPatterns(entry), new boolean[1]);
+    if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+      final WithClause withClause = entry.getTypedClause();
+      for (final ReturnClause.ReturnItem item : withClause.getItems())
+        CypherExpressionWalker.walk(item.getExpression(), detector);
+      // the WHERE, ORDER BY, SKIP and LIMIT of an aggregating WITH run once the aggregation has read every row: only its items are
+      // evaluated per row, the arguments of its aggregations included. Those of any other WITH see the names bound before it as
+      // well as the ones it projects, the scope WithStep evaluates them against
+      if (!withClause.hasAggregations()) {
+        final Set<String> visible = new HashSet<>(detector.boundVariables);
+        visible.addAll(detector.boundPast(entry));
+        final DeletedReadDetector projected = new DeletedReadDetector(visible, List.of(), detector.found);
+        if (withClause.getWhereClause() != null)
+          CypherExpressionWalker.walk(withClause.getWhereClause().getConditionExpression(), projected);
+        final OrderByClause orderBy = withClause.getOrderByClause();
+        if (orderBy != null && orderBy.getItems() != null)
+          for (final OrderByClause.OrderByItem item : orderBy.getItems())
+            CypherExpressionWalker.walk(item.getExpressionAST(), projected);
+        // SKIP and LIMIT are evaluated against an empty row, once the WITH has pulled its input
+        final DeletedReadDetector unbound = new DeletedReadDetector(Set.of(), List.of(), detector.found);
+        CypherExpressionWalker.walk(withClause.getSkip(), unbound);
+        CypherExpressionWalker.walk(withClause.getLimit(), unbound);
+      }
+      return detector.found[0];
     }
-    return false;
+    CypherExpressionWalker.walk(entry, detector);
+    return detector.found[0];
+  }
+
+  /**
+   * {@link #needsBarrierForDeletedReads(ClauseEntry, Set)} for what a statement evaluates per row after its last clause: the items
+   * of its RETURN, its statement-level WHERE and its ORDER BY. A top-k sort (an ORDER BY with a LIMIT) evaluates its key as each
+   * row arrives, while the DELETE of the rows not pulled yet is still to come.
+   *
+   * @param boundVariables the names bound when the RETURN runs
+   */
+  public boolean needsBarrierForDeletedReadsInReturn(final CypherStatement statement, final Set<String> boundVariables) {
+    if (!deletePending || statement == null)
+      return false;
+    final DeletedReadDetector detector = new DeletedReadDetector(boundVariables, List.of(), new boolean[1]);
+    final ReturnClause returnClause = statement.getReturnClause();
+    if (returnClause != null)
+      for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
+        CypherExpressionWalker.walk(item.getExpression(), detector);
+    final WhereClause where = statement.getWhereClause();
+    if (where != null && where.getConditionExpression() != null)
+      CypherExpressionWalker.walk(where.getConditionExpression(), detector);
+    // the ORDER BY of an aggregating RETURN sorts the groups, once the aggregation has read every row
+    final OrderByClause orderBy = statement.getOrderByClause();
+    if (orderBy != null && orderBy.getItems() != null && (returnClause == null || !returnClause.hasAggregations()))
+      for (final OrderByClause.OrderByItem item : orderBy.getItems())
+        CypherExpressionWalker.walk(item.getExpressionAST(), detector);
+    return detector.found[0];
+  }
+
+  /** The patterns a CREATE clause writes: what it creates is not read. */
+  private static List<PathPattern> createdPatterns(final ClauseEntry entry) {
+    if (entry.getType() != ClauseEntry.ClauseType.CREATE)
+      return List.of();
+    final List<PathPattern> created = ((CreateClause) entry.getClause()).getPathPatterns();
+    return created != null ? created : List.of();
+  }
+
+  /**
+   * Finds a pattern that reads more of the graph than the bound nodes its row carries: one with a relationship, or with a node no
+   * bound name refers to. Entering a clause of a nested statement re-binds it to the patterns that clause creates and to the names
+   * bound past it (the projection of a {@code WITH}, the variable of an {@code UNWIND}), and entering a {@code CALL} body to the
+   * names the body imports. The one-element array is shared by every detector of one walk.
+   */
+  private static final class DeletedReadDetector implements CypherExpressionWalker.Visitor {
+    private final Set<String>       boundVariables;
+    private final List<PathPattern> createdPatterns;
+    private final boolean[]         found;
+    /**
+     * The outer names a {@code CALL} body with no scope clause can import through the {@code WITH} that opens it, until the walk
+     * enters the body (each branch of a {@code UNION} body on its own); null everywhere else.
+     */
+    private final Set<String>       importable;
+
+    private DeletedReadDetector(final Set<String> boundVariables, final List<PathPattern> createdPatterns, final boolean[] found) {
+      this(boundVariables, createdPatterns, found, null);
+    }
+
+    private DeletedReadDetector(final Set<String> boundVariables, final List<PathPattern> createdPatterns, final boolean[] found,
+        final Set<String> importable) {
+      this.boundVariables = boundVariables != null ? boundVariables : Set.of();
+      this.createdPatterns = createdPatterns;
+      this.found = found;
+      this.importable = importable;
+    }
+
+    @Override
+    public void visit(final Expression expression) {
+      // only the patterns matter
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      if (found[0])
+        return;
+      // by identity: the walker hands over the CREATE clause's own pattern instances
+      for (final PathPattern created : createdPatterns)
+        if (created == pattern)
+          return;
+      if (pattern.getRelationshipCount() > 0) {
+        found[0] = true;
+        return;
+      }
+      for (final NodePattern node : pattern.getNodes())
+        if (!isBound(node.getVariable(), boundVariables)) {
+          found[0] = true;
+          return;
+        }
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.WITH && !found[0]) {
+        // WithStep evaluates SKIP and LIMIT against an empty row, so they are weighed with no name bound here; the walk that
+        // follows weighs them again against the projection, which can only find a subset of what this one finds
+        final WithClause withClause = entry.getTypedClause();
+        final DeletedReadDetector unbound = new DeletedReadDetector(Set.of(), List.of(), found);
+        CypherExpressionWalker.walk(withClause.getSkip(), unbound);
+        CypherExpressionWalker.walk(withClause.getLimit(), unbound);
+      }
+      final List<PathPattern> created = createdPatterns(entry);
+      final Set<String> bound = boundPast(entry);
+      return created.isEmpty() && createdPatterns.isEmpty() && bound == boundVariables ?
+          this :
+          new DeletedReadDetector(bound, created, found);
+    }
+
+    /**
+     * The names bound once {@code entry} has run: a {@code WITH} keeps only what it projects ({@code WITH *} what was bound as well),
+     * an {@code UNWIND} adds its variable. Every other clause keeps the names as they are: what a MATCH binds is a read of its own,
+     * found when its pattern is visited, and what a CREATE binds is only left unbound, which can cost a barrier but never misses one.
+     */
+    private Set<String> boundPast(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+        final WithClause withClause = entry.getTypedClause();
+        final Set<String> projected = new HashSet<>();
+        for (final ReturnClause.ReturnItem item : withClause.getItems()) {
+          if (item.isStar())
+            projected.addAll(boundVariables);
+          else
+            projected.add(item.getOutputName());
+        }
+        return projected;
+      }
+      if (entry.getType() == ClauseEntry.ClauseType.UNWIND) {
+        final String variable = ((UnwindClause) entry.getTypedClause()).getVariable();
+        if (variable == null || boundVariables.contains(variable))
+          return boundVariables;
+        final Set<String> unwound = new HashSet<>(boundVariables);
+        unwound.add(variable);
+        return unwound;
+      }
+      return boundVariables;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      if (importable == null || statement instanceof UnionStatement)
+        return this;
+      // a CALL body with no scope clause sees what the importing WITH that opens it imports, as SubqueryStep does
+      final Set<String> imports = SubqueryStep.collectImportingWithVariables(statement);
+      if (imports == null)
+        return new DeletedReadDetector(importable, List.of(), found);
+      final Set<String> imported = new HashSet<>();
+      for (final String name : imports)
+        if (importable.contains(name))
+          imported.add(name);
+      return new DeletedReadDetector(imported, List.of(), found);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forCallSubquery(final SubqueryClause clause) {
+      final List<String> scope = clause.getScopeVariables();
+      if (scope == null)
+        return new DeletedReadDetector(Set.of(), List.of(), found, boundVariables);
+      if (scope.size() == 1 && "*".equals(scope.getFirst()))
+        return new DeletedReadDetector(boundVariables, List.of(), found);
+      final Set<String> imported = new HashSet<>();
+      for (final String name : scope)
+        if (boundVariables.contains(name))
+          imported.add(name);
+      return new DeletedReadDetector(imported, List.of(), found);
+    }
   }
 
   /**
@@ -949,9 +1164,13 @@ public final class CypherEagernessAnalyzer {
     return variable != null && boundVariables != null && boundVariables.contains(variable);
   }
 
-  /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */
+  /**
+   * A FOREACH whose body, at any nesting depth, writes, creates or deletes what a MERGE before it matches on. Each clause of the
+   * body is weighed as the same clause of the outer statement would be: its own check answers whether the MERGE reads what it
+   * touches, so a MERGE that reads no key nor label (an unlabelled node) is still weighed against what a body creates.
+   */
   public boolean needsBarrierAfterMerge(final ForeachClause foreachClause) {
-    if (foreachClause == null || !mergeReadsAnything())
+    if (foreachClause == null || !mergePending)
       return false;
     for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
       final boolean conflicts = switch (innerClause.getType()) {
@@ -959,6 +1178,8 @@ public final class CypherEagernessAnalyzer {
         case REMOVE -> needsBarrierAfterMerge((RemoveClause) innerClause.getClause());
         case MERGE -> needsBarrierAfterMerge((MergeClause) innerClause.getClause());
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) innerClause.getClause());
+        // what the body of a row creates is matched by the MERGE of a later one (issue #14473)
+        case CREATE -> needsBarrierAfterMerge((CreateClause) innerClause.getClause(), null);
         // the DELETE of a row removes what the MERGE of a later one looks up (issue #14502)
         case DELETE -> needsBarrierAfterMerge((DeleteClause) innerClause.getClause());
         default -> false;
@@ -1654,6 +1875,10 @@ public final class CypherEagernessAnalyzer {
 
     if (reads.anyRead)
       return true;
+    // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+    // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them, whatever
+    // the write (issues #14476, #15218)
+    reads.rowUniqueVariables.clear();
     return switch (write.getType()) {
       case SET -> reads.setIsRead(write.getTypedClause());
       case REMOVE -> {
@@ -1673,9 +1898,6 @@ public final class CypherEagernessAnalyzer {
         final ForeachClause foreachClause = write.getTypedClause();
         if (!bodyOnlySetsAndRemoves(foreachClause))
           yield true;
-        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
-        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
-        reads.rowUniqueVariables.clear();
         yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
       }
       default -> true;
