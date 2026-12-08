@@ -226,6 +226,18 @@ public final class RIDFilter {
     return listed != null && listed.exact();
   }
 
+  /**
+   * {@link #accepts}, and for a RID of a bucket no listing decides, the predicate tested on its record, which is
+   * loaded for it.
+   */
+  public boolean acceptsLoading(final RID rid) {
+    if (!accepts(rid))
+      return false;
+    if (predicate == null || decidesBucket(rid.getBucketId()))
+      return true;
+    return predicate.contains(rid);
+  }
+
   /** Whether the filter has a predicate on the records, which a RID alone may not decide (see {@link #decidesBucket}). */
   public boolean hasRecordPredicate() {
     return predicate != null;

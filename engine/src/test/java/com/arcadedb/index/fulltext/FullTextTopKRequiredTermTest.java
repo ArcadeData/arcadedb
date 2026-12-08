@@ -21,11 +21,15 @@ package com.arcadedb.index.fulltext;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DefaultDataEncryption;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.function.sql.vector.RecordPredicateRidSet;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.RIDFilter;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
@@ -34,10 +38,13 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.function.Predicate;
 import javax.crypto.KeyGenerator;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -431,6 +438,40 @@ class FullTextTopKRequiredTermTest extends TestHelper {
         WorkGuard.forCommandDeadline(null), null, null, unboundedLookups);
     assertThat(all).hasSize(matches).isEqualTo(general(index, q.toString(), -1, null));
     assertThat(unboundedLookups[0]).as("documents looked up token by token without a limit").isZero();
+  }
+
+  // Regression: #15355
+  @Test
+  void aPredicateOnTheRecordsKeepsTheTopKPath() {
+    disableBackgroundCompaction();
+    createCorpus("Doc", 4, 4_000, 31);
+    final TypeIndex index = FullTextSearch.resolveFullTextIndex(database, "Doc[body]");
+    final StringBuilder q = new StringBuilder();
+    for (int i = 0; i < 30; i++)
+      q.append(WORDS[i]).append(' ');
+    final Map<RID, Float> unfiltered = general(index, q.toString(), -1, null);
+
+    // predicates no index lists: one that keeps half the matches, one that rejects the best of them, one that rejects all
+    final List<RID> bestFirst = rankedDisjunction(unfiltered, unfiltered.size());
+    final Set<RID> best = new HashSet<>(bestFirst.subList(0, unfiltered.size() / 2));
+    final List<Predicate<Document>> predicates = List.of(record -> record.getIdentity().getPosition() % 2 == 0,
+        record -> !best.contains(record.getIdentity()), record -> false);
+    for (final Predicate<Document> predicate : predicates) {
+      final Map<RID, Float> expected = new HashMap<>();
+      for (final Map.Entry<RID, Float> match : unfiltered.entrySet())
+        if (predicate.test(database.lookupByRID(match.getKey(), true).asDocument()))
+          expected.put(match.getKey(), match.getValue());
+
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      final RIDFilter filter = RIDFilter.resolve(List.of(), RecordPredicateRidSet.matching(predicate, context), context);
+      final Map<RID, Float> top = FullTextTopKSearch.search(FullTextSearch.getBucketIndexes(index), q.toString(), 10,
+          WorkGuard.forCommandDeadline(null), null, filter);
+
+      // the best matches the predicate accepts, with the scores of the unfiltered search
+      assertThat(top).as("a predicate on the records is answered by the top-k path").isNotNull();
+      assertThat(rankedEntries(top, 10)).isEqualTo(rankedEntries(expected, 10));
+    }
   }
 
   // Regression: #12458
