@@ -1459,7 +1459,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // that refuses one of them refuse the whole edge, and nothing is left wired in an externally managed transaction (issue #10085)
         // (an embedded property is created on its owner, which is why the values cannot be converted before the edge exists)
         final Consumer<MutableEdge> setProperties = edge -> props.forEach((k, val) -> {
-          if (!"out".equals(k) && !"in".equals(k))
+          if (!isEdgeEndpointColumn(k))
             edge.set(k, toJavaForProperty(db, edge, dt, k, val));
         });
         final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inV, setProperties);
@@ -5406,7 +5406,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         continue;
       if (mergeAll && ctx.keyColsSet.contains(col))
         continue;
-      if (isEdge && ("out".equals(col) || "in".equals(col)))
+      if (isEdge && isEdgeEndpointColumn(col))
         continue;
       final Object value = recordValue(r, col);
       if (value == null)
@@ -5805,22 +5805,33 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private Object[] edgeProperties(final GrpcRecord r) {
     final Map<String, GrpcValue> properties = r.getPropertiesMap();
-    // Filled by index, once per edge row of a bulk insert: trimmed only when a system field was skipped
-    final Object[] pairs = new Object[properties.size() * 2];
+    // Filled by index, once per edge row of a bulk insert. Sized without the two endpoint columns, which every row that reaches here
+    // carries (a row with no endpoints is refused before), so the array is trimmed only when a system field was skipped as well
+    final int endpointColumns = (properties.containsKey("out") ? 1 : 0) + (properties.containsKey("in") ? 1 : 0);
+    final Object[] pairs = new Object[(properties.size() - endpointColumns) * 2];
     int used = 0;
     for (final Map.Entry<String, GrpcValue> entry : properties.entrySet()) {
       // Skip the record's metadata (@rid, @type, @cat, @in, @out...), which a row read from the database carries (any other
       // @-prefixed name is an ordinary property, MutableDocument.isReservedName) and the out / in columns that name the endpoints
-      if (MutableDocument.isReservedName(entry.getKey()) || "out".equals(entry.getKey()) || "in".equals(entry.getKey()))
+      final String name = entry.getKey();
+      if (MutableDocument.isReservedName(name) || isEdgeEndpointColumn(name))
         continue;
       final Object javaVal = fromGrpcValue(entry.getValue());
       if (LogManager.instance().isLoggable(this, Level.FINE))
-        LogManager.instance().log(this, Level.FINE, "APPLY-EDGE %s <= %s -> %s", entry.getKey(), summarizeGrpc(entry.getValue()),
+        LogManager.instance().log(this, Level.FINE, "APPLY-EDGE %s <= %s -> %s", name, summarizeGrpc(entry.getValue()),
             summarizeJava(javaVal));
-      pairs[used++] = entry.getKey();
+      pairs[used++] = name;
       pairs[used++] = javaVal;
     }
     return used == pairs.length ? pairs : Arrays.copyOf(pairs, used);
+  }
+
+  /**
+   * Whether {@code name} is one of the two columns that name an edge row's endpoints. They are read to wire the edge and are never
+   * its properties: every path that writes an edge's properties asks here, so none of them can store the endpoints a second time.
+   */
+  private static boolean isEdgeEndpointColumn(final String name) {
+    return "out".equals(name) || "in".equals(name);
   }
 
   private Object fromGrpcValue(GrpcValue v) {

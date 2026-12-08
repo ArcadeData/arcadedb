@@ -28,12 +28,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 
 /**
  * An edge row of {@code BulkInsert} / {@code InsertStream} names its endpoints in the {@code out} and {@code in} columns. They
@@ -63,9 +61,18 @@ class GrpcEdgeInsertEndpointPropertiesTest extends BaseGraphServerTest {
   }
 
   private void exec(final String sql) {
-    @SuppressWarnings("unchecked")
-    final StreamObserver<ExecuteCommandResponse> resp = mock(StreamObserver.class);
+    final CollectingObserver<ExecuteCommandResponse> resp = new CollectingObserver<>();
     service.executeCommand(ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).setCommand(sql).build(), resp);
+    resp.single();
+  }
+
+  /** The one summary a {@code BulkInsert} of {@code row} into {@code edgeType} answers with. */
+  private InsertSummary bulkInsert(final String edgeType, final GrpcRecord.Builder row) {
+    final CollectingObserver<InsertSummary> resp = new CollectingObserver<>();
+    service.bulkInsert(BulkInsertRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
+        .setOptions(InsertOptions.newBuilder().setTargetClass(edgeType).setDatabase(getDatabaseName()).setCredentials(credentials()))
+        .addRows(row).build(), resp);
+    return resp.single();
   }
 
   private String vertex(final String name) {
@@ -83,16 +90,10 @@ class GrpcEdgeInsertEndpointPropertiesTest extends BaseGraphServerTest {
     final String from = vertex("a");
     final String to = vertex("b");
 
-    @SuppressWarnings("unchecked")
-    final StreamObserver<InsertSummary> resp = mock(StreamObserver.class);
-    service.bulkInsert(BulkInsertRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
-        .setOptions(InsertOptions.newBuilder().setTargetClass("EdgeEndpointE").setDatabase(getDatabaseName()).setCredentials(credentials()))
-        .addRows(GrpcRecord.newBuilder().putProperties("out", text(from)).putProperties("in", text(to)).putProperties("w", text("5"))).build(), resp);
-
-    verify(resp, never()).onError(any());
-    final org.mockito.ArgumentCaptor<InsertSummary> summary = org.mockito.ArgumentCaptor.forClass(InsertSummary.class);
-    verify(resp).onNext(summary.capture());
-    assertThat(summary.getValue().getInserted()).isEqualTo(1);
+    final InsertSummary summary = bulkInsert("EdgeEndpointE",
+        GrpcRecord.newBuilder().putProperties("out", text(from)).putProperties("in", text(to)).putProperties("w", text("5")));
+    assertThat(summary.getFailed()).as("%s", summary.getErrorsList()).isZero();
+    assertThat(summary.getInserted()).isEqualTo(1);
 
     try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "SELECT FROM EdgeEndpointE")) {
       final Result row = rs.next();
@@ -108,16 +109,38 @@ class GrpcEdgeInsertEndpointPropertiesTest extends BaseGraphServerTest {
     final String from = vertex("a");
     final String to = vertex("b");
 
-    @SuppressWarnings("unchecked")
-    final StreamObserver<InsertSummary> resp = mock(StreamObserver.class);
-    service.bulkInsert(BulkInsertRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
-        .setOptions(InsertOptions.newBuilder().setTargetClass("EdgeEndpointLight").setDatabase(getDatabaseName()).setCredentials(credentials()))
-        .addRows(GrpcRecord.newBuilder().putProperties("out", text(from)).putProperties("in", text(to))).build(), resp);
+    final InsertSummary summary = bulkInsert("EdgeEndpointLight",
+        GrpcRecord.newBuilder().putProperties("out", text(from)).putProperties("in", text(to)));
+    assertThat(summary.getFailed()).as("%s", summary.getErrorsList()).isZero();
+    assertThat(summary.getInserted()).isEqualTo(1);
+  }
 
-    verify(resp, never()).onError(any());
-    final org.mockito.ArgumentCaptor<InsertSummary> summary = org.mockito.ArgumentCaptor.forClass(InsertSummary.class);
-    verify(resp).onNext(summary.capture());
-    assertThat(summary.getValue().getFailed()).as("%s", summary.getValue().getErrorsList()).isZero();
-    assertThat(summary.getValue().getInserted()).isEqualTo(1);
+  /** Records what a unary call answered: these handlers answer on the calling thread, before they return. */
+  private static final class CollectingObserver<T> implements StreamObserver<T> {
+    private final List<T> values = new ArrayList<>(1);
+    private Throwable     error;
+    private boolean       completed;
+
+    @Override
+    public void onNext(final T value) {
+      values.add(value);
+    }
+
+    @Override
+    public void onError(final Throwable t) {
+      error = t;
+    }
+
+    @Override
+    public void onCompleted() {
+      completed = true;
+    }
+
+    T single() {
+      assertThat(error).isNull();
+      assertThat(completed).isTrue();
+      assertThat(values).hasSize(1);
+      return values.getFirst();
+    }
   }
 }
