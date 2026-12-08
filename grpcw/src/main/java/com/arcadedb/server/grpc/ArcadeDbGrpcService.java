@@ -1486,10 +1486,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (!v.saveReportingVeto())
           throw vetoed(cls);
 
+        // read before the transaction ends: a rolled back record has no identity left
+        final String rid = v.getIdentity().toString();
         if (beganHere)
-          db.commit();
+          endOwnTransaction(db, req);
 
-        return CreateRecordResponse.newBuilder().setRid(v.getIdentity().toString()).build();
+        return CreateRecordResponse.newBuilder().setRid(rid).build();
       }
 
       // --- Edge ---
@@ -1527,10 +1529,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (e == null)
           throw vetoed(cls, outStr, inStr);
 
+        // read before the transaction ends: a rolled back record has no identity left
+        final String rid = e.getIdentity().toString();
         if (beganHere)
-          db.commit();
+          endOwnTransaction(db, req);
 
-        return CreateRecordResponse.newBuilder().setRid(e.getIdentity().toString()).build();
+        return CreateRecordResponse.newBuilder().setRid(rid).build();
       }
 
       // --- Document ---
@@ -1539,16 +1543,30 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       if (!d.saveReportingVeto())
         throw vetoed(cls);
 
+      // read before the transaction ends: a rolled back record has no identity left
+      final String rid = d.getIdentity().toString();
       if (beganHere)
-        db.commit();
+        endOwnTransaction(db, req);
 
-      return CreateRecordResponse.newBuilder().setRid(d.getIdentity().toString()).build();
+      return CreateRecordResponse.newBuilder().setRid(rid).build();
     } catch (Exception e) {
       if (beganHere) {
         try { db.rollback(); } catch (Exception ignore) { }
       }
       throw e;
     }
+  }
+
+  /**
+   * Ends the transaction a CreateRecord began for itself: rolled back when the request's TransactionContext says so, committed
+   * otherwise, as UpdateRecord and DeleteRecord end theirs. The flag was ignored here, so a create that asked to be rolled back
+   * was committed.
+   */
+  private static void endOwnTransaction(final Database db, final CreateRecordRequest req) {
+    if (req.hasTransaction() && req.getTransaction().getRollback())
+      db.rollback();
+    else
+      db.commit();
   }
 
   /**
