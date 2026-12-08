@@ -69,8 +69,9 @@ final class SchemaSessionMarker {
 
   /** A rename is about to move its first file. */
   synchronized void fileRenamesStarted() {
-    renames++;
+    // Counted once written: a write that threw would leave the count up, as its caller never ends a rename it could not start
     write();
+    renames++;
   }
 
   /** The rename ended, published or undone. The marker goes on the terms of {@link #sessionEnded}. */
