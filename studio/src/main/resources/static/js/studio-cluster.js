@@ -432,7 +432,7 @@ function renderBootstrapBaselines(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(db.name)
       + ' <span class="badge bg-info" style="font-size:0.6rem;">lastTxId=' + db.bootstrapLastTxId + '</span>'
       + ' <span style="color:var(--text-secondary); font-size:0.75rem; font-family:monospace;">'
@@ -466,7 +466,7 @@ function renderResyncRecovery(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(name) + '</div>'
       + '<div><button class="btn btn-sm btn-outline-danger" style="font-size:0.7rem; padding:1px 8px;" '
       + studioAction("resyncDatabase", [name]) + ' title="Drop this node\'s copy and re-acquire it from the leader">'
@@ -598,7 +598,7 @@ function renderVerifyConsistency(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(name) + '</div>'
       + '<div><button class="btn btn-sm btn-outline-secondary" style="font-size:0.7rem; padding:1px 8px;" '
       + studioAction("verifyDatabase", [name]) + ' title="Compare this database\'s checksums across all nodes">'
@@ -694,7 +694,7 @@ function renderPresenceMatrix(data) {
   for (var d = 0; d < dbs.length; d++) {
     var db = dbs[d];
     var present = db.present || [];
-    html += '<tr><td><i class="fa fa-database" style="color:var(--color-brand); margin-right:6px;"></i>'
+    html += '<tr><td><i class="fa fa-database" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(db.name) + '</td>';
     for (var c = 0; c < nodes.length; c++) {
       var has = present.indexOf(nodes[c]) >= 0;
@@ -857,7 +857,7 @@ function renderPeerManagement(data) {
     container.append(
       '<div class="d-flex align-items-center justify-content-between py-1 px-2 mb-1" '
       + 'style="font-size:0.82rem; background:var(--bg-main); border-radius:6px; border:1px solid var(--border-light);">'
-      + '<div><i class="fa fa-server" style="color:var(--color-brand); margin-right:6px;"></i>'
+      + '<div><i class="fa fa-server" style="color:var(--color-brand-text); margin-right:6px;"></i>'
       + escapeHtml(peer.id) + ' <span style="color:var(--text-secondary); font-size:0.75rem;">(' + escapeHtml(peer.address || "") + ')</span>'
       + localTag + ' ' + roleBadge + statusBadge + '</div>'
       + '<div>' + removeBtn + '</div>'

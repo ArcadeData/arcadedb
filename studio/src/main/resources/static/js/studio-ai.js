@@ -818,7 +818,7 @@ function aiRenderMessages() {
     // Show welcome message
     container.append(
       '<div id="aiWelcome" class="text-center" style="margin-top: 80px;">' +
-      '<i class="fa fa-robot" style="font-size: 2.5rem; color: var(--color-brand); opacity: 0.6;"></i>' +
+      '<i class="fa fa-robot" style="font-size: 2.5rem; color: var(--color-brand-text); opacity: 0.6;"></i>' +
       '<h5 style="color: var(--text-primary); margin-top: 12px;">How can I help you?</h5>' +
       '<p style="color: var(--text-muted); font-size: 0.9rem;">Ask me about your database schema, query optimization, data modeling, or synthetic data generation.</p></div>'
     );
