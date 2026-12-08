@@ -20,8 +20,6 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
-import com.arcadedb.graph.Edge;
-import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -164,14 +162,8 @@ public final class RowAliases {
 
   private static Object liveContainer(final Object value, final UnaryOperator<Document> replacement,
       final IdentityHashMap<Object, Object> memo) {
-    if (value instanceof TraversalPath path) {
-      TraversalPath live = path;
-      for (final Vertex vertex : path.getVertices())
-        live = withReplacement(live, vertex, replacement);
-      for (final Edge edge : path.getEdges())
-        live = withReplacement(live, edge, replacement);
-      return live;
-    }
+    if (value instanceof TraversalPath path)
+      return path.withRecords(replacement);
 
     // A lazy range holds numbers only: walking it would cost its whole length for nothing
     if (value instanceof List<?> list && !(value instanceof LongRangeList)) {
@@ -201,11 +193,5 @@ public final class RowAliases {
     }
 
     return value;
-  }
-
-  private static TraversalPath withReplacement(final TraversalPath path, final Document member,
-      final UnaryOperator<Document> replacement) {
-    final Document live = replacement.apply(member);
-    return live != member ? path.withRecord(member.getIdentity(), live) : path; // NOPMD: same RID, so by identity
   }
 }
