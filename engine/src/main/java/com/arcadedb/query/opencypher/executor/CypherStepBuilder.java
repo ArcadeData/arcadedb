@@ -1879,9 +1879,15 @@ final class CypherStepBuilder {
                   for (final String groupVariable : quantified.getGroupVariables())
                     if (!legacyBoundVariables.contains(groupVariable))
                       matchVariables.add(groupVariable);
+                  final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
+                      hopNeedsEdgeTrackingLegacy[i], matchSteps::nextAnonymousId);
+                  if (anonymousRelationships != null)
+                    for (final String hidden : anonymousRelationships)
+                      if (hidden != null)
+                        matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
                       quantified, targetNode, matchVariables, clauseRelVariables,
-                      context);
+                      anonymousRelationships, context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.

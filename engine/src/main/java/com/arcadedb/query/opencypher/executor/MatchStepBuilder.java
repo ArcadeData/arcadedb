@@ -596,9 +596,16 @@ final class MatchStepBuilder {
             for (final String groupVariable : quantified.getGroupVariables())
               if (!boundVariables.contains(groupVariable))
                 matchVariables.add(groupVariable);
+            // the edges of an anonymous inner relationship go on the row when another hop could walk them again (issue #14097)
+            final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
+                hopNeedsEdgeTracking[i], this::nextAnonymousId);
+            if (anonymousRelationships != null)
+              for (final String hidden : anonymousRelationships)
+                if (hidden != null)
+                  matchVariables.add(hidden);
             nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
                 quantified, effectiveTargetNode, matchVariables,
-                clauseRelVariables, context);
+                clauseRelVariables, anonymousRelationships, context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
             // factor, while BFS's frontier queue must hold an entire level's children before it
