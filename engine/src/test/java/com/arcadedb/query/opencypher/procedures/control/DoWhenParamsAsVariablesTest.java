@@ -149,6 +149,20 @@ class DoWhenParamsAsVariablesTest {
     assertThat(all("CALL apoc.do.when(true, 'MATCH (p:Union) RETURN a AS s', '', {a: 1}) YIELD value RETURN value.s AS v")).isEmpty();
   }
 
+  /** A conditional query is a statement as a whole: the keys are bound inside each of its bodies, not in front of it. */
+  @Test
+  void theKeysAreVariablesInEveryBodyOfAConditionalQuery() {
+    assertThat(all("CALL apoc.do.when(true, 'WHEN true THEN RETURN a AS s ELSE RETURN 0 AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .containsExactly(1L);
+    assertThat(all("CALL apoc.do.when(true, 'WHEN false THEN RETURN 0 AS s ELSE RETURN a AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .containsExactly(1L);
+    assertThat(all("CALL apoc.do.when(true, 'WHEN $a > 1 THEN RETURN 0 AS s WHEN $a = 1 THEN RETURN a AS s', '', {a: 1}) YIELD value "
+        + "RETURN value.s AS v")).containsExactly(1L);
+    // A CASE is no conditional query
+    assertThat(all("CALL apoc.do.when(true, 'RETURN CASE WHEN a = 1 THEN a ELSE 0 END AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .containsExactly(1L);
+  }
+
   @Test
   void aBranchBehindProfileReadsTheKeysToo() {
     database.transaction(() -> {

@@ -40,6 +40,7 @@ import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.tree.ParseTree;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -331,7 +332,7 @@ public class DoWhen implements CypherProcedure {
    * The branch with every key of {@code params} bound as a variable in front of it, {@code WITH $k AS k, ... <branch>}, which is
    * how APOC runs it, or {@code null} when the refusal is not about a variable that is a key of {@code params}. An
    * {@code EXPLAIN} or {@code PROFILE} the branch begins with stays in front of the {@code WITH}, and every arm of a
-   * {@code UNION} gets the {@code WITH}, each arm having a scope of its own.
+   * {@code UNION}, or every body of a conditional query, gets the {@code WITH}, each having a scope of its own.
    * <p>
    * Only a branch that is refused as written for such a variable is rewritten: a branch that parses as written keeps running as
    * written, so a name it declares itself that is also a key ({@code MATCH (n) WHERE n.age > $n}) is not bound over.
@@ -371,7 +372,7 @@ public class DoWhen implements CypherProcedure {
       statement = OpenCypherQueryEngine.wrappedByPlanKeyword(statement);
     }
 
-    final int[] arms = unionArms(statement);
+    final int[] arms = scopeStarts(statement);
     if (arms == null)
       return bound.append(with).append(statement).toString();
     int copied = 0;
@@ -383,39 +384,49 @@ public class DoWhen implements CypherProcedure {
   }
 
   /**
-   * Where each arm of the {@code UNION} of the statement begins in its text, or {@code null} for a statement that is not one. Read
-   * off the parse tree and not searched in the text: a {@code UNION} inside a subquery, a text or a comment, and a property, a
-   * label or a variable of that name, separate no arms of the statement. The statement is one the engine has parsed already,
+   * Where each query with a scope of its own begins in the text of the statement: the arms of a {@code UNION}, or the bodies of
+   * a conditional query ({@code WHEN ... THEN ... ELSE ...}). {@code null} for a statement that is neither. Read off the parse
+   * tree and not searched in the text: a {@code UNION} or a {@code WHEN} inside a subquery, an expression, a text or a comment,
+   * and a property, a label or a variable of that name, separate nothing. The statement is one the engine has parsed already,
    * and refused only for what it means.
    */
-  private static int[] unionArms(final String statement) {
-    if (!containsIgnoreCase(statement, "UNION"))
+  private static int[] scopeStarts(final String statement) {
+    if (!containsIgnoreCase(statement, "UNION") && !containsIgnoreCase(statement, "WHEN"))
       return null;
     final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(statement));
     lexer.removeErrorListeners();
     final Cypher25Parser parser = new Cypher25Parser(new CommonTokenStream(lexer));
     parser.removeErrorListeners();
-    final Cypher25Parser.UnionContext union = firstUnion(parser.statement());
-    if (union == null)
+    final Cypher25Parser.RegularQueryContext query = firstRegularQuery(parser.statement());
+    if (query == null)
       return null;
-    final List<Cypher25Parser.SingleQueryContext> queries = union.singleQuery();
-    if (queries.size() < 2)
+
+    final List<Cypher25Parser.SingleQueryContext> queries = new ArrayList<>();
+    if (query.when() != null) {
+      for (final Cypher25Parser.WhenBranchContext branch : query.when().whenBranch())
+        queries.add(branch.singleQuery());
+      if (query.when().elseBranch() != null)
+        queries.add(query.when().elseBranch().singleQuery());
+    } else if (query.union() != null && query.union().singleQuery().size() > 1)
+      queries.addAll(query.union().singleQuery());
+    if (queries.isEmpty())
       return null;
-    final int[] arms = new int[queries.size()];
-    for (int i = 0; i < arms.length; i++)
+
+    final int[] starts = new int[queries.size()];
+    for (int i = 0; i < starts.length; i++)
       // A token counts code points, as the lexer reads the text
-      arms[i] = statement.offsetByCodePoints(0, queries.get(i).getStart().getStartIndex());
-    return arms;
+      starts[i] = statement.offsetByCodePoints(0, queries.get(i).getStart().getStartIndex());
+    return starts;
   }
 
-  /** The first {@code UNION} rule of the tree that is not inside another one, which is the one of the statement itself. */
-  private static Cypher25Parser.UnionContext firstUnion(final ParseTree tree) {
-    if (tree instanceof Cypher25Parser.UnionContext union)
-      return union;
+  /** The first query rule of the tree that is not inside another one, which is the one of the statement itself. */
+  private static Cypher25Parser.RegularQueryContext firstRegularQuery(final ParseTree tree) {
+    if (tree instanceof Cypher25Parser.RegularQueryContext query)
+      return query;
     for (int i = 0; i < tree.getChildCount(); i++) {
-      final Cypher25Parser.UnionContext union = firstUnion(tree.getChild(i));
-      if (union != null)
-        return union;
+      final Cypher25Parser.RegularQueryContext query = firstRegularQuery(tree.getChild(i));
+      if (query != null)
+        return query;
     }
     return null;
   }
