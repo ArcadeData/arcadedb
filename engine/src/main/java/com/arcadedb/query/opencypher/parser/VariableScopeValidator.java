@@ -1083,13 +1083,18 @@ final class VariableScopeValidator {
     checkPatternPropertiesScope(path, scope);
   }
 
-  /** The values of the inline property maps of the nodes and relationships of {@code path}, against {@code scope}. */
+  /**
+   * The values of the inline property maps of the nodes and relationships of {@code path}, against {@code scope}. A quantified path
+   * pattern is one placeholder hop with no map of its own: the maps are those of the pattern it repeats.
+   */
   private static void checkPatternPropertiesScope(final PathPattern path, final Set<String> scope) {
     for (final NodePattern node : path.getNodes())
       if (node.getProperties() != null)
         checkPropertyValuesScope(node.getProperties(), scope);
     for (final RelationshipPattern rel : path.getRelationships())
-      if (rel.getProperties() != null)
+      if (rel instanceof QuantifiedPathPattern group)
+        checkPatternPropertiesScope(group.getInnerPattern(), scope);
+      else if (rel.getProperties() != null)
         checkPropertyValuesScope(rel.getProperties(), scope);
   }
 

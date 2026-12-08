@@ -421,16 +421,24 @@ public class CypherExecutionPlanner {
     final Set<String> boundSoFar = new HashSet<>();
     for (int i = 0; i < matches.size() - 1; i++) {
       boundSoFar.addAll(bound.get(i));
-      final WhereClause where = matches.get(i).getWhereClause();
-      if (where == null || where.getConditionExpression() == null)
-        continue;
-      final Set<String> read = WhereClause.collectVariables(where.getConditionExpression());
-      read.removeAll(boundSoFar);
-      if (read.isEmpty())
-        continue;
+      final Set<String> boundLater = new HashSet<>();
       for (int j = i + 1; j < matches.size(); j++)
-        if (!Collections.disjoint(read, bound.get(j)))
-          return true;
+        boundLater.addAll(bound.get(j));
+      boundLater.removeAll(boundSoFar);
+      if (boundLater.isEmpty())
+        continue;
+
+      // referencesAny() answers yes when the reads cannot all be listed (a body with RETURN *, WITH * or CALL { })
+      final MatchClause match = matches.get(i);
+      final WhereClause where = match.getWhereClause();
+      if (where != null && where.getConditionExpression() != null
+          && CypherReferencedVariables.freeOf(where.getConditionExpression()).referencesAny(boundLater))
+        return true;
+      // the inline property maps of the patterns are predicates the optimizer pools with the WHERE ones
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          if (CypherReferencedVariables.of(path).referencesAny(boundLater))
+            return true;
     }
     return false;
   }

@@ -67,11 +67,10 @@ final class FunctionArgumentValidator {
    * than as of the {@code MATCH} the {@code type()} call is actually written against, and a check that should have
    * fired on the clause as written silently didn't. {@link FunctionArgumentChecks#forClauseEntry} advances the
    * scope clause by clause instead, so each clause's own expressions are checked against the scope as of that
-   * clause - which is why this seeds with an empty scope rather than {@code varTypes}: {@code varTypes} IS the
-   * end-state map this phase used to over-apply, and seeding the incremental walk from it would still start every
-   * top-level clause already contaminated with clauses written after it. A statement inherits nothing, so empty is
-   * the correct starting scope; {@link FunctionArgumentChecks#forClauseEntry} builds every declaration back up as
-   * the walk reaches it.
+   * clause - which is why this seeds with an empty scope: seeding the incremental walk from the statement's end state
+   * would start every top-level clause already contaminated with clauses written after it. A statement inherits
+   * nothing, so empty is the correct starting scope; {@link FunctionArgumentChecks#forClauseEntry} builds every
+   * declaration back up as the walk reaches it.
    */
   static void validateFunctionArgumentTypes(final CypherStatement statement) {
     CypherExpressionWalker.walk(statement, new FunctionArgumentChecks(Map.of()));
@@ -190,15 +189,15 @@ final class FunctionArgumentValidator {
 
     /**
      * A name already bound as one kind cannot be another kind in a later pattern: a node, a relationship, the list a
-     * variable-length relationship binds, a path, or a value that is plainly no graph element (SCALAR, issue #14193). A name of no
-     * known kind is not checked: the other kinds a {@code WITH} can leave behind are approximations, and guessing there is how a
-     * check starts rejecting valid queries.
+     * variable-length relationship binds, a path, or a value that is plainly no graph element (SCALAR, and LIST, which only a
+     * variable-length relationship may use; issue #14193). A name of no known kind is not checked: the other kinds a {@code WITH}
+     * can leave behind are approximations, and guessing there is how a check starts rejecting valid queries.
      */
     private void checkUsedAs(final String name, final VarType used) {
       if (name == null)
         return;
       final VarType declared = scope.get(name);
-      if (declared != null && declared != used)
+      if (declared != null && !CypherSemanticValidator.isUsableAs(declared, used))
         throw new CommandParsingException(
             "VariableTypeConflict: Variable '" + name + "' already defined as " + declared + ", cannot redefine as "
                 + used);
@@ -207,15 +206,10 @@ final class FunctionArgumentValidator {
     /**
      * Seeds the nested body's walk from {@code this.scope} - the outer scope exactly as it stands at the point the
      * walk is crossing into the body, already advanced by every {@link #forClauseEntry} call for the clauses before
-     * this one - rather than from {@link CypherSemanticValidator#nestedVarTypes}, which is the body's own <i>end</i> state (issue #5671,
-     * part 2 regression found in review). Seeding from the end state would seed the body's first clause with kinds
-     * that clause has not been declared yet - including kinds the body itself only reaches by walking past this
-     * point - the exact contamination this phase exists to remove, just relocated to the nested-body boundary
-     * instead of removed. {@link CypherSemanticValidator#buildVarTypes}/{@link CypherSemanticValidator#nestedVarTypes}
-     * are still exactly right for the other nine
-     * body phases in {@link CypherSemanticValidator#validateBodyPhases}, which do want the body's precomputed end state; this is the one
-     * phase that has to build the body's kinds up positionally as it walks, the same as it does for a top-level
-     * statement.
+     * this one - rather than from the body's own <i>end</i> state (issue #5671, part 2 regression found in review).
+     * Seeding from the end state would seed the body's first clause with kinds that clause has not been declared yet -
+     * including kinds the body itself only reaches by walking past this point - the exact contamination this phase
+     * exists to remove, just relocated to the nested-body boundary instead of removed.
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {

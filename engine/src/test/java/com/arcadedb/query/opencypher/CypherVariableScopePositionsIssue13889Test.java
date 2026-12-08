@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -104,6 +105,20 @@ class CypherVariableScopePositionsIssue13889Test extends TestHelper {
       // the variables of the clause itself and of the earlier ones are in scope there
       assertThat(longs("MATCH (a:A)-[:R]->(b:A {id: a.id + 1}) RETURN b.id AS v")).containsExactly(2L);
       assertThat(longs("MATCH (a:A {id: 1}) MATCH (b:A {id: a.id + 1}) RETURN b.id AS v")).containsExactly(2L);
+    }
+
+    @Test
+    void theInlinePropertyMapInsideAQuantifiedPathPattern() {
+      undefined("MATCH (s) ((a)-[:R {w: foo}]->(b)){1,2} (t) RETURN t");
+      undefined("MATCH (s) ((a {i: foo})-[:R]->(b)){1,2} (t) RETURN t");
+      undefined("MATCH (s) ((a)-[:R]->(b {id: foo})){1,2} (t) RETURN t");
+      undefined("MATCH (n:A) WHERE EXISTS { (n) ((a)-[:R {w: foo}]->(b)){1,2} (t) } RETURN n.id");
+      // the names of the rest of the pattern and of the earlier clauses are in scope there
+      assertThat(longs("MATCH (s:A {id: 1}) ((a)-[:R {w: s.id}]->(b)){1,2} (t) RETURN t.id AS v")).containsExactly(2L);
+      assertThat(longs("MATCH (n:A {id: 1}) MATCH (s) ((a {id: n.id})-[:R]->(b)){1,2} (t) RETURN t.id AS v")).containsExactly(2L);
+      // and so are the variables of the group itself
+      assertThatCode(() -> database.query("opencypher", "MATCH (s) ((a)-[:R {w: a.id}]->(b)){1,2} (t) RETURN t").close())
+          .doesNotThrowAnyException();
     }
 
     @Test

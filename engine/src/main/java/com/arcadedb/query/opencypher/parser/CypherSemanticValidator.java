@@ -62,27 +62,24 @@ public class CypherSemanticValidator {
   /**
    * The kind of value a variable holds. {@link #RELATIONSHIP_LIST} is the variable of a variable-length relationship
    * ({@code [r*1..3]}), which holds a {@code LIST<RELATIONSHIP>} rather than one relationship: Neo4j types it so, and
-   * refuses {@code r.weight} on it before the query runs (issue #11211).
+   * refuses {@code r.weight} on it before the query runs (issue #11211). {@link #LIST} is a list that may hold relationships, such
+   * as {@code collect(r)} answers: no graph element, but possibly the list a variable-length relationship matches (issue #14193).
    */
   enum VarType {
-    NODE, RELATIONSHIP, RELATIONSHIP_LIST, PATH, SCALAR
+    NODE, RELATIONSHIP, RELATIONSHIP_LIST, PATH, SCALAR, LIST
+  }
+
+  /** Whether a pattern may use a name of kind {@code declared} as {@code used}. */
+  static boolean isUsableAs(final VarType declared, final VarType used) {
+    // the elements of a LIST are only known when the query runs, and checked there
+    return declared == used || declared == VarType.LIST && used == VarType.RELATIONSHIP_LIST;
   }
 
   /** What a query may conclude with, as Neo4j words it in "Query cannot conclude with X" (issue #12354). */
   private static final String CONCLUSION_RULE =
       "(must be a RETURN clause, a FINISH clause, an update clause, a unit subquery call, or a procedure call with no YIELD)";
 
-  private final Map<String, VarType> varTypes = new HashMap<>();
-
   private CypherSemanticValidator() {
-  }
-
-  /**
-   * A validator bound to the variable kinds a subquery body sees - what its own clauses declare over what it inherits
-   * from the enclosing scope. Used by {@link NestedStatementChecks} to run the phase list against a body.
-   */
-  private CypherSemanticValidator(final Map<String, VarType> scope) {
-    varTypes.putAll(scope);
   }
 
   public static void validate(final CypherStatement statement) {
@@ -97,8 +94,7 @@ public class CypherSemanticValidator {
       return;
     }
 
-    final CypherSemanticValidator v = new CypherSemanticValidator();
-    v.validateVariableTypes(statement);
+    validateVariableTypes(statement);
     VariableBindingValidator.validateVariableBinding(statement);
     VariableScopeValidator.validateVariableScope(statement);
     WriteClauseValidator.validateCreateConstraints(statement);
@@ -110,11 +106,11 @@ public class CypherSemanticValidator {
     ProjectionValidator.validateExpressionAliases(statement);
     ProjectionValidator.validateReturnStar(statement);
     FunctionArgumentValidator.validateFunctionArgumentTypes(statement);
-    v.validateCallYieldConclusion(statement);
+    validateCallYieldConclusion(statement);
     validateYieldedOutputs(statement);
     validateConclusion(statement);
     validateSubqueryBodyConclusions(statement);
-    v.validateNestedStatements(statement);
+    validateNestedStatements(statement);
   }
 
   // ========================
@@ -206,10 +202,8 @@ public class CypherSemanticValidator {
   // Phase 2a: Variable Types
   // ========================
 
-  private void validateVariableTypes(final CypherStatement statement) {
-    // The field is refilled rather than replaced: the later phases hold this same map.
-    varTypes.clear();
-    varTypes.putAll(buildVarTypes(statement, Map.of()));
+  private static void validateVariableTypes(final CypherStatement statement) {
+    buildVarTypes(statement, Map.of());
   }
 
   /**
@@ -221,7 +215,7 @@ public class CypherSemanticValidator {
    * two, which is how the two spellings of the same import came to disagree (#5626) - the kind of drift that follows
    * from writing the same walk twice. What separates the two callers is one argument: {@code inherited} is empty for
    * the statement, which declares its scope from nothing, and the enclosing scope for a subquery body, which sees the
-   * outer row. See {@link #nestedVarTypes} for what that inheritance means for a {@code CALL { }} body, which imports
+   * outer row. See {@link NestedStatementChecks} for what that inheritance means for a {@code CALL { }} body, which imports
    * nothing.
    * <p>
    * <b>Shadowing an inherited name is not the same as clashing with one declared here.</b> Declaring {@code x} a node
@@ -399,9 +393,12 @@ public class CypherSemanticValidator {
       return literal.getValue() != null ? VarType.SCALAR : null;
     if (expr instanceof MapExpression || VariableScopeValidator.isLiteralListExpression(expr))
       return VarType.SCALAR;
-    // collect() answers a list, which is no graph element whatever it holds (issue #14193)
-    if (expr instanceof FunctionCallExpression function && "collect".equalsIgnoreCase(function.getFunctionName()))
-      return VarType.SCALAR;
+    // collect() answers a list, which is no graph element whatever it holds (issue #14193). Unless it collects values known not to
+    // be relationships, it may still be the list a variable-length relationship matches
+    if (expr instanceof FunctionCallExpression function && "collect".equalsIgnoreCase(function.getFunctionName())) {
+      final VarType element = function.getArguments().size() == 1 ? projectedVarType(function.getArguments().getFirst(), scope) : null;
+      return element == null || element == VarType.RELATIONSHIP ? VarType.LIST : VarType.SCALAR;
+    }
     // A list holding node variables, [n], is itself not a node.
     if (expr instanceof ListExpression && VariableScopeValidator.containsNodeVariable(expr, scope))
       return VarType.SCALAR;
@@ -453,7 +450,7 @@ public class CypherSemanticValidator {
   private static void declareVar(final String name, final VarType type, final Map<String, VarType> scope,
       final Set<String> declaredHere) {
     final VarType existing = scope.get(name);
-    if (existing != null && existing != type && declaredHere.contains(name))
+    if (existing != null && !isUsableAs(existing, type) && declaredHere.contains(name))
       throw new CommandParsingException(
           "VariableTypeConflict: Variable '" + name + "' already defined as " + existing + ", cannot redefine as "
               + type);
@@ -669,14 +666,20 @@ public class CypherSemanticValidator {
    * seed a body with an empty scope and would then report every correlated reference as undefined. Re-running
    * {@link FunctionArgumentValidator#validateFunctionArgumentTypes} would only repeat a walk that already covers every depth.
    */
-  private void validateNestedStatements(final CypherStatement statement) {
-    CypherExpressionWalker.walk(statement, new NestedStatementChecks(varTypes));
+  private static void validateNestedStatements(final CypherStatement statement) {
+    CypherExpressionWalker.walk(statement, new NestedStatementChecks(Map.of()));
   }
 
   /**
    * Applies the body phase list at each nesting boundary the walk crosses. It visits no expression of its own: what it
    * is watching for is the boundary, and the walk reports one through
    * {@link CypherExpressionWalker.Visitor#forNestedStatement}.
+   * <p>
+   * A body inherits the variable kinds in scope where it is written, so they are advanced clause by clause: seeded with the
+   * kinds the whole statement ends with, a body was refused for what a later clause binds to a name a {@code WITH} had
+   * dropped in between. The three subquery expressions need the inheritance, since they see the outer row. An implicit
+   * {@code CALL { ... }} imports nothing and so inherits kinds for names its body cannot legally reference - harmless, because
+   * {@link VariableScopeValidator#validateVariableScope} runs first and reports such a reference as the undefined variable it is.
    */
   private static final class NestedStatementChecks implements CypherExpressionWalker.Visitor {
     private final Map<String, VarType> scope;
@@ -691,20 +694,29 @@ public class CypherSemanticValidator {
     }
 
     @Override
-    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
-      // Building the body's kinds over the inherited ones IS the variable-type phase for that body: a name the body
-      // declares twice as two different kinds raises here, from the same construction validateVariableTypes runs on
-      // the statement.
-      final Map<String, VarType> nestedScope = nestedVarTypes(scope, nested);
+    public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      final Map<String, VarType> advanced = new HashMap<>(scope);
+      // a conflict is not this walk's to raise: buildVarTypes has seen every clause of the statement or body already
+      applyClauseToVarTypes(entry, advanced, new HashSet<>());
+      return new NestedStatementChecks(advanced);
+    }
 
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
       if (nested instanceof UnionStatement union)
         // A UNION declares nothing of its own; each branch arrives as a nested statement in its own right and gets
         // the body phases then. What is owed here is only what is about the UNION rather than about a branch.
         validateUnionShape(union);
-      else
-        new CypherSemanticValidator(nestedScope).validateBodyPhases(nested);
+      else {
+        // Building the body's kinds over the inherited ones IS the variable-type phase for that body: a name the body
+        // declares twice as two different kinds raises here, from the same construction validateVariableTypes runs on
+        // the statement. A name the body binds for itself may shadow an inherited one of another kind.
+        buildVarTypes(nested, scope);
+        validateBodyPhases(nested);
+      }
 
-      return new NestedStatementChecks(nestedScope);
+      // the body's own walk starts from what it inherits, and advances through its clauses
+      return new NestedStatementChecks(scope);
     }
   }
 
@@ -712,7 +724,7 @@ public class CypherSemanticValidator {
    * The phases of {@link #validate} that a body still owed. Same methods, same order, run against the body instead of
    * against the statement.
    */
-  private void validateBodyPhases(final CypherStatement body) {
+  private static void validateBodyPhases(final CypherStatement body) {
     VariableBindingValidator.validateVariableBinding(body);
     WriteClauseValidator.validateCreateConstraints(body);
     // validateRelationshipUniqueness is not here: it runs through the same walk, which already covers every body.
@@ -725,39 +737,6 @@ public class CypherSemanticValidator {
     validateCallYieldConclusion(body);
     validateYieldedOutputs(body);
     validateSubqueryBodyConclusions(body);
-  }
-
-  /**
-   * The variable kinds visible inside a nested subquery body: what the body's own clauses declare, over what it
-   * inherits from the enclosing scope.
-   * <p>
-   * The body's clauses are walked by {@link #buildVarTypes}, the same construction {@link #validateVariableTypes}
-   * runs on the statement, because the kinds a body ends up with are built the same way - and because two copies of
-   * that walk is what let the two spellings of the same import disagree in the first place. What differs is only what
-   * this passes it: an inherited scope instead of an empty one, and no raise on a kind clash, since a name the body
-   * binds for itself may legitimately shadow an outer one of another kind.
-   * <p>
-   * Inheriting the enclosing kinds is what the three subquery expressions need, since they see the outer row. An
-   * implicit {@code CALL { ... }} imports nothing, so it inherits kinds for names its body cannot legally reference -
-   * harmless, because {@link VariableScopeValidator#validateVariableScope} runs first and reports such a reference as the undefined variable
-   * it is, before this phase gets to read a kind for it.
-   * <p>
-   * What comes back is the body's <i>end</i> state, one map seeding every check that runs against it. For nine of the
-   * ten body phases (see {@link #validateBodyPhases}) and for {@link NestedStatementChecks} itself that is also the
-   * final answer, deliberately: it is the same approximation the top-level statement's own {@code varTypes} runs on,
-   * and answering a body more precisely than the query around it would put back a clause-dependent asymmetry of
-   * exactly the kind #5602 exists to remove. {@link FunctionArgumentValidator.FunctionArgumentChecks} is the one exception - it refines this
-   * seed further, clause by clause, as {@link CypherExpressionWalker} descends through the body (issue #5671, part
-   * 2), because unlike the other nine it already had to run positionally against the top-level statement too, and a
-   * body deserves the same precision as the query around it rather than less.
-   */
-  private static Map<String, VarType> nestedVarTypes(final Map<String, VarType> outer, final CypherStatement nested) {
-    // A UNION declares nothing of its own - each branch is a scope of its own and is entered as a nested statement
-    // in its own right, so it is the branch, not the union, that builds a scope over what is inherited here.
-    if (nested instanceof UnionStatement)
-      return new HashMap<>(outer);
-
-    return buildVarTypes(nested, outer);
   }
 
   /**

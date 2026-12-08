@@ -68,6 +68,45 @@ class CypherScalarAsGraphElementIssue14193Test extends TestHelper {
   }
 
   @Test
+  void aCollectedListOfRelationshipsStillMatchesAVariableLengthPattern() {
+    assertThat(count("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (a)-[rs*]->(b) RETURN a.id * 10 + b.id AS c")).isEqualTo(12L);
+    assertThat(count("MATCH ()-[r:R]->() WITH collect(DISTINCT r) AS rs WITH rs AS l MATCH (a)-[l*]->(b) RETURN count(*) AS c"))
+        .isEqualTo(1L);
+    assertThat(count("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (a:P) WHERE EXISTS { MATCH (a)-[rs*]->() } RETURN count(*) AS c"))
+        .isEqualTo(1L);
+    assertThat(count("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (a:P) WHERE (a)-[rs*]->() RETURN count(*) AS c")).isEqualTo(1L);
+    // collected from values of no statically known kind
+    assertThat(count("MATCH p = ()-[:R]->() UNWIND relationships(p) AS r WITH collect(r) AS rs MATCH ()-[rs*]->() RETURN count(*) AS c"))
+        .isEqualTo(1L);
+    // the empty list matches the zero-length walk, once per vertex
+    assertThat(count("OPTIONAL MATCH ()-[r:NONE]->() WITH collect(r) AS rs MATCH (a)-[rs*0..]->(b) RETURN count(*) AS c")).isEqualTo(3L);
+    // it is still neither a relationship nor a node
+    refused("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH ()-[rs]->() RETURN count(*) AS c");
+    refused("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (rs) RETURN count(*) AS c");
+    // and a list that cannot hold a relationship is no list of relationships
+    refused("MATCH (q:P) WITH collect(q) AS x MATCH ()-[x*]->() RETURN count(*) AS c");
+    refused("MATCH p = (q:P) WITH collect(p) AS x MATCH ()-[x*]->() RETURN count(*) AS c");
+    refused("UNWIND [1, 2] AS i WITH collect(1) AS x MATCH ()-[x*]->() RETURN count(*) AS c");
+  }
+
+  @Test
+  void aKindDeclaredAfterASubqueryIsNotTheKindItsBodySees() {
+    // n is a node where the body imports it, and a value only after the outer WITH dropped it
+    assertThat(count("MATCH (n:P) CALL { WITH n MATCH (n)-->(m) RETURN m AS f } WITH f UNWIND [1, 2] AS n RETURN count(*) AS c"))
+        .isEqualTo(2L);
+    assertThat(count(
+        "MATCH (n:P) CALL { WITH n MATCH (n)-->(m) RETURN m AS f } WITH f MATCH (q:P) WITH f, collect(q) AS n RETURN count(*) AS c"))
+        .isEqualTo(1L);
+    assertThat(count("MATCH (n:P) CALL { WITH n MATCH (n)-->(m) RETURN m AS f } WITH f, 1 AS n RETURN count(*) AS c")).isEqualTo(1L);
+    assertThat(count("MATCH (n:P) WHERE EXISTS { WITH n MATCH (n)-->() RETURN 1 AS one } WITH n AS f UNWIND [1] AS n RETURN count(*) AS c"))
+        .isEqualTo(1L);
+    // the kind the name has where the body is written still holds
+    refused("UNWIND [1] AS n CALL { WITH n MATCH (n) RETURN 1 AS f } RETURN count(*) AS c");
+    // even when a later WITH drops the name
+    refused("MATCH ()-[r:R]->() CALL { WITH r CREATE (r)-[:T]->(:Q) RETURN 1 AS f } WITH f RETURN count(*) AS c");
+  }
+
+  @Test
   void aValueOfARunTimeKindIsStillAccepted() {
     // an UNWIND over a list of nodes binds a node
     assertThat(count("MATCH (q:P) WITH collect(q) AS l UNWIND l AS x MATCH (x)-[:R]->() RETURN count(*) AS c")).isEqualTo(1L);

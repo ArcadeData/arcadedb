@@ -58,6 +58,32 @@ class CypherSubqueryLocalVariableCaptureIssue14180Test extends TestHelper {
   }
 
   @Test
+  void aBodyWhoseReadsCannotBeListedIsNotMovedEither() {
+    // RETURN *, WITH * and CALL { } leave the names a body reads unknown, so it must not be decided after the later MATCH
+    assertThat(count("MATCH (a:P) WHERE EXISTS { MATCH (x)-[:R]->() RETURN * } MATCH (x:P) RETURN count(*) AS c")).isEqualTo(9L);
+    assertThat(count("MATCH (a:P) WHERE EXISTS { MATCH (x)-[:R]->() WITH * RETURN 1 AS one } MATCH (x:P) RETURN count(*) AS c"))
+        .isEqualTo(9L);
+    assertThat(count("MATCH (a:P) WHERE COUNT { MATCH (x)-[:R]->() RETURN * } > 0 MATCH (x:P) RETURN count(*) AS c")).isEqualTo(9L);
+    assertThat(count(
+        "MATCH (a:P) WHERE a.id > 0 AND EXISTS { MATCH (x)-[:R]->() CALL { RETURN 1 AS one } RETURN one } MATCH (x:P) RETURN count(*) AS c"))
+        .isEqualTo(9L);
+    assertThat(count(
+        "MATCH (a:P) WHERE size([(x)-[:R]->() WHERE EXISTS { MATCH (x) RETURN * } | 1]) > 0 MATCH (x:P) RETURN count(*) AS c"))
+        .isEqualTo(9L);
+    assertThat(count("MATCH (a:P)-[:R]->(b:P) WHERE EXISTS { MATCH (x)-[:R]->() RETURN * } MATCH (x:P) RETURN count(*) AS c"))
+        .isEqualTo(3L);
+    assertThat(count("MATCH (a:P) WHERE EXISTS { MATCH (x)-[:R]->() RETURN * } MATCH (a)-[:R]->(x:P) RETURN count(*) AS c"))
+        .isEqualTo(1L);
+  }
+
+  @Test
+  void aBodyNameInAnInlinePropertyMapIsNotTheVariableOfALaterMatch() {
+    // the optimizer pools an inline property map with the WHERE predicates: only the P with id 1 matches a, for each of the 3 x
+    assertThat(count("MATCH (a:P {id: COUNT { MATCH (x)-[:R]->() }}) MATCH (x:P) RETURN count(*) AS c")).isEqualTo(3L);
+    assertThat(count("MATCH (a:P {id: size([(x)-[:R]->() | 1])}) MATCH (x:P) RETURN count(*) AS c")).isEqualTo(3L);
+  }
+
+  @Test
   void aNameBoundBeforeTheBodyIsStillTheOuterVariable() {
     // here the body correlates with x: only x = 1 has an outgoing R, for each of the 3 a
     assertThat(count("MATCH (x:P) MATCH (a:P) WHERE EXISTS { MATCH (x)-[:R]->() } RETURN count(*) AS c")).isEqualTo(3L);
