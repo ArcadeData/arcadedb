@@ -56,7 +56,7 @@ public class GremlinQueryEngine implements QueryEngine {
   public ResultSet query(final String query, ContextConfiguration configuration, final Map<String, Object> parameters) {
     final ArcadeGremlin arcadeGremlin = arcadeGraph.gremlin(query);
     arcadeGremlin.setParameters(parameters);
-    if (!parse(arcadeGremlin).isIdempotent())
+    if (!arcadeGremlin.parse().isIdempotent())
       throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     // A statement that only reads: it streams, and has no use for a transaction of its own
     return arcadeGraph.getDatabase() instanceof DatabaseInternal database && !database.isTransactionActive() ?
@@ -127,7 +127,7 @@ public class GremlinQueryEngine implements QueryEngine {
     try {
       final ArcadeGremlin arcadeGremlin = arcadeGraph.gremlin(query);
 
-      return parse(arcadeGremlin);
+      return arcadeGremlin.parse();
 
     } catch (final CommandParsingException e) {
       throw e;
@@ -146,27 +146,9 @@ public class GremlinQueryEngine implements QueryEngine {
     try {
       final ArcadeGremlin arcadeGremlin = arcadeGraph.gremlin(query);
       arcadeGremlin.setParameters(parameters);
-      return !parse(arcadeGremlin).isIdempotent();
+      return !arcadeGremlin.parse().isIdempotent();
     } catch (final RuntimeException e) {
       return true;
-    }
-  }
-
-  /**
-   * {@link ArcadeGremlin#parse()} that leaves the transaction state of the thread as it found it. The analysis runs nothing, except a
-   * terminated traversal used as an argument ({@code g.V(g.V().limit(1).id().next())}), which runs as the script is built: it reads
-   * through the generic graph step, which opens the transaction of the AUTO model and leaves it open. When the thread held no
-   * transaction, whatever is open afterwards was opened by the analysis, and it is ended here (rolled back, the analysis never
-   * writes): a statement run after it must not nest above it, and the next write of the thread must not join it.
-   */
-  private AnalyzedQuery parse(final ArcadeGremlin arcadeGremlin) {
-    if (!(arcadeGraph.getDatabase() instanceof DatabaseInternal database) || database.isTransactionActive())
-      return arcadeGremlin.parse();
-
-    try {
-      return arcadeGremlin.parse();
-    } finally {
-      endTransaction(database);
     }
   }
 
