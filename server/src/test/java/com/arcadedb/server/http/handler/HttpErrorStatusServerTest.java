@@ -531,6 +531,25 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       assertThat(database.query("sql", "SELECT k FROM " + P + " WHERE n = 1").next().<Integer>getProperty("k")).isEqualTo(1);
     }
 
+    // Regression: #14109 a Cypher property type constraint refused by the stored values or the declaration is a 4xx, not a 500
+    @Test
+    void aCypherPropertyTypeConstraintRefusedForWhatTheDatabaseHoldsIsAClientError() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE VERTEX TYPE Issue14109B");
+      database.command("sql", "CREATE PROPERTY Issue14109B.code STRING (regexp '[A-Z]+', max 4)");
+
+      // a declaration the new type cannot carry over: refused for what the schema holds, as DROP PROPERTY without FORCE is
+      final JSONObject declaration = post("opencypher", "CREATE CONSTRAINT FOR (n:Issue14109B) REQUIRE n.code IS :: INTEGER", 409);
+      assertThat(declaration.getString("exception", "")).isEqualTo(ObjectInUseException.class.getName());
+      assertThat(declaration.getString("detail", "")).contains("cannot be carried over");
+      assertThat(database.getSchema().getType("Issue14109B").getProperty("code").getType().name()).isEqualTo("STRING");
+
+      // a stored value of another type: refused with the kind of the constraint it violates
+      database.transaction(() -> database.command("opencypher", "CREATE (:Issue14109C {a: 1})"));
+      assertRefused("opencypher", "CREATE CONSTRAINT FOR (n:Issue14109C) REQUIRE n.a IS :: STRING", ValidationException.Kind.TYPE,
+          "holds 1 (INTEGER)");
+    }
+
     private void assertRefused(final String language, final String statement, final ValidationException.Kind kind, final String detail)
         throws Exception {
       final JSONObject answer = post(language, statement, 400);
