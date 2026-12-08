@@ -407,7 +407,20 @@ final class VariableScopeValidator {
         VariableBindingValidator.checkCreateRebinding(path, scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
       VariableBindingValidator.addBoundVarsFromPattern(path, scope);
+      checkDynamicLabelsScope(path, scope);
     }
+  }
+
+  /**
+   * The {@code $(expr)} labels of a CREATE or MERGE pattern read the scope as its property values do. They were not walked, so
+   * an undefined name an expression does not evaluate ({@code $(coalesce('L', missing))}) let the statement run and write
+   * (issue #13996). Called once the pattern's own variables are in {@code scope}, which only widens what is accepted.
+   */
+  private static void checkDynamicLabelsScope(final PathPattern path, final Set<String> scope) {
+    for (final NodePattern node : path.getNodes())
+      if (node.hasDynamicLabels())
+        for (final Expression label : node.getDynamicLabels())
+          checkExpressionScope(label, scope);
   }
 
   /**
@@ -429,6 +442,19 @@ final class VariableScopeValidator {
       VariableBindingValidator.checkMergeRebinding(mergeClause.getPathPattern(), scope);
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
+    // The inline property values and the $(expr) labels of the pattern were not walked, so an undefined name an expression does
+    // not evaluate (coalesce(1, missing)) let the MERGE run and write (issue #13996). They are checked with the pattern's own
+    // variables in scope: MERGE (a {x: 1})-[:R]->(b {y: a.x}) stays accepted, as Neo4j accepts it
+    final PathPattern path = mergeClause.getPathPattern();
+    if (path != null) {
+      for (final NodePattern node : path.getNodes())
+        if (node.hasProperties())
+          checkPropertyValuesScope(node.getProperties(), scope);
+      for (final RelationshipPattern rel : path.getRelationships())
+        if (rel.hasProperties())
+          checkPropertyValuesScope(rel.getProperties(), scope);
+      checkDynamicLabelsScope(path, scope);
+    }
     // Validate ON CREATE SET / ON MATCH SET variables
     validateSetClauseScope(mergeClause.getOnCreateSet(), scope);
     validateSetClauseScope(mergeClause.getOnMatchSet(), scope);
@@ -1174,6 +1200,10 @@ final class VariableScopeValidator {
       }
       if (item.getValueExpression() != null)
         checkExpressionScope(item.getValueExpression(), scope);
+      // SET n:$(expr) reads the scope as REMOVE n:$(expr) does (issue #13996)
+      if (item.hasLabelExpressions())
+        for (final Expression labelExpression : item.getLabelExpressions())
+          checkExpressionScope(labelExpression, scope);
     }
   }
 
