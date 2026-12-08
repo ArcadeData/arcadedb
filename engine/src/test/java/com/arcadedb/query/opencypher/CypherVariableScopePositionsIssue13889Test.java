@@ -117,6 +117,15 @@ class CypherVariableScopePositionsIssue13889Test extends TestHelper {
     @Test
     void theInlinePropertyMapOfAMerge() {
       undefined("MATCH (n:A) MERGE (m:X {a: foo})");
+      undefined("MERGE (a:X)-[:T {w: foo}]->(b:X)");
+      undefined("MERGE (a:X {k: 1})-[:T]->(b:X {k: foo.k})");
+      undefined("MATCH (n:A) CALL { MERGE (m:X {a: n.id}) RETURN m } RETURN m", "n");
+      // nothing was written
+      assertThat(database.getSchema().existsType("X")).isFalse();
+
+      // the names the MERGE pattern binds itself are in scope there, as in Neo4j's Cypher 5 (issue #13996)
+      database.transaction(() -> database.command("opencypher", "MERGE (a:X {k: 1})-[:T {w: a.k}]->(b:X {k: a.k + 1})"));
+      assertThat(longs("MATCH (:X)-[t:T]->(b:X) RETURN b.k * 10 + t.w AS v")).containsExactly(21L);
     }
 
     @Test

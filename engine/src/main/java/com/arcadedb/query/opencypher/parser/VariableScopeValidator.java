@@ -435,24 +435,17 @@ final class VariableScopeValidator {
       final Set<String> shadowed, final boolean declaresNew) {
     if (mergeClause == null)
       return;
-    // The inline property maps read the names in scope, as a CREATE's do: a name no clause bound was read as null (issue #13848)
-    if (mergeClause.getPathPattern() != null)
-      checkPatternPropertiesScope(mergeClause.getPathPattern(), scope);
     if (declaresNew && namesAreKnown(scope))
       VariableBindingValidator.checkMergeRebinding(mergeClause.getPathPattern(), scope);
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
-    // The inline property values and the $(expr) labels of the pattern were not walked, so an undefined name an expression does
-    // not evaluate (coalesce(1, missing)) let the MERGE run and write (issue #13996). They are checked with the pattern's own
-    // variables in scope: MERGE (a {x: 1})-[:R]->(b {y: a.x}) stays accepted, as Neo4j accepts it
+    // The inline property values and the $(expr) labels of the pattern read the names in scope: a name no clause bound was read
+    // as null (issue #13848), and one an expression does not evaluate (coalesce(1, missing)) let the MERGE run and write (issue
+    // #13996). They are checked once the pattern's own variables are in scope: MERGE (a {x: 1})-[:R]->(b {y: a.x}) stays
+    // accepted, as Neo4j's Cypher 5 accepts it
     final PathPattern path = mergeClause.getPathPattern();
     if (path != null) {
-      for (final NodePattern node : path.getNodes())
-        if (node.hasProperties())
-          checkPropertyValuesScope(node.getProperties(), scope);
-      for (final RelationshipPattern rel : path.getRelationships())
-        if (rel.hasProperties())
-          checkPropertyValuesScope(rel.getProperties(), scope);
+      checkPatternPropertiesScope(path, scope);
       checkDynamicLabelsScope(path, scope);
     }
     // Validate ON CREATE SET / ON MATCH SET variables
