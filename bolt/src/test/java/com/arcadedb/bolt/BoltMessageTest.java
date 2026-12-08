@@ -472,6 +472,26 @@ class BoltMessageTest {
   }
 
   @Test
+  void parseRunKeepsAStatementThatIsMissingOrNotAStringForTheHandlerToRefuse() throws Exception {
+    // Issue #13826: the statement field was cast to String while parsing, so a non-string one threw a ClassCastException
+    final Object[][] cases = { { null, "NONE" }, { 42L, "INTEGER" }, { Map.of("a", 1L), "MAP" }, { List.of("x"), "LIST" },
+        { true, "BOOLEAN" }, { 1.5, "FLOAT" }, { "RETURN 1", "STRING" } };
+    for (final Object[] c : cases) {
+      final PackStreamWriter writer = new PackStreamWriter();
+      writer.writeStructureHeader(BoltMessage.RUN, 3);
+      writer.writeValue(c[0]);
+      writer.writeMap(Map.of());
+      writer.writeMap(Map.of());
+
+      final PackStreamReader reader = new PackStreamReader(writer.toByteArray());
+      final RunMessage msg = (RunMessage) BoltMessage.parse((PackStreamReader.StructureValue) reader.readValue());
+
+      assertThat(msg.getStatementType()).as("statement %s", c[0]).isEqualTo(c[1]);
+      assertThat(msg.getQuery()).as("statement %s", c[0]).isEqualTo(c[0] instanceof String ? c[0] : null);
+    }
+  }
+
+  @Test
   void parseRunMessageMinimalFields() throws Exception {
     final PackStreamWriter writer = new PackStreamWriter();
     writer.writeStructureHeader(BoltMessage.RUN, 1);

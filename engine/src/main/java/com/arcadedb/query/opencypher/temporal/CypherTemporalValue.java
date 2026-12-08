@@ -49,9 +49,16 @@ public interface CypherTemporalValue extends Comparable<CypherTemporalValue> {
    * @throws TypeMismatchException if the temporal value has no such field
    */
   default Object getTemporalPropertyOrThrow(final String name) {
-    final Object value = getTemporalProperty(name);
-    if (value == null)
-      throw new TypeMismatchException("No such field: " + name);
+    Object value = getTemporalProperty(name);
+    if (value == null) {
+      // Neo4j reads the field name case-insensitively: date().YEAR is the year (issue #13915). Looked up only on a miss, so a
+      // name spelled as the accessors spell it costs nothing more
+      final String canonical = TemporalPropertyNames.canonical(name);
+      if (canonical != null && !canonical.equals(name))
+        value = getTemporalProperty(canonical);
+      if (value == null)
+        throw new TypeMismatchException("No such field: " + name);
+    }
     return value;
   }
 

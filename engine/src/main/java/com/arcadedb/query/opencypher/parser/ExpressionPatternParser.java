@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.parser;
 
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import java.util.ArrayList;
@@ -83,6 +84,18 @@ final class ExpressionPatternParser {
   private PathPattern parsePatternElement(final Cypher25Parser.PatternElementContext ctx) {
     final List<NodePattern> nodes = new ArrayList<>();
     final List<RelationshipPattern> relationships = new ArrayList<>();
+
+    // The loop below reads the node and relationship patterns by position, so anything else in the element would be lost
+    for (int i = 0; i < ctx.getChildCount(); i++) {
+      // A parenthesized or quantified path was never read here: it was discarded with everything it held and the
+      // shortest path ran without it. Neo4j refuses both forms inside shortestPath()/allShortestPaths() too
+      if (ctx.getChild(i) instanceof Cypher25Parser.ParenthesizedPathContext)
+        throw new CommandParsingException(
+            "InvalidSyntax: shortestPath(...) and allShortestPaths(...) do not support a parenthesized or quantified path pattern, they require a pattern containing a single relationship");
+      // (a) (b): refused as the clause builder does, nodePattern(i + 1) below would pair the wrong node with each
+      // relationship and drop the trailing one (issue #14037)
+      ParserUtils.refuseJuxtaposedNodePattern(ctx, i);
+    }
 
     // First node
     if (!ctx.nodePattern().isEmpty()) {
