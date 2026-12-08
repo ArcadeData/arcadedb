@@ -550,8 +550,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/math/NumericSum#get: l2i", 3),
         Map.entry("function/sql/math/NumericSum#get: i2b", 1),
         Map.entry("function/sql/math/NumericSum#get: i2s", 1),
-        // round(value) IS the rounding the function is asked for, and it is only reached below 2^52, where Math.round cannot
-        // saturate (issue #11627); round(value) and round(value, 0) share it since issue #12398
+        // round(value) IS the rounding the function is asked for; it saturates at the long range on purpose (issue #14085).
+        // round(value) and round(value, 0) share it since issue #12398
         Map.entry("function/math/RoundFunction#roundToNearestInteger: java/lang/Math.round", 1),
         // APOC's flag reading (issue #12105): a number is true when its whole part is not 0, so {recursive: 0.5} is false as in APOC
         Map.entry("function/map/MapRemoveKeys#recursive: java/lang/Number.longValue", 1),
