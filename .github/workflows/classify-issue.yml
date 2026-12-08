@@ -222,7 +222,8 @@ jobs:
   classify-issue:
     needs: select
     if: needs.select.result == 'success' && needs.select.outputs.classify != '[]'
-    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
+    # Not ubuntu-slim: the model reads the issue through a sandboxed shell, which does not work there.
+    runs-on: ubuntu-latest
     # One job per issue, three at a time: a burst can never hold more than three runners, and one
     # issue the classifier chokes on does not stop the others.
     strategy:
