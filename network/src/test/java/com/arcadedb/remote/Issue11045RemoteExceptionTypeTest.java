@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandScriptException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExceptionPackageCensus;
@@ -92,6 +93,7 @@ class Issue11045RemoteExceptionTypeTest {
     assertRebuiltAs(CommandSQLParsingException.class, 400, "SQL syntax error at line 1, column 0");
     assertRebuiltAs(CommandParsingException.class, 400, "Cannot parse the command");
     assertRebuiltAs(CommandSemanticException.class, 400, "Variable 'x' not defined");
+    assertRebuiltAs(CommandScriptException.class, 400, "Error on executing the script: ReferenceError: x is not defined");
     assertRebuiltAs(CommandExecutionException.class, 500, "Bucket 'bucket:nosuchbucket' does not exist");
     assertRebuiltAs(QueryNotIdempotentException.class, 500, "Query 'insert into Doc set a = 1' is not idempotent");
     // An ArcadeDB exception outside com.arcadedb.exception is rebuilt too
