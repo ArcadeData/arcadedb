@@ -117,7 +117,10 @@ import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -3206,8 +3209,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         }
       } else {
         try (InsertContext ctx = new InsertContext(opts)) {
-          Counts totals = insertRows(ctx, req.getRowsList().iterator(), new Counts());
-          ctx.flushCommit(true);
+          final Counts totals = new Counts();
+          try {
+            insertRows(ctx, req.getRowsList().iterator(), totals);
+            ctx.flushCommit(true);
+          } catch (final QueryTerminatedException e) {
+            throw e;
+          } catch (final Exception e) {
+            // Nothing committed yet: the call stored nothing, and the status says so. A failure after batches (PER_BATCH) or rows
+            // (PER_ROW) were committed is answered as InsertStream answers it, with the counts of what stands: an error status
+            // here told the client nothing about the rows already stored, which a retry of the whole request would insert again
+            if (!ctx.committedAny)
+              throw e;
+            final long notApplied = req.getRowsCount() - totals.received;
+            totals.received += notApplied;
+            recordTransactionFailure(totals, ctx, notApplied, insertError(-1, commitErrorCode(e), e));
+          }
           resp.onNext(ctx.summary(totals, started));
           responded = true;
           resp.onCompleted();
@@ -6120,7 +6137,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case TIMESTAMP_VALUE:
         // Issue #4149: an Instant keeps nanosecond precision for DATETIME_MICROS / DATETIME_NANOS. Issue #11956: a timestamp
         // tagged "date" is a LocalDate
-        return dbgDec("fromGrpcValue", v, GrpcTemporalCodec.decodeTimestamp(v.getTimestampValue(), v.getLogicalType()), null);
+        return dbgDec("fromGrpcValue", v, GrpcTypeConverter.decodeTimestamp(v.getTimestampValue(), v.getLogicalType()), null);
       case LINK_VALUE:
         return dbgDec("fromGrpcValue", v, new RID(v.getLinkValue().getRid()), null);
 
@@ -6580,6 +6597,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // in the transaction this context holds open, which a failed commit or a rollback takes with it. Reset by every commit.
     // The open rows are counted only when the context owns a transaction
     int  inBatch;
+    // Whether a commit of this context has stored rows: after one, a failure leaves a partial load, not nothing
+    boolean committedAny;
     long openInserted;
     long openUpdated;
 
@@ -6801,6 +6820,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     /** Commits the open transaction: its rows stand from here on, whatever becomes of the next one. */
     private void commit() {
       db.commit();
+      if (openInserted + openUpdated > 0)
+        committedAny = true;
       forgetOpenRows();
     }
 
@@ -7735,10 +7756,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             try {
               yield new Date(Long.parseLong(s));
             } catch (NumberFormatException ignored) {
-              final Long millis = DateUtils.dateTimeToTimestamp(db, s, ChronoUnit.MILLIS);
-              if (millis == null)
-                throw cannotConvert(propName, t, v);
-              yield new Date(millis);
+              // the exact conversion: a date whose milliseconds do not fit a long is refused instead of saturated (issue #9725)
+              yield new Date(DateUtils.dateTimeToTimestampExact(db, parseTemporalText(db, s, propName, t, v), ChronoUnit.MILLIS));
             }
           }
           default -> throw cannotConvert(propName, t, v);
@@ -7913,10 +7932,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             try {
               yield Instant.ofEpochMilli(Long.parseLong(s));
             } catch (final NumberFormatException ignored) {
-              final Long nanos = DateUtils.dateTimeToTimestamp(db, s, ChronoUnit.NANOS);
-              if (nanos == null)
-                throw cannotConvert(propName, t, v);
-              yield Instant.ofEpochSecond(0L, nanos);
+              // Straight to an Instant, not through a count of nanoseconds: that count saturates past 2262-04-11, so a later
+              // date was stored as that day, also in a DATETIME_SECOND or DATETIME_MICROS property, which holds it
+              yield parseTemporalText(db, s, propName, t, v).toInstant(ZoneOffset.UTC);
             }
           }
           default -> throw cannotConvert(propName, t, v);
@@ -7932,6 +7950,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private static IllegalArgumentException cannotConvert(final String propName, final Type type, final GrpcValue value) {
     return new IllegalArgumentException(
         "Cannot convert a gRPC value of kind " + value.getKindCase() + " to type " + type + " for property '" + propName + "'");
+  }
+
+  /**
+   * The text of a date or datetime value, as {@link DateUtils#parseDateTime} reads it: zone-less, anchored at UTC. The refusal of
+   * text that is no date is a {@code DateTimeParseException}, which is not an {@link IllegalArgumentException} and so answered
+   * {@code INTERNAL}, where HTTP answers the same text 400: it is refused here as the mistake of the caller it is.
+   */
+  private static LocalDateTime parseTemporalText(final Database db, final String text, final String propName, final Type type,
+      final GrpcValue value) {
+    try {
+      return DateUtils.parseDateTime(db, text);
+    } catch (final DateTimeException e) {
+      throw new IllegalArgumentException(
+          "Cannot convert a gRPC value of kind " + value.getKindCase() + " to type " + type + " for property '" + propName + "': "
+              + e.getMessage(), e);
+    }
   }
 
   private String generateTransactionId() {

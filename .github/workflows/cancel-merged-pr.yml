@@ -34,7 +34,8 @@ permissions: {}
 
 jobs:
   cancel:
-    if: github.event.pull_request.merged == true
+    # Pull requests of the bulk accounts are never built, scanned or reviewed here: they are not merged (their issues are fixed in groups).
+    if: ${{ github.event.pull_request.merged == true && !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
