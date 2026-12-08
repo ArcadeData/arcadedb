@@ -84,6 +84,7 @@ import com.arcadedb.query.opencypher.executor.steps.PropagateChainOp;
 import com.arcadedb.query.opencypher.executor.steps.RemoveStep;
 import com.arcadedb.query.opencypher.executor.steps.SetStep;
 import com.arcadedb.query.opencypher.executor.steps.SkipStep;
+import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.executor.steps.UnionStep;
 import com.arcadedb.query.opencypher.executor.steps.UnwindStep;
 import com.arcadedb.query.opencypher.executor.steps.VariableProjectionStep;
@@ -600,6 +601,9 @@ public class CypherExecutionPlan {
           if (answer != null)
             answer.keep(row);
         }
+        // A DELETE that deletes its nodes once its input is used up applies the deletes of the rows a LIMIT left unread. On the
+        // success path only: a failed statement is not read again for deletes its rollback discards (issue #13673)
+        DeleteStep.completeDelayedDeletes(context);
         // A row produced before a later row's label write still holds what that write deleted: answered with the live
         // records instead (issue #10614)
         if (answer != null)
@@ -847,6 +851,8 @@ public class CypherExecutionPlan {
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
     SubqueryPlans.install(context, outerContext, statement);
+    // A CALL { ... } IN TRANSACTIONS in a body that a batch runs is not the statement's outermost one (issue #13872)
+    SubqueryStep.inheritInsideBatch(context, outerContext);
 
     final SeedRowStep seedStep = new SeedRowStep(context);
     seedStep.seed(seedRow);
@@ -1562,6 +1568,8 @@ public class CypherExecutionPlan {
               if (keepRows)
                 results.keep(row);
             }
+            // as execute() does: the deletes a LIMIT left to a delayed DELETE, on the success path only (issue #13673)
+            DeleteStep.completeDelayedDeletes(context);
             redirectHeldRows(context, results);
           } finally {
             // The run is drained: no binding of a record a label write replaced is left to resolve (issue #12336)

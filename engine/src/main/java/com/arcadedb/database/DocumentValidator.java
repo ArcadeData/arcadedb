@@ -33,6 +33,7 @@ import com.arcadedb.utility.TimeBoundRegex;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -1343,6 +1344,36 @@ public class DocumentValidator {
     }
   }
 
+  /**
+   * The value of a DECIMAL property as a {@link BigDecimal}. A record keeps the value it was written with, and a DECIMAL
+   * declared after the record was written (or a bound added to one) finds a DOUBLE, FLOAT or integer there: every other numeric bound
+   * reads the value as a {@link Number}, and this one cast it, so every later save of such a record failed with a
+   * {@link ClassCastException} (issue #14469).
+   * <p>
+   * Any other value is read as the declaration of the property read it ({@link #validateStoredValue}, through
+   * {@link Type#convert}), so a value accepted there is compared the same way here. One that has no decimal (NaN, an infinity, a value
+   * of no numeric kind), which a database written before the declaration was held to its records can hold, is refused as a value of
+   * the wrong type, not with the {@link NumberFormatException} the conversion raises.
+   */
+  private static BigDecimal asDecimal(final Document document, final Property p, final Object value) {
+    if (value instanceof BigDecimal decimal)
+      return decimal;
+    if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte)
+      // the common stored shape of a number, and an allocation-light one: no text to print and parse
+      return BigDecimal.valueOf(((Number) value).longValue());
+
+    Object converted;
+    try {
+      converted = Type.convert(document.getDatabase(), value, BigDecimal.class, p);
+    } catch (final RuntimeException e) {
+      converted = null;
+    }
+    if (converted instanceof BigDecimal decimal)
+      return decimal;
+    throw validationException(document.getType(), p, ValidationException.Kind.TYPE,
+        "is declared as DECIMAL but a stored value cannot be read as such: " + printableValue(value));
+  }
+
   private static void validateMaxValue(final Document document, final Property p, final Object fieldValue, final String max) {
     // CHECK MAX VALUE
     final Type type = p.getType();
@@ -1379,7 +1410,7 @@ public class DocumentValidator {
     }
     case DECIMAL -> {
       final BigDecimal maxAsDecimal = new BigDecimal(max);
-      if (((BigDecimal) fieldValue).compareTo(maxAsDecimal) > 0)
+      if (asDecimal(document, p, fieldValue).compareTo(maxAsDecimal) > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
     }
     case STRING -> {
@@ -1388,9 +1419,7 @@ public class DocumentValidator {
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX_LENGTH, "contains more characters than " + max + " requested");
     }
     case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
-      final Date maxAsDate = boundAsDate(document, p, max, "max");
-      final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
-      if (fieldValueAsDate.compareTo(maxAsDate) > 0)
+      if (compareToDateBound(document, p, fieldValue, max, "max") > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX,
             "contains the date " + fieldValue + " which is after the last acceptable date (" + max + ")");
     }
@@ -1463,7 +1492,7 @@ public class DocumentValidator {
       }
       case DECIMAL -> {
         final BigDecimal minAsDecimal = new BigDecimal(min);
-        if (((BigDecimal) fieldValue).compareTo(minAsDecimal) < 0)
+        if (asDecimal(document, p, fieldValue).compareTo(minAsDecimal) < 0)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
         yield new ValidationResult(false, null);
       }
@@ -1474,9 +1503,7 @@ public class DocumentValidator {
         yield new ValidationResult(false, null);
       }
       case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
-        final Date minAsDate = boundAsDate(document, p, min, "min");
-        final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
-        if (fieldValueAsDate.compareTo(minAsDate) < 0)
+        if (compareToDateBound(document, p, fieldValue, min, "min") < 0)
           yield new ValidationResult(true,
               "contains the date " + fieldValue + " which precedes the first acceptable date (" + min + ")");
         yield new ValidationResult(false, null);
@@ -1693,9 +1720,10 @@ public class DocumentValidator {
    * into {@code LocalDateTime} instead does NOT agree: that conversion is a wall clock for one side and a UTC
    * rendering for the other, and the comparison comes out skewed by the offset.
    * <p>
-   * The cost is that a bound is compared at millisecond precision even on a {@code DATETIME_MICROS} property.
-   * Tightening that means settling which frame a date bound is written in, which is a question of its own and not
-   * one this fix answers.
+   * A {@code Date} holds milliseconds only, so on a {@code DATETIME_MICROS} or {@code DATETIME_NANOS} property the
+   * digits below the millisecond are compared apart, by {@link #compareToDateBound} (issue #14249), and only when the
+   * milliseconds tie. That does not bring the frame skew above back: a zone offset is a whole number of seconds, so
+   * the part of an instant below the millisecond is the same in every frame either side may be read in.
    */
   private static Date boundAsDate(final Document document, final Property p, final Object value, final String side) {
     try {
@@ -1709,12 +1737,46 @@ public class DocumentValidator {
   }
 
   /**
+   * Orders a date value against the MIN or MAX bound of its property: by milliseconds, which is what a {@link Date} holds, and, for
+   * a type that stores finer digits (DATETIME_MICROS, DATETIME_NANOS), by those digits when both fall in the same millisecond.
+   * Comparing {@link Date}s alone let any value within a millisecond of its bound through on either side of it.
+   */
+  private static int compareToDateBound(final Document document, final Property p, final Object fieldValue, final String bound,
+      final String side) {
+    final int byMillis = boundAsDate(document, p, fieldValue, "value").compareTo(boundAsDate(document, p, bound, side));
+    final Type type = p.getType();
+    if (byMillis != 0 || (type != Type.DATETIME_MICROS && type != Type.DATETIME_NANOS))
+      return byMillis;
+    return Integer.compare(nanosBelowTheMillisecond(document, fieldValue), nanosBelowTheMillisecond(document, bound));
+  }
+
+  /**
+   * The nanoseconds of a date value below its millisecond, 0 for a form that carries none. Only asked on a millisecond tie of
+   * a DATETIME_MICROS/DATETIME_NANOS property, so the conversion it allocates stays off the common validation path.
+   */
+  private static int nanosBelowTheMillisecond(final Document document, final Object value) {
+    try {
+      return Type.convert(document.getDatabase(), value, LocalDateTime.class) instanceof LocalDateTime time ?
+          time.getNano() % 1_000_000 :
+          0;
+    } catch (final IllegalArgumentException e) {
+      // a form with no digits below the millisecond to read (the date part alone, a number of milliseconds): the milliseconds decided
+      return 0;
+    }
+  }
+
+  /**
    * @param kind the constraint the value violates (issue #11314), which a protocol answers with its own code for it, or
    *             {@code null} when the refusal is the schema's own fault rather than the value's (a REGEXP that does not
    *             compile, a bound that is no date): passed explicitly at every call so no new refusal forgets it
    */
   private static void throwValidationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
       final String message) throws ValidationException {
-    throw new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
+    throw validationException(type, p, kind, message);
+  }
+
+  private static ValidationException validationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
+      final String message) {
+    return new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
   }
 }

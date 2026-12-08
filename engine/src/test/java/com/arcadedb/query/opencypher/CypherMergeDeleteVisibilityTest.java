@@ -188,6 +188,225 @@ class CypherMergeDeleteVisibilityTest {
   }
 
   /**
+   * Issue #15226: a CALL subquery, a COUNT / EXISTS / COLLECT subquery expression, a pattern comprehension and a MERGE after a
+   * DELETE read the graph once per row, so past 200 rows (two pull batches) they still saw the nodes the rows not pulled yet had
+   * not deleted. Neo4j plans its Eager between the DELETE and them: every statement below answers 0 there.
+   */
+  @Nested
+  class Issue15226ReadsAfterDelete extends StatementRunner {
+    private void create250() {
+      drain("UNWIND range(1, 250) AS i CREATE (:A {p: i})");
+    }
+
+    @Test
+    void callSubqueryAfterADeleteReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a CALL (a) { MATCH (b:A) RETURN count(b) AS k } RETURN sum(k) AS c")).isZero();
+      assertThat(single("MATCH (n) RETURN count(n) AS c")).isZero();
+    }
+
+    @Test
+    void callSubqueryWithAnImportingWithAfterADeleteReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a CALL { WITH a MATCH (b:A) RETURN count(b) AS k } RETURN sum(k) AS c")).isZero();
+    }
+
+    @Test
+    void countSubqueryAfterADeleteReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a RETURN sum(COUNT { MATCH (b:A) }) AS c")).isZero();
+    }
+
+    @Test
+    void countSubqueryInTheReturnRightAfterTheDeleteReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a RETURN sum(COUNT { MATCH (b:A) }) AS c")).isZero();
+    }
+
+    @Test
+    void collectSubqueryInAWithAfterADeleteReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a, COLLECT { MATCH (b:A) RETURN b.p } AS ps RETURN sum(size(ps)) AS c")).isZero();
+    }
+
+    @Test
+    void existsSubqueryInTheWhereOfAWithAfterADeleteReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a WHERE EXISTS { MATCH (b:A) } RETURN count(*) AS c")).isZero();
+    }
+
+    @Test
+    void existsSubqueryInTheWhereOfAMatchOfBoundNodesAfterADeleteReadsWhatIsLeft() {
+      create250();
+      drain("CREATE (:Z)");
+
+      // the MATCH names only a bound node, so its pattern reads nothing: its WHERE does
+      assertThat(single("MATCH (z:Z) MATCH (a:A) DETACH DELETE a WITH a, z MATCH (z) WHERE EXISTS { MATCH (b:A) } RETURN count(*) AS c"))
+          .isZero();
+    }
+
+    @Test
+    void patternComprehensionAfterADeleteReadsWhatIsLeft() {
+      drain("UNWIND range(1, 250) AS i CREATE (:A {p: i})-[:R]->(:B {p: i})");
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a RETURN sum(size([(x:B)<-[:R]-() | x])) AS c")).isZero();
+    }
+
+    @Test
+    void existsOfARelationshipPatternAfterADeleteReadsWhatIsLeft() {
+      drain("UNWIND range(1, 250) AS i CREATE (:A {p: i})-[:R]->(:B {p: i})");
+
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a WHERE EXISTS { (:B)<-[:R]-() } RETURN count(*) AS c")).isZero();
+    }
+
+    @Test
+    void countSubqueryInATopKOrderByAfterADeleteReadsWhatIsLeft() {
+      create250();
+
+      // every row counts 0 A nodes, so the tie is broken by p: the top-k sort evaluates its key as each row arrives
+      assertThat(single("MATCH (a:A) WITH a, a.p AS p DETACH DELETE a RETURN p AS c ORDER BY COUNT { MATCH (b:A) } DESC, p DESC LIMIT 1"))
+          .isEqualTo(250L);
+    }
+
+    @Test
+    void mergeAfterADeleteLooksUpWhatIsLeft() {
+      create250();
+
+      // every A is deleted before the MERGE of the first row runs: that one creates the node and the other rows match it
+      assertThat(single("MATCH (a:A) DETACH DELETE a WITH a MERGE (b:A {p: 250}) RETURN count(DISTINCT b) AS c")).isEqualTo(1L);
+      assertThat(single("MATCH (n) RETURN count(n) AS c")).isEqualTo(1L);
+    }
+
+    @Test
+    void theBarrierIsPlannedBetweenTheDeleteAndTheReads() {
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH a CALL (a) { MATCH (b:A) RETURN count(b) AS k } RETURN sum(k) AS c"))
+          .contains(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH a RETURN sum(COUNT { MATCH (b:A) }) AS c")).contains(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH a WHERE EXISTS { MATCH (b:A) } RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    @Test
+    void aDeleteFollowedByNoGraphReadKeepsStreaming() {
+      assertThat(explain("MATCH (n) DETACH DELETE n RETURN count(*) AS c")).doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH a RETURN count(*) AS c")).doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH a CALL (a) { RETURN 1 AS one } RETURN sum(one) AS c")).doesNotContain(EAGER);
+    }
+
+    @Test
+    void aSubqueryOfNothingButBoundNodesAfterADeleteNeedsNoBarrier() {
+      assertThat(explain("MATCH (a:A) DELETE a WITH a RETURN count(*) + sum(COUNT { MATCH (a) }) AS c")).doesNotContain(EAGER);
+    }
+
+    @Test
+    void aReadAfterAnAggregationNeedsNoBarrier() {
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH count(*) AS deleted RETURN deleted, COUNT { MATCH (b:A) } AS c")).doesNotContain(EAGER);
+    }
+
+    @Test
+    void theFilterOfAnAggregatingWithReadsAfterTheAggregationAndNeedsNoBarrier() {
+      create250();
+
+      // the WHERE and the ORDER BY of an aggregating WITH run once the aggregation has read every row
+      final String filter = "MATCH (a:A) DETACH DELETE a WITH count(a) AS deleted WHERE NOT EXISTS { MATCH (b:A) } RETURN deleted AS c";
+      assertThat(explain(filter)).doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH count(a) AS deleted ORDER BY COUNT { MATCH (b:A) } RETURN deleted AS c"))
+          .doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a RETURN count(a) AS c ORDER BY COUNT { MATCH (b:A) }")).doesNotContain(EAGER);
+      assertThat(single(filter)).isEqualTo(250L);
+    }
+
+    @Test
+    void theItemsOfAnAggregatingWithReadPerRowAndGetTheBarrier() {
+      create250();
+
+      final String statement = "MATCH (a:A) DETACH DELETE a WITH sum(COUNT { MATCH (b:A) }) AS n RETURN n AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isZero();
+    }
+
+    @Test
+    void aCallBodyThatReadsOnlyTheNodeItsLeadingWithImportsNeedsNoBarrier() {
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL { WITH a MATCH (a) RETURN 1 AS k } RETURN count(*) AS c")).doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL { WITH * MATCH (a) RETURN 1 AS k } RETURN count(*) AS c")).doesNotContain(EAGER);
+      // what the leading WITH does not import is not bound in the body
+      assertThat(explain("MATCH (z) MATCH (a:A) DELETE a WITH a, z CALL { WITH a MATCH (z) RETURN 1 AS k } RETURN count(*) AS c"))
+          .contains(EAGER);
+    }
+
+    @Test
+    void aCallBodyThatReadsOnlyANodeItRebindsNeedsNoBarrier() {
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL (a) { WITH a AS b MATCH (b) RETURN 1 AS one } RETURN count(*) AS c"))
+          .doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL (a) { UNWIND [a] AS b MATCH (b) RETURN 1 AS one } RETURN count(*) AS c"))
+          .doesNotContain(EAGER);
+    }
+
+    @Test
+    void aNodeAWithOfTheCallBodyDropsIsReadAgain() {
+      create250();
+
+      // past the WITH, a is not bound in the body any more: MATCH (a) scans the nodes that are left
+      final String statement = "MATCH (a:A) DETACH DELETE a WITH a CALL (a) { WITH 1 AS x MATCH (a) RETURN count(a) AS k } RETURN sum(k) AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isZero();
+    }
+
+    @Test
+    void theSkipOfAWithIsEvaluatedWithNoNameBound() {
+      create250();
+
+      // WithStep evaluates SKIP against an empty row once it has pulled its input: a is a node of its own there, every A left
+      final String statement = "MATCH (a:A) DETACH DELETE a WITH 1 AS x SKIP COUNT { MATCH (a:A) } RETURN count(*) AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+    }
+
+    @Test
+    void theSkipOfAWithInACallBodyIsEvaluatedWithNoNameBound() {
+      create250();
+
+      // the body runs the same WithStep: a in its SKIP is a node of its own, so the COUNT reads every A left
+      final String statement = "MATCH (a:A) DETACH DELETE a CALL (a) { WITH a SKIP COUNT { MATCH (a:A) } RETURN 1 AS k } RETURN count(*) AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+    }
+
+    @Test
+    void theWhereOfAWithSeesTheNamesBoundBeforeIt() {
+      // the WHERE of a WITH is evaluated against the incoming row as well as the projection, so a is still the bound node there
+      assertThat(explain("MATCH (a:A) DELETE a WITH a AS x WHERE EXISTS { MATCH (a) } RETURN count(*) AS c")).doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DELETE a WITH a AS x WHERE EXISTS { MATCH (b) } RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    @Test
+    void matchAfterADeleteInACallSubqueryReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) CALL (a) { DETACH DELETE a } WITH a MATCH (b:A) RETURN count(*) AS c")).isZero();
+    }
+
+    @Test
+    void countSubqueryAfterADeleteInACallSubqueryReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) CALL (a) { DETACH DELETE a } WITH a RETURN sum(COUNT { MATCH (b:A) }) AS c")).isZero();
+    }
+
+    @Test
+    void countSubqueryAfterADeleteInAForeachReadsWhatIsLeft() {
+      create250();
+
+      assertThat(single("MATCH (a:A) FOREACH (x IN [1] | DETACH DELETE a) WITH a RETURN sum(COUNT { MATCH (b:A) }) AS c")).isZero();
+    }
+  }
+
+  /**
    * Issue #14569: a MERGE that looks up a label an earlier MERGE of the same statement creates matched only the nodes created so
    * far, so past 200 rows (two pull batches) the answer depended on how many rows the statement carried.
    */

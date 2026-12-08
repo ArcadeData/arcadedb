@@ -354,7 +354,8 @@ class CypherCountPushDownRegressionTest {
     /** A bound value that is not a vertex matches no node pattern, whichever plan answers it. */
     @Test
     void aSeededNameBoundToANonVertexMatchesNothing() {
-      assertThat(countsOf("UNWIND [1, 2] AS p RETURN COUNT { (p)-[:LINKS]->(:Q) } AS c"))
+      // bound through a property, a kind known only at run time: an UNWIND over literals is refused when the statement is parsed (#14193)
+      assertThat(countsOf("MATCH (q:Q) WHERE q.k < 3 WITH q.k AS p RETURN COUNT { (p)-[:LINKS]->(:Q) } AS c"))
           .containsExactly(0L, 0L);
     }
 
@@ -643,7 +644,7 @@ class CypherCountPushDownRegressionTest {
           "MERGE (m:Big {k: 1}) RETURN count(m)",
           "MATCH (m:Big) FOREACH (i IN [1] | SET m.k = i) RETURN count(m)",
           "MATCH (m:Big) CALL { MATCH (x:Big) RETURN count(x) AS c } RETURN c",
-          "MATCH (m:Big) CALL db.ping() YIELD ok RETURN ok")) {
+          "MATCH (m:Big) CALL db.ping() YIELD success RETURN success")) {
         final CypherReferencedVariables referenced = referencedBy(query);
         assertThat(referenced.isComplete()).as(query).isFalse();
         assertThat(referenced.referencesAny(Set.of("anything"))).as(query).isTrue();
