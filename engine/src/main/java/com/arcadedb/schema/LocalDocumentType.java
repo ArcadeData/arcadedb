@@ -87,7 +87,9 @@ public class LocalDocumentType implements DocumentType {
    * a future caller that locks this and then calls {@code rename()} for a nested call, and never published its rename.
    * <p>
    * Lock hierarchy: this lock is taken BEFORE the database write lock, never after. No path may hold the database
-   * write lock and then call {@code rename()} (today only {@code ALTER TYPE} does, without holding it).
+   * write lock and then call {@code rename()} (today only {@code ALTER TYPE} does, without holding it). {@link LocalSchema#dropType}
+   * takes it the same way, so a drop never runs in the middle of the moves of the files of a rename (#14340): from inside a schema
+   * frame, which already owns the write lock, it only tries the lock and refuses the drop when a rename holds it.
    */
   final ReentrantLock renameLock = new ReentrantLock();
 
@@ -183,6 +185,9 @@ public class LocalDocumentType implements DocumentType {
   private volatile TriggerLineage                   triggerLineage;
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
+  // The declarations the records of this type are validated against, stamped with the schema's types serial: see
+  // getPolymorphicProperties()
+  private volatile PolymorphicProperties            polymorphicProperties;
   // changed by ALTER TYPE ... CUSTOM and read by toJSON() after the schema lock is released: copy-on-write, an unmodifiable
   // map replaced as a whole, so neither a reader nor a schema reload ever sees it half changed (#9989)
   protected volatile Map<String, Object>            custom                       = Collections.emptyMap();
@@ -334,6 +339,19 @@ public class LocalDocumentType implements DocumentType {
   /** See {@link #hasBeforeCreateListeners()}. */
   public boolean hasAfterUpdateListeners() {
     return hasListenersInLineage(RecordEventsRegistry::hasAfterUpdateListeners);
+  }
+
+  /**
+   * Whether an AFTER UPDATE listener of a trigger registry of this type's lineage could fire: the listeners that are handed the
+   * content the update replaced. Unlike {@link #hasAfterUpdateListeners()} it leaves the listeners registered from Java on the type
+   * out, which are given the record alone.
+   */
+  public boolean hasAfterUpdateTriggerListeners() {
+    if (hasTriggers())
+      for (final RecordEventsRegistry registry : getTriggerLineage())
+        if (registry.hasAfterUpdateListeners())
+          return true;
+    return false;
   }
 
   private boolean hasListenersInLineage(final Predicate<RecordEventsRegistry> listening) {
@@ -823,16 +841,20 @@ public class LocalDocumentType implements DocumentType {
     // issue #10421: the files of the sub-indexes to drop are probed and locked before the first of them is dropped, so a refusal
     // leaves every one of them in place (the caller puts the link back). `dropping` says the first drop has started
     final List<Integer> fileIds = new ArrayList<>();
+    final List<IndexInternal> orphanIndexes = new ArrayList<>(orphans.size());
     for (final String indexName : orphans) {
       final IndexInternal orphan = schema.lookupIndex(indexName);
-      if (orphan != null)
+      if (orphan != null) {
         fileIds.addAll(orphan.getFileIds());
+        orphanIndexes.add(orphan);
+      }
     }
-    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, () -> {
-      dropping[0] = true;
-      schema.dropIndexes(orphans);
-      return null;
-    });
+    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, fileIds,
+        orphanIndexes, () -> {
+          dropping[0] = true;
+          schema.dropIndexes(orphans);
+          return null;
+        });
 
     // A wrapper whose LAST sub-index was one of the orphans has to leave its owner's index list too, or the next
     // schema serialization asks an empty TypeIndex for its property names and fails. LocalSchema's own leaf-drop
@@ -901,6 +923,11 @@ public class LocalDocumentType implements DocumentType {
     // capturing a name the first is in the middle of replacing and racing it over the same bucket files (#7937).
     renameLock.lock();
     try {
+      // A DROP OF THE TYPE THAT RAN WHILE THIS RENAME WAITED FOR THE LOCK (OR BEFORE IT WAS CALLED, ON A TYPE RESOLVED EARLIER) LEFT THIS
+      // OBJECT OUT OF THE SCHEMA, WITH NO BUCKET: PUBLISHED UNDER THE NEW NAME IT WOULD BRING BACK A TYPE THAT CANNOT HOLD A RECORD (#14340).
+      // A drop cannot start from here to the end of the rename: it takes this lock first
+      if (schema.typeMap().get(name) != this)
+        throw new SchemaException("Type with name '" + name + "' was not found");
       renameAndPublish(newName);
     } finally {
       renameLock.unlock();
@@ -1002,7 +1029,10 @@ public class LocalDocumentType implements DocumentType {
     // Best effort: leadership or the peer set can still change before the session opens. A refusal from the session is
     // then met by the rollback below; this check only keeps the common refusal from moving any file at all.
     database.checkFileRenamesCanBePublished();
+    database.runFileRenames(() -> moveFilesAndPublish(database, oldName, newName));
+  }
 
+  private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
     final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(database.getFileManager());
 
     // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
@@ -1497,7 +1527,12 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * Returns all the properties defined in the type and subtypes.
+   * Returns the declarations the records of this type are validated against: its own, and every declaration of a super type that a
+   * walk up the super types reaches before any other declaration of the same name (#14766). A declaration that a type below it
+   * redeclares on every path up from this type stays shadowed by that redeclaration (#12030, #13177). Two super types on separate
+   * branches that both declare a name each hold the records of this type to their own declaration, because a record of this type is a
+   * record of both: until #14766 the two were one entry of a set by {@code equals()} (same name and kind), and only the first one in the
+   * lineage was enforced. Listed in lineage order, each declaration once by identity, so one name can appear more than once.
    *
    * @see {@link #getPolymorphicPropertyNames()}, {@link #getProperties()}
    */
@@ -1505,12 +1540,72 @@ public class LocalDocumentType implements DocumentType {
   public Collection<? extends Property> getPolymorphicProperties() {
     if (superTypes.isEmpty())
       return getProperties();
+    if (schema == null)
+      return collectPolymorphicProperties();
 
-    final Set<Property> allProperties = new HashSet<>(getProperties());
+    // Asked on every write by the validator: computed once per change of the types, as the lineage is
+    final long serial = schema.getTypesChangeSerial();
+    final PolymorphicProperties cached = polymorphicProperties;
+    if (cached != null && cached.serial() == serial)
+      return cached.properties();
+    final List<Property> computed = collectPolymorphicProperties();
+    polymorphicProperties = new PolymorphicProperties(serial, computed);
+    return computed;
+  }
+
+  private record PolymorphicProperties(long serial, List<Property> properties) {
+  }
+
+  private List<Property> collectPolymorphicProperties() {
     final LocalDocumentType[] lineage = getLineage();
-    for (int i = 1; i < lineage.length; i++)
-      allProperties.addAll(lineage[i].getProperties());
-    return allProperties;
+    // the names more than one type of the lineage declares: only those can be shadowed
+    final Set<String> declared = new HashSet<>();
+    Set<String> redeclared = null;
+    for (final LocalDocumentType type : lineage)
+      for (final String propertyName : type.properties.keySet())
+        if (!declared.add(propertyName)) {
+          if (redeclared == null)
+            redeclared = new HashSet<>();
+          redeclared.add(propertyName);
+        }
+
+    final List<Property> result = new ArrayList<>();
+    Map<String, Set<LocalDocumentType>> governing = null;
+    for (final LocalDocumentType type : lineage)
+      for (final Property property : type.properties.values()) {
+        if (redeclared != null && redeclared.contains(property.getName())) {
+          if (governing == null)
+            governing = new HashMap<>();
+          if (!governing.computeIfAbsent(property.getName(), this::typesDeclaringFirst).contains(type))
+            continue;
+        }
+        result.add(property);
+      }
+    return Collections.unmodifiableList(result);
+  }
+
+  /**
+   * The types whose declaration of {@code propertyName} a walk up from this type reaches before any other declaration of it: the walk
+   * does not go past a type that declares the name. Iterative and each type visited once, like {@link #collectLineage}, so a deep
+   * lattice costs its size.
+   */
+  private Set<LocalDocumentType> typesDeclaringFirst(final String propertyName) {
+    final Set<LocalDocumentType> result = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Set<LocalDocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final ArrayDeque<LocalDocumentType> pending = new ArrayDeque<>();
+    pending.push(this);
+    visited.add(this);
+    while (!pending.isEmpty()) {
+      final LocalDocumentType type = pending.pop();
+      if (type.properties.containsKey(propertyName)) {
+        result.add(type);
+        continue;
+      }
+      for (final LocalDocumentType superType : type.superTypes)
+        if (visited.add(superType))
+          pending.push(superType);
+    }
+    return result;
   }
 
   /**
@@ -2442,9 +2537,18 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public int getBucketIndexByKeys(final List<String> propertyNames, final Object[] keys, final boolean async) {
+    // No bucket holds no record, so there is no bucket to prune to: -1 lets the caller read all of them, that is none. A refusal
+    // here failed every polymorphic lookup through a parent (an insert into the parent, its partition pruned query) as soon as
+    // one sub type had no bucket left (#14177).
     if (buckets.isEmpty())
-      throw new SchemaException(
-          "Cannot retrieve a bucket for keys '" + Arrays.toString(keys) + "' because there are no buckets associated");
+      return -1;
+    // A stale partition mapping cannot tell: some records sit outside the bucket their keys hash to now. The type's own
+    // callers check the flag first, but a SUB type reached by the polymorphic lookup of its parent (the parent's index, the
+    // planner's partition pruning) is only asked here, and pruning it to the hashed bucket missed its stale records (#14177).
+    if (needsRepartition.get()) {
+      warnIfNeedsRepartition();
+      return -1;
+    }
     return bucketSelectionStrategy.getBucketIdByKeys(propertyNames, keys, async);
   }
 
@@ -3781,14 +3885,18 @@ public class LocalDocumentType implements DocumentType {
     // bucket detached with the sub-indexes before it gone and the ones after it pointing at a bucket the type no longer has.
     // Their files are probed, and their locks taken once, before anything changes; the drops below re-acquire what is held
     final List<Integer> subIndexFiles = new ArrayList<>();
+    final List<IndexInternal> subIndexes = new ArrayList<>();
     for (final TypeIndex idx : getAllIndexes(true))
       for (final IndexInternal subIndex : idx.getIndexesOnBuckets())
-        if (subIndex.getAssociatedBucketId() == bucket.getFileId())
+        if (subIndex.getAssociatedBucketId() == bucket.getFileId()) {
           subIndexFiles.addAll(subIndex.getFileIds());
-    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, () -> {
-      detachBucketAndDropItsSubIndexes(bucket);
-      return null;
-    });
+          subIndexes.add(subIndex);
+        }
+    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, subIndexFiles,
+        subIndexes, () -> {
+          detachBucketAndDropItsSubIndexes(bucket);
+          return null;
+        });
   }
 
   private void detachBucketAndDropItsSubIndexes(final Bucket bucket) {
@@ -3905,6 +4013,8 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
+    if (SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
     return recordFileChanges(() -> {
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
@@ -4243,15 +4353,19 @@ public class LocalDocumentType implements DocumentType {
 
   /**
    * Holds the stored records of this type, and of its sub types, against the properties {@code superType} would add to what they see
-   * (issue #12030). A property this type already sees, declared here or inherited from another super type, is not new to its records:
-   * the write path validates the polymorphic properties as a set, where equal ones (same name, declared type and element type) are one.
-   * A same-name property of another declared type is NOT the same one, both are validated, so it is not skipped.
+   * (issue #12030). A declaration this type already sees is not new to its records, and one whose name this type declares itself stays
+   * shadowed by that declaration. Any other declaration is new, also when it is equal to one inherited from another super type (same
+   * name and kind): the write path holds the records to both (#14766). A sub type that redeclares the name is passed over by
+   * {@link ExistingRecordsCheck#requireInheritedDeclarations}.
    */
   private void checkStoredRecordsMeetInheritedProperties(final LocalDocumentType superType) {
-    final Collection<? extends Property> seen = getPolymorphicProperties();
+    // By identity: a declaration of a sibling super type equal() to one this type already sees is a constraint of its own (#14766)
+    final Set<Property> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    seen.addAll(getPolymorphicProperties());
     final List<Property> inherited = new ArrayList<>();
     for (final Property property : superType.getPolymorphicProperties())
-      if (!seen.contains(property))
+      // a name this type declares itself stays governed by its own declaration
+      if (!seen.contains(property) && !properties.containsKey(property.getName()))
         inherited.add(property);
     if (!inherited.isEmpty())
       ExistingRecordsCheck.requireInheritedDeclarations(schema.getDatabase(), this, superType.getName(), inherited);
