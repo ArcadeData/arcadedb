@@ -44,6 +44,8 @@ concurrency:
 
 jobs:
   no-tracked-file-ignored:
+    # Pull requests of the bulk accounts are never built, scanned or reviewed here: they are not merged (their issues are fixed in groups).
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'pull_request_target' || !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login) }}
     name: No tracked file matches .gitignore
     runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     steps:

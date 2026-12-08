@@ -48,7 +48,7 @@ final class ProjectionValidator {
    * Deliberately not the same question as "what is in scope here", which for an {@code EXISTS { } / COUNT { } /
    * COLLECT { }} body also includes every variable the enclosing row seeds it with ({@link VariableScopeValidator#checkSubqueryExpressionScope}):
    * a body that does nothing but {@code RETURN *} must still be rejected, exactly as a standalone {@code RETURN *}
-   * is, and is (see {@code CypherSubqueryBodyIssue5656Test#returnStarWithNothingInScopeIsRejectedInsideABodyAsOutsideOne}).
+   * is, and is (see {@code CypherSubqueryBodyRegressionTest.SubqueryBody#returnStarWithNothingInScopeIsRejectedInsideABodyAsOutsideOne}).
    * <p>
    * Before issue #6135 this only looked at the statement's {@code MATCH} patterns and {@code UNWIND} variables, so a
    * name put into scope any other way - a {@code WITH} projection, a {@code CALL ... YIELD} output, or a variable a
@@ -151,9 +151,13 @@ final class ProjectionValidator {
     for (final NodePattern node : path.getNodes())
       if (node.getVariable() != null && !node.getVariable().isEmpty())
         return true;
-    for (final RelationshipPattern rel : path.getRelationships())
+    for (final RelationshipPattern rel : path.getRelationships()) {
       if (rel.getVariable() != null && !rel.getVariable().isEmpty())
         return true;
+      // The variables of a quantified path pattern are its group variables (issue #13886)
+      if (rel instanceof QuantifiedPathPattern quantified && !quantified.getGroupVariables().isEmpty())
+        return true;
+    }
     return false;
   }
 
@@ -251,18 +255,15 @@ final class ProjectionValidator {
   // ==========================================
 
   static void validateExpressionAliases(final CypherStatement statement) {
-    // In WITH, non-variable expressions (aggregations, function calls, arithmetic, etc.)
-    // must have an alias. Simple variable references don't need one.
+    // In WITH only a variable or a map projection of one ({@code WITH n, n {.a}}) may go without an alias, as in Neo4j: a property, a
+    // literal, a parameter, a function call or any other expression must be aliased, or its column would be dropped silently (issue #14026)
     for (final WithClause withClause : statement.getWithClauses()) {
-      // Only enforce if WITH has aggregations (mixed aggregation/non-aggregation context)
-      if (withClause.hasAggregations()) {
-        for (final ReturnClause.ReturnItem item : withClause.getItems()) {
-          final Expression expr = item.getExpression();
-          if (expr instanceof FunctionCallExpression && ((FunctionCallExpression) expr).isAggregation()) {
-            if (item.getAlias() == null)
-              throw new CommandParsingException("NoExpressionAlias: Expression in WITH must be aliased (use AS)");
-          }
-        }
+      for (final ReturnClause.ReturnItem item : withClause.getItems()) {
+        if (item.isStar() || item.getAlias() != null)
+          continue;
+        final Expression expr = item.getExpression();
+        if (!(expr instanceof VariableExpression) && !(expr instanceof MapProjectionExpression))
+          throw new CommandParsingException("NoExpressionAlias: Expression in WITH must be aliased (use AS)");
       }
     }
   }
