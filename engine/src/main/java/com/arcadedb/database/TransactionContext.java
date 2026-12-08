@@ -555,6 +555,8 @@ public class TransactionContext implements Transaction {
   // save, and refused the record a restore completed and put back to that value. Only a restore fills it
   private       Map<RID, Map<String, Object>>        readonlyValuesOfDeferredWrites = null;
   private       Database.TRANSACTION_ISOLATION_LEVEL isolationLevel              = Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
+  // #14899: the commit of this REPEATABLE_READ transaction reached its unique-key check, see releaseSnapshot()
+  private       boolean                              snapshotReleased;
   // INVARIANT (#4941/#4959): this field is written by exactly two paths. (1) setRequester(), the explicit
   // protocol-session identity, which always wins. (2) captureRequester(), the lazy owner-thread capture,
   // called ONLY from the lock-ACQUISITION paths (lockFilesInOrder's tryLockFiles, LocalDatabase's
@@ -636,6 +638,7 @@ public class TransactionContext implements Transaction {
 
     // #10712: THE COUNTERS A REPEATABLE_READ TRANSACTION PINS ARE ITS OWN, AS reset() ALSO SAYS
     snapshotBucketCounts = null;
+    snapshotReleased = false;
 
     status = STATUS.BEGUN;
     replicationBasePosition = -1L;
@@ -908,9 +911,36 @@ public class TransactionContext implements Transaction {
    * keeps its level after the transaction ended (a session restarts its transaction at it), so a read outside a transaction must not
    * pin pages or snapshots as a {@code REPEATABLE_READ} transaction does: nothing would ever release them, and every later read of the
    * thread, the next transaction's included, would answer from them.
+   * <p>
+   * A commit ends it before the transaction does, at its unique-key check: see {@link #releaseSnapshot()}.
    */
   public boolean isRepeatableRead() {
-    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive();
+    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive() && !snapshotReleased;
+  }
+
+  /**
+   * Ends the snapshot of a {@code REPEATABLE_READ} transaction that is committing: the pages it pinned are released and nothing is
+   * pinned any more, so every read from here on answers as under {@code READ_COMMITTED}. The commit calls it before its unique-key
+   * check, which asks about the state the commit is going to change, not about the one the application read (#14899): a key another
+   * transaction committed into the bucket index of another bucket is only in the current pages, and this transaction writes none of
+   * that index, so no page-version check would refuse it. Releasing everything, rather than the files the check is known to read,
+   * covers the records it loads too (a holder of the key, in whichever bucket).
+   * <p>
+   * The pages the transaction wrote are not released and keep the version they were read at, so the commit still refuses a
+   * concurrent change to a record it wrote. Every record is written by the time this runs: what follows writes index pages, on
+   * their current version as a {@code READ_COMMITTED} commit does, and the commit-time merges replay on a newer page only the
+   * record writes they can check byte for byte.
+   */
+  void releaseSnapshot() {
+    if (status != STATUS.COMMIT_1ST_PHASE)
+      return;
+    // CHECKED AT EVERY ISOLATION LEVEL, SO ANY COMMIT OF A UNIQUE KEY IN THE TESTS CATCHES A WRITE MOVED PAST THIS POINT
+    assert updatedRecords == null : "records must be written before the unique-key check of the commit (#14899)";
+    if (!isRepeatableRead())
+      return;
+    // NOT clear(): reset() tells an oversized table to replace by its size, which would be 0 by then
+    immutablePages = clearOrReplace(immutablePages, PAGES_CACHE_CAPACITY);
+    snapshotReleased = true;
   }
 
   /** #5064: see the {@code remotelyCommitted} field - HA-layer only, call after quorum commit, before phase 2. */
@@ -5012,7 +5042,7 @@ public class TransactionContext implements Transaction {
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
-      indexChanges.commit();
+      indexChanges.commit(this);
 
       // #11526: the index replay writes only the files addFilesToLock named, so what this finds is a file an enclosing frame of this
       // requester already holds (tryLockFiles leaves those out of lockedFiles: a sparse vector index flushing its own transaction
@@ -5975,6 +6005,7 @@ public class TransactionContext implements Transaction {
     snapshotChunkChains = null;
     snapshotRecordContents = null;
     snapshotBucketCounts = null;
+    snapshotReleased = false;
     bucketRecordDelta.clear();
     if (deletedRecordsInTx.size() > DELETED_SET_CAPACITY * 3 / 4)
       deletedRecordsInTx = new RidHashSet(DELETED_SET_CAPACITY);
