@@ -95,11 +95,14 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1130,6 +1133,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     // A database whose crash recovery stopped short is quarantined before this node can serve it or lead with it, and is
     // re-installed from the cluster (issue #11250)
     stateMachine.quarantineDatabasesWithIncompleteRecovery();
+    // So is one the previous run left the marker of a schema session for (issue #14592): its copy may hold a change no entry
+    // accounts for, or lack one the log commits
+    stateMachine.quarantineDatabasesWithAnOpenSchemaSession();
 
     raftClient = buildRaftClient(raftGroup, properties, parameters);
 
@@ -2109,7 +2115,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * change to any of them would otherwise reopen without a test noticing.
    */
   public void stop() {
-    shutdownRequested = true;
+    // First, while every monitor, the Raft client and the follower links are still up (issue #12240): the hand-off
+    // ranks its candidates on the lag and reachability those keep current, and sends the transfer through the client.
+    // After shutdownRequested is raised, so no channel recovery or in-place restart starts while it runs. A server
+    // shutdown has done it already (issue #15238): this is then a no-op that keeps that hand-off's outcome.
+    prepareForShutdown();
     final ApplyBackPressure backPressure = applyBackPressure;
     if (backPressure != null) {
       ApplyBackPressure.unregister(localPeerId.toString(), backPressure);
@@ -2224,6 +2234,142 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
 
     LogManager.instance().log(this, Level.INFO, "RaftHAServer stopped");
+  }
+
+  /** What the leadership hand-off of {@link #stop()} did (issue #12240). */
+  enum ShutdownHandOff {
+    /** {@code arcadedb.ha.leaderHandOffOnShutdown} is false, or its budget is 0 or less. */
+    DISABLED,
+    /** This node was not the leader, or Raft was not running: nothing to hand off. */
+    NOT_LEADER,
+    /** This node is the only voter: there is nobody to hand the leadership to. */
+    SOLE_VOTER,
+    /** Leadership settled on another peer before Raft was closed. */
+    HANDED_OFF,
+    /** No follower was eligible, or none took the leadership within the budget: the shutdown went on without it. */
+    NOT_HANDED_OFF
+  }
+
+  private volatile ShutdownHandOff shutdownHandOff;
+
+  /** Serialises {@link #prepareForShutdown()}: a second caller waits for the hand-off the first one runs, then finds it done. */
+  private final Object shutdownPreparationLock = new Object();
+  private       boolean shutdownPrepared;
+
+  /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
+  ShutdownHandOff getShutdownHandOff() {
+    return shutdownHandOff;
+  }
+
+  /**
+   * The first step of every shutdown of this node: raises {@link #shutdownRequested} and hands the leadership off
+   * ({@link #handOffLeadershipOnShutdown()}), once. It is the first call of {@link #stop()}, and
+   * {@code ArcadeDBServer.stopInternal()} asks for it through {@code RaftHAPlugin.prepareForShutdown()} before it stops
+   * any plugin (issue #15238): the plugins stop in the reverse of their discovery order, so those registered after the
+   * Raft plugin are stopped before {@code stop()} runs, and the auto-backup scheduler is one of them, waiting up to 30 s
+   * for a running backup. A leader that handed off only in {@code stop()} then kept the leadership for that wait, or was
+   * killed before it (a Kubernetes pod after its termination grace period) and left the followers to wait out an
+   * election timeout, the outage the hand-off exists to avoid (#12240).
+   * <p>
+   * Run again only when it has something left to do, so the outcome of the early hand-off is not overwritten by the one
+   * {@code stop()} would run next, which finds this node a follower: when this node is the leader again (Raft stays up
+   * until {@code stop()} closes it, so a follower can win an election while the plugins stop), and the earlier attempt
+   * did not already spend the budget without finding a follower to take the leadership (a second wait of the same
+   * length would double the shutdown for nothing). Never throws.
+   */
+  void prepareForShutdown() {
+    shutdownRequested = true;
+    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdownUnlessDone,
+        "Error on handing off the leadership before shutdown", true);
+  }
+
+  private void handOffLeadershipOnShutdownUnlessDone() {
+    synchronized (shutdownPreparationLock) {
+      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF || !isLeader()))
+        return;
+      shutdownPrepared = true;
+      handOffLeadershipOnShutdown();
+    }
+  }
+
+  /**
+   * Hands this leader's leadership to a caught-up, reachable follower before {@link #stop()} closes Raft (issue #12240),
+   * so a graceful shutdown of the leader (a Kubernetes node drain, a rolling restart) does not leave the cluster without
+   * a leader for a whole election timeout.
+   * <p>
+   * The targeted path only ({@code transferLeadership(budget, false)}: the candidates of
+   * {@link StepDownTargets#selectStepDownTargets}, each with a slice of the budget): a bare step-down is the leaderless
+   * election timeout this exists to avoid (#8557). It moves the leadership and nothing else: the node stays a member of
+   * the configuration (#5275). When no follower is eligible or the budget runs out, it logs and returns, and the
+   * shutdown goes on as it would without it.
+   */
+  ShutdownHandOff handOffLeadershipOnShutdown() {
+    final long budgetMs = configuration.getValueAsLong(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS);
+    final ShutdownHandOff outcome;
+    if (!configuration.getValueAsBoolean(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN) || budgetMs <= 0)
+      outcome = ShutdownHandOff.DISABLED;
+    else if (raftServer == null || raftClient == null || !isLeader())
+      outcome = ShutdownHandOff.NOT_LEADER;
+    else if (isSoleVoter())
+      outcome = ShutdownHandOff.SOLE_VOTER;
+    else {
+      LogManager.instance().log(this, Level.INFO, "Shutting down the leader: handing off the leadership first (budget %d ms)",
+          budgetMs);
+      final long start = System.currentTimeMillis();
+      // The budget plus the settle waits the transfer may add after it (one in the targeted transfer, one in the
+      // candidate loop), which is the bound the setting's description promises.
+      final long boundMs = budgetMs + 2 * clusterManager.leaderConfirmGraceMs;
+      final Boolean handedOff = runHandOffWithinBound(() -> transferLeadership(budgetMs, false), boundMs);
+      if (handedOff == null) {
+        outcome = ShutdownHandOff.NOT_HANDED_OFF;
+        LogManager.instance().log(this, Level.WARNING,
+            "The leadership hand-off before shutdown did not return within %d ms (the transfer RPC got no answer): "
+                + "abandoning it, the followers elect a new leader after their election timeout", boundMs);
+      } else if (handedOff) {
+        outcome = ShutdownHandOff.HANDED_OFF;
+        LogManager.instance().log(this, Level.INFO, "Leadership handed off to %s before shutdown in %d ms", getLeaderId(),
+            System.currentTimeMillis() - start);
+      } else {
+        outcome = ShutdownHandOff.NOT_HANDED_OFF;
+        LogManager.instance().log(this, Level.WARNING,
+            "Could not hand off the leadership before shutdown within %d ms (no caught-up, reachable follower took it): "
+                + "the followers elect a new leader after their election timeout", budgetMs);
+      }
+    }
+    shutdownHandOff = outcome;
+    return outcome;
+  }
+
+  /**
+   * Runs the shutdown hand-off on its own daemon thread and waits for it at most {@code boundMs} (review of PR
+   * #13981). The deadline checks inside the transfer run only between its attempts: the call itself goes through the
+   * shared Raft client, whose {@link #DATA_CLIENT_RETRY_POLICY} re-issues an RPC that gets no answer up to 60 times,
+   * each waiting {@link #CLIENT_REQUEST_TIMEOUT_MS} plus the transfer timeout. A transport that stalls would then hold
+   * {@link #stop()} for minutes, past the time the process is given to stop. An abandoned transfer is interrupted, and
+   * the {@code raftClient.close()} that {@link #stop()} runs next ends any RPC it is still waiting on.
+   *
+   * @return the transfer's answer; {@code false} when it threw; {@code null} when it did not return within
+   *         {@code boundMs}
+   */
+  static Boolean runHandOffWithinBound(final BooleanSupplier transfer, final long boundMs) {
+    final FutureTask<Boolean> task = new FutureTask<>(transfer::getAsBoolean);
+    final Thread thread = new Thread(task, "arcadedb-raft-shutdown-hand-off");
+    thread.setDaemon(true);
+    thread.start();
+    try {
+      return task.get(boundMs, TimeUnit.MILLISECONDS);
+    } catch (final TimeoutException e) {
+      task.cancel(true);
+      return null;
+    } catch (final InterruptedException e) {
+      task.cancel(true);
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (final ExecutionException e) {
+      LogManager.instance().log(RaftHAServer.class, Level.WARNING, "Error on handing off the leadership before shutdown",
+          e.getCause());
+      return false;
+    }
   }
 
   /**
@@ -4031,7 +4177,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /** As {@link #ensureLinearizableRead()}, scoped to the database the read targets (issue #6760). */
   public void ensureLinearizableRead(final String databaseName) {
-    final long readIndex = appliedWaits.fetchReadIndex(true);
+    // Bounded by the quorum timeout, like the wait below (so the read gives up after at most twice that): the shared Raft
+    // client retries up to 60 times when no leader answers, which kept the request for over a minute (issue #11739 bounded
+    // the other ReadIndex caller the same way)
+    final long readIndex = appliedWaits.fetchReadIndex(true, quorumTimeout);
     if (!isLeader())
       throw new ReplicationException("Lost leadership after ReadIndex confirmation");
     // LINEARIZABLE: a timeout MUST throw (HTTP 503) - never silently degrade to a stale read. A removal from the
@@ -4053,7 +4202,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /** As {@link #ensureLinearizableFollowerRead()}, scoped to the database the read targets (issue #6760). */
   public void ensureLinearizableFollowerRead(final String databaseName) {
-    final long readIndex = appliedWaits.fetchReadIndex(false);
+    final long readIndex = appliedWaits.fetchReadIndex(false, quorumTimeout);
     // LINEARIZABLE: a timeout MUST throw (HTTP 503) - never silently degrade to a stale read. A removal from the
     // configuration during the wait refuses the read at once (issue #9606)
     waitForAppliedIndexForRead(databaseName, readIndex, Database.READ_CONSISTENCY.LINEARIZABLE);
@@ -4374,6 +4523,28 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   void refreshPeerCapabilities() {
     capabilityMonitor.refreshPeerCapabilities();
+  }
+
+  /**
+   * Runs again the security seed this node could not commit, if one is owed and nothing stands in its way any longer
+   * (issue #13447). See {@link MembershipSecuritySeeder#rerunOwedSeedIfDue}.
+   *
+   * @return whether a re-run was started
+   */
+  boolean rerunOwedSecuritySeedIfDue() {
+    final ArcadeStateMachine sm = getStateMachine();
+    return sm != null && sm.getMembershipSecuritySeeder().rerunOwedSeedIfDue();
+  }
+
+  /**
+   * Asks the leader again to confirm this node's security documents while they are unconfirmed since a snapshot
+   * install. See {@link SecurityCatchUp#askAgainIfUnconfirmed}.
+   *
+   * @return whether a request was submitted
+   */
+  boolean askAgainIfSecurityUnconfirmed() {
+    final ArcadeStateMachine sm = getStateMachine();
+    return sm != null && sm.getSecurityCatchUp().askAgainIfUnconfirmed(getServer(), this, System.nanoTime());
   }
 
   public boolean allPeersSupport(final String capability) {

@@ -23,11 +23,14 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.Function;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
+import com.arcadedb.function.coll.ApocCollSum;
+import com.arcadedb.function.coll.CollSum;
 import com.arcadedb.function.procedure.Procedure;
 import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.function.vector.VectorCreateFunction;
@@ -49,8 +52,13 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -117,7 +125,9 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     // Verify same function is returned with or without prefix
     assertThat(CypherFunctionRegistry.get("apoc.text.indexOf")).isSameAs(CypherFunctionRegistry.get("text.indexOf"));
     assertThat(CypherFunctionRegistry.get("apoc.map.merge")).isSameAs(CypherFunctionRegistry.get("map.merge"));
-    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isSameAs(CypherFunctionRegistry.get("coll.sum"));
+    // issue #13797: apoc.coll.sum is a function of its own (the sum of an empty list is null, as APOC answers it)
+    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isExactlyInstanceOf(ApocCollSum.class);
+    assertThat(CypherFunctionRegistry.get("coll.sum")).isExactlyInstanceOf(CollSum.class);
     assertThat(CypherFunctionRegistry.get("apoc.math.round")).isSameAs(CypherFunctionRegistry.get("math.round"));
     assertThat(CypherFunctionRegistry.get("apoc.convert.toString")).isSameAs(CypherFunctionRegistry.get("convert.toString"));
     assertThat(CypherFunctionRegistry.get("apoc.number.format")).isSameAs(CypherFunctionRegistry.get("number.format"));
@@ -702,6 +712,35 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   }
 
   @Test
+  void dateFormatPointInTimeIgnoresUnit() {
+    final StatelessFunction fn = CypherFunctionRegistry.get("date.format");
+    final long millis = 1705314600000L;
+    final Object[] points = { new Date(millis), Instant.ofEpochMilli(millis),
+        ZonedDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault()),
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault()) };
+    final String expected = (String) fn.execute(new Object[] { millis, "ms", "yyyy-MM-dd" }, null);
+    for (final Object point : points) {
+      assertThat(fn.execute(new Object[] { point, "ms", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+      assertThat(fn.execute(new Object[] { point, "s", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+      assertThat(fn.execute(new Object[] { point, "d", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+      assertThatThrownBy(() -> fn.execute(new Object[] { point, "bogus", "yyyy-MM-dd" }, null)).isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  @Test
+  void dateFormatNumericCountIsStillScaled() {
+    final StatelessFunction fn = CypherFunctionRegistry.get("date.format");
+    final String expected = (String) fn.execute(new Object[] { 1705314600000L, "ms", "yyyy-MM-dd" }, null);
+    assertThat(fn.execute(new Object[] { 1705314600L, "s", "yyyy-MM-dd" }, null)).isEqualTo(expected);
+  }
+
+  @Test
+  void dateFormatNumericOverflowIsAnError() {
+    final StatelessFunction fn = CypherFunctionRegistry.get("date.format");
+    assertThatThrownBy(() -> fn.execute(new Object[] { Long.MAX_VALUE, "d", "yyyy-MM-dd" }, null)).isInstanceOf(ArithmeticException.class);
+  }
+
+  @Test
   void dateField() {
     final StatelessFunction fn = CypherFunctionRegistry.get("date.field");
     // Test extracting year from a timestamp
@@ -780,10 +819,10 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final StatelessFunction decompress = CypherFunctionRegistry.get("util.decompress");
 
     final String original = "Hello, World! This is a test string for compression.";
-    final String compressed = (String) compress.execute(new Object[] { original, "gzip" }, null);
-    assertThat(compressed).isNotNull();
+    final byte[] compressed = (byte[]) compress.execute(new Object[] { original, Map.of("compression", "GZIP") }, null);
+    assertThat(compressed).isNotEmpty();
 
-    final String decompressed = (String) decompress.execute(new Object[] { compressed, "gzip" }, null);
+    final String decompressed = (String) decompress.execute(new Object[] { compressed, Map.of("compression", "GZIP") }, null);
     assertThat(decompressed).isEqualTo(original);
   }
 
@@ -971,7 +1010,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggNthOfNonNumericIndexIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.nth");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of("a", "b", "c"), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.nth()")
         .hasMessageContaining("LIST");
   }
@@ -980,11 +1019,11 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggSliceOfNonNumericBoundIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.slice");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), "not-a-number", 2 }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), 0, "not-a-number" }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
   }
@@ -993,7 +1032,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileContOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileContFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileCont()")
         .hasMessageContaining("LIST");
   }
@@ -1002,7 +1041,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileDiscOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileDiscFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileDisc()")
         .hasMessageContaining("LIST");
   }
@@ -1011,7 +1050,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void vectorCreateOfNonNumericDimensionIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new VectorCreateFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1.0, 2.0), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("vector_create()")
         .hasMessageContaining("LIST");
   }
@@ -1466,7 +1505,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.cosine");
     final double sim = (Double) fn.execute(new Object[] { List.of(1.0, 0.0), List.of(0.0, 1.0) }, null);
-    assertThat(sim).isCloseTo(0.0, within(0.001));
+    // (1 + cos) / 2, as Neo4j answers (issue #14116)
+    assertThat(sim).isCloseTo(0.5, within(0.001));
   }
 
   @Test
@@ -1483,8 +1523,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.euclidean");
     final double sim = (Double) fn.execute(new Object[] { List.of(0.0, 0.0), List.of(3.0, 4.0) }, null);
-    // Distance = 5.0, similarity = 1/(1+5) = 1/6 ≈ 0.1667
-    assertThat(sim).isCloseTo(1.0 / 6.0, within(0.001));
+    // Distance = 5.0, Neo4j similarity = 1/(1+d^2) = 1/26 (#13450)
+    assertThat(sim).isCloseTo(1.0 / 26.0, within(1e-9));
   }
 
   // ===================== POINT.WITHINBBOX FUNCTION TESTS =====================

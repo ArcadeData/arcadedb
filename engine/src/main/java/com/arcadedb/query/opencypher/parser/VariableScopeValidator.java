@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.query.opencypher.parser.CypherSemanticValidator.VarType;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.*;
 import java.util.*;
 
@@ -35,6 +36,9 @@ import java.util.*;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class VariableScopeValidator {
+  private static final String UNDEFINED_VARIABLE  = "UndefinedVariable: Variable '";
+  private static final String IMPORTING_WITH_RULE = "the importing WITH of a CALL subquery imports an outer variable only as a plain reference";
+
   private VariableScopeValidator() {
   }
 
@@ -62,6 +66,10 @@ final class VariableScopeValidator {
 
     void open() {
       open = true;
+    }
+
+    boolean isOpen() {
+      return open;
     }
 
     @Override
@@ -102,29 +110,40 @@ final class VariableScopeValidator {
         case MATCH:
           final MatchClause matchClause = entry.getTypedClause();
           if (matchClause.hasPathPatterns()) {
-            for (final PathPattern path : matchClause.getPathPatterns())
+            for (final PathPattern path : matchClause.getPathPatterns()) {
+              // A path variable binds a new name: one already bound was silently replaced by the path (issue #13880)
+              if (path.hasPathVariable())
+                checkNotAlreadyDeclared(path.getPathVariable(), scope);
               VariableBindingValidator.addBoundVarsFromPattern(path, scope);
-            for (final PathPattern path : matchClause.getPathPatterns())
+            }
+            for (final PathPattern path : matchClause.getPathPatterns()) {
               checkGroupWhereScope(path, scope);
+              // An inline property map reads the names of the clause and of the earlier ones: a name no clause bound was read as
+              // null, so the pattern matched nothing instead of being refused (issue #13848)
+              checkPatternPropertiesScope(path, scope);
+            }
           }
           // Validate WHERE clause references against scope
           if (matchClause.getWhereClause() != null)
             checkBooleanExpressionScope(matchClause.getWhereClause().getConditionExpression(), scope);
           break;
         case CREATE:
-          validateCreateClauseScope(entry.getTypedClause(), scope, shadowed);
+          validateCreateClauseScope(entry.getTypedClause(), scope, shadowed, true);
           break;
         case MERGE:
-          validateMergeClauseScope(entry.getTypedClause(), scope, shadowed);
+          validateMergeClauseScope(entry.getTypedClause(), scope, shadowed, true);
           break;
         case UNWIND:
           final UnwindClause unwindClause = entry.getTypedClause();
-          // The list expression in UNWIND may reference outer scope variables
-          // but the unwind variable itself is new
+          // The list reads the names in scope, and the variable is a new one: a name no clause bound was read as null (issue
+          // #13848), and a name already bound was silently replaced on every row (issue #13880)
+          checkExpressionScope(unwindClause.getListExpression(), scope);
+          checkNotAlreadyDeclared(unwindClause.getVariable(), scope);
           scope.add(unwindClause.getVariable());
           break;
         case LOAD_CSV:
           final LoadCSVClause loadCSVClause = entry.getTypedClause();
+          checkNotAlreadyDeclared(loadCSVClause.getVariable(), scope);
           scope.add(loadCSVClause.getVariable());
           break;
         case WITH:
@@ -183,7 +202,8 @@ final class VariableScopeValidator {
               // Non-aggregating WITH: ORDER BY can reference both original scope + aliases
               validatePlainOrderByScope(withClause.getItems(), withClause.getOrderByClause(), scope);
           }
-          // Reset scope to only projected aliases
+          // Reset scope to only projected aliases. An unaliased map projection, WITH n {.a}, binds its variable to the
+          // projected map (issue #13562)
           scope.clear();
           for (final ReturnClause.ReturnItem item : withClause.getItems()) {
             final String alias = item.getAlias();
@@ -191,6 +211,8 @@ final class VariableScopeValidator {
               scope.add(alias);
             else if (item.getExpression() instanceof VariableExpression)
               scope.add(((VariableExpression) item.getExpression()).getVariableName());
+            else if (item.getExpression() instanceof MapProjectionExpression projection)
+              scope.add(projection.getVariableName());
           }
           break;
         case SET:
@@ -237,18 +259,33 @@ final class VariableScopeValidator {
         case CALL:
           // Procedure CALL with YIELD — exported yield variables enter scope
           final CallClause callClause = entry.getTypedClause();
-          if (callClause != null && callClause.hasYield()) {
+          if (callClause == null)
+            break;
+          // The arguments read the names in scope: a name no clause bound was passed as null (issue #13848)
+          if (callClause.getArguments() != null)
+            for (final Expression argument : callClause.getArguments())
+              checkExpressionScope(argument, scope);
+          if (callClause.hasYield()) {
             if (callClause.isYieldAll()) {
               final List<String> yieldAllFields = CypherSemanticValidator.resolveYieldAllFieldNames(callClause);
-              if (yieldAllFields != null)
+              if (yieldAllFields != null) {
+                for (final String field : yieldAllFields)
+                  checkNotAlreadyDeclared(field, scope);
                 scope.addAll(yieldAllFields);
-              else if (scope instanceof Scope open)
+              } else if (scope instanceof Scope open)
                 // a call with no declared signature (a SQL function, a DEFINE FUNCTION) binds the columns its rows carry,
                 // known only when it runs: any name is accepted until a projection closes the scope (issue #12124)
                 open.open();
             } else
-              for (final CallClause.YieldItem item : callClause.getYieldItems())
+              for (final CallClause.YieldItem item : callClause.getYieldItems()) {
+                // A yielded column binds a new name: one already bound was silently replaced on every row (issue #13880). The
+                // binding variable of a SEARCH clause is the exception: a bound one restricts the search, it is not rebound
+                if (!(callClause instanceof SearchCallClause search && item.getOutputName().equals(search.getVariable())))
+                  checkNotAlreadyDeclared(item.getOutputName(), scope);
                 scope.add(item.getOutputName());
+              }
+            if (callClause.getYieldWhere() != null)
+              checkBooleanExpressionScope(callClause.getYieldWhere().getConditionExpression(), scope);
           }
           break;
         case SUBQUERY:
@@ -281,8 +318,10 @@ final class VariableScopeValidator {
                     scope.addAll(exported);
                   }
                 } else {
+                  // An unaliased map projection exports the column named after its variable (issue #13562)
                   final String exportedName = item.getAlias() != null ? item.getAlias()
-                      : item.getExpression() instanceof VariableExpression variable ? variable.getVariableName() : null;
+                      : item.getExpression() instanceof VariableExpression variable ? variable.getVariableName()
+                      : item.getExpression() instanceof MapProjectionExpression projection ? projection.getVariableName() : null;
                   if (exportedName == null)
                     continue;
                   // A subquery cannot export a name the outer scope already binds, imported or not (issue #11689)
@@ -337,8 +376,8 @@ final class VariableScopeValidator {
         case SET -> validateSetClauseScope(entry.getTypedClause(), scope);
         case REMOVE -> validateRemoveClauseScope(entry.getTypedClause(), scope);
         case DELETE -> validateDeleteClauseScope(entry.getTypedClause(), scope);
-        case CREATE -> validateCreateClauseScope(entry.getTypedClause(), scope, shadowed);
-        case MERGE -> validateMergeClauseScope(entry.getTypedClause(), scope, shadowed);
+        case CREATE -> validateCreateClauseScope(entry.getTypedClause(), scope, shadowed, false);
+        case MERGE -> validateMergeClauseScope(entry.getTypedClause(), scope, shadowed, false);
         case FOREACH -> validateForeachClauseScope(entry.getTypedClause(), scope, shadowed);
         default -> {
           // The parser rejects any other clause kind inside a FOREACH body before this runs.
@@ -347,8 +386,13 @@ final class VariableScopeValidator {
     }
   }
 
+  /**
+   * @param declaresNew whether the clause may only declare names the scope does not hold yet (issue #14161): a clause of the
+   *                    statement or of a {@code CALL { }} body is, the body of a {@code FOREACH} is not, whose loop Neo4j lets
+   *                    write against a name of the statement
+   */
   private static void validateCreateClauseScope(final CreateClause createClause, final Set<String> scope,
-      final Set<String> shadowed) {
+      final Set<String> shadowed, final boolean declaresNew) {
     if (createClause == null || createClause.isEmpty())
       return;
     for (final PathPattern path : createClause.getPathPatterns()) {
@@ -359,17 +403,51 @@ final class VariableScopeValidator {
       for (final RelationshipPattern rel : path.getRelationships())
         if (rel.hasProperties())
           checkPropertyValuesScope(rel.getProperties(), scope);
+      if (declaresNew && namesAreKnown(scope))
+        VariableBindingValidator.checkCreateRebinding(path, scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
       VariableBindingValidator.addBoundVarsFromPattern(path, scope);
+      checkDynamicLabelsScope(path, scope);
     }
   }
 
+  /**
+   * The {@code $(expr)} labels of a CREATE or MERGE pattern read the scope as its property values do. They were not walked, so
+   * an undefined name an expression does not evaluate ({@code $(coalesce('L', missing))}) let the statement run and write
+   * (issue #13996). Called once the pattern's own variables are in {@code scope}, which only widens what is accepted.
+   */
+  private static void checkDynamicLabelsScope(final PathPattern path, final Set<String> scope) {
+    for (final NodePattern node : path.getNodes())
+      if (node.hasDynamicLabels())
+        for (final Expression label : node.getDynamicLabels())
+          checkExpressionScope(label, scope);
+  }
+
+  /**
+   * Whether {@code scope} says which names are bound, which it does not after a {@code CALL ... YIELD *} of a call with no declared
+   * signature: every name is taken as defined there (see {@link Scope}), which is no reason to refuse one a clause declares.
+   */
+  private static boolean namesAreKnown(final Set<String> scope) {
+    return !(scope instanceof Scope open) || !open.isOpen();
+  }
+
   private static void validateMergeClauseScope(final MergeClause mergeClause, final Set<String> scope,
-      final Set<String> shadowed) {
+      final Set<String> shadowed, final boolean declaresNew) {
     if (mergeClause == null)
       return;
+    if (declaresNew && namesAreKnown(scope))
+      VariableBindingValidator.checkMergeRebinding(mergeClause.getPathPattern(), scope);
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
+    // The inline property values and the $(expr) labels of the pattern read the names in scope: a name no clause bound was read
+    // as null (issue #13848), and one an expression does not evaluate (coalesce(1, missing)) let the MERGE run and write (issue
+    // #13996). They are checked once the pattern's own variables are in scope: MERGE (a {x: 1})-[:R]->(b {y: a.x}) stays
+    // accepted, as Neo4j's Cypher 5 accepts it
+    final PathPattern path = mergeClause.getPathPattern();
+    if (path != null) {
+      checkPatternPropertiesScope(path, scope);
+      checkDynamicLabelsScope(path, scope);
+    }
     // Validate ON CREATE SET / ON MATCH SET variables
     validateSetClauseScope(mergeClause.getOnCreateSet(), scope);
     validateSetClauseScope(mergeClause.getOnMatchSet(), scope);
@@ -404,8 +482,10 @@ final class VariableScopeValidator {
     if (removeClause == null || removeClause.isEmpty())
       return;
     for (final RemoveClause.RemoveItem item : removeClause.getItems()) {
+      // The variable of an item is one the grammar read as a variable, never expression text: it is looked up whatever
+      // characters a quoted one holds (issue #13723)
       final String var = item.getVariable();
-      if (CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
+      if (var != null && !scope.contains(var))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
       final Expression target = item.getTargetExpression();
       if (target != null) {
@@ -443,7 +523,8 @@ final class VariableScopeValidator {
       else {
         explicitSeed = new Scope();
         for (final String v : scopeVariables) {
-          if (CypherSemanticValidator.isValidVariableName(v) && !outerScope.contains(v))
+          // an import is a variable by grammar: a quoted one is looked up whatever characters it holds (issue #13723)
+          if (!outerScope.contains(v))
             throw new CommandSemanticException("UndefinedVariable: Variable '" + v + "' not defined");
           explicitSeed.add(v);
         }
@@ -462,13 +543,16 @@ final class VariableScopeValidator {
       final Set<String> outerShadowed, final Set<String> explicitSeed) {
     final Set<String> seed;
     final Set<String> imported;
+    Set<String> plainlyImported = null;
     if (explicitSeed != null) {
       seed = new Scope(explicitSeed);
       imported = explicitSeed;
     } else if (startsWithImportingWith(branch)) {
-      // The importing WITH may reference outer variables; it then resets the scope to its projections,
-      // so exposing the whole outer scope here does not leak variables past the WITH.
-      seed = new Scope(outerScope);
+      // The importing WITH sees only the outer variables it imports, which is what SubqueryStep imports at run time
+      final WithClause importingWith = branch.getClausesInOrder().get(0).getTypedClause();
+      if (!hasStar(importingWith.getItems()))
+        plainlyImported = plainlyImportedNames(importingWith, outerScope);
+      seed = plainlyImported != null ? new Scope(plainlyImported) : new Scope(outerScope);
       imported = importedNamesFromLeadingWith(branch, outerScope);
     } else {
       seed = new Scope();
@@ -480,7 +564,56 @@ final class VariableScopeValidator {
     shadowed.addAll(outerShadowed);
     shadowed.removeAll(imported);
 
-    validateVariableScope(branch, seed, shadowed);
+    if (plainlyImported == null) {
+      validateVariableScope(branch, seed, shadowed);
+      return;
+    }
+    try {
+      validateVariableScope(branch, seed, shadowed);
+    } catch (final CommandSemanticException e) {
+      // An outer variable the body reads without the importing WITH naming it as a plain reference: name the rule. Decided from
+      // the refusal alone, never by validating the body again, which nested bodies would repeat at every level
+      final String name = undefinedVariableName(e);
+      if (name == null || !outerScope.contains(name) || plainlyImported.contains(name) || e.getMessage().contains(IMPORTING_WITH_RULE))
+        throw e;
+      throw new CommandSemanticException(UNDEFINED_VARIABLE + name + "' not defined: " + IMPORTING_WITH_RULE + " (WITH "
+          + name + "), not inside an alias, an expression, a WHERE or an ORDER BY");
+    }
+  }
+
+  /**
+   * The outer variables the importing WITH (not {@code WITH *}) of an implicit-scope subquery body names as a plain reference
+   * ({@code WITH i}, {@code WITH i AS i}): the same set {@code SubqueryStep#collectImportingWithVariables} imports at run time, and
+   * the only outer variables that WITH is validated against. Validated against the whole outer scope, an outer variable read only
+   * inside an alias or an expression ({@code WITH i AS q}, {@code WITH i + 1 AS q}), a WHERE or an ORDER BY of the importing WITH
+   * passed the check and read NULL, a NULL a writing body then wrote (issue #13282). Neo4j refuses the same statements
+   * ({@code Importing WITH should consist only of simple references to outer variables}). The regular scope walk then refuses
+   * every such read, nested {@code COLLECT}/{@code EXISTS}/{@code COUNT} bodies and locally bound names included.
+   */
+  private static Set<String> plainlyImportedNames(final WithClause withClause, final Set<String> outerScope) {
+    final Set<String> names = new HashSet<>();
+    for (final ReturnClause.ReturnItem item : withClause.getItems())
+      if (isPlainReference(item)) {
+        final String name = ((VariableExpression) item.getExpression()).getVariableName();
+        if (outerScope.contains(name))
+          names.add(name);
+      }
+    return names;
+  }
+
+  private static String undefinedVariableName(final CommandSemanticException e) {
+    final String message = e.getMessage();
+    if (message == null)
+      return null;
+    if (!message.startsWith(UNDEFINED_VARIABLE))
+      return null;
+    final int end = message.indexOf('\'', UNDEFINED_VARIABLE.length());
+    return end < 0 ? null : message.substring(UNDEFINED_VARIABLE.length(), end);
+  }
+
+  private static boolean isPlainReference(final ReturnClause.ReturnItem item) {
+    return item.getExpression() instanceof VariableExpression variable
+        && (item.getAlias() == null || item.getAlias().equals(variable.getVariableName()));
   }
 
   /**
@@ -501,9 +634,10 @@ final class VariableScopeValidator {
   /**
    * Follows {@code name} through the clauses of one branch: it starts as the outer variable when the explicit scope list imports
    * it, or when the branch opens with a {@code WITH} (the importing one, walked as the first clause). A {@code WITH} that does not
-   * forward it as itself ({@code WITH name}, {@code WITH name AS name}, {@code WITH *}) drops or replaces it, so {@code WITH 1 AS z}
-   * or {@code WITH b AS z} binds a value of the body's own, which is also what {@code SubqueryStep} imports at runtime. An
-   * {@code UNWIND}, a {@code LOAD CSV} or a procedure {@code YIELD} under that name re-binds it too (issue #12387).
+   * forward it as itself ({@code WITH name}, {@code WITH name AS name}, {@code WITH *}) drops or replaces it, so
+   * {@code WITH 1 AS z} or, in a later clause, {@code WITH b AS z} binds a value of the body's own, which is also what
+   * {@code SubqueryStep} imports at runtime. An {@code UNWIND}, a {@code LOAD CSV} or a procedure {@code YIELD} under that name
+   * re-binds it too (issue #12387).
    */
   private static boolean keepsImportedBinding(final CypherStatement branch, final List<String> scopeVariables, final String name,
       final Set<String> outerScope) {
@@ -575,7 +709,7 @@ final class VariableScopeValidator {
     return imported;
   }
 
-  private static boolean startsWithImportingWith(final CypherStatement statement) {
+  static boolean startsWithImportingWith(final CypherStatement statement) {
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses == null || clauses.isEmpty())
       return false;
@@ -600,7 +734,8 @@ final class VariableScopeValidator {
   }
 
   private static void checkVarNotShadowed(final String var, final Set<String> scope, final Set<String> shadowed) {
-    if (var != null && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var) && shadowed.contains(var))
+    // shadowed holds declared variables only, so the name needs no check of its own: `my n` is shadowed as n is (issue #13723)
+    if (var != null && !scope.contains(var) && shadowed.contains(var))
       throw new CommandSemanticException("UndefinedVariable: Variable '" + var
           + "' not defined: it is declared in an outer scope but not imported into the CALL subquery");
   }
@@ -713,6 +848,8 @@ final class VariableScopeValidator {
         whereScope.add(item.getAlias());
       else if (item.getExpression() instanceof VariableExpression variable)
         whereScope.add(variable.getVariableName());
+      else if (item.getExpression() instanceof MapProjectionExpression projection)
+        whereScope.add(projection.getVariableName());
     return whereScope;
   }
 
@@ -734,22 +871,25 @@ final class VariableScopeValidator {
     if (expr instanceof VariableExpression) {
       final String varName = ((VariableExpression) expr).getVariableName();
       // Skip synthetic variable names that are really expression text (AST builder artifacts)
-      // The AST builder creates VariableExpression from raw text in some cases
-      if (!CypherSemanticValidator.isValidVariableName(varName))
+      // The AST builder creates VariableExpression from raw text in some cases. A reference written as one quoted identifier is a
+      // variable whatever it holds (`my var`): it is looked up like any other (issue #13723)
+      if (!((VariableExpression) expr).isQuoted() && !CypherSemanticValidator.isValidVariableName(varName))
         return;
       if (!scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
     } else if (expr instanceof PropertyAccessExpression) {
       final String varName = ((PropertyAccessExpression) expr).getVariableName();
-      if (CypherSemanticValidator.isValidVariableName(varName) && !scope.contains(varName))
+      if ((((PropertyAccessExpression) expr).isVariableQuoted() || CypherSemanticValidator.isValidVariableName(varName))
+          && !scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
     } else if (expr instanceof ChainedPropertyAccessExpression chained) {
       // (n {id:1}).id: the receiver of the property read is an expression of its own (issue #11693)
       checkExpressionScope(chained.getBaseExpression(), scope);
     } else if (expr instanceof MapProjectionExpression projection) {
       // n {.id} reads n just as RETURN n does, so an unbound n is refused rather than projected as null (issue #11693)
+      // The receiver is a variable by grammar, whatever characters a quoted one holds (issue #13723)
       final String varName = projection.getVariableName();
-      if (CypherSemanticValidator.isValidVariableName(varName) && !scope.contains(varName))
+      if (varName != null && !scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
       for (final MapProjectionExpression.ProjectionElement element : projection.getElements())
         checkExpressionScope(element.getExpression(), scope);
@@ -935,16 +1075,47 @@ final class VariableScopeValidator {
   }
 
   private static void checkPatternPredicateVariables(final PathPattern path, final Set<String> scope) {
-    for (final NodePattern node : path.getNodes()) {
-      final String var = node.getVariable();
-      if (var != null && !var.isEmpty() && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
-        throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
-    }
-    for (final RelationshipPattern rel : path.getRelationships()) {
-      final String var = rel.getVariable();
-      if (var != null && !var.isEmpty() && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
-        throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
-    }
+    for (final NodePattern node : path.getNodes())
+      checkPatternPredicateVariable(node.getVariable(), scope);
+    for (final RelationshipPattern rel : path.getRelationships())
+      checkPatternPredicateVariable(rel.getVariable(), scope);
+    // a name no clause bound in an inline property map was read as null, so the predicate never held (issue #13848)
+    checkPatternPropertiesScope(path, scope);
+  }
+
+  /**
+   * The values of the inline property maps of the nodes and relationships of {@code path}, against {@code scope}. A quantified path
+   * pattern is one placeholder hop with no map of its own: the maps are those of the pattern it repeats.
+   */
+  private static void checkPatternPropertiesScope(final PathPattern path, final Set<String> scope) {
+    for (final NodePattern node : path.getNodes())
+      if (node.getProperties() != null)
+        checkPropertyValuesScope(node.getProperties(), scope);
+    for (final RelationshipPattern rel : path.getRelationships())
+      if (rel instanceof QuantifiedPathPattern group)
+        checkPatternPropertiesScope(group.getInnerPattern(), scope);
+      else if (rel.getProperties() != null)
+        checkPropertyValuesScope(rel.getProperties(), scope);
+  }
+
+  /**
+   * Refuses a clause that declares {@code name} although the scope binds it already, as Neo4j does ("Variable `x` already
+   * declared"). Not decided when the scope is open (after a {@code CALL ... YIELD *} of a call with no declared signature): every name
+   * is taken as bound there.
+   */
+  private static void checkNotAlreadyDeclared(final String name, final Set<String> scope) {
+    if (name != null && namesAreKnown(scope) && scope.contains(name))
+      throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared");
+  }
+
+  /**
+   * The variable of a pattern element is one the query wrote, quoted or not, or one the parser generated for an element it had to
+   * name (a label expression): only the generated one, which no scope holds, is not looked up. A quoted name with a space or a
+   * dash is written by the query like any other (issue #13723).
+   */
+  private static void checkPatternPredicateVariable(final String var, final Set<String> scope) {
+    if (var != null && !var.isEmpty() && !InternalVariables.isInternal(var) && !scope.contains(var))
+      throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
   }
 
   static boolean isLiteralListExpression(final Expression expr) {
@@ -1016,7 +1187,9 @@ final class VariableScopeValidator {
     if (setClause == null || setClause.isEmpty())
       return;
     for (final SetClause.SetItem item : setClause.getItems()) {
-      if (CypherSemanticValidator.isValidVariableName(item.getVariable()) && !scope.contains(item.getVariable()))
+      // The variable of an item is one the grammar read as a variable, never expression text: it is looked up whatever
+      // characters a quoted one holds (issue #13723)
+      if (item.getVariable() != null && !scope.contains(item.getVariable()))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + item.getVariable() + "' not defined");
       final Expression target = item.getTargetExpression();
       if (target != null) {
@@ -1025,6 +1198,10 @@ final class VariableScopeValidator {
       }
       if (item.getValueExpression() != null)
         checkExpressionScope(item.getValueExpression(), scope);
+      // SET n:$(expr) reads the scope as REMOVE n:$(expr) does (issue #13996)
+      if (item.hasLabelExpressions())
+        for (final Expression labelExpression : item.getLabelExpressions())
+          checkExpressionScope(labelExpression, scope);
     }
   }
 

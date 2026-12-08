@@ -163,6 +163,16 @@ public abstract class AbstractAlgoProcedure implements CypherProcedure {
     return arg.toString();
   }
 
+  /** A string option of a config map: null when absent or null; anything else than a string is refused, by name. */
+  protected String configString(final Map<String, Object> config, final String key) {
+    final Object value = config == null ? null : config.get(key);
+    if (value == null)
+      return null;
+    if (value instanceof String text)
+      return text;
+    throw new IllegalArgumentException(getName() + "(): " + key + " must be a string, got " + value.getClass().getSimpleName());
+  }
+
   /**
    * Parses a relationship-type filter (a name, a comma- or pipe-separated list, or a collection; null or blank means every
    * type) and checks every name against the schema. A name that is not an edge type is refused rather than answered with
@@ -389,6 +399,23 @@ public abstract class AbstractAlgoProcedure implements CypherProcedure {
     if (count < 0)
       throw new IllegalArgumentException(getName() + "(): " + paramName + " must not be negative, got " + count);
     return count;
+  }
+
+  /**
+   * Refuses a real-valued knob outside the interval {@code [min, max]}, by name: a damping factor, a probability, a decay or a
+   * threshold has a domain, and outside it the algorithm does not run a smaller or larger instance of the same question, it
+   * answers a different one (a negative PageRank, a probability of 7.5) without saying so. NaN is outside every interval.
+   */
+  protected void requireInterval(final String paramName, final double value, final double min, final double max) {
+    if (!(value >= min && value <= max))
+      throw new IllegalArgumentException(
+          getName() + "(): " + paramName + " must be between " + min + " and " + max + ", got " + value);
+  }
+
+  /** Refuses a real-valued knob that is negative, NaN or infinite (a tolerance, a resolution, an attenuation), by name. */
+  protected void requireNonNegativeFinite(final String paramName, final double value) {
+    if (!(value >= 0.0) || Double.isInfinite(value))
+      throw new IllegalArgumentException(getName() + "(): " + paramName + " must be a finite number, not negative, got " + value);
   }
 
   // ── Work bounds ──────────────────────────────────────────────────────────
@@ -1047,6 +1074,104 @@ public abstract class AbstractAlgoProcedure implements CypherProcedure {
   }
 
   /**
+   * Refuses the edge weights of an algorithm that distributes or sums them (rank shares, weighted degrees, cut weights)
+   * when one of them is negative, NaN or infinite. One such weight does not make a wrong answer for one node: it reaches
+   * every total it is summed into and from there every result, so {@code algo.pagerank} answered NaN for every node,
+   * {@code algo.louvain} a NaN modularity, and {@code algo.maxKCut} an infinite cut, or none at all, without an error
+   * (issue #12957). The weighted path finders skip such an edge instead (issue #9443), since leaving an edge out of a path
+   * is a meaningful answer; leaving it out of a distribution is not.
+   * <p>
+   * Called only for a caller-named weight property: the unit weights of an unweighted call are valid by construction.
+   * One pass over the arrays already built, nothing allocated.
+   *
+   * @param adjacency      the weighted adjacency the algorithm is about to run on
+   * @param weightProperty the edge property the weights were read from, for the exception message
+   * @param guard          checkpoint for the pass, which visits every edge entry of the graph
+   */
+  protected void requireFiniteNonNegativeWeights(final GraphData.WeightedAdjacency adjacency, final String weightProperty,
+      final WorkGuard guard) {
+    final double[][] weights = adjacency.weights();
+    for (int i = 0; i < weights.length; i++) {
+      guard.checkPeriodically(i);
+      for (final double w : weights[i])
+        // NaN fails both comparisons, so it is caught by the isFinite test; -0.0 is not below 0.0 and is accepted as 0
+        if (w < 0.0 || !Double.isFinite(w))
+          throw new IllegalArgumentException(
+              getName() + "(): the edge weights of '" + weightProperty + "' must be finite and non-negative, got " + w);
+    }
+  }
+
+  /**
+   * Edge weights, and the factor they were multiplied by to be in them.
+   *
+   * @param weights the weights an algorithm runs on: the ones it was given, or a scaled copy of them
+   * @param scale   the power of two every weight was multiplied by, 1.0 when they are the weights it was given
+   */
+  protected record ScaledWeights(double[][] weights, double scale) {
+  }
+
+  /**
+   * The edge weights of an algorithm that sums them, so that the sum of all of them stays within {@code limit}: the weights as
+   * they are when it already does, and otherwise a copy of them all multiplied by one power of two (issue #13634).
+   * <p>
+   * {@link #requireFiniteNonNegativeWeights} refuses a weight a double cannot hold, but finite weights can still SUM to more
+   * than one holds (1e308 on two edges of one node), and from that Infinity on {@code algo.louvain} answered a NaN modularity
+   * and {@code algo.maxKCut} an infinite cut, or a partition its overflowing gains could not tell apart, without an error.
+   * Both answer the same partition at any common scale of the weights, and a power of two changes no digit of any of them:
+   * every sum, product and quotient of the scaled weights is the one of the weights given, times a power of two, exactly
+   * (only a weight some 2^1500 times smaller than the largest one could lose digits, to the subnormal range).
+   * <p>
+   * One pass over the weights, allocation-free, when their sum is within the limit, which is every graph but those this
+   * exists for. The copy is charged to the call's budget.
+   *
+   * @param weights the weights, finite and non-negative ({@link #requireFiniteNonNegativeWeights})
+   * @param limit   what the sum of all of them, both ends of every edge counted, must not exceed
+   * @param memory  the call's budget, charged with the copy when one is made
+   * @param guard   checkpoint for the passes, which visit every edge entry of the graph
+   */
+  protected ScaledWeights weightsSummingWithin(final double[][] weights, final double limit, final MemoryBudget memory,
+      final WorkGuard guard) {
+    double sum = 0.0;
+    double max = 0.0;
+    long entries = 0;
+    for (int i = 0; i < weights.length; i++) {
+      guard.checkPeriodically(i);
+      for (final double w : weights[i]) {
+        sum += w;
+        if (w > max)
+          max = w;
+      }
+      entries += weights[i].length;
+    }
+    if (sum <= limit)
+      return new ScaledWeights(weights, 1.0);
+
+    final double scale = powerOfTwoScale(max, entries, limit);
+    memory.reserve(saturatingSum(saturatingProduct(weights.length, MATRIX_ROW_OVERHEAD_BYTES), saturatingProduct(entries, DOUBLE_BYTES)),
+        "the scaled edge weights", weights.length + " nodes, " + entries + " edge entries");
+    final double[][] scaled = new double[weights.length][];
+    for (int i = 0; i < weights.length; i++) {
+      guard.checkPeriodically(i);
+      final double[] row = weights[i];
+      final double[] scaledRow = new double[row.length];
+      for (int j = 0; j < row.length; j++)
+        scaledRow[j] = row[j] * scale;
+      scaled[i] = scaledRow;
+    }
+    return new ScaledWeights(scaled, scale);
+  }
+
+  /**
+   * The power of two that brings the sum of {@code entries} non-negative weights, none above {@code maxWeight}, below
+   * {@code limit}, with a bit of headroom for the rounding of the sum. {@code maxWeight} must be positive.
+   */
+  protected static double powerOfTwoScale(final double maxWeight, final long entries, final double limit) {
+    // entries < 2^countBits, so the scaled sum is below entries * 2^(exponent(limit) - countBits - 1) < 2^(exponent(limit) - 1)
+    final int countBits = 64 - Long.numberOfLeadingZeros(Math.max(1L, entries));
+    return Math.scalb(1.0, Math.getExponent(limit) - Math.getExponent(maxWeight) - countBits - 2);
+  }
+
+  /**
    * Creates a {@link WorkGuard} sharing this command's {@link GlobalConfiguration#COMMAND_TIMEOUT} deadline.
    * <p>
    * The knobs that drive the CPU-bound loops of the algorithm procedures ({@code iterations}, {@code restarts},
@@ -1245,7 +1370,9 @@ public abstract class AbstractAlgoProcedure implements CypherProcedure {
     GraphTraversalProvider found = null;
     while (found == null && iterator.hasNext()) {
       final GraphTraversalProvider p = iterator.next();
-      if (p.coversEdgeType(null) && p.coversVertexType(null) && p.isReady())
+      // Only a view the user may read all of, as the registry lookup above selects one
+      if (p.coversEdgeType(null) && p.coversVertexType(null) && GraphTraversalProviderRegistry.isReadableByCurrentUser(db, p)
+          && p.isReady())
         found = p;
     }
     return found;

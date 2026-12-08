@@ -28,15 +28,20 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.RidTextKeys;
+import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
@@ -51,12 +56,16 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +103,9 @@ import java.util.Set;
  * type, one after the other ({@link EdgeIndexSeedPlanner#planSeeks}); the relationship's inline property map, which no filter above
  * the step re-applies, is checked on each edge here; and so are the labels and inline properties of the endpoints, which let the
  * seek answer {@code (n:Entity)-[e:T]->(m:Entity)} instead of a scan of every Entity and an expansion of every edge.
+ * <p>
+ * Since issue #13268 the hop may be undirected, {@code (n:Entity)-[e:T]-(m:Entity)}: each edge found is bound once in each order of
+ * its endpoints and a self-loop once, as the expansion of an undirected pattern answers ({@link #bindEdgeRows}).
  */
 public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /** One seek per relationship type of the pattern, walked in order. */
@@ -119,9 +131,20 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   // full-key lookup (which returns an already-drained collection) it can hold LSM resources across pulls.
   private IndexCursor cursor;
 
+  /**
+   * Whether the last execution read a relationship type in place of its seek, see {@link #resolveSeekKeys}: shown by the plan, so
+   * that a PROFILE does not report a seek where the type was scanned (issue #13966).
+   */
+  private volatile boolean answeredByTypeScan;
+  /** Told when an execution reads a type in place of its seek, by the plan operator that reports it; null for none. */
+  private Runnable typeScanListener;
+
   // Read-only empty row used to evaluate the (row-independent) key value expressions - literals,
   // parameters and functions such as date('...'). Mirrors MatchNodeStep.EMPTY_RESULT.
   private static final Result EMPTY_RESULT = new ResultInternal(Collections.emptyMap());
+
+  /** What the plan says of a seek that read its relationship type instead (issue #13966). */
+  public static final String TYPE_SCAN_NOTE = " [read by a scan of the type: the computed IN list is longer than the type]";
 
   /**
    * @param seeks                  one per relationship type, see {@link EdgeIndexSeedPlanner#planSeeks}
@@ -163,10 +186,17 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private int                           typeIndex = -1;
       private EdgeIndexSeedPlanner.TypeSeek seek;
       private Index          index;
+      private Type[]         keyTypes;
       private boolean        wholeKey;
+      /** A DOUBLE or FLOAT value is sought in a DECIMAL column: the keys around it are read, see {@link #openKeyCursor}. */
+      private boolean        widened;
       private List<Object[]> seekKeys  = Collections.emptyList();
       private int            seekIndex = 0;
-      /** RIDs already emitted, kept only when more than one seek key could yield the same edge. */
+      /** The edges of the type, read in place of the seek when its keys would outnumber them (issue #13966). */
+      private Iterator<? extends Identifiable> scan;
+      /** What the current seek reads from: the cursor of its current key, or the scan of its type. */
+      private Iterator<? extends Identifiable> source;
+      /** RIDs already emitted, kept only when more than one key read could yield the same edge. */
       private Set<RID>       seen;
 
       @Override
@@ -197,11 +227,30 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             throw new CommandExecutionException(
                 "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query");
 
-          seekKeys = resolveSeekKeys(seek.keyValues());
+          keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+          seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());
           seekIndex = 0;
+          if (seekKeys == null) {
+            // More keys than the type holds edges: read the type, which the checks below and the WHERE above decide on as they decide
+            // on what the seek finds. An edge has one type, so a scan returns each edge once
+            seekKeys = Collections.emptyList();
+            seen = null;
+            scan = context.getDatabase().iterateType(seek.edgeType(), true);
+            answeredByTypeScan = true;
+            if (typeScanListener != null)
+              typeScanListener.run();
+            return true;
+          }
+          scan = null;
           wholeKey = !seekKeys.isEmpty() && seekKeys.getFirst().length == index.getPropertyNames().size();
+          widened = false;
+          for (final Object[] key : seekKeys)
+            if (FloatingKeyBound.hasLossyDecimal(keyTypes, key)) {
+              widened = true;
+              break;
+            }
           // An edge has one type, so the seeks of two types never return the same one: the set spans one type's keys
-          seen = seekKeys.size() > 1 ? new HashSet<>() : null;
+          seen = seekKeys.size() > 1 || widened ? new HashSet<>() : null;
           if (!seekKeys.isEmpty())
             return true;
         }
@@ -211,22 +260,40 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       /** Opens the cursor for the next seek key, or returns false when every key of every type has been walked. */
       private boolean openNextCursor() {
         releaseCursor();
+        // A scan is read to its end, then the next type's seek
         if (seekIndex >= seekKeys.size() && !nextTypeSeek())
           return false;
+        if (scan != null) {
+          source = scan;
+          scan = null;
+          return true;
+        }
 
-        if (wholeKey && seekIndex == 0) {
+        if (wholeKey && !widened && seekIndex == 0) {
           // every key of the seek is read with its records against ONE committed state (#9397)
           cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
           if (cursor != null) {
             seekIndex = seekKeys.size();
+            source = cursor;
             return true;
           }
         }
-        final Object[] key = seekKeys.get(seekIndex++);
-        // A key covering every index column identifies at most one entry per RID; a shorter one matches a
-        // contiguous range of the ordered index, which only the range cursor can walk.
-        cursor = wholeKey ? index.get(key) : ((RangeIndex) index).range(true, key, true, key, true);
+        cursor = openKeyCursor(seekKeys.get(seekIndex++));
+        source = cursor;
         return true;
+      }
+
+      /**
+       * A key covering every index column identifies at most one entry per RID; a shorter one matches a contiguous range of the
+       * ordered index, which only the range cursor can walk. A DOUBLE or FLOAT value of a DECIMAL column is equal to every decimal
+       * that narrows to it, each held under a key of its own, so the keys from the decimal below to the one above are read, and the
+       * inline map and the WHERE filter keep the equal ones (issue #14700). The index of a relationship seek is always an ordered one.
+       */
+      private IndexCursor openKeyCursor(final Object[] key) {
+        if (widened && FloatingKeyBound.hasLossyDecimal(keyTypes, key))
+          return ((RangeIndex) index).range(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
+              FloatingKeyBound.widenedDecimals(keyTypes, key, true), true);
+        return wholeKey ? index.get(key) : ((RangeIndex) index).range(true, key, true, key, true);
       }
 
       private void fetchMore(final int n) {
@@ -236,6 +303,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         if (!initialized) {
           initialized = true;
           requireReadable();
+          answeredByTypeScan = false;
           if (!openNextCursor()) {
             finished = true;
             return;
@@ -245,7 +313,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         while (buffer.size() < n) {
           guard.check();
 
-          if (!cursor.hasNext()) {
+          if (!source.hasNext()) {
             if (!openNextCursor()) {
               finished = true;
               return;
@@ -258,7 +326,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             if (context.isProfiling())
               rowCount++;
 
-            final Identifiable identifiable = cursor.next();
+            final Identifiable identifiable = source.next();
 
             // Set semantics over several seek keys: an edge reached through two of them is one answer.
             if (seen != null && !seen.add(identifiable.getIdentity()))
@@ -270,13 +338,6 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
               if (!(record instanceof Edge))
                 continue;
               edge = (Edge) record;
-
-              // A repeated endpoint variable constrains the hop to self-loops. This reads the two RIDs the
-              // edge carries rather than resolving the vertex records, so a rejected edge costs no extra
-              // load - but getOut()/getIn() still lazy-load the EDGE's own content, so the comparison has to
-              // sit under the same dangling-entry guard as the resolution above.
-              if (selfLoopOnly && !edge.getOut().equals(edge.getIn()))
-                continue;
             } catch (final RecordNotFoundException e) {
               // Dangling index entry pointing at a removed edge: skip it, like every other RID resolver.
               continue;
@@ -294,34 +355,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             if (!edge.getType().instanceOf(seek.edgeType()))
               continue;
 
-            // The inline map is a filter only this step applies: the WHERE above does not hold it (issue #11481). It also
-            // decides what the index key conversion let through, a '5' found by the key 5
-            if (relationshipProperties != null && !InlineProperties.matches(edge, relationshipProperties, EMPTY_RESULT, context))
-              continue;
-
-            final ResultInternal result = new ResultInternal();
-            if (relationshipVariable != null && !relationshipVariable.isEmpty())
-              result.setProperty(relationshipVariable, edge);
-
-            // Bind the endpoints from the edge, honouring the written direction. For OUT the source is
-            // the edge's OUT vertex; for IN the pattern is written (a)<-[t]-(b), so the source (a) is the
-            // edge's IN vertex.
-            try {
-              final Vertex source = direction == Direction.IN ? edge.getInVertex() : edge.getOutVertex();
-              final Vertex target = direction == Direction.IN ? edge.getOutVertex() : edge.getInVertex();
-              // The endpoints' labels and inline properties, which the seek answers instead of a scan of the label (#11481)
-              if (!sourceFilter.isEmpty() && !sourceFilter.matches(source, EMPTY_RESULT, context))
-                continue;
-              if (!targetFilter.isEmpty() && !targetFilter.matches(target, EMPTY_RESULT, context))
-                continue;
-              result.setProperty(sourceVariable, source);
-              result.setProperty(targetVariable, target);
-            } catch (final RecordNotFoundException e) {
-              // Ghost endpoint (dangling edge left by a rollback/HA resync): skip the row.
-              continue;
-            }
-
-            buffer.add(result);
+            bindEdgeRows(edge, direction, sourceVariable, relationshipVariable, targetVariable, selfLoopOnly,
+                relationshipProperties, sourceFilter, targetFilter, context, buffer);
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -331,6 +366,9 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
 
       @Override
       public void close() {
+        // A scan of the type a LIMIT stops early gives its read-ahead back to the pool now, as MatchNodeStep does
+        if (source instanceof ScanPressureReporter reporter)
+          reporter.releaseReadAhead();
         MatchEdgeByIndexStep.this.close();
       }
     };
@@ -379,22 +417,168 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   }
 
   /**
+   * The row of one edge a seek found, or null when the pattern rejects it: the endpoints bound from the edge in the written
+   * direction, after the checks no filter above the seek re-applies (the self-loop a repeated endpoint variable asks for, the
+   * relationship's inline map, the endpoints' labels and inline maps). Shared by the seek by index and the seek by id
+   * ({@link MatchEdgeByIdStep}).
+   */
+  static ResultInternal bindEdge(final Edge edge, final Direction direction, final String sourceVariable,
+      final String relationshipVariable, final String targetVariable, final boolean selfLoopOnly,
+      final Map<String, Object> relationshipProperties, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
+      final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final CommandContext context) {
+    try {
+      if (!edgeMatches(edge, selfLoopOnly, relationshipProperties, context))
+        return null;
+      return bindEndpoints(edge, direction == Direction.IN, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
+          targetFilter, context);
+    } catch (final RecordNotFoundException e) {
+      // A removed edge, or a ghost endpoint (dangling edge left by a rollback/HA resync): skip the row.
+      return null;
+    }
+  }
+
+  /**
+   * Adds to {@code into} the rows of one edge a seek found, as {@link #bindEdge} binds them: one for a directed hop, and for an
+   * undirected one (issue #13268) one per order of its endpoints, the written order first, a self-loop once, as the expansion of an
+   * undirected pattern answers it. The checks of the edge itself are made once, those of the endpoints in each order.
+   */
+  static void bindEdgeRows(final Edge edge, final Direction direction, final String sourceVariable,
+      final String relationshipVariable, final String targetVariable, final boolean selfLoopOnly,
+      final Map<String, Object> relationshipProperties, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
+      final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final CommandContext context, final List<Result> into) {
+    try {
+      if (!edgeMatches(edge, selfLoopOnly, relationshipProperties, context))
+        return;
+      final ResultInternal written = bindEndpoints(edge, direction == Direction.IN, sourceVariable, relationshipVariable,
+          targetVariable, sourceFilter, targetFilter, context);
+      if (written != null)
+        into.add(written);
+      if (direction != Direction.BOTH || edge.getOut().equals(edge.getIn()))
+        return;
+      final ResultInternal reversed = bindEndpoints(edge, true, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
+          targetFilter, context);
+      if (reversed != null)
+        into.add(reversed);
+    } catch (final RecordNotFoundException e) {
+      // A removed edge, or a ghost endpoint (dangling edge left by a rollback/HA resync): the edge binds no further row.
+    }
+  }
+
+  /**
+   * The checks of the edge alone that no filter above the seek re-applies: the self-loop a repeated endpoint variable asks for and
+   * the relationship's inline map. Throws {@link RecordNotFoundException} for an edge removed since the index answered.
+   */
+  private static boolean edgeMatches(final Edge edge, final boolean selfLoopOnly, final Map<String, Object> relationshipProperties,
+      final CommandContext context) {
+    // A repeated endpoint variable constrains the hop to self-loops. This reads the two RIDs the edge carries rather than
+    // resolving the vertex records, so a rejected edge costs no extra load - but getOut()/getIn() still lazy-load the EDGE's
+    // own content, so the comparison has to sit under the dangling-entry guard.
+    if (selfLoopOnly && !edge.getOut().equals(edge.getIn()))
+      return false;
+
+    // The inline map is a filter only the seek applies: the WHERE above does not hold it (issue #11481). It also
+    // decides what the index key conversion let through, a '5' found by the key 5
+    return relationshipProperties == null || InlineProperties.matches(edge, relationshipProperties, EMPTY_RESULT, context);
+  }
+
+  /**
+   * The row binding the edge and its endpoints, the source being the edge's OUT vertex, or its IN vertex when {@code reversed}; null
+   * when an endpoint's labels or inline map reject it. Throws {@link RecordNotFoundException} for a ghost endpoint.
+   */
+  private static ResultInternal bindEndpoints(final Edge edge, final boolean reversed, final String sourceVariable,
+      final String relationshipVariable, final String targetVariable, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
+      final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final CommandContext context) {
+    // An endpoint the pattern does not label is checked by no type up front (requireReadable asks the labels only), and it is bound
+    // without its record being read through its bucket: its bucket is asked here, as loading it would, so a row never hands out a
+    // vertex of a type the user may not read (issue #12134)
+    final DatabaseInternal database = context.getDatabase();
+    if (sourceFilter.isEmpty())
+      database.checkPermissionsOnFile((reversed ? edge.getIn() : edge.getOut()).getBucketId(),
+          SecurityDatabaseUser.ACCESS.READ_RECORD);
+    if (targetFilter.isEmpty())
+      database.checkPermissionsOnFile((reversed ? edge.getOut() : edge.getIn()).getBucketId(),
+          SecurityDatabaseUser.ACCESS.READ_RECORD);
+
+    // Bind the endpoints from the edge, honouring the written direction. For OUT the source is the edge's OUT vertex; for IN
+    // the pattern is written (a)<-[t]-(b), so the source (a) is the edge's IN vertex. An undirected hop binds both.
+    final Vertex source = reversed ? edge.getInVertex() : edge.getOutVertex();
+    final Vertex target = reversed ? edge.getOutVertex() : edge.getInVertex();
+    // The endpoints' labels and inline properties, which the seek answers instead of a scan of the label (#11481)
+    if (!sourceFilter.isEmpty() && !sourceFilter.matches(source, EMPTY_RESULT, context))
+      return null;
+    if (!targetFilter.isEmpty() && !targetFilter.matches(target, EMPTY_RESULT, context))
+      return null;
+
+    final ResultInternal result = new ResultInternal();
+    if (relationshipVariable != null && !relationshipVariable.isEmpty())
+      result.setProperty(relationshipVariable, edge);
+    result.setProperty(sourceVariable, source);
+    result.setProperty(targetVariable, target);
+    return result;
+  }
+
+  /**
    * Resolves the key values at execution time (parameters change per execution) and expands them into the seek
    * keys: one per combination of the per-column values. A column whose values all resolve to {@code null} - an
    * unbound parameter, an empty list - truncates the key there, degrading the seek to the shorter prefix the
    * {@code WHERE} filter above re-validates; a leading column with no value yields no seek at all, as no edge
-   * can equal {@code null}.
+   * can equal {@code null}. A RID spelled as text is sought as the id it stands for in a numeric column (issue #11933).
+   * <p>
+   * Null when a list the statement computes ({@code t.k IN range(0, $max)}) makes more keys than the type holds edges: the scan of
+   * the type, with the IN answered by the filter above in constant time per edge (a range from its bounds, a list of texts or of
+   * numbers and booleans from a hash built once, see {@link InExpression#isAnsweredInConstantTime}), costs less than building every
+   * key and looking each up, and the keys are then not built (issue #13966, as {@code NodeIndexSeek} does since #11890). The filter
+   * answers every column for each edge, so a list of any column it would walk for every edge keeps the seek, and a list the caller
+   * passed alone is already in memory, and seeks as it always did.
    */
-  private List<Object[]> resolveSeekKeys(final Object[] keyValues) {
+  private List<Object[]> resolveSeekKeys(final Object[] keyValues, final Type[] keyTypes, final String edgeType) {
+    // Every column is evaluated before any key is built: a list of a later column the filter walks keeps the seek
+    final Object[][] resolved = new Object[keyValues.length][];
+    boolean computedList = false;
+    boolean everyListConstant = true;
+    for (int i = 0; i < keyValues.length; i++) {
+      final Type keyType = keyTypes != null && i < keyTypes.length ? keyTypes[i] : null;
+      if (keyValues[i] instanceof InListValues inList) {
+        final List<Expression> elements = inList.getValues();
+        resolved[i] = new Object[elements.size()];
+        for (int e = 0; e < resolved[i].length; e++) {
+          final Expression element = elements.get(e);
+          final Object value = coerceForIndexKey(evaluator.evaluate(element, EMPTY_RESULT, context));
+          resolved[i][e] = value;
+          if (value instanceof Collection<?> || value != null && value.getClass().isArray()) {
+            computedList |= value instanceof Collection<?> && RowIndependentValues.isComputedList(element);
+            everyListConstant &= InExpression.isAnsweredInConstantTime(element, value, keyType);
+          }
+        }
+      } else
+        resolved[i] = new Object[] { coerceForIndexKey(evaluator.evaluate((Expression) keyValues[i], EMPTY_RESULT, context)) };
+    }
+    final TypeCount typeCount = computedList && everyListConstant ? new TypeCount(edgeType) : null;
+
     final List<List<Object>> columns = new ArrayList<>(keyValues.length);
-    for (final Object keyValue : keyValues) {
-      final List<Object> values = resolveColumnValues(keyValue);
+    for (int i = 0; i < keyValues.length; i++) {
+      final List<Object> values = keyValues[i] instanceof InListValues ?
+          resolveColumnValues(resolved[i], keyTypes, i, typeCount) :
+          singleValue(RidTextKeys.keyFor(resolved[i][0], keyTypes, i));
+      if (values == null)
+        return null;
       if (values.isEmpty())
         break;
       columns.add(values);
     }
     if (columns.isEmpty())
       return Collections.emptyList();
+
+    // The keys are the product of the columns: with a computed list among them, read the type rather than build more keys than it
+    // holds edges
+    if (typeCount != null) {
+      long product = 1L;
+      for (final List<Object> values : columns) {
+        product *= values.size();
+        if (product > typeCount.get())
+          return null;
+      }
+    }
 
     List<Object[]> keys = new ArrayList<>();
     keys.add(new Object[0]);
@@ -412,24 +596,76 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     return keys;
   }
 
-  private List<Object> resolveColumnValues(final Object keyValue) {
-    final Set<Object> values = new LinkedHashSet<>();
-    if (keyValue instanceof InListValues inList) {
-      for (final Expression element : inList.getValues()) {
-        final Object resolved = coerceForIndexKey(evaluator.evaluate(element, EMPTY_RESULT, context));
-        // A single parameter may stand for the whole list (t.k IN $ids), so a multi-value element expands.
-        if (resolved instanceof Collection<?> collection) {
-          for (final Object v : collection)
-            addValue(values, coerceForIndexKey(v));
-        } else if (resolved != null && resolved.getClass().isArray()) {
-          for (final Object v : MultiValue.getMultiValueAsList(resolved))
-            addValue(values, coerceForIndexKey(v));
-        } else
-          addValue(values, resolved);
+  /**
+   * The key types {@link RidTextKeys} reads a RID spelled as text against, column by column: the index's, except for a column the
+   * inline property map pins to such a text. The map compares through {@link InlineProperties}, which reads that text as no number,
+   * so the id the text stands for under {@code =} finds only relationships the map rejects, and a text no id encodes would refuse
+   * the statement where the scan answers no row. That column keeps the text as its key, as the scan compares it (issue #11933).
+   */
+  private Type[] ridTextKeyTypes(final EdgeIndexSeedPlanner.TypeSeek seek, final Type[] keyTypes) {
+    if (relationshipProperties == null || keyTypes == null)
+      return keyTypes;
+    Type[] result = keyTypes;
+    final String[] propertyNames = seek.propertyNames();
+    for (int i = 0; i < propertyNames.length && i < keyTypes.length; i++) {
+      final Object declared = relationshipProperties.get(propertyNames[i]);
+      if (declared != null && InlineProperties.resolve(declared, EMPTY_RESULT, context) instanceof String text && RID.is(text)) {
+        if (result == keyTypes)
+          result = keyTypes.clone();
+        result[i] = null;
       }
-    } else
-      addValue(values, coerceForIndexKey(evaluator.evaluate((Expression) keyValue, EMPTY_RESULT, context)));
+    }
+    return result;
+  }
+
+  /**
+   * The values of one key column, from what its elements resolved to, or null when a list of it holds more items than the type
+   * edges and {@code typeCount} is given, see {@link #resolveSeekKeys}.
+   *
+   * @param typeCount the edges of the type, null when the column is sought whatever its length
+   */
+  private List<Object> resolveColumnValues(final Object[] resolved, final Type[] keyTypes, final int column, final TypeCount typeCount) {
+    final Set<Object> values = new LinkedHashSet<>();
+    for (final Object value : resolved) {
+      // A single parameter may stand for the whole list (t.k IN $ids), so a multi-value element expands.
+      if (value instanceof Collection<?> collection) {
+        if (typeCount != null && values.size() + (long) collection.size() > typeCount.get())
+          return null;
+        for (final Object v : collection)
+          addValue(values, RidTextKeys.keyFor(coerceForIndexKey(v), keyTypes, column));
+      } else if (value != null && value.getClass().isArray()) {
+        for (final Object v : MultiValue.getMultiValueAsList(value))
+          addValue(values, RidTextKeys.keyFor(coerceForIndexKey(v), keyTypes, column));
+      } else
+        addValue(values, RidTextKeys.keyFor(value, keyTypes, column));
+    }
     return new ArrayList<>(values);
+  }
+
+  /** The values of a key column an equality pins: the key, or none for a null. */
+  private static List<Object> singleValue(final Object key) {
+    return key == null ? Collections.emptyList() : List.of(key);
+  }
+
+  /** The edges of a relationship type, its subtypes included, counted once a computed list asks. */
+  private final class TypeCount {
+    private final String  edgeType;
+    private       long    count = -1L;
+
+    private TypeCount(final String edgeType) {
+      this.edgeType = edgeType;
+    }
+
+    private long get() {
+      if (count < 0L)
+        count = context.getDatabase().countType(edgeType, true);
+      return count;
+    }
+  }
+
+  /** Tells {@code listener} whenever an execution reads a relationship type in place of its seek, as its plan reports. */
+  public void onTypeScan(final Runnable listener) {
+    this.typeScanListener = listener;
   }
 
   private static void addValue(final Set<Object> values, final Object value) {
@@ -477,6 +713,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       types.append(types.isEmpty() ? ":" : "|").append(seek.edgeType());
     if (direction == Direction.IN)
       builder.append("<-[").append(arrowRel).append(types).append("]-");
+    else if (direction == Direction.BOTH)
+      builder.append("-[").append(arrowRel).append(types).append("]-");
     else
       builder.append("-[").append(arrowRel).append(types).append("]->");
     builder.append("(").append(targetVariable).append(labelsOf(targetFilter)).append(")");
@@ -507,7 +745,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     return builder.toString();
   }
 
-  private static String labelsOf(final EdgeIndexSeedPlanner.EndpointFilter filter) {
+  static String labelsOf(final EdgeIndexSeedPlanner.EndpointFilter filter) {
     return filter.labels().isEmpty() ? "" : ":" + String.join(filter.disjunction() ? "|" : ":", filter.labels());
   }
 
@@ -516,6 +754,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     final StringBuilder builder = new StringBuilder();
     builder.append("  ".repeat(Math.max(0, depth * indent)));
     builder.append("+ ").append(describe(context.getDatabase().getSchema()));
+    if (answeredByTypeScan)
+      builder.append(TYPE_SCAN_NOTE);
     if (context.isProfiling()) {
       builder.append(" (").append(getCostFormatted());
       if (rowCount > 0)

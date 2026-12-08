@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.util;
 
+import com.arcadedb.exception.ProcedureCallFailedException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.utility.StringUtils;
@@ -33,7 +34,8 @@ import java.util.Locale;
  * APOC's {@code apoc.util.validate} does: the predicate states the condition that must abort the query, so a guard reads
  * {@code CALL apoc.util.validate(n IS NULL, 'node %s not found', [$id])}. When {@code params} is a non-empty list its values
  * fill the {@code %s} placeholders of {@code message}, and only then is the message formatted, so a plain message can
- * carry a literal {@code %}. Answers {@code true} otherwise.
+ * carry a literal {@code %}. Answers {@code true} otherwise in expression position, while a {@code CALL} of it answers no row, as
+ * the void procedure of APOC does (issue #13798).
  * <p>
  * Before issue #11114 it took two arguments and raised when the predicate was FALSE, so every call written for APOC was
  * refused for its arity, and a call that passed it would have aborted exactly the writes the guard was there to let
@@ -67,8 +69,22 @@ public class UtilValidate extends AbstractUtilFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     if (isTrue(args[0]))
-      throw new IllegalArgumentException(message(args[1], args.length > 2 ? args[2] : null));
+      throw new ProcedureCallFailedException(isFunctionForm(), "apoc." + getName(), message(args[1], args.length > 2 ? args[2] : null));
     return true;
+  }
+
+  /** Whether this is APOC's function form, {@code apoc.util.validatePredicate}, whose failures Neo4j words as a function's. */
+  protected boolean isFunctionForm() {
+    return false;
+  }
+
+  /**
+   * APOC's {@code apoc.util.validate} is a void procedure: a {@code CALL} of it answers no row, and leaves the rows around it alone
+   * (issue #13798). Only the function form, {@code apoc.util.validatePredicate}, answers {@code true}.
+   */
+  @Override
+  public boolean isVoidProcedure() {
+    return !isFunctionForm();
   }
 
   private static boolean isTrue(final Object predicate) {

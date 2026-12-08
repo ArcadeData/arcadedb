@@ -28,12 +28,14 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.opencypher.traversal.VariableLengthPathTraverser;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Schema;
 
 import java.util.ArrayList;
@@ -53,6 +55,9 @@ import java.util.Map;
  * - WHERE NOT (n)-[:KNOWS]->() - checks if n has no KNOWS relationships
  */
 public class PatternPredicateExpression implements BooleanExpression {
+  // Entries of an edge list walked between two checks of the statement's deadline and termination, one less than a power of two
+  private static final long GUARD_INTERVAL_MASK = 1023L;
+
   private final PathPattern pathPattern;
   private final boolean isNegated;
   private final String patternText;
@@ -60,8 +65,11 @@ public class PatternPredicateExpression implements BooleanExpression {
   private final boolean parenthesizedVariable;
   // A one-hop pattern the edge list of the bound vertex answers without loading an edge (issue #11891)
   private final OneHopPattern oneHop;
-  // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issue #13124)
-  private final String[] namedVariables;
+  // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issues #13124, #13534)
+  private final String[] namedNodeVariables;
+  private final String[] namedRelationshipVariables;
+  // The EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first use (issue #14169)
+  private volatile ExistsExpression existsSubquery;
 
   public PatternPredicateExpression(final PathPattern pathPattern, final boolean isNegated) {
     this(pathPattern, isNegated, null);
@@ -73,7 +81,8 @@ public class PatternPredicateExpression implements BooleanExpression {
     this.patternText = patternText;
     this.parenthesizedVariable = computeParenthesizedVariable(pathPattern);
     this.oneHop = OneHopPattern.of(pathPattern);
-    this.namedVariables = namedVariablesOf(pathPattern);
+    this.namedNodeVariables = namedNodeVariablesOf(pathPattern);
+    this.namedRelationshipVariables = namedRelationshipVariablesOf(pathPattern);
   }
 
   @Override
@@ -112,12 +121,19 @@ public class PatternPredicateExpression implements BooleanExpression {
     return node.getVariable() != null && !node.hasLabels() && !node.hasProperties();
   }
 
-  private static String[] namedVariablesOf(final PathPattern pathPattern) {
+  private static String[] namedNodeVariablesOf(final PathPattern pathPattern) {
     if (pathPattern == null)
       return new String[0];
     final List<String> names = new ArrayList<>();
     for (int i = 0; i < pathPattern.getNodeCount(); i++)
       addNamed(names, pathPattern.getNode(i).getVariable());
+    return names.toArray(new String[0]);
+  }
+
+  private static String[] namedRelationshipVariablesOf(final PathPattern pathPattern) {
+    if (pathPattern == null)
+      return new String[0];
+    final List<String> names = new ArrayList<>();
     for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
       addNamed(names, pathPattern.getRelationship(i).getVariable());
     return names.toArray(new String[0]);
@@ -130,15 +146,28 @@ public class PatternPredicateExpression implements BooleanExpression {
 
   /**
    * Whether the pattern names a node or relationship variable the row carries with a null value, which is what an earlier
-   * OPTIONAL MATCH that matched nothing leaves. A null node is the end of no relationship, so no path can hold the
-   * pattern: it is false, and {@code NOT} of it true (issue #13124). A variable the row does not carry at all is unbound
-   * and stands for any node, as an anonymous one does.
+   * OPTIONAL MATCH that matched nothing leaves, or a node variable the row carries with a value that is not a node, such as a
+   * link or a string a WITH projected. A null node, or a value that is no node, is the end of no relationship, so no path can
+   * hold the pattern: it is false, and {@code NOT} of it true (issues #13124, #13534), as a {@code MATCH} of the same pattern
+   * finds nothing. A variable the row does not carry at all is unbound and stands for any node, as an anonymous one does.
    */
-  private boolean namesNullBoundVariable(final Result result) {
+  private boolean namesUnmatchableBoundVariable(final Result result) {
     if (result == null)
       return false;
-    for (final String variable : namedVariables)
+    for (final String variable : namedNodeVariables)
+      if (BoundNodeCheckStep.isUnmatchableNodeBinding(result, variable, result.getProperty(variable)))
+        return true;
+    for (final String variable : namedRelationshipVariables)
       if (result.getProperty(variable) == null && result.hasProperty(variable))
+        return true;
+    return false;
+  }
+
+  private boolean bindsARelationshipVariable(final Result result) {
+    if (result == null)
+      return false;
+    for (final String variable : namedRelationshipVariables)
+      if (result.hasProperty(variable))
         return true;
     return false;
   }
@@ -163,7 +192,7 @@ public class PatternPredicateExpression implements BooleanExpression {
       return false;
     }
 
-    if (namesNullBoundVariable(result))
+    if (namesUnmatchableBoundVariable(result))
       return false;
 
     // The edge walk below loads the relationship records, so the user's permission to read them is still asked
@@ -329,6 +358,23 @@ public class PatternPredicateExpression implements BooleanExpression {
   }
 
   /**
+   * Asks the statement's deadline and termination once per 1,024 entries of an edge list walked inside one row. The guard is made
+   * only by a walk long enough to need it, so a short one allocates nothing.
+   *
+   * @param walked the entries walked so far, this one included
+   * @param guard  the guard an earlier call returned, or null
+   *
+   * @return the guard to hand to the next call
+   */
+  private static WorkGuard checkWalk(final long walked, final WorkGuard guard, final CommandContext context) {
+    if ((walked & GUARD_INTERVAL_MASK) != 0)
+      return guard;
+    final WorkGuard checked = guard != null ? guard : WorkGuard.forCommandDeadline(context);
+    checked.check();
+    return checked;
+  }
+
+  /**
    * Check if a relationship exists between two specific vertices.
    */
   private boolean checkRelationshipExists(
@@ -346,6 +392,8 @@ public class PatternPredicateExpression implements BooleanExpression {
     // beside the edge RID, so no edge record is loaded to compare its endpoint (issue #9203)
     final boolean segmentOnly = relPattern == null
         || (!relPattern.hasProperties() && relPattern.getPropertiesParameterName() == null && !relPattern.hasWhereExpression());
+    long walked = 0;
+    WorkGuard guard = null;
 
     if (isOutgoing && segmentOnly) {
       if (isConnectedTo(startVertex, endVertex, Vertex.DIRECTION.OUT, relationshipTypes))
@@ -359,6 +407,7 @@ public class PatternPredicateExpression implements BooleanExpression {
       }
 
       while (outEdges.hasNext()) {
+        guard = checkWalk(++walked, guard, context);
         final Edge edge = outEdges.next();
         try {
           if (edge.getIn().equals(endVertex) && matchesRelationship(edge, relPattern, row, context))
@@ -381,6 +430,7 @@ public class PatternPredicateExpression implements BooleanExpression {
             IncomingEdgeLookup.getEdgesConnectedTo(internal, Vertex.DIRECTION.IN, endVertex.getIdentity(), relationshipTypes) :
             endVertex.getEdges(Vertex.DIRECTION.OUT, relationshipTypes).iterator();
         while (outEdges.hasNext()) {
+          guard = checkWalk(++walked, guard, context);
           final Edge edge = outEdges.next();
           try {
             if (edge.getIn().equals(startVertex.getIdentity()) && matchesRelationship(edge, relPattern, row, context))
@@ -403,6 +453,7 @@ public class PatternPredicateExpression implements BooleanExpression {
       }
 
       while (inEdges.hasNext()) {
+        guard = checkWalk(++walked, guard, context);
         final Edge edge = inEdges.next();
         try {
           if (edge.getOut().equals(endVertex) && matchesRelationship(edge, relPattern, row, context))
@@ -430,6 +481,8 @@ public class PatternPredicateExpression implements BooleanExpression {
       final Result row,
       final CommandContext context
   ) {
+    long walked = 0;
+    WorkGuard guard = null;
     // Check outgoing edges
     if (isOutgoing) {
       final Iterator<Edge> outEdges;
@@ -440,6 +493,7 @@ public class PatternPredicateExpression implements BooleanExpression {
       }
 
       while (outEdges.hasNext()) {
+        guard = checkWalk(++walked, guard, context);
         final Edge edge = outEdges.next();
         try {
           if (matchesRelationship(edge, relPattern, row, context) && matchesNodePattern(edge.getInVertex(), endNodePattern, row, context))
@@ -457,6 +511,7 @@ public class PatternPredicateExpression implements BooleanExpression {
           relationshipTypes != null && relationshipTypes.length > 0 ? relationshipTypes : null);
 
       while (inEdges.hasNext()) {
+        guard = checkWalk(++walked, guard, context);
         final Edge edge = inEdges.next();
         try {
           if (matchesRelationship(edge, relPattern, row, context) && matchesNodePattern(edge.getOutVertex(), endNodePattern, row, context))
@@ -587,13 +642,26 @@ public class PatternPredicateExpression implements BooleanExpression {
    * matching the semantics used by {@link ExistsExpression}.
    */
   private boolean evaluateAsSubquery(final Result result, final CommandContext context) {
-    if (patternText == null || patternText.isEmpty())
-      return false;
+    if (!bindsARelationshipVariable(result)) {
+      if (patternText == null || patternText.isEmpty())
+        return false;
+      final ExistsExpression exists = new ExistsExpression("MATCH " + patternText + " RETURN 1 LIMIT 1", getText());
+      return Boolean.TRUE.equals(exists.evaluate(result, context));
+    }
 
-    final String matchQuery = "MATCH " + patternText + " RETURN 1 LIMIT 1";
-    final ExistsExpression exists = new ExistsExpression(matchQuery, getText());
-    final Object value = exists.evaluate(result, context);
-    return Boolean.TRUE.equals(value);
+    // A pattern that names a relationship variable of the row runs from the pattern itself, with the row as the seed row, as an
+    // EXISTS { } body is. The text query above pins every outer variable it names with a node pattern, so a bound relationship
+    // variable refused itself with VariableTypeConflict (issue #14169)
+    ExistsExpression exists = existsSubquery;
+    if (exists == null) {
+      final MatchClause match = new MatchClause(new ArrayList<>(List.of(pathPattern)), false);
+      final List<ClauseEntry> clauses = new ArrayList<>(List.of(new ClauseEntry(ClauseEntry.ClauseType.MATCH, match, 0)));
+      final String text = "MATCH " + (patternText != null && !patternText.isEmpty() ? patternText : pathPattern.toString());
+      final CypherStatement body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,
+          null, null, null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false);
+      existsSubquery = exists = new ExistsExpression(text + " RETURN true", getText(), body);
+    }
+    return Boolean.TRUE.equals(exists.evaluate(result, context));
   }
 
   @Override
