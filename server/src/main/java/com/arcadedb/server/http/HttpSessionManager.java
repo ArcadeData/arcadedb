@@ -110,7 +110,7 @@ public class HttpSessionManager {
 
     int expired = 0;
     for (final HttpSession session : sessions.values()) {
-      if (session.elapsedFromLastUpdate() > transactionTimeoutInMs) {
+      if (isIdleBeyondTimeout(session)) {
         // ONLY END THE SESSION IF IT'S ACTUALLY IDLE (NO COMMAND CURRENTLY EXECUTING ON IT): cancelIfIdle() ROLLS IT BACK AND
         // UNREGISTERS IT UNDER THE SESSION LOCK. A BUSY SESSION IS LEFT ALONE FOR THIS SWEEP AND RE-EVALUATED ON THE NEXT TICK, ONE ANOTHER
         // REQUEST ENDED MEANWHILE (COMMIT, ROLLBACK, TERMINATE) IS THAT REQUEST'S BUSINESS
@@ -126,6 +126,14 @@ public class HttpSessionManager {
     return expired;
   }
 
+  /**
+   * Resolves the session {@code txId} for {@code user}. Not a plain lookup: a session of that principal found idle for longer
+   * than the timeout is ended here ({@link HttpSession#cancelIfIdle}, the call the sweep makes) and not returned, so the timeout
+   * holds whatever the phase of the sweep (issue #13943).
+   *
+   * @return the session, or {@code null} when there is none under that id, when it belongs to another principal, or when it
+   * had expired and this call ended it
+   */
   public HttpSession getSessionById(final ServerSecurityUser user, final String txId) {
     // A ConcurrentHashMap refuses a null key where the HashMap answered "no such session": keep that answer
     final HttpSession session = txId != null ? sessions.get(txId) : null;
@@ -140,7 +148,28 @@ public class HttpSessionManager {
     // users map without routing through those hooks must also invalidate the affected sessions here.
     if (user != null && (session.user == null || !session.user.equals(user)))
       return null;
+
+    // The sweep runs once per timeout, so a session idle for more than the timeout lives on until its next tick, up to twice the
+    // timeout, and the request that finds it there refreshes the clock (HttpSession.execute) and keeps it for good: the timeout
+    // 'computed from the latest command' was not honoured. The session is ended here the way the sweep ends it - rolled back and
+    // unregistered under its own lock, left alone while a command runs on it - and the request is answered as one naming a session
+    // that no longer resolves. After the ownership check, so a request of another principal cannot end the session.
+    // A session that cancelIfIdle() finds refreshed meanwhile (NOT_EXPIRED) or busy is the caller's to use
+    if (isIdleBeyondTimeout(session)) {
+      final HttpSession.IdleCancelOutcome outcome = session.cancelIfIdle();
+      if (outcome != HttpSession.IdleCancelOutcome.BUSY && outcome != HttpSession.IdleCancelOutcome.NOT_EXPIRED) {
+        // the line the sweep logs, so an expiry reads the same whichever of the two found it
+        if (outcome == HttpSession.IdleCancelOutcome.ROLLED_BACK)
+          LogManager.instance().log(this, Level.FINE, "Canceling session %s because of timeout (%dms)", session.id,
+              transactionTimeoutInMs);
+        return null;
+      }
+    }
     return session;
+  }
+
+  boolean isIdleBeyondTimeout(final HttpSession session) {
+    return session.elapsedFromLastUpdate() > transactionTimeoutInMs;
   }
 
   /**

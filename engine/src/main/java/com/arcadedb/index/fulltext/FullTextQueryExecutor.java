@@ -1779,26 +1779,39 @@ public class FullTextQueryExecutor {
 
   /**
    * Converts a Lucene-style wildcard pattern (using {@code *} and {@code ?}) to a {@link Pattern}.
-   * Other regex metacharacters in the input are escaped so they match literally.
+   * Other regex metacharacters in the input are escaped so they match literally. As in Lucene's WildcardQuery, the pattern is read
+   * by code point, so a character above U+FFFF is quoted whole instead of as two halves that never match a token, and {@code ?} and
+   * {@code *} match any character, a line terminator included (issue #14672).
    */
   private static Pattern wildcardToRegex(final String wildcard) {
     final StringBuilder sb = new StringBuilder(wildcard.length() + 8);
+    final StringBuilder literal = new StringBuilder();
     sb.append('^');
-    for (int i = 0; i < wildcard.length(); i++) {
-      final char c = wildcard.charAt(i);
-      if (c == '*') {
-        sb.append(".*");
-      } else if (c == '?') {
-        sb.append('.');
-      } else if (c == '\\' && i + 1 < wildcard.length()) {
-        sb.append(Pattern.quote(String.valueOf(wildcard.charAt(i + 1))));
-        i++;
+    for (int i = 0; i < wildcard.length(); ) {
+      int c = wildcard.codePointAt(i);
+      i += Character.charCount(c);
+      if (c == '*' || c == '?') {
+        appendQuoted(sb, literal);
+        sb.append(c == '*' ? ".*" : ".");
       } else {
-        sb.append(Pattern.quote(String.valueOf(c)));
+        if (c == '\\' && i < wildcard.length()) {
+          c = wildcard.codePointAt(i);
+          i += Character.charCount(c);
+        }
+        literal.appendCodePoint(c);
       }
     }
+    appendQuoted(sb, literal);
     sb.append('$');
-    return Pattern.compile(sb.toString());
+    return Pattern.compile(sb.toString(), Pattern.DOTALL);
+  }
+
+  /** Appends the pending literal run of a wildcard pattern as one quoted block, then empties it. */
+  private static void appendQuoted(final StringBuilder sb, final StringBuilder literal) {
+    if (literal.isEmpty())
+      return;
+    sb.append(Pattern.quote(literal.toString()));
+    literal.setLength(0);
   }
 
   @FunctionalInterface
