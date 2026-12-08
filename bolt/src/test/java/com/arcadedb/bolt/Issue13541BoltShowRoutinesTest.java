@@ -61,15 +61,15 @@ class Issue13541BoltShowRoutinesTest {
 
     final List<List<Object>> merged = BoltSystemProcedures.withBoltProcedures(fields, engineRows);
 
-    assertThat(merged.stream().map(r -> (String) r.getFirst()).toList()).containsExactly("algo.bfs", "db.labels", "db.ping",
-        "dbms.clientConfig", "dbms.components", "dbms.info", "dbms.licenseAgreementDetails", "dbms.listDatabases",
-        "dbms.showCurrentUser", "dbms.showDatabase", "dbms.zeta", "merge.node");
+    assertThat(merged.stream().map(r -> (String) r.getFirst()).toList()).containsExactly("algo.bfs", "db.labels",
+        "dbms.licenseAgreementDetails", "dbms.listDatabases", "dbms.showCurrentUser", "dbms.showDatabase", "dbms.zeta", "merge.node");
     for (final List<Object> row : merged)
       assertThat(row).as((String) row.getFirst()).hasSize(fields.size());
-    final List<Object> ping = merged.get(2);
-    assertThat(ping.get(1)).isInstanceOf(String.class);
-    assertThat(ping.get(2)).isEqualTo("READ");
-    assertThat(ping.get(3)).isEqualTo(true);
+    // dbms.components, dbms.info, db.ping and dbms.clientConfig are registry procedures (#13719): the engine lists them, this layer does not
+    final List<Object> licence = merged.get(2);
+    assertThat(licence.get(1)).isInstanceOf(String.class);
+    assertThat(licence.get(2)).isEqualTo("DBMS");
+    assertThat(licence.get(3)).isEqualTo(true);
     // the table handed in is the engine's: it is not the one that grows
     assertThat(engineRows).hasSize(4);
   }
@@ -82,15 +82,18 @@ class Issue13541BoltShowRoutinesTest {
 
     final List<List<Object>> merged = BoltSystemProcedures.withBoltProcedures(fields, List.of());
 
-    assertThat(merged).hasSize(8);
-    final List<Object> components = merged.stream().filter(r -> "dbms.components".equals(r.get(1))).findFirst().orElseThrow();
-    assertThat(components.get(0)).isEqualTo("dbms.components() :: (name :: ANY, versions :: ANY, edition :: ANY)");
+    assertThat(merged).hasSize(4);
+    final List<Object> components = merged.stream().filter(r -> "dbms.licenseAgreementDetails".equals(r.get(1))).findFirst().orElseThrow();
+    assertThat(components.get(0)).isEqualTo("dbms.licenseAgreementDetails() :: (name :: ANY, status :: ANY, version :: ANY)");
     assertThat((List<?>) components.get(2)).hasSize(3);
     assertThat((List<?>) components.get(3)).isEmpty();
     assertThat(components.get(4)).isEqualTo(false);
     assertThat(components.get(5)).isEqualTo("DBMS");
     assertThat(components.get(6)).isNotNull();
     assertThat(components.get(7)).isNull();
+    // the procedure's own columns, not those of the SHOW CURRENT USER command (#13921)
+    final List<Object> currentUser = merged.stream().filter(r -> "dbms.showCurrentUser".equals(r.get(1))).findFirst().orElseThrow();
+    assertThat(currentUser.get(0)).isEqualTo("dbms.showCurrentUser() :: (username :: ANY, roles :: ANY, flags :: ANY)");
   }
 
   /** The functions table has no {@code mode} column: nothing of the Bolt layer is added, and the order is the engine's. */

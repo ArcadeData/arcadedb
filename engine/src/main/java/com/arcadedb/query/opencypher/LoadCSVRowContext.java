@@ -85,7 +85,7 @@ public final class LoadCSVRowContext {
    * anywhere in the query following LOAD CSV": the two functions are a property of the query's position relative
    * to the LOAD CSV clause, the same way {@code count(*)} needs no variable in scope, not a property of whether
    * the row variable itself survived the projection. Pinned by
-   * {@code CypherLoadCSVRowContextIssue6402Test.theRowContextSurvivesAProjectionThatDropsRowEntirely}
+   * {@code CypherLoadCsvRegressionTest.LoadCsvRowContextInPredicate.theRowContextSurvivesAProjectionThatDropsRowEntirely}
    * (issue #6402 code review).
    * <p>
    * <b>Aggregation is the boundary, deliberately.</b> An aggregating clause folds many rows into one rather than
@@ -93,7 +93,7 @@ public final class LoadCSVRowContext {
    * numbers and {@code linenumber()} cannot answer with one of them. Neo4j draws the line in the same place, so
    * {@code file()} is {@code null} after {@code WITH collect(row) AS rows} and stays {@code null} through the
    * {@code UNWIND} that expands the list back out. Reported as a bug in issue #7182 and pinned as the correct
-   * answer by {@code CypherLoadCSVRowContextIssue7182Test} - do not add a carry-over here without first deciding
+   * answer by {@code CypherLoadCsvRegressionTest.LoadCsvRowContextThroughCollect} - do not add a carry-over here without first deciding
    * what {@code linenumber()} means on a folded row.
    */
   public static void carryOver(final Result source, final ResultInternal target) {
