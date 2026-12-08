@@ -95,6 +95,60 @@ class DoWhenParamsAsVariablesTest {
         .isEqualTo(42L);
   }
 
+  /** The refusal quotes the name, and a name may hold a quote: the key is the whole name, not what precedes its apostrophe. */
+  @Test
+  void aKeyWithAnApostropheIsAVariableToo() {
+    assertThat(single("CALL apoc.do.when(true, 'RETURN `it\\'s` + 1 AS s', '', {`it's`: 41}) YIELD value RETURN value.s AS v"))
+        .isEqualTo(42L);
+    // The key that is only the beginning of the name is not the variable
+    assertThatThrownBy(() -> single("CALL apoc.do.when(true, 'RETURN `it\\'s` AS s', '', {it: 1}) YIELD value RETURN value.s AS v"))
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Variable 'it's' not defined");
+  }
+
+  /** PROFILE and EXPLAIN are followed by whitespace of any kind or by a comment, as the engine reads them. */
+  @Test
+  void aBranchBehindAPlanKeywordOnItsOwnLineReadsTheKeysToo() {
+    for (final String separator : new String[] { "\\n", "\\t", "/* c */", " // c\\n", "  " })
+      for (final String keyword : new String[] { "PROFILE", "explain" })
+        database.transaction(() -> {
+          try (final ResultSet rs = database.command("opencypher",
+              "CALL apoc.do.when(true, '" + keyword + separator + "RETURN a + b AS s', '', {a: 1, b: 2}) YIELD value RETURN value")) {
+            assertThat(rs.hasNext()).as(keyword + separator).isTrue();
+          }
+        });
+  }
+
+  /** Every arm of a UNION has a scope of its own: the keys are variables in each of them. */
+  @Test
+  void theKeysAreVariablesInEveryArmOfAUnion() {
+    assertThat(all("CALL apoc.do.when(true, 'RETURN a AS s UNION ALL RETURN a AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .containsExactly(1L, 1L);
+    assertThat(all("CALL apoc.do.when(true, 'RETURN a AS s UNION RETURN a AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .containsExactly(1L);
+    assertThat(all(
+        "CALL apoc.do.when(true, 'RETURN a AS s union distinct RETURN b AS s UNION RETURN $a + b AS s', '', {a: 1, b: 2}) YIELD value RETURN value.s AS v"))
+        .containsExactlyInAnyOrder(1L, 2L, 3L);
+    // Only the last arm reads a key as a variable
+    assertThat(all("CALL apoc.do.when(true, 'RETURN 0 AS s UNION ALL RETURN a AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .containsExactlyInAnyOrder(0L, 1L);
+    // Behind a plan keyword
+    assertThat(all("CALL apoc.do.when(true, 'PROFILE RETURN a AS s UNION ALL RETURN a AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .isNotEmpty();
+  }
+
+  /** A UNION that is not the one of the branch is left alone: the one of a subquery, a text, a property and a label. */
+  @Test
+  void aUnionThatDoesNotSeparateTheArmsOfTheBranchIsNotBoundInto() {
+    assertThat(all(
+        "CALL apoc.do.when(true, 'CALL { RETURN 1 AS x UNION ALL RETURN 2 AS x } RETURN x + a AS s', '', {a: 1}) YIELD value RETURN value.s AS v"))
+        .containsExactlyInAnyOrder(2L, 3L);
+    assertThat(all("CALL apoc.do.when(true, 'RETURN \\' UNION \\' + a AS s', '', {a: 'x'}) YIELD value RETURN value.s AS v"))
+        .containsExactly(" UNION x");
+    assertThat(all("CALL apoc.do.when(true, 'RETURN a.union AS s', '', {a: {union: 7}}) YIELD value RETURN value.s AS v"))
+        .containsExactly(7L);
+    assertThat(all("CALL apoc.do.when(true, 'MATCH (p:Union) RETURN a AS s', '', {a: 1}) YIELD value RETURN value.s AS v")).isEmpty();
+  }
+
   @Test
   void aBranchBehindProfileReadsTheKeysToo() {
     database.transaction(() -> {
@@ -119,6 +173,17 @@ class DoWhenParamsAsVariablesTest {
         .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Variable 'zzz' not defined");
     assertThatThrownBy(() -> single("CALL apoc.do.when(true, 'RETURN zzz AS s', '') YIELD value RETURN value.s AS v"))
         .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Variable 'zzz' not defined");
+  }
+
+  private List<Object> all(final String query) {
+    final List<Object> values = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("v"));
+      }
+    });
+    return values;
   }
 
   private Object single(final String query) {

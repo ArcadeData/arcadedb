@@ -26,6 +26,8 @@ import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
+import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -34,6 +36,9 @@ import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.util.List;
 import java.util.Map;
@@ -92,6 +97,9 @@ public class DoWhen implements CypherProcedure {
 
   /** How the parser begins the refusal of a variable that nothing defines, followed by the name and a quote. */
   private static final String UNDEFINED_VARIABLE = "UndefinedVariable: Variable '";
+
+  /** What follows the name in that refusal. The name is quoted as written, so a quote alone does not end it. */
+  private static final String UNDEFINED_VARIABLE_END = "' not defined";
 
   @Override
   public String getName() {
@@ -322,7 +330,8 @@ public class DoWhen implements CypherProcedure {
   /**
    * The branch with every key of {@code params} bound as a variable in front of it, {@code WITH $k AS k, ... <branch>}, which is
    * how APOC runs it, or {@code null} when the refusal is not about a variable that is a key of {@code params}. An
-   * {@code EXPLAIN} or {@code PROFILE} the branch begins with stays in front of the {@code WITH}.
+   * {@code EXPLAIN} or {@code PROFILE} the branch begins with stays in front of the {@code WITH}, and every arm of a
+   * {@code UNION} gets the {@code WITH}, each arm having a scope of its own.
    * <p>
    * Only a branch that is refused as written for such a variable is rewritten: a branch that parses as written keeps running as
    * written, so a name it declares itself that is also a key ({@code MATCH (n) WHERE n.age > $n}) is not bound over.
@@ -333,30 +342,89 @@ public class DoWhen implements CypherProcedure {
     final String message = refusal.getMessage();
     if (message == null || !message.startsWith(UNDEFINED_VARIABLE))
       return null;
-    final int end = message.indexOf('\'', UNDEFINED_VARIABLE.length());
+    // Up to what follows the name and not to the first quote: a quoted name may hold one (`it's`)
+    final int end = message.indexOf(UNDEFINED_VARIABLE_END, UNDEFINED_VARIABLE.length());
     if (end < 0 || !params.containsKey(message.substring(UNDEFINED_VARIABLE.length(), end)))
       return null;
 
-    final StringBuilder bound = new StringBuilder(branch.length() + params.size() * 16 + 16);
-    String statement = OpenCypherQueryEngine.stripLeadingComments(branch);
-    if (statement.regionMatches(true, 0, "EXPLAIN ", 0, 8) || statement.regionMatches(true, 0, "PROFILE ", 0, 8)) {
-      bound.append(statement, 0, 8);
-      statement = OpenCypherQueryEngine.stripLeadingComments(statement.substring(8));
-    }
-    bound.append("WITH ");
+    final StringBuilder with = new StringBuilder(params.size() * 16 + 8).append("WITH ");
     boolean first = true;
     for (final String key : params.keySet()) {
       if (key == null)
         continue;
       final String name = '`' + key.replace("`", "``") + '`';
       if (!first)
-        bound.append(", ");
-      bound.append('$').append(name).append(" AS ").append(name);
+        with.append(", ");
+      with.append('$').append(name).append(" AS ").append(name);
       first = false;
     }
     if (first)
       return null;
-    return bound.append(' ').append(statement).toString();
+    with.append(' ');
+
+    final StringBuilder bound = new StringBuilder(branch.length() + with.length() + 16);
+    String statement = OpenCypherQueryEngine.stripLeadingComments(branch);
+    // Recognised as the engine recognises it, followed by whitespace of any kind or by a comment (issue #14355)
+    if (OpenCypherQueryEngine.startsWithPlanKeyword(statement, OpenCypherQueryEngine.EXPLAIN)
+        || OpenCypherQueryEngine.startsWithPlanKeyword(statement, OpenCypherQueryEngine.PROFILE)) {
+      bound.append(statement, 0, OpenCypherQueryEngine.EXPLAIN.length()).append(' ');
+      statement = OpenCypherQueryEngine.wrappedByPlanKeyword(statement);
+    }
+
+    final int[] arms = unionArms(statement);
+    if (arms == null)
+      return bound.append(with).append(statement).toString();
+    int copied = 0;
+    for (final int arm : arms) {
+      bound.append(statement, copied, arm).append(with);
+      copied = arm;
+    }
+    return bound.append(statement, copied, statement.length()).toString();
+  }
+
+  /**
+   * Where each arm of the {@code UNION} of the statement begins in its text, or {@code null} for a statement that is not one. Read
+   * off the parse tree and not searched in the text: a {@code UNION} inside a subquery, a text or a comment, and a property, a
+   * label or a variable of that name, separate no arms of the statement. The statement is one the engine has parsed already,
+   * and refused only for what it means.
+   */
+  private static int[] unionArms(final String statement) {
+    if (!containsIgnoreCase(statement, "UNION"))
+      return null;
+    final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(statement));
+    lexer.removeErrorListeners();
+    final Cypher25Parser parser = new Cypher25Parser(new CommonTokenStream(lexer));
+    parser.removeErrorListeners();
+    final Cypher25Parser.UnionContext union = firstUnion(parser.statement());
+    if (union == null)
+      return null;
+    final List<Cypher25Parser.SingleQueryContext> queries = union.singleQuery();
+    if (queries.size() < 2)
+      return null;
+    final int[] arms = new int[queries.size()];
+    for (int i = 0; i < arms.length; i++)
+      // A token counts code points, as the lexer reads the text
+      arms[i] = statement.offsetByCodePoints(0, queries.get(i).getStart().getStartIndex());
+    return arms;
+  }
+
+  /** The first {@code UNION} rule of the tree that is not inside another one, which is the one of the statement itself. */
+  private static Cypher25Parser.UnionContext firstUnion(final ParseTree tree) {
+    if (tree instanceof Cypher25Parser.UnionContext union)
+      return union;
+    for (int i = 0; i < tree.getChildCount(); i++) {
+      final Cypher25Parser.UnionContext union = firstUnion(tree.getChild(i));
+      if (union != null)
+        return union;
+    }
+    return null;
+  }
+
+  private static boolean containsIgnoreCase(final String text, final String word) {
+    for (int i = text.length() - word.length(); i >= 0; i--)
+      if (text.regionMatches(true, i, word, 0, word.length()))
+        return true;
+    return false;
   }
 
   private boolean extractBoolean(final Object arg) {
