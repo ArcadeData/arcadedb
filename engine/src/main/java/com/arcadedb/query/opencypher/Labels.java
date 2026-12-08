@@ -236,7 +236,11 @@ public final class Labels {
    * @return the minimal label set that reproduces the vertex's current type, sorted alphabetically
    */
   public static List<String> getOwnLabels(final Vertex vertex) {
-    final DocumentType type = vertex.getType();
+    return getOwnLabels(vertex.getType());
+  }
+
+  /** The own labels a vertex of {@code type} carries: see {@link #getOwnLabels(Vertex)}. */
+  public static List<String> getOwnLabels(final DocumentType type) {
     final String typeName = type.getName();
 
     if (isBaseVertexTypeName(typeName))
