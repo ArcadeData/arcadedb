@@ -87,7 +87,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -170,6 +172,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
   private static final String AUTHORIZATION_BASIC  = "Basic";
   private static final String AUTHORIZATION_BEARER = "Bearer";
+  // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
+  private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // Cached once: tryFromString scans/validates the header name, wasteful to repeat on every request.
   private static final HttpString REQUEST_ID_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REQUEST_ID);
   private static final HttpString REPLAY_PROTECTION_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REPLAY_PROTECTION);
@@ -507,7 +511,43 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
               .log(this, Level.SEVERE, "Error: handler must return true at mustExecuteOnWorkerThread() to read payload from request");
 
     final byte[] body = readRequestBody(e);
-    return body == null ? null : new String(body, DatabaseFactory.getDefaultCharset());
+    return body == null ? null : decodeRequestBody(body);
+  }
+
+  /**
+   * Decodes a request body as text in the database's charset, refusing one that is not valid in it.
+   * <p>
+   * {@code new String(bytes, charset)} replaces every malformed byte sequence with U+FFFD, which turned a body a client wrote
+   * in another encoding (the declared {@code charset} of the Content-Type is not read, JSON is UTF-8) into a successful
+   * request that stored replacement characters in place of the text: {@code "caf\xE9"} was written as {@code "caf\uFFFD"}
+   * and the caller was answered 200. The decode below is the fast one; only a result holding a U+FFFD is decoded again,
+   * strictly, to tell a replaced sequence from a U+FFFD the client really sent (which is valid UTF-8).
+   *
+   * @throws RequestRefusedBeforeExecutionException when the body has a byte sequence the charset cannot decode, mapped to a 400
+   *                                                before anything reached the engine
+   */
+  static String decodeRequestBody(final byte[] body) {
+    return decodeRequestBody(body, DatabaseFactory.getDefaultCharset());
+  }
+
+  /**
+   * The same strict decode for a route that does not go through {@link #parseRequestPayload}: the line-protocol body of the
+   * time series write route, plain or decompressed, was decoded with its own {@code new String(bytes, charset)} and stored
+   * the same replacement characters (issue #14602).
+   */
+  static String decodeRequestBody(final byte[] body, final Charset charset) {
+    final String text = new String(body, charset);
+    if (text.indexOf('\uFFFD') < 0)
+      return text;
+
+    try {
+      return charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(body)).toString();
+    } catch (final CharacterCodingException error) {
+      throw new RequestRefusedBeforeExecutionException(
+          "The request body is not valid " + charset.name() + " text (" + error.getMessage() + "): send the body as "
+              + charset.name(), error);
+    }
   }
 
   /**
@@ -1191,7 +1231,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // rethrows a RuntimeException unchanged rather than re-wrapping it (#6201), so a failure arrives here either
     // as itself or under a single planner/commit wrapper. That is a coupling, not a coincidence - a change that
     // reintroduces double-wrapping has to deepen the walk here too, or the mapping it buries silently degrades to
-    // the generic 500 this method exists to stop producing.
+    // the generic 500 this method exists to stop producing. The control plane's import is such a route (issue #13942):
+    // classifyBuriedFailure answers what sits deeper, before the generic arms.
     final Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
 
     final Throwable security = isSecurityFailure(e) ? e : isSecurityFailure(cause) ? cause : null;
@@ -1680,6 +1721,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         && CauseChain.find(timeout.getCause(), TransactionException.class) == null)
       return new ErrorClassification(400, "Timeout", timeout, null, ErrorLogKind.USER);
 
+    // A refusal the arms above did not find because it sits more than one level under the generic wrapper (issue #13942)
+    final ErrorClassification buried = classifyBuriedFailure(e, cause);
+    if (buried != null)
+      return buried;
+
     // From here on nothing identified the failure as a client error, so the two generic wrappers answer for
     // whatever they carry. UNEXPECTED INTERNAL ERROR: log the FULL stack trace - passing the throwable is what
     // makes the logger emit one, and without it a BufferUnderflowException from a truncated record read was not
@@ -1865,6 +1911,55 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         .log(this, getInternalErrorLogLevel(), "Error on transaction execution (%s)", reported,
             getClass().getSimpleName());
     }
+  }
+
+  /**
+   * The answer for a failure that sits more than one level under a generic wrapper, or {@code null} when there is none to give
+   * (issue #13942). {@link #classifyError} unwraps one level, which is enough while at most one wrapper is produced, and a control
+   * plane operation produces two: {@code import database} fails with a {@link CommandExecutionException} around the importer's own
+   * wrapper around the engine's refusal (the importer wraps once more for the record it could not load), so a schema, validation,
+   * parsing, not-found, already-exists or retryable refusal raised by the importer answered the generic 500, a server fault in a
+   * client's retry policy and in the log.
+   * <p>
+   * Taken only when {@link ErrorCategory} says the chain is not a server fault, so what the engine classifies stays the engine's
+   * verdict, and answered by {@link #classifyError} itself on each layer below the wrapper, so the status, the label and the log
+   * treatment are those of the arm the refusal would have met bare. The first layer that answers anything but the generic 500
+   * decides, which is how a refusal that carries a server fault under it (a {@link SchemaException} with a cause) keeps the 500.
+   * <p>
+   * Looks only through the layers that carry no classification of their own: the generic wrappers and the importer's. Any other
+   * layer is a failure the engine raised to say what failed, and it keeps the 500 it always had, whatever refusal sits under it:
+   * the {@code BACKUP} statement raises a {@link CommandExecutionException} around the reflective call into the integration
+   * module, around a {@code BackupException}, around the {@link IllegalArgumentException} of a path it refuses, and a failed backup
+   * is an execution error, not a 400 (issue #2244).
+   *
+   * @param e     the failure that reached the request boundary
+   * @param cause {@code e} unwrapped by one level when it is a generic wrapper, {@code e} itself otherwise
+   */
+  private ErrorClassification classifyBuriedFailure(final Throwable e, final Throwable cause) {
+    // Any other type is answered as itself, cause or no cause (see classifyError)
+    if (cause == e || ErrorCategory.of(e) == ErrorCategory.SERVER)
+      return null;
+
+    int depth = 0;
+    Throwable wrapper = cause;
+    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; wrapper = layer, layer = layer.getCause()) {
+      // The layer is only looked at through a wrapper: below anything else the failure is that layer's to describe
+      if (!isGenericWrapper(wrapper) && !isImporterWrapper(wrapper))
+        return null;
+
+      final ErrorClassification classification = classifyError(layer);
+      if (classification.status() != 500)
+        return classification;
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code e} is the exception the importer wraps every failure in. Named, not referenced: the server does not depend on
+   * the integration module, which it reaches by reflection (see {@code ServerControlPlane#runImport}).
+   */
+  private static boolean isImporterWrapper(final Throwable e) {
+    return IMPORTER_WRAPPER_CLASS.equals(e.getClass().getName());
   }
 
   /**
