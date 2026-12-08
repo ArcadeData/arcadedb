@@ -937,6 +937,22 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     // bound: it moves onto the key that bounds the same keys, inclusive, or matches none (issue #9021). The leading column of
     // a composite index takes it too, as a prefix bound
     final Type[] keyTypes = typeIndex.getKeyTypes();
+    // An infinite or NaN DOUBLE (FLOAT) bound has no DECIMAL key: the index would refuse to convert it and match nothing, where the
+    // comparison of the query orders it against every decimal (issue #13368). Negative infinity below and positive infinity above
+    // hold for every decimal and bound nothing, the opposite ones and NaN hold for none. A dropped bound reads the null keys no more
+    // than an absent one does
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
+      if (lowerBound instanceof Number lower && !Type.isFinite(lower)) {
+        if (lower.doubleValue() != Double.NEGATIVE_INFINITY)
+          return null;
+        lowerBound = null;
+      }
+      if (upperBound instanceof Number upper && !Type.isFinite(upper)) {
+        if (upper.doubleValue() != Double.POSITIVE_INFINITY)
+          return null;
+        upperBound = null;
+      }
+    }
     final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null);
     if (lowerBound != null && IntegralKeyBound.isInexact(leadingKeyType, lowerBound)) {
       final Number mapped = IntegralKeyBound.ceiling(leadingKeyType, (Number) lowerBound);
