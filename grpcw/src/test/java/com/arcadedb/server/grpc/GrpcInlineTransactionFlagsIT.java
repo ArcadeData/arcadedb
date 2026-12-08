@@ -19,6 +19,8 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
@@ -29,6 +31,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +40,7 @@ import java.util.Iterator;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The inline {@code TransactionContext} of {@code ExecuteCommand} and {@code StreamQuery} (the one that names no transaction id)
@@ -88,18 +92,8 @@ public class GrpcInlineTransactionFlagsIT extends BaseGrpcServerTest {
     }
   }
 
-  private static GrpcValue text(final String s) {
-    return GrpcValue.newBuilder().setStringValue(s).build();
-  }
-
   private ExecuteCommandResponse cmd(final String sql) {
     return stub.executeCommand(ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName()).setCommand(sql).setReturnRows(true).build());
-  }
-
-  private long count(final String sql) {
-    final ExecuteQueryResponse response = stub.executeQuery(
-        ExecuteQueryRequest.newBuilder().setDatabase(getDatabaseName()).setQuery(sql).build());
-    return response.getResults(0).getRecords(0).getPropertiesMap().get("n").getInt64Value();
   }
 
   private long stored(final String type) {
@@ -153,5 +147,39 @@ public class GrpcInlineTransactionFlagsIT extends BaseGrpcServerTest {
         rows += batches.next().getRecordsCount();
       assertThat(rows).isEqualTo(1);
     }
+  }
+
+  /**
+   * A StreamQuery that fails after its inline transaction began rolls that transaction back, whatever flag came with it. With a
+   * commit or a rollback flag the transaction used to stay open on the pooled gRPC worker thread until that thread served another
+   * call on the database: an open transaction nobody owns, which also keeps the server from closing an idle database.
+   */
+  @Test
+  void aFailedStreamQueryLeavesNoTransactionBehind() {
+    final String type = "InlineStreamFailure" + System.currentTimeMillis();
+    cmd("CREATE DOCUMENT TYPE " + type);
+
+    final TransactionContext[] transactions = { TransactionContext.newBuilder().setCommit(true).build(),
+        TransactionContext.newBuilder().setRollback(true).build(),
+        TransactionContext.newBuilder().setBegin(true).setCommit(true).build(),
+        TransactionContext.newBuilder().setBegin(true).setRollback(true).build(),
+        TransactionContext.newBuilder().setBegin(true).build() };
+
+    final LocalDatabase database = (LocalDatabase) ((DatabaseInternal) getServerDatabase(0, getDatabaseName())).getEmbedded();
+
+    for (final TransactionContext transaction : transactions) {
+      final Iterator<QueryResult> batches = stub.streamQuery(StreamQueryRequest.newBuilder().setDatabase(getDatabaseName())
+          .setQuery("SELECT FROM " + type + "Missing").setTransaction(transaction).build());
+      assertThatThrownBy(batches::hasNext).isInstanceOf(StatusRuntimeException.class);
+
+      // the worker thread rolls back before it answers, so the failure is only received once the transaction is gone
+      assertThat(database.hasActiveTransactionOnAnyThread()).as("a transaction left open by a failed StreamQuery with %s",
+          transaction.toString().replace('\n', ' ')).isFalse();
+
+      // the next statement runs, and commits, in a transaction of its own
+      cmd("INSERT INTO " + type + " SET n = 1");
+    }
+
+    assertThat(stored(type)).isEqualTo(transactions.length);
   }
 }

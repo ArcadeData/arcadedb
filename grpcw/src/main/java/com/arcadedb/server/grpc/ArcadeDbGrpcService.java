@@ -925,8 +925,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // No external transaction - execute on current thread
         Database db = getDatabase(req.getDatabase(), req.getCredentials());
         if (!req.hasTransaction() || !req.getTransaction().getBegin())
-          // A transaction control of its own acts on this call's transaction alone: refused before anything runs (issue #12202). A
-          // transaction message that names no registered transaction and does not set begin opens none either
+          // A transaction control of its own acts on this call's transaction alone: refused before anything runs (issue #12202).
+          // Keyed on begin alone, on purpose narrower than opensCallTransaction(): a transaction message that names no registered
+          // transaction and sets only commit or rollback gets a transaction for the call (issue #14203), which a BEGIN, COMMIT or
+          // ROLLBACK statement would still begin or end alone
           StandaloneTransactionControl.refuse(db, langOrDefault(req.getLanguage()), req.getCommand());
         response = executeCommandWithRetries(req, t0, db);
       }
@@ -2557,18 +2559,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       scso.onCompleted();
 
     } catch (Exception e) {
-      // Best-effort rollback only if we began here and there wasn't an explicit
-      // commit/rollback
+      // Best-effort rollback of the transaction this call began, whatever flag came with it: a call that failed cannot honour
+      // its commit flag, and a transaction left open stays on this pooled worker thread until the thread serves another call
+      // on the database, where it counts as a transaction in progress and keeps an idle database from being closed (issue
+      // #14203). Nothing is active when the failure came after the commit or the rollback of the normal path
       try {
-        if (beganHere && db != null) {
-          if (request.hasTransaction()) {
-            var tx = request.getTransaction();
-            if (!tx.getCommit() && !tx.getRollback())
-              db.rollback();
-          } else {
-            db.rollback();
-          }
-        }
+        if (beganHere && db != null && db.isTransactionActive())
+          db.rollback();
       } catch (Exception ignore) {
         /* no-op */
       }
