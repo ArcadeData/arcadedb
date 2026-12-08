@@ -35,8 +35,8 @@ import java.util.List;
  *   <li>{@code -Label} (denylist): no node of the path may carry the label;</li>
  *   <li>{@code /Label} (termination): only paths ending at a node with the label are returned, and the walk stops
  *   there;</li>
- *   <li>{@code >Label} (end node): only paths ending at a node with the label are returned, and the walk goes on past it
- *   when the node is allowed by the allowlist;</li>
+ *   <li>{@code >Label} (end node): only paths ending at a node with the label are returned, and the walk goes on past it,
+ *   whatever the allowlist says;</li>
  *   <li>{@code +Label}, or a label with no operator (allowlist): every node of the path must carry one of the labels.</li>
  * </ul>
  * They take precedence in that order, whatever order they are written in. {@code *} matches any label, and {@code A:B}
@@ -266,11 +266,10 @@ final class LabelFilter {
         return Verdict.EXCLUDE_AND_PRUNE;
       if (matches(type, termination))
         return Verdict.TERMINATE;
-      final boolean allowed = allowlist.length == 0 || matches(type, allowlist);
+      // An end node is an answer, and the walk goes past it, whatever the allowlist says (APOC 5.26, issue #14162)
       if (matches(type, endNode))
-        // An end node is an answer whatever the allowlist says, but the walk goes past it only if the allowlist lets it
-        return allowed ? Verdict.INCLUDE_AND_CONTINUE : Verdict.INCLUDE_AND_PRUNE;
-      if (allowed)
+        return Verdict.INCLUDE_AND_CONTINUE;
+      if (allowlist.length == 0 || matches(type, allowlist))
         return endNodesOnly ? Verdict.EXCLUDE_AND_CONTINUE : Verdict.INCLUDE_AND_CONTINUE;
       return Verdict.EXCLUDE_AND_PRUNE;
     }
