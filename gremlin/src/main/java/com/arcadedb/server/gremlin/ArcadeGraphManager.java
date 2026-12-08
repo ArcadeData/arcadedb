@@ -62,6 +62,8 @@ public class ArcadeGraphManager implements GraphManager {
   private static final String DEFAULT_SOURCE   = Tokens.VAL_TRAVERSAL_SOURCE_ALIAS;
   /** The database the default source stands for when the server has one by this name. */
   private static final String DEFAULT_DATABASE = "graph";
+  /** How many times a lookup follows an alias that moves to another database while it runs, which bounds the lookup. */
+  private static final int    ALIAS_LOOKUP_RETRIES = 2;
 
   private static ArcadeDBServer serverInstance;
 
@@ -190,57 +192,75 @@ public class ArcadeGraphManager implements GraphManager {
   }
 
   /**
-   * The traversal source of {@code dbName}, the database {@code traversalSourceName} resolves to now. The source is the one
+   * The traversal source of {@code dbName}, the database {@code traversalSourceName} was resolved to. The source is the one
    * registered under the database, never an entry kept under the alias: the database an alias resolves to changes when a database
    * is created or dropped, and an entry kept under the alias would go on serving the database it first resolved to, while the
-   * request is checked against the one it resolves to now.
+   * request is checked against the one it resolves to now. An alias that moves while the lookup runs is looked up again, so the
+   * caller gets the source of the current database, and finds it in the executor's bindings under the alias.
    */
   TraversalSource getTraversalSource(final String traversalSourceName, final String dbName) {
-    final boolean alias = !dbName.equals(traversalSourceName);
-    if (alias)
-      LogManager.instance().log(this, announceAliasMappingLevel(dbName), "Mapping 'g' alias to database '%s'", dbName);
+    String target = dbName;
+    for (int retries = 0; ; retries++) {
+      final boolean alias = !target.equals(traversalSourceName);
+      if (alias)
+        LogManager.instance().log(this, announceAliasMappingLevel(target), "Mapping 'g' alias to database '%s'", target);
 
+      final TraversalSource ts = getDatabaseTraversalSource(target);
+      if (!alias || publishAliasSource(traversalSourceName, target, ts) || retries == ALIAS_LOOKUP_RETRIES)
+        return ts;
+
+      target = resolveDatabaseName(traversalSourceName);
+    }
+  }
+
+  /** The traversal source registered under {@code dbName}, built when there is none; {@code null} when there is no such database. */
+  private TraversalSource getDatabaseTraversalSource(final String dbName) {
     // Return the cached traversal source only when the graph it wraps is still open. If the
     // underlying database was closed and reopened (see getOrCreateArcadeGraph) the cached source
     // targets a closed LocalDatabase and every traversal would fail with DatabaseIsClosedException,
     // so it must be rebuilt against the reopened database (issue #5307).
     TraversalSource ts = traversalSources.get(dbName);
-    if (ts != null && !isStale(ts.getGraph()) && !isStale(graphs.get(dbName)))
+    if (ts != null && !isStale(ts.getGraph()) && !isStale(graphs.get(dbName))) {
       bindRequestPrincipal(ts.getGraph());
-    else {
-      // Try to (re)create from database
-      final Graph graph = getOrCreateArcadeGraph(dbName);
-      if (graph != null) {
-        ts = graph.traversal();
-        traversalSources.put(dbName, ts);
-        syncScriptGlobal(dbName);
-        bindRequestPrincipal(graph);
-      } else
-        ts = null;
+      return ts;
     }
 
-    if (alias)
-      publishAliasSource(traversalSourceName, ts);
+    // Try to (re)create from database
+    final Graph graph = getOrCreateArcadeGraph(dbName);
+    if (graph == null)
+      return null;
+    ts = graph.traversal();
+    traversalSources.put(dbName, ts);
+    syncScriptGlobal(dbName);
+    bindRequestPrincipal(graph);
     return ts;
   }
 
   /**
-   * Mirrors into the executor's own copy of the global bindings the source {@code alias} resolves to now, or takes the alias out of
-   * it when nothing is left to resolve to: a lambda bytecode request reads its traversal source from that copy, by the name
-   * the request gave, after asking this manager for it.
+   * Mirrors into the executor's own copy of the global bindings the source of {@code dbName}, the database {@code alias} was
+   * resolved to, or takes the alias out of it when there is none: a lambda bytecode request reads its traversal source from that
+   * copy, by the name the request gave, after asking this manager for it.
+   *
+   * @return {@code false} when {@code alias} resolves to another database by now: the copy is not left over {@code dbName}, and the
+   * lookup is to be repeated
    */
-  private void publishAliasSource(final String alias, final TraversalSource ts) {
+  private boolean publishAliasSource(final String alias, final String dbName, final TraversalSource ts) {
     final Bindings copy = scriptGlobals;
     if (copy == null)
-      return;
+      return true;
     if (ts == null)
       copy.remove(alias);
-    else if (copy.get(alias) != ts) {
+    else if (copy.get(alias) == ts)
+      return true;
+    else
       copy.put(alias, ts);
-      // THE DATABASE THIS LOOKUP RESOLVED TO MAY HAVE BEEN LEFT BEHIND BY A REGISTRATION THAT TOOK EFFECT BEFORE THE PUT AND DROPPED
-      // WHAT WAS PUBLISHED THEN: CHECKED AGAIN, ONLY WHEN THE PUBLISHED SOURCE CHANGES, SO THE COPY ENDS UP MATCHING WHAT IS RESOLVED NOW
-      dropMovedDefaultSource();
-    }
+
+    // THE DATABASE THIS LOOKUP RESOLVED TO MAY HAVE BEEN LEFT BEHIND BY A REGISTRATION THAT TOOK EFFECT BEFORE THE PUT AND DROPPED
+    // WHAT WAS PUBLISHED THEN: CHECKED AGAIN, ONLY WHEN THE COPY CHANGES, SO IT ENDS UP MATCHING WHAT IS RESOLVED NOW
+    if (dbName.equals(resolveDatabaseName(alias)))
+      return true;
+    dropMovedDefaultSource();
+    return false;
   }
 
   @Override

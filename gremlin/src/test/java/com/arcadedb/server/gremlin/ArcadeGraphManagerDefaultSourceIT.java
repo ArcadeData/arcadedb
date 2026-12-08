@@ -23,10 +23,13 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.gremlin.ArcadeGraph;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.apache.tinkerpop.gremlin.groovy.engine.GremlinExecutor;
+import org.apache.tinkerpop.gremlin.process.traversal.Bytecode;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.server.Settings;
+import org.apache.tinkerpop.gremlin.structure.util.empty.EmptyGraph;
 import org.apache.tinkerpop.gremlin.util.Tokens;
+import org.apache.tinkerpop.gremlin.util.function.Lambda;
 import org.apache.tinkerpop.gremlin.util.message.RequestMessage;
 import org.junit.jupiter.api.Test;
 
@@ -128,12 +131,6 @@ class ArcadeGraphManagerDefaultSourceIT extends BaseGraphServerTest {
       assertThat(databaseNameOf((TraversalSource) manager.getScriptBinding("g"))).isEqualTo("graph");
       assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("graph");
 
-      // A LOOKUP THAT RESOLVED 'g' BEFORE THE REGISTRATION AND PUBLISHES AFTER IT DOES NOT LEAVE THE OLD DATABASE BEHIND
-      assertThat(databaseNameOf(manager.getTraversalSource("g", "alpha"))).isEqualTo("alpha");
-      assertThat(executorBindings.get("g")).isNull();
-      assertThat(databaseNameOf((TraversalSource) manager.getScriptBinding("g"))).isEqualTo("graph");
-      assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("graph");
-
       // A DATABASE THAT DOES NOT CHANGE WHAT 'g' RESOLVES TO LEAVES IT WHERE IT IS
       createDatabaseWithItems("zeta", 2);
       manager.onDatabaseRegistered("zeta");
@@ -147,6 +144,39 @@ class ArcadeGraphManagerDefaultSourceIT extends BaseGraphServerTest {
       assertThat(executorBindings.get("g")).isNull();
       assertThat(databaseNameOf(manager.getTraversalSource("g"))).isIn("alpha", "zeta");
       assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isIn("alpha", "zeta");
+    } finally {
+      executor.close();
+    }
+  }
+
+  /**
+   * A lambda bytecode request asks the manager for the source and then compiles against the executor's bindings, by name. A
+   * lookup overtaken by a change of what {@code g} resolves to must still leave {@code g} there, over the current database.
+   */
+  @Test
+  void lookupOvertakenByAChangeOfTargetLeavesTheDefaultSourceInTheBindingsOfTheExecutor() throws Exception {
+    ArcadeGraphManager.setServer(getServer(0));
+    final ArcadeGraphManager manager = new ArcadeGraphManager(new Settings());
+    final GremlinExecutor executor = GremlinExecutor.build().create();
+    try {
+      final Bindings executorBindings = executor.getScriptEngineManager().getBindings();
+      final Bytecode lambda = EmptyGraph.instance().traversal().V().hasLabel("Item").map(Lambda.function("it.get().label()")).asAdmin()
+          .getBytecode();
+
+      createDatabaseWithItems("alpha", 3);
+      manager.bindScriptEnginesLive(executor, Set.of("gremlin-lang"));
+      createDatabaseWithItems("graph", 1);
+      manager.onDatabaseRegistered("graph");
+
+      // THE LOOKUP RESOLVED 'g' BEFORE THE REGISTRATION AND PUBLISHES AFTER IT
+      final TraversalSource source = manager.getTraversalSource("g", "alpha");
+      assertThat(executor.eval(lambda, new SimpleBindings(), "gremlin-groovy", "g").toList()).hasSize(1);
+      assertThat(databaseNameOf(source)).isEqualTo("graph");
+      assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("graph");
+
+      // THE DATABASE THE LOOKUP RESOLVED TO IS GONE BY THE TIME ITS SOURCE IS ASKED FOR
+      assertThat(databaseNameOf(manager.getTraversalSource("g", "gone"))).isEqualTo("graph");
+      assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("graph");
     } finally {
       executor.close();
     }
