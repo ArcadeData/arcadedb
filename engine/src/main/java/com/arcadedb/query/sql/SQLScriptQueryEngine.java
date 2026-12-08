@@ -308,7 +308,10 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
       }
 
       if (stm instanceof LetStatement letStatement) {
-        scriptContext.declareScriptVariable(letStatement.getVariableName().getStringValue());
+        // every variable a LET assigns is declared, not only the first one: `LET $a = 1, $b = 2` declares both
+        // (issue #14045)
+        for (final String varName : letStatement.getVariableNames())
+          scriptContext.declareScriptVariable(varName);
       }
     }
 

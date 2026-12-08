@@ -67,11 +67,10 @@ final class FunctionArgumentValidator {
    * than as of the {@code MATCH} the {@code type()} call is actually written against, and a check that should have
    * fired on the clause as written silently didn't. {@link FunctionArgumentChecks#forClauseEntry} advances the
    * scope clause by clause instead, so each clause's own expressions are checked against the scope as of that
-   * clause - which is why this seeds with an empty scope rather than {@code varTypes}: {@code varTypes} IS the
-   * end-state map this phase used to over-apply, and seeding the incremental walk from it would still start every
-   * top-level clause already contaminated with clauses written after it. A statement inherits nothing, so empty is
-   * the correct starting scope; {@link FunctionArgumentChecks#forClauseEntry} builds every declaration back up as
-   * the walk reaches it.
+   * clause - which is why this seeds with an empty scope: seeding the incremental walk from the statement's end state
+   * would start every top-level clause already contaminated with clauses written after it. A statement inherits
+   * nothing, so empty is the correct starting scope; {@link FunctionArgumentChecks#forClauseEntry} builds every
+   * declaration back up as the walk reaches it.
    */
   static void validateFunctionArgumentTypes(final CypherStatement statement) {
     CypherExpressionWalker.walk(statement, new FunctionArgumentChecks(Map.of()));
@@ -148,13 +147,26 @@ final class FunctionArgumentValidator {
     public void visitPattern(final PathPattern path) {
       if (declaringPatterns.contains(path))
         return;
-      if (path.isSingleNode())
+      if (path.isSingleNode()) {
         checkSingleNodePredicate(path.getFirstNode());
+        final NodePattern node = path.getFirstNode();
+        // (name) with no label and no property map is a parenthesized variable when the name holds a value (issue #9542)
+        if (!node.hasLabels() && !node.hasProperties())
+          return;
+      }
+      checkPatternUses(path);
+    }
+
+    /**
+     * Checks every node and relationship variable {@code path} names against the kind the name has in scope: the pattern refers to
+     * a name in scope, as {@code MATCH (a)-[r]->(b)} refers to a bound {@code a}.
+     */
+    private void checkPatternUses(final PathPattern path) {
       for (final NodePattern node : path.getNodes())
         checkUsedAs(node.getVariable(), VarType.NODE);
       for (final RelationshipPattern rel : path.getRelationships())
         if (!(rel instanceof QuantifiedPathPattern))
-          checkUsedAs(rel.getVariable(), VarType.RELATIONSHIP);
+          checkUsedAs(rel.getVariable(), rel.isVariableLength() ? VarType.RELATIONSHIP_LIST : VarType.RELATIONSHIP);
     }
 
     /**
@@ -176,37 +188,28 @@ final class FunctionArgumentValidator {
     }
 
     /**
-     * A name already bound as a node cannot be a relationship in a later pattern, nor the reverse. Only that pair is
-     * checked: the other kinds a {@code WITH} can leave behind are approximations, and guessing there is how a check
-     * starts rejecting valid queries.
+     * A name already bound as one kind cannot be another kind in a later pattern: a node, a relationship, the list a
+     * variable-length relationship binds, a path, or a value that is plainly no graph element (SCALAR, and LIST, which only a
+     * variable-length relationship may use; issue #14193). A name of no known kind is not checked: the other kinds a {@code WITH}
+     * can leave behind are approximations, and guessing there is how a check starts rejecting valid queries.
      */
     private void checkUsedAs(final String name, final VarType used) {
       if (name == null)
         return;
       final VarType declared = scope.get(name);
-      // a variable-length relationship's variable is a relationship kind too: reusing it as a node is the same conflict
-      if (declared == VarType.NODE ? used != VarType.NODE : isRelationshipKind(declared) && !isRelationshipKind(used))
+      if (declared != null && !CypherSemanticValidator.isUsableAs(declared, used))
         throw new CommandParsingException(
             "VariableTypeConflict: Variable '" + name + "' already defined as " + declared + ", cannot redefine as "
                 + used);
     }
 
-    private static boolean isRelationshipKind(final VarType type) {
-      return type == VarType.RELATIONSHIP || type == VarType.RELATIONSHIP_LIST;
-    }
-
     /**
      * Seeds the nested body's walk from {@code this.scope} - the outer scope exactly as it stands at the point the
      * walk is crossing into the body, already advanced by every {@link #forClauseEntry} call for the clauses before
-     * this one - rather than from {@link CypherSemanticValidator#nestedVarTypes}, which is the body's own <i>end</i> state (issue #5671,
-     * part 2 regression found in review). Seeding from the end state would seed the body's first clause with kinds
-     * that clause has not been declared yet - including kinds the body itself only reaches by walking past this
-     * point - the exact contamination this phase exists to remove, just relocated to the nested-body boundary
-     * instead of removed. {@link CypherSemanticValidator#buildVarTypes}/{@link CypherSemanticValidator#nestedVarTypes}
-     * are still exactly right for the other nine
-     * body phases in {@link CypherSemanticValidator#validateBodyPhases}, which do want the body's precomputed end state; this is the one
-     * phase that has to build the body's kinds up positionally as it walks, the same as it does for a top-level
-     * statement.
+     * this one - rather than from the body's own <i>end</i> state (issue #5671, part 2 regression found in review).
+     * Seeding from the end state would seed the body's first clause with kinds that clause has not been declared yet -
+     * including kinds the body itself only reaches by walking past this point - the exact contamination this phase
+     * exists to remove, just relocated to the nested-body boundary instead of removed.
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
@@ -253,6 +256,15 @@ final class FunctionArgumentValidator {
       // validateVariableTypes, for a subquery body by validateNestedStatements (both run as their own phases of
       // CypherSemanticValidator#validate, seeing every clause of their scope, not just the one this call was handed).
       // This walk only needs the resulting kinds, not to re-decide a question those phases already settle.
+      // A MATCH refers to the names in scope: in the body of an EXISTS / COUNT / COLLECT, which sees the whole outer row, a name the
+      // enclosing query bound is that variable, so using it as another kind is a conflict as it is in a later clause of the same
+      // statement. The body's own declarations shadow nothing there; a CALL { } body only holds what it imports (issue #14179)
+      if (entry.getType() == ClauseEntry.ClauseType.MATCH) {
+        final MatchClause match = entry.getTypedClause();
+        if (match.hasPathPatterns())
+          for (final PathPattern path : match.getPathPatterns())
+            checkPatternUses(path);
+      }
       final Map<String, VarType> advanced = new HashMap<>(scope);
       CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, new HashSet<>());
       return new FunctionArgumentChecks(advanced, declaredPatterns(entry));
@@ -333,7 +345,7 @@ final class FunctionArgumentValidator {
       for (final Expression arg : args) {
         final Double literal = floatLiteralValue(arg);
         if (literal != null)
-          throw CypherFunctionHelper.typeMismatch("range", "an INTEGER", literal);
+          throw CypherFunctionHelper.staticTypeMismatch("range", "an INTEGER", literal);
       }
     if (args.size() == 1) {
       final Expression arg = args.get(0);
@@ -415,13 +427,13 @@ final class FunctionArgumentValidator {
       case "size":
         // size() counts characters of a STRING and entries of a LIST or a MAP.
         if (!isMap && !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
+          throw CypherFunctionHelper.staticTypeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
         break;
       case "head":
       case "last":
       case "tail":
         // LIST-only: even a string literal is a type error.
-        throw CypherFunctionHelper.typeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
       case "toupper":
       case "upper":
       case "tolower":
@@ -435,7 +447,7 @@ final class FunctionArgumentValidator {
         // same spelling the runtime check in CypherFunctionHelper#requireStringArgument uses, so the client sees one
         // message whichever path caught the mistake.
         if (isMap || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
+          throw CypherFunctionHelper.staticTypeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
               isMap ? Map.of() : literal);
         break;
       default:
@@ -493,10 +505,10 @@ final class FunctionArgumentValidator {
 
       if (signature.isNumericPosition(i)) {
         if (isMap || isList || !(literal instanceof Number))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
       } else if (i < signature.startArg()) {
         if (isMap || isList || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
       } else if ("round".equals(signature.name()))
         // A map or list literal names no rounding mode either, so it is rejected here too rather than only once the
         // query runs.

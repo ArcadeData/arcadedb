@@ -22,8 +22,10 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.Type;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 
 /**
  * toInteger() function - converts a value to an integer.
@@ -54,14 +56,27 @@ public class ToIntegerFunction implements StatelessFunction {
       return null;
     if (args[0] instanceof Boolean b)
       return b ? 1L : 0L;
-    if (args[0] instanceof Number)
-      return ((Number) args[0]).longValue();
+    if (args[0] instanceof Number number) {
+      // An exact integer past the 64-bit range (a BIGDECIMAL parameter, a sum() beyond it) is refused as its text is: longValue()
+      // keeps its low 64 bits, so 2^64 + 1 became 1 (issue #14645). A float past the range still saturates, as Neo4j's does
+      if (isExactBeyondLongRange(number))
+        throw new CommandSemanticException("TypeError: integer, " + number + ", is too large");
+      return number.longValue();
+    }
     if (args[0] instanceof String s)
       return parseInteger(s);
     // Unsupported types: List, Map, Node, Relationship, Path. A client-side type error: a TypeMismatchException, which
     // every protocol answers as a client error (HTTP 400, Neo4j's Statement.TypeError over Bolt, issue #13726) instead of
     // a 500 transaction-commit failure. Same pattern as toString() (see issue #5203). See issue #5294.
     throw new TypeMismatchException("TypeError: InvalidArgumentValue - toInteger() cannot convert " + args[0].getClass().getSimpleName());
+  }
+
+  /**
+   * Whether {@code value} is an exact number ({@link BigDecimal}, {@link BigInteger}) outside the 64-bit range, which
+   * {@link Number#longValue()} would wrap to its low 64 bits instead of saturating it as it does a float.
+   */
+  static boolean isExactBeyondLongRange(final Number value) {
+    return (value instanceof BigDecimal || value instanceof BigInteger) && Type.isBeyondLongRange(value);
   }
 
   /**

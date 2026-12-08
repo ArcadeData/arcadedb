@@ -44,6 +44,7 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -369,7 +370,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a List, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a list
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a list
    */
   public static List<Object> requireListArgument(final Object value, final String functionName) {
     if (value == null)
@@ -442,7 +443,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a Number, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a number
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a number
    */
   public static Number requireNumberArgument(final Object value, final String functionName) {
     if (value == null)
@@ -462,7 +463,7 @@ public final class CypherFunctionHelper {
    * INTEGER, so it is returned as it is: the caller decides what it means (past the end of a string or a list, usually).
    * The caller handles {@code null} first, as each one propagates it in its own way.
    *
-   * @throws CommandSemanticException when the argument is not a number, or not a whole one in the long range
+   * @throws TypeMismatchException when the argument is not a number; CommandSemanticException when it is not a whole one in the long range
    */
   public static long requireWholeNumberArgument(final Object value, final String functionName, final String argumentName) {
     // the same wording as requireNumberArgument, which the parse-time check of left()/right()/substring() shares (#6609)
@@ -536,7 +537,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a String, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a String
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a String
    */
   public static String requireStringArgument(final Object value, final String functionName) {
     if (value == null)
@@ -887,14 +888,27 @@ public final class CypherFunctionHelper {
   /**
    * Builds the error raised when a function is handed an argument outside its input domain, e.g. {@code size(42)}
    * (issue #5477) or {@code head(42)} (issue #5476). Answering {@code null} instead would be indistinguishable from legal
-   * Cypher null propagation, so a wrong query would look like a successful one. A {@link CommandSemanticException} makes the
-   * HTTP layer report 400 Bad Request with this message rather than a 500.
+   * Cypher null propagation, so a wrong query would look like a successful one. A {@link TypeMismatchException} is a client
+   * error: the HTTP layer reports 400 Bad Request with this message rather than a 500, and Bolt reports Neo4j's
+   * {@code TypeError}, the code of a value of the wrong type found while the query runs (issue #13859).
    *
    * @param functionName  function name without parentheses, e.g. {@code "size"}
    * @param expectedTypes the input domain, phrased for the message, e.g. {@code "a STRING, a LIST<ANY> or a MAP"}
    * @param value         the offending argument (never {@code null}: null propagation is not a type error)
    */
-  public static CommandSemanticException typeMismatch(final String functionName, final String expectedTypes,
+  public static TypeMismatchException typeMismatch(final String functionName, final String expectedTypes,
+      final Object value) {
+    return new TypeMismatchException(
+        "Type mismatch: " + functionName + "() expects " + expectedTypes + " argument but got " + cypherTypeName(value));
+  }
+
+  /**
+   * {@link #typeMismatch} for an argument whose type is readable in the query text (a literal, a map or a list constructor): it is
+   * refused when the statement is parsed, before anything runs, so it is a {@link CommandSemanticException}, the nearest of Neo4j's
+   * compile-time refusal (a {@code SyntaxError}, issue #4999) that ArcadeDB has. A value only known at run time is a
+   * {@link TypeMismatchException} (issue #13859).
+   */
+  public static CommandSemanticException staticTypeMismatch(final String functionName, final String expectedTypes,
       final Object value) {
     return new CommandSemanticException(
         "Type mismatch: " + functionName + "() expects " + expectedTypes + " argument but got " + cypherTypeName(value));
@@ -1393,7 +1407,11 @@ public final class CypherFunctionHelper {
       return date;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
-    return TemporalMapFields.resolveDate(map, date, false);
+    try {
+      return TemporalMapFields.resolveDate(map, date, false);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1406,7 +1424,11 @@ public final class CypherFunctionHelper {
       return time;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
-    return TemporalMapFields.adjustTruncatedTime(time, map);
+    try {
+      return TemporalMapFields.adjustTruncatedTime(time, map);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1419,8 +1441,20 @@ public final class CypherFunctionHelper {
       return dt;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);
-    return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
-        TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    try {
+      return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
+          TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
+  }
+
+  /**
+   * A field of the adjustment map outside its range (a month of 13, a second of 61) is the caller's error, as the temporal
+   * constructors answer it, not the bare {@code DateTimeException} every wire reports as an internal error (issue #14322).
+   */
+  private static CommandSemanticException outOfRangeAdjustment(final DateTimeException e) {
+    return new CommandSemanticException("truncate() " + e.getMessage());
   }
 
 }

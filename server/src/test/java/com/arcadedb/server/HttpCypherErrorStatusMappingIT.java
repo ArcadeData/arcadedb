@@ -680,7 +680,21 @@ class HttpCypherErrorStatusMappingIT extends BaseGraphServerTest {
     testEachServer(serverIndex -> {
       executeOpenCypher(serverIndex, "CREATE (:Issue5484 {name: 'hello'})", 200);
       final JSONObject json = executeOpenCypher(serverIndex, "MATCH (n:Issue5484) RETURN abs(n.name) AS r", 400);
+      // a value only known once the query runs is a run-time type error, not a parse-time semantic one (#13859)
+      assertThat(json.getString("exception")).isEqualTo(TypeMismatchException.class.getName());
       assertThat(json.getString("detail")).contains("abs()").contains("STRING");
+      assertThat(json.getString("error")).doesNotContain("Error on transaction commit");
+    });
+  }
+
+  // Regression: #13859 size() on a stored value without a size is a run-time type error, still a 400
+  @Test
+  void sizeOnAStoredIntegerReturns400AsATypeMismatch() throws Exception {
+    testEachServer(serverIndex -> {
+      executeOpenCypher(serverIndex, "CREATE (:Issue13859 {i: 42})", 200);
+      final JSONObject json = executeOpenCypher(serverIndex, "MATCH (n:Issue13859) RETURN size(n.i) AS r", 400);
+      assertThat(json.getString("exception")).isEqualTo(TypeMismatchException.class.getName());
+      assertThat(json.getString("detail")).contains("size()").contains("INTEGER");
       assertThat(json.getString("error")).doesNotContain("Error on transaction commit");
     });
   }

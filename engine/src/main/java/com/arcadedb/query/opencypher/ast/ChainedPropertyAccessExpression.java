@@ -110,8 +110,9 @@ public class ChainedPropertyAccessExpression implements PropertyReadExpression {
       return ((CypherTemporalValue) baseValue).getTemporalPropertyOrThrow(propertyName);
     }
     // A native temporal (a parameter, a value read off a map): every class fromCoreJavaType wraps, java.util.Calendar
-    // included (issue #9647), where only LocalDate and LocalDateTime used to be accepted
-    if (TemporalUtil.isNativeTemporal(baseValue)) {
+    // included (issue #9647), where only LocalDate and LocalDateTime used to be accepted, and a java.time Duration or Period
+    // (issue #13878)
+    if (TemporalUtil.isTemporalValue(baseValue)) {
       final Object coerced = TemporalUtil.fromCoreJavaType(baseValue);
       if (coerced instanceof CypherTemporalValue temporal)
         return temporal.getTemporalPropertyOrThrow(propertyName);

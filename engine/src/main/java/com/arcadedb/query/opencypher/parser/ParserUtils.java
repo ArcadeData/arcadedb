@@ -138,13 +138,35 @@ public class ParserUtils {
     if (ctx == null)
       return PathLength.FIXED_SINGLE_HOP;
     if (ctx.single != null) {
-      final int exact = Integer.parseInt(ctx.single.getText());
+      final int exact = parseHopBound(ctx.single.getText());
       return new PathLength(exact, exact);
     }
-    final Integer minHops = ctx.from != null ? Integer.parseInt(ctx.from.getText()) : null;
-    final Integer maxHops = ctx.to != null ? Integer.parseInt(ctx.to.getText()) : null;
+    final Integer minHops = ctx.from != null ? parseHopBound(ctx.from.getText()) : null;
+    final Integer maxHops = ctx.to != null ? parseHopBound(ctx.to.getText()) : null;
     // Bare * with no range: [*] means [*1..] (min=1, max=unbounded).
     return minHops == null && maxHops == null ? new PathLength(1, null) : new PathLength(minHops, maxHops);
+  }
+
+  /**
+   * Reads a hop bound of a variable-length relationship ({@code [*2..5]}) or of a quantifier ({@code {1,3}}). The grammar takes
+   * any run of digits there, and a bound past the int range ({@code *1..9223372036854775807}, a common spelling of "no upper
+   * bound") is read as {@link Integer#MAX_VALUE}: no path of a graph that fits in memory has that many relationships, so as a
+   * maximum it is unbounded and as a minimum it matches nothing, the answers the bound itself gives. It used to fail the whole
+   * statement with a NumberFormatException (issue #14095). Any other text is refused as before.
+   */
+  public static int parseHopBound(final String text) {
+    try {
+      return Integer.parseInt(text);
+    } catch (final NumberFormatException e) {
+      if (text.isEmpty())
+        throw e;
+      for (int i = 0; i < text.length(); i++) {
+        final char c = text.charAt(i);
+        if (c < '0' || c > '9')
+          throw e;
+      }
+      return Integer.MAX_VALUE;
+    }
   }
 
   /**
@@ -219,6 +241,19 @@ public class ParserUtils {
     if (isPlainLabelExpression(ctx) && !hasOperator(ctx, Cypher25Parser.LabelExpression3Context.class))
       return null;
     return buildLabelPredicate(ctx.labelExpression4(), parser);
+  }
+
+  /**
+   * Refuses the child at {@code index} of a pattern element when it is a node pattern written straight after another
+   * node pattern, {@code (a) (b)}. Juxtaposition is only valid around a parenthesized path; taking the second node as one
+   * more node of the chain silently dropped it with the labels and properties it carried (issue #14037). Both
+   * consumers of {@code patternElement}, the clause builder and the expression {@code shortestPath()} parser, call this
+   * so the rule and its message cannot drift apart.
+   */
+  public static void refuseJuxtaposedNodePattern(final Cypher25Parser.PatternElementContext ctx, final int index) {
+    if (index > 0 && ctx.getChild(index) instanceof Cypher25Parser.NodePatternContext
+        && ctx.getChild(index - 1) instanceof Cypher25Parser.NodePatternContext)
+      throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
   }
 
   /**

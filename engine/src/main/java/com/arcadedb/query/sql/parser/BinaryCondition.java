@@ -459,6 +459,10 @@ public class BinaryCondition extends BooleanExpression {
             // value: a BY ITEM index cannot serve a later row that holds a list, so it is not used at all (issue #12286)
             if (info.isIndexByItem() && !right.isEarlyCalculated(info.getContext()))
               return false;
+            // Whether a BY ITEM index serves the value depends on its shape (a scalar is an item, a list is no key of it), so a plan
+            // chosen for one binding must not be cached and reused for a binding of the other shape (issue #15219)
+            if (info.isIndexByItem() && !right.isLiteral())
+              info.setPlanDependsOnValue();
             final Object vl = this.right.execute((Result) null, info.getContext());
             // an array but a byte[] (BINARY) is the list it holds, as "=" compares it (issue #10736)
             final boolean sequenceArray = MultiValue.isSequenceArray(vl);

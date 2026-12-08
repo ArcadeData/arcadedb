@@ -1011,6 +1011,11 @@ const promptCases = () => {
     blocks.push(body.join("\n").trimEnd());
   });
   const args = lines.filter((l) => /^\s+claude_args: /.test(l));
+  // `gh label list` returns 30 labels unless told otherwise, which hides most of the area labels.
+  const listings = blocks[0]?.match(/`gh label list[^`]*`/g) ?? [];
+  check("the labels are listed past gh's default of 30", listings, ["`gh label list --limit 500`"]);
+  check("a type label is asked for", /`bug`,\s+`enhancement`\s+or\s+`question`/.test(blocks[0]), true);
+  check("and so are the area labels", /every area label/.test(blocks[0]), true);
   check("there are two prompts, Sonnet's and the trial's", blocks.length, 2);
   check("and they are the same text", blocks[0] === blocks[1], true);
   check("there are two claude_args", args.length, 2);
@@ -1018,6 +1023,10 @@ const promptCases = () => {
   check("Sonnet is unchanged and Haiku is the trial", models, ["claude-sonnet-5-5", "claude-haiku-5-5"]);
   check("the tools are the same, the model the only difference", args[0].replace(models[0], "M") === args[1].replace(models[1], "M"), true);
   const text = lines.join("\n");
+  // The model reads the issue through a sandboxed shell, which ubuntu-slim could not run: every issue came out
+  // as severity:minor with no labels.
+  const job = text.slice(text.indexOf("\n  classify-issue:\n"));
+  check("the classifier runs on a full runner", /^ {4}runs-on: (\S+)/m.exec(job)?.[1], "ubuntu-latest");
   check("the trial cannot fail the job", /id: haiku\n(?:\s+if: .*\n)?\s+continue-on-error: true/.test(text), true);
   check("the apply step reads Sonnet's result only", /EXECUTION_FILE: \$\{\{ steps\.classify\.outputs\.execution_file \}\}/.test(text) && !/steps\.haiku\.outputs\.execution_file[^\n]*\n[^\n]*\n[^\n]*issue-classify-apply/.test(text), true);
 };

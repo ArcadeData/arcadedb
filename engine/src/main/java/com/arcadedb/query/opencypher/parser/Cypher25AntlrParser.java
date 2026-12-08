@@ -21,12 +21,15 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.utility.StringUtils;
 import org.antlr.v4.runtime.BailErrorStrategy;
@@ -91,12 +94,17 @@ public class Cypher25AntlrParser {
    *                                user-defined function, so they are resolved before every execution, where an
    *                                unknown one is refused as an unknown plain function is at parse time (issue #11115);
    *                                empty for the common query that calls none
+   * @param calledProcedures        the procedure names of every {@code CALL} of the query, nested ones and every branch
+   *                                included, as written: resolved before every execution, so an unknown one is refused when
+   *                                the statement is planned, whether or not a row reaches it (issue #13919); empty for the
+   *                                common query that has no {@code CALL}
    * @param bulk                    whether the text holds more literals than a shape records
    *                                ({@link LiteralParameterizer#MAX_LITERALS}): the data of a bulk write written in, kept out of
    *                                the statement cache (issue #12350) and out of the plan cache, whose key would be the whole
    *                                text (issue #12605)
    */
-  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls, boolean bulk) {
+  public record ParsedQuery(CypherStatement statement, Set<String> parameters, List<String> namespacedFunctionCalls,
+                            List<String> calledProcedures, boolean bulk) {
   }
 
   /**
@@ -217,7 +225,12 @@ public class Cypher25AntlrParser {
 
       // Build AST using visitor
       final CypherASTBuilder astBuilder = new CypherASTBuilder();
-      final CypherStatement statement = astBuilder.visitStatement(statementContext);
+      final CypherStatement statement;
+      try {
+        statement = astBuilder.visitStatement(statementContext);
+      } catch (final UnconfirmedSubqueryCallException e) {
+        throw unknownNameOrRefusal(e, statementContext);
+      }
 
       CypherSemanticValidator.validate(statement);
       // After validation too, which reports what the query wrote; the star of RETURN *, expr AS alias becomes the variables it
@@ -225,12 +238,20 @@ public class Cypher25AntlrParser {
       ReturnScope.expandStarMixedWithItems(statement);
 
       // After validation, so that an error names the query as written (issue #9598)
-      return new ParsedTree(new ParsedQuery(OptionalMatchAntiJoinRewriter.rewrite(statement), collectParameterNames(statementContext, query),
-          collectNamespacedFunctionCalls(statementContext), holdsMoreLiteralsThanAShape(tokens)), statementContext);
+      final CypherStatement rewritten = OptionalMatchAntiJoinRewriter.rewrite(statement);
+      // Only a CALL token makes a CallClause, so the common statement with none skips the walk of the AST
+      final List<String> calledProcedures = containsToken(tokens, Cypher25Lexer.CALL) ?
+          CypherFunctionFactory.collectCalledProcedures(rewritten) :
+          List.of();
+      return new ParsedTree(new ParsedQuery(rewritten, collectParameterNames(statementContext, query),
+          collectNamespacedFunctionCalls(statementContext), calledProcedures, holdsMoreLiteralsThanAShape(tokens)), statementContext);
 
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message
       // (e.g. AmbiguousAggregationExpression, UndefinedVariable, "Unexpected input ...") - surface it
+      throw e;
+    } catch (final UnknownProcedureException e) {
+      // the procedure a refused subquery body names, which nothing answers: reported as CallStep reports it (issue #13808)
       throw e;
     } catch (final StackOverflowError e) {
       // Safety net for a nesting the guard does not count: a client error, never a raw Error out of db.query() (issue #9051)
@@ -491,6 +512,24 @@ public class Cypher25AntlrParser {
       for (int i = 0; i < node.getChildCount(); i++)
         pending.push(node.getChild(i));
     }
+  }
+
+  /**
+   * What refuses a statement whose {@code EXISTS}, {@code COUNT} or {@code COLLECT} body holds no update clause but names a
+   * function or a procedure no built-in answers (issue #13808). A name nothing answers in this database is reported as the
+   * unknown function or procedure it is, as it is outside a subquery. A name that resolves is a user-defined function, whose
+   * body may write (issue #6418): the body keeps the refusal of an update clause.
+   * <p>
+   * The function names are read off the whole statement, in the order they are written, so the first unknown one is
+   * reported wherever it is. With no database (a syntax-only parse) nothing can be resolved and the refusal stands.
+   */
+  private CommandParsingException unknownNameOrRefusal(final UnconfirmedSubqueryCallException refusal,
+      final Cypher25Parser.StatementContext statementContext) {
+    if (database != null)
+      // throws when a name does not resolve
+      OpenCypherQueryEngine.checkCalledNamesResolve(collectNamespacedFunctionCalls(statementContext), refusal.getBody(),
+          database);
+    return new CommandParsingException(refusal.getMessage());
   }
 
   private static int maxClauses(final Database database) {

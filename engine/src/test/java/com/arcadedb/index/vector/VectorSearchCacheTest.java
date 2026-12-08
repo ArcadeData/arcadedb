@@ -336,7 +336,7 @@ class VectorSearchCacheTest {
       // The cached score is the engine's EUCLIDEAN score, so it reads back as the squared L2 distance
       // (issue #14155): (99-0)^2 + 1^2 + 2^2 + 3^2 = 9815
       assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN,
-          cache.similarity(99, query, VectorSimilarityFunction.EUCLIDEAN)))
+          cache.similarity(99, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN)))
           .isCloseTo(9815.0f, within(1e-3f));
 
       // Past the capacity an id takes the slot of the remainder: 105 that of 5

@@ -104,7 +104,13 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
             List.of((long) DOCS / 4), "MATCH (n:D) WHERE n.body CONTAINS 'llo' RETURN n LIMIT 1"),
         // a DOUBLE against a DECIMAL key reads the keys around it, a range of the index (issue #14700)
         new Shape("double against a decimal key", "i5", "NodeIndexSeek", "MATCH (n:Y) WHERE n.m = 0.3 RETURN count(n) AS c",
-            List.of((long) DECIMALS / 2), "MATCH (n:Y) WHERE n.m = 0.3 RETURN n LIMIT 1"));
+            List.of((long) DECIMALS / 2), "MATCH (n:Y) WHERE n.m = 0.3 RETURN n LIMIT 1"),
+        // the undirected hop seeks the same index and binds each relationship in both orders (issue #13268)
+        new Shape("undirected relationship", "i3", "EdgeIndexSeek", "MATCH (a:L)-[r:R]-(b:L) WHERE r.w = 7 RETURN count(r) AS c",
+            List.of(40L), "MATCH (a:L)-[r:R]->(b:L) WHERE r.w = 7 RETURN r LIMIT 1"),
+        new Shape("relationship double against a decimal key", "i6", "EdgeIndexSeek",
+            "MATCH (a:L)-[r:S]->(b:L) WHERE r.m = 0.3 RETURN count(r) AS c", List.of((long) DECIMALS / 2),
+            "MATCH (a:L)-[r:S]->(b:L) WHERE r.m = 0.3 RETURN r LIMIT 1"));
   }
 
   private static List<Object> concat(final int firstCount, final Object first, final int secondCount, final Object second) {
@@ -119,7 +125,9 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
     // the records of a type spread over its buckets, so every sub-index of an index holds some of the entries of a key
     for (final String type : List.of("L", "M", "D", "X", "Y"))
       database.getSchema().createVertexType(type, 3).setBucketSelectionStrategy(new RoundRobinBucketSelectionStrategy());
-    database.getSchema().createEdgeType("R", 3).setBucketSelectionStrategy(new RoundRobinBucketSelectionStrategy());
+    for (final String type : List.of("R", "S"))
+      database.getSchema().createEdgeType(type, 3).setBucketSelectionStrategy(new RoundRobinBucketSelectionStrategy());
+    database.getSchema().getType("S").createProperty("m", Type.DECIMAL);
     // declared, so the keys are numbers and ordered as such (an undeclared property is indexed as text, where 99 > 300)
     database.getSchema().getType("L").createProperty("p", Type.INTEGER);
     database.getSchema().getType("M").createProperty("a", Type.INTEGER);
@@ -143,10 +151,12 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
       // every value once: the top one is held by one bucket only
       for (int i = 0; i <= TOP; i++)
         database.newVertex("X").set("p", i).save();
-      // half equal to the double 0.3, under two decimal keys that both narrow to it; the other half 0.5
-      for (int i = 0; i < DECIMALS; i++)
-        database.newVertex("Y").set("m", i % 2 == 1 ? new BigDecimal("0.5") :
-            new BigDecimal(i % 4 == 0 ? "0.3" : "0.30000000000000001")).save();
+      // half equal to the double 0.3, under two decimal keys that both narrow to it; the other half 0.5. On nodes and relationships
+      for (int i = 0; i < DECIMALS; i++) {
+        final BigDecimal value = i % 2 == 1 ? new BigDecimal("0.5") : new BigDecimal(i % 4 == 0 ? "0.3" : "0.30000000000000001");
+        database.newVertex("Y").set("m", value).save();
+        vertices.get(i).newEdge("S", vertices.get(i + 1), "m", value).save();
+      }
     });
     database.command("opencypher", "CREATE INDEX i1 IF NOT EXISTS FOR (n:L) ON (n.p)");
     database.command("opencypher", "CREATE INDEX i2 IF NOT EXISTS FOR (n:M) ON (n.a, n.b)");
@@ -154,6 +164,7 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
     database.command("opencypher", "CREATE INDEX i4 IF NOT EXISTS FOR (n:X) ON (n.p)");
     database.command("opencypher", "CREATE TEXT INDEX tix IF NOT EXISTS FOR (n:D) ON (n.body)");
     database.command("opencypher", "CREATE INDEX i5 IF NOT EXISTS FOR (n:Y) ON (n.m)");
+    database.command("opencypher", "CREATE INDEX i6 IF NOT EXISTS FOR ()-[r:S]-() ON (r.m)");
   }
 
   @ParameterizedTest(name = "{0}")

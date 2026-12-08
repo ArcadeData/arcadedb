@@ -26,6 +26,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
@@ -471,7 +472,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
           if (qResult != null && qResult.getExecutionPlan().isPresent() &&
               (profileExecution != null ||
-                  command.regionMatches(true, 0, "PROFILE ", 0, 8))) {
+                  OpenCypherQueryEngine.startsWithPlanKeyword(command, OpenCypherQueryEngine.PROFILE))) {
             final var executionPlan = qResult.getExecutionPlan().get();
             response.put("explain", executionPlan.prettyPrint(0, 2));
             response.put("explainPlan", executionPlan.toResult().toJSON());

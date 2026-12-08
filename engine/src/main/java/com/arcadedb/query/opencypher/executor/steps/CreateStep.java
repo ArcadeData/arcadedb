@@ -43,6 +43,7 @@ import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.*;
@@ -268,6 +269,18 @@ public class CreateStep extends AbstractExecutionStep {
   }
 
   /**
+   * Points the row at the live copy of every node or relationship a label write replaced since the row was read (the write
+   * rewrites the record under the type of its new label set and deletes the original). The rows reach this step in batches,
+   * so a label write of a later row can replace a record an earlier row of the batch holds (issue #13881). Free while the
+   * statement replaced nothing.
+   */
+  private void redirectToLiveRecords(final ResultInternal row) {
+    final LabelReplacements replacements = LabelReplacements.existing(context);
+    if (replacements != null)
+      replacements.redirect(row);
+  }
+
+  /**
    * Creates vertices and edges according to the path patterns.
    * Uses database.transaction() to get automatic retry on MVCC conflicts.
    *
@@ -294,6 +307,7 @@ public class CreateStep extends AbstractExecutionStep {
           result.setProperty(prop, inputResult.getProperty(prop));
         }
       }
+      redirectToLiveRecords(result);
 
       // Create each path pattern
       for (final PathPattern pathPattern : createClause.getPathPatterns()) {
@@ -335,6 +349,7 @@ public class CreateStep extends AbstractExecutionStep {
             result.setProperty(prop, inputResult.getProperty(prop));
           }
         }
+        redirectToLiveRecords(result);
 
         // Create each path pattern
         for (final PathPattern pathPattern : createClause.getPathPatterns()) {
@@ -375,6 +390,9 @@ public class CreateStep extends AbstractExecutionStep {
       final Vertex vertex = createVertex(nodePattern, result);
       if (nodePattern.getVariable() != null)
         result.setProperty(nodePattern.getVariable(), vertex);
+      // CREATE p = (a:A) binds p to the one-node path, as a pattern with relationships does (issue #14182)
+      if (pathPattern.hasPathVariable())
+        result.setProperty(pathPattern.getPathVariable(), new TraversalPath(vertex));
     } else {
       // Path with relationships: CREATE (a)-[r:KNOWS]->(b)
       final List<Vertex> vertices = new ArrayList<>();

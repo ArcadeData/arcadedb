@@ -1029,7 +1029,10 @@ public class LocalDocumentType implements DocumentType {
     // Best effort: leadership or the peer set can still change before the session opens. A refusal from the session is
     // then met by the rollback below; this check only keeps the common refusal from moving any file at all.
     database.checkFileRenamesCanBePublished();
+    database.runFileRenames(() -> moveFilesAndPublish(database, oldName, newName));
+  }
 
+  private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
     final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(database.getFileManager());
 
     // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
