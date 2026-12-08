@@ -22,7 +22,8 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.exception.CauseChain;
-import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.DatabaseNotAvailableException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -329,13 +330,13 @@ public class WebSocketInsertProtocol {
       }
     } catch (final SecurityException e) {
       send(channel, error("Security error", e.getMessage(), message.getString("sessionId", null), e));
-    } catch (final DatabaseOperationException e) {
-      // A database the server does not have, or cannot serve now: the caller's mistake, and the SUBSCRIBE frame of
-      // the same connection answers it as a "Database error" (issue #14120). Without this arm it reached the
-      // catch-all below and the client was told the server broke.
-      send(channel, error("Database error",
-          ErrorConcealment.clientMessage(ArcadeDBServer.isProductionMode(configuration), this, "/ws insert", e.getMessage(), e),
-          message.getString("sessionId", null), e));
+    } catch (final DatabaseNotAvailableException e) {
+      // A database the server does not have, or cannot serve now: no server fault, and the SUBSCRIBE frame of the same
+      // connection answers it as a "Database error" (issue #14120). Without this arm it reached the catch-all below and
+      // the client was told the server broke. Only this type and not the DatabaseOperationException it extends: that one
+      // is also storage corruption, closed files and a wrapped lock failure, which ARE server faults, and it can wrap a
+      // retryable or not-the-leader refusal the catch-all has to classify.
+      send(channel, error("Database error", notAvailableDetail(e), message.getString("sessionId", null), e));
     } catch (final DuplicatedKeyException e) {
       // The per_stream commit refusing a key the client sent twice (issue #7404): the client's data, not the server's
       // fault. Its message carries the key VALUES, stored data, so production mode conceals it (issue #8749)
@@ -378,6 +379,20 @@ public class WebSocketInsertProtocol {
       WebSocketInsertSession.putLeaderAddress(answer, e);
       send(channel, answer);
     }
+  }
+
+  /**
+   * The detail of a "Database error" answer. Production mode conceals the engine's text as on every other surface, and the
+   * client is told the state in its place, with the words the HTTP surface uses as the label of its 404 and 503: they name
+   * the state and nothing of the server, and without them a name that is no database and a database an operator closed
+   * would read the same.
+   */
+  private String notAvailableDetail(final DatabaseNotAvailableException e) {
+    final boolean conceal = ArcadeDBServer.isProductionMode(configuration);
+    final String detail = ErrorConcealment.clientMessage(conceal, this, "/ws insert", e.getMessage(), e);
+    if (!conceal)
+      return detail;
+    return e instanceof DatabaseNotFoundException ? "Database not found" : e.getReason().label();
   }
 
   /**
