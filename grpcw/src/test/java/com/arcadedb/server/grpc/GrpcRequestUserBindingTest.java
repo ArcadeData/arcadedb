@@ -126,17 +126,15 @@ class GrpcRequestUserBindingTest extends BaseGraphServerTest {
   }
 
   @Test
-  void aTransactionRunsAsTheUserThatBeganIt() throws Exception {
+  void aTransactionOfAUserDroppedWhileItBeganIsNotOpened() throws Exception {
     final Outcome<BeginTransactionResponse> begun = new Outcome<>();
     acrossAUsersListChange(() -> service.beginTransaction(
         BeginTransactionRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).build(), begun));
 
-    assertThat(begun.failure).isNull();
-    createUser();
-
-    final Outcome<ExecuteQueryResponse> ungranted = new Outcome<>();
-    onOwnThread(() -> service.executeQuery(select(UNGRANTED_TYPE, begun.value.getTransactionId()), ungranted));
-    assertRefusedOnType(ungranted, UNGRANTED_TYPE);
+    // authenticated, then dropped: no transaction is opened for that user, neither as that user nor as nobody
+    assertThat(begun.value).isNull();
+    assertThat(Status.fromThrowable(begun.failure).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(service.getTransactionCountForPrincipal(USER)).isZero();
   }
 
   @Test
