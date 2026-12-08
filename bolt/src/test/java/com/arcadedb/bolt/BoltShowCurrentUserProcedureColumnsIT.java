@@ -67,10 +67,23 @@ public class BoltShowCurrentUserProcedureColumnsIT extends BaseBoltServerTest {
   }
 
   @Test
-  void theColumnsAreInTheOrderOfTheProcedureAndShowCurrentUserKeepsItsOwn() {
+  void theProcedureAnswersItsOwnColumnsAndShowCurrentUserKeepsItsOwn() {
     try (Driver driver = driver(); Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
-      assertThat(session.run("CALL dbms.showCurrentUser()").single().keys()).startsWith("username", "roles", "flags");
+      // exactly the three of Neo4j's procedure: a client that reads the record by position, or all of it, gets nothing else
+      assertThat(session.run("CALL dbms.showCurrentUser()").single().keys()).containsExactly("username", "roles", "flags");
+      assertThat(session.run("CALL dbms.showCurrentUser() YIELD *").single().keys()).containsExactly("username", "roles", "flags");
       assertThat(session.run("SHOW CURRENT USER").single().keys()).containsExactly("user", "roles", "passwordChangeRequired", "suspended", "home");
+    }
+  }
+
+  /** What SHOW PROCEDURES lists for the procedure is what the call answers: the signature is how a client learns what to YIELD. */
+  @Test
+  void showProceduresListsTheColumnsTheCallAnswers() {
+    try (Driver driver = driver(); Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+      final List<String> answered = session.run("CALL dbms.showCurrentUser()").single().keys();
+      final Record listed = session.run("SHOW PROCEDURES YIELD name, signature WHERE name = 'dbms.showCurrentUser' RETURN signature").single();
+      assertThat(listed.get("signature").asString()).isEqualTo(
+          "dbms.showCurrentUser() :: (" + String.join(", ", answered.stream().map(column -> column + " :: ANY").toList()) + ")");
     }
   }
 
