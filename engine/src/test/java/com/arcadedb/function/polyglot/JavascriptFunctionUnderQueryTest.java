@@ -20,6 +20,7 @@ package com.arcadedb.function.polyglot;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -224,6 +225,131 @@ class JavascriptFunctionUnderQueryTest extends TestHelper {
 
     assertThat(other.get()).isNull();
     assertThat(items()).isEqualTo(2);
+  }
+
+  // Regression: #14679 the text of eval() is parsed when it runs, after the statement around it was classified
+  @Test
+  void aFunctionCalledByTheConditionOfEvalIsLimitedToo() {
+    assertThatThrownBy(() -> readFirstRow("SELECT eval('`js.addBySql`() = 1') AS v")).hasMessageContaining("only reads");
+    assertThatThrownBy(() -> readFirstRow("SELECT eval('`js.addByApi`() = 1') AS v")).hasMessageContaining("only reads");
+    assertThatThrownBy(() -> readFirstRow("SELECT eval('`sqlside.viaJs`() = 1') AS v")).hasMessageContaining("only reads");
+    assertThat(items()).isEqualTo(1);
+
+    try (final ResultSet rs = database.query("sql", "SELECT eval('`js.countAll`() = 1') AS v")) {
+      assertThat(rs.next().<Boolean>getProperty("v")).isTrue();
+    }
+  }
+
+  // Regression: #14679 the astar customHeuristicFormula option names its function in a text, which no statement reads as a call:
+  // the function ran with no limit, and what it wrote in the transaction of the route, or in one of its own, was kept
+  @Test
+  void aFunctionNamedByTheAstarOptionIsLimitedToo() {
+    database.getSchema().createVertexType("Node");
+    database.getSchema().createEdgeType("Link");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("Node").set("name", "a").save();
+      final MutableVertex b = database.newVertex("Node").set("name", "b").save();
+      a.newEdge("Link", b).set("weight", 1.0).save();
+    });
+
+    assertThatThrownBy(() -> readFirstRow(pathBy("js.addInTransaction"))).hasMessageContaining("only reads");
+    assertThatThrownBy(() -> drain("opencypher", "MATCH (a:Node {name: 'a'}), (b:Node {name: 'b'}) RETURN sql.astar(a, b, 'weight', "
+        + "{direction: 'OUT', customHeuristicFormula: 'js.addInTransaction'}) AS path")).hasMessageContaining("only reads");
+    database.begin();
+    try {
+      assertThatThrownBy(() -> readFirstRow(pathBy("js.addBySql"))).hasMessageContaining("only reads");
+      assertThatThrownBy(() -> readFirstRow(pathBy("js.addByApi"))).hasMessageContaining("only reads");
+      assertThatThrownBy(() -> readFirstRow(pathBy("js.makeType"))).hasMessageContaining("only reads");
+      assertThat(items()).isEqualTo(1);
+    } finally {
+      database.rollback();
+    }
+    assertThat(items()).isEqualTo(1);
+    assertThat(database.getSchema().existsType("Made")).isFalse();
+
+    // A heuristic that only reads still drives the search of a query
+    try (final ResultSet rs = database.query("sql", pathBy("js.countAll"))) {
+      assertThat(rs.stream().count()).isEqualTo(2);
+    }
+  }
+
+  // Regression: #14679 the estimate of a search is a value, so the function that answers it only reads under a command too, as
+  // a function written in SQL that writes is refused there
+  @Test
+  void aFunctionNamedByTheAstarOptionOnlyReadsUnderACommandToo() {
+    database.getSchema().createVertexType("Node");
+    database.getSchema().createEdgeType("Link");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("Node").set("name", "a").save();
+      final MutableVertex b = database.newVertex("Node").set("name", "b").save();
+      a.newEdge("Link", b).set("weight", 1.0).save();
+    });
+
+    database.begin();
+    try {
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.command("sql", pathBy("js.addByApi"))) {
+          while (rs.hasNext())
+            rs.next();
+        }
+      }).hasMessageContaining("only reads");
+      try (final ResultSet rs = database.command("sql", pathBy("js.countAll"))) {
+        assertThat(rs.stream().count()).isEqualTo(2);
+      }
+      // The limit is of the estimate alone: the command that ran the search still writes
+      try (final ResultSet rs = database.command("sql", "SELECT `js.addByApi`() AS r")) {
+        assertThat(rs.next().<Number>getProperty("r").intValue()).isEqualTo(1);
+      }
+    } finally {
+      database.commit();
+    }
+    assertThat(items()).isEqualTo(2);
+  }
+
+  // Regression: #14679 the 'where' of a vector search is a text too, parsed while the statement runs
+  @Test
+  void aFunctionCalledByTheConditionOfAVectorSearchIsLimitedToo() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Passage");
+      database.command("sql", "CREATE PROPERTY Passage.embedding ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON Passage (embedding) LSM_VECTOR METADATA { dimensions: 4, similarity: 'COSINE' }");
+    });
+    database.transaction(() -> {
+      for (int i = 0; i < 8; i++)
+        database.newDocument("Passage").set("embedding", new float[] { 1.0f, 0.1f * i, 0.2f, 0.0f }).save();
+    });
+
+    database.begin();
+    try {
+      // Regression: #15253 the refusal is the statement's own answer, as eval() gives it: not a failure of the index with the
+      // refusal as its cause
+      assertThatThrownBy(() -> readFirstRow(neighborsWhere("`js.addByApi`() = 1"))).isInstanceOf(QueryNotIdempotentException.class)
+          .hasMessageContaining("only reads");
+      assertThatThrownBy(() -> readFirstRow(neighborsWhere("`js.addBySql`() = 1"))).isInstanceOf(QueryNotIdempotentException.class)
+          .hasMessageContaining("only reads");
+      assertThat(items()).isEqualTo(1);
+    } finally {
+      database.rollback();
+    }
+    assertThat(items()).isEqualTo(1);
+
+    try (final ResultSet rs = database.query("sql", neighborsWhere("`js.countAll`() = 1"))) {
+      assertThat(rs.stream().count()).isEqualTo(3);
+    }
+  }
+
+  private static String neighborsWhere(final String condition) {
+    return "SELECT expand(`vector.neighbors`('Passage[embedding]', [1.0, 0.2, 0.2, 0.0], 3, { where: '" + condition + "' }))";
+  }
+
+  private static final String PATH_ENDS = "(SELECT FROM Node WHERE name = 'a'), (SELECT FROM Node WHERE name = 'b')";
+
+  private static String pathOptions(final String heuristicFunction) {
+    return "{'direction':'OUT','customHeuristicFormula':'" + heuristicFunction + "'}";
+  }
+
+  private static String pathBy(final String heuristicFunction) {
+    return "SELECT expand(astar(" + PATH_ENDS + ", 'weight', " + pathOptions(heuristicFunction) + ")) AS path";
   }
 
   private void drain(final String language, final String statement) {

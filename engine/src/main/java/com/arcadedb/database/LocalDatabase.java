@@ -59,10 +59,12 @@ import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.GraphBatchInProgressException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
@@ -1305,10 +1307,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (security == null)
       return;
 
-    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (dbContext == null)
-      return;
-    final SecurityDatabaseUser user = dbContext.getCurrentUser();
+    final SecurityDatabaseUser user = getBoundUserIfOpen();
     if (user == null)
       return;
 
@@ -1323,10 +1322,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (security == null)
       return;
 
-    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (dbContext == null)
-      return;
-    final SecurityDatabaseUser user = dbContext.getCurrentUser();
+    final SecurityDatabaseUser user = getBoundUserIfOpen();
     if (user == null)
       return;
 
@@ -1346,10 +1342,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (security == null)
       return;
 
-    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (dbContext == null)
-      return;
-    final SecurityDatabaseUser user = dbContext.getCurrentUser();
+    final SecurityDatabaseUser user = getBoundUserIfOpen();
     if (user == null)
       return;
 
@@ -1357,6 +1350,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       return;
 
     throw new SecurityException("User '" + user.getName() + "' is not allowed to " + access.fullName + " on type '" + typeName + "'");
+  }
+
+  /**
+   * The user bound to the calling thread for this database, or {@code null} when none is bound: the permission checks then let the
+   * call through as the engine's own work (embedded use). That reading holds only while this instance is open. A close removes the
+   * context of EVERY thread ({@code DatabaseContext.removeAllContexts}), the user a server request bound included, and it clears the
+   * open flag before it does: a thread that finds no user on a closed instance is refused with the exception any other operation on
+   * a closed database gets, the retryable one when it was closed to be reopened.
+   */
+  private SecurityDatabaseUser getBoundUserIfOpen() {
+    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    final SecurityDatabaseUser user = dbContext != null ? dbContext.getCurrentUser() : null;
+    if (user == null && !open)
+      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+    return user;
   }
 
   @Override
@@ -2484,12 +2492,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public boolean deleteEdgeSkippingEndpoint(final Edge edge, final RID skipEndpoint, final Vertex.DIRECTION skipDirection) {
-    return executeInReadLock(() -> deleteRecordNoLock(edge, skipEndpoint, skipDirection));
+    return executeInReadLock(() -> deleteRecordNoLock(edge, skipEndpoint, skipDirection, false));
   }
 
   @Override
   public boolean deleteRecordNoLock(final Record record) {
-    return deleteRecordNoLock(record, null, null);
+    return deleteRecordNoLock(record, null, null, false);
+  }
+
+  /**
+   * Deletes a record the graph engine keeps for the edge lists of the vertices: a segment of an edge list, a stripe directory. Only the
+   * graph engine calls it, when the vertex or the edge list that owns the record goes; a record named by any other caller goes through
+   * {@link #deleteRecordNoLock(Record)} and is refused there while a type keeps its bucket.
+   */
+  public void deleteEdgeListRecord(final Record record) {
+    executeInReadLock(() -> deleteRecordNoLock(record, null, null, true));
   }
 
   /**
@@ -2520,12 +2537,23 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    *                         {@link #deleteEdgeSkippingEndpoint(Edge, RID, Vertex.DIRECTION)}). Ignored for any other
    *                         record type, and always {@code null} on the ordinary delete path.
    * @param skipEdgeDirection  the one list of {@code skipEdgeEndpoint} to leave alone, {@code null} for both of them
+   * @param byTheGraphEngine   whether the graph engine is removing the storage of an edge list ({@link #deleteEdgeListRecord(Record)})
    */
   private boolean deleteRecordNoLock(final Record record, final RID skipEdgeEndpoint,
-      final Vertex.DIRECTION skipEdgeDirection) {
+      final Vertex.DIRECTION skipEdgeDirection, final boolean byTheGraphEngine) {
     markModified();
     if (record.getIdentity() == null)
       throw new IllegalArgumentException("Cannot delete a non persistent record");
+
+    // THE STORAGE OF AN EDGE LIST IS REMOVED BY THE GRAPH ENGINE, WITH THE VERTEX OR THE EDGE LIST THAT OWNS IT. Named by a caller it is refused: the
+    // grants of its bucket are those of the vertex type, which say nothing of the edge types the list holds. A bucket no type keeps any more
+    // (issue #11335) is cleaned up record by record, as any other
+    if (!byTheGraphEngine && (record instanceof MutableEdgeSegment || record instanceof StripeDirectory)) {
+      final DocumentType keptBy = schema.getInvolvedTypeByBucketId(record.getIdentity().getBucketId());
+      if (keptBy != null)
+        throw new InvalidArgumentException("Cannot delete the record " + record.getIdentity() + ": it belongs to the edge lists of the type '"
+            + keptBy.getName() + "'. Delete the vertices or the edges instead");
+    }
 
     // AN EDGE RECORD THIS TRANSACTION ALREADY DELETED IS NOT DELETED A SECOND TIME (issue #12253). GraphEngine.deleteEdge ignores
     // the not-found of its physical delete, so the -1 folded below would drift the persisted record count behind count(*) and the
@@ -2661,6 +2689,20 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         }
       } catch (final RecordNotFoundException e) {
         throw asConcurrentDeleteIfReadHere(record, e);
+      } catch (final RecordVetoedException e) {
+        // A LISTENER REFUSED THE DELETE OF AN EDGE OF THIS VERTEX (issue #14696), so the vertex stays. Its index entries and EXTERNAL
+        // values are already gone, and so are the edges deleted before the refused one, whose entries the vertex's own lists still
+        // hold. The write counter sees only those edges, so it cannot tell whether the delete changed anything: a direct call, which
+        // has no savepoint to take the delete back to, refuses the commit of the transaction, as a refusal on a bucket reached late
+        // does (#9305). A statement is taken back to its savepoint by the layer that runs it when it fails with this; one that goes
+        // on (a function that catches the refusal) or that cannot be taken back exactly is refused its commit when it ends
+        final TransactionContext tx = getTransaction();
+        final StatementSavepoint statement = tx.getActiveStatement();
+        if (statement == null)
+          doomAfterRefusedDelete(record, e);
+        else if (statement.hasChanges())
+          statement.nestedStatementFailed(e);
+        throw e;
       } catch (final SecurityException e) {
         // The up-front check above covers the record's own bucket; this refusal came from a bucket reached only after the
         // delete had started (the edges of a vertex, say), so index entries, external values or links are already gone and
@@ -2701,7 +2743,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return true;
   }
 
-  private void doomAfterRefusedDelete(final Record record, final SecurityException e) {
+  private void doomAfterRefusedDelete(final Record record, final RuntimeException e) {
     getTransaction().setRollbackOnly("delete of " + record.getIdentity() + " was refused after it had started: " + e.getMessage());
   }
 
@@ -3026,7 +3068,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         if (partiallyCommitted) {
           LogManager.instance().log(this, Level.WARNING,
               "Transaction block on database '%s' committed part of its work before failing (a statement with a BATCH "
-                  + "boundary, a Cypher CALL IN TRANSACTIONS, or a write forwarded to the leader): NOT retrying, because replaying it would apply the "
+                  + "boundary, a Cypher CALL IN TRANSACTIONS, a write forwarded to the leader, or a schema change): NOT retrying, because replaying it would apply the "
                   + "already durable half a second time. Propagating %s to the caller",
               null, name, e.getClass().getSimpleName());
           throw failure;

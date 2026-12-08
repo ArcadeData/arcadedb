@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -80,7 +81,7 @@ class CypherStringFunctionArgumentTest {
     @Test
     void toUpperOfListIsAClientTypeError() {
       assertThatThrownBy(() -> consume("RETURN toUpper([1,2]) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toUpper()")
           .hasMessageContaining("LIST");
     }
@@ -89,7 +90,7 @@ class CypherStringFunctionArgumentTest {
     @Test
     void splitOfNonStringFirstArgumentIsAClientTypeError() {
       assertThatThrownBy(() -> consume("RETURN split(5, ',') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
     }
@@ -134,7 +135,7 @@ class CypherStringFunctionArgumentTest {
     @Test
     void replaceOfNonStringFirstArgumentIsAClientTypeError() {
       assertThatThrownBy(() -> consume("RETURN replace(5, 'a', 'b') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("replace()")
           .hasMessageContaining("STRING");
     }
@@ -146,7 +147,7 @@ class CypherStringFunctionArgumentTest {
       // forms above (CypherTrimFunction's args.length == 3 branch); exercise it directly since it is not
       // reachable through the 1-argument parse-time static check.
       assertThatThrownBy(() -> consume("RETURN trim(BOTH 'x' FROM 5) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("trim()")
           .hasMessageContaining("STRING");
     }
@@ -186,23 +187,23 @@ class CypherStringFunctionArgumentTest {
       // before null propagation decides the answer, mirroring the #5484 convention for MathBinaryFunction
       // and RoundFunction.
       assertThatThrownBy(() -> consume("RETURN replace(5, null, 'b') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("replace()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN split(5, null) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN lTrim(5, null) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("lTrim()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN rTrim(5, null) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("rTrim()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN btrim(5, null) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("trim()")
           .hasMessageContaining("STRING");
     }
@@ -253,7 +254,7 @@ class CypherStringFunctionArgumentTest {
       // statically-known-argument check in the validator.
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue5798 {name: 'a', age: 42})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue5798) RETURN toUpper(n.age) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toUpper()")
           .hasMessageContaining("STRING");
     }
@@ -314,15 +315,15 @@ class CypherStringFunctionArgumentTest {
     @Test
     void replaceOfNonStringSearchOrReplacementArgumentIsAClientTypeError() {
       assertThatThrownBy(() -> consume("RETURN replace('a', 1, 'b') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("replace()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN replace('a', 1, []) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("replace()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN replace('a', 'x', []) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("replace()")
           .hasMessageContaining("STRING");
     }
@@ -333,11 +334,11 @@ class CypherStringFunctionArgumentTest {
       // a LIST of delimiters is a valid second argument since issue #12396 (Neo4j 5: split('a', ['b'])), so the
       // refused shape is a list with an element that is not a string
       assertThatThrownBy(() -> consume("RETURN split('a', [1]) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN split('a', true) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()")
           .hasMessageContaining("STRING");
     }
@@ -346,7 +347,7 @@ class CypherStringFunctionArgumentTest {
     @Test
     void lTrimOfNonStringTrimCharacterIsAClientTypeError() {
       assertThatThrownBy(() -> consume("RETURN lTrim('a', []) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("lTrim()")
           .hasMessageContaining("STRING");
     }
@@ -355,7 +356,7 @@ class CypherStringFunctionArgumentTest {
     @Test
     void rTrimOfNonStringTrimCharacterIsAClientTypeError() {
       assertThatThrownBy(() -> consume("RETURN rTrim('a', []) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("rTrim()")
           .hasMessageContaining("STRING");
     }
@@ -365,7 +366,7 @@ class CypherStringFunctionArgumentTest {
     void btrimOfNonStringTrimCharacterIsAClientTypeError() {
       // 2-argument form: btrim(source, trimCharacter).
       assertThatThrownBy(() -> consume("RETURN btrim('a', []) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("trim()")
           .hasMessageContaining("STRING");
     }
@@ -375,7 +376,7 @@ class CypherStringFunctionArgumentTest {
     void theSqlStyleThreeArgumentTrimFormRejectsANonStringTrimCharacter() {
       // trim(BOTH/LEADING/TRAILING char FROM string): char is args[1], source is args[2].
       assertThatThrownBy(() -> consume("RETURN trim(BOTH [] FROM 'a') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("trim()")
           .hasMessageContaining("STRING");
     }
@@ -387,11 +388,11 @@ class CypherStringFunctionArgumentTest {
       // so both report under the executor's own getName() spelling, same convention as the toUpper()/upper()
       // aliases in issue #5798.
       assertThatThrownBy(() -> consume("RETURN char.length([]) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("char_length()")
           .hasMessageContaining("STRING");
       assertThatThrownBy(() -> consume("RETURN char_length(5) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("char_length()")
           .hasMessageContaining("STRING");
     }
@@ -402,13 +403,13 @@ class CypherStringFunctionArgumentTest {
     @Test
     void thePrimaryArgumentPositionsFixedByIssue5798StillReject() {
       assertThatThrownBy(() -> consume("RETURN split(5, ',') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("split()");
       assertThatThrownBy(() -> consume("RETURN replace(5, 'a', 'b') AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("replace()");
       assertThatThrownBy(() -> consume("RETURN btrim('a', 1, []) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("trim()");
     }
 
@@ -505,19 +506,19 @@ class CypherStringFunctionArgumentTest {
     // Regression: #11692
     @Test
     void leftOfListLiteralIsAClientTypeError() {
-      assertTypeError("RETURN left([1, 2], 1) AS r", "left()", "LIST");
+      assertStaticTypeError("RETURN left([1, 2], 1) AS r", "left()", "LIST");
     }
 
     // Regression: #11692
     @Test
     void rightOfListLiteralIsAClientTypeError() {
-      assertTypeError("RETURN right([1, 2], 1) AS r", "right()", "LIST");
+      assertStaticTypeError("RETURN right([1, 2], 1) AS r", "right()", "LIST");
     }
 
     // Regression: #11692
     @Test
     void substringOfListLiteralIsAClientTypeError() {
-      assertTypeError("RETURN substring([1, 2], 0) AS r", "substring()", "LIST");
+      assertStaticTypeError("RETURN substring([1, 2], 0) AS r", "substring()", "LIST");
     }
 
     // ===================== property values, known only once the query runs =====================
@@ -560,10 +561,10 @@ class CypherStringFunctionArgumentTest {
     // Regression: #11692
     @Test
     void nonStringLiteralsAreClientTypeErrors() {
-      assertTypeError("RETURN left(5, 1) AS r", "left()", "INTEGER");
-      assertTypeError("RETURN right(true, 1) AS r", "right()", "BOOLEAN");
-      assertTypeError("RETURN substring(1.5, 0) AS r", "substring()", "FLOAT");
-      assertTypeError("RETURN left({a: 1}, 1) AS r", "left()", "MAP");
+      assertStaticTypeError("RETURN left(5, 1) AS r", "left()", "INTEGER");
+      assertStaticTypeError("RETURN right(true, 1) AS r", "right()", "BOOLEAN");
+      assertStaticTypeError("RETURN substring(1.5, 0) AS r", "substring()", "FLOAT");
+      assertStaticTypeError("RETURN left({a: 1}, 1) AS r", "left()", "MAP");
     }
 
     // Regression: #11692
@@ -571,9 +572,9 @@ class CypherStringFunctionArgumentTest {
     void aNonStringLiteralFailsEvenWhenNoRowMatches() {
       // A literal's type is readable in the query text, so it is rejected before the query runs, as Neo4j does and as the
       // numeric positions of the same functions already are (#6609).
-      assertTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN left([1, 2], 1) AS r", "left()", "LIST");
-      assertTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN right(5, 1) AS r", "right()", "INTEGER");
-      assertTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN substring(true, 0) AS r", "substring()", "BOOLEAN");
+      assertStaticTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN left([1, 2], 1) AS r", "left()", "LIST");
+      assertStaticTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN right(5, 1) AS r", "right()", "INTEGER");
+      assertStaticTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN substring(true, 0) AS r", "substring()", "BOOLEAN");
     }
 
     // ===================== arguments that are still accepted =====================
@@ -601,9 +602,20 @@ class CypherStringFunctionArgumentTest {
       assertThat(single("MATCH (a:Issue11692 {id: 1}) RETURN left(a.s, null) AS r")).isNull();
     }
 
-    private void assertTypeError(final String query, final String function, final String actualType) {
+    /** A literal: its type is readable in the query text, so the statement is refused before it runs. */
+    private void assertStaticTypeError(final String query, final String function, final String actualType) {
       assertThatThrownBy(() -> consume(query))
           .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("Type mismatch")
+          .hasMessageContaining(function)
+          .hasMessageContaining("a STRING")
+          .hasMessageContaining(actualType);
+    }
+
+    /** A value only known once the query runs: a run-time type error (issue #13859). */
+    private void assertTypeError(final String query, final String function, final String actualType) {
+      assertThatThrownBy(() -> consume(query))
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("Type mismatch")
           .hasMessageContaining(function)
           .hasMessageContaining("a STRING")
@@ -717,7 +729,7 @@ class CypherStringFunctionArgumentTest {
     void leftOfListPropertyIsRejectedAtRuntime() {
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue6609 {name: 'a', tags: [1, 2]})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue6609) RETURN left(n.name, n.tags) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("left()")
           .hasMessageContaining("LIST");
     }

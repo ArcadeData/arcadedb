@@ -148,10 +148,11 @@ class VectorSearchCacheTest {
             for (int i = 0; i < cold.size(); i++) {
               assertThat(warm.get(i).getFirst()).as("row %d", i).isEqualTo(cold.get(i).getFirst());
               assertThat(warm.get(i).getSecond()).as("distance of row %d", i).isCloseTo(cold.get(i).getSecond(), within(1e-6f));
-              final float expected = LSMVectorIndex.scoreToDistance(function,
-                  function.compare(VTS.createFloatVector(query), VTS.createFloatVector(stored.get(cold.get(i).getFirst()))));
-              assertThat(cold.get(i).getSecond()).as("distance of row %d is the similarity of the stored vector", i)
-                  .isCloseTo(expected, within(1e-6f));
+              // Derived straight from the stored vectors, not through the search's own scoring helpers,
+              // so a conversion error in those helpers cannot pass this assertion.
+              final float expected = distanceFromRawVectors(function, query, stored.get(cold.get(i).getFirst()));
+              assertThat(cold.get(i).getSecond()).as("distance of row %d matches the stored vector", i)
+                  .isCloseTo(expected, within(1e-5f));
             }
           }
         } finally {
@@ -215,6 +216,38 @@ class VectorSearchCacheTest {
       for (int i = 0; i < DIMENSIONS; i++)
         vector[i] *= scale;
       return vector;
+    }
+
+    /**
+     * The distance the search reports for {@code query} against {@code stored}, computed in double precision
+     * straight from the raw vectors - deliberately not through {@link FlatVectorCache#similarity} or
+     * {@link LSMVectorIndex#scoreToDistance}, so a range-dependent conversion error in those helpers cannot
+     * pass the assertion that uses it. The 1e-5f tolerance on that assertion covers the float rounding of the
+     * search's own pipeline, not a formula error, which would be orders of magnitude larger.
+     */
+    private static float distanceFromRawVectors(final VectorSimilarityFunction function, final float[] query,
+        final float[] stored) {
+      double dot = 0;
+      double queryNorm = 0;
+      double storedNorm = 0;
+      double squaredDistance = 0;
+      for (int i = 0; i < query.length; i++) {
+        final double q = query[i];
+        final double v = stored[i];
+        dot += q * v;
+        queryNorm += q * q;
+        storedNorm += v * v;
+        final double diff = q - v;
+        squaredDistance += diff * diff;
+      }
+      return switch (function) {
+        // The EUCLIDEAN score is 1/d^2, so the reported distance is the squared L2 distance itself.
+        case EUCLIDEAN -> (float) squaredDistance;
+        // The COSINE score is (1 + cos)/2 and the reported distance is 2 * (1 - score), i.e. 1 - cos.
+        case COSINE -> (float) (1.0 - dot / Math.sqrt(queryNorm * storedNorm));
+        // The DOT_PRODUCT score is (1 + dot)/2 and the reported distance is its negation.
+        case DOT_PRODUCT -> (float) (-(1.0 + dot) / 2.0);
+      };
     }
   }
 
@@ -300,8 +333,11 @@ class VectorSearchCacheTest {
       assertThat(cache.allocatedBytes()).isEqualTo((long) capacity * 4 * Float.BYTES);
 
       final VectorFloat<?> query = vector(0f, 0f, 0f, 0f);
-      assertThat(cache.similarity(99, query, VectorSimilarityFunction.EUCLIDEAN))
-          .isEqualTo(VectorSimilarityFunction.EUCLIDEAN.compare(query, vector(99f, 1f, 2f, 3f)));
+      // The cached score is the engine's EUCLIDEAN score, so it reads back as the squared L2 distance
+      // (issue #14155): (99-0)^2 + 1^2 + 2^2 + 3^2 = 9815
+      assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN,
+          cache.similarity(99, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN)))
+          .isCloseTo(9815.0f, within(1e-3f));
 
       // Past the capacity an id takes the slot of the remainder: 105 that of 5
       cache.put(105, vector(105f, 0f, 0f, 0f));
