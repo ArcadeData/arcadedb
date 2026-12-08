@@ -129,6 +129,8 @@ The #4937 late-joiner coverage (a page of a file the up-front lock set did not n
 
 The re-lock is meant to be the exception: `lockFilesFromChanges` names the files the later steps write, the paired external bucket of every deferred update included (`addExternalBucketsOfDeferredUpdates`). A new step that writes a file in the 1st phase belongs there too.
 
+**The lock is not enough under `REPEATABLE_READ`: the check must also read the current pages (#14899).** The transaction reads through the pages it pinned, so a lookup it made earlier left it an index page of another bucket without the key a concurrent commit put there since, and it writes none of that index. `TransactionContext.releaseSnapshot()` ends the snapshot right before the first unique key is checked: everything read from there on (index pages, and the records of the holders) is the committed state. It is safe only because every record is written by then, so **a step that writes a record belongs before `indexChanges.commit()`**: written after it, from a released pin, a concurrent change to that record would pass the version check. A commit-time constraint check that no page version backs reads committed pages the same way (`LocalBucket.existsRecordInCommittedPage` is the other form of it), never through `getPage` of a transaction that may hold pins.
+
 ## Compaction threshold is cached at construction
 
 `LSMTreeIndexMutable.minPagesToScheduleACompaction` is read from `INDEX_COMPACTION_MIN_PAGES_SCHEDULE` in the constructor. Changing that config at runtime does **not** affect an existing mutable; only a new one created by `splitIndex()` picks it up.

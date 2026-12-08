@@ -641,9 +641,7 @@ public class TransactionIndexContext {
     indexEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
     unorderedEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
 
-    if (tx.isRepeatableRead())
-      unpinUniqueCheckFiles(tx);
-    checkUniqueIndexKeys();
+    checkUniqueIndexKeys(tx);
 
     // APPEND-ONLY LANE FIRST: ITS ENTRIES CARRY NO UNIQUENESS CONSTRAINT AND REPLAY STRICTLY IN
     // INSERTION ORDER, SO A REMOVE FOLLOWED BY AN ADD ON THE SAME KEY ENDS WITH THE ADD (AND VICE
@@ -1399,41 +1397,6 @@ public class TransactionIndexContext {
   }
 
   /**
-   * Releases what a REPEATABLE_READ transaction pinned of the indexes the unique-key check of its commit reads, so that the check
-   * answers from the pages the commits before it left. The check reads every bucket index of the type index, and a key a concurrent
-   * transaction committed into the bucket index of ANOTHER bucket is only there in those pages: the transaction writes none of that
-   * index, so no page-version check of the commit sees it, and the copy of the page the transaction pinned with an earlier read
-   * (any lookup or scan of the index) does not hold it. The check ran on that copy and let the second record with the key in.
-   * The pages of the buckets are released too for an index that may hold old spellings, whose check reads the records.
-   * The files are locked by the commit at this point, so what the check reads is stable until it ends.
-   */
-  private void unpinUniqueCheckFiles(final TransactionContext tx) {
-    Set<Integer> files = null;
-    for (final String laneName : indexEntries.keySet()) {
-      final IndexInternal index = resolveIndex(laneName);
-      if (!index.isUnique() || isUniqueCheckDeferred(index))
-        continue;
-      if (uniqueCheckIndexOf(index, index.getTypeIndex()) instanceof final IndexInternal checked) {
-        if (files == null)
-          files = new HashSet<>();
-        files.addAll(checked.getFileIds());
-      }
-      // The check of an index that may hold entries an older build wrote under the old text of a number loads the record of each holder
-      // (LSMTreeIndex#holdsKey): from the pages of the bucket too, which the transaction pinned with an earlier read, where a record
-      // another transaction committed meanwhile is not. What the transaction wrote itself is not pinned, and stays
-      final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
-      if (withLegacyKeys != null) {
-        if (files == null)
-          files = new HashSet<>();
-        for (final LSMTreeIndex bucketIndex : withLegacyKeys)
-          files.add(bucketIndex.getAssociatedBucketId());
-      }
-    }
-    if (files != null)
-      tx.unpinFiles(files);
-  }
-
-  /**
    * Called at commit time in the middle of the lock to avoid concurrent insertion of the same key.
    *
    * @return true when the check repaired the index (it removed a dangling entry), which writes into the pages of a bucket index while
@@ -1587,8 +1550,11 @@ public class TransactionIndexContext {
 
   /**
    * Checks unique indexes integrity. Since a type index is composed by multiple bucket indexes, the deleted keys are first collected across all the indexes.
+   * <p>
+   * The check reads the committed state, whatever the isolation level of {@code tx} ({@link TransactionContext#releaseSnapshot()}),
+   * and the file locks of the commit keep the indexes it reads unchanged until it ends.
    */
-  private void checkUniqueIndexKeys() {
+  private void checkUniqueIndexKeys(final TransactionContext tx) {
     // WALKED ONLY WHEN A KEY IS FOUND IN THE INDEX: A COMMIT OF NEW KEYS NEVER NEEDS IT
     final TxDeletedKeys deletedKeys = new TxDeletedKeys();
     // one probe per type index for the whole commit: the pages it probes are not written by anyone else until the commit ends
@@ -1601,6 +1567,8 @@ public class TransactionIndexContext {
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> indexEntries : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(indexEntries.getKey());
       if (index.isUnique() && !isUniqueCheckDeferred(index)) {
+        // BEFORE THE FIRST PAGE THE CHECK READS (#14899). A commit with no unique key to check keeps its snapshot
+        tx.releaseSnapshot();
         final TypeIndex typeIndex = index.getTypeIndex();
         // once per index and commit: null, and no cost per key, unless an index of the type was written by an older build
         final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);

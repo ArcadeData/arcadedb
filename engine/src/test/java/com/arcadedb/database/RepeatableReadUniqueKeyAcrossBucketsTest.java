@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.lsm.LegacyKeyIndexes;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -59,10 +60,15 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
   }
 
   private void commitFromAnotherThread(final String type, final String bucket) throws InterruptedException {
+    commitFromAnotherThread(() -> database.newDocument(type).set("id", KEY).save(bucket));
+  }
+
+  /** Runs {@code work} in a transaction of another thread and returns once it has committed. */
+  private void commitFromAnotherThread(final Runnable work) throws InterruptedException {
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final Thread other = new Thread(() -> {
       try {
-        database.transaction(() -> database.newDocument(type).set("id", KEY).save(bucket));
+        database.transaction(work::run);
       } catch (final Throwable e) {
         failure.set(e);
       }
@@ -70,6 +76,10 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
     other.start();
     other.join();
     assertThat(failure.get()).as("the commit of the other thread").isNull();
+  }
+
+  private List<String> bucketsOf(final String type) {
+    return database.getSchema().getType(type).getBuckets(false).stream().map(Bucket::getName).toList();
   }
 
   private void assertKeyHeldOnce() {
@@ -97,7 +107,7 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
   @ValueSource(strings = { "UNIQUE", "UNIQUE_HASH" })
   void aKeyCommittedIntoAnotherBucketIsADuplicateAtRepeatableRead(final String indexKind) throws InterruptedException {
     schema(indexKind);
-    final List<String> buckets = database.getSchema().getType("T").getBuckets(false).stream().map(b -> b.getName()).toList();
+    final List<String> buckets = bucketsOf("T");
     assertThat(buckets).hasSize(2);
 
     insertAfterReadingTheIndex(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ, "T", buckets.get(0), "T", buckets.get(1));
@@ -109,7 +119,7 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
   @ValueSource(strings = { "UNIQUE", "UNIQUE_HASH" })
   void aKeyCommittedIntoAnotherBucketIsADuplicateAtReadCommitted(final String indexKind) throws InterruptedException {
     schema(indexKind);
-    final List<String> buckets = database.getSchema().getType("T").getBuckets(false).stream().map(b -> b.getName()).toList();
+    final List<String> buckets = bucketsOf("T");
 
     insertAfterReadingTheIndex(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED, "T", buckets.get(0), "T", buckets.get(1));
 
@@ -140,6 +150,113 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
   }
 
   /**
+   * No read of the application is needed: a client that asks for the unique check at the write (Bolt) reads the index of every bucket
+   * there, which pins those pages just as a lookup does.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "UNIQUE", "UNIQUE_HASH" })
+  void aKeyCommittedAfterTheEarlyCheckReadTheIndexIsADuplicate(final String indexKind) throws InterruptedException {
+    schema(indexKind);
+    final List<String> buckets = bucketsOf("T");
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      ((DatabaseInternal) database).getTransaction().armEarlyUniqueCheck();
+      database.newDocument("T").set("id", KEY).save(buckets.get(0));
+      commitFromAnotherThread("T", buckets.get(1));
+      assertThatThrownBy(() -> database.commit()).isInstanceOf(DuplicatedKeyException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    assertKeyHeldOnce();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "UNIQUE", "UNIQUE_HASH" })
+  void aKeyCommittedIntoTheSameBucketIsReportedAsADuplicate(final String indexKind) throws InterruptedException {
+    schema(indexKind);
+    final String bucket = bucketsOf("T").get(0);
+
+    insertAfterReadingTheIndex(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ, "T", bucket, "T", bucket);
+
+    assertKeyHeldOnce();
+  }
+
+  /** The index writes of the commit go on the current pages too: another key put on the same index page is no conflict. */
+  @ParameterizedTest
+  @ValueSource(strings = { "UNIQUE", "UNIQUE_HASH" })
+  void anotherKeyCommittedIntoTheSameIndexPageIsNoConflict(final String indexKind) throws InterruptedException {
+    schema(indexKind);
+    final String bucket = bucketsOf("T").get(0);
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      assertThat(count("SELECT count(*) AS c FROM T WHERE id = 5")).isEqualTo(1L);
+      database.newDocument("T").set("id", KEY).save(bucket);
+      commitFromAnotherThread(() -> database.newDocument("T").set("id", KEY + 1).save(bucket));
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    assertKeyHeldOnce();
+    assertThat(count("SELECT count(*) AS c FROM T WHERE id = " + (KEY + 1))).isEqualTo(1L);
+  }
+
+  /** The other side of the same stale read: the check refused a key that no committed record holds any more. */
+  @ParameterizedTest
+  @ValueSource(strings = { "UNIQUE", "UNIQUE_HASH" })
+  void aKeyAnotherTransactionFreedAfterTheReadCanBeTaken(final String indexKind) throws InterruptedException {
+    schema(indexKind);
+    final List<String> buckets = bucketsOf("T");
+    database.transaction(() -> database.newDocument("T").set("id", KEY).save(buckets.get(1)));
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      assertThat(count("SELECT count(@rid) AS c FROM T WHERE id = " + KEY)).isEqualTo(1L);
+      database.newDocument("T").set("id", KEY).save(buckets.get(0));
+      commitFromAnotherThread(() -> database.command("sql", "DELETE FROM bucket:" + buckets.get(1) + " WHERE id + 0 = " + KEY));
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    assertKeyHeldOnce();
+  }
+
+  /** The commit ends the snapshot of its own transaction only: the next one of the thread pins what it reads again. */
+  @Test
+  void theNextTransactionOfTheThreadIsRepeatableAfterTheCheckEndedASnapshot() throws InterruptedException {
+    schema("UNIQUE");
+    final List<String> buckets = bucketsOf("T");
+
+    // A COMMIT THAT PASSES THE CHECK, THEN ONE THE CHECK REFUSES
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    database.newDocument("T").set("id", 100L).save(buckets.get(0));
+    database.commit();
+    assertReadsAreRepeatable();
+
+    insertAfterReadingTheIndex(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ, "T", buckets.get(0), "T", buckets.get(1));
+    assertReadsAreRepeatable();
+  }
+
+  private void assertReadsAreRepeatable() throws InterruptedException {
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      final RID rid = database.query("sql", "SELECT FROM T WHERE id = 5").next().getIdentity().orElseThrow();
+      final long before = count("SELECT ifnull(n, 0) AS c FROM " + rid);
+      commitFromAnotherThread(() -> database.command("sql", "UPDATE " + rid + " SET n = " + (before + 1)));
+      assertThat(count("SELECT ifnull(n, 0) AS c FROM " + rid)).isEqualTo(before);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /**
    * An index an older build wrote reads the record of every entry of a STRING that spells a number ("5.0"), to tell the holders of the
    * text from those of the number: the check of the commit loads those records, which a REPEATABLE_READ transaction reads from the
    * pages it pinned, where a record another transaction committed meanwhile is not.
@@ -148,7 +265,7 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
   void aKeyOfAnOldIndexCommittedIntoAnotherBucketIsADuplicateWhenItsRecordPageIsPinned() throws Exception {
     database.command("sql", "CREATE VERTEX TYPE K BUCKETS 2");
     database.command("opencypher", "CREATE CONSTRAINT FOR (n:K) REQUIRE n.v IS UNIQUE");
-    final List<String> buckets = database.getSchema().getType("K").getBuckets(false).stream().map(b -> b.getName()).toList();
+    final List<String> buckets = bucketsOf("K");
     final RID[] seed = new RID[2];
     database.transaction(() -> {
       for (int i = 0; i < 2; i++)
@@ -164,17 +281,7 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
       assertThat(database.lookupByRID(seed[1], true)).isNotNull();
       database.newVertex("K").set("v", "5.0").save(buckets.get(0));
 
-      final AtomicReference<Throwable> failure = new AtomicReference<>();
-      final Thread other = new Thread(() -> {
-        try {
-          database.transaction(() -> database.newVertex("K").set("v", "5.0").save(buckets.get(1)));
-        } catch (final Throwable e) {
-          failure.set(e);
-        }
-      });
-      other.start();
-      other.join();
-      assertThat(failure.get()).isNull();
+      commitFromAnotherThread(() -> database.newVertex("K").set("v", "5.0").save(buckets.get(1)));
 
       assertThatThrownBy(() -> database.commit()).isInstanceOf(DuplicatedKeyException.class);
     } finally {
