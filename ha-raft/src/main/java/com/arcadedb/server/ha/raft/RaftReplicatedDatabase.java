@@ -70,6 +70,7 @@ import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -3302,15 +3303,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       refuseReadWhileRemovedFromConfiguration(consistency);
       // A read index that could not be obtained, a leadership lost under the read and a local apply that timed out are
       // ReplicationExceptions, which the HTTP layer answers 500 "Internal error". Nothing was served and the same read
-      // can succeed on the next try, so the caller is told to retry (503), as for a node removed from the configuration
+      // can succeed on the next try, so the caller is told to retry (503). Not a NeedRetryException: the transaction an
+      // HTTP request runs in retries those in place, and every attempt would wait the quorum timeout again
       try {
         if (isLeader())
           raftHAServer.ensureLinearizableRead(getName());
         else
           raftHAServer.ensureLinearizableFollowerRead(getName());
       } catch (final ReplicationException e) {
-        throw new NeedRetryException("A LINEARIZABLE read of database '" + getName() + "' could not be confirmed against the quorum: "
-            + e.getMessage(), e);
+        throw new ReadConsistencyNotConfirmedException(
+            "A LINEARIZABLE read of database '" + getName() + "' could not be confirmed against the quorum: " + e.getMessage(), e);
       }
     }
   }

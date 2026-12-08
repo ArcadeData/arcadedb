@@ -21,8 +21,11 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.TestServerHelper;
 import com.arcadedb.utility.StallAwareStopwatch;
@@ -31,8 +34,13 @@ import org.apache.ratis.client.api.AsyncApi;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.file.Path;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import static com.arcadedb.utility.SubclassMocks.mock;
@@ -45,15 +53,25 @@ import static org.mockito.Mockito.when;
  * must be answered as retryable (HTTP 503). It used to wait for the 60 attempts of the shared Raft client (73 to 83 s measured
  * on an isolated follower and on an isolated leader) and then leave as a {@link ReplicationException}, which the HTTP layer
  * answers 500 "Internal error".
+ * <p>
+ * The refusal is not a {@link NeedRetryException}: the transaction an HTTP request runs in retries those in place, and every attempt
+ * would wait for the quorum again. The same holds for a write a follower has to forward while no leader is elected.
  */
 class LinearizableReadWithoutAQuorumTest {
   private static final String DB_NAME           = "linearizable503";
   private static final long   QUORUM_TIMEOUT_MS = 300L;
   private static final long   TRIPWIRE_MS       = 30_000L;
 
+  @TempDir
+  Path tempDir;
+
+  private LocalDatabase local;
+
   @AfterEach
   void clearContext() {
     RaftReplicatedDatabase.removeReadConsistencyContext();
+    if (local != null && local.isOpen())
+      local.drop();
   }
 
   @Test
@@ -90,7 +108,8 @@ class LinearizableReadWithoutAQuorumTest {
     });
     RaftReplicatedDatabase.applyReadConsistencyContext(Database.READ_CONSISTENCY.LINEARIZABLE, -1L);
 
-    assertThatThrownBy(() -> databaseWith(raft).query("sql", "SELECT FROM V")).isInstanceOf(NeedRetryException.class)
+    assertThatThrownBy(() -> databaseWith(raft).query("sql", "SELECT FROM V"))
+        .isInstanceOf(ReadConsistencyNotConfirmedException.class).isNotInstanceOf(NeedRetryException.class)
         .hasMessageContaining("LINEARIZABLE").hasMessageContaining("no leader answered").hasCauseInstanceOf(ReplicationException.class);
   }
 
@@ -102,8 +121,63 @@ class LinearizableReadWithoutAQuorumTest {
     });
     RaftReplicatedDatabase.applyReadConsistencyContext(Database.READ_CONSISTENCY.LINEARIZABLE, -1L);
 
-    assertThatThrownBy(() -> databaseWith(raft).query("sql", "SELECT FROM V")).isInstanceOf(NeedRetryException.class)
+    assertThatThrownBy(() -> databaseWith(raft).query("sql", "SELECT FROM V"))
+        .isInstanceOf(ReadConsistencyNotConfirmedException.class).isNotInstanceOf(NeedRetryException.class)
         .hasMessageContaining("Lost leadership").hasCauseInstanceOf(ReplicationException.class);
+  }
+
+  /**
+   * The transaction of an atomic HTTP request ({@code Database.transaction} with {@code arcadedb.txRetries} attempts) runs the read
+   * once: refused as a {@code NeedRetryException}, the block was run again and every attempt waited the quorum timeout.
+   */
+  @Test
+  void aReadRefusedInsideATransactionWithRetriesAsksTheQuorumOnce() {
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached().leader(false).returns("isRemovedFromConfiguration", false);
+    raft.on("ensureLinearizableFollowerRead", args -> {
+      throw new ReplicationException("ReadIndex gave up after 300ms: no leader answered");
+    });
+    final RaftReplicatedDatabase database = overARealDatabase(raft, new ContextConfiguration());
+    RaftReplicatedDatabase.applyReadConsistencyContext(Database.READ_CONSISTENCY.LINEARIZABLE, -1L);
+
+    assertThatThrownBy(() -> database.transaction(() -> database.query("sql", "SELECT FROM Doc").close(), false, 3))
+        .isInstanceOf(ReadConsistencyNotConfirmedException.class).hasMessageContaining("no leader answered");
+
+    assertThat(raft.calls("ensureLinearizableFollowerRead")).as("one wait for the quorum, not one per attempt").hasSize(1);
+    assertThat(database.isTransactionActive()).as("the refused transaction is rolled back").isFalse();
+  }
+
+  /**
+   * A write a follower has to forward while no leader is elected gives up after {@code arcadedb.ha.forwardLeaderWaitTimeoutMs} with
+   * the retryable refusal (HTTP 503). It was a plain {@code TransactionException}, answered 500 "Error on transaction commit".
+   */
+  @Test
+  void aWriteForwardedWithNoLeaderElectedIsRefusedAsLeaderNotAvailable() throws Exception {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    configuration.setValue(GlobalConfiguration.HA_FORWARD_LEADER_WAIT_TIMEOUT_MS, 50);
+    // No leader address is known to the fake: the wait for one runs out
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached().leader(false);
+    final RaftReplicatedDatabase database = overARealDatabase(raft, configuration);
+    final Method forward = RaftReplicatedDatabase.class.getDeclaredMethod("forwardCommandToLeaderViaRaft", String.class,
+        String.class, Map.class, Object[].class, boolean.class);
+    forward.setAccessible(true);
+
+    final StallAwareStopwatch watch = StallAwareStopwatch.start();
+    assertThatThrownBy(() -> {
+      try {
+        forward.invoke(database, "sql", "INSERT INTO Doc SET a = 1", null, new Object[0], true);
+      } catch (final InvocationTargetException e) {
+        throw e.getCause();
+      }
+    }).isInstanceOf(LeaderNotAvailableException.class).isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("Cannot forward command to leader").hasMessageContaining("no leader elected within 50ms");
+    watch.assertGaveUpWithin(TRIPWIRE_MS, "a forward bounded by arcadedb.ha.forwardLeaderWaitTimeoutMs from one that waits for a leader for ever");
+  }
+
+  /** The HA wrapper over a real database with a {@code Doc} type, dropped when the test ends. */
+  private RaftReplicatedDatabase overARealDatabase(final RaftHAServer raft, final ContextConfiguration configuration) {
+    local = (LocalDatabase) new DatabaseFactory(tempDir.resolve(DB_NAME).toString()).create();
+    local.getSchema().createDocumentType("Doc");
+    return new RaftReplicatedDatabase(TestServerHelper.unstartedServer("replica", configuration), local, raft);
   }
 
   private static RaftReplicatedDatabase databaseWith(final RaftHAServer raft) {

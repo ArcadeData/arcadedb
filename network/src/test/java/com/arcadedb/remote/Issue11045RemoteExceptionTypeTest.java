@@ -28,9 +28,11 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExceptionPackageCensus;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.exception.VertexNotFoundException;
@@ -215,6 +217,12 @@ class Issue11045RemoteExceptionTypeTest {
     assertThat(component.manageException(503, body(LockTimeoutException.class.getName(), "Timeout on locking"), "command"))
         .isExactlyInstanceOf(LockTimeoutException.class);
     assertThat(component.manageException(503, body(CommandExecutionException.class.getName(), "Transient"), "command"))
+        .isExactlyInstanceOf(NeedRetryException.class);
+    // Issue #14300: a cluster with no leader or no quorum refused the request before running it. Not NeedRetryExceptions on the
+    // server, so its transaction loop does not repeat the wait, and retryable for the caller of the driver all the same
+    assertThat(component.manageException(503, body(LeaderNotAvailableException.class.getName(), "No leader"), "command"))
+        .isExactlyInstanceOf(NeedRetryException.class);
+    assertThat(component.manageException(503, body(ReadConsistencyNotConfirmedException.class.getName(), "No quorum"), "command"))
         .isExactlyInstanceOf(NeedRetryException.class);
   }
 

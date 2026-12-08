@@ -130,6 +130,24 @@ class ErrorCategoryTest {
         .as("and through a wrapper").isEqualTo(ErrorCategory.RETRY);
   }
 
+  /**
+   * Issue #14300: a write a follower could not forward because no leader is elected, and a read that could not be confirmed
+   * against the quorum, ran nothing and succeed once the cluster has a leader and a quorum again. Neither is a
+   * {@link NeedRetryException}, so that no commit loop repeats the wait they already made.
+   */
+  @Test
+  void aClusterWithNoLeaderOrNoQuorumIsRetryableOnEveryWireProtocol() {
+    assertThat(new LeaderNotAvailableException("no leader")).isNotInstanceOf(NeedRetryException.class);
+    assertThat(ErrorCategory.of(new LeaderNotAvailableException("no leader elected within 20000ms"))).isEqualTo(ErrorCategory.RETRY);
+    assertThat(ErrorCategory.of(new CommandExecutionException("wrapped", new LeaderNotAvailableException("no leader"))))
+        .as("and through a wrapper").isEqualTo(ErrorCategory.RETRY);
+
+    assertThat(new ReadConsistencyNotConfirmedException("no quorum")).isNotInstanceOf(NeedRetryException.class);
+    assertThat(ErrorCategory.of(new ReadConsistencyNotConfirmedException("no quorum"))).isEqualTo(ErrorCategory.RETRY);
+    assertThat(ErrorCategory.of(new CommandExecutionException("wrapped", new ReadConsistencyNotConfirmedException("no quorum"))))
+        .as("and through a wrapper").isEqualTo(ErrorCategory.RETRY);
+  }
+
   @Test
   void theRemainingClientErrorCategoriesAreRecognised() {
     assertThat(ErrorCategory.of(new DuplicatedKeyException("idx", "k", new RID(1, 1))))

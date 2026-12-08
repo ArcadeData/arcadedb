@@ -4162,8 +4162,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /** As {@link #ensureLinearizableRead()}, scoped to the database the read targets (issue #6760). */
   public void ensureLinearizableRead(final String databaseName) {
-    // Bounded by the quorum timeout, like the wait below: the shared Raft client retries up to 60 times when no leader
-    // answers, which kept the request for over a minute (issue #11739 bounded the other ReadIndex caller the same way)
+    // Bounded by the quorum timeout, like the wait below (so the read gives up after at most twice that): the shared Raft
+    // client retries up to 60 times when no leader answers, which kept the request for over a minute (issue #11739 bounded
+    // the other ReadIndex caller the same way)
     final long readIndex = appliedWaits.fetchReadIndex(true, quorumTimeout);
     if (!isLeader())
       throw new ReplicationException("Lost leadership after ReadIndex confirmation");

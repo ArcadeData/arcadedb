@@ -38,6 +38,7 @@ import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -273,6 +274,10 @@ class HttpErrorStatusMappingTest {
         // 500 "Error on transaction commit" after the whole wait
         new MappedFailure("LeaderNotAvailableException", 503,
             () -> new LeaderNotAvailableException("Cannot forward command to leader: no leader elected within 20000ms")),
+        // A LINEARIZABLE read that found no quorum to confirm it within the quorum timeout: nothing was served. It was a 500
+        // "Internal error" (the Raft module's ReplicationException)
+        new MappedFailure("ReadConsistencyNotConfirmedException", 503,
+            () -> new ReadConsistencyNotConfirmedException("A LINEARIZABLE read of database 'db' could not be confirmed against the quorum")),
         new MappedFailure("ServerIsNotTheLeaderException", 400,
             () -> new ServerIsNotTheLeaderException("Not the leader", "192.168.0.1:2480")),
         new MappedFailure("SecurityException", 403, () -> new SecurityException("Not allowed")),
@@ -746,6 +751,7 @@ class HttpErrorStatusMappingTest {
           "QueryHeapBudgetExceededException", "1",//
           "VectorGraphBuildRefusedException", "1",//
           "LeaderNotAvailableException", "1",//
+          "ReadConsistencyNotConfirmedException", "1",//
           "QueryAdmissionException", "1");
       for (final MappedFailure failure : MAPPED_FAILURES)
         if (!failure.name().equals("RequestStillInFlightException") && !failure.name().equals("RetryLaterException"))
