@@ -1406,13 +1406,21 @@ public class DocumentValidator {
     }
     case FLOAT -> {
       final float maxAsFloat = Float.parseFloat(max);
-      if (((Number) fieldValue).floatValue() > maxAsFloat)
+      final float value = ((Number) fieldValue).floatValue();
+      if (value > maxAsFloat)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
+      // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
+      if (Float.isNaN(value))
+        throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
     case DOUBLE -> {
       final double maxAsDouble = Double.parseDouble(max);
-      if (((Number) fieldValue).doubleValue() > maxAsDouble)
+      final double value = ((Number) fieldValue).doubleValue();
+      if (value > maxAsDouble)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
+      // as for FLOAT: NaN is within no range (#14251)
+      if (Double.isNaN(value))
+        throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
     case DECIMAL -> {
       final BigDecimal maxAsDecimal = new BigDecimal(max);
@@ -1486,14 +1494,22 @@ public class DocumentValidator {
       }
       case FLOAT -> {
         final float minAsFloat = Float.parseFloat(min);
-        if (((Number) fieldValue).floatValue() < minAsFloat)
+        final float value = ((Number) fieldValue).floatValue();
+        if (value < minAsFloat)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
+        if (Float.isNaN(value))
+          yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
       }
       case DOUBLE -> {
         final double minAsDouble = Double.parseDouble(min);
-        if (((Number) fieldValue).doubleValue() < minAsDouble)
+        final double value = ((Number) fieldValue).doubleValue();
+        if (value < minAsDouble)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        // as for FLOAT: NaN is within no range (#14251)
+        if (Double.isNaN(value))
+          yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
       }
       case DECIMAL -> {
