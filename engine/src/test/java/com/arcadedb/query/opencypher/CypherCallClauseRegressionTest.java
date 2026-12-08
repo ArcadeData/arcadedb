@@ -969,6 +969,25 @@ class CypherCallClauseRegressionTest {
 
     // Regression: #13798
     @Test
+    void aPassingGuardUnderYieldKeepsItsRows() {
+      // a call that names YIELD asks for the value: answering nothing there dropped every input row, and the clauses behind them
+      final List<Result> all = query("UNWIND [1, 2] AS i CALL apoc.util.validate(false, 'boom', []) YIELD * RETURN i");
+      assertThat(all).extracting(r -> ((Number) r.getProperty("i")).intValue()).containsExactly(1, 2);
+      final List<Result> named = query("UNWIND [1, 2] AS i CALL apoc.util.validate(false, 'boom', []) YIELD value RETURN i, value");
+      assertThat(named).extracting(r -> r.<Boolean>getProperty("value")).containsExactly(true, true);
+    }
+
+    // Regression: #13798
+    @Test
+    void aPassingGuardUnderYieldDoesNotSkipTheWriteBehindIt() {
+      database.getSchema().createVertexType("Guarded13798");
+      database.transaction(() -> database.command("opencypher",
+          "UNWIND [1, 2] AS i CALL apoc.util.validate(false, 'boom', []) YIELD * CREATE (:Guarded13798 {i: i})").close());
+      assertThat(database.countType("Guarded13798", false)).isEqualTo(2);
+    }
+
+    // Regression: #13798
+    @Test
     void theFunctionFormStillAnswersTrue() {
       final List<Result> rows = query("RETURN apoc.util.validatePredicate(false, 'boom', []) AS ok");
       assertThat(rows).hasSize(1);
