@@ -87,7 +87,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -110,8 +112,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   /** Shared answer of {@link #readRequestBody} for a request that carries no body at all. */
   private static final byte[] EMPTY_REQUEST_BODY = new byte[0];
   /**
-   * Read granularity of {@link #readRequestBody}. Also the most the cap can be overshot in heap before the
-   * refusal fires, since the check runs once per read rather than once per byte.
+   * Read granularity of {@link #readRequestBody} for a body that declares no length, or one the server does not
+   * reserve up front. Also the most the cap can be overshot in heap before the refusal fires, since the check runs
+   * once per read rather than once per byte.
    */
   private static final int    REQUEST_BODY_READ_BUFFER_SIZE = 8192;
   /**
@@ -164,6 +167,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
   private static final String AUTHORIZATION_BASIC  = "Basic";
   private static final String AUTHORIZATION_BEARER = "Bearer";
+  // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
+  private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // Cached once: tryFromString scans/validates the header name, wasteful to repeat on every request.
   private static final HttpString REQUEST_ID_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REQUEST_ID);
   private static final HttpString REPLAY_PROTECTION_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REPLAY_PROTECTION);
@@ -501,7 +506,43 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
               .log(this, Level.SEVERE, "Error: handler must return true at mustExecuteOnWorkerThread() to read payload from request");
 
     final byte[] body = readRequestBody(e);
-    return body == null ? null : new String(body, DatabaseFactory.getDefaultCharset());
+    return body == null ? null : decodeRequestBody(body);
+  }
+
+  /**
+   * Decodes a request body as text in the database's charset, refusing one that is not valid in it.
+   * <p>
+   * {@code new String(bytes, charset)} replaces every malformed byte sequence with U+FFFD, which turned a body a client wrote
+   * in another encoding (the declared {@code charset} of the Content-Type is not read, JSON is UTF-8) into a successful
+   * request that stored replacement characters in place of the text: {@code "caf\xE9"} was written as {@code "caf\uFFFD"}
+   * and the caller was answered 200. The decode below is the fast one; only a result holding a U+FFFD is decoded again,
+   * strictly, to tell a replaced sequence from a U+FFFD the client really sent (which is valid UTF-8).
+   *
+   * @throws RequestRefusedBeforeExecutionException when the body has a byte sequence the charset cannot decode, mapped to a 400
+   *                                                before anything reached the engine
+   */
+  static String decodeRequestBody(final byte[] body) {
+    return decodeRequestBody(body, DatabaseFactory.getDefaultCharset());
+  }
+
+  /**
+   * The same strict decode for a route that does not go through {@link #parseRequestPayload}: the line-protocol body of the
+   * time series write route, plain or decompressed, was decoded with its own {@code new String(bytes, charset)} and stored
+   * the same replacement characters (issue #14602).
+   */
+  static String decodeRequestBody(final byte[] body, final Charset charset) {
+    final String text = new String(body, charset);
+    if (text.indexOf('\uFFFD') < 0)
+      return text;
+
+    try {
+      return charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(body)).toString();
+    } catch (final CharacterCodingException error) {
+      throw new RequestRefusedBeforeExecutionException(
+          "The request body is not valid " + charset.name() + " text (" + error.getMessage() + "): send the body as "
+              + charset.name(), error);
+    }
   }
 
   /**
@@ -538,45 +579,92 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final long maxBodySize = httpServer.getServer().getConfiguration()
         .getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE);
 
-    // Sized from the declared length where there is one, so the common case does not pay for a chain of
-    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
-    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
-    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
-    // that then sends one byte.
-    final long declaredLength = e.getRequestContentLength();
-    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
-    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
-    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
-    final long presizeCeiling = maxBodySize > 0
-        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
-        : MAX_PRESIZED_REQUEST_BODY;
-    final ByteArrayOutputStream buffered = new ByteArrayOutputStream(declaredLength > 0
-        ? (int) Math.min(declaredLength, presizeCeiling)
-        : REQUEST_BODY_READ_BUFFER_SIZE);
-    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
-    long total = 0;
     try {
-      final InputStream in = e.getInputStream();
-      int read;
-      // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
-      // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
-      // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
-      // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
-      while ((read = in.read(chunk)) != -1) {
-        total += read;
-        if (maxBodySize > 0 && total > maxBodySize)
-          throw new UncheckedIOException(new RequestTooBigException(
-              "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
-                  + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
-        buffered.write(chunk, 0, read);
-      }
+      return readBody(e.getInputStream(), e.getRequestContentLength(), maxBodySize);
     } catch (final IOException err) {
       LogManager.instance().log(this, Level.SEVERE, "Error on reading the request body: %s", err, err.getMessage());
       e.setStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
       e.getResponseSender().send("Invalid Request");
       return null;
     }
+  }
+
+  /**
+   * The read of {@link #readRequestBody}, apart from the exchange so it can be tested on a plain stream.
+   * <p>
+   * A body that declares a length the server is willing to reserve is read straight into an array of that length,
+   * and that array is the answer: one allocation per request. Before issue #14079 every body went through a scratch
+   * buffer of {@link #REQUEST_BODY_READ_BUFFER_SIZE} and a final copy, so a query of 39 bytes cost 8 KB of garbage.
+   * {@code Content-Length} stays a claim all the same: the stream is read to its end, a body that turns out shorter
+   * is handed back at its real length and one that turns out longer goes on through the buffered loop, under the cap.
+   *
+   * @param declaredLength the {@code Content-Length} of the request, or {@code -1} when it declares none
+   * @param maxBodySize    {@code arcadedb.server.httpBodyContentMaxSize}, {@code 0} or less for no cap
+   *
+   * @throws UncheckedIOException wrapping a {@link RequestTooBigException} when the body exceeds the cap
+   */
+  static byte[] readBody(final InputStream in, final long declaredLength, final long maxBodySize) throws IOException {
+    // Sized from the declared length where there is one, so the common case does not pay for a chain of
+    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
+    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
+    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
+    // that then sends one byte.
+    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
+    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
+    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
+    final long presizeCeiling = maxBodySize > 0
+        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
+        : MAX_PRESIZED_REQUEST_BODY;
+
+    final ByteArrayOutputStream buffered;
+    long total = 0;
+    if (declaredLength > 0 && declaredLength <= presizeCeiling && (maxBodySize <= 0 || declaredLength <= maxBodySize)) {
+      final int length = (int) declaredLength;
+      final byte[] body = new byte[length];
+      int filled = 0;
+      while (filled < length) {
+        final int read = in.read(body, filled, length - filled);
+        if (read == -1)
+          // Shorter than declared: the bytes that did arrive, as the buffered loop has always answered
+          return Arrays.copyOf(body, filled);
+        filled += read;
+      }
+      // Only -1 means end of body, so the stream is asked once more, as the buffered loop asks
+      final int beyond = in.read();
+      if (beyond == -1)
+        return body;
+
+      // Longer than declared: go on in the buffered loop, with what has been read so far. That is the declared
+      // length plus the one byte of the probe above, so the cap goes on counting from the true size of the body
+      total = length + 1L;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered = new ByteArrayOutputStream(length + REQUEST_BODY_READ_BUFFER_SIZE);
+      buffered.write(body, 0, length);
+      buffered.write(beyond);
+    } else
+      buffered = new ByteArrayOutputStream(declaredLength > 0
+          ? (int) Math.min(declaredLength, presizeCeiling)
+          : REQUEST_BODY_READ_BUFFER_SIZE);
+
+    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
+    int read;
+    // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
+    // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
+    // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
+    // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
+    while ((read = in.read(chunk)) != -1) {
+      total += read;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered.write(chunk, 0, read);
+    }
     return buffered.toByteArray();
+  }
+
+  private static void refuseBodyOverTheCap(final long total, final long maxBodySize) {
+    if (maxBodySize > 0 && total > maxBodySize)
+      throw new UncheckedIOException(new RequestTooBigException(
+          "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
+              + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
   }
 
   @Override
@@ -1179,7 +1267,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // rethrows a RuntimeException unchanged rather than re-wrapping it (#6201), so a failure arrives here either
     // as itself or under a single planner/commit wrapper. That is a coupling, not a coincidence - a change that
     // reintroduces double-wrapping has to deepen the walk here too, or the mapping it buries silently degrades to
-    // the generic 500 this method exists to stop producing.
+    // the generic 500 this method exists to stop producing. The control plane's import is such a route (issue #13942):
+    // classifyBuriedFailure answers what sits deeper, before the generic arms.
     final Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
 
     final Throwable security = isSecurityFailure(e) ? e : isSecurityFailure(cause) ? cause : null;
@@ -1668,6 +1757,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         && CauseChain.find(timeout.getCause(), TransactionException.class) == null)
       return new ErrorClassification(400, "Timeout", timeout, null, ErrorLogKind.USER);
 
+    // A refusal the arms above did not find because it sits more than one level under the generic wrapper (issue #13942)
+    final ErrorClassification buried = classifyBuriedFailure(e, cause);
+    if (buried != null)
+      return buried;
+
     // From here on nothing identified the failure as a client error, so the two generic wrappers answer for
     // whatever they carry. UNEXPECTED INTERNAL ERROR: log the FULL stack trace - passing the throwable is what
     // makes the logger emit one, and without it a BufferUnderflowException from a truncated record read was not
@@ -1853,6 +1947,55 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         .log(this, getInternalErrorLogLevel(), "Error on transaction execution (%s)", reported,
             getClass().getSimpleName());
     }
+  }
+
+  /**
+   * The answer for a failure that sits more than one level under a generic wrapper, or {@code null} when there is none to give
+   * (issue #13942). {@link #classifyError} unwraps one level, which is enough while at most one wrapper is produced, and a control
+   * plane operation produces two: {@code import database} fails with a {@link CommandExecutionException} around the importer's own
+   * wrapper around the engine's refusal (the importer wraps once more for the record it could not load), so a schema, validation,
+   * parsing, not-found, already-exists or retryable refusal raised by the importer answered the generic 500, a server fault in a
+   * client's retry policy and in the log.
+   * <p>
+   * Taken only when {@link ErrorCategory} says the chain is not a server fault, so what the engine classifies stays the engine's
+   * verdict, and answered by {@link #classifyError} itself on each layer below the wrapper, so the status, the label and the log
+   * treatment are those of the arm the refusal would have met bare. The first layer that answers anything but the generic 500
+   * decides, which is how a refusal that carries a server fault under it (a {@link SchemaException} with a cause) keeps the 500.
+   * <p>
+   * Looks only through the layers that carry no classification of their own: the generic wrappers and the importer's. Any other
+   * layer is a failure the engine raised to say what failed, and it keeps the 500 it always had, whatever refusal sits under it:
+   * the {@code BACKUP} statement raises a {@link CommandExecutionException} around the reflective call into the integration
+   * module, around a {@code BackupException}, around the {@link IllegalArgumentException} of a path it refuses, and a failed backup
+   * is an execution error, not a 400 (issue #2244).
+   *
+   * @param e     the failure that reached the request boundary
+   * @param cause {@code e} unwrapped by one level when it is a generic wrapper, {@code e} itself otherwise
+   */
+  private ErrorClassification classifyBuriedFailure(final Throwable e, final Throwable cause) {
+    // Any other type is answered as itself, cause or no cause (see classifyError)
+    if (cause == e || ErrorCategory.of(e) == ErrorCategory.SERVER)
+      return null;
+
+    int depth = 0;
+    Throwable wrapper = cause;
+    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; wrapper = layer, layer = layer.getCause()) {
+      // The layer is only looked at through a wrapper: below anything else the failure is that layer's to describe
+      if (!isGenericWrapper(wrapper) && !isImporterWrapper(wrapper))
+        return null;
+
+      final ErrorClassification classification = classifyError(layer);
+      if (classification.status() != 500)
+        return classification;
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code e} is the exception the importer wraps every failure in. Named, not referenced: the server does not depend on
+   * the integration module, which it reaches by reflection (see {@code ServerControlPlane#runImport}).
+   */
+  private static boolean isImporterWrapper(final Throwable e) {
+    return IMPORTER_WRAPPER_CLASS.equals(e.getClass().getName());
   }
 
   /**
