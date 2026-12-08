@@ -1735,6 +1735,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       if (ridStr == null || ridStr.isEmpty())
         throw new IllegalArgumentException("rid is required");
+      // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+      // opening (and rolling back) a transaction for it
+      final RID rid = new RID(ridStr);
 
       // Begin transaction if requested by inline tx flags (not external transaction)
       final boolean hasTx = req.hasTransaction();
@@ -1749,7 +1752,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
 
       // Lookup the record by RID. BaseRecord upgrades the stored identity to a DatabaseRID at construction, so modify()/getPageId() stay correct.
-      var el = db.lookupByRID(new RID(ridStr), true);
+      var el = db.lookupByRID(rid, true);
 
       final var dbRef = db;
       // What the engine answered to the save: false when a BeforeRecordUpdateListener vetoed it (issue #10084)
@@ -1920,6 +1923,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String ridStr = req.getRid();
     if (ridStr == null || ridStr.isBlank())
       throw new IllegalArgumentException("rid is required");
+    // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+    // opening (and rolling back) a transaction for it
+    final RID rid = new RID(ridStr);
 
     final boolean hasTx = req.hasTransaction();
     final boolean beganHere;
@@ -1935,7 +1941,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
 
     try {
-      final var el = db.lookupByRID(new RID(ridStr), false);
+      final var el = db.lookupByRID(rid, false);
       // what the engine answered, which el.delete() throws away: a delete a before-delete listener vetoed was replied as
       // deleted, so the client counted it and returned normally (issue #10230)
       final boolean deleted = ((DatabaseInternal) db).deleteRecordReportingVeto(el);
@@ -3174,7 +3180,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return;
       }
 
-      final InsertOptions opts = defaults(req.getOptions());
+      final InsertOptions opts = defaults(withDatabase(req.getOptions(), req.getDatabase()));
 
       if (txCtx != null) {
         // External transaction — run on the transaction's dedicated thread
@@ -3293,6 +3299,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // back. Do not insert further rows into the broken transaction; just keep draining the
         // remaining inbound chunks so the stream still reaches onCompleted and delivers the summary.
         if (streamFailed.get()) {
+          // The rows of the chunks that arrive after the failure are received and not applied: counted so, as the rows of the failing
+          // chunk the stream never reached are, or the summary reports fewer rows than the client sent
+          totals.received += c.getRowsCount();
+          totals.failed += c.getRowsCount();
           if (!cancelled.get())
             call.request(1);
           return;
@@ -3317,13 +3327,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // Options may be provided on the first chunk; otherwise use server defaults
             InsertOptions sent = c.hasOptions() ? c.getOptions() : InsertOptions.getDefaultInstance();
 
-            InsertOptions effective = defaults(sent); // your existing default-merging helper
-
             // Issue #6597: InsertChunk.database is documented as REQUIRED on the first chunk,
             // mirroring graphBatchLoad's chunk.getDatabase(). Honour it here, keeping
-            // InsertOptions.database as a fallback for callers that set it there instead.
-            if (!c.getDatabase().isEmpty())
-              effective = effective.toBuilder().setDatabase(c.getDatabase()).build();
+            // InsertOptions.database as a fallback for callers that set it there instead: the one rule
+            // bulkInsert and insertBidirectional follow too (issue #14284).
+            final InsertOptions effective = defaults(withDatabase(sent, c.getDatabase()));
 
             // Issue #6607: honour TransactionContext on the first chunk
             final boolean hasTx = c.hasTransaction();
@@ -3348,6 +3356,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               streamFailed.set(true);
               totals.received += c.getRowsCount();
               totals.err(-1, "UNKNOWN_TRANSACTION", "Unknown or expired transaction id: " + incomingTxId, "");
+              // No row of the refused chunk is applied: the error is the failure of the first, the others are counted here, so
+              // the summary balances as it does for the chunks drained after it (issue #14288)
+              totals.failed += Math.max(c.getRowsCount() - 1, 0);
               if (!cancelled.get())
                 call.request(1);
               return;
@@ -3478,8 +3489,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (failedCtx != null)
             // The rows of the failed transaction, from this chunk and from earlier ones alike, are gone
             recordTransactionFailure(totals, failedCtx, c.getRowsCount() - chunk.received, insertError(-1, commitErrorCode(e), e));
-          else
+          else {
+            // No context: the first chunk could not be opened, so none of its rows is applied. The error is the failure of
+            // the first, the others are counted here (issue #14288)
             totals.err(insertError(-1, commitErrorCode(e), e));
+            totals.failed += Math.max(c.getRowsCount() - chunk.received - 1, 0);
+          }
         } finally {
           bound.close();
           if (entry.isTerminated())
@@ -5292,7 +5307,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 }
 
                 final Start startMsg = reqMsg.getStart();
-                final InsertOptions opts = defaults(startMsg.getOptions());
+                final InsertOptions sent = startMsg.getOptions();
+                final InsertOptions opts = defaults(withDatabase(sent, startMsg.getDatabase()));
 
                 // Issue #6795: honour Start.transaction, mirroring insertStream/bulkInsert. Before this,
                 // insertBidirectional always began its OWN transaction (getStart().getTransaction() was never
@@ -5303,8 +5319,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 try {
                   txCtx = resolveAuthorizedTransaction(incomingTxId, startMsg.getCredentials(), startMsg.getDatabase(),
                       startMsg.getTransaction().getDatabase());
+                  // The options as the client sent them: "opts" already carries the database of START over theirs, and a
+                  // transaction refuses every database the request names that is not its own (issue #13241)
                   if (txCtx != null)
-                    requireTransactionDatabase(txCtx, opts.getDatabase());
+                    requireTransactionDatabase(txCtx, sent.getDatabase());
                 } catch (final StatusRuntimeException sre) {
                   out.onError(sre);
                   streamExecutor.shutdown();
@@ -6493,6 +6511,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               summarizeJava(o));
 
     return dbgEnc(debug, o, budget.chargeScalar(GrpcTypeConverter.toGrpcString(o)));
+  }
+
+  /**
+   * The options with the database of the message that carries them: {@code BulkInsertRequest.database} and {@code Start.database}
+   * are documented as the database of the call, as {@code InsertChunk.database} is for InsertStream (issue #6597), which wins over
+   * the one in the options. Both were ignored, so a call that named its database there and not in the options was refused with
+   * "Invalid database name: name is required".
+   */
+  private static InsertOptions withDatabase(final InsertOptions options, final String database) {
+    return database.isEmpty() ? options : options.toBuilder().setDatabase(database).build();
   }
 
   /** The link a record is sent as, refused when it would sit deeper in the message than a client reads (issue #14141). */
