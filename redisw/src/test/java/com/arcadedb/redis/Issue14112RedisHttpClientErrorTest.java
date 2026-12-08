@@ -20,6 +20,9 @@ package com.arcadedb.redis;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -158,6 +161,45 @@ public class Issue14112RedisHttpClientErrorTest extends BaseRedisServerTest {
         .isInstanceOf(CommandParsingException.class)
         .hasMessageContaining("value is not an integer or out of range")
         .hasCauseInstanceOf(RedisException.class);
+  }
+
+  @Test
+  void anIndexUnderDDLOverHttpIsARetryableRefusalNotAClientError() throws Exception {
+    // the one refusal of this module that is NOT the caller's mistake: the command is right and the index cannot answer at this
+    // moment (RedisIndexKeys.lookup, issue #9811). The wire answers it -TRYAGAIN; a 400 would tell the client never to send it again
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("sql", "CREATE DOCUMENT TYPE Issue14112Key BUCKETS 2");
+    database.command("sql", "CREATE PROPERTY Issue14112Key.k LONG");
+    database.command("sql", "CREATE INDEX ON Issue14112Key (k) UNIQUE");
+    database.transaction(() -> database.newDocument("Issue14112Key").set("k", 7L).save());
+
+    assertThat(httpCommand("HGET Issue14112Key[k] 7").status).isEqualTo(200);
+
+    // the state a concurrent drop leaves for a moment: the index still valid, its sub-indexes gone
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Issue14112Key[k]");
+    final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
+    for (final IndexInternal subIndex : subIndexes)
+      index.removeIndexOnBucket(subIndex);
+    try {
+      final HttpAnswer answer = httpCommand("HGET Issue14112Key[k] 7");
+
+      assertThat(answer.status).as("a transient condition of the server is retryable, not a mistake of the caller").isEqualTo(503);
+      assertThat(answer.body).contains("Retry the command");
+      assertThat(new JSONObject(answer.body).getString("exception")).isEqualTo(NeedRetryException.class.getName());
+
+      // the embedded caller reads the type the transaction wrappers retry on, the Redis refusal kept as its cause
+      assertThatThrownBy(() -> database.query("redis", "HGET Issue14112Key[k] 7"))
+          .isInstanceOf(NeedRetryException.class)
+          .hasMessageContaining("Retry the command")
+          .hasCauseInstanceOf(RedisException.class);
+    } finally {
+      for (final IndexInternal subIndex : subIndexes)
+        index.addIndexOnBucket(subIndex);
+    }
+
+    final HttpAnswer after = httpCommand("HGET Issue14112Key[k] 7");
+    assertThat(after.status).isEqualTo(200);
+    assertThat(after.body).contains(":7");
   }
 
   private HttpAnswer httpCommand(final String command) throws Exception {
