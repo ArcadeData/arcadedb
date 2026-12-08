@@ -21,10 +21,13 @@ package com.arcadedb.database;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LegacyKeyIndexes;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
@@ -289,5 +292,48 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
         database.rollback();
     }
     assertThat(count("SELECT count(@rid) AS c FROM K WHERE v = '5.0'")).isEqualTo(1L);
+  }
+
+  /**
+   * The same check when the holder sits on a record page this transaction wrote: its own copy of the page has no slot for a record
+   * committed there since, and the holder of an old spelling is judged by its record alone. The other transaction stands in for a
+   * node of an older build, the only writer of such an entry.
+   */
+  @ParameterizedTest
+  @EnumSource(Database.TRANSACTION_ISOLATION_LEVEL.class)
+  void aHolderOfAnOldSpellingOnARecordPageTheTransactionWroteIsADuplicate(final Database.TRANSACTION_ISOLATION_LEVEL level)
+      throws Exception {
+    database.command("sql", "CREATE VERTEX TYPE K BUCKETS 2");
+    database.command("opencypher", "CREATE CONSTRAINT FOR (n:K) REQUIRE n.v IS UNIQUE");
+    final List<String> buckets = bucketsOf("K");
+    database.transaction(() -> {
+      for (int i = 0; i < 2; i++)
+        database.newVertex("K").set("v", "seed" + i).save(buckets.get(i));
+    });
+    database.close();
+    LegacyKeyIndexes.forgetCanonicalKeys(getDatabasePath());
+    database = factory.open();
+
+    database.begin(level);
+    try {
+      // writes the record page of the other bucket, where the other transaction will write too
+      database.newVertex("K").set("v", "mine").save(buckets.get(1));
+      database.newVertex("K").set("v", 5.0).save(buckets.get(0));
+
+      final RID[] holder = new RID[1];
+      commitFromAnotherThread(() -> holder[0] = database.newVertex("K").set("v", 5.0).save(buckets.get(1)).getIdentity());
+      commitFromAnotherThread(() -> {
+        for (final IndexInternal bucketIndex : ((TypeIndex) database.getSchema().getIndexByName("K[v]")).getIndexesOnBuckets())
+          if (bucketIndex.getAssociatedBucketId() == holder[0].getBucketId()) {
+            bucketIndex.remove(new Object[] { 5.0 }, holder[0]);
+            bucketIndex.put(new Object[] { "5.0" }, new RID[] { holder[0] });
+          }
+      });
+
+      assertThatThrownBy(() -> database.commit()).isInstanceOf(DuplicatedKeyException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
   }
 }

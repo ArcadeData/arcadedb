@@ -930,8 +930,9 @@ public class TransactionContext implements Transaction {
    * covers the records it loads too (a holder of the key, in whichever bucket).
    * <p>
    * The pages the transaction wrote are not released and keep the version they were read at, so the commit still refuses a
-   * concurrent change to a record it wrote. Every record is written by the time this runs: what follows writes index pages only,
-   * on their current version as a {@code READ_COMMITTED} commit does.
+   * concurrent change to a record it wrote. Every record is written by the time this runs: what follows writes index pages, on
+   * their current version as a {@code READ_COMMITTED} commit does, and the commit-time merges replay on a newer page only the
+   * record writes they can check byte for byte.
    */
   void releaseSnapshot() {
     if (status != STATUS.COMMIT_1ST_PHASE)
@@ -940,7 +941,8 @@ public class TransactionContext implements Transaction {
     assert updatedRecords == null : "records must be written before the unique-key check of the commit (#14899)";
     if (!isRepeatableRead())
       return;
-    immutablePages.clear();
+    // NOT clear(): reset() tells an oversized table to replace by its size, which would be 0 by then
+    immutablePages = clearOrReplace(immutablePages, PAGES_CACHE_CAPACITY);
     snapshotReleased = true;
   }
 
