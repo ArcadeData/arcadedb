@@ -205,10 +205,12 @@ public abstract class LiteralParameterizer<S> {
 
     // from here on the scan has counted the literals: no path below counts them again
     final LiteralScan scan = scan(text);
-    if (scan == null || scan.size() == 0)
-      return parseAndCache(text);
-    if (scan.size() > MAX_LITERALS)
-      return parseBulk(text);
+    if (scan == null)
+      return parseAndCache(text, null);
+    if (scan.isBulk())
+      return parseBulk(text, scan);
+    if (scan.size() == 0)
+      return parseAndCache(text, scan);
 
     final String shape = scan.getShape();
     byte[] policy;
@@ -240,13 +242,13 @@ public abstract class LiteralParameterizer<S> {
       // reuses. The second text of the shape builds it.
       return new Lookup<>(classified.statement(), text, null);
     } else if (policy == KEEP_ALL)
-      return parseAndCache(text);
+      return parseAndCache(text, scan);
 
     final Map<String, Object> values = new HashMap<>();
     final String key = buildKey(scan, policy, values);
     if (key == null)
       // A VALUE THE LANGUAGE CANNOT REPRESENT (AN OVERFLOW): THE TEXT AS WRITTEN RAISES THE PARSER'S OWN ERROR
-      return parseAndCache(text);
+      return parseAndCache(text, scan);
 
     synchronized (statements) {
       cached = statements.get(key);
@@ -262,7 +264,7 @@ public abstract class LiteralParameterizer<S> {
         synchronized (policies) {
           policies.put(shape, KEEP_ALL);
         }
-        return parseAndCache(text);
+        return parseAndCache(text, scan);
       }
       cached = cache(key, template);
     }
@@ -382,14 +384,16 @@ public abstract class LiteralParameterizer<S> {
   private Lookup<S> parseAsWritten(final String text) {
     if (text.length() > MAX_LITERALS) {
       final LiteralScan scan = scan(text);
-      if (scan != null && scan.size() > MAX_LITERALS)
-        return parseBulk(text);
+      if (scan != null && scan.isBulk())
+        return parseBulk(text, scan);
+      return parseAndCache(text, scan);
     }
-    return parseAndCache(text);
+    return parseAndCache(text, null);
   }
 
-  private Lookup<S> parseAndCache(final String text) {
-    return cache(text, parse(text));
+  /** Parses a text, from what its scan lexed when the scan kept that (see {@link #parse(String, LiteralScan)}), and caches it. */
+  private Lookup<S> parseAndCache(final String text, final LiteralScan scan) {
+    return cache(text, parse(text, scan));
   }
 
   /**
@@ -397,8 +401,8 @@ public abstract class LiteralParameterizer<S> {
    * which only an exact resend would share, and its parse tree is a multiple of its size (issue #12350). The lookup is kept as
    * {@link #lastBulk} for the caller that asks for the same text again at once.
    */
-  private Lookup<S> parseBulk(final String text) {
-    final Lookup<S> lookup = new Lookup<>(parse(text), text, null);
+  private Lookup<S> parseBulk(final String text, final LiteralScan scan) {
+    final Lookup<S> lookup = new Lookup<>(parse(text, scan), text, null);
     lastBulk = new SoftReference<>(lookup);
     return lookup;
   }
@@ -456,6 +460,16 @@ public abstract class LiteralParameterizer<S> {
 
   /** Parses a text, raising the language's own parsing errors. */
   protected abstract S parse(String text);
+
+  /**
+   * Parses a text that {@code scan} has been through, raising the language's own parsing errors. A scan that kept the lexing of its
+   * text ({@link LiteralScan#getLexed}) lets the language parse that and lex the text once, as the scan of a text longer than
+   * {@link #MAX_LITERALS} characters does when it can (issue #13239); by default the text is lexed again. The scan is null when the
+   * text was not scanned, or the scan found a lexer error that the parser reports with its own message.
+   */
+  protected S parse(final String text, final LiteralScan scan) {
+    return parse(text);
+  }
 
   /** Parses the text as written and decides, literal by literal, which ones become parameters. */
   protected abstract Classified<S> parseAndClassify(String text, LiteralScan scan);
