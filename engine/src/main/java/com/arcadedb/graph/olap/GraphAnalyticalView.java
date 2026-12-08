@@ -1957,10 +1957,9 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
    * keeps one slice per CONCRETE type (issue #8426), so a lookup of {@code K} with {@code KC EXTENDS K} has to read
    * both slices, exactly as a query for {@code K} reads both types' buckets on the record path.
    *
-   * @return {@code requested} itself when none of its types has a sub-type to add and none is repeated, else a new array with
-   * each type followed by the sub-types it brought, without duplicates. A type repeated in the request ({@code -[:R|R]->})
-   * names it once: the callers read one slice per entry, so a repetition would answer every neighbour once per occurrence
-   * (issue #14111). Callers must not modify the result.
+   * @return {@code requested} itself when none of its types has a sub-type to add and no type is named twice, else a new
+   * array with each type followed by the sub-types it brought, without duplicates: a type named twice ({@code -[:E|E]->},
+   * {@code out('E','E')}) is one set of edges, so its slice is walked once (issues #14111, #14351). Callers must not modify the result.
    */
   @Override
   public String[] resolveEdgeTypes(final String... requested) {
@@ -1969,18 +1968,19 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     if (requested.length == 1)
       return expandEdgeType(requested[0]);
 
-    boolean expanded = false;
-    for (int i = 0; i < requested.length && !expanded; i++) {
+    // A request lists a few types: a quadratic scan for a repeated one costs less than a set on every call
+    boolean asSet = false;
+    for (int i = 0; i < requested.length && !asSet; i++) {
       if (expandEdgeType(requested[i]).length > 1)
-        expanded = true;
+        asSet = true;
       else
         for (int j = 0; j < i; j++)
           if (Objects.equals(requested[i], requested[j])) {
-            expanded = true;
+            asSet = true;
             break;
           }
     }
-    if (!expanded)
+    if (!asSet)
       return requested;
 
     final Set<String> resolved = new LinkedHashSet<>();
