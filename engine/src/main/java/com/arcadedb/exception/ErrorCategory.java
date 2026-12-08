@@ -160,6 +160,10 @@ public enum ErrorCategory {
       new Rule(TimeSeriesWalkCoarsenedException.class, RETRY),
       new Rule(QueryHeapBudgetExceededException.class, RETRY),
       new Rule(QueryAdmissionException.class, RETRY),
+      // Nothing ran and an election or a reachable quorum clears them (issue #14300). Not NeedRetryExceptions, so no commit loop
+      // repeats the wait they already made
+      new Rule(LeaderNotAvailableException.class, RETRY),
+      new Rule(ReadConsistencyNotConfirmedException.class, RETRY),
       // Right above DatabaseNotAvailableException, which it extends and whose verdict it reverses: the name is no database (issue #10795)
       new Rule(DatabaseNotFoundException.class, DATABASE_NOT_FOUND),
       // After RETRY, which a driver acts on first, and before everything that classifies the CALLER: a wrapper that parses or
