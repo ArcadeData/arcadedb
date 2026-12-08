@@ -228,12 +228,14 @@ final class BinaryCodeCache {
    * The similarity {@code function} gives two reconstructions whose codes are {@code hamming} bits apart. Both are unit
    * vectors whose components are all {@code ±1/sqrt(dimensions)}, so their cosine (and their dot product) is
    * {@code 1 - 2 * hamming / dimensions} and their squared distance {@code 4 * hamming / dimensions}: the same number
-   * {@code function.compare} returns for them, without building either.
+   * {@code FlatVectorCache.similarity} gives them, without building
+   * either. For EUCLIDEAN that is the engine's reciprocal squared distance {@code dimensions / (4 * hamming)}, not
+   * jvector's saturating {@code 1 / (1 + d^2)} (issue #14155), and {@code +Infinity} for identical codes.
    */
   static float similarity(final VectorSimilarityFunction function, final int hamming, final int dimensions) {
-    final float cosine = 1.0f - 2.0f * hamming / dimensions;
     if (function == VectorSimilarityFunction.EUCLIDEAN)
-      return 1.0f / (1.0f + 2.0f * (1.0f - cosine));
+      return hamming == 0 ? Float.POSITIVE_INFINITY : (float) dimensions / (4.0f * hamming);
+    final float cosine = 1.0f - 2.0f * hamming / dimensions;
     return (1.0f + cosine) / 2.0f;
   }
 

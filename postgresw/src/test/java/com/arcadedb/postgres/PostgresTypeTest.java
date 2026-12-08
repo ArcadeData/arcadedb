@@ -850,6 +850,24 @@ class PostgresTypeTest {
   }
 
   @Test
+  void numericTextOfAScaleBeyondTheDecimalBoundIsRefusedAndTheRestIsRead() {
+    for (final String text : new String[] { "1e999999999", "-1E+999999999", "1e-999999999", "1e100000000", "1e2001", "1e-2001" }) {
+      assertThatThrownBy(() -> PostgresType.deserialize(PostgresType.NUMERIC.code, 0, text.getBytes(StandardCharsets.UTF_8))).as(text)
+          .isInstanceOf(NumberFormatException.class);
+      assertThatThrownBy(
+          () -> PostgresType.deserialize(PostgresType.ARRAY_NUMERIC.code, 0, ("{1.5," + text + "}").getBytes(StandardCharsets.UTF_8)))
+          .as("array of " + text).isInstanceOf(NumberFormatException.class);
+    }
+
+    assertThat(PostgresType.deserialize(PostgresType.NUMERIC.code, 0, "12.50".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(new BigDecimal("12.50"));
+    assertThat(PostgresType.deserialize(PostgresType.NUMERIC.code, 0, "1e2000".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(new BigDecimal("1e2000"));
+    assertThat(PostgresType.deserialize(PostgresType.ARRAY_NUMERIC.code, 0, "{1.5,-3}".getBytes(StandardCharsets.UTF_8)))
+        .isEqualTo(List.of(new BigDecimal("1.5"), new BigDecimal("-3")));
+  }
+
+  @Test
   void serializeAsBinaryNumericMatchesKnownEncoding() {
     // Hand-computed against PostgreSQL's own numeric.c layout: header of four int16s (ndigits, weight, sign,
     // dscale) then ndigits base-10000 digits, most significant first.
