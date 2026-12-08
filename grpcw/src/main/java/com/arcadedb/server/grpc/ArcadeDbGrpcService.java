@@ -1735,6 +1735,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       if (ridStr == null || ridStr.isEmpty())
         throw new IllegalArgumentException("rid is required");
+      // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+      // opening (and rolling back) a transaction for it
+      final RID rid = new RID(ridStr);
 
       // Begin transaction if requested by inline tx flags (not external transaction)
       final boolean hasTx = req.hasTransaction();
@@ -1749,7 +1752,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
 
       // Lookup the record by RID. BaseRecord upgrades the stored identity to a DatabaseRID at construction, so modify()/getPageId() stay correct.
-      var el = db.lookupByRID(new RID(ridStr), true);
+      var el = db.lookupByRID(rid, true);
 
       final var dbRef = db;
       // What the engine answered to the save: false when a BeforeRecordUpdateListener vetoed it (issue #10084)
@@ -1920,6 +1923,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String ridStr = req.getRid();
     if (ridStr == null || ridStr.isBlank())
       throw new IllegalArgumentException("rid is required");
+    // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+    // opening (and rolling back) a transaction for it
+    final RID rid = new RID(ridStr);
 
     final boolean hasTx = req.hasTransaction();
     final boolean beganHere;
@@ -1935,7 +1941,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
 
     try {
-      final var el = db.lookupByRID(new RID(ridStr), false);
+      final var el = db.lookupByRID(rid, false);
       // what the engine answered, which el.delete() throws away: a delete a before-delete listener vetoed was replied as
       // deleted, so the client counted it and returned normally (issue #10230)
       final boolean deleted = ((DatabaseInternal) db).deleteRecordReportingVeto(el);
