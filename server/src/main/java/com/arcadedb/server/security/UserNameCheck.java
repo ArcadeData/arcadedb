@@ -36,6 +36,13 @@ package com.arcadedb.server.security;
  */
 public final class UserNameCheck {
 
+  /**
+   * The prefix of the synthetic principals API tokens authenticate as ("apitoken:" + the token name). A stored user whose name
+   * starts with it would sit in the namespace of those principals, so every route that stores a user name refuses it
+   * (issue #14075).
+   */
+  public static final String RESERVED_NAME_PREFIX = "apitoken:";
+
   private UserNameCheck() {
   }
 
@@ -68,6 +75,11 @@ public final class UserNameCheck {
   private static String problemOf(final String name, final boolean carried) {
     if (name == null)
       return "is missing";
+
+    // The reserved prefix only binds a name that is STORED: a name CARRIED in a header is a principal the peer already
+    // knows, and the check that matters there is the printable-ASCII one below.
+    if (!carried && name.startsWith(RESERVED_NAME_PREFIX))
+      return "cannot start with '" + RESERVED_NAME_PREFIX + "'";
 
     final int last = name.length() - 1;
     boolean previousWasSpace = false;
