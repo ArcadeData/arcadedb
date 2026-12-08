@@ -112,16 +112,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   /** Shared answer of {@link #readRequestBody} for a request that carries no body at all. */
   private static final byte[] EMPTY_REQUEST_BODY = new byte[0];
   /**
-   * Read granularity of {@link #readRequestBody}. Also the most the cap can be overshot in heap before the
-   * refusal fires, since the check runs once per read rather than once per byte.
+   * Read granularity of {@link #readRequestBody} for a body that declares no length, or one the server does not
+   * reserve up front. Also the most the cap can be overshot in heap before the refusal fires, since the check runs
+   * once per read rather than once per byte.
    */
   private static final int    REQUEST_BODY_READ_BUFFER_SIZE = 8192;
-  /**
-   * The floor of the buffer a request body is read into: a body of a few bytes is read into a buffer of this size, not
-   * of {@link #REQUEST_BODY_READ_BUFFER_SIZE}, and the floor keeps the number of reads of a client that understates
-   * the length of its body bounded.
-   */
-  private static final int    MIN_REQUEST_BODY_CHUNK        = 512;
   /**
    * How much more of a body refused over {@code arcadedb.server.httpBodyContentMaxSize} is read and discarded after the
    * 413, so a client that sends a moderately larger body finishes it and keeps its connection (issue #8081). Past it the
@@ -584,51 +579,91 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final long maxBodySize = httpServer.getServer().getConfiguration()
         .getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE);
 
-    // Sized from the declared length where there is one, so the common case does not pay for a chain of
-    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
-    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
-    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
-    // that then sends one byte.
-    final long declaredLength = e.getRequestContentLength();
-    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
-    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
-    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
-    final long presizeCeiling = maxBodySize > 0
-        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
-        : MAX_PRESIZED_REQUEST_BODY;
-    final ByteArrayOutputStream buffered = new ByteArrayOutputStream(declaredLength > 0
-        ? (int) Math.min(declaredLength, presizeCeiling)
-        : REQUEST_BODY_READ_BUFFER_SIZE);
-    // THE CHUNK IS AS BIG AS THE BODY SAYS IT IS: A REQUEST WHOSE BODY IS A FEW BYTES (A QUERY, A COMMAND) READ
-    // ITSELF INTO AN 8 KB BUFFER THAT IS THROWN AWAY RIGHT AFTER, AND A SERVICE THAT SERVES THOUSANDS OF SMALL
-    // REQUESTS A SECOND PAID 8 KB OF GARBAGE FOR EACH OF THEM. THE FLOOR KEEPS THE NUMBER OF READS OF A CLIENT
-    // THAT UNDERSTATES ITS LENGTH BOUNDED
-    final byte[] chunk = new byte[declaredLength > 0
-        ? (int) Math.max(Math.min(declaredLength, REQUEST_BODY_READ_BUFFER_SIZE), MIN_REQUEST_BODY_CHUNK)
-        : REQUEST_BODY_READ_BUFFER_SIZE];
-    long total = 0;
     try {
-      final InputStream in = e.getInputStream();
-      int read;
-      // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
-      // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
-      // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
-      // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
-      while ((read = in.read(chunk)) != -1) {
-        total += read;
-        if (maxBodySize > 0 && total > maxBodySize)
-          throw new UncheckedIOException(new RequestTooBigException(
-              "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
-                  + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
-        buffered.write(chunk, 0, read);
-      }
+      return readBody(e.getInputStream(), e.getRequestContentLength(), maxBodySize);
     } catch (final IOException err) {
       LogManager.instance().log(this, Level.SEVERE, "Error on reading the request body: %s", err, err.getMessage());
       e.setStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
       e.getResponseSender().send("Invalid Request");
       return null;
     }
+  }
+
+  /**
+   * The read of {@link #readRequestBody}, apart from the exchange so it can be tested on a plain stream.
+   * <p>
+   * A body that declares a length the server is willing to reserve is read straight into an array of that length,
+   * and that array is the answer: one allocation per request. Before issue #14079 every body went through a scratch
+   * buffer of {@link #REQUEST_BODY_READ_BUFFER_SIZE} and a final copy, so a query of 39 bytes cost 8 KB of garbage.
+   * {@code Content-Length} stays a claim all the same: the stream is read to its end, a body that turns out shorter
+   * is handed back at its real length and one that turns out longer goes on through the buffered loop, under the cap.
+   *
+   * @param declaredLength the {@code Content-Length} of the request, or {@code -1} when it declares none
+   * @param maxBodySize    {@code arcadedb.server.httpBodyContentMaxSize}, {@code 0} or less for no cap
+   *
+   * @throws UncheckedIOException wrapping a {@link RequestTooBigException} when the body exceeds the cap
+   */
+  static byte[] readBody(final InputStream in, final long declaredLength, final long maxBodySize) throws IOException {
+    // Sized from the declared length where there is one, so the common case does not pay for a chain of
+    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
+    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
+    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
+    // that then sends one byte.
+    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
+    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
+    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
+    final long presizeCeiling = maxBodySize > 0
+        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
+        : MAX_PRESIZED_REQUEST_BODY;
+
+    final ByteArrayOutputStream buffered;
+    long total = 0;
+    if (declaredLength > 0 && declaredLength <= presizeCeiling && (maxBodySize <= 0 || declaredLength <= maxBodySize)) {
+      final int length = (int) declaredLength;
+      final byte[] body = new byte[length];
+      int filled = 0;
+      while (filled < length) {
+        final int read = in.read(body, filled, length - filled);
+        if (read == -1)
+          // Shorter than declared: the bytes that did arrive, as the buffered loop has always answered
+          return Arrays.copyOf(body, filled);
+        filled += read;
+      }
+      // Only -1 means end of body, so the stream is asked once more, as the buffered loop asks
+      final int beyond = in.read();
+      if (beyond == -1)
+        return body;
+
+      // Longer than declared: go on in the buffered loop, with what has been read so far
+      total = length + 1L;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered = new ByteArrayOutputStream(length + REQUEST_BODY_READ_BUFFER_SIZE);
+      buffered.write(body, 0, length);
+      buffered.write(beyond);
+    } else
+      buffered = new ByteArrayOutputStream(declaredLength > 0
+          ? (int) Math.min(declaredLength, presizeCeiling)
+          : REQUEST_BODY_READ_BUFFER_SIZE);
+
+    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
+    int read;
+    // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
+    // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
+    // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
+    // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
+    while ((read = in.read(chunk)) != -1) {
+      total += read;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered.write(chunk, 0, read);
+    }
     return buffered.toByteArray();
+  }
+
+  private static void refuseBodyOverTheCap(final long total, final long maxBodySize) {
+    if (maxBodySize > 0 && total > maxBodySize)
+      throw new UncheckedIOException(new RequestTooBigException(
+          "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
+              + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
   }
 
   @Override

@@ -18,12 +18,13 @@
  */
 package com.arcadedb.server.http.handler;
 
-import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.StaticBaseServerTest;
 import com.sun.management.ThreadMXBean;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.lang.management.ManagementFactory;
@@ -32,6 +33,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -44,7 +46,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * The cost is measured in the bytes the server allocates, not in time: the buffer is a fixed size, so
  * the bytes per request say what a clock cannot say without one, and they do not move with the load of
  * the machine.
+ * <p>
+ * A budget on the whole request still moves with the JDK, the collector and Undertow, so this runs in the benchmark
+ * lane. The regression test of the read itself is {@link HttpRequestBodyReadTest}.
  */
+@Tag("benchmark")
 class HttpRequestBodyAllocationTest extends StaticBaseServerTest {
   private static final int WARMUP_REQUESTS = 200;
   private static final int MEASURED_REQUESTS = 1000;
@@ -57,7 +63,7 @@ class HttpRequestBodyAllocationTest extends StaticBaseServerTest {
     setTestConfiguration();
     server = new ArcadeDBServer();
     server.start();
-    server.createDatabase("perftest", com.arcadedb.engine.ComponentFile.MODE.READ_WRITE);
+    server.createDatabase("perftest", ComponentFile.MODE.READ_WRITE);
     client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
   }
 
@@ -97,7 +103,7 @@ class HttpRequestBodyAllocationTest extends StaticBaseServerTest {
     try {
       final HttpRequest request = HttpRequest.newBuilder(URI.create(url))
           .header("Content-Type", "application/json")
-          .header("Authorization", "Basic " + java.util.Base64.getEncoder().encodeToString(
+          .header("Authorization", "Basic " + Base64.getEncoder().encodeToString(
               ("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
           .POST(HttpRequest.BodyPublishers.ofString("{\"language\":\"sql\",\"command\":\"SELECT 1\"}"))
           .build();
