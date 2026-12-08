@@ -1011,6 +1011,11 @@ const promptCases = () => {
     blocks.push(body.join("\n").trimEnd());
   });
   const args = lines.filter((l) => /^\s+claude_args: /.test(l));
+  // `gh label list` returns 30 labels unless told otherwise, which hides most of the area labels.
+  const listings = blocks[0]?.match(/`gh label list[^`]*`/g) ?? [];
+  check("the labels are listed past gh's default of 30", listings, ["`gh label list --limit 500`"]);
+  check("a type label is asked for", /`bug`,\s+`enhancement`\s+or\s+`question`/.test(blocks[0]), true);
+  check("and so are the area labels", /every area label/.test(blocks[0]), true);
   check("there are two prompts, Sonnet's and the trial's", blocks.length, 2);
   check("and they are the same text", blocks[0] === blocks[1], true);
   check("there are two claude_args", args.length, 2);
