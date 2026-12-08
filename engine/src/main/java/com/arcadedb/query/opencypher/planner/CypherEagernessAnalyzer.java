@@ -1164,9 +1164,13 @@ public final class CypherEagernessAnalyzer {
     return variable != null && boundVariables != null && boundVariables.contains(variable);
   }
 
-  /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */
+  /**
+   * A FOREACH whose body, at any nesting depth, writes, creates or deletes what a MERGE before it matches on. Each clause of the
+   * body is weighed as the same clause of the outer statement would be: its own check answers whether the MERGE reads what it
+   * touches, so a MERGE that reads no key nor label (an unlabelled node) is still weighed against what a body creates.
+   */
   public boolean needsBarrierAfterMerge(final ForeachClause foreachClause) {
-    if (foreachClause == null || !mergeReadsAnything())
+    if (foreachClause == null || !mergePending)
       return false;
     for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
       final boolean conflicts = switch (innerClause.getType()) {
@@ -1174,6 +1178,8 @@ public final class CypherEagernessAnalyzer {
         case REMOVE -> needsBarrierAfterMerge((RemoveClause) innerClause.getClause());
         case MERGE -> needsBarrierAfterMerge((MergeClause) innerClause.getClause());
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) innerClause.getClause());
+        // what the body of a row creates is matched by the MERGE of a later one (issue #14473)
+        case CREATE -> needsBarrierAfterMerge((CreateClause) innerClause.getClause(), null);
         // the DELETE of a row removes what the MERGE of a later one looks up (issue #14502)
         case DELETE -> needsBarrierAfterMerge((DeleteClause) innerClause.getClause());
         default -> false;
@@ -1869,6 +1875,10 @@ public final class CypherEagernessAnalyzer {
 
     if (reads.anyRead)
       return true;
+    // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+    // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them, whatever
+    // the write (issues #14476, #15218)
+    reads.rowUniqueVariables.clear();
     return switch (write.getType()) {
       case SET -> reads.setIsRead(write.getTypedClause());
       case REMOVE -> {
@@ -1888,9 +1898,6 @@ public final class CypherEagernessAnalyzer {
         final ForeachClause foreachClause = write.getTypedClause();
         if (!bodyOnlySetsAndRemoves(foreachClause))
           yield true;
-        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
-        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
-        reads.rowUniqueVariables.clear();
         yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
       }
       default -> true;
