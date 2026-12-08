@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.SerializationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.Vertex;
@@ -40,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13935: a {@link Duration} (and a {@link Period}) held by an undeclared property fell to the unknown-type branch of the
@@ -107,6 +109,38 @@ class Issue13935DurationPropertyTest extends TestHelper {
     // AN ARRAY OF DURATIONS IS STORED AS A LIST
     assertThat(writeAndReload("DurationArray", "a", new Duration[] { Duration.ofSeconds(1) }).get("a")).isEqualTo(
         List.of(new CypherDuration(0, 0, 1, 0)));
+  }
+
+  /**
+   * A Duration or a Period key is stored as the CypherDuration it converts to, so two keys of a map can be one key once stored:
+   * the map is refused, in either order, instead of coming back with one of the two values.
+   */
+  @Test
+  void mapKeysThatAreOneDurationOnceStoredAreRefused() {
+    database.getSchema().createDocumentType("DurationCollide");
+    final List<List<Object>> pairs = List.of(List.of(Duration.ZERO, Period.ZERO), List.of(Period.ZERO, Duration.ZERO),
+        List.of(Duration.ofSeconds(5), new CypherDuration(0, 0, 5, 0)), List.of(new CypherDuration(0, 5, 0, 0), Period.ofDays(5)),
+        List.of(Period.ofYears(1), Period.ofMonths(12)));
+    for (final List<Object> pair : pairs) {
+      final Map<Object, Object> map = new LinkedHashMap<>();
+      map.put(pair.get(0), 1);
+      map.put(pair.get(1), 2);
+      assertThatThrownBy(() -> database.transaction(() -> database.newDocument("DurationCollide").set("m", map).save()))
+          .as("keys %s", pair).isInstanceOf(SerializationException.class).hasMessageContaining("same duration");
+    }
+    assertThat(database.countType("DurationCollide", true)).isZero();
+  }
+
+  @Test
+  void mapKeysOfDifferentDurationsAreAllKept() {
+    final Map<Object, Object> map = new LinkedHashMap<>();
+    // A DAY OF SECONDS IS NOT ONE CALENDAR DAY: THE TWO ARE DIFFERENT DURATIONS
+    map.put(Duration.ofDays(1), "seconds");
+    map.put(Period.ofDays(1), "day");
+    map.put(new CypherDuration(1, 0, 0, 0), "month");
+    assertThat(writeAndReload("DurationKeys", "m", map).get("m")).isEqualTo(
+        Map.of(new CypherDuration(0, 0, 86_400, 0), "seconds", new CypherDuration(0, 1, 0, 0), "day",
+            new CypherDuration(1, 0, 0, 0), "month"));
   }
 
   @Test
