@@ -21,6 +21,7 @@ package com.arcadedb.integration.importer;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.integration.importer.format.JsonlImporterFormat;
@@ -290,6 +291,41 @@ class ImporterRefusedCommitTest {
     assertNothingLeftOnTheThread();
     assertThat(countOf("Node")).isEqualTo(2);
     assertThat(countOf("Relationship")).isZero();
+  }
+
+  /**
+   * The same for an edge, whose source identity is mapped too since issue #14641: an edge skipped at its commit leaves no mapping
+   * behind, so a later link naming it is dangling and set to null, rather than resolved to the identity the rolled-back edge had,
+   * which the next edge of the bucket takes.
+   */
+  @Test
+  void anEdgeSkippedAtItsCommitIsNotTheTargetOfALaterLink() throws Exception {
+    database.transaction(() -> database.getSchema().getType("Document").createProperty("ref", Type.LINK));
+    database.getSchema().getType("Relationship").getEvents().registerListener((AfterRecordCreateListener) record -> {
+      if ("refused".equals(record.asDocument().getString("name"))) {
+        ++refusals;
+        ((DatabaseInternal) database).getTransaction().setRollbackOnly("issue 14641: refused commit");
+      }
+    });
+    final ImporterSettings settings = new ImporterSettings();
+    settings.onRowError = "skip";
+
+    final ImporterContext context = loadJsonl(settings,//
+        "{\"t\":\"v\",\"c\":{\"r\":\"#1:0\",\"t\":\"Node\",\"p\":{\"Id\":\"a\"}}}",//
+        "{\"t\":\"v\",\"c\":{\"r\":\"#1:1\",\"t\":\"Node\",\"p\":{\"Id\":\"b\"}}}",//
+        "{\"t\":\"e\",\"c\":{\"r\":\"#50:0\",\"t\":\"Relationship\",\"o\":\"#1:0\",\"i\":\"#1:1\",\"p\":{\"name\":\"refused\"}}}",//
+        "{\"t\":\"e\",\"c\":{\"r\":\"#50:1\",\"t\":\"Relationship\",\"o\":\"#1:1\",\"i\":\"#1:0\",\"p\":{\"name\":\"kept\"}}}",//
+        "{\"t\":\"d\",\"c\":{\"r\":\"#60:0\",\"t\":\"Document\",\"p\":{\"name\":\"toRefused\",\"ref\":\"#50:0\"}}}",//
+        "{\"t\":\"d\",\"c\":{\"r\":\"#60:1\",\"t\":\"Document\",\"p\":{\"name\":\"toKept\",\"ref\":\"#50:1\"}}}");
+
+    assertThat(refusals).isEqualTo(1);
+    assertThat(context.errors.get()).as("the refused edge only").isEqualTo(1);
+    assertNothingLeftOnTheThread();
+    assertThat(countOf("Relationship")).isEqualTo(1);
+    final RID kept = database.query("sql", "select from Relationship where name = 'kept'").next().getIdentity().get();
+    assertThat(database.query("sql", "select from Document where name = 'toKept'").next().<RID>getProperty("ref")).isEqualTo(kept);
+    assertThat(database.query("sql", "select from Document where name = 'toRefused'").next().<RID>getProperty("ref"))
+        .as("the link to the skipped edge is dangling, not a link to the edge that took its identity").isNull();
   }
 
   private ImporterContext loadJsonl(final ImporterSettings settings, final String... lines) throws IOException {

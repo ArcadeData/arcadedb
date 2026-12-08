@@ -236,14 +236,14 @@ public class PatternParser {
         if (rangeStr.contains("..")) {
           final String[] rangeParts = rangeStr.split("\\.\\.", 2);
           if (!rangeParts[0].isEmpty()) {
-            minHops = Integer.parseInt(rangeParts[0]);
+            minHops = ParserUtils.parseHopBound(rangeParts[0]);
           }
           if (rangeParts.length > 1 && !rangeParts[1].isEmpty()) {
-            maxHops = Integer.parseInt(rangeParts[1]);
+            maxHops = ParserUtils.parseHopBound(rangeParts[1]);
           }
         } else if (!rangeStr.isEmpty()) {
           // Single number: *3 means exactly 3 hops
-          minHops = maxHops = Integer.parseInt(rangeStr);
+          minHops = maxHops = ParserUtils.parseHopBound(rangeStr);
         }
       }
       // Bare * with no range: [*] means [*1..] (min=1, max=unbounded)
