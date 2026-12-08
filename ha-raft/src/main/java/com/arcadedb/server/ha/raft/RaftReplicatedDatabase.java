@@ -5286,6 +5286,17 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
   }
 
+  /** The schema session marker stands for the whole rename, not only for the session that publishes it (issue #14585). */
+  @Override
+  public void runFileRenames(final Runnable renames) {
+    schemaSessionMarker.fileRenamesStarted();
+    try {
+      renames.run();
+    } finally {
+      schemaSessionMarker.fileRenamesEnded(schemaSessionMarkerStillOwed);
+    }
+  }
+
   /**
    * Issue #9762: a type rename moves its files before it opens the session that publishes them, so what that session would
    * refuse is refused here, before anything moves. A replica cannot publish a schema change at all; and a peer that has

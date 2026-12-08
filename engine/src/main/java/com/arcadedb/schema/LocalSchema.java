@@ -592,6 +592,13 @@ public class LocalSchema implements Schema {
   private final       Map<String, FunctionLibraryDefinition> functionLibraries             = new ConcurrentHashMap<>();
   private final       Map<Integer, Integer>                  migratedFileIds               = new ConcurrentHashMap<>();
   /**
+   * The names each component file carried before a rename, per file id (issue #14585). A node of a cluster replays the Raft log
+   * after a restart, which brings back the entry that created a file under its first name: this is what tells a renamed file
+   * from a file id another history reused. Part of the schema, so it travels with the database (snapshot resync, backup) and
+   * goes with it on a drop.
+   */
+  private final       Map<Integer, Set<String>>              formerFileNames               = new ConcurrentHashMap<>();
+  /**
    * Logical index names whose {@link IndexInternal#getUpgradeWarning()} has already been logged. The schema is
    * re-read on every DDL and on every HA SCHEMA_ENTRY apply, and one logical index is N bucket sub-indexes, so
    * without this the advice would be repeated N times per reload forever.
@@ -5683,6 +5690,21 @@ public class LocalSchema implements Schema {
           migratedTarget.put(Integer.parseInt(key), migratedJSON.getInt(key));
       }
 
+      // Staged like the map above
+      final Map<Integer, Set<String>> formerTarget =
+          isStagingPublication() && stagedMembers != null ? stagedMembers.formerFileNames : formerFileNames;
+      formerTarget.clear();
+      if (root.has(FORMER_FILE_NAMES) && !root.isNull(FORMER_FILE_NAMES)) {
+        final JSONObject formerJSON = root.getJSONObject(FORMER_FILE_NAMES);
+        for (final String key : formerJSON.keySet()) {
+          final JSONArray names = formerJSON.getJSONArray(key);
+          final Set<String> former = ConcurrentHashMap.newKeySet();
+          for (int i = 0; i < names.length(); i++)
+            former.add(names.getString(i));
+          formerTarget.put(Integer.parseInt(key), former);
+        }
+      }
+
       // The files on disk rebuild the id slots, so the ids of the highest files dropped before are free again unless the
       // schema says they were used (issue #11240)
       database.getFileManager().reserveFileIdsBelow(root.getInt(NEXT_FILE_ID, 0));
@@ -6229,6 +6251,9 @@ public class LocalSchema implements Schema {
     migratedFileIds.clear();
     migratedFileIds.putAll(stage.migratedFileIds);
 
+    formerFileNames.clear();
+    formerFileNames.putAll(stage.formerFileNames);
+
     for (final Trigger trigger : new ArrayList<>(triggers.values())) {
       // A trigger whose type is absent keeps its definition without a listener, as the restore leaves it.
       if (!existsType(trigger.getTypeName()))
@@ -6272,6 +6297,7 @@ public class LocalSchema implements Schema {
     final Map<String, FunctionLibraryDefinition> functionLibraries  = new LinkedHashMap<>();
     final Map<String, JSONObject>               extensions          = new LinkedHashMap<>();
     final Map<Integer, Integer>                 migratedFileIds     = new HashMap<>();
+    final Map<Integer, Set<String>>             formerFileNames     = new HashMap<>();
     /**
      * Whether the schema file was actually read: a load that found no file leaves the live members alone. The
      * file-migration map is staged with the members and shares this gate.
@@ -6656,6 +6682,17 @@ public class LocalSchema implements Schema {
       root.put("migratedFileIds", migratedJSON);
     }
 
+    // Sorted, so every node writes the same document. A dropped file takes its former names with it
+    final Map<Integer, Set<String>> formerToWrite = members != null ? members.formerFileNames : formerFileNames;
+    if (!formerToWrite.isEmpty()) {
+      final JSONObject formerJSON = new JSONObject();
+      for (final Map.Entry<Integer, Set<String>> entry : new TreeMap<>(formerToWrite).entrySet())
+        if (database.getFileManager().existsFile(entry.getKey()))
+          formerJSON.put(String.valueOf(entry.getKey()), new JSONArray(new TreeSet<>(entry.getValue())));
+      if (!formerJSON.isEmpty())
+        root.put(FORMER_FILE_NAMES, formerJSON);
+    }
+
     // Only past the highest file held (issue #11240): ids of dropped files are never handed out again after a reopen
     final int nextFileId = database.getFileManager().getNextFileIdPastDroppedFiles();
     if (nextFileId > -1)
@@ -6905,6 +6942,20 @@ public class LocalSchema implements Schema {
    * the highest files were dropped (issue #11240). See {@link FileManager#getNextFileIdPastDroppedFiles()}.
    */
   static final String NEXT_FILE_ID = "nextFileId";
+
+  /** Key of {@link #formerFileNames}, written only once a file of the database has been renamed. */
+  static final String FORMER_FILE_NAMES = "formerFileNames";
+
+  /** Records that the component file {@code fileId} was named {@code fileName} before a rename, see {@link #formerFileNames}. */
+  public void addFormerFileName(final int fileId, final String fileName) {
+    formerFileNames.computeIfAbsent(fileId, k -> ConcurrentHashMap.newKeySet()).add(fileName);
+  }
+
+  /** Whether the component file {@code fileId} was named {@code fileName} before a rename, see {@link #formerFileNames}. */
+  public boolean isFormerFileName(final int fileId, final String fileName) {
+    final Set<String> names = formerFileNames.get(fileId);
+    return names != null && names.contains(fileName);
+  }
 
   /** Marks the schema entry of a bucket index a REBUILD INDEX created and has not filled yet, see {@link LSMTreeIndex#isAwaitingFill()}. */
   static final String AWAITING_FILL = "awaitingFill";
