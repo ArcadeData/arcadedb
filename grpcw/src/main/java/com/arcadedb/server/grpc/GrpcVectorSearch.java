@@ -102,7 +102,8 @@ final class GrpcVectorSearch {
         expandArgs.put("edgeTypes", new JSONArray(expand.getEdgeTypesList()));
       if (!expand.getDirection().isEmpty())
         expandArgs.put("direction", expand.getDirection());
-      if (expand.getMaxDepth() > 0)
+      // 0 is the only "not set" of a proto3 int32: a negative depth is a value the caller sent, and the shared check refuses it
+      if (expand.getMaxDepth() != 0)
         expandArgs.put("maxDepth", expand.getMaxDepth());
       args.put("expand", expandArgs);
     }

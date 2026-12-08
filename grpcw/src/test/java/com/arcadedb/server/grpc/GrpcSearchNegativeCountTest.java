@@ -26,6 +26,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -80,10 +81,21 @@ class GrpcSearchNegativeCountTest {
   @Test
   void aNegativeHybridSearchCountIsRefused() {
     final HybridSearchRequest request = HybridSearchRequest.newBuilder().setVectorIndexName("Doc[embedding]")
-        .addAllQueryVector(java.util.List.of(1f, 0.2f, 0.5f)).setK(-7).build();
+        .addAllQueryVector(List.of(1f, 0.2f, 0.5f)).setK(-7).build();
 
     assertThatThrownBy(() -> GrpcVectorSearch.hybridSearch(database, request, GrpcEncodingBudget.ofDefault())).isInstanceOf(
         IllegalArgumentException.class).hasMessageContaining("'k' must be between 1 and");
+  }
+
+  @Test
+  void aNegativeExpandDepthIsRefusedAndZeroKeepsTheDefault() {
+    final GrpcEncodingBudget budget = GrpcEncodingBudget.ofDefault();
+
+    assertThatThrownBy(() -> GrpcVectorSearch.hybridSearch(database, expandRequest(-1), budget)).isInstanceOf(
+        IllegalArgumentException.class).hasMessageContaining("expand.maxDepth must be between 1 and");
+    assertThat(GrpcVectorSearch.hybridSearch(database, expandRequest(0), budget).getCount()).as("0 means the default depth of 1")
+        .isEqualTo(3);
+    assertThat(GrpcVectorSearch.hybridSearch(database, expandRequest(2), budget).getCount()).isEqualTo(3);
   }
 
   @Test
@@ -99,8 +111,13 @@ class GrpcSearchNegativeCountTest {
     assertThat(GrpcVectorSearch.fullTextSearch(database, unset, budget).getCount()).as("unset means the server default of 10").isEqualTo(10);
   }
 
+  private static HybridSearchRequest expandRequest(final int maxDepth) {
+    return HybridSearchRequest.newBuilder().setVectorIndexName("Doc[embedding]").addAllQueryVector(List.of(1f, 0.2f, 0.5f)).setK(3)
+        .setExpand(HybridExpand.newBuilder().setMaxDepth(maxDepth)).build();
+  }
+
   private static VectorSearchRequest vectorRequest(final int k) {
-    return VectorSearchRequest.newBuilder().setIndexName("Doc[embedding]").addAllQueryVector(java.util.List.of(1f, 0.2f, 0.5f)).setK(k)
+    return VectorSearchRequest.newBuilder().setIndexName("Doc[embedding]").addAllQueryVector(List.of(1f, 0.2f, 0.5f)).setK(k)
         .build();
   }
 }
