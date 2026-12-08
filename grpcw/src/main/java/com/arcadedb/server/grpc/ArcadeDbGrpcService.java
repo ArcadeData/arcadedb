@@ -697,6 +697,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // The call's read consistency, read here for the same reason, and applied on the transaction's thread, where the
     // statement reads (issue #11948)
     final GrpcReadConsistencyInterceptor.ReadConsistency readConsistency = GrpcReadConsistencyInterceptor.current();
+    // A transaction begun while the HA plugin had not wrapped the databases yet holds the plain instance until the plugin
+    // wraps it: a statement of it that needs the Raft log is refused here, before it is handed to the transaction's thread,
+    // so nothing of it runs and the transaction is left as it was (issue #14725). The flag is read before the database is
+    // looked at: once it is clear every database is wrapped, this one included, and the statement runs through the wrapper
+    GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(readConsistency, txCtx.db,
+        arcadeServer != null && arcadeServer.isAwaitingHAWrapper(), serverConfiguration());
     // The call's consent to packed array results, read from the gRPC Context the transaction's thread lacks: a statement that
     // runs there encodes its rows there (issue #11714)
     final boolean packedArrays = GrpcPackedArraysInterceptor.requested();
@@ -711,7 +717,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // engine by the tag when it refuses requests on a database being replaced from the leader's snapshot.
         ProtocolContext.set(GRPC_PROTOCOL);
         if (readConsistency != null)
-          readConsistency.applyTo(txCtx.db);
+          readConsistency.applyTo(txCtx.db, serverConfiguration());
         final RunningQuery.Binding binding = runningQuery != null ? runningQuery.bind() : null;
         final QueryAdmissionGate.Adoption adoption = admission.adopt();
         Throwable failure = null;
@@ -2353,7 +2359,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           .log(this, Level.FINE, "beginTransaction(): FAILED db=%s user=%s err=%s", reqDb, user != null ? user :
                   "<none>",
               cause.toString(), cause);
-      LogManager.instance().log(this, Level.SEVERE, "Error beginning transaction: %s", cause, cause.getMessage());
+      // At the level the failure deserves, as every other RPC logs it: a begin a starting node turns away because it asks for
+      // a consistency the plain database cannot give (issue #14725) is not a server fault worth a stack trace per retry
+      GrpcErrorMapper.logFailure(this, "Error beginning transaction", cause);
       // Pass through an already-mapped status (e.g. UNAUTHENTICATED/PERMISSION_DENIED from getDatabase)
       // instead of masking it as INTERNAL, and preserve the exception type for everything else.
       if (!responded)
@@ -6990,6 +6998,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Use the same approach as Postgres/Redis plugins
     if (arcadeServer != null) {
 
+      // Read BEFORE the database is resolved, as HTTP does: a database resolved while the flag is false is the HA wrapped one,
+      // and one resolved while it is true may be the plain instance, which a read that asks for more than EVENTUAL
+      // consistency must not be served from (issue #14725)
+      final boolean haWrapperPending = arcadeServer.isAwaitingHAWrapper();
+
       // This is how other plugins do it - get the already-open database
       Database db = arcadeServer.getDatabaseForClient(databaseName);
 
@@ -7007,8 +7020,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // The call's read consistency, on the thread that runs its statements, and the database whose applied index
         // its response carries (issue #11948). GrpcReadConsistencyInterceptor clears it when the callback ends
         final GrpcReadConsistencyInterceptor.ReadConsistency readConsistency = GrpcReadConsistencyInterceptor.current();
+        // Before anything of the call runs on it: the plain database of a server whose HA plugin has not wrapped it yet
+        // cannot answer a read that needs the Raft log, and applyTo below is a no-op on it
+        GrpcReadConsistencyInterceptor.refuseWhatNeedsTheRaftLog(readConsistency, db, haWrapperPending, serverConfiguration());
         if (readConsistency != null)
-          readConsistency.applyTo(db);
+          readConsistency.applyTo(db, serverConfiguration());
 
         return db;
       }
