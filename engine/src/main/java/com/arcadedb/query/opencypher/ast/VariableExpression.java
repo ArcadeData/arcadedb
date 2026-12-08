@@ -26,10 +26,20 @@ import com.arcadedb.query.sql.executor.Result;
  * Example: n, r, person
  */
 public class VariableExpression implements Expression {
-  private final String variableName;
+  private final String  variableName;
+  private final boolean quoted;
 
   public VariableExpression(final String variableName) {
+    this(variableName, false);
+  }
+
+  /**
+   * @param quoted true when the reference was written as one backtick-quoted identifier (the name here is the unquoted one): a
+   *               name that is really a variable, whatever characters it holds, and not text the parser made a variable out of
+   */
+  public VariableExpression(final String variableName, final boolean quoted) {
     this.variableName = variableName;
+    this.quoted = quoted;
   }
 
   @Override
@@ -49,5 +59,10 @@ public class VariableExpression implements Expression {
 
   public String getVariableName() {
     return variableName;
+  }
+
+  /** True when the reference was written as one backtick-quoted identifier. */
+  public boolean isQuoted() {
+    return quoted;
   }
 }

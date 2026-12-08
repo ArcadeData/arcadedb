@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.temporal;
 
+import com.arcadedb.exception.TypeMismatchException;
+
 /**
  * Common interface for all OpenCypher temporal value types.
  * Temporal values support property access (e.g., date.year, time.hour)
@@ -30,6 +32,35 @@ public interface CypherTemporalValue extends Comparable<CypherTemporalValue> {
    * For example, date.year, time.hour, duration.months, etc.
    */
   Object getTemporalProperty(String name);
+
+  /**
+   * Access a named property of this temporal value, refusing a name that is not one of its fields.
+   * <p>
+   * A temporal value has a fixed set of fields: Neo4j answers a type error for any other name, where
+   * {@link #getTemporalProperty(String)} answers null. The property access of a query uses this one, so
+   * {@code datetime('2020-01-01T00:00:00').name} is a type error here too (issue #13811); the callers that
+   * ask for a field that may be absent - {@code date()} built from another temporal, for one - keep using
+   * {@link #getTemporalProperty(String)}.
+   *
+   * @param name the field to read
+   *
+   * @return the value of the field
+   *
+   * @throws TypeMismatchException if the temporal value has no such field
+   */
+  default Object getTemporalPropertyOrThrow(final String name) {
+    Object value = getTemporalProperty(name);
+    if (value == null) {
+      // Neo4j reads the field name case-insensitively: date().YEAR is the year (issue #13915). Looked up only on a miss, so a
+      // name spelled as the accessors spell it costs nothing more
+      final String canonical = TemporalPropertyNames.canonical(name);
+      if (canonical != null && !canonical.equals(name))
+        value = getTemporalProperty(canonical);
+      if (value == null)
+        throw new TypeMismatchException("No such field: " + name);
+    }
+    return value;
+  }
 
   /**
    * The {@code java.time} value a Cypher date, time or datetime wraps, or {@code value} itself for anything else. The one conversion
