@@ -27,6 +27,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
@@ -202,8 +203,17 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
           releaseCandidates();
       }
 
-      /** The records holding every trigram: the postings of the first trigram, narrowed by those of each other one. */
+      /**
+       * The records holding every trigram: the postings of the first trigram, narrowed by those of each other one. Read from one
+       * set of sub-indexes, and only when the index is whole: one a concurrent CREATE, REBUILD or DROP INDEX is changing holds the
+       * postings of the buckets it has built so far, or of the sub-indexes a drop has not taken away yet, and answers short with no
+       * error otherwise (issue #14062).
+       */
       private void collectCandidates() {
+        // the snapshot first, then the readiness: a build that completes between the two is then caught by isUnchangedSince below
+        final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
+        if (!index.isReadyForQueries())
+          throw new StaleIndexException("Index '" + indexName + "' is not ready for queries: it is being built, rebuilt or dropped");
         heapLimit = OperationHeapLimit.of(context, "record addresses", "NodeTextIndexSearch");
         RidHashSet candidates = null;
         long chargedBytes = 0L;
@@ -211,7 +221,7 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
           guard.check();
           final RidHashSet narrowed = new RidHashSet();
           long narrowedBytes = 0L;
-          for (final IndexInternal bucketIndex : index.getIndexesOnBuckets()) {
+          for (final IndexInternal bucketIndex : subIndexes) {
             if (!(bucketIndex instanceof LSMTreeFullTextIndex fullText))
               continue;
             try (final IndexCursor cursor = fullText.getToken(trigram)) {
@@ -231,6 +241,11 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
                   narrowedBytes += RidHashSet.BYTES_PER_ENTRY;
                 }
               }
+            } catch (final IllegalArgumentException e) {
+              // a drop under way deletes the file of a sub-index under the read: "File with id n was not found"
+              if (TypeIndex.isStaleRead(index, e))
+                throw new StaleIndexException("Index '" + indexName + "' was dropped or rebuilt while it was read", e);
+              throw e;
             }
           }
           if (chargedBytes > 0L)
@@ -240,6 +255,10 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
           if (candidates.isEmpty())
             break;
         }
+
+        // every posting list was read, so the answer is short when the sub-indexes it came from are not the index's any more
+        if (!index.isUnchangedSince(subIndexes))
+          throw new StaleIndexException("Index '" + indexName + "' was dropped or rebuilt while it was read");
 
         final int size = candidates == null ? 0 : candidates.size();
         // the arrays are charged before the set is released: both are held while it is copied
