@@ -853,11 +853,14 @@ class CypherBoundVariableMatchRegressionTest {
 
     // Regression: #13534
     @Test
-    void subqueriesOverALiteralFindNothing() {
+    void subqueriesOverALiteralAreRefused() {
+      // a literal is no node: Neo4j refuses the statement with a type mismatch, and so does the validator since #14193 (the run-time
+      // answer for a value of a kind known only then is pinned by subqueriesAndComprehensionsOverALinkFindNothing)
       final String literal = BO_CY + "WITH c, 42 AS m ";
-      assertThat(single(literal + "RETURN EXISTS { (c)-[:knows]->(m) } AS v")).isEqualTo(false);
-      assertThat(((Number) single(literal + "RETURN COUNT { (c)-[:knows]->(m) } AS v")).longValue()).isZero();
-      assertThat(((Number) single(literal + "RETURN size([(c)-[:knows]->(m) | 1]) AS v")).longValue()).isZero();
+      for (final String use : List.of("RETURN EXISTS { (c)-[:knows]->(m) } AS v", "RETURN COUNT { (c)-[:knows]->(m) } AS v",
+          "RETURN size([(c)-[:knows]->(m) | 1]) AS v"))
+        assertThatThrownBy(() -> single(literal + use)).isInstanceOf(CommandParsingException.class)
+            .hasMessageContaining("VariableTypeConflict");
     }
 
     // Regression: #13534

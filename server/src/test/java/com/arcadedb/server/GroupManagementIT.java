@@ -359,6 +359,85 @@ class GroupManagementIT extends BaseGraphServerTest {
     });
   }
 
+  /**
+   * Issue #14077: a group whose database-level {@code access} names an access the engine does not know was stored as
+   * it was written and only failed when it was used: the permission map built from it looked the name up and
+   * dereferenced the missing answer, so every request of every member of the group answered HTTP 500 with a raw
+   * NullPointerException. The mistake is in the group, so it is refused where the group is created, with a message
+   * that names the bad value and the allowed ones.
+   */
+  @Test
+  void groupWithUnknownDatabaseAccessIsRefused() throws Exception {
+    testEachServer(serverIndex -> {
+      final JSONObject payload = new JSONObject();
+      payload.put("database", "*");
+      payload.put("name", "badaccess");
+      payload.put("access", new JSONArray().put("read"));
+
+      final HttpURLConnection connection = (HttpURLConnection) new URL(
+          "http://127.0.0.1:" + getServerHttpPort(serverIndex) + "/api/v1/server/groups").openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization", basicAuth());
+      connection.setDoOutput(true);
+      connection.setRequestProperty("Content-Type", "application/json");
+      connection.getOutputStream().write(payload.toString().getBytes());
+      connection.connect();
+
+      try {
+        assertThat(connection.getResponseCode()).isEqualTo(400);
+        final JSONObject response = new JSONObject(readError(connection));
+        assertThat(response.getString("error")).contains("read").contains("updateSchema");
+      } finally {
+        connection.disconnect();
+      }
+
+      // the group was not created
+      final HttpURLConnection getConn = (HttpURLConnection) new URL(
+          "http://127.0.0.1:" + getServerHttpPort(serverIndex) + "/api/v1/server/groups").openConnection();
+      getConn.setRequestMethod("GET");
+      getConn.setRequestProperty("Authorization", basicAuth());
+      getConn.connect();
+
+      try {
+        assertThat(getConn.getResponseCode()).isEqualTo(200);
+        final JSONObject response = new JSONObject(readResponse(getConn));
+        final JSONObject groups = response.getJSONObject("result")
+            .getJSONObject("databases").getJSONObject("*").getJSONObject("groups");
+        assertThat(groups.has("badaccess")).isFalse();
+      } finally {
+        getConn.disconnect();
+      }
+    });
+  }
+
+  /**
+   * Issue #14077, the same mistake in another shape: an {@code access} element that is not a string (a number, a JSON
+   * null, an object) is not a known access either, and is refused with the same message instead of being stored.
+   */
+  @Test
+  void groupWithNonStringDatabaseAccessIsRefused() throws Exception {
+    testEachServer(serverIndex -> {
+      for (final String access : new String[] { "[5]", "[null]", "[{\"name\":\"updateSchema\"}]", "[\"updateSchema\",true]" }) {
+        final HttpURLConnection connection = (HttpURLConnection) new URL(
+            "http://127.0.0.1:" + getServerHttpPort(serverIndex) + "/api/v1/server/groups").openConnection();
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Authorization", basicAuth());
+        connection.setDoOutput(true);
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.getOutputStream().write(("{\"database\":\"*\",\"name\":\"badshape\",\"access\":" + access + "}").getBytes());
+        connection.connect();
+
+        try {
+          assertThat(connection.getResponseCode()).as(access).isEqualTo(400);
+          assertThat(new JSONObject(readError(connection)).getString("error")).as(access).contains("Unknown database access")
+              .contains("updateSchema");
+        } finally {
+          connection.disconnect();
+        }
+      }
+    });
+  }
+
   private void postGroup(final int serverIndex, final JSONObject payload) throws Exception {
     final HttpURLConnection connection = (HttpURLConnection) new URL(
         "http://127.0.0.1:" + getServerHttpPort(serverIndex) + "/api/v1/server/groups").openConnection();

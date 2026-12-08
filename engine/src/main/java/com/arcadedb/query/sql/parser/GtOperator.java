@@ -64,9 +64,6 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
     if (right == null)
       return false;
 
-    if (!(left instanceof Comparable))
-      return false;
-
     // No Identifiable-vs-non-Identifiable short circuit here (issue #6188): a RID's own compareTo() already
     // knows how to compare against its string spelling (e.g. a bound parameter holding "#1:2" instead of a
     // real RID), and BinaryComparator.compareTo() falls through to that Comparable#compareTo(). Rejecting the

@@ -112,8 +112,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   /** Shared answer of {@link #readRequestBody} for a request that carries no body at all. */
   private static final byte[] EMPTY_REQUEST_BODY = new byte[0];
   /**
-   * Read granularity of {@link #readRequestBody}. Also the most the cap can be overshot in heap before the
-   * refusal fires, since the check runs once per read rather than once per byte.
+   * Read granularity of {@link #readRequestBody} for a body that declares no length, or one the server does not
+   * reserve up front. Also the most the cap can be overshot in heap before the refusal fires, since the check runs
+   * once per read rather than once per byte.
    */
   private static final int    REQUEST_BODY_READ_BUFFER_SIZE = 8192;
   /**
@@ -578,45 +579,92 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final long maxBodySize = httpServer.getServer().getConfiguration()
         .getValueAsLong(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE);
 
-    // Sized from the declared length where there is one, so the common case does not pay for a chain of
-    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
-    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
-    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
-    // that then sends one byte.
-    final long declaredLength = e.getRequestContentLength();
-    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
-    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
-    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
-    final long presizeCeiling = maxBodySize > 0
-        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
-        : MAX_PRESIZED_REQUEST_BODY;
-    final ByteArrayOutputStream buffered = new ByteArrayOutputStream(declaredLength > 0
-        ? (int) Math.min(declaredLength, presizeCeiling)
-        : REQUEST_BODY_READ_BUFFER_SIZE);
-    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
-    long total = 0;
     try {
-      final InputStream in = e.getInputStream();
-      int read;
-      // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
-      // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
-      // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
-      // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
-      while ((read = in.read(chunk)) != -1) {
-        total += read;
-        if (maxBodySize > 0 && total > maxBodySize)
-          throw new UncheckedIOException(new RequestTooBigException(
-              "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
-                  + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
-        buffered.write(chunk, 0, read);
-      }
+      return readBody(e.getInputStream(), e.getRequestContentLength(), maxBodySize);
     } catch (final IOException err) {
       LogManager.instance().log(this, Level.SEVERE, "Error on reading the request body: %s", err, err.getMessage());
       e.setStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
       e.getResponseSender().send("Invalid Request");
       return null;
     }
+  }
+
+  /**
+   * The read of {@link #readRequestBody}, apart from the exchange so it can be tested on a plain stream.
+   * <p>
+   * A body that declares a length the server is willing to reserve is read straight into an array of that length,
+   * and that array is the answer: one allocation per request. Before issue #14079 every body went through a scratch
+   * buffer of {@link #REQUEST_BODY_READ_BUFFER_SIZE} and a final copy, so a query of 39 bytes cost 8 KB of garbage.
+   * {@code Content-Length} stays a claim all the same: the stream is read to its end, a body that turns out shorter
+   * is handed back at its real length and one that turns out longer goes on through the buffered loop, under the cap.
+   *
+   * @param declaredLength the {@code Content-Length} of the request, or {@code -1} when it declares none
+   * @param maxBodySize    {@code arcadedb.server.httpBodyContentMaxSize}, {@code 0} or less for no cap
+   *
+   * @throws UncheckedIOException wrapping a {@link RequestTooBigException} when the body exceeds the cap
+   */
+  static byte[] readBody(final InputStream in, final long declaredLength, final long maxBodySize) throws IOException {
+    // Sized from the declared length where there is one, so the common case does not pay for a chain of
+    // doublings and array copies on a hot path - what Receiver.receiveFullBytes did. Bounded by
+    // MAX_PRESIZED_REQUEST_BODY rather than trusting the header outright: Content-Length is a claim, and
+    // allocating whatever a client asserts is a way to be made to reserve the whole cap per request by a caller
+    // that then sends one byte.
+    // Clamped by the cap as well as by MAX_PRESIZED_REQUEST_BODY: a deployment whose cap is under 1 MB would
+    // otherwise reserve up to 1 MB for a declared length it is about to refuse anyway (PR #8092 review). Never
+    // below one read buffer, so a very small cap does not turn the first write into a grow-and-copy.
+    final long presizeCeiling = maxBodySize > 0
+        ? Math.max(Math.min(maxBodySize, MAX_PRESIZED_REQUEST_BODY), REQUEST_BODY_READ_BUFFER_SIZE)
+        : MAX_PRESIZED_REQUEST_BODY;
+
+    final ByteArrayOutputStream buffered;
+    long total = 0;
+    if (declaredLength > 0 && declaredLength <= presizeCeiling && (maxBodySize <= 0 || declaredLength <= maxBodySize)) {
+      final int length = (int) declaredLength;
+      final byte[] body = new byte[length];
+      int filled = 0;
+      while (filled < length) {
+        final int read = in.read(body, filled, length - filled);
+        if (read == -1)
+          // Shorter than declared: the bytes that did arrive, as the buffered loop has always answered
+          return Arrays.copyOf(body, filled);
+        filled += read;
+      }
+      // Only -1 means end of body, so the stream is asked once more, as the buffered loop asks
+      final int beyond = in.read();
+      if (beyond == -1)
+        return body;
+
+      // Longer than declared: go on in the buffered loop, with what has been read so far. That is the declared
+      // length plus the one byte of the probe above, so the cap goes on counting from the true size of the body
+      total = length + 1L;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered = new ByteArrayOutputStream(length + REQUEST_BODY_READ_BUFFER_SIZE);
+      buffered.write(body, 0, length);
+      buffered.write(beyond);
+    } else
+      buffered = new ByteArrayOutputStream(declaredLength > 0
+          ? (int) Math.min(declaredLength, presizeCeiling)
+          : REQUEST_BODY_READ_BUFFER_SIZE);
+
+    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
+    int read;
+    // != -1, not > 0: only -1 means end of body. A zero-length read would otherwise be taken for the end and
+    // a partial body handed back as though it were whole - on a request the cap is supposed to decide about.
+    // InputStream.read(byte[]) cannot return 0 for a non-empty buffer, so this costs nothing and removes the
+    // silent-truncation hazard for any stream implementation that ever sits here (PR #8092 review).
+    while ((read = in.read(chunk)) != -1) {
+      total += read;
+      refuseBodyOverTheCap(total, maxBodySize);
+      buffered.write(chunk, 0, read);
+    }
     return buffered.toByteArray();
+  }
+
+  private static void refuseBodyOverTheCap(final long total, final long maxBodySize) {
+    if (maxBodySize > 0 && total > maxBodySize)
+      throw new UncheckedIOException(new RequestTooBigException(
+          "Request body size exceeds the maximum allowed size of " + maxBodySize + " bytes. Configure '"
+              + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey() + "' to increase the limit"));
   }
 
   @Override
@@ -822,9 +870,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         if (isForwardedQueryId(forwardedQuery))
           exchange.putAttachment(FORWARDED_QUERY_ID, forwardedQuery.strip());
 
-        final HeaderValues forwardedUserValues = exchange.getRequestHeaders().get(PeerRequest.FORWARDED_USER_HEADER);
-        if (forwardedUserValues != null && !forwardedUserValues.isEmpty()) {
-          user = resolveForwardedUser(exchange, forwardedUserValues.getFirst());
+        // The principal travels in one of two headers: as it is written when it is printable ASCII, encoded otherwise
+        // (issue #13941, see PeerRequest). Which one was used is the relaying node's choice and changes nothing here.
+        final String forwardedUserPlain = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER);
+        final String forwardedUserEncoded = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_ENCODED_HEADER);
+        if (forwardedUserPlain != null || forwardedUserEncoded != null) {
+          final String forwardedUserName;
+          try {
+            forwardedUserName = PeerRequest.forwardedUserOf(forwardedUserPlain, forwardedUserEncoded);
+          } catch (final IllegalArgumentException e) {
+            // Refused like a principal this node does not know: a name that cannot be read is never guessed at
+            exchange.setStatusCode(401);
+            sendErrorResponse(exchange, 401, "Malformed forwarded user", null, null);
+            return;
+          }
+          user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
         } else if (authorization == null || authorization.isEmpty()) {
@@ -1470,6 +1530,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           retryAfter);
     }
 
+    // 503: a write a follower had to forward found no elected leader within its wait. Nothing was executed and an election clears
+    // it. A TransactionException on purpose (not a NeedRetryException), so the retry loop of the request does not repeat the wait
+    final LeaderNotAvailableException noLeader = firstOf(e, cause, LeaderNotAvailableException.class);
+    if (noLeader != null)
+      return retryable(noLeader, RETRY_WHEN_LESS_BUSY);
+    // 503: a read that asked for a consistency level could not be confirmed against the quorum within its wait. Nothing was served.
+    // Not a NeedRetryException for the same reason: the retry loop of the request would wait for the quorum again on every attempt
+    final ReadConsistencyNotConfirmedException readNotConfirmed = firstOf(e, cause, ReadConsistencyNotConfirmedException.class);
+    if (readNotConfirmed != null)
+      return retryable(readNotConfirmed, RETRY_WHEN_LESS_BUSY);
     // 503: the conflict is transient and the same request can succeed as issued. Reached from inside the
     // auto-commit wrapper as well since #6201, which is where the engine raises most of them.
     final NeedRetryException retryable = firstOf(e, cause, NeedRetryException.class);
@@ -1713,6 +1783,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ErrorClassification buried = classifyBuriedFailure(e, cause);
     if (buried != null)
       return buried;
+
+    // A failure of the caller's own script - a JavaScript one that does not compile, or that fails while it runs
+    // (issue #14073). The script is the caller's, so it is the caller's mistake, exactly like the statement that does
+    // not parse and the function that does not exist, which the arms above answer 400. After every typed arm and the
+    // buried-failure search, so a failure the chain names keeps its own answer, and ahead of the generic
+    // CommandExecutionException arm below, which it extends and which answers 500.
+    final CommandScriptException scriptFailure = firstOf(e, cause, CommandScriptException.class);
+    if (scriptFailure != null)
+      return new ErrorClassification(400, "Cannot execute command", scriptFailure, null, ErrorLogKind.USER);
 
     // From here on nothing identified the failure as a client error, so the two generic wrappers answer for
     // whatever they carry. UNEXPECTED INTERNAL ERROR: log the FULL stack trace - passing the throwable is what
@@ -2477,7 +2556,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
-   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User}, answering 401 and returning
+   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User} or its encoded form, answering 401 and returning
    * null when this node does not know that user. Only ever called after {@link #isValidClusterToken} has
    * accepted the request's cluster token.
    */

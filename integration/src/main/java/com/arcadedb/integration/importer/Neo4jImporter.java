@@ -35,6 +35,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
+import com.arcadedb.utility.LongHashSet;
 import com.arcadedb.utility.Pair;
 
 import java.io.BufferedReader;
@@ -101,6 +102,9 @@ public class Neo4jImporter {
   private              long                           beginTimeEdgesCreation;
   private              boolean                        error                    = false;
   private final        ImporterContext                context;
+  // THE LINES ALREADY COUNTED IN context.errors: THE FILE IS READ THREE TIMES, SO A BAD LINE IS MET IN EVERY PASS, AND ONE THAT ONLY A
+  // LATER PASS FAILS ON (A NODE WITH NO id IS READ BY THE VERTEX PASS ONLY) MUST STILL BE COUNTED
+  private final        LongHashSet                    errorLines               = new LongHashSet();
   private final        Map<String, Map<String, Type>> schemaProperties         = new HashMap<>();
   // Optional fractional seconds, zone offset and bracketed zone region id, so ISO-8601 values Neo4j
   // actually emits for LocalDateTime/OffsetDateTime/ZonedDateTime properties (e.g.
@@ -190,6 +194,7 @@ public class Neo4jImporter {
 
     try {
       context.startedOn = System.currentTimeMillis();
+      errorLines.clear();
 
       // PARSE THE FILE THE 1ST TIME TO CREATE THE SCHEMA AND CACHE EDGES IN RAM
       log("- Creation of the schema: types, properties and indexes");
@@ -613,7 +618,7 @@ public class Neo4jImporter {
           final String startId = start.getString("id");
           final long fromPacked = getId(startId);
           if (fromPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), startId);
+            log("- cannot create relationship with id '%s' in line %d. Vertex id '%s' not found. Skip it.", json.getString("id", ""), lineNumber.get(), startId);
             // THE EDGE IS DROPPED: skippedEdges, THE COUNTER THE CSV ROUTE REPORTS THE SAME CASE IN (ISSUE #12047)
             context.skippedEdges.incrementAndGet();
             return null;
@@ -623,7 +628,7 @@ public class Neo4jImporter {
           final String endId = end.getString("id");
           final long toPacked = getId(endId);
           if (toPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), endId);
+            log("- cannot create relationship with id '%s' in line %d. Vertex id '%s' not found. Skip it.", json.getString("id", ""), lineNumber.get(), endId);
             context.skippedEdges.incrementAndGet();
             return null;
           }
@@ -879,11 +884,11 @@ public class Neo4jImporter {
                 callback.call(json);
               else {
                 log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-                context.errors.incrementAndGet();
+                countLineError(lineNumber);
               }
             } catch (final JSONException e) {
               log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           }
         }
@@ -911,6 +916,12 @@ public class Neo4jImporter {
     }
   }
 
+  /** Counts the bad line once, whichever pass meets it first. */
+  private void countLineError(final long lineNumber) {
+    if (errorLines.add(lineNumber))
+      context.errors.incrementAndGet();
+  }
+
   /**
    * Simplified file reader for vertex/edge passes that use GraphBatch.
    * GraphBatch handles its own transaction management, so this method just reads and dispatches.
@@ -930,11 +941,11 @@ public class Neo4jImporter {
               callback.call(json);
             else {
               log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           } catch (final JSONException e) {
             log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-            context.errors.incrementAndGet();
+            countLineError(lineNumber);
           }
         }
       }

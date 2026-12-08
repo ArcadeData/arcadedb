@@ -51,7 +51,11 @@ class CypherCreateMergeBoundVariableIssue14161Test extends TestHelper {
     assertRefused("MATCH (a:P {id: 1}) WITH * WHERE a.id = 1 CREATE (a:Q) RETURN count(*) AS c");
     assertRefused("MATCH (a:P {id: 1}) WITH * ORDER BY a.id CREATE (a:Q) RETURN count(*) AS c");
     assertRefused("MATCH (a:P {id: 1}) WITH * LIMIT 1 CREATE (a:Q) RETURN count(*) AS c");
-    assertRefused("UNWIND [1] AS x WITH * CREATE (x:Q) RETURN count(*) AS c");
+    // the variable of an UNWIND over literals is a value that is no graph element (#14193): refused as that kind conflict
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "UNWIND [1] AS x WITH * CREATE (x:Q) RETURN count(*) AS c").close()))
+        .isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("VariableTypeConflict");
+    assertRefused("UNWIND $list AS x WITH * CREATE (x:Q) RETURN count(*) AS c");
   }
 
   // Regression: #14161
