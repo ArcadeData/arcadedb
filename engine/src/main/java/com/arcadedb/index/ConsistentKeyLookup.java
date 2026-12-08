@@ -29,9 +29,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -47,6 +45,12 @@ import java.util.logging.Level;
  * record loaded between two samples of the page manager's publication sequence that are equal and even, which no commit
  * can have interleaved with; otherwise the lookup starts again, and after {@link #MAX_ATTEMPTS} attempts runs once more with the
  * publications held off ({@link #readAgainstOneCommit}). Costs two volatile reads when no commit overlaps.
+ * <p>
+ * Under REPEATABLE_READ the lookup that overlapped a commit releases the pages IT pinned and reads again: the pages the transaction
+ * pinned before the lookup are the snapshot of its earlier statements, and releasing them made a second read of one record answer the
+ * newest value, and a read-modify-write that had read the old one commit over the newer (#14558). The only page of an earlier
+ * statement a lookup releases is one that cannot hold a record an index entry names, because the record was created after the page was
+ * pinned (#13159).
  * <p>
  * A publication is waited out with {@link PageManager#awaitPublicationEnd} and kept off with
  * {@link PageManager#callWithPublicationsHeld}, never with the page-manager lock: the replicated apply of a replica publishes
@@ -113,8 +117,8 @@ public final class ConsistentKeyLookup {
   private static List<IndexCursorEntry> lookupConsistently(final DatabaseInternal database, final Index index,
       final List<Object[]> keys, final boolean forQuery, final boolean prefix) {
     final PageManager pageManager = database.getPageManager();
+    final TransactionContext tx = database.getTransactionIfExists();
     boolean unpinnedForDangling = false;
-    Set<Integer> lastBucketIds = Set.of();
     for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       // a commit or a replicated apply is publishing: wait for it to end instead of spending an attempt inside its window (#11755)
       final long before = pageManager.awaitPublicationEnd(PUBLICATION_WAIT_NANOS);
@@ -123,29 +127,61 @@ public final class ConsistentKeyLookup {
         // ends in the read against one commit below
         continue;
 
-      final Read read = readAndLoad(database, index, keys, forQuery, prefix);
-      if (read == null)
-        return null;
-      lastBucketIds = read.bucketIds;
-      final boolean overlapped = pageManager.getPublicationSequence() != before;
-      // an entry without a record, in a REPEATABLE_READ transaction, may be a page this transaction pinned before the
-      // record was created: the pins are released and the lookup read once more on the committed state
-      final boolean stalePins = !overlapped && read.dangling && !unpinnedForDangling && isRepeatableRead(database);
-      if (!overlapped && !stalePins)
-        return read.entries;
-      if (stalePins)
-        unpinnedForDangling = true;
-      unpinRepeatableRead(database, index, read.bucketIds);
+      // What a commit that overlaps the attempt can tear is the pages the attempt pinned: the pages the transaction pinned before it
+      // are the snapshot of its earlier statements, and a second read of one record must keep answering what the first did (#14558)
+      final int mark = beginPinRecording(tx);
+      try {
+        final Read read = readAndLoad(database, index, keys, forQuery, prefix);
+        if (read == null)
+          return null;
+        final boolean overlapped = pageManager.getPublicationSequence() != before;
+        // an entry without a record, in a REPEATABLE_READ transaction, may be a page this transaction pinned before the
+        // record was created: that page is released and the lookup read once more on the committed state
+        final boolean stalePins = !overlapped && read.dangling != null && !unpinnedForDangling && isRepeatableRead(tx);
+        if (!overlapped && !stalePins)
+          return read.entries;
+        // the attempt is discarded either way: the pages it pinned are not the state the next one reads against, or a record read
+        // before the stale page was refreshed would be served with one that was read after it
+        if (tx != null)
+          tx.releasePinsSince(mark);
+        if (stalePins) {
+          unpinnedForDangling = true;
+          unpinStale(tx, index, read.dangling);
+        }
+      } finally {
+        endPinRecording(tx, mark);
+      }
     }
 
     LogManager.instance().log(ConsistentKeyLookup.class, Level.FINE,
         "Lookup on index '%s' overlapped a commit %d times, reading it with the publications held off", null, index.getName(),
         MAX_ATTEMPTS);
-    // the pages pinned by the attempts that overlapped a commit must not serve the last read either
-    unpinRepeatableRead(database, index, lastBucketIds);
-    final Read read = readAgainstOneCommit(database, () -> readAndLoad(database, index, keys, forQuery, prefix),
-        "Lookup on index '" + index.getName() + "'");
-    return read == null ? null : read.entries;
+    final boolean[] unpinned = { unpinnedForDangling };
+    final int mark = beginPinRecording(tx);
+    try {
+      final Read read = readAgainstOneCommit(database, () -> {
+        // the read may run twice (under the hold, then under the lock): the pages of a run that was refused must not serve the next
+        if (tx != null)
+          tx.releasePinsSince(mark);
+        Read held = readAndLoad(database, index, keys, forQuery, prefix);
+        if (held != null && held.dangling != null && !unpinned[0] && isRepeatableRead(tx)) {
+          unpinned[0] = true;
+          if (tx != null)
+            tx.releasePinsSince(mark);
+          unpinStale(tx, index, held.dangling);
+          held = readAndLoad(database, index, keys, forQuery, prefix);
+        }
+        return held;
+      }, "Lookup on index '" + index.getName() + "'");
+      return read == null ? null : read.entries;
+    } catch (final RuntimeException e) {
+      // a read refused as torn (a replicated apply kept publishing) leaves no page it pinned behind for the transaction to go on with
+      if (tx != null)
+        tx.releasePinsSince(mark);
+      throw e;
+    } finally {
+      endPinRecording(tx, mark);
+    }
   }
 
   /**
@@ -285,7 +321,8 @@ public final class ConsistentKeyLookup {
     return pageManager.getPublicationSequence() == sequence;
   }
 
-  private record Read(List<IndexCursorEntry> entries, Set<Integer> bucketIds, boolean dangling) {
+  /** @param dangling the RIDs of the entries whose record could not be loaded, or null when every record was */
+  private record Read(List<IndexCursorEntry> entries, List<RID> dangling) {
   }
 
   private static Read readAndLoad(final DatabaseInternal database, final Index index, final List<Object[]> keys,
@@ -311,41 +348,51 @@ public final class ConsistentKeyLookup {
     }
 
     final List<IndexCursorEntry> entries = new ArrayList<>(rids.size());
-    final Set<Integer> bucketIds = new HashSet<>();
-    boolean dangling = false;
+    List<RID> dangling = null;
     for (int i = 0; i < rids.size(); i++) {
       final RID rid = rids.get(i);
-      bucketIds.add(rid.getBucketId());
       try {
         entries.add(new IndexCursorEntry(entryKeys.get(i), database.lookupByRID(rid, true), 1));
       } catch (final RecordNotFoundException e) {
         // in a state no commit overlapped, an entry without a record is dangling and dropped, as the scan of an index does
-        dangling = true;
+        if (dangling == null)
+          dangling = new ArrayList<>(2);
+        dangling.add(rid);
       }
     }
-    return new Read(entries, bucketIds, dangling);
+    return new Read(entries, dangling);
   }
 
   /**
-   * Whether the running transaction reads at REPEATABLE_READ: the level it began with, not the database's default (#13159), since
+   * Whether the transaction reads at REPEATABLE_READ: the level it began with, not the database's default (#13159), since
    * {@code begin(REPEATABLE_READ)} on a READ_COMMITTED default database pins pages all the same.
    */
-  private static boolean isRepeatableRead(final DatabaseInternal database) {
-    final TransactionContext tx = database.getTransactionIfExists();
+  private static boolean isRepeatableRead(final TransactionContext tx) {
     return tx != null && tx.isRepeatableRead();
   }
 
+  private static int beginPinRecording(final TransactionContext tx) {
+    return tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+  }
+
+  private static void endPinRecording(final TransactionContext tx, final int mark) {
+    if (tx != null)
+      tx.endPinRecording(mark);
+  }
+
   /**
-   * Under REPEATABLE_READ the pages this transaction pinned while a commit overlapped the lookup may be the very two states
-   * that disagree: they are released, so the lookup is repeated on the committed state. Only called once an overlap was
-   * detected, so a lookup that no commit touched keeps its snapshot.
+   * Under REPEATABLE_READ an entry whose record is not there may be a page this transaction pinned before the record was created
+   * (#13159), or an index page pinned before the record was deleted and created again (#9397). The page that lacked each record is
+   * released, and so are the pages of the index, so the lookup is repeated on the committed state. The pages of the bucket the
+   * records of the other entries are on, and every other page the transaction pinned, stay: what an earlier statement read there is
+   * the snapshot a later read must repeat (#14558).
    */
-  private static void unpinRepeatableRead(final DatabaseInternal database, final Index index, final Set<Integer> bucketIds) {
-    if (!isRepeatableRead(database))
+  private static void unpinStale(final TransactionContext tx, final Index index, final List<RID> dangling) {
+    if (tx == null)
       return;
-    final List<Integer> files = new ArrayList<>(bucketIds);
+    for (final RID rid : dangling)
+      tx.unpinPageOf(rid.getBucketId(), rid.getPosition());
     if (index instanceof IndexInternal internal)
-      files.addAll(internal.getFileIds());
-    database.getTransaction().unpinFiles(files);
+      tx.unpinIndexFiles(internal.getFileIds());
   }
 }
