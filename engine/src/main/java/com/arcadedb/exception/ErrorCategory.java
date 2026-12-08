@@ -185,6 +185,10 @@ public enum ErrorCategory {
       new Rule(SecurityException.class, SECURITY),
       new Rule(CommandParsingException.class, PARSING),
       new Rule(FullTextQueryParseException.class, PARSING),
+      // a failure of the caller's own script (a JavaScript one, say): the caller's mistake, not a server fault, and a
+      // CommandExecutionException, which no rule classifies (issue #14073). The engine raises it only for what the guest
+      // itself raised: a failure of what the script called (a duplicated key, a conflict, a refusal) is never under it.
+      new Rule(CommandScriptException.class, VALIDATION),
       // a CommandExecutionException, which no rule classifies, so a misspelled SQL function was a server fault (issue #11314)
       new Rule(UnknownFunctionException.class, PARSING),
       new Rule(ValidationException.class, VALIDATION),

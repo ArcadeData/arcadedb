@@ -1772,6 +1772,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (buried != null)
       return buried;
 
+    // A failure of the caller's own script - a JavaScript one that does not compile, or that fails while it runs
+    // (issue #14073). The script is the caller's, so it is the caller's mistake, exactly like the statement that does
+    // not parse and the function that does not exist, which the arms above answer 400. After every typed arm and the
+    // buried-failure search, so a failure the chain names keeps its own answer, and ahead of the generic
+    // CommandExecutionException arm below, which it extends and which answers 500.
+    final CommandScriptException scriptFailure = firstOf(e, cause, CommandScriptException.class);
+    if (scriptFailure != null)
+      return new ErrorClassification(400, "Cannot execute command", scriptFailure, null, ErrorLogKind.USER);
+
     // From here on nothing identified the failure as a client error, so the two generic wrappers answer for
     // whatever they carry. UNEXPECTED INTERNAL ERROR: log the FULL stack trace - passing the throwable is what
     // makes the logger emit one, and without it a BufferUnderflowException from a truncated record read was not
