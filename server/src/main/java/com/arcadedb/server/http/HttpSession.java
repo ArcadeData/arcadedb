@@ -199,14 +199,23 @@ public class HttpSession implements QuerySession {
    * the database while this rollback is still running on it. The session goes in a {@code finally}, so one whose rollback
    * fails is not left registered either.
    *
-   * @return {@link IdleCancelOutcome#BUSY} if a command is currently in-flight and the sweep must retry
-   * later, {@link IdleCancelOutcome#ENDED} if another request (commit, rollback, close, terminate) already unregistered the
-   * session and ends it itself, {@link IdleCancelOutcome#ROLLED_BACK} if idle and an active transaction was rolled back, or
-   * {@link IdleCancelOutcome#ALREADY_IDLE} if idle but there was no active transaction to roll back, or
-   * {@link IdleCancelOutcome#NOT_EXPIRED} if a request refreshed the session after the caller saw it idle, so it was left alone
+   * @return what was done with the session:
+   * <ul>
+   * <li>{@link IdleCancelOutcome#BUSY}: a command is in flight on it, on another thread or on the calling one, and it was left
+   * alone. The sweep looks again on its next tick</li>
+   * <li>{@link IdleCancelOutcome#ENDED}: another request (commit, rollback, close, terminate) already unregistered it and ends
+   * it itself</li>
+   * <li>{@link IdleCancelOutcome#NOT_EXPIRED}: a request refreshed it after the caller saw it idle, and it was left alone</li>
+   * <li>{@link IdleCancelOutcome#ROLLED_BACK}: it was idle and its active transaction was rolled back</li>
+   * <li>{@link IdleCancelOutcome#ALREADY_IDLE}: it was idle and had no active transaction to roll back</li>
+   * </ul>
    */
   IdleCancelOutcome cancelIfIdle() {
-    if (!lock.tryLock())
+    // The lock is reentrant: the worker that runs a command on the session would take it again below and roll back the very
+    // transaction it is working in. That happens when the worker looks its own session up (HttpSessionManager.getSessionById)
+    // after the command outlasted the timeout - a /commit that took that long and then unregisters the session, a load that
+    // waited for the admission gate inside this lock. A command in flight is BUSY, whichever thread asks (issue #13943)
+    if (lock.isHeldByCurrentThread() || !lock.tryLock())
       return IdleCancelOutcome.BUSY;
 
     try {

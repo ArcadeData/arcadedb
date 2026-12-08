@@ -162,4 +162,32 @@ class HttpSessionLazyExpiryTest {
     assertThat(sessionManager.getActiveSessions()).isEqualTo(1);
     assertThat(sessionManager.getSessionById(owner, session.id)).isSameAs(session);
   }
+
+  /**
+   * The session lock is reentrant, so the worker that runs a command on the session takes it again without waiting. A lookup that
+   * worker makes once its command has outlasted the timeout (a commit that took longer than the timeout and then unregisters its
+   * session, a load that waited for the admission gate inside the session lock) is not a lookup of an idle session: ending it
+   * there would roll back the transaction the worker is in the middle of.
+   */
+  @Test
+  void aLookupByTheWorkerRunningACommandOnTheSessionDoesNotEndIt() throws Exception {
+    final ServerSecurityUser owner = user("owner");
+    final TransactionContext[] tx = new TransactionContext[1];
+    final HttpSession session = newSession(owner, tx);
+
+    final HttpSession[] resolved = new HttpSession[1];
+    final boolean[] activeAfterLookup = new boolean[1];
+    session.execute(owner, () -> {
+      // the command has been running for longer than the timeout
+      idleFor(session, TIMEOUT_MS + 1_000);
+      resolved[0] = sessionManager.getSessionById(owner, session.id);
+      activeAfterLookup[0] = tx[0].isActive();
+      return null;
+    });
+
+    assertThat(resolved[0]).as("the session its own worker looks up while it runs a command on it").isSameAs(session);
+    assertThat(activeAfterLookup[0]).as("the transaction of the command in flight").isTrue();
+    assertThat(sessionManager.getActiveSessions()).isEqualTo(1);
+    assertThat(session.cancelIfIdle()).as("the command refreshed the clock on its way out").isEqualTo(HttpSession.IdleCancelOutcome.NOT_EXPIRED);
+  }
 }

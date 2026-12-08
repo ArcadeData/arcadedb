@@ -149,8 +149,13 @@ public class HttpSessionManager {
     // A session that cancelIfIdle() finds refreshed meanwhile (NOT_EXPIRED) or busy is the caller's to use
     if (isIdleBeyondTimeout(session)) {
       final HttpSession.IdleCancelOutcome outcome = session.cancelIfIdle();
-      if (outcome != HttpSession.IdleCancelOutcome.BUSY && outcome != HttpSession.IdleCancelOutcome.NOT_EXPIRED)
+      if (outcome != HttpSession.IdleCancelOutcome.BUSY && outcome != HttpSession.IdleCancelOutcome.NOT_EXPIRED) {
+        // the line the sweep logs, so an expiry reads the same whichever of the two found it
+        if (outcome == HttpSession.IdleCancelOutcome.ROLLED_BACK)
+          LogManager.instance().log(this, Level.FINE, "Canceling session %s because of timeout (%dms)", session.id,
+              transactionTimeoutInMs);
         return null;
+      }
     }
     return session;
   }
