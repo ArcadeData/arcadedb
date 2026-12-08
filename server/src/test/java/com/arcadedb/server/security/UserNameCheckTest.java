@@ -67,7 +67,7 @@ class UserNameCheckTest {
 
   /** Storing is as open as it always was; only what a header cannot carry as written is closed to a peer request. */
   @Test
-  void aNameOutsidePrintableAsciiIsStorableButNotCarried() {
+  void aNameOutsidePrintableAsciiIsStorableButNotCarriedAsItIs() {
     for (final String name : new String[] { "Zo\u00eb", "\u30e6\u30fc\u30b6\u30fc", "\u0414\u043c\u0438\u0442\u0440\u0438\u0439", "re\u20acader" }) {
       assertThat(UserNameCheck.storedNameProblem(name)).as(name).isNull();
       assertThat(UserNameCheck.carriedNameProblem(name)).as(name).isEqualTo("contains a character outside printable ASCII");
