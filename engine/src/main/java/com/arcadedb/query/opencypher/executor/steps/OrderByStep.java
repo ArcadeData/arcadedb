@@ -130,7 +130,8 @@ public class OrderByStep extends AbstractExecutionStep {
    * BY, which the planner reads to answer the sort from an index and EXPLAIN prints as written.
    * <p>
    * A collapsing projection (DISTINCT, aggregation) had its ORDER BY rewritten at parse time already
-   * ({@link ProjectedOrderByNormalizer}), so for it this finds nothing more to do.
+   * ({@link ProjectedOrderByNormalizer}), except a key that contains an aggregate, left as written for the validator: here each
+   * of its aggregates reads the column that projects it (issue #14543).
    *
    * @param projected the items of the RETURN or WITH projection whose rows this step sorts, may be null
    *
@@ -144,6 +145,7 @@ public class OrderByStep extends AbstractExecutionStep {
     String[] columns = null;
     Expression[] expressions = null;
     ProjectedExpressionSubstituter substituter = null;
+    ProjectedExpressionSubstituter aggregateSubstituter = null;
     for (int i = 0; i < items.size(); i++) {
       final OrderByClause.OrderByItem item = items.get(i);
       final String column = ProjectedOrderByNormalizer.findProjectedOutputName(projected, item.getExpression());
@@ -155,12 +157,21 @@ public class OrderByStep extends AbstractExecutionStep {
       }
 
       final Expression ast = item.getExpressionAST();
-      // an aggregation in a key is refused by the validator before this, and a key with none is evaluated per row as written
-      if (ast == null || evaluator == null || ast.containsAggregation())
+      if (ast == null || evaluator == null)
         continue;
-      if (substituter == null)
-        substituter = ProjectedOrderByNormalizer.newPlainProjectionSubstituter(projected);
-      final Object substituted = substituter.rewrite(ast);
+      final Object substituted;
+      if (ast.containsAggregation()) {
+        // Only after an aggregating projection, the validator refuses one anywhere else: each aggregate reads the column of the
+        // item that computes it, which the validator checked there is. Evaluated after the projection, an aggregate has no
+        // group value, and ORDER BY count(*) + 0 sorted every row on the same value (issue #14543)
+        if (aggregateSubstituter == null)
+          aggregateSubstituter = ProjectedOrderByNormalizer.newAggregateKeySubstituter(projected);
+        substituted = aggregateSubstituter.rewrite(ast);
+      } else {
+        if (substituter == null)
+          substituter = ProjectedOrderByNormalizer.newPlainProjectionSubstituter(projected);
+        substituted = substituter.rewrite(ast);
+      }
       if (substituted != ast && substituted instanceof Expression expression) {
         if (expressions == null)
           expressions = new Expression[items.size()];
