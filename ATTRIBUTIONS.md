@@ -307,7 +307,7 @@ https://fontawesome.com/license/free. Both are shipped unmodified.
 |----------|-------------|---------|---------|----------|
 | org.neo4j.driver | neo4j-java-driver (Bolt client of the wire-protocol workloads) | `${neo4j-driver.version}` (root `pom.xml`) | Apache 2.0 | https://github.com/neo4j/neo4j-java-driver |
 | org.postgresql | postgresql (PostgreSQL JDBC driver of the wire-protocol workloads) | 42.7.14 | BSD 2-Clause | https://jdbc.postgresql.org/ |
-| org.neo4j.bolt, io.projectreactor, org.reactivestreams, io.netty, org.checkerframework | neo4j-bolt-connection* , reactor-core (Apache 2.0), reactive-streams (MIT-0), netty 4.2 incl. netty-tcnative-classes (Apache 2.0), checker-qual (MIT): transitive jars of neo4j-java-driver, shaded into the bench jar | versions follow neo4j-java-driver | Apache 2.0, MIT-0, MIT | https://github.com/neo4j/neo4j-java-driver |
+| org.neo4j.bolt, io.projectreactor, org.reactivestreams, io.netty, org.checkerframework | neo4j-bolt-connection* , reactor-core (Apache 2.0), reactive-streams (MIT-0), netty 4.2 (Apache 2.0), checker-qual (MIT): transitive jars of neo4j-java-driver, shaded into the bench jar. netty-tcnative-classes is excluded (its advisories have no safe version and the bench does not use OpenSSL) | netty 4.2.21.Final and reactor-core 3.9.0 are pinned in `bench/pom.xml` for CVE-2026-89044, CVE-2026-47857 and CVE-2026-47863; the rest follows neo4j-java-driver | Apache 2.0, MIT-0, MIT | https://github.com/neo4j/neo4j-java-driver |
 
 ### Transitive Dependencies Found by the #5651 License Audit
 

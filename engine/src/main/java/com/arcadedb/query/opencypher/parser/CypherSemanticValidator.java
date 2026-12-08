@@ -178,7 +178,8 @@ public class CypherSemanticValidator {
     }
 
     // Check that all queries have the same return columns: the columns each one answers, with a star expanded to the variables
-    // in scope at its RETURN (issue #11775), not the texts of its items, which read RETURN * as a column named "*"
+    // in scope at its RETURN (issue #11775), not the texts of its items, which read RETURN * as a column named "*". The branches
+    // are matched by column name, in any order, as Neo4j does: the first branch names the columns of the result
     List<String> firstColumns = null;
     for (final CypherStatement query : unionStmt.getQueries()) {
       final ReturnClause returnClause = query.getReturnClause();
@@ -190,10 +191,15 @@ public class CypherSemanticValidator {
         continue;
       if (firstColumns == null)
         firstColumns = columns;
-      else if (!firstColumns.equals(columns))
+      else if (!sameColumnNames(firstColumns, columns))
         throw new CommandParsingException(
             "DifferentColumnsInUnion: All sub queries in a UNION must have the same return column names");
     }
+  }
+
+  /** Whether two branches of a UNION answer the same column names, in whatever order they write them. */
+  private static boolean sameColumnNames(final List<String> first, final List<String> other) {
+    return first.size() == other.size() && new HashSet<>(first).equals(new HashSet<>(other));
   }
 
   // ========================
@@ -731,9 +737,14 @@ public class CypherSemanticValidator {
 
   /**
    * Checks if a variable name looks like a real Cypher variable identifier.
-   * Filters out synthetic names created by the AST builder from raw expression text.
-   * The AST builder sometimes creates VariableExpression with raw text like
-   * "xINeqWHEREx" (from "x IN eq WHERE x") or "[1,2]" or "n:Foo".
+   * Filters out synthetic names created by the AST builder from raw expression text, like "[1,2]" or "n:Foo".
+   * <p>
+   * A name of letters, digits and underscores is a name, whatever it spells: {@code fooINbar} or {@code xANDy} is an identifier a
+   * query may bind, and one it does not is an undefined variable (issue #14160). This used to skip every name with a keyword in
+   * capitals between two lower-case letters as well, taking it for the concatenated tokens of an expression ("xINeqWHEREx" from
+   * "x IN eq WHERE x"), which hid every undefined variable named like that behind a null. The builder no longer produces such a
+   * name: the openCypher unit tests, the TCK and a matrix of keyword-shaped expressions in every clause all pass with the check on
+   * every name.
    */
   static boolean isValidVariableName(final String name) {
     if (name == null || name.isEmpty() || "*".equals(name))
@@ -751,39 +762,6 @@ public class CypherSemanticValidator {
         return false;
     }
 
-    // Reject names that contain embedded Cypher keywords at word boundaries
-    // These are artifacts of the AST builder concatenating expression tokens
-    // e.g., "xINeqWHEREx" from "x IN eq WHERE x", "bINc" from "b IN c"
-    // We detect this by looking for uppercase keyword sequences preceded/followed by lowercase
-    if (name.length() > 2 && hasBoundaryKeyword(name))
-      return false;
-
     return true;
-  }
-
-  /**
-   * Detects Cypher keywords embedded at word boundaries within a name.
-   * Returns true if the name appears to be concatenated tokens.
-   * Example: "xINeqWHEREx" → true (contains "IN" and "WHERE" at word boundaries)
-   * Example: "minValue" → false ("IN" is not at a word boundary — preceded by 'm')
-   */
-  private static boolean hasBoundaryKeyword(final String name) {
-    // Check for specific keyword patterns where the keyword is preceded by a lowercase letter
-    // and followed by a lowercase letter or another uppercase sequence
-    final String[] keywords = {"IN", "WHERE", "AND", "OR", "XOR", "NOT", "AS", "IS"};
-    for (final String kw : keywords) {
-      int idx = 0;
-      while ((idx = name.indexOf(kw, idx)) >= 0) {
-        // Check boundary: the char before must be lowercase (word boundary)
-        final boolean leftBoundary = idx > 0 && Character.isLowerCase(name.charAt(idx - 1));
-        // Check boundary: the char after must exist and be lowercase (word boundary)
-        final int afterIdx = idx + kw.length();
-        final boolean rightBoundary = afterIdx < name.length() && Character.isLowerCase(name.charAt(afterIdx));
-        if (leftBoundary && rightBoundary)
-          return true;
-        idx += kw.length();
-      }
-    }
-    return false;
   }
 }

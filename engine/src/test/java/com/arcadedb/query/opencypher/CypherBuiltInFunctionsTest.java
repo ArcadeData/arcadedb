@@ -23,11 +23,14 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.Function;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
+import com.arcadedb.function.coll.ApocCollSum;
+import com.arcadedb.function.coll.CollSum;
 import com.arcadedb.function.procedure.Procedure;
 import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.function.vector.VectorCreateFunction;
@@ -122,7 +125,9 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     // Verify same function is returned with or without prefix
     assertThat(CypherFunctionRegistry.get("apoc.text.indexOf")).isSameAs(CypherFunctionRegistry.get("text.indexOf"));
     assertThat(CypherFunctionRegistry.get("apoc.map.merge")).isSameAs(CypherFunctionRegistry.get("map.merge"));
-    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isSameAs(CypherFunctionRegistry.get("coll.sum"));
+    // issue #13797: apoc.coll.sum is a function of its own (the sum of an empty list is null, as APOC answers it)
+    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isExactlyInstanceOf(ApocCollSum.class);
+    assertThat(CypherFunctionRegistry.get("coll.sum")).isExactlyInstanceOf(CollSum.class);
     assertThat(CypherFunctionRegistry.get("apoc.math.round")).isSameAs(CypherFunctionRegistry.get("math.round"));
     assertThat(CypherFunctionRegistry.get("apoc.convert.toString")).isSameAs(CypherFunctionRegistry.get("convert.toString"));
     assertThat(CypherFunctionRegistry.get("apoc.number.format")).isSameAs(CypherFunctionRegistry.get("number.format"));
@@ -1005,7 +1010,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggNthOfNonNumericIndexIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.nth");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of("a", "b", "c"), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.nth()")
         .hasMessageContaining("LIST");
   }
@@ -1014,11 +1019,11 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void aggSliceOfNonNumericBoundIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = CypherFunctionRegistry.get("agg.slice");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), "not-a-number", 2 }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1, 2, 3), 0, "not-a-number" }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("agg.slice()")
         .hasMessageContaining("STRING");
   }
@@ -1027,7 +1032,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileContOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileContFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileCont()")
         .hasMessageContaining("LIST");
   }
@@ -1036,7 +1041,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void percentileDiscOfNonNumericPercentileIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new PercentileDiscFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { 3.0, List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("percentileDisc()")
         .hasMessageContaining("LIST");
   }
@@ -1045,7 +1050,7 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   void vectorCreateOfNonNumericDimensionIsAClientTypeErrorNotAClassCastException() {
     final StatelessFunction fn = new VectorCreateFunction();
     assertThatThrownBy(() -> fn.execute(new Object[] { List.of(1.0, 2.0), List.of() }, null))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("vector_create()")
         .hasMessageContaining("LIST");
   }
@@ -1500,7 +1505,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.cosine");
     final double sim = (Double) fn.execute(new Object[] { List.of(1.0, 0.0), List.of(0.0, 1.0) }, null);
-    assertThat(sim).isCloseTo(0.0, within(0.001));
+    // (1 + cos) / 2, as Neo4j answers (issue #14116)
+    assertThat(sim).isCloseTo(0.5, within(0.001));
   }
 
   @Test
@@ -1517,8 +1523,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.euclidean");
     final double sim = (Double) fn.execute(new Object[] { List.of(0.0, 0.0), List.of(3.0, 4.0) }, null);
-    // Distance = 5.0, similarity = 1/(1+5) = 1/6 ≈ 0.1667
-    assertThat(sim).isCloseTo(1.0 / 6.0, within(0.001));
+    // Distance = 5.0, Neo4j similarity = 1/(1+d^2) = 1/26 (#13450)
+    assertThat(sim).isCloseTo(1.0 / 26.0, within(1e-9));
   }
 
   // ===================== POINT.WITHINBBOX FUNCTION TESTS =====================

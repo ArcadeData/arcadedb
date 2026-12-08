@@ -19,7 +19,11 @@
 package com.arcadedb.query.opencypher.procedures.control;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -30,6 +34,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -154,7 +159,8 @@ public class DoWhen implements CypherProcedure {
 
   /**
    * Whether a branch argument could run something that writes. Only two answers are "yes": a query string that
-   * parses into a non-read-only statement, and an argument the parser could not resolve to a literal at all.
+   * parses into a statement that is not a plain read (a write, or an administration statement), and an argument the parser could
+   * not resolve to a literal at all.
    * A blank branch runs nothing ({@link #execute} returns an empty stream for it) and a non-string literal is
    * rejected by {@code extractString} before any branch runs.
    * <p>
@@ -173,11 +179,78 @@ public class DoWhen implements CypherProcedure {
       return false;
     if (query.isBlank())
       return false;
-    try {
-      return !new Cypher25AntlrParser().parse(query).isReadOnly();
-    } catch (final Exception e) {
-      // Unparseable as written. Not proof that nothing runs (see the EXPLAIN/PROFILE note above), so assume it writes.
+    final CypherStatement statement = parseBranch(query);
+    // Unparseable as written. Not proof that nothing runs (see the EXPLAIN/PROFILE note above), so assume it writes.
+    if (statement == null || !statement.isReadOnly())
       return true;
+    // Read-only is not the same as a read: SHOW TRANSACTIONS and TERMINATE TRANSACTIONS write no data and are administration
+    for (final OperationType type : statement.getOperationTypes())
+      if (type != OperationType.READ)
+        return true;
+    return false;
+  }
+
+  /**
+   * The kinds of operation a call of this procedure can run, as the statements of its two branches run them: the types of the
+   * statement a literal branch parses into - user management is {@link OperationType#ADMIN}, a schema statement or procedure
+   * {@link OperationType#SCHEMA}, a data statement the data writes it makes - so that an operation-type gate asks for what the
+   * branch needs and not for what the {@code CALL} spells. A branch that is not written out as a literal, or that does not parse as
+   * written, can be any statement: it is every kind of operation. A branch that is not given ({@code null}, blank) runs nothing.
+   * <p>
+   * A branch string may itself contain {@code CALL apoc.do.when(...)}: the statement it parses into declares its own types through
+   * this method, so the types of the innermost branch reach the outermost call.
+   */
+  @Override
+  public void collectWriteOperations(final List<Expression> arguments, final Set<OperationType> operations) {
+    // Rejected by validateArgs() at execution before a branch can run, so nothing of it runs
+    if (arguments.size() < getMinArgs() || arguments.size() > getMaxArgs())
+      return;
+    collectBranchOperations(arguments.get(1), operations);
+    collectBranchOperations(arguments.get(2), operations);
+  }
+
+  private static void collectBranchOperations(final Expression branch, final Set<OperationType> operations) {
+    if (!(branch instanceof LiteralExpression literal)) {
+      // A parameter, a variable or a text computed at run time: it can be any statement
+      addEveryOperation(operations);
+      return;
+    }
+    // A branch that is not a text (null: no branch, anything else is refused by extractString) or is blank runs nothing
+    if (!(literal.getValue() instanceof String query) || query.isBlank())
+      return;
+    final CypherStatement statement = parseBranch(query);
+    if (statement == null) {
+      addEveryOperation(operations);
+      return;
+    }
+    boolean declared = false;
+    for (final OperationType type : statement.getOperationTypes())
+      if (type != OperationType.READ) {
+        operations.add(type);
+        declared = true;
+      }
+    // A branch that does not read declares at least one kind of write, as the body of a subquery does
+    if (!declared && !statement.isReadOnly()) {
+      operations.add(OperationType.CREATE);
+      operations.add(OperationType.UPDATE);
+      operations.add(OperationType.DELETE);
+    }
+  }
+
+  private static void addEveryOperation(final Set<OperationType> operations) {
+    operations.add(OperationType.CREATE);
+    operations.add(OperationType.UPDATE);
+    operations.add(OperationType.DELETE);
+    operations.add(OperationType.SCHEMA);
+    operations.add(OperationType.ADMIN);
+  }
+
+  /** The statement a branch text parses into, or {@code null} when it does not parse as written. */
+  private static CypherStatement parseBranch(final String query) {
+    try {
+      return new Cypher25AntlrParser().parse(query);
+    } catch (final Exception e) {
+      return null;
     }
   }
 
