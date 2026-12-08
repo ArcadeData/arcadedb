@@ -3174,7 +3174,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return;
       }
 
-      final InsertOptions opts = defaults(req.getOptions());
+      final InsertOptions opts = defaults(withDatabase(req.getOptions(), req.getDatabase()));
 
       if (txCtx != null) {
         // External transaction — run on the transaction's dedicated thread
@@ -3317,13 +3317,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // Options may be provided on the first chunk; otherwise use server defaults
             InsertOptions sent = c.hasOptions() ? c.getOptions() : InsertOptions.getDefaultInstance();
 
-            InsertOptions effective = defaults(sent); // your existing default-merging helper
-
             // Issue #6597: InsertChunk.database is documented as REQUIRED on the first chunk,
             // mirroring graphBatchLoad's chunk.getDatabase(). Honour it here, keeping
-            // InsertOptions.database as a fallback for callers that set it there instead.
-            if (!c.getDatabase().isEmpty())
-              effective = effective.toBuilder().setDatabase(c.getDatabase()).build();
+            // InsertOptions.database as a fallback for callers that set it there instead: the one rule
+            // bulkInsert and insertBidirectional follow too (issue #14284).
+            final InsertOptions effective = defaults(withDatabase(sent, c.getDatabase()));
 
             // Issue #6607: honour TransactionContext on the first chunk
             final boolean hasTx = c.hasTransaction();
@@ -5292,7 +5290,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 }
 
                 final Start startMsg = reqMsg.getStart();
-                final InsertOptions opts = defaults(startMsg.getOptions());
+                final InsertOptions sent = startMsg.getOptions();
+                final InsertOptions opts = defaults(withDatabase(sent, startMsg.getDatabase()));
 
                 // Issue #6795: honour Start.transaction, mirroring insertStream/bulkInsert. Before this,
                 // insertBidirectional always began its OWN transaction (getStart().getTransaction() was never
@@ -5303,8 +5302,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 try {
                   txCtx = resolveAuthorizedTransaction(incomingTxId, startMsg.getCredentials(), startMsg.getDatabase(),
                       startMsg.getTransaction().getDatabase());
+                  // The options as the client sent them: "opts" already carries the database of START over theirs, and a
+                  // transaction refuses every database the request names that is not its own (issue #13241)
                   if (txCtx != null)
-                    requireTransactionDatabase(txCtx, opts.getDatabase());
+                    requireTransactionDatabase(txCtx, sent.getDatabase());
                 } catch (final StatusRuntimeException sre) {
                   out.onError(sre);
                   streamExecutor.shutdown();
@@ -6493,6 +6494,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               summarizeJava(o));
 
     return dbgEnc(debug, o, budget.chargeScalar(GrpcTypeConverter.toGrpcString(o)));
+  }
+
+  /**
+   * The options with the database of the message that carries them: {@code BulkInsertRequest.database} and {@code Start.database}
+   * are documented as the database of the call, as {@code InsertChunk.database} is for InsertStream (issue #6597), which wins over
+   * the one in the options. Both were ignored, so a call that named its database there and not in the options was refused with
+   * "Invalid database name: name is required".
+   */
+  private static InsertOptions withDatabase(final InsertOptions options, final String database) {
+    return database.isEmpty() ? options : options.toBuilder().setDatabase(database).build();
   }
 
   /** The link a record is sent as, refused when it would sit deeper in the message than a client reads (issue #14141). */
