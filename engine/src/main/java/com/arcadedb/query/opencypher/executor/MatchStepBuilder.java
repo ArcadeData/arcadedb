@@ -596,9 +596,16 @@ final class MatchStepBuilder {
             for (final String groupVariable : quantified.getGroupVariables())
               if (!boundVariables.contains(groupVariable))
                 matchVariables.add(groupVariable);
+            // the edges of an anonymous inner relationship go on the row when another hop could walk them again (issue #14097)
+            final String[] anonymousRelationships = QuantifiedPathStep.anonymousRelationshipVariables(quantified,
+                hopNeedsEdgeTracking[i], this::nextAnonymousId);
+            if (anonymousRelationships != null)
+              for (final String hidden : anonymousRelationships)
+                if (hidden != null)
+                  matchVariables.add(hidden);
             nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
                 quantified, effectiveTargetNode, matchVariables,
-                clauseRelVariables, context);
+                clauseRelVariables, anonymousRelationships, context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
             // factor, while BFS's frontier queue must hold an entire level's children before it
@@ -695,6 +702,10 @@ final class MatchStepBuilder {
       final AbstractExecutionStep currentStep, final CommandContext context, final Set<String> boundVariables) {
     final Set<String> matchVariables = new HashSet<>();
     for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      // No pattern is built for this clause, so the refusal shortestPath() gives a relationship variable bound before it, a
+      // query error that no empty answer may hide, is asked here (issue #13944)
+      if (pathPattern instanceof ShortestPathPattern shortestPathPattern)
+        ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
       if (pathPattern.hasPathVariable())
         matchVariables.add(pathPattern.getPathVariable());
       for (final NodePattern node : pathPattern.getNodes())
@@ -802,9 +813,10 @@ final class MatchStepBuilder {
         || rel.getPropertiesParameterName() != null || !rel.hasTypes())
       return null;
 
-    // Only a directed hop maps unambiguously to the edge's out/in endpoints; BOTH is skipped.
+    // A directed hop maps to the edge's out/in endpoints, an undirected one to both orders of them, which the step binds one after the
+    // other (issue #13268)
     final Direction dir = rel.getDirection();
-    if (dir != Direction.OUT && dir != Direction.IN)
+    if (dir != Direction.OUT && dir != Direction.IN && dir != Direction.BOTH)
       return null;
 
     // A named relationship must still be free; an anonymous one can be pinned by its inline map alone

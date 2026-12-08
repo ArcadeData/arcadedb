@@ -390,6 +390,9 @@ public class CreateStep extends AbstractExecutionStep {
       final Vertex vertex = createVertex(nodePattern, result);
       if (nodePattern.getVariable() != null)
         result.setProperty(nodePattern.getVariable(), vertex);
+      // CREATE p = (a:A) binds p to the one-node path, as a pattern with relationships does (issue #14182)
+      if (pathPattern.hasPathVariable())
+        result.setProperty(pathPattern.getPathVariable(), new TraversalPath(vertex));
     } else {
       // Path with relationships: CREATE (a)-[r:KNOWS]->(b)
       final List<Vertex> vertices = new ArrayList<>();

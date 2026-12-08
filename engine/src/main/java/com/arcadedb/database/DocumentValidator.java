@@ -33,6 +33,7 @@ import com.arcadedb.utility.TimeBoundRegex;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -1399,13 +1400,21 @@ public class DocumentValidator {
     }
     case FLOAT -> {
       final float maxAsFloat = Float.parseFloat(max);
-      if (((Number) fieldValue).floatValue() > maxAsFloat)
+      final float value = ((Number) fieldValue).floatValue();
+      if (value > maxAsFloat)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
+      // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
+      if (Float.isNaN(value))
+        throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
     case DOUBLE -> {
       final double maxAsDouble = Double.parseDouble(max);
-      if (((Number) fieldValue).doubleValue() > maxAsDouble)
+      final double value = ((Number) fieldValue).doubleValue();
+      if (value > maxAsDouble)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
+      // as for FLOAT: NaN is within no range (#14251)
+      if (Double.isNaN(value))
+        throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
     case DECIMAL -> {
       final BigDecimal maxAsDecimal = new BigDecimal(max);
@@ -1418,9 +1427,7 @@ public class DocumentValidator {
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX_LENGTH, "contains more characters than " + max + " requested");
     }
     case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
-      final Date maxAsDate = boundAsDate(document, p, max, "max");
-      final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
-      if (fieldValueAsDate.compareTo(maxAsDate) > 0)
+      if (compareToDateBound(document, p, fieldValue, max, "max") > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX,
             "contains the date " + fieldValue + " which is after the last acceptable date (" + max + ")");
     }
@@ -1481,14 +1488,22 @@ public class DocumentValidator {
       }
       case FLOAT -> {
         final float minAsFloat = Float.parseFloat(min);
-        if (((Number) fieldValue).floatValue() < minAsFloat)
+        final float value = ((Number) fieldValue).floatValue();
+        if (value < minAsFloat)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
+        if (Float.isNaN(value))
+          yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
       }
       case DOUBLE -> {
         final double minAsDouble = Double.parseDouble(min);
-        if (((Number) fieldValue).doubleValue() < minAsDouble)
+        final double value = ((Number) fieldValue).doubleValue();
+        if (value < minAsDouble)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        // as for FLOAT: NaN is within no range (#14251)
+        if (Double.isNaN(value))
+          yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
       }
       case DECIMAL -> {
@@ -1504,9 +1519,7 @@ public class DocumentValidator {
         yield new ValidationResult(false, null);
       }
       case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
-        final Date minAsDate = boundAsDate(document, p, min, "min");
-        final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
-        if (fieldValueAsDate.compareTo(minAsDate) < 0)
+        if (compareToDateBound(document, p, fieldValue, min, "min") < 0)
           yield new ValidationResult(true,
               "contains the date " + fieldValue + " which precedes the first acceptable date (" + min + ")");
         yield new ValidationResult(false, null);
@@ -1723,9 +1736,10 @@ public class DocumentValidator {
    * into {@code LocalDateTime} instead does NOT agree: that conversion is a wall clock for one side and a UTC
    * rendering for the other, and the comparison comes out skewed by the offset.
    * <p>
-   * The cost is that a bound is compared at millisecond precision even on a {@code DATETIME_MICROS} property.
-   * Tightening that means settling which frame a date bound is written in, which is a question of its own and not
-   * one this fix answers.
+   * A {@code Date} holds milliseconds only, so on a {@code DATETIME_MICROS} or {@code DATETIME_NANOS} property the
+   * digits below the millisecond are compared apart, by {@link #compareToDateBound} (issue #14249), and only when the
+   * milliseconds tie. That does not bring the frame skew above back: a zone offset is a whole number of seconds, so
+   * the part of an instant below the millisecond is the same in every frame either side may be read in.
    */
   private static Date boundAsDate(final Document document, final Property p, final Object value, final String side) {
     try {
@@ -1735,6 +1749,35 @@ public class DocumentValidator {
       throwValidationException(document.getType(), p, "value".equals(side) ? ValidationException.Kind.TYPE : null,
           "has a " + side + " that is not a readable date: " + value);
       return null; // unreachable: throwValidationException always throws
+    }
+  }
+
+  /**
+   * Orders a date value against the MIN or MAX bound of its property: by milliseconds, which is what a {@link Date} holds, and, for
+   * a type that stores finer digits (DATETIME_MICROS, DATETIME_NANOS), by those digits when both fall in the same millisecond.
+   * Comparing {@link Date}s alone let any value within a millisecond of its bound through on either side of it.
+   */
+  private static int compareToDateBound(final Document document, final Property p, final Object fieldValue, final String bound,
+      final String side) {
+    final int byMillis = boundAsDate(document, p, fieldValue, "value").compareTo(boundAsDate(document, p, bound, side));
+    final Type type = p.getType();
+    if (byMillis != 0 || (type != Type.DATETIME_MICROS && type != Type.DATETIME_NANOS))
+      return byMillis;
+    return Integer.compare(nanosBelowTheMillisecond(document, fieldValue), nanosBelowTheMillisecond(document, bound));
+  }
+
+  /**
+   * The nanoseconds of a date value below its millisecond, 0 for a form that carries none. Only asked on a millisecond tie of
+   * a DATETIME_MICROS/DATETIME_NANOS property, so the conversion it allocates stays off the common validation path.
+   */
+  private static int nanosBelowTheMillisecond(final Document document, final Object value) {
+    try {
+      return Type.convert(document.getDatabase(), value, LocalDateTime.class) instanceof LocalDateTime time ?
+          time.getNano() % 1_000_000 :
+          0;
+    } catch (final IllegalArgumentException e) {
+      // a form with no digits below the millisecond to read (the date part alone, a number of milliseconds): the milliseconds decided
+      return 0;
     }
   }
 

@@ -38,6 +38,7 @@ import com.arcadedb.exception.ConstraintDropFailedException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.UnknownProcedureException;
@@ -139,6 +140,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
   private static final String EXPLAIN_COMMAND_HEADER       = "OpenCypher Query Plan\n=====================\n";
   private static final String EXPLAIN_COMMAND_NOT_EXECUTED = "\nThe command is described, not executed: EXPLAIN runs nothing.\n";
 
+  /** The plan keywords the engine strips before parsing; both are 7 characters long. */
+  public static final  String EXPLAIN             = "EXPLAIN";
+  public static final  String PROFILE             = "PROFILE";
+  private static final int    PLAN_KEYWORD_LENGTH = 7;
+
   /** Columns of {@code SHOW USERS} and {@code SHOW CURRENT USER}. */
   private static final List<String> USER_COLUMNS = List.of("user", "databases");
 
@@ -161,8 +167,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // it stays idempotent while still reporting the wrapped statement's operation types (issue #9313), unless planning
       // evaluates a call to a function that is not confirmed to be a built-in one (see isPlanOnly()).
       final String stripped = stripLeadingComments(query);
-      final boolean explain = stripped.regionMatches(true, 0, "EXPLAIN ", 0, 8);
-      final String actual = explain || stripped.regionMatches(true, 0, "PROFILE ", 0, 8) ?
+      final boolean explain = startsWithPlanKeyword(stripped, EXPLAIN);
+      final String actual = explain || startsWithPlanKeyword(stripped, PROFILE) ?
           wrappedByPlanKeyword(stripped) :
           stripCypherPreparser(query);
 
@@ -244,14 +250,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
     try {
       // Check for EXPLAIN or PROFILE prefix
       String actualQuery = stripLeadingComments(query);
-      final String upperQuery = actualQuery.toUpperCase(Locale.ROOT);
       boolean explain = false;
       boolean profile = false;
 
-      if (upperQuery.startsWith("EXPLAIN ")) {
+      if (startsWithPlanKeyword(actualQuery, EXPLAIN)) {
         explain = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
-      } else if (upperQuery.startsWith("PROFILE ")) {
+      } else if (startsWithPlanKeyword(actualQuery, PROFILE)) {
         profile = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
       }
@@ -424,11 +429,25 @@ public class OpenCypherQueryEngine implements QueryEngine {
   }
 
   /**
-   * The statement an {@code EXPLAIN } or a {@code PROFILE } wraps: what follows the 8 characters of the keyword, without the
+   * Whether {@code statement}, already past its leading comments and preparser prefix ({@link #stripLeadingComments}), starts with
+   * the plan keyword {@code EXPLAIN} or {@code PROFILE} given, in any case, as a whole word: followed by whitespace of any kind or
+   * by a comment, as Neo4j reads it and as its manual writes it, on a line of its own (issue #14355). Only a plain space used to be
+   * recognised. The whitespace is the lexer's, which also counts the no-break spaces and the next line character.
+   */
+  public static boolean startsWithPlanKeyword(final String statement, final String keyword) {
+    final int length = keyword.length();
+    if (statement.length() <= length || !statement.regionMatches(true, 0, keyword, 0, length))
+      return false;
+    final char next = statement.charAt(length);
+    return Character.isWhitespace(next) || Character.isSpaceChar(next) || next == '\u0085' || startsComment(statement, length);
+  }
+
+  /**
+   * The statement an {@code EXPLAIN} or a {@code PROFILE} wraps: what follows the 7 characters of the keyword, without the
    * preparser prefix Neo4j accepts there too ({@code EXPLAIN CYPHER 5 MATCH ...}).
    */
-  private static String wrappedByPlanKeyword(final String planStatement) {
-    return stripCypherPreparser(planStatement.substring(8)).trim();
+  public static String wrappedByPlanKeyword(final String planStatement) {
+    return stripCypherPreparser(planStatement.substring(PLAN_KEYWORD_LENGTH)).trim();
   }
 
   /** Whether a line or a block comment starts at {@code i}. */
@@ -530,8 +549,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (query == null)
       return null;
     String actual = stripLeadingComments(query);
-    final boolean explain = actual.regionMatches(true, 0, "EXPLAIN ", 0, 8);
-    final boolean profile = !explain && actual.regionMatches(true, 0, "PROFILE ", 0, 8);
+    final boolean explain = startsWithPlanKeyword(actual, EXPLAIN);
+    final boolean profile = !explain && startsWithPlanKeyword(actual, PROFILE);
     if (explain || profile)
       actual = wrappedByPlanKeyword(actual);
 
@@ -546,14 +565,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
     try {
       // Check for EXPLAIN or PROFILE prefix
       String actualQuery = stripLeadingComments(query);
-      final String upperQuery = actualQuery.toUpperCase(Locale.ROOT);
       boolean explain = false;
       boolean profile = false;
 
-      if (upperQuery.startsWith("EXPLAIN ")) {
+      if (startsWithPlanKeyword(actualQuery, EXPLAIN)) {
         explain = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
-      } else if (upperQuery.startsWith("PROFILE ")) {
+      } else if (startsWithPlanKeyword(actualQuery, PROFILE)) {
         profile = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
       }
@@ -1234,9 +1252,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
   private static final String NUMERIC_MEASURE = DocumentValidator.boundMeasure(Type.LONG);
 
-  private static CommandExecutionException refuseRetype(final String typeName, final Property existing, final Type newType,
+  /**
+   * The refusal of a retype the property's own declaration cannot follow: a well-formed statement refused for what the schema holds
+   * now, so an {@link ObjectInUseException} (a client error, HTTP 409) and not a plain {@link CommandExecutionException}, which every
+   * protocol answered as a server fault (issue #14109).
+   */
+  private static ObjectInUseException refuseRetype(final String typeName, final Property existing, final Type newType,
       final List<String> notCarried, final Throwable cause) {
-    return new CommandExecutionException(
+    return new ObjectInUseException(
         "Cannot change the type of property '" + typeName + "." + existing.getName() + "' from "
             + existing.getType() + " to " + newType + ": " + String.join(", ", notCarried)
             + " cannot be carried over to the new type. Change or remove them with ALTER PROPERTY first", cause);
@@ -1281,13 +1304,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     // A vector's dimension is the MIN and MAX of its declaration (an item count): bounds already there that say something else
-    // cannot hold it, and are not this statement's to replace. Checked before anything is created (#10862)
+    // cannot hold it, and are not this statement's to replace. Checked before anything is created (#10862). Refused for what the
+    // schema holds, as a retype the declaration cannot follow is (#14109)
     if (isTyped && explicitPropertyType.isVector() && schema.existsType(typeName))
       for (final String propName : propertyNames) {
         final Property existing = schema.getType(typeName).getPropertyIfExists(propName);
         if (existing != null && (existing.getMin() != null || existing.getMax() != null) && !hasDimensionBounds(existing,
             explicitPropertyType.dimension()))
-          throw new CommandExecutionException("Cannot require " + typeName + "." + propName + " IS :: " + ddl.getTypedName()
+          throw new ObjectInUseException("Cannot require " + typeName + "." + propName + " IS :: " + ddl.getTypedName()
               + ": the property already carries MIN " + existing.getMin() + " and MAX " + existing.getMax()
               + ", and a vector's dimension is enforced through them. Change or remove them with ALTER PROPERTY first");
       }

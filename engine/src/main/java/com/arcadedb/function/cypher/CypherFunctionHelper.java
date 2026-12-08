@@ -44,6 +44,7 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -1406,7 +1407,11 @@ public final class CypherFunctionHelper {
       return date;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
-    return TemporalMapFields.resolveDate(map, date, false);
+    try {
+      return TemporalMapFields.resolveDate(map, date, false);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1419,7 +1424,11 @@ public final class CypherFunctionHelper {
       return time;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
-    return TemporalMapFields.adjustTruncatedTime(time, map);
+    try {
+      return TemporalMapFields.adjustTruncatedTime(time, map);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1432,8 +1441,20 @@ public final class CypherFunctionHelper {
       return dt;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);
-    return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
-        TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    try {
+      return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
+          TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
+  }
+
+  /**
+   * A field of the adjustment map outside its range (a month of 13, a second of 61) is the caller's error, as the temporal
+   * constructors answer it, not the bare {@code DateTimeException} every wire reports as an internal error (issue #14322).
+   */
+  private static CommandSemanticException outOfRangeAdjustment(final DateTimeException e) {
+    return new CommandSemanticException("truncate() " + e.getMessage());
   }
 
 }
