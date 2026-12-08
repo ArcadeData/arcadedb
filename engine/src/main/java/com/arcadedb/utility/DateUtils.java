@@ -488,28 +488,19 @@ public class DateUtils {
     if (unitsPerSecond == 0L)
       return dateTimeToTimestamp(database, value, precisionToUse);
     try {
-      if (value == null)
-        return null;
-      // millisecond types: narrowed toward zero as convertTimestamp narrows them, widened exactly
-      if (value instanceof Date date)
-        return millisToUnit(date.getTime(), unitsPerSecond);
-      if (value instanceof Calendar calendar)
-        return millisToUnit(calendar.getTimeInMillis(), unitsPerSecond);
-      if (value instanceof LocalDateTime localDateTime)
-        return secondsToUnit(localDateTime.toEpochSecond(ZoneOffset.UTC), localDateTime.getNano(), unitsPerSecond);
-      if (value instanceof LocalDate localDate)
-        return Math.multiplyExact(Math.multiplyExact(localDate.toEpochDay(), 86_400L), unitsPerSecond);
-      if (value instanceof ZonedDateTime zonedDateTime)
-        return secondsToUnit(zonedDateTime.toEpochSecond(), zonedDateTime.getNano(), unitsPerSecond);
-      if (value instanceof OffsetDateTime offsetDateTime)
-        return secondsToUnit(offsetDateTime.toEpochSecond(), offsetDateTime.getNano(), unitsPerSecond);
-      if (value instanceof Instant instant)
-        return secondsToUnit(instant.getEpochSecond(), instant.getNano(), unitsPerSecond);
-      // already a count in the target unit, as dateTimeToTimestamp reads it
-      if (value instanceof Number number)
-        return numberToEpochUnits(number);
-      if (value instanceof String string)
-        return FileUtils.isLong(string) ? Long.parseLong(string) :
+      return switch (value) {
+        case null -> null;
+        // millisecond types: narrowed by flooring as convertTimestamp narrows them, widened exactly
+        case Date date -> millisToUnit(date.getTime(), unitsPerSecond);
+        case Calendar calendar -> millisToUnit(calendar.getTimeInMillis(), unitsPerSecond);
+        case LocalDateTime localDateTime -> secondsToUnit(localDateTime.toEpochSecond(ZoneOffset.UTC), localDateTime.getNano(), unitsPerSecond);
+        case LocalDate localDate -> Math.multiplyExact(Math.multiplyExact(localDate.toEpochDay(), 86_400L), unitsPerSecond);
+        case ZonedDateTime zonedDateTime -> secondsToUnit(zonedDateTime.toEpochSecond(), zonedDateTime.getNano(), unitsPerSecond);
+        case OffsetDateTime offsetDateTime -> secondsToUnit(offsetDateTime.toEpochSecond(), offsetDateTime.getNano(), unitsPerSecond);
+        case Instant instant -> secondsToUnit(instant.getEpochSecond(), instant.getNano(), unitsPerSecond);
+        // already a count in the target unit, as dateTimeToTimestamp reads it
+        case Number number -> numberToEpochUnits(number);
+        case String string -> FileUtils.isLong(string) ? Long.parseLong(string) :
             dateTimeToTimestampExact(database, parseDateTime(database, string), precisionToUse);
       // one level of recursion at most: the unwrapped value is a java.time type a case above answers (issue #10441)
       final Object unwrapped = unwrapCypherTemporal(value);
@@ -562,10 +553,10 @@ public class DateUtils {
     }
   }
 
-  /** Epoch millis as a count of the unit {@code unitsPerSecond} names: seconds truncated toward zero, finer units exactly. */
+  /** Epoch millis as a count of the unit {@code unitsPerSecond} names: seconds floored, finer units exactly. */
   private static long millisToUnit(final long millis, final long unitsPerSecond) {
     if (unitsPerSecond == 1L)
-      return millis / 1_000L;
+      return Math.floorDiv(millis, 1_000L);
     return Math.multiplyExact(millis, unitsPerSecond / 1_000L);
   }
 
@@ -1005,7 +996,14 @@ public class DateUtils {
   public static long convertTimestamp(final long timestamp, final ChronoUnit from, final ChronoUnit to) {
     if (from == to)
       return timestamp;
-    return toTimeUnit(to).convert(timestamp, toTimeUnit(from));
+    final TimeUnit fromUnit = toTimeUnit(from);
+    final TimeUnit toUnit = toTimeUnit(to);
+    if (toUnit.compareTo(fromUnit) < 0)
+      return toUnit.convert(timestamp, fromUnit);
+    // Narrowing FLOORS, as every other narrowing of an instant here does (LocalDateTime, Instant, ZonedDateTime, a count of
+    // epoch units): TimeUnit.convert() truncates TOWARD ZERO, which for an instant before the epoch with a fractional part is the
+    // LATER unit - 1969-12-31T23:59:59.999 in seconds would be 1970-01-01T00:00:00, one second after the instant it names
+    return Math.floorDiv(timestamp, fromUnit.convert(1, toUnit));
   }
 
   private static TimeUnit toTimeUnit(final ChronoUnit unit) {
