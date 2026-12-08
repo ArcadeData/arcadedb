@@ -20,7 +20,9 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.utility.NumberUtils;
@@ -132,15 +134,36 @@ public class ArraySelector extends SimpleNode {
       idx = integer.getValue();
     }
 
-    if (target instanceof Set set && idx instanceof Number number) {
-      setValue(set, number.intValue(), value, context);
-    } else if (target instanceof List list && idx instanceof Number number) {
-      setValue(list, number.intValue(), value, context);
-    } else if (target instanceof Map map) {
+    // A null target answered an NPE, any other target the branches below do not take was dropped in silence while the
+    // statement reported "count: 1" (#14041)
+    if (target == null)
+      throw new CommandSemanticException(
+          "Cannot set the element " + indexName(idx) + ": the property it belongs to has no value. Set it to a LIST or a MAP first");
+
+    final boolean positional = target instanceof List || target instanceof Set || target.getClass().isArray();
+    if (positional && !(idx instanceof Number))
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx) + ": the index of an element of a "
+          + target.getClass().getSimpleName() + " must be an integer, not " + (idx == null ? "a missing value" : idx.getClass().getSimpleName()));
+
+    if (target instanceof Set set)
+      setValue(set, ((Number) idx).intValue(), value, context);
+    else if (target instanceof List list)
+      setValue(list, ((Number) idx).intValue(), value, context);
+    else if (positional)
+      setArrayValue(target, ((Number) idx).intValue(), value, context);
+    else if (target instanceof Map map)
       setValue(map, idx, value, context);
-    } else if (target.getClass().isArray() && idx instanceof Number number) {
-      setArrayValue(target, number.intValue(), value, context);
-    }
+    else if (target instanceof Document || target instanceof Result)
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx)
+          + ": the value it belongs to is a document, write its property with the dotted form instead (SET e.k = ...)");
+    else
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx) + ": the value it belongs to is of type "
+          + target.getClass().getSimpleName() + ", and only a LIST or a MAP can be written into");
+  }
+
+  /** The index the selector addresses, for the messages that refuse a write that cannot land. */
+  private static String indexName(final Object idx) {
+    return idx == null ? "[]" : "[" + idx + "]";
   }
 
   public void setValue(final List target, final int idx, final Object value, final CommandContext context) {

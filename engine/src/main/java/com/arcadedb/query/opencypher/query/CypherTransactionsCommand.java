@@ -131,14 +131,15 @@ final class CypherTransactionsCommand {
       collectIds(statement, new ResultInternal(database), only);
     }
 
-    // A bare SHOW answers Neo4j's default columns; YIELD reaches every column
+    // A bare SHOW answers Neo4j's default columns, and so does a WHERE with no YIELD, which may read any column (issue #13924); a
+    // YIELD reaches every column
     final boolean hasTail = ShowCommandTail.hasTail(showText);
     final List<String> columns = hasTail ? SHOW_ALL_COLUMNS : SHOW_DEFAULT_COLUMNS;
     final List<List<Object>> rows = new ArrayList<>();
     for (final RunningQuery running : registry.getRunning())
       if (registry.isVisible(user, running) && (only == null || only.contains(running.getId())))
         rows.add(hasTail ? allColumns(running) : allColumns(running).subList(0, SHOW_DEFAULT_COLUMNS.size()));
-    return ShowCommandTail.apply(database, showText, columns, rows, parameters);
+    return ShowCommandTail.apply(database, showText, columns, rows, parameters, SHOW_DEFAULT_COLUMNS);
   }
 
   private static List<Object> allColumns(final RunningQuery running) {
