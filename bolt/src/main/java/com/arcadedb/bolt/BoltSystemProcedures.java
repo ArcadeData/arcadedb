@@ -106,13 +106,19 @@ final class BoltSystemProcedures {
   private static final List<String> DATABASE_COLUMNS = List.of("name", "type", "aliases", "access", "address", "role", "writer",
       "requestedStatus", "currentStatus", "statusMessage", "default", "home", "constituents");
 
+  /**
+   * What {@code CALL dbms.showCurrentUser()} yields, as Neo4j's procedure does: not the columns of {@code SHOW CURRENT USER}
+   * (issue #13921). The executor answers the call with these and {@code SHOW PROCEDURES} lists them, so the two cannot drift.
+   */
+  static final List<String> CURRENT_USER_PROCEDURE_COLUMNS = List.of("username", "roles", "flags");
+
   private static final List<BoltProcedure> BOLT_PROCEDURES = List.of(
       new BoltProcedure("dbms.listDatabases", "Lists the databases the current user may access.", "DBMS", DATABASE_COLUMNS),
       new BoltProcedure("dbms.licenseAgreementDetails", "Returns the license agreement the server runs under.", "DBMS",
           List.of("name", "status", "version")),
       new BoltProcedure("dbms.showDatabase", "Lists the databases the current user may access.", "DBMS", DATABASE_COLUMNS),
       new BoltProcedure("dbms.showCurrentUser", "Provides attributes for the current user.", "DBMS",
-          List.of("user", "roles", "passwordChangeRequired", "suspended", "home")));
+          CURRENT_USER_PROCEDURE_COLUMNS));
 
   private BoltSystemProcedures() {
     // Utility class - prevent instantiation
