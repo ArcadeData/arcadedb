@@ -140,14 +140,7 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
         final Map<String, String> settingsToString = new HashMap<>();
         for (final Map.Entry<Expression, Expression> entry : settings.entrySet()) {
           final Object valueResult = entry.getValue().execute((Identifiable) null, context);
-          // A JSON LITERAL (WITH mapping = {...}) EVALUATES TO A Map OR A List, AND Map.toString() IS NOT JSON ({F=[{@type=a b}]}): THE
-          // IMPORTER'S LENIENT PARSER ONLY READ IT BACK WHEN NO KEY OR VALUE HELD A SPACE, '/', ',', ':', '=', '#', ';' OR A BRACKET, SO
-          // THE EXAMPLE OF THE DOCUMENTATION ("id": "<../ManagerID>") FAILED
-          final String valueStr = valueResult instanceof Map<?, ?> map ?
-              new JSONObject(map).toString() :
-              valueResult instanceof Collection<?> collection ?
-                  new JSONArray(collection).toString() :
-                  valueResult != null ? valueResult.toString() : entry.getValue().toString();
+          final String valueStr = settingValueToString(valueResult, entry.getValue());
           settingsToString.put(settingName(entry.getKey()), valueStr);
         }
 
@@ -199,6 +192,22 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
+  }
+
+  /**
+   * The text of a setting value, as the importer reads it. A JSON literal ({@code WITH mapping = {...}}) evaluates to a
+   * {@link Map} or a {@link Collection}, whose {@code toString()} is not JSON ({@code {F=[{@type=a b}]}}): the importer's lenient
+   * parser read that back only while no key or value held a space, '/', ',', ':', '=', '#', ';' or a bracket, so the mapping of
+   * the documentation ({@code "id": "<../ManagerID>"}) was refused as malformed JSON (issue #14240). Both are written as the
+   * JSON they were; any other value keeps its {@code toString()}, and a value that evaluates to {@code null} the text of its
+   * expression.
+   */
+  static String settingValueToString(final Object value, final Expression expression) {
+    if (value instanceof Map<?, ?> map)
+      return new JSONObject(map).toString();
+    if (value instanceof Collection<?> collection)
+      return new JSONArray(collection).toString();
+    return value != null ? value.toString() : expression.toString();
   }
 
   /** The frame of the chain that says a source does not exist, or {@code null}. */
