@@ -37,9 +37,14 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -250,6 +255,83 @@ class FileUtilsTest {
   void getSizeAsNumberWithTerabytes() {
     assertThat(FileUtils.getSizeAsNumber("1TB")).isEqualTo(FileUtils.TERABYTE);
     assertThat(FileUtils.getSizeAsNumber("1tb")).isEqualTo(FileUtils.TERABYTE);
+  }
+
+  /** Issue #12991: the mantissa went through a float, which rounded every size past 16 MiB. */
+  @Test
+  void getSizeAsNumberIsExactPastTheFloatPrecision() {
+    assertThat(FileUtils.getSizeAsNumber("123456789B")).isEqualTo(123456789L);
+    assertThat(FileUtils.getSizeAsNumber("3000000001B")).isEqualTo(3000000001L);
+    assertThat(FileUtils.getSizeAsNumber("1234567890123B")).isEqualTo(1234567890123L);
+    // the same number without a suffix always was exact
+    assertThat(FileUtils.getSizeAsNumber("1234567890123")).isEqualTo(1234567890123L);
+    assertThat(FileUtils.getSizeAsNumber("16777217KB")).isEqualTo(16777217L * FileUtils.KILOBYTE);
+    assertThat(FileUtils.getSizeAsNumber("16777217MB")).isEqualTo(16777217L * FileUtils.MEGABYTE);
+    assertThat(FileUtils.getSizeAsNumber("16777217GB")).isEqualTo(16777217L * FileUtils.GIGABYTE);
+    assertThat(FileUtils.getSizeAsNumber("1048577tb")).isEqualTo(1048577L * FileUtils.TERABYTE);
+  }
+
+  @Test
+  void getSizeAsNumberKeepsTheFractionOfADecimalMantissaAndTruncatesTowardZero() {
+    // 1.1 * 2^30 = 1181116006.4, 0.1 * 2^30 = 107374182.4, 1023.9 * 2^10 = 1048473.6
+    assertThat(FileUtils.getSizeAsNumber("1.1GB")).isEqualTo(1181116006L);
+    assertThat(FileUtils.getSizeAsNumber("0.1GB")).isEqualTo(107374182L);
+    assertThat(FileUtils.getSizeAsNumber("1023.9KB")).isEqualTo(1048473L);
+    assertThat(FileUtils.getSizeAsNumber("2.5MB")).isEqualTo(2621440L);
+    assertThat(FileUtils.getSizeAsNumber("-1.5KB")).isEqualTo(-1536L);
+    assertThat(FileUtils.getSizeAsNumber("0.5B")).isZero();
+  }
+
+  /** The decimal mantissa is parsed as text, not rounded to a double first. */
+  @Test
+  void getSizeAsNumberParsesADecimalMantissaWithoutRoundingItToADouble() {
+    assertThat(FileUtils.getSizeAsNumber("9007199254740993.0B")).isEqualTo(9007199254740993L);
+    assertThat(FileUtils.getSizeAsNumber("0.99999999999999999B")).isZero();
+    assertThat(FileUtils.getSizeAsNumber("1.5e3B")).isEqualTo(1500L);
+    assertThat(FileUtils.getSizeAsNumber("1.5fB")).isEqualTo(1L);
+  }
+
+  /** A percentage is a negative number: "50%" is -50. */
+  @Test
+  void getSizeAsNumberReadsAPercentageAsANegativeNumber() {
+    assertThat(FileUtils.getSizeAsNumber("50%")).isEqualTo(-50L);
+    assertThat(FileUtils.getSizeAsNumber("12.5%")).isEqualTo(-12L);
+  }
+
+  @Test
+  void getSizeAsNumberSaturatesAtTheLongRange() {
+    assertThat(FileUtils.getSizeAsNumber("9999999999TB")).isEqualTo(Long.MAX_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("-9999999999TB")).isEqualTo(Long.MIN_VALUE);
+    // the whole mantissa is scaled with a long product: the last product that fits, and the first that does not
+    assertThat(FileUtils.getSizeAsNumber("8388607TB")).isEqualTo(8388607L * FileUtils.TERABYTE);
+    assertThat(FileUtils.getSizeAsNumber("8388608TB")).isEqualTo(Long.MAX_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("-8388608TB")).isEqualTo(Long.MIN_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("-8388609TB")).isEqualTo(Long.MIN_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("9223372036854775807B")).isEqualTo(Long.MAX_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("-9223372036854775808B")).isEqualTo(Long.MIN_VALUE);
+    // a percentage negates: the one long with no positive counterpart saturates
+    assertThat(FileUtils.getSizeAsNumber("9223372036854775807%")).isEqualTo(-Long.MAX_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("-9223372036854775808%")).isEqualTo(Long.MAX_VALUE);
+    // and so does a decimal mantissa
+    assertThat(FileUtils.getSizeAsNumber("9999999999.5TB")).isEqualTo(Long.MAX_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("-9999999999.5TB")).isEqualTo(Long.MIN_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("8388607.5TB")).isEqualTo(8388607L * FileUtils.TERABYTE + FileUtils.TERABYTE / 2);
+  }
+
+  /** A decimal mantissa with an exponent far outside the long range is answered from its magnitude, never expanded into digits. */
+  @Test
+  void getSizeAsNumberAnswersAnExtremeExponentFromItsMagnitude() {
+    assertThat(FileUtils.getSizeAsNumber("1.0E999999999B")).isEqualTo(Long.MAX_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("-1.0E999999999B")).isEqualTo(Long.MIN_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("1.0E999999999%")).isEqualTo(Long.MIN_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("1.0E-999999999TB")).isZero();
+    assertThat(FileUtils.getSizeAsNumber("-1.0E-999999999TB")).isZero();
+    assertThat(FileUtils.getSizeAsNumber("0.0E999999999B")).isZero();
+    assertThat(FileUtils.getSizeAsNumber("1.0E30B")).isEqualTo(Long.MAX_VALUE);
+    assertThat(FileUtils.getSizeAsNumber("1.0E-30TB")).isZero();
+    // inside the guard the product is still exact
+    assertThat(FileUtils.getSizeAsNumber("1.5E18B")).isEqualTo(1_500_000_000_000_000_000L);
+    assertThat(FileUtils.getSizeAsNumber("1.0E-9TB")).isEqualTo(1099L);
   }
 
   @Test
@@ -1000,6 +1082,93 @@ class FileUtilsTest {
 
     private interface ThrowingRunnable {
       void run() throws Exception;
+    }
+  }
+
+  /**
+   * Issue #12825: the database size is summed over a directory that background work (columnar segment replacement, WAL
+   * segments) changes concurrently. A file or directory that disappears between being listed and being measured must count
+   * as 0 bytes instead of failing the whole sum, while any other I/O error still fails.
+   */
+  @Nested
+  class DirectorySize {
+
+    @Test
+    void sumsRegularFilesInNestedDirectories() throws IOException {
+      Files.write(tempDir.resolve("a.bin"), new byte[10]);
+      final Path sub = Files.createDirectory(tempDir.resolve("sub"));
+      Files.write(sub.resolve("b.bin"), new byte[20]);
+      Files.createDirectory(sub.resolve("empty"));
+
+      assertThat(FileUtils.getDirectorySize(tempDir)).isEqualTo(30L);
+    }
+
+    @Test
+    void missingDirectoryMeasuresZero() throws IOException {
+      assertThat(FileUtils.getDirectorySize(tempDir.resolve("gone"))).isEqualTo(0L);
+    }
+
+    @Test
+    void fileThatVanishedBeforeBeingMeasuredCountsAsZero() throws IOException {
+      final FileUtils.DirectorySizeVisitor visitor = new FileUtils.DirectorySizeVisitor();
+      final Path gone = tempDir.resolve("seg-0000000000000040.acs");
+
+      assertThat(visitor.visitFileFailed(gone, new NoSuchFileException(gone.toString()))).isEqualTo(FileVisitResult.CONTINUE);
+      assertThat(visitor.getTotal()).isEqualTo(0L);
+    }
+
+    @Test
+    void directoryThatVanishedWhileBeingListedCountsAsZero() throws IOException {
+      final FileUtils.DirectorySizeVisitor visitor = new FileUtils.DirectorySizeVisitor();
+      final Path gone = tempDir.resolve("b1");
+
+      assertThat(visitor.postVisitDirectory(gone, new NoSuchFileException(gone.toString()))).isEqualTo(FileVisitResult.CONTINUE);
+      assertThat(visitor.postVisitDirectory(tempDir, null)).isEqualTo(FileVisitResult.CONTINUE);
+    }
+
+    @Test
+    void otherIOErrorsStillFail() {
+      final FileUtils.DirectorySizeVisitor visitor = new FileUtils.DirectorySizeVisitor();
+      final AccessDeniedException denied = new AccessDeniedException(tempDir.toString());
+      final IOException broken = new IOException("disk error");
+
+      assertThatThrownBy(() -> visitor.visitFileFailed(tempDir, denied)).isSameAs(denied);
+      assertThatThrownBy(() -> visitor.postVisitDirectory(tempDir, broken)).isSameAs(broken);
+    }
+
+    /**
+     * The first file visited deletes every other entry of the directory, which the walker has typically already listed, the
+     * way a columnar merge removes the segments it replaced. The walk completes and counts only what was still there.
+     */
+    @Test
+    void entriesRemovedDuringTheWalkAreSkipped() throws IOException {
+      final Path dir = Files.createDirectory(tempDir.resolve("db"));
+      for (int i = 0; i < 8; i++)
+        Files.write(dir.resolve("f" + i), new byte[100 + i]);
+      final Path sub = Files.createDirectory(dir.resolve("sub"));
+      Files.write(sub.resolve("inner"), new byte[1000]);
+
+      final long[] expected = { -1L };
+      final FileUtils.DirectorySizeVisitor visitor = new FileUtils.DirectorySizeVisitor() {
+        @Override
+        public FileVisitResult visitFile(final Path file, final BasicFileAttributes attrs) throws IOException {
+          if (expected[0] < 0 && file.getParent().equals(dir)) {
+            // what was counted before (the sub directory if the walker entered it first) plus this file survives
+            expected[0] = getTotal() + attrs.size();
+            try (DirectoryStream<Path> siblings = Files.newDirectoryStream(dir)) {
+              for (final Path sibling : siblings)
+                if (!sibling.equals(file))
+                  FileUtils.deleteRecursively(sibling.toFile());
+            }
+          }
+          return super.visitFile(file, attrs);
+        }
+      };
+
+      Files.walkFileTree(dir, visitor);
+
+      assertThat(expected[0]).isGreaterThanOrEqualTo(100L);
+      assertThat(visitor.getTotal()).isEqualTo(expected[0]);
     }
   }
 }

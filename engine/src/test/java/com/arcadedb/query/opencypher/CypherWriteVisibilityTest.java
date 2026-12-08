@@ -1315,11 +1315,15 @@ class CypherWriteVisibilityTest {
       assertThat(countOf("A")).isEqualTo(151L);
     }
 
-    /** The CREATE of a CALL body is not a read, its MATCH is: a write of what only the CREATE names keeps streaming. */
+    /**
+     * The CREATE of a CALL body is not a read, its MATCH is. A MERGE after it looks the label up, and with a key a row repeats it finds
+     * the nodes the rows before created, so it gets the barrier; a write of another label keeps streaming.
+     */
     @Test
     void callSubqueryBodyWritePatternIsNotARead() {
-      assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:A {id: i}) } MERGE (:A {id: i})")).doesNotContain(EAGER);
-      assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { MATCH (b:B) CREATE (:A {id: i}) } MERGE (:A {id: i})")).doesNotContain(EAGER);
+      assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:A {id: i}) } MERGE (:A {id: i})")).contains(EAGER);
+      assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { MATCH (b:B) CREATE (:A {id: i}) } MERGE (:A {id: i})")).contains(EAGER);
+      assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { CREATE (:Z {id: i}) } MERGE (:A {id: i})")).doesNotContain(EAGER);
       assertThat(explain("UNWIND range(1, 150) AS i CALL (i) { MATCH (b:A) CREATE (:B {id: i}) } MERGE (:A {id: i})")).contains(EAGER);
     }
 
@@ -1924,7 +1928,8 @@ class CypherWriteVisibilityTest {
       for (final String write : List.of("SET n.v = i", "REMOVE n.v", "MERGE (n)-[:R]->(:Leaf) ON CREATE SET n.v = i")) {
         rows("UNWIND range(1, 50) AS i MATCH (n:Node {id: i}) " + write, "i");
 
-        assertThatThrownBy(() -> rows("UNWIND range(1, 50) AS i MATCH (n:Node {id: i}) " + write + " RETURN i", "i"))
+        // the RETURN reads what the write writes, so the write holds its rows (a RETURN of i alone would not: issue #13120)
+        assertThatThrownBy(() -> rows("UNWIND range(1, 50) AS i MATCH (n:Node {id: i}) " + write + " RETURN i, n.v AS v", "i"))
             .as(write)
             .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
       }
@@ -1944,6 +1949,121 @@ class CypherWriteVisibilityTest {
             MATCH (m {id: 114}), (n0 {id: 1}), (n1 {id: 126}), (x {id: 115})
             CREATE (m)-[:rt4]->(n0), (n1)-[:rt2]->(x)-[:rt5]->(n0)""").close();
       });
+    }
+
+    private List<String> rows(final String query, final String... columns) {
+      final List<String> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet resultSet = database.command("opencypher", query)) {
+          while (resultSet.hasNext()) {
+            final Result row = resultSet.next();
+            final StringBuilder flattened = new StringBuilder();
+            for (final String column : columns) {
+              if (!flattened.isEmpty())
+                flattened.append('|');
+              flattened.append(String.valueOf((Object) row.getProperty(column)));
+            }
+            rows.add(flattened.toString());
+          }
+        }
+      });
+      return rows;
+    }
+  }
+
+  /**
+   * Issue #13141: when several rows bind the same node and a {@code FOREACH} writes it for only some of them, the clauses after
+   * the {@code FOREACH} read the write on every row, as Neo4j 5.26 answers and as a plain {@code SET} already did (#12656). The
+   * rows whose own iteration did not run used to keep the value from before the statement.
+   */
+  @Nested
+  class Issue13141ForeachWriteVisibleToEveryRow extends TestHelper {
+    private static final String CONDITIONAL = "FOREACH (_ IN CASE WHEN row.f THEN [1] ELSE [] END | ";
+
+    @Test
+    void aForeachSetIsReadByEveryRow() {
+      createNode("CREATE (:E {k: 'a', x: 2})");
+      assertThat(rows("UNWIND [{f: true}, {f: false}] AS row MATCH (n:E {k: 'a'}) " + CONDITIONAL
+          + "SET n.x = 5) RETURN row.f AS f, n.x AS x", "f", "x")).containsExactly("true|5", "false|5");
+    }
+
+    @Test
+    void aForeachRemoveIsReadByEveryRow() {
+      createNode("CREATE (:E {k: 'a', x: 2})");
+      assertThat(rows("UNWIND [{f: true}, {f: false}] AS row MATCH (n:E {k: 'a'}) " + CONDITIONAL
+          + "REMOVE n.x) RETURN row.f AS f, n.x AS x", "f", "x")).containsExactly("true|null", "false|null");
+    }
+
+    /** The first row writes and the second only reads: the row that did not write is the one that read the old value. */
+    @Test
+    void aWriteOfALaterRowIsReadByAnEarlierOne() {
+      createNode("CREATE (:E {k: 'a', x: 2})");
+      assertThat(rows("UNWIND [{f: false}, {f: true}] AS row MATCH (n:E {k: 'a'}) " + CONDITIONAL
+          + "SET n.x = 5) RETURN row.f AS f, n.x AS x", "f", "x")).containsExactly("false|5", "true|5");
+    }
+
+    @Test
+    void aMergeWithAConditionalForeachOverADuplicateKeyIsReadByEveryRow() {
+      createNode("CREATE (:E {k: 'a'})");
+      assertThat(rows("""
+          UNWIND [{norm: 'a', eid: 'E1', flag: true}, {norm: 'a', eid: 'E2', flag: false}] AS row
+          MERGE (n:E {k: row.norm})
+          FOREACH (_ IN CASE WHEN row.flag THEN [1] ELSE [] END | SET n.external_id = row.eid)
+          RETURN row.eid AS f, n.external_id AS x""", "f", "x")).containsExactly("E1|E1", "E2|E1");
+    }
+
+    @Test
+    void aWithProjectionAfterTheForeachReadsTheWriteOfEveryRow() {
+      createNode("CREATE (:E {k: 'a', x: 2})");
+      assertThat(rows("UNWIND [{f: true}, {f: false}] AS row MATCH (n:E {k: 'a'}) " + CONDITIONAL
+          + "SET n.x = 5) WITH n, row, n.x AS before RETURN row.f AS f, before", "f", "before"))
+          .containsExactly("true|5", "false|5");
+    }
+
+    /** More input rows than one pull batch: the rows of the first batch read the write of the last row too. */
+    @Test
+    void rowsOfAnEarlierBatchReadTheWriteOfALaterOne() {
+      createNode("CREATE (:E {k: 'a', x: 0})");
+      final List<String> rows = rows("""
+          UNWIND range(1, 250) AS i
+          MATCH (n:E {k: 'a'})
+          FOREACH (_ IN CASE WHEN i = 250 THEN [1] ELSE [] END | SET n.x = i)
+          RETURN i, n.x AS x""", "i", "x");
+      assertThat(rows).hasSize(250);
+      for (int i = 0; i < rows.size(); i++)
+        assertThat(rows.get(i)).isEqualTo((i + 1) + "|250");
+    }
+
+    /** The statement in its own autocommit transaction, as an HTTP command runs it. */
+    @Test
+    void anAutocommitStatementReadsTheWriteOfEveryRow() {
+      createNode("CREATE (:E {k: 'a', x: 2})");
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet resultSet = database.command("opencypher", "UNWIND [{f: true}, {f: false}] AS row MATCH (n:E {k: 'a'}) "
+          + CONDITIONAL + "SET n.x = 5) RETURN row.f AS f, n.x AS x")) {
+        while (resultSet.hasNext()) {
+          final Result row = resultSet.next();
+          rows.add(row.getProperty("f") + "|" + row.getProperty("x"));
+        }
+      }
+      assertThat(rows).containsExactly("true|5", "false|5");
+    }
+
+    /**
+     * A FOREACH that ends the statement writes for every row and holds none of them: nothing after it reads them, so a bulk
+     * FOREACH keeps streaming under a per-operation heap limit far below its row count.
+     */
+    @Test
+    void aForeachThatEndsTheStatementWritesEveryRow() {
+      createNode("CREATE (:E {k: 'a', x: 0})");
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
+      database.transaction(() -> database.command("opencypher",
+          "UNWIND range(1, 250) AS i MATCH (n:E {k: 'a'}) FOREACH (_ IN [1] | SET n.x = n.x + 1)").close());
+      assertThat(rows("MATCH (n:E {k: 'a'}) RETURN n.x AS x", "x")).containsExactly("250");
+    }
+
+    private void createNode(final String cypher) {
+      database.transaction(() -> database.command("opencypher", cypher).close());
     }
 
     private List<String> rows(final String query, final String... columns) {

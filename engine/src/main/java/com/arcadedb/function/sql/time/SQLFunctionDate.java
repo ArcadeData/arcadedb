@@ -59,8 +59,9 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
       // the instant as a UTC wall clock, which is how the engine stores a DATETIME - the same reading as sysdate() (issue #8892)
       date = LocalDateTime.now(ZoneOffset.UTC);
     else if (params[0] instanceof Number number)
-      // issue #10850: a whole number of milliseconds - longValue() read 1.9 as 1
-      date = DateUtils.millisToLocalDateTime(requireWholeLongArgument(NAME, number, "millis"), null);
+      // issue #10850: a whole number of milliseconds - longValue() read 1.9 as 1. Issue #14649: the instant as a UTC wall
+      // clock, as date() and number.asDateTime() read it; the JVM's zone moved it by that zone's offset
+      date = DateUtils.localDateTimeFromEpochMillis(requireWholeLongArgument(NAME, number, "millis"));
     else if (params[0] instanceof String dateAsString) {
       try {
         // params[1] can be a format string (positional) or a full options map { format, timezone }.
@@ -140,6 +141,15 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
     } catch (final DateTimeException e) {
       throw new IllegalArgumentException(NAME + "() received an unknown time zone id '" + timezone + "'", e);
     }
+  }
+
+  /**
+   * A date built from an argument depends on that argument and on the database's datetime format and zone, which stay fixed while
+   * a statement executes; with no argument, or a null one, it is the clock (issue #13523).
+   */
+  @Override
+  public boolean isConstantForArguments(final Object[] arguments) {
+    return arguments.length > 0 && arguments[0] != null;
   }
 
   public String getSyntax() {

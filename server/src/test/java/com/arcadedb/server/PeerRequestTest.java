@@ -24,6 +24,8 @@ import org.junit.jupiter.api.Test;
 
 import java.net.HttpURLConnection;
 import java.net.http.HttpRequest;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -235,5 +237,125 @@ class PeerRequestTest {
     PeerRequest.rearmForTests();
     PeerRequest.newRelayRequest(PLAIN_URL, true, PeerRequestTest.class, "testing", "s3cr3t", null);
     assertThat(PeerRequest.saidForTests()).as("the token alone").isTrue();
+  }
+
+  // ------------------------------------------------------------------ the characters a principal name may have
+
+  /**
+   * Names no user can be created under: whitespace at either end or in a run, a control character, a surrogate with no pair. With
+   * and without a character outside printable ASCII, so the encoded form is shown not to be a way round the rule.
+   */
+  private static final String[] NAMES_A_PEER_REQUEST_REFUSES = { "reader ", " reader", "reader  ", "re  ader", "reader\t", "re\tader",
+      "reader\n", "reader\r", "re\u0000ader", "re\u007fader", "re\u0085ader", " ", "Zo\u00eb ", "\u00a0Zo\u00eb", "Zo\u00eb\u00a0\u00a0x",
+      "Zo\u00eb\n", "re\ud83dader", "reader\ude80" };
+
+  /** Storable names a header cannot carry as written: they travel encoded (issue #13941). */
+  private static final String[] NAMES_CARRIED_ENCODED = { "Zo\u00eb", "Jos\u00e9", "Jo\u00e3o", "M\u00fcller", "\u0418\u0432\u0430\u043d",
+      "user\u00a0name", "re\u20acader", "\u30e6\u30fc\u30b6\u30fc", "dev\ud83d\ude80ops" };
+
+  /** Names a header carries as written: printable ASCII, a single inner space included. */
+  private static final String[] NAMES_A_HEADER_CARRIES = { "reader", "John Smith", "jane.doe@example.com", "o'brien",
+      "a-b_c", "~!@#$%^&*()_+{}|:\"<>?" };
+
+  /**
+   * A principal name with whitespace at either end or in a run, a control character or a surrogate with no pair is refused where
+   * the request is built: a forward that cannot name its principal fails.
+   */
+  @Test
+  void aPrincipalNameWithUnsupportedCharactersIsRefused() {
+    for (final String name : NAMES_A_PEER_REQUEST_REFUSES) {
+      assertThatThrownBy(() -> PeerRequest.newRequest(PLAIN_URL, false, PeerRequestTest.class, "testing", "s3cr3t", name))
+          .as("builder form of '%s'", printable(name)).isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("principal");
+      assertThatThrownBy(() -> PeerRequest.openConnection(PLAIN_URL, false, PeerRequestTest.class, "testing", "s3cr3t", name))
+          .as("connection form of '%s'", printable(name)).isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("principal");
+    }
+  }
+
+  @Test
+  void aPrincipalNameWithSupportedCharactersIsCarried() throws Exception {
+    for (final String name : NAMES_A_HEADER_CARRIES) {
+      final HttpRequest built = PeerRequest.newRequest(PLAIN_URL, false, PeerRequestTest.class, "testing", "s3cr3t", name).GET()
+          .build();
+      assertThat(built.headers().firstValue(PeerRequest.FORWARDED_USER_HEADER)).as(printable(name)).hasValue(name);
+      assertThat(built.headers().firstValue(PeerRequest.FORWARDED_USER_ENCODED_HEADER)).as(printable(name)).isEmpty();
+
+      final HttpURLConnection connection = PeerRequest.openConnection(PLAIN_URL, false, PeerRequestTest.class, "testing", "s3cr3t",
+          name);
+      try {
+        assertThat(connection.getRequestProperty(PeerRequest.FORWARDED_USER_HEADER)).as(printable(name)).isEqualTo(name);
+        assertThat(connection.getRequestProperty(PeerRequest.FORWARDED_USER_ENCODED_HEADER)).as(printable(name)).isNull();
+      } finally {
+        connection.disconnect();
+      }
+    }
+  }
+
+  /**
+   * A storable name a header cannot carry as written travels in the encoded header alone, in both request forms, as printable
+   * ASCII that reads back as the name (issue #13941). The plain header is absent, so a node that does not know the encoded form
+   * finds no principal at all rather than another one.
+   */
+  @Test
+  void aStorableNameAHeaderCannotCarryTravelsEncoded() throws Exception {
+    for (final String name : NAMES_CARRIED_ENCODED) {
+      final HttpRequest built = PeerRequest.newRequest(PLAIN_URL, false, PeerRequestTest.class, "testing", "s3cr3t", name).GET()
+          .build();
+      assertThat(built.headers().firstValue(PeerRequest.CLUSTER_TOKEN_HEADER)).as(printable(name)).hasValue("s3cr3t");
+      assertThat(built.headers().firstValue(PeerRequest.FORWARDED_USER_HEADER)).as(printable(name)).isEmpty();
+      final String encoded = built.headers().firstValue(PeerRequest.FORWARDED_USER_ENCODED_HEADER).orElseThrow();
+      assertThat(encoded).as(printable(name)).matches("[A-Za-z0-9_-]+");
+      assertThat(PeerRequest.forwardedUserOf(null, encoded)).as(printable(name)).isEqualTo(name);
+
+      final HttpURLConnection connection = PeerRequest.openConnection(PLAIN_URL, false, PeerRequestTest.class, "testing", "s3cr3t",
+          name);
+      try {
+        assertThat(connection.getRequestProperty(PeerRequest.FORWARDED_USER_HEADER)).as(printable(name)).isNull();
+        assertThat(connection.getRequestProperty(PeerRequest.FORWARDED_USER_ENCODED_HEADER)).as(printable(name)).isEqualTo(encoded);
+      } finally {
+        connection.disconnect();
+      }
+    }
+  }
+
+  /** What the receiving node reads: the plain header as it is, the encoded one decoded, and nothing it would have to guess. */
+  @Test
+  void theReceivingSideReadsOneFormOrRefuses() {
+    assertThat(PeerRequest.forwardedUserOf(null, null)).isNull();
+    assertThat(PeerRequest.forwardedUserOf("reader", null)).isEqualTo("reader");
+    // A plain value is never decoded, whatever it looks like
+    assertThat(PeerRequest.forwardedUserOf("Wm_Dqw", null)).isEqualTo("Wm_Dqw");
+    assertThat(PeerRequest.forwardedUserOf(null, "Wm_Dqw")).isEqualTo("Zo\u00eb");
+
+    final String zoe = Base64.getUrlEncoder().withoutPadding().encodeToString("Zo\u00eb".getBytes(StandardCharsets.UTF_8));
+    assertThatThrownBy(() -> PeerRequest.forwardedUserOf("root", zoe)).as("both headers")
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("twice");
+    assertThatThrownBy(() -> PeerRequest.forwardedUserOf(null, "Zo\u00eb")).as("not Base64url")
+        .isInstanceOf(IllegalArgumentException.class).hasMessageNotContaining("Zo");
+    assertThatThrownBy(() -> PeerRequest.forwardedUserOf(null, "")).as("empty").isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> PeerRequest.forwardedUserOf(null,
+        Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[] { 'Z', (byte) 0xc3 }))).as("not UTF-8")
+        .isInstanceOf(IllegalArgumentException.class);
+    // An overlong encoding of '/' is not UTF-8 text either
+    assertThatThrownBy(() -> PeerRequest.forwardedUserOf(null,
+        Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[] { (byte) 0xc0, (byte) 0xaf }))).as("overlong")
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  /** Without a token the principal is not sent at all, so there is nothing for the receiving node to read differently. */
+  @Test
+  void aPrincipalNameIsNotCheckedWhenNoCredentialIsSent() throws Exception {
+    final HttpRequest built = PeerRequest.newRequest(PLAIN_URL, false, PeerRequestTest.class, "testing", null, "reader ").GET().build();
+    assertThat(built.headers().firstValue(PeerRequest.FORWARDED_USER_HEADER)).isEmpty();
+  }
+
+  static String printable(final String name) {
+    final StringBuilder printable = new StringBuilder();
+    for (int i = 0; i < name.length(); i++) {
+      final char c = name.charAt(i);
+      printable.append(c == ' ' ? '_' : c < 0x20 || c > 0x7e ? String.format("\\u%04x", (int) c) : String.valueOf(c));
+    }
+    return printable.toString();
   }
 }

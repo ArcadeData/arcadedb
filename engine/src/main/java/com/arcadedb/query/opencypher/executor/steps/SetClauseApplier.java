@@ -21,16 +21,22 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -38,11 +44,15 @@ import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.executor.RowAliases;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -50,6 +60,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * The single implementation of the openCypher SET clause: {@code SET n.prop = value}, {@code SET n[key] = value},
@@ -93,6 +104,16 @@ public final class SetClauseApplier {
   // Lines up the records the row's lists and maps hold with what the statement wrote (issue #11754): the statement's own,
   // shared by every clause, resolved at the start of each apply()
   private       HeldCollectionRefresher heldCollections;
+  // The nodes and relationships the statement created whose type has a READONLY property, resolved at the start of each apply(): null
+  // when it created none (issue #14551)
+  private       CreatedReadonlyRecords  createdRecords;
+  // The records the current clause has written and not saved yet, in the order it first wrote them (issue #12824): each is
+  // saved once, after every item of the clause has been applied, so an UPDATE trigger fires once and sees the final state.
+  // Reused across rows, and not thread-safe for the same reason as reloadedRids
+  private final List<MutableDocument> pendingSaves = new ArrayList<>();
+  // The vertices the current clause moved to the type of a new label before the items that follow the label item were applied (issue
+  // #14509): each is written without the properties the new type requires, and checked once the clause has applied every item
+  private final List<MutableVertex>   movedVertices = new ArrayList<>();
 
   private SetClauseApplier(final CommandContext context, final ExpressionEvaluator evaluator,
       final boolean reloadLatestTarget, final boolean skipUnchangedPropertyWrites, final SelectionPredicates selection) {
@@ -122,10 +143,12 @@ public final class SetClauseApplier {
 
   /**
    * A {@code MERGE} action ({@code ON CREATE SET} / {@code ON MATCH SET}): the record is already the one this
-   * transaction matched or created, and an unchanged property value is not re-written.
+   * transaction matched or created, and an unchanged property value is not re-written. A target reloaded with content a
+   * concurrent commit changed so that one of {@code selection} no longer holds is refused, as for a SET (issue #12593).
    */
-  public static SetClauseApplier forMergeAction(final CommandContext context, final ExpressionEvaluator evaluator) {
-    return new SetClauseApplier(context, evaluator, false, true, SelectionPredicates.NONE);
+  public static SetClauseApplier forMergeAction(final CommandContext context, final ExpressionEvaluator evaluator,
+      final SelectionPredicates selection) {
+    return new SetClauseApplier(context, evaluator, false, true, selection);
   }
 
   /**
@@ -146,21 +169,94 @@ public final class SetClauseApplier {
     // Pre-resolve any vertex aliases that were replaced by a label change on a prior row so that property-SET
     // operations (which go through resolveLatestDoc) observe the live vertex rather than the deleted original.
     labelReplacements.redirect(result);
+    // ...and every node or relationship the row binds at what an earlier row wrote to it, not only the targets: a variable
+    // the clause only reads ("SET b.bal = b.bal + a.bal") held the copy from before that write (issue #14500)
+    alignAliasesWithWrittenDocs(result, writtenDocs, context);
     // ...and the records the row holds in a list or a map at what this statement wrote so far, so the right-hand sides read
     // it: an UNWIND hands the same list to every row, and the copy an earlier row lined up is not that list (issue #11754)
     heldCollections = HeldCollectionRefresher.of(context);
     heldCollections.refresh(result);
+    createdRecords = CreatedReadonlyRecords.existing(context);
 
     final List<SetClause.SetItem> items = setClause.getItems();
     if (reloadedRids != null)
       reloadedRids.clear();
 
-    // Phase 1: evaluate all right-hand-side expressions against the graph state *before* the SET clause runs.
-    // openCypher / Neo4j SET is a simultaneous assignment: every read must observe the pre-clause value, never a
-    // value written by an earlier item in the same clause (issue #5190). E.g. "SET a.x = a.y, a.y = a.x" must swap
-    // rather than copy.
+    // #13228: a plain variable target that holds no node or relationship refuses the WHOLE clause, before its first group
+    // writes anything (not even in memory), and once per row rather than on every #8538 reload round. No write of the
+    // clause can change what kind of value a variable of the row holds, so this is the answer every group would give.
+    requirePlainTargetsAreGraphElements(items, result);
+
+    // The items are applied in order, and each group of them sees the effect of every earlier group (issue #12832): a run of
+    // consecutive property items on the same variable is one simultaneous assignment (issue #5190), and a map item, a label
+    // item or a property item on another variable starts the next group. "SET a.x = a.y, a.y = a.x" swaps, while
+    // "SET m.a = 5, n.l = m.a", "SET n += {b: 1}, n += {c: n.b}" and "SET n.b = 5, n:L, n.c = n.b" read the value written
+    // before them. Every observed answer of the reference implementation follows this rule, which is how it plans the
+    // clause: consecutive property writes on one entity in one operator, every other item in an operator of its own.
+    // A value is refused (a type mismatch, a NOTNULL null, an expression target that is not an entity) before any item of ITS group is
+    // written, but after the earlier groups were, exactly as between two SET clauses of one statement: the statement fails,
+    // and the rollback of its transaction (its own, or the caller's that the failure leads to) undoes the earlier groups too.
     //
-    // #5227: for a stand-alone SET the pre-clause snapshot must be the LATEST COMMITTED state (what a locked read
+    // A record is saved once, after the LAST group (issue #12824, #13722): saving it at the end of each group fired its
+    // BEFORE/AFTER UPDATE triggers once per group, the first time on a half-applied record. A later group reads the unsaved
+    // copy an earlier one wrote through writtenDocs and the row's aliases, which is what keeps the #12832 semantics.
+    try {
+      int from = 0;
+      // The variable the current run of property items writes: the first one a plain item of the run names
+      String runVariable = items.get(0).getVariable();
+      for (int i = 1; i < items.size(); i++) {
+        final SetClause.SetItem item = items.get(i);
+        if (continuesRun(items.get(i - 1), item, runVariable)) {
+          if (runVariable == null)
+            runVariable = item.getVariable();
+          continue;
+        }
+        applyGroup(items.subList(from, i), result, writtenDocs, labelReplacements);
+        // The next group reads what this one wrote, through the row's lists and maps and through a moved vertex too
+        heldCollections.refresh(result);
+        labelReplacements.redirect(result);
+        from = i;
+        runVariable = item.getVariable();
+      }
+      applyGroup(from == 0 ? items : items.subList(from, items.size()), result, writtenDocs, labelReplacements);
+      savePending();
+      requireExistenceOfMovedVertices(labelReplacements);
+    } finally {
+      // A refused group or save leaves nothing behind for the next row: the statement fails and its transaction rolls back
+      pendingSaves.clear();
+      movedVertices.clear();
+    }
+
+    // The row's own aliases follow each write as it lands (RowAliases.propagateUpdate); a node the row holds in a list or
+    // a map, such as the collect() the target was read from, follows it here, once per row (issue #11754). A label write
+    // above already moved those to the replacement vertex, and the redirect keeps a copy shared with earlier rows there too
+    heldCollections.refresh(result);
+    labelReplacements.redirect(result);
+  }
+
+  /**
+   * Whether {@code item}, which follows {@code previous} in the clause, joins the simultaneous run of {@link #apply} that
+   * writes {@code runVariable} instead of starting a new group: only property items on one variable form a run. An expression
+   * target ({@code SET (CASE ... THEN n END).p = ...}) names no variable and joins the run it follows.
+   */
+  private static boolean continuesRun(final SetClause.SetItem previous, final SetClause.SetItem item, final String runVariable) {
+    if (item.getType() != SetClause.SetType.PROPERTY || previous.getType() != SetClause.SetType.PROPERTY)
+      return false;
+    return item.getVariable() == null || runVariable == null || runVariable.equals(item.getVariable());
+  }
+
+  /**
+   * Applies one group of items (see {@link #apply}): every right-hand side of the group is evaluated against the state the
+   * earlier groups left, and only then are the writes of the group applied.
+   */
+  private void applyGroup(final List<SetClause.SetItem> items, final Result result, final Map<RID, MutableDocument> writtenDocs,
+      final LabelReplacements labelReplacements) {
+    // Phase 1: evaluate all right-hand-side expressions of the group against the graph state *before* the group runs.
+    // A run of property items on one variable is a simultaneous assignment: every read must observe the value from before
+    // the run, never a value written by an earlier item of the same run (issue #5190). E.g. "SET a.x = a.y, a.y = a.x" must
+    // swap rather than copy.
+    //
+    // #5227: for a stand-alone SET the pre-group snapshot must be the LATEST COMMITTED state (what a locked read
     // would observe), NOT the possibly-stale record snapshot the MATCH loaded. reloadTarget() below reloads each
     // variable target to its current committed version before its right-hand side is evaluated, so a concurrent
     // transaction that committed between the MATCH read and this write is observed here instead of being silently
@@ -189,7 +285,13 @@ public final class SetClauseApplier {
       evaluateRightHandSides(items, result, writtenDocs, false, values, targets, keys, keyIsNull);
     }
 
-    // Phase 2: apply the writes using the pre-computed snapshot values.
+    // A null written to a NOTNULL property is refused here, before any item of the group is written (issue #13227)
+    refuseNullsOnNotNullProperties(items, result, writtenDocs, values, targets, keys, keyIsNull);
+
+    // Phase 2: apply the writes using the pre-computed snapshot values. The records written are queued, not saved: apply()
+    // saves each one once, after every group of the clause has been applied to it (issue #12824): saving it per item, or per
+    // group (#13722), fired its BEFORE/AFTER UPDATE triggers more than once, on a half-applied record, while SQL UPDATE with
+    // the same assignments saves it once
     for (int i = 0; i < items.size(); i++) {
       final SetClause.SetItem item = items.get(i);
       switch (item.getType()) {
@@ -207,17 +309,56 @@ public final class SetClauseApplier {
         break;
       }
     }
-
-    // The row's own aliases follow each write as it lands (RowAliases.propagateUpdate); a node the row holds in a list or
-    // a map, such as the collect() the target was read from, follows it here, once per row (issue #11754). A label write
-    // above already moved those to the replacement vertex, and the redirect keeps a copy shared with earlier rows there too
-    heldCollections.refresh(result);
-    labelReplacements.redirect(result);
   }
 
   /**
-   * Phase 1 of {@link #apply}: evaluates every right-hand side (and every computed target and key) of the clause against
-   * the pre-clause state, into the given arrays.
+   * Refuses the group when one of its items writes a null to a NOTNULL property of its target (issue #13227). openCypher
+   * never stores a null, it removes the property ({@code SET n.p = null}, {@code SET n += {p: null}}) or leaves it out
+   * ({@code SET n = {p: null}}), so the presence-based rule of the validator would never see the null that SQL refuses.
+   * Asked between the two phases, so a refused group has written nothing. The properties {@code SET n = map} leaves out
+   * are removals, not null writes, and stay accepted like {@code REMOVE n.p}.
+   */
+  private void refuseNullsOnNotNullProperties(final List<SetClause.SetItem> items, final Result result,
+      final Map<RID, MutableDocument> writtenDocs, final Object[] values, final Object[] targets, final String[] keys,
+      final boolean[] keyIsNull) {
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      switch (item.getType()) {
+      case PROPERTY: {
+        if (values[i] != null || keyIsNull[i])
+          break;
+        final Object target = item.getTargetExpression() != null ? targets[i] : resolveLatestDoc(item.getVariable(), result, writtenDocs);
+        if (target instanceof Document doc)
+          DocumentValidator.requireNullAllowed(doc.getType(), item.getKeyExpression() != null ? keys[i] : item.getProperty(), doc);
+        break;
+      }
+      case REPLACE_MAP:
+      case MERGE_MAP: {
+        final Map<String, Object> map = asPropertyMap(values[i]);
+        if (map == null || !map.containsValue(null))
+          break;
+        if (resolveLatestDoc(item.getVariable(), result, writtenDocs) instanceof Document doc)
+          requireNullsAllowed(doc.getType(), map, doc);
+        break;
+      }
+      default:
+        break;
+      }
+    }
+  }
+
+  /** Refuses the null entries of a property map written to a record of {@code type} that are NOTNULL properties (#13227). */
+  static void requireNullsAllowed(final DocumentType type, final Map<String, Object> map, final Document record) {
+    if (map == null)
+      return;
+    for (final Map.Entry<String, Object> entry : map.entrySet())
+      if (entry.getValue() == null)
+        DocumentValidator.requireNullAllowed(type, entry.getKey(), record);
+  }
+
+  /**
+   * Phase 1 of {@link #applyGroup}: evaluates every right-hand side (and every computed target and key) of the group against
+   * the state before the group, into the given arrays.
    *
    * @param reload whether each variable target is first reloaded to its latest committed version (issue #5227)
    */
@@ -233,17 +374,18 @@ public final class SetClauseApplier {
         if (reload)
           reloadTarget(item.getVariable(), result, writtenDocs);
         if (item.getTargetExpression() != null) {
-          // WHICH record an expression target names is a read of the graph too, so it is answered from the
-          // pre-clause state like every other read: "SET n.enabled = false, (CASE WHEN n.enabled THEN n END).flag = 1"
-          // writes the flag, because n.enabled was true when the clause began. Phase 2 re-resolves the captured
-          // record through labelReplacements, so a label write earlier in the clause still moves the write with it.
+          // WHICH record an expression target names is a read of the graph too, so it is answered from the state
+          // before its group like every other read: "SET n.enabled = false, (CASE WHEN n.enabled THEN n END).flag = 1"
+          // writes the flag, because the target joins the run of n and n.enabled was true when it began. Phase 2
+          // re-resolves the captured record through labelReplacements, so a label write earlier in the clause still
+          // moves the write with it.
           targets[i] = evaluator.evaluate(item.getTargetExpression(), result, context);
           // #5795: the CASE branch (or bracket-syntax base) can itself resolve to a variable that was deleted
           // earlier in the same query, e.g. SET (CASE WHEN true THEN t END).v = 99 after DELETE t. Unlike the
           // plain-variable branch, this path never goes through resolveLatestDoc(), so the check happens here.
           DeletedEntityMarker.checkNotDeleted(targets[i]);
           // #11693: only a node or a relationship holds properties. A map (or any other value) is refused here, before
-          // any item of the clause is written, instead of being skipped as if the write had happened.
+          // any item of the group is written, instead of being skipped as if the write had happened.
           if (targets[i] != null && !(targets[i] instanceof Document))
             throw new TypeMismatchException("TypeError: Type mismatch: expected Node or Relationship but was "
                 + CypherFunctionHelper.cypherTypeName(targets[i]));
@@ -252,11 +394,10 @@ public final class SetClauseApplier {
           final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
           // Assigned on every pass: a re-evaluation after a reload (#8538) can turn a null key into a real one
           keyIsNull[i] = keyValue == null;
-          keys[i] = keyIsNull[i] ? null : keyValue.toString();
+          keys[i] = keyIsNull[i] ? null : propertyKey(keyValue);
         }
-        // Coerce and validate HERE so an invalid value rejects the clause before any of it has been written: the
-        // step rolls back only a transaction it opened itself, so a value refused halfway through would otherwise
-        // leave the earlier items behind in the caller's transaction.
+        // Coerce and validate HERE so an invalid value rejects the group before any of it has been written (the
+        // earlier groups are undone by the rollback of the failed statement's transaction, see apply()).
         // The property name is the static one when the clause spells it (SET n.m2 = ...), the resolved key when it
         // computes it (SET n[$k] = ...); either way it is what a refusal has to be able to name (issue #7729).
         values[i] = coerceAndValidate(evaluator.evaluate(item.getValueExpression(), result, context),
@@ -267,20 +408,79 @@ public final class SetClauseApplier {
         if (reload)
           reloadTarget(item.getVariable(), result, writtenDocs);
         // Materialise the properties HERE, not at write time: an entity right-hand side evaluates to the live record,
-        // so deferring the copy to phase 2 would let an earlier item of this same clause be read back through it
-        // ("SET b.name = 'new', a = b" must copy b's PRE-clause name). Resolving the shape now also means a
-        // right-hand side that is neither an entity nor a map fails the clause before any of it has been written.
+        // and the copy is what the item read when it was evaluated, never what a later write makes of it
+        // ("SET a += b, b.name = 'new'" copies b's old name, issue #12832). Resolving the shape now also means a
+        // right-hand side that is neither an entity nor a map fails the group before any of it has been written.
         values[i] = toPropertyMap(evaluator.evaluate(item.getValueExpression(), result, context),
             item.getType() == SetClause.SetType.REPLACE_MAP ? "=" : "+=", item.getValueExpression());
         break;
       case LABELS:
-        // A Cypher 25 dynamic label - SET n:$(expr) - is a read of the row, so it is answered from the pre-clause
-        // state like every other right-hand side, and it is validated here so an unusable label rejects the clause
-        // before any of it has been written (issue #7059).
+        // A Cypher 25 dynamic label - SET n:$(expr) - is a read of the row, so it is answered from the state before
+        // its group like every other right-hand side, and it is validated here so an unusable label is refused
+        // before the label is written (issue #7059).
         values[i] = resolveLabels(item, result);
         break;
       }
     }
+  }
+
+  /**
+   * #13228: refuses the clause when one of its plain variable targets (a property item with no target expression, a map
+   * item, a label item) holds a value that is not a node or a relationship (a label item: not a node), see
+   * {@link #requireGraphElement}. Called by {@link #apply} before the first group, so a refused clause writes nothing.
+   */
+  private static void requirePlainTargetsAreGraphElements(final List<SetClause.SetItem> items, final Result result) {
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      final String variable = item.getVariable();
+      if (variable == null)
+        continue;
+      switch (item.getType()) {
+      case PROPERTY:
+        if (item.getTargetExpression() == null)
+          requireGraphElement(result.getProperty(variable), false);
+        break;
+      case REPLACE_MAP:
+      case MERGE_MAP:
+        requireGraphElement(result.getProperty(variable), false);
+        break;
+      case LABELS:
+        requireGraphElement(result.getProperty(variable), true);
+        break;
+      }
+    }
+  }
+
+  /**
+   * #13228: a SET or REMOVE whose target is a plain variable writes to a node or a relationship (a label, to a node). A map, a list,
+   * a scalar or a path in that variable is refused with the type error Neo4j raises, before any item of its SET (or REMOVE) clause
+   * is written, as {@code SET (expr).p} is since #11693, instead of being skipped as if the write had happened.
+   * A null (an OPTIONAL MATCH that found nothing), a record that a DELETE of the statement replaced with its marker (refused
+   * where it is read, #5795) and what the row holds as a record identity or a result row are left to the write.
+   *
+   * @param label true for a label write, which only a node takes
+   */
+  static void requireGraphElement(final Object bound, final boolean label) {
+    if (bound == null || bound instanceof Result || bound instanceof DeletedEntityMarker)
+      return;
+    // an unresolved record identity is left to the write; a record is a node or a relationship, and only a node takes a label
+    if (bound instanceof Document ? !label || bound instanceof Vertex : bound instanceof Identifiable)
+      return;
+    throw new TypeMismatchException("TypeError: Type mismatch: expected " + (label ? "Node" : "Node or Relationship") + " but was "
+        + CypherFunctionHelper.cypherTypeName(bound));
+  }
+
+  /**
+   * The property name a dynamic key of {@code SET n[key]} or {@code REMOVE n[key]} gives, which only a string can be: a number, a
+   * boolean or a list used to name a property after its {@code toString()} (issue #14510). Neo4j refuses them with this type error.
+   *
+   * @param key the evaluated key, not null
+   */
+  static String propertyKey(final Object key) {
+    if (key instanceof String name)
+      return name;
+    throw new TypeMismatchException("TypeError: Type mismatch: node or relationship property key must be given as String, but was "
+        + CypherFunctionHelper.cypherTypeName(key));
   }
 
   /**
@@ -411,8 +611,83 @@ public final class SetClauseApplier {
     return current != readImage && !sameContent(readImage, current);
   }
 
+  /**
+   * Takes {@code doc}, the write target a row binds, for update: {@code modify()} pins its page and reloads it when the page moved
+   * on, and every alias of the row that binds the record follows the copy. When the reload brought content a concurrent commit
+   * changed since the row read it (not the transaction's own copy), the predicates that selected the record are evaluated again on
+   * it, and the write is refused as a retryable conflict when one no longer holds (issues #11818, #12593). Shared by the writes
+   * that do not go through {@link #reloadDocument}: a REMOVE, and a label write of either clause.
+   *
+   * @return the copy to write, which the row binds now
+   */
+  static MutableDocument takeForUpdate(final Document doc, final Result row, final SelectionPredicates selection,
+      final CommandContext context) {
+    final Binary readImage = doc instanceof BaseRecord record ? record.getBuffer() : null;
+    final MutableDocument mutable = doc.modify();
+    if (mutable == doc)
+      return mutable;
+    RowAliases.propagateUpdate(row, doc, mutable);
+    final RID rid = doc.getIdentity();
+    if (rid != null && context.getDatabase().getTransaction().getRecordFromCache(rid) != mutable && holdsOtherContent(doc, readImage))
+      selection.requireStillSelected(rid, row, context);
+    return mutable;
+  }
+
+  /**
+   * {@link #takeForUpdate} for the vertex a label write rewrites ({@link LabelReplacements#replace}), which reloads it itself when
+   * no predicate selected it. A vertex a concurrent transaction deleted is left to the rewrite, which refuses it as a retryable
+   * conflict.
+   */
+  static Vertex takeForLabelWrite(final Vertex vertex, final Result row, final SelectionPredicates selection,
+      final CommandContext context) {
+    if (selection == SelectionPredicates.NONE)
+      return vertex;
+    try {
+      return (Vertex) takeForUpdate(vertex, row, selection, context);
+    } catch (final RecordNotFoundException e) {
+      return vertex;
+    }
+  }
+
   private static boolean sameContent(final Binary a, final Binary b) {
     return b != null && a.size() == b.size() && a.isSameRegionAs(0, b, 0, a.size());
+  }
+
+  /**
+   * Points each node, relationship and path the row binds at the copy the statement wrote so far, so a right-hand side reads
+   * that write (issue #14500). The step writes one row at a time, so what the transaction wrote is what the rows before this
+   * one wrote: never a later row's write. The caller's map is asked first (a write of this clause not saved yet), then the
+   * transaction, which also covers a MERGE action and a FOREACH body, whose map is new for each row, and the pattern of a
+   * MERGE ({@link MergeStep}). One hash lookup per record, and nothing at all while neither has written anything. The records
+   * in the row's lists and maps are the {@link HeldCollectionRefresher}'s.
+   */
+  static void alignAliasesWithWrittenDocs(final Result result, final Map<RID, MutableDocument> writtenDocs,
+      final CommandContext context) {
+    if (!(result instanceof ResultInternal row) || writtenDocs.isEmpty() && !WrittenCopy.resolves(context))
+      return;
+    // Built only for a row that binds a path: the commonest row binds nodes and relationships only, and pays no allocation
+    UnaryOperator<Document> latest = null;
+    for (final String name : result.getPropertyNames()) {
+      final Object value = result.getProperty(name);
+      final Object live;
+      if (value instanceof Document doc)
+        live = latestWritten(doc, writtenDocs);
+      else if (value instanceof TraversalPath path) {
+        if (latest == null)
+          latest = doc -> latestWritten(doc, writtenDocs);
+        live = path.withRecords(latest);
+      } else
+        continue;
+      if (live != value) // NOPMD: both answer the value itself, by identity, when nothing in it was stale
+        row.setProperty(name, live);
+    }
+  }
+
+  /** The copy of {@code doc} this clause wrote and has not saved yet, else the one the transaction wrote, else {@code doc}. */
+  private static Document latestWritten(final Document doc, final Map<RID, MutableDocument> writtenDocs) {
+    final RID rid = doc.getIdentity();
+    final MutableDocument written = rid != null && !writtenDocs.isEmpty() ? writtenDocs.get(rid) : null;
+    return written != null ? written : WrittenCopy.of(doc);
   }
 
   /**
@@ -440,7 +715,27 @@ public final class SetClauseApplier {
   private static boolean writesProperty(final Document doc, final String propertyName, final Object value) {
     if (value == null)
       return doc.has(propertyName);
-    return !CypherValues.equalValues(doc.get(propertyName), value);
+    return !CypherValues.equalValues(doc.get(propertyName), asStored(doc, propertyName, value));
+  }
+
+  /**
+   * A number written to a property declared with a type is stored as that type ({@code SET n.price = 1} over a DOUBLE
+   * column stores 1.0), so it is compared in the form the write will give it: the INTEGER 1 is no new value for a stored
+   * 1.0 of a DOUBLE column, while it is for an undeclared property, whose kind the write keeps (issue #12981).
+   */
+  private static Object asStored(final Document doc, final String propertyName, final Object value) {
+    if (!(value instanceof Number))
+      return value;
+    final DocumentType type = doc.getType();
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null)
+      return value;
+    try {
+      return Type.convert(doc.getDatabase(), value, property.getType().getJavaImplementation(doc.getDatabase()), property);
+    } catch (final RuntimeException e) {
+      // a value the declared type cannot take: the write reports why
+      return value;
+    }
   }
 
   private void applyPropertySet(final SetClause.SetItem item, final Result result,
@@ -451,8 +746,8 @@ public final class SetClauseApplier {
     final String variableToUpdate;
 
     if (item.getTargetExpression() != null) {
-      // Expression target: SET (CASE WHEN ... THEN t END).prop = value, resolved in phase 1 against the pre-clause
-      // state. A label write earlier in this clause replaced the record it named, so follow that move: the captured
+      // Expression target: SET (CASE WHEN ... THEN t END).prop = value, resolved in phase 1 against the state before
+      // its group. A label write earlier in this clause replaced the record it named, so follow that move: the captured
       // vertex is the one the rewrite deleted.
       obj = precomputedTarget instanceof Vertex vertex ? labelReplacements.resolve(vertex) : precomputedTarget;
       if (obj == null)
@@ -465,8 +760,11 @@ public final class SetClauseApplier {
         return;
     }
 
-    if (!(obj instanceof Document doc))
+    if (!(obj instanceof Document target))
       return;
+    // An expression target can name, through an instance of its own, a record an earlier item of this clause wrote and has
+    // not saved yet: the write goes on that copy, or it would start from the record without that item and be saved over it
+    final Document doc = pendingCopyOf(target);
 
     // Resolve the property name. For dynamic bracket syntax (SET n[keyExpr] = value) the name is computed at runtime
     // (snapshotted in phase 1); otherwise it is the static dot-syntax name.
@@ -479,6 +777,10 @@ public final class SetClauseApplier {
       propertyName = item.getProperty();
 
     final Object value = precomputedValue;
+    // Asked again here, on the record the write lands on: a label written earlier in the clause can have moved it to
+    // another type than the one the check before the writes saw (issue #13227)
+    if (value == null)
+      DocumentValidator.requireNullAllowed(doc.getType(), propertyName, doc);
 
     // Issue #4474: a MERGE action never re-asserts a value the record already holds, because the write would bump
     // the MVCC version and invalidate the record for every concurrent reader that had matched it. The statistic is
@@ -506,7 +808,7 @@ public final class SetClauseApplier {
       mutableDoc.set(propertyName, value);
       propertyExisted = true;
     }
-    mutableDoc.save();
+    markWritten(mutableDoc);
 
     // Neo4j counts both a property assignment and a genuine (existing-property) null-valued removal under
     // "properties set".
@@ -534,15 +836,18 @@ public final class SetClauseApplier {
     final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
     if (doc == null)
       return;
+    // issue #13227, asked again on the record the write lands on, see applyPropertySet()
+    requireNullsAllowed(doc.getType(), map, doc);
 
     final MutableDocument mutableDoc = doc.modify();
     if (mutableDoc != doc)
       ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
 
-    // Remove all existing properties except internal ones
+    // Remove all existing properties. Only a reserved metadata name (@rid, @type, ...) is not one: any other @-prefixed name is an
+    // ordinary property, written and read back like the rest (MutableDocument.isReservedName), so it goes with the others
     final Set<String> existingProps = new HashSet<>(mutableDoc.getPropertyNames());
     for (final String prop : existingProps) {
-      if (!prop.startsWith("@"))
+      if (!MutableDocument.isReservedName(prop))
         mutableDoc.remove(prop);
     }
 
@@ -559,7 +864,7 @@ public final class SetClauseApplier {
     // re-set with a non-null value), matching applyPropertySet/applyMergeMap.
     propertiesSet += CypherStatisticsHelper.countRemovedProperties(existingProps, map);
 
-    mutableDoc.save();
+    markWritten(mutableDoc);
     context.getStatistics().addPropertiesSet(propertiesSet);
     final RID savedRid = mutableDoc.getIdentity();
     if (savedRid != null)
@@ -578,6 +883,8 @@ public final class SetClauseApplier {
     final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
     if (doc == null)
       return;
+    // issue #13227, asked again on the record the write lands on, see applyPropertySet()
+    requireNullsAllowed(doc.getType(), map, doc);
 
     final MutableDocument mutableDoc = doc.modify();
     if (mutableDoc != doc)
@@ -598,7 +905,7 @@ public final class SetClauseApplier {
       }
     }
 
-    mutableDoc.save();
+    markWritten(mutableDoc);
     context.getStatistics().addPropertiesSet(propertiesSet);
     final RID savedRid = mutableDoc.getIdentity();
     if (savedRid != null)
@@ -607,6 +914,110 @@ public final class SetClauseApplier {
     RowAliases.propagateUpdate(result, doc, mutableDoc);
     if (doc.getIdentity() == null)
       ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
+  }
+
+  /**
+   * Queues {@code doc}, which an item of the clause has just written, for the save {@link #apply} performs once every item has
+   * been applied (issue #12824). A record with no identity yet is saved now, as before: its save creates it, which is no
+   * update, and gives it the identity later items and rows find it by.
+   */
+  private void markWritten(final MutableDocument doc) {
+    if (doc.getIdentity() == null) {
+      doc.save();
+      return;
+    }
+    for (int i = 0; i < pendingSaves.size(); i++)
+      if (pendingSaves.get(i) == doc)
+        return;
+    pendingSaves.add(doc);
+  }
+
+  /** The unsaved copy an earlier item of the clause wrote of the record {@code doc} names, or {@code doc} itself. */
+  private Document pendingCopyOf(final Document doc) {
+    final RID rid = doc.getIdentity();
+    if (rid != null)
+      for (int i = 0; i < pendingSaves.size(); i++) {
+        final MutableDocument pending = pendingSaves.get(i);
+        if (pending != doc && rid.equals(pending.getIdentity()))
+          return pending;
+      }
+    return doc;
+  }
+
+  /**
+   * Readies the records the clause has written and not saved yet for the label write that moves {@code vertex} to another type
+   * (issue #12824), and answers the instance the move has to copy.
+   * <ul>
+   *   <li>the vertex's own unsaved copy is what the move copies, and it is dropped from the queue unsaved: the move deletes the
+   *       record, so saving it first only fired its UPDATE triggers on a half-applied record about to disappear;</li>
+   *   <li>a record the move rewrites is saved first: an edge of the vertex (re-created from what the transaction holds, which is
+   *       only what was saved) and a vertex at the other end of one (whose edge list the move rewrites on the saved copy, so
+   *       its own unsaved copy, saved later, would overwrite the re-attached edges);</li>
+   *   <li>every other record stays queued and is saved once at the end of the clause.</li>
+   * </ul>
+   */
+  private Vertex prepareForLabelMove(final Vertex vertex) {
+    if (pendingSaves.isEmpty())
+      return vertex;
+    final RID rid = vertex.getIdentity();
+    Vertex toMove = vertex;
+    int kept = 0;
+    for (int i = 0; i < pendingSaves.size(); i++) {
+      final MutableDocument pending = pendingSaves.get(i);
+      if (pending instanceof Vertex pendingVertex && rid.equals(pending.getIdentity()))
+        toMove = pendingVertex;
+      else if (isRewrittenByLabelMove(pending, vertex, rid))
+        save(pending);
+      else
+        pendingSaves.set(kept++, pending);
+    }
+    for (int i = pendingSaves.size() - 1; i >= kept; i--)
+      pendingSaves.remove(i);
+    return toMove;
+  }
+
+  /** Whether moving {@code vertex} (whose RID is {@code rid}) to another type rewrites {@code pending}. */
+  private static boolean isRewrittenByLabelMove(final MutableDocument pending, final Vertex vertex, final RID rid) {
+    if (pending instanceof Edge edge)
+      return rid.equals(edge.getOut()) || rid.equals(edge.getIn());
+    if (pending instanceof Vertex other)
+      // An edge of a unidirectional type that ends in the vertex is stored on its source only
+      return vertex.isConnectedTo(other) || other.isConnectedTo(vertex, Vertex.DIRECTION.OUT);
+    // A document is no part of the graph the move rewrites
+    return false;
+  }
+
+  /**
+   * Refuses the clause when a vertex it moved to the type of a new label still does not satisfy that type's existence constraints
+   * (issue #14509). The move writes the vertex before the items that follow the label item are applied, so the constraints are asked
+   * of it here, on the record the clause leaves: the saves of {@link #savePending} already validate every record an item wrote, and
+   * a vertex that no item wrote after its move is asked here only. A vertex a later label item of the clause moved again is the
+   * replacement's business.
+   */
+  private void requireExistenceOfMovedVertices(final LabelReplacements labelReplacements) {
+    for (int i = 0; i < movedVertices.size(); i++) {
+      final MutableVertex moved = movedVertices.get(i);
+      if (labelReplacements.resolve(moved) == moved)
+        DocumentValidator.requireExistenceConstraints(moved);
+    }
+  }
+
+  /** Saves every record the clause has written since the last call, once each, in the order the clause first wrote them. */
+  private void savePending() {
+    for (int i = 0; i < pendingSaves.size(); i++)
+      save(pendingSaves.get(i));
+    pendingSaves.clear();
+  }
+
+  /**
+   * Saves a record the clause wrote. A node or relationship the statement created is still being created by it, so a READONLY
+   * property it is given a value for here is part of the creation, as it is when the SET is written with the record (issue #14551);
+   * any other record is an alteration of what is stored and is refused as it always was.
+   */
+  private void save(final MutableDocument doc) {
+    try (final DocumentValidator.ReadonlyDeferral ignored = createdRecords != null ? createdRecords.completing(doc) : null) {
+      doc.save();
+    }
   }
 
   @SuppressWarnings("unchecked")
@@ -764,9 +1175,15 @@ public final class SetClauseApplier {
     if (vertex.getTypeName().equals(newTypeName))
       return;
 
+    // The rewrite copies the latest committed content (#8538): what the predicates that selected the vertex read is checked on it
+    // first, as a property write checks it (issue #12593)
+    vertex = takeForLabelWrite(vertex, result, selection, context);
+
     // Rewrite the vertex under the composite type: the record moves, and the replacement is recorded so this row and
-    // every later one follow it.
-    labelReplacements.replace(vertex, newTypeName);
+    // every later one follow it. The move copies what the clause wrote to the vertex so far (issue #12824).
+    // The new type may require a property that an item after this one supplies: asked once the clause has applied every item (#14509).
+    // A node or relationship the statement created keeps being one it is still creating when the move gives it a new record (#14551)
+    movedVertices.add(labelReplacements.replace(prepareForLabelMove(vertex), newTypeName, true));
     if (newLabelsCount > 0)
       context.getStatistics().addLabelsAdded(newLabelsCount);
 

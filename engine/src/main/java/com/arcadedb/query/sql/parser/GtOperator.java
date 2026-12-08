@@ -30,14 +30,20 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
   }
 
   @Override
-  public boolean execute(final DatabaseInternal database, Object left, Object right) {
+  public boolean execute(final DatabaseInternal database, final Object left, final Object right) {
+    return execute(database, left, right, null);
+  }
+
+  @Override
+  public boolean execute(final DatabaseInternal database, Object left, Object right, final ConstantOperandConversion rightConversion) {
     if (left == null || right == null)
       return false;
 
     if (!left.getClass().equals(right.getClass())) {
       if (left instanceof Number number && right instanceof Number number1) {
-        // a FLOAT is equal to the double that narrows to it (issue #8882), so it is neither below nor above it (issue #8919)
-        if (Type.floatNarrowsToOperand(number, number1))
+        // a FLOAT is equal to the double that narrows to it (issue #8882), so it is neither below nor above it (issue #8919), and so is a
+        // DECIMAL of at most 17 digits to the DOUBLE that it narrows to (issue #14700)
+        if (Type.equalsLooserThanOrder(number, number1))
           return false;
         final Number[] couple = Type.castComparableNumber(number, number1);
         left = couple[0];
@@ -51,14 +57,11 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
         // raw parse/conversion failure (e.g. NumberFormatException on a non-numeric String) escape (#5900).
         // A DATE against a datetime is that day at midnight, not the datetime narrowed to its day (issue #10206).
         left = DateUtils.dateAsMidnightAgainst(left, right);
-        right = Type.convertOrNull(database, right, left.getClass());
+        right = ConstantOperandConversion.convertOrNull(rightConversion, database, right, left.getClass());
       }
     }
 
     if (right == null)
-      return false;
-
-    if (!(left instanceof Comparable))
       return false;
 
     // No Identifiable-vs-non-Identifiable short circuit here (issue #6188): a RID's own compareTo() already
@@ -88,6 +91,11 @@ public class GtOperator extends SimpleNode implements BinaryCompareOperator {
   @Override
   public GtOperator copy() {
     return this;
+  }
+
+  @Override
+  public LtOperator mirrored() {
+    return new LtOperator();
   }
 
   @Override

@@ -18,21 +18,28 @@
  */
 package com.arcadedb.remote;
 
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandScriptException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExceptionPackageCensus;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeAlreadyExistsException;
+import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.function.FunctionExecutionException;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.query.opencypher.parser.FeatureNotImplementedException;
 import com.arcadedb.schema.trigger.TriggerExecutionException;
@@ -86,6 +93,7 @@ class Issue11045RemoteExceptionTypeTest {
     assertRebuiltAs(CommandSQLParsingException.class, 400, "SQL syntax error at line 1, column 0");
     assertRebuiltAs(CommandParsingException.class, 400, "Cannot parse the command");
     assertRebuiltAs(CommandSemanticException.class, 400, "Variable 'x' not defined");
+    assertRebuiltAs(CommandScriptException.class, 400, "Error on executing the script: ReferenceError: x is not defined");
     assertRebuiltAs(CommandExecutionException.class, 500, "Bucket 'bucket:nosuchbucket' does not exist");
     assertRebuiltAs(QueryNotIdempotentException.class, 500, "Query 'insert into Doc set a = 1' is not idempotent");
     // An ArcadeDB exception outside com.arcadedb.exception is rebuilt too
@@ -157,6 +165,36 @@ class Issue11045RemoteExceptionTypeTest {
   }
 
   /**
+   * Issue #12931: the names rebuilt with more than a message are an authority of their own, which a follower rebuilding its
+   * leader's answer reads too. Each comes back over the driver as its class (or as the one it is documented to be rebuilt as),
+   * a missing record with the RID its message names and a taken name with its kind.
+   */
+  @Test
+  void everyNameRebuiltWithArgumentsComesBackAsItself() throws Exception {
+    assertThat(RemoteExceptionRebuilder.namesWithArguments()).as("the scan still reaches RemoteExceptionRebuilder.namesWithArguments()")
+        .contains(RecordNotFoundException.class.getName(), VertexNotFoundException.class.getName(),
+            AlreadyExistsException.class.getName(), TypeAlreadyExistsException.class.getName());
+
+    for (final String name : RemoteExceptionRebuilder.namesWithArguments()) {
+      final Class<?> expected = REBUILT_AS.getOrDefault(name, Class.forName(name));
+      final Exception result = component.manageException(404,
+          new JSONObject(body(name, "Record #12:7 not found")).put("exceptionArgs", "INDEX").toString(), "command");
+
+      assertThat(result).as(name).isExactlyInstanceOf(expected).hasMessage("Record #12:7 not found");
+      if (result instanceof final RecordNotFoundException notFound)
+        assertThat(notFound.getRID()).as(name).isEqualTo(new RID(12, 7));
+      else
+        assertThat(((AlreadyExistsException) result).getKind()).as(name).isEqualTo(AlreadyExistsException.Kind.INDEX);
+      // a name that is not one of them is left to the caller
+      assertThat(RemoteExceptionRebuilder.rebuildWithArguments(name + "x", "INDEX", "Record #12:7 not found")).isNull();
+    }
+    assertThat(RemoteExceptionRebuilder.rebuildWithArguments(null, null, "x")).isNull();
+    for (final String message : new String[] { null, "gone", "Record # not found", "Record #zz:yy not found" })
+      assertThat(RemoteExceptionRebuilder.ridNamedIn(message)).as(message).isNull();
+    assertThat(RemoteExceptionRebuilder.ridNamedIn("no such record: #3:4")).isEqualTo(new RID(3, 4));
+  }
+
+  /**
    * Issue #11198: the entries whose class is not in the engine's exception package are pinned class by class, so deleting one
    * (or adding one without saying why it is there) fails here instead of turning a remote exception back into a
    * {@link RemoteException} unseen.
@@ -170,9 +208,9 @@ class Issue11045RemoteExceptionTypeTest {
         outside.add(name);
 
     assertThat(outside).containsExactlyInAnyOrder(FunctionExecutionException.class.getName(), IndexException.class.getName(),
-        QuorumNotReachedException.class.getName(), FeatureNotImplementedException.class.getName(),
-        TriggerExecutionException.class.getName(), LockException.class.getName(), IllegalArgumentException.class.getName(),
-        NoSuchElementException.class.getName(), SecurityException.class.getName());
+        StaleIndexException.class.getName(), QuorumNotReachedException.class.getName(),
+        FeatureNotImplementedException.class.getName(), TriggerExecutionException.class.getName(), LockException.class.getName(),
+        IllegalArgumentException.class.getName(), NoSuchElementException.class.getName(), SecurityException.class.getName());
   }
 
   /** A 503 keeps the retry contract: a rebuilt type has to be retryable, or a NeedRetryException comes back instead. */
@@ -181,6 +219,12 @@ class Issue11045RemoteExceptionTypeTest {
     assertThat(component.manageException(503, body(LockTimeoutException.class.getName(), "Timeout on locking"), "command"))
         .isExactlyInstanceOf(LockTimeoutException.class);
     assertThat(component.manageException(503, body(CommandExecutionException.class.getName(), "Transient"), "command"))
+        .isExactlyInstanceOf(NeedRetryException.class);
+    // Issue #14300: a cluster with no leader or no quorum refused the request before running it. Not NeedRetryExceptions on the
+    // server, so its transaction loop does not repeat the wait, and retryable for the caller of the driver all the same
+    assertThat(component.manageException(503, body(LeaderNotAvailableException.class.getName(), "No leader"), "command"))
+        .isExactlyInstanceOf(NeedRetryException.class);
+    assertThat(component.manageException(503, body(ReadConsistencyNotConfirmedException.class.getName(), "No quorum"), "command"))
         .isExactlyInstanceOf(NeedRetryException.class);
   }
 

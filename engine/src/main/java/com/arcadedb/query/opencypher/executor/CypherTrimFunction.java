@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.function.text.TrimFunction;
@@ -33,6 +34,13 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * Returns null if any argument is null (Cypher behavior).
  */
 public class CypherTrimFunction implements StatelessFunction {
+  /**
+   * Appended by the parser to the mode of {@code trim(mode FROM s)}, written without a trim character: that form strips the
+   * whitespace. The absence travels in the mode, which is never user data, because a written {@code ''} is an argument error
+   * (issue #13949) and so cannot stand for "none".
+   */
+  public static final String WHITESPACE_MODE_SUFFIX = " WHITESPACE";
+
   @Override
   public String getName() {
     return "trim";
@@ -70,9 +78,8 @@ public class CypherTrimFunction implements StatelessFunction {
       final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
       if (source == null || trimChar == null)
         return null;
-      if (trimChar.isEmpty())
-        return source.strip();
-      return TrimFunction.stripLeading(TrimFunction.stripTrailing(source, trimChar), trimChar);
+      // an empty set removes nothing: the source comes back unchanged, as Neo4j answers (issue #13949)
+      return TrimFunction.strip(source, trimChar, true, true);
     }
 
     if (args.length == 3) {
@@ -84,21 +91,29 @@ public class CypherTrimFunction implements StatelessFunction {
       // argument, at position 2 in this form.
       final String mode = args[0] != null ? args[0].toString() : null;
       final String source = CypherFunctionHelper.requireStringArgument(args[2], getName());
-      final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
-      if (source == null || trimChar == null)
-        return null;
-      if (trimChar.isEmpty()) {
-        return switch (mode) {
+      if (mode != null && mode.endsWith(WHITESPACE_MODE_SUFFIX)) {
+        // no trim character written: the whitespace is stripped
+        if (source == null)
+          return null;
+        return switch (mode.substring(0, mode.length() - WHITESPACE_MODE_SUFFIX.length())) {
           case "LEADING" -> source.stripLeading();
           case "TRAILING" -> source.stripTrailing();
           default -> source.strip();
         };
       }
 
+      final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
+      // a null mode is a null answer, as a null operand is: it was a NullPointerException on the switch (issue #12744)
+      if (source == null || trimChar == null || mode == null)
+        return null;
+      // a written empty trim character is an argument error, as in Neo4j: it used to strip the whitespace (issue #13949)
+      if (trimChar.isEmpty())
+        throw new CommandSemanticException("The argument `trimCharacterString` in the `trim()` function must not be empty");
+
       return switch (mode) {
         case "LEADING" -> TrimFunction.stripLeading(source, trimChar);
         case "TRAILING" -> TrimFunction.stripTrailing(source, trimChar);
-        default -> TrimFunction.stripLeading(TrimFunction.stripTrailing(source, trimChar), trimChar);
+        default -> TrimFunction.strip(source, trimChar, true, true);
       };
     }
 

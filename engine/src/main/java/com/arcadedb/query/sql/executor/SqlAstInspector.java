@@ -84,6 +84,8 @@ public final class SqlAstInspector {
     }
   };
 
+  private static final String[] NO_NAMES = new String[0];
+
   private SqlAstInspector() {
   }
 
@@ -307,6 +309,25 @@ public final class SqlAstInspector {
     for (int i = 0; i < count; i++)
       builder.append(i > 0 ? "," : "").append(numbers[i]);
     return builder.append("*/").toString();
+  }
+
+  /**
+   * The names of the functions called anywhere in {@code root} by a name with a dot in it, which is how a function of a library is
+   * called ({@code `lib.fn`(...)}), each once, in the order the tree holds them. What a library function does is its body, which
+   * the tree does not hold: whoever classifies the fragment resolves these names against the database it runs on. Empty for the
+   * fragments that call none, nearly all of them.
+   */
+  public static String[] dottedFunctionNames(final Object root) {
+    final List<String> names = new ArrayList<>(0);
+    allNodesMatch(root, node -> {
+      if (node instanceof FunctionCall call && call.getName() != null) {
+        final String name = call.getName().getStringValue();
+        if (name != null && name.indexOf('.') > 0 && !names.contains(name))
+          names.add(name);
+      }
+      return true;
+    });
+    return names.isEmpty() ? NO_NAMES : names.toArray(new String[0]);
   }
 
   /**

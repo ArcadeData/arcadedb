@@ -22,10 +22,12 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -43,6 +45,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntFunction;
@@ -54,6 +57,9 @@ public class Statement extends SimpleNode {
    * of them plans without the key indexes of the types it reads (issue #9615), see {@link #openResultSetPlanningAgainOnStaleIndex}.
    */
   protected static final int STALE_INDEX_PLAN_MAX_ATTEMPTS = 3;
+
+  /** The variable a sub-query reads the enclosing query through. */
+  static final String PARENT_VARIABLE = "$parent";
 
   // Only for internal use!!! (caching)
   public Statement originalStatement;
@@ -69,10 +75,18 @@ public class Statement extends SimpleNode {
   // Valid because nothing adds a statement to a parsed tree after it is classified: rewrites happen on the text before
   // parsing and planners work on copy(), which starts with no memo.
   private transient volatile NestedClassification nestedClassification;
+  // Memo of dottedFunctionNames(): the same reflective walk of the immutable tree, once per parsed instance
+  private transient volatile String[] dottedFunctionNames;
   // Memo of positionalParameterBounds(): the same reflective walk of the immutable tree, once per parsed instance
   private transient volatile ParameterBounds positionalParameterBounds;
   // Memo of placeholders(): the ? and :name nodes of the tree, in the order the walk meets them, or null when it cannot be read
   private transient volatile InputParameter[] placeholders;
+  // Set while the statement is built, before it is handed out, on a statement written with more literals than a shape records
+  // (issue #12605, see excludeFromPlanCache()). A copy of a statement whose plans can reach the cache carries it, since the
+  // planners work on copies of the nested statements: SELECT (its own plan) and UPDATE/DELETE (their source plan) do. A statement
+  // type that starts caching a plan of its own must be marked where the AST builder creates it (SQLASTBuilder.planned) and carry
+  // the mark in its copy() too
+  transient boolean excludedFromPlanCache;
 
   /**
    * How many positional values a statement must be bound to ({@code required}) and may be bound to ({@code accepted}).
@@ -328,8 +342,65 @@ public class Statement extends SimpleNode {
     throw new UnsupportedOperationException("IMPLEMENT copy() ON " + getClass().getSimpleName());
   }
 
+  /**
+   * Whether this statement, used as a sub-query, reads the record of the enclosing query ({@code $parent}): the planner asks it
+   * of every statement between parentheses in a projection, a WHERE or a LET, to run it once or once per row.
+   * <p>
+   * Only the kinds whose plan runs when its rows are pulled answer: SELECT, MATCH, TRAVERSE, the statements that wrap one of
+   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull (an INSERT that
+   * reads nothing of the outer row runs once, one that does runs for each row, issue #15255). The plan of every
+   * other kind (UPDATE, DELETE, MOVE VERTEX, DDL, script statements) only runs through its own {@code executeInternal()}:
+   * pulled as a sub-query it answers no row and writes nothing, so such a statement is refused here, with an error that says
+   * what a sub-query takes, rather than accepted and silently skipped. It used to end in a bare
+   * {@code UnsupportedOperationException("Implement XStatement.refersToParent()")}.
+   */
   public boolean refersToParent() {
-    throw new UnsupportedOperationException("Implement " + getClass().getSimpleName() + ".refersToParent()");
+    throw new CommandExecutionException(
+        "This statement cannot be used as a sub-query, only SELECT, MATCH, TRAVERSE, INSERT, CREATE VERTEX and CREATE EDGE can: " + this);
+  }
+
+  /**
+   * The answer to {@link #refersToParent()} for the kinds that do not walk their own parts: correlated when the rendered text
+   * names the {@code $parent} variable outside a string literal.
+   * <p>
+   * The text is the authority rather than a walk of the parts, because the walk is only as complete as its least complete
+   * node (an array selector, an UPDATE item and an INSERT body answer nothing), and the two mistakes do not cost the same: a
+   * reference that is missed plans the statement as a global LET, where it runs once without the outer row, while one that
+   * is seen where there is none only runs the statement once per row. A reference inside a sub-query of the statement counts
+   * as well, as it does for a SELECT ({@code SubqueryExpression.refersToParent()}, issue #12714): how far up it reads depends
+   * on the contexts between, which the text does not tell. It is asked while planning, never per record.
+   */
+  protected boolean namesParentVariable() {
+    return namesParentVariable(toString());
+  }
+
+  /**
+   * True when {@code text}, a rendered statement, names the {@code $parent} variable. A quoted string literal is skipped, so
+   * {@code SET note = 'see $parent'} names nothing, and so are a back-quoted identifier, which is a property name
+   * ({@code SET `see $parent` = 1}), and a longer variable that only starts with it ({@code $parentId}).
+   * A literal left open means the text was not read the way the parser reads it: the answer is then the cautious one.
+   */
+  static boolean namesParentVariable(final String text) {
+    final int length = text.length();
+    char quote = 0;
+    for (int i = 0; i < length; i++) {
+      final char c = text.charAt(i);
+      if (quote == '\'' || quote == '"') {
+        if (c == '\\')
+          i++;
+        else if (c == quote)
+          quote = 0;
+      } else if (c == '`')
+        quote = quote == '`' ? 0 : '`';
+      else if (quote == 0 && (c == '\'' || c == '"'))
+        quote = c;
+      else if (quote == 0 && c == '$' && text.regionMatches(true, i, PARENT_VARIABLE, 0, PARENT_VARIABLE.length())) {
+        final int end = i + PARENT_VARIABLE.length();
+        if (end == length || !Character.isJavaIdentifierPart(text.charAt(end)))
+          return true;
+      }
+    }
+    return (quote == '\'' || quote == '"') && text.toLowerCase(Locale.ROOT).contains(PARENT_VARIABLE);
   }
 
   /**
@@ -340,6 +411,20 @@ public class Statement extends SimpleNode {
    */
   public boolean isIdempotent() {
     return isIdempotentItself() && nestedClassification().idempotent();
+  }
+
+  /**
+   * The names of the functions this statement calls, at any depth, by a name with a dot in it: the shape of a call into a function
+   * library, whose body the statement does not hold ({@link SqlAstInspector#dottedFunctionNames}). Computed once per parsed
+   * instance, and an empty array, shared, for the statements that call none.
+   */
+  public String[] getDottedFunctionNames() {
+    String[] result = dottedFunctionNames;
+    if (result == null) {
+      result = SqlAstInspector.dottedFunctionNames(this);
+      dottedFunctionNames = result;
+    }
+    return result;
   }
 
   /**
@@ -515,6 +600,25 @@ public class Statement extends SimpleNode {
 
   public boolean executionPlanCanBeCached() {
     return false;
+  }
+
+  /**
+   * Keeps the plans of this statement, and of every statement nested in it, out of the execution plan cache: the statement was
+   * parsed from a text with more literals than {@link LiteralParameterizer#MAX_LITERALS}, which the statement cache keeps out
+   * too (issue #12350). Every key a plan of it could be cached under - its own text, the rendered read side of an UPDATE or
+   * DELETE, the rendered text of a LET subquery - can hold every literal, so only an exact resend could hit the entry, while the
+   * plan holds the tree for as long as it lives (issue #12605). The literals can be in any nested statement, so the AST builder
+   * calls this on each SELECT, UPDATE and DELETE as it creates it, and the parser on the statement it hands out: no walk of the
+   * finished tree is needed, which for such a text is tens of thousands of nodes on every execution, and could not mark anything
+   * where the fields of the tree cannot be read reflectively. Called while the statement is built only, before it is handed out.
+   */
+  public void excludeFromPlanCache() {
+    excludedFromPlanCache = true;
+  }
+
+  /** Whether {@link #excludeFromPlanCache()} was called on this statement. */
+  public boolean isExcludedFromPlanCache() {
+    return excludedFromPlanCache;
   }
 
   /**

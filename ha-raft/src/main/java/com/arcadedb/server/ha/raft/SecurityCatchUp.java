@@ -131,6 +131,9 @@ final class SecurityCatchUp implements AutoCloseable {
    */
   private static final long START_JITTER_MS      = 3_000L;
 
+  /** The least time between two requests {@link #askAgainIfUnconfirmed} submits. */
+  static final long UNCONFIRMED_RETRY_INTERVAL_MS = 30_000L;
+
   /** Latch value meaning nobody holds the once-per-start request. Tokens are always greater than zero. */
   private static final long FREE = 0L;
 
@@ -138,6 +141,12 @@ final class SecurityCatchUp implements AutoCloseable {
 
   /** The file a pending forced seed is kept in across restarts (issue #7752), in the state-machine directory. */
   static final String FORCED_SEED_MARKER = "security-reseed-required";
+
+  /**
+   * The file that records, across restarts, that this node's security documents have not been confirmed against a
+   * leader since its last snapshot install. Kept beside {@link #FORCED_SEED_MARKER}, in the state-machine directory.
+   */
+  static final String UNCONFIRMED_MARKER = "security-unconfirmed-since-install";
 
   /**
    * The once-per-start latch, as the token of the request that currently holds it, or {@link #FREE}.
@@ -162,6 +171,28 @@ final class SecurityCatchUp implements AutoCloseable {
   private final AtomicBoolean      forceSeed           = new AtomicBoolean();
   /** Where {@link #forceSeed} is kept across restarts, or null when there is nowhere to keep it (issue #7752). */
   private volatile Path            forcedSeedMarker;
+  /**
+   * Set by every snapshot install, and by a restart that finds {@link #UNCONFIRMED_MARKER}: this node's users, groups
+   * and API tokens are not in the snapshot, so until a leader has answered this node's catch-up - in step, or seeded
+   * with nothing left uncommitted - they may be older than the cluster's. While it is set this node does not publish
+   * its own copies to the cluster (see {@code ArcadeStateMachine.securitySeedRefusal}) and reports a leader service
+   * gap, so leadership is handed to a peer that is not in this state.
+   * <p>
+   * Cleared only by an attempt that started after the last install: {@link #installGeneration} tells the two apart.
+   */
+  private final AtomicBoolean      unconfirmed         = new AtomicBoolean();
+  /** Counted up by every snapshot install, so an answer to a request made before the latest one clears nothing. */
+  private final AtomicLong         installGeneration   = new AtomicLong();
+  /** Where {@link #unconfirmed} is kept across restarts, or null when there is nowhere to keep it. */
+  private volatile Path            unconfirmedMarker;
+  /**
+   * Set by {@link #close()}, under the {@link #unconfirmed} lock, and never cleared. An attempt that outlives its state
+   * machine (the close waits for it only so long) must not clear the marker, which a replacement state machine may have
+   * written for an install of its own since.
+   */
+  private          boolean         closedForConfirmation;
+  /** When {@link #askAgainIfUnconfirmed} last submitted a request, in nanoseconds; 0 before the first. */
+  private volatile long            lastUnconfirmedRetryNanos;
   /**
    * The executor's current worker, recorded by its thread factory, so {@link #awaitTermination(long)} can tell by
    * identity that it is running on it (issue #8364). One worker at a time, and one running a task is never replaced.
@@ -275,14 +306,15 @@ final class SecurityCatchUp implements AutoCloseable {
   /**
    * What one attempt did, as the once-per-start latch sees it (issue #8034).
    * <p>
-   * The distinction the latch needs is not success versus failure - a leader that answers "you are three
-   * documents behind, and two of them would not commit" has answered - but <b>asked</b> versus <b>did not
-   * ask</b>. Only {@link #ASKED} spends the request.
+   * The distinction the latch needs is <b>asked</b> versus <b>did not ask</b>, with one exception: a leader that
+   * answers "you are behind, and these documents would not commit" has answered, but it has not put this node back in
+   * step, so that answer is retried like a failed dial (issue #13447, see {@link #outcomeOfAnswer}). Only
+   * {@link #ASKED} spends the request.
    */
   enum Outcome {
     /**
-     * A peer answered, whether it seeded anything or reported failures. The request is spent: retrying it here
-     * would submit the same documents again.
+     * The leader answered that this node is in step, or seeded every document it was behind on. The request is
+     * spent: there is nothing left to ask for.
      */
     ASKED,
     /**
@@ -292,8 +324,9 @@ final class SecurityCatchUp implements AutoCloseable {
      */
     NOBODY_TO_ASK,
     /**
-     * The dial failed for a reason a later attempt might not hit. The latch is left alone here - {@link #run}
-     * owns it across the retry budget and releases it once the budget is spent.
+     * The dial failed for a reason a later attempt might not hit, or the leader answered with documents it could
+     * not commit (issue #13447). The latch is left alone here - {@link #run} owns it across the retry budget and
+     * releases it once the budget is spent.
      */
     TRANSIENT_FAILURE
   }
@@ -368,6 +401,7 @@ final class SecurityCatchUp implements AutoCloseable {
    * configuration directory, because that is the volume whose writes failed.
    */
   void afterSnapshotInstall(final ArcadeDBServer server, final RaftHAServer raft, final boolean undurableSecurityCovered) {
+    markUnconfirmed();
     if (undurableSecurityCovered)
       // Under the same lock as forcedSeedMade, so an attempt finishing on the worker cannot read the flag clear, lose
       // the race to this install and then delete the marker it re-armed
@@ -398,21 +432,104 @@ final class SecurityCatchUp implements AutoCloseable {
           "A forced re-seed of the security documents was still pending when this node stopped: asking the leader for "
               + "them at the first opportunity (issue #7752)");
     }
+    unconfirmedMarker = directory.toPath().resolve(UNCONFIRMED_MARKER);
+    if (Files.exists(unconfirmedMarker)) {
+      unconfirmed.set(true);
+      LogManager.instance().log(this, Level.INFO,
+          "This node's security documents were not confirmed against a leader since its last snapshot install when it "
+              + "stopped: it does not seed them to the cluster, and does not keep leadership, until a leader confirms them");
+    }
+  }
+
+  /**
+   * Records that this node's security documents are not confirmed since a snapshot install, in memory and in
+   * {@link #UNCONFIRMED_MARKER}. Under the same lock as {@link #confirmedSince}, so an attempt finishing on the worker
+   * cannot clear the state an install has just set.
+   */
+  private void markUnconfirmed() {
+    synchronized (unconfirmed) {
+      installGeneration.incrementAndGet();
+      unconfirmed.set(true);
+      writeMarker(unconfirmedMarker, "the unconfirmed state of the security documents");
+    }
+  }
+
+  /** The install generation an attempt about to ask the leader records, for {@link #confirmedSince}. */
+  long installGeneration() {
+    return installGeneration.get();
+  }
+
+  /**
+   * A leader answered this node's catch-up with nothing left uncommitted: in step, or seeded. Clears the unconfirmed
+   * state and its marker, unless a snapshot install happened after the attempt recorded {@code generation}, whose
+   * documents that answer does not cover, or this instance was closed: the marker it shares with a replacement state
+   * machine may record that one's install.
+   */
+  void confirmedSince(final long generation) {
+    synchronized (unconfirmed) {
+      if (closedForConfirmation || installGeneration.get() != generation || !unconfirmed.get())
+        return;
+      unconfirmed.set(false);
+      final Path marker = unconfirmedMarker;
+      if (marker != null)
+        try {
+          Files.deleteIfExists(marker);
+        } catch (final IOException e) {
+          // A marker left behind only means one more catch-up round trip after the next restart
+          LogManager.instance().log(this, Level.FINE, "Could not remove '%s': %s", marker, e.getMessage());
+        }
+    }
+    LogManager.instance().log(this, Level.FINE, "Security documents confirmed against the leader");
+  }
+
+  /**
+   * Whether this node's security documents have not been confirmed against a leader since its last snapshot install.
+   * One volatile read: asked on every health tick and before every cluster security seed.
+   */
+  boolean isUnconfirmedSinceInstall() {
+    return unconfirmed.get();
+  }
+
+  /**
+   * Asks the leader again while this node's documents are unconfirmed and no request is in flight, at most every
+   * {@link #UNCONFIRMED_RETRY_INTERVAL_MS}. Without it a catch-up whose attempts all reported documents the leader could
+   * not commit left the state set until the next leader change or install, even after the leader's owed seed had put
+   * the documents back in step. Driven by the capability monitor's schedule on every role; a no-op on the leader, which
+   * has nobody to ask, and one volatile read while the documents are confirmed.
+   *
+   * @return whether a request was submitted
+   */
+  boolean askAgainIfUnconfirmed(final ArcadeDBServer server, final RaftHAServer raft, final long nowNanos) {
+    if (!unconfirmed.get() || server == null || raft == null || raft.isLeader())
+      return false;
+    final long last = lastUnconfirmedRetryNanos;
+    if (last != 0L && nowNanos - last < TimeUnit.MILLISECONDS.toNanos(UNCONFIRMED_RETRY_INTERVAL_MS))
+      return false;
+    // Only while nobody holds the latch: a request in flight, an install's included, answers for this one
+    final long token = tryTakeRequest();
+    if (token == FREE)
+      return false;
+    lastUnconfirmedRetryNanos = nowNanos == 0L ? 1L : nowNanos;
+    submit(token, server, raft, "security documents not confirmed since a snapshot install", false);
+    return true;
   }
 
   private void writeForcedSeedMarker() {
-    final Path marker = forcedSeedMarker;
+    writeMarker(forcedSeedMarker, "the pending security re-seed");
+  }
+
+  private void writeMarker(final Path marker, final String what) {
     if (marker == null)
       return;
     try {
       Files.createFile(marker);
       syncDirectory(marker.getParent());
     } catch (final FileAlreadyExistsException alreadyPending) {
-      // Pending already: the marker records THAT a seed is owed, not how many
+      // Recorded already: the marker records THAT the state holds, not how many times it was set
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING,
-          "Could not record the pending security re-seed in '%s'; it is still made, but a restart before it commits "
-              + "forgets it: %s", e, marker, e.getMessage());
+          "Could not record %s in '%s'; it holds in memory, but a restart forgets it: %s", e, what, marker,
+          e.getMessage());
     }
   }
 
@@ -431,14 +548,24 @@ final class SecurityCatchUp implements AutoCloseable {
   }
 
   /**
-   * How an attempt that reached the leader ends. Answered, whether or not every document committed: a partial failure
-   * is the leader's report, not a transport failure, and retrying it would submit the same documents again - except for
-   * a FORCED seed (issue #7752), where submitting them again is the point. That one is this node's only way back from
-   * security files a snapshot install left stale, and leaving it to the next trigger could leave them stale for good
-   * on a quiet cluster, so it is retried like a transient failure, with the same bounded backoff.
+   * How an attempt that reached the leader ends: spent when every document this node was behind on committed (or none
+   * was), retried like a transient failure, with the same bounded backoff, when the leader reported documents it could
+   * not commit.
+   * <p>
+   * A partial failure used to spend the request unless the seed was FORCED (issue #7752), on the reasoning that it is
+   * the leader's report and retrying would submit the same documents again. But submitting them again is the point
+   * whenever they did not commit, forced or not (issue #13447): the leader has just told this node that it is out of
+   * step, nothing else asks again on a quiet cluster, and the usual cause clears by itself within seconds. During a
+   * rolling restart the capability gate (issue #7511) refuses the group and API-token entries while the NEXT peer is
+   * still booting and has not advertised its capabilities, and before this a node whose catch-up overlapped that window
+   * kept its stale groups and tokens until an operator read the log. A retry costs one round trip: it carries this
+   * node's fingerprints again, so the leader submits nothing once they match.
+   * <p>
+   * When the budget is spent the latch is released ({@link #run}), so the next leader this node observes is asked
+   * again, and the leader keeps the seed owed meanwhile ({@code MembershipSecuritySeeder.rerunOwedSeedIfDue}).
    */
-  static Outcome outcomeOfAnswer(final boolean forced, final List<String> failedSeeds) {
-    return forced && !failedSeeds.isEmpty() ? Outcome.TRANSIENT_FAILURE : Outcome.ASKED;
+  static Outcome outcomeOfAnswer(final List<String> failedSeeds) {
+    return failedSeeds.isEmpty() ? Outcome.ASKED : Outcome.TRANSIENT_FAILURE;
   }
 
   /**
@@ -497,7 +624,7 @@ final class SecurityCatchUp implements AutoCloseable {
       final boolean waitForCatchUp) {
     long backoffMs = TRANSIENT_BACKOFF_MS;
     for (int attempt = 1; ; attempt++) {
-      if (settle(token, attemptOnce(server, raft, reason, waitForCatchUp && attempt == 1)))
+      if (settle(token, attemptOnce(server, raft, reason, waitForCatchUp && attempt == 1, attempt >= TRANSIENT_ATTEMPTS)))
         return;
 
       if (attempt >= TRANSIENT_ATTEMPTS) {
@@ -525,9 +652,13 @@ final class SecurityCatchUp implements AutoCloseable {
   /**
    * One attempt, classified for {@link #settle}: did it put the question to a peer, find nobody to put it to,
    * or fail for a reason a later attempt might not hit?
+   *
+   * @param lastAttempt whether {@link #run} retries no further after this one, which decides how loudly a seed the
+   *                    leader could not commit is reported: a WARNING while this node is about to ask again, SEVERE
+   *                    once it is not (issue #13447)
    */
   private Outcome attemptOnce(final ArcadeDBServer server, final RaftHAServer raft, final String reason,
-      final boolean waitForCatchUp) {
+      final boolean waitForCatchUp, final boolean lastAttempt) {
     try {
       if (waitForCatchUp) {
         // Before the catch-up wait, not after: the point is to spread the arrivals at the leader, and the wait
@@ -570,6 +701,11 @@ final class SecurityCatchUp implements AutoCloseable {
         // theirs, which in the scenario this class exists for are the NEWER ones. So the outcome is
         // NOBODY_TO_ASK rather than ASKED: the request is kept, and made on the leader change that puts this
         // node back under somebody who can answer it.
+        //
+        // Those seeds are the way this node's copies WOULD reach the cluster while it leads, so they are held back
+        // for as long as its documents are unconfirmed since a snapshot install (isUnconfirmedSinceInstall): every
+        // seed is refused, every catch-up request is answered with a retryable 503, and the state
+        // counts as a leader service gap, so leadership is handed to a peer that is not in it.
         LogManager.instance().log(this, Level.INFO,
             "This node leads the cluster by the time its security catch-up ran (after %s), so there was no peer "
                 + "to validate its %s, %s and %s against and none was asked. Leading does not publish this "
@@ -583,6 +719,8 @@ final class SecurityCatchUp implements AutoCloseable {
       // Read BEFORE the fingerprints the request carries, so a match proves the documents are the cluster's as of
       // at least this position (issue #8346). See RuntimeJoinDetector.onSecurityDocumentsMatchedLeader.
       final long appliedBeforeRead = raft.getLastAppliedIndex();
+      // Read before the fingerprints too: an install after this point replaces documents the answer did not cover
+      final long generation = installGeneration();
       final boolean force = takeForcedSeed();
       final ClusterSecuritySeedQuery.SeedAnswer answer;
       try {
@@ -591,9 +729,11 @@ final class SecurityCatchUp implements AutoCloseable {
         forcedSeedNotMade(force);
         throw e;
       }
-      if (answer.failedSeeds().isEmpty())
+      if (answer.failedSeeds().isEmpty()) {
         forcedSeedMade(force);
-      else
+        // In step, or seeded with every document committed: this node's copies are the cluster's again
+        confirmedSince(generation);
+      } else
         forcedSeedNotMade(force);
       if (answer.upToDate())
         // The leader compared and submitted nothing. On a runtime joiner that caught up by snapshot install past its
@@ -604,13 +744,23 @@ final class SecurityCatchUp implements AutoCloseable {
       if (failed.isEmpty())
         LogManager.instance().log(this, Level.FINE,
             "Cluster security documents are in step after %s", reason);
-      else
-        LogManager.instance().log(this, Level.SEVERE,
+      else if (!lastAttempt)
+        LogManager.instance().log(this, Level.WARNING,
             "After %s this node asked the leader to re-seed the cluster security documents and these did not "
-                + "commit: %s. Until they do, this node serves requests against its own copy of them - which can "
-                + "still hold a user dropped, a group narrowed or a token revoked while it was away. Re-POST this "
-                + "node to %s on any member to retry", reason, String.join(", ", failed), "/api/v1/cluster/peer");
-      return outcomeOfAnswer(force, failed);
+                + "commit: %s. Until they do, this node serves requests against its own copy of them. It asks the "
+                + "leader again shortly (issue #13447)", reason, String.join(", ", failed));
+      else
+        // "Any OTHER member": this node refuses to add itself (SelfJoinNotSupportedException), so the node that logs
+        // this line is the one place the advice would not work (issue #13447).
+        LogManager.instance().log(this, Level.SEVERE,
+            "After %s this node tried %d times to have the leader re-seed the cluster security documents, and at the "
+                + "last try these did not commit: %s. Until they do, this node serves requests against its own copy of them - which can "
+                + "still hold a user dropped, a group narrowed or a token revoked while it was away. This node asks "
+                + "again at the next leader change, and the leader runs the seed again, for as long as it leads, once "
+                + "every peer advertises the security entry capabilities (issue #7511); its own log says which peer "
+                + "has not. To retry by hand, re-POST this node to %s on any OTHER member: this node itself refuses "
+                + "to add itself", reason, TRANSIENT_ATTEMPTS, String.join(", ", failed), "/api/v1/cluster/peer");
+      return outcomeOfAnswer(failed);
     } catch (final InterruptedException e) {
       // Interrupted in the jitter or in the catch-up wait, so the dial never happened. Nothing is retried on a
       // thread that is being shut down, but the request must not be recorded as made either (issue #8034).
@@ -618,7 +768,7 @@ final class SecurityCatchUp implements AutoCloseable {
       return Outcome.NOBODY_TO_ASK;
     } catch (final Exception e) {
       // Transient by assumption - an unresolvable leader, a refused connection, a timeout - so the caller
-      // retries. What is NOT retried is a leader that answered: see the return above.
+      // retries. A leader that answered with documents it could not commit is retried too: see the return above.
       LogManager.instance().log(this, Level.FINE,
           "Could not ask the leader to bring this node's security documents back in step after %s: %s", reason,
           e.getMessage());
@@ -632,6 +782,9 @@ final class SecurityCatchUp implements AutoCloseable {
    */
   @Override
   public void close() {
+    synchronized (unconfirmed) {
+      closedForConfirmation = true;
+    }
     executor.shutdownNow();
   }
 
