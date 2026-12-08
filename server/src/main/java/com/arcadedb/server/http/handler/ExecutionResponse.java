@@ -19,6 +19,8 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.HeaderMap;
 import io.undertow.util.Headers;
@@ -48,6 +50,11 @@ public class ExecutionResponse {
    * for the idempotency cache: {@link #send} must not write it again (issue #8331).
    */
   private boolean      alreadySent;
+  /**
+   * True when the heap the body takes has been charged to the budget the queries share by the handler that built it, until the exchange
+   * completes (see {@link #holding}): a large body that arrives without that is charged when it is sent.
+   */
+  private boolean      accounted;
 
   public ExecutionResponse(final int code, final String response) {
     this.code = code;
@@ -141,6 +148,19 @@ public class ExecutionResponse {
         target.put(HttpString.tryFromString(headers[i]), headers[i + 1]);
   }
 
+  /**
+   * Declares that the handler built the body of this response under {@code heap}: what the heap holds is replaced by what the body
+   * takes while it goes out, and given back to the budget when the exchange completes. The response is refused here, before it is
+   * returned, when the budget cannot hold it.
+   *
+   * @return this response, for chaining
+   */
+  public ExecutionResponse holding(final ResponseHeap heap, final HttpServerExchange exchange) {
+    heap.holdUntilSent(bodyBytes(), exchange);
+    accounted = true;
+    return this;
+  }
+
   public void send(final HttpServerExchange exchange) {
     if (alreadySent)
       return;
@@ -152,6 +172,7 @@ public class ExecutionResponse {
           "Discarded a %d response to a request whose response had already been started", code);
       return;
     }
+    holdBody(exchange);
     exchange.setStatusCode(code);
     applyHeaders(exchange.getResponseHeaders());
     if (code == StatusCodes.NOT_MODIFIED)
@@ -162,5 +183,26 @@ public class ExecutionResponse {
       exchange.getResponseSender().send(ByteBuffer.wrap(binary));
     } else
       exchange.getResponseSender().send(response);
+  }
+
+  /**
+   * Charges the body to the heap budget until the exchange completes, when the handler did not (see {@link #holding}) and it is large
+   * enough to matter: while it goes out the response is its text and the bytes it is encoded to, and a client that reads slowly keeps
+   * both for as long as it takes. Refuses the response when the budget cannot hold it, before a byte of it is sent.
+   */
+  private void holdBody(final HttpServerExchange exchange) {
+    if (accounted)
+      return;
+    final long bytes = bodyBytes();
+    if (bytes < QueryHeapTracker.UNRESERVED_BYTES || !QueryHeapBudget.isEnabled())
+      return;
+    try (final ResponseHeap heap = new ResponseHeap("HTTP response")) {
+      heap.holdUntilSent(bytes, exchange);
+    }
+  }
+
+  /** The heap the body takes while it goes out: the text of the response and the bytes it is encoded to. */
+  private long bodyBytes() {
+    return binary != null ? binary.length : response != null ? 2L * response.length() : 0L;
   }
 }

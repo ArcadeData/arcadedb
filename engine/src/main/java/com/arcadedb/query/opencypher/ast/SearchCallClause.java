@@ -52,10 +52,15 @@ public class SearchCallClause extends CallClause {
 
   public SearchCallClause(final String variable, final Expression indexName, final Expression queryVector,
       final WhereClause where, final Expression limit, final String scoreVariable) {
+    this(variable, indexName, queryVector, where, limit, scoreVariable, false);
+  }
+
+  public SearchCallClause(final String variable, final Expression indexName, final Expression queryVector,
+      final WhereClause where, final Expression limit, final String scoreVariable, final boolean relationship) {
     super(VectorSearchClauseProcedure.NAME, List.of(indexName, queryVector, limit), yieldItems(variable, scoreVariable), null,
         false);
     this.procedure = new VectorSearchClauseProcedure(variable, where != null ? where.getConditionExpression() : null,
-        scoreVariable);
+        scoreVariable, relationship);
     this.variable = variable;
     this.scoreVariable = scoreVariable;
     this.indexName = indexName;
