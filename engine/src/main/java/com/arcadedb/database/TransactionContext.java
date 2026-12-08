@@ -7252,6 +7252,12 @@ public class TransactionContext implements Transaction {
     if (unidirectionalEdgeTargets != null && explicitLockedFiles == null)
       unidirectionalEdgeTargets.forEach(target -> modifiedFiles.add((int) (target >>> UNIDIRECTIONAL_TARGET_BUCKET_SHIFT)));
 
+    // #15359: the same holds for the vertices this transaction named by a RID it read (#15007). A delete is published before the
+    // deleting commit records it (TransactionManager.recordsDeleted), while it holds the lock of the vertex's bucket: without that
+    // lock the check could run in between, find nothing recorded, and commit a relationship to the RID of a vertex that is gone
+    if (verticesReadByRid != null && explicitLockedFiles == null)
+      verticesReadByRid.forEach((bucketId, position) -> modifiedFiles.add(bucketId));
+
     for (final Integer fid : newPageCounters.keySet())
       modifiedFiles.add(fid);
 
@@ -7562,7 +7568,8 @@ public class TransactionContext implements Transaction {
    * deleted by a commit after this transaction began, unless this transaction created the vertex there. For a write that names a
    * vertex by a RID it read (the other end of a relationship it re-creates): once that vertex is deleted, its RID can be taken by a
    * vertex created since, and the commit would join the relationship to it. Checked under the commit lock, with the deletes
-   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too.
+   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too. The commit locks the
+   * bucket of the vertex for the check (#15359), so a delete that is published but not yet recorded is waited for.
    */
   public void requireVertexNotDeletedSinceBegin(final RID rid) {
     if (verticesReadByRid == null)

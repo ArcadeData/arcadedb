@@ -28,6 +28,7 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.FailPoints;
 import org.junit.jupiter.api.Test;
 
 import java.util.Iterator;
@@ -328,6 +329,90 @@ class GraphReachedRecordConcurrentDeleteTest extends TestHelper {
 
     assertThat(failure).isNull();
     assertThat(count()).isEqualTo(1L);
+  }
+
+  // Regression: #15359
+  /**
+   * Regression for #15359: the delete of a vertex is published before the deleting commit records it for the check of #15007
+   * ({@code TransactionManager.recordsDeleted}), while it still holds the lock of the vertex's bucket. A transaction that named the
+   * vertex by its RID but writes nothing in that bucket used to take no lock on it, so its commit could run the check in that window,
+   * find nothing recorded, and commit the relationship to the RID of a vertex that is gone (a Cypher label write then left a self
+   * loop). The commit now locks the bucket of every vertex it named, so it waits for the delete to be recorded and is refused.
+   */
+  @Test
+  void aVertexDeletedByACommitStillRecordingItsDeletesRefusesTheCommit() throws Exception {
+    createRidReuseTypes();
+    final RID neighbour = newVertex("neighbour");
+
+    final CountDownLatch firstStarted = new CountDownLatch(1);
+    final CountDownLatch deletePublished = new CountDownLatch(1);
+    final CountDownLatch releaseDelete = new CountDownLatch(1);
+    final CountDownLatch commitFirst = new CountDownLatch(1);
+    final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+    final AtomicReference<Throwable> deleteFailure = new AtomicReference<>();
+
+    final Thread first = new Thread(() -> {
+      try {
+        database.begin();
+        try {
+          require(neighbour);
+        } finally {
+          firstStarted.countDown();
+        }
+        if (!commitFirst.await(WAIT_S, TimeUnit.SECONDS))
+          throw new IllegalStateException("the delete was not published within " + WAIT_S + "s");
+        database.commit();
+      } catch (final Throwable e) {
+        firstFailure.set(e);
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+    }, "first");
+
+    final Thread deleter = new Thread(() -> {
+      try {
+        database.transaction(() -> database.lookupByRID(neighbour, false).delete());
+      } catch (final Throwable e) {
+        deleteFailure.set(e);
+      }
+    }, "deleter");
+
+    // The deleting commit stops after publishing its pages and before recording its deletes, with its file locks held
+    FailPoints.arm(FailPoints.COMMIT_AFTER_PUBLISH, point -> {
+      if (Thread.currentThread() != deleter)
+        return;
+      deletePublished.countDown();
+      try {
+        if (!releaseDelete.await(WAIT_S, TimeUnit.SECONDS))
+          throw new IllegalStateException("the delete was not released within " + WAIT_S + "s");
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    try {
+      first.start();
+      assertThat(firstStarted.await(WAIT_S, TimeUnit.SECONDS)).as("the first transaction began before the delete").isTrue();
+      deleter.start();
+      assertThat(deletePublished.await(WAIT_S, TimeUnit.SECONDS)).as("the delete was published").isTrue();
+
+      // The first commit runs while the delete is published but not yet recorded. With the bucket locked it cannot get past the lock
+      // until the delete is released; without it, it commits in this window. The window is only how long the fixed commit is left
+      // waiting before the delete is released: it decides nothing about the fixed commit, which is refused whenever it gets the lock
+      commitFirst.countDown();
+      first.join(500);
+    } finally {
+      releaseDelete.countDown();
+      first.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+      deleter.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+      FailPoints.disarm(FailPoints.COMMIT_AFTER_PUBLISH);
+    }
+
+    assertThat(first.isAlive()).as("the first transaction finished").isFalse();
+    assertThat(deleter.isAlive()).as("the delete finished").isFalse();
+    assertThat(deleteFailure.get()).as("the delete committed").isNull();
+    assertThat(firstFailure.get()).as("a commit that names a vertex whose delete is being recorded is refused")
+        .isInstanceOf(ConcurrentModificationException.class);
+    assertThat(count()).as("the transaction wrote nothing").isZero();
   }
 
   /** Names the vertex as the transaction's write would, and writes something of its own so there is a commit to refuse. */
