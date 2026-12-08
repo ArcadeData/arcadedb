@@ -43,6 +43,7 @@ import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #15274: a Java procedure reads the properties of the relationships of a matched path (or of a relationship it is handed),
@@ -472,7 +473,7 @@ class CypherProcedureReadBeforeSubqueryWriteIssue15274Test extends TestHelper {
   }
 
   @Test
-  void aYieldThatBindsTheNameAgainIsNoLongerAScalar() {
+  void aYieldCannotBindTheNameAgain() {
     final String query = """
         MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
         WITH r, id(r) AS i
@@ -480,7 +481,8 @@ class CypherProcedureReadBeforeSubqueryWriteIssue15274Test extends TestHelper {
         CALL probe15274.k5(i) YIELD values AS w
         SET r.k5 = true
         RETURN count(*) AS c""";
-    assertThat(explain(query)).contains("EAGER");
+    // a yielded column declares a new name: one already bound is refused, as in Neo4j (#13889)
+    assertThatThrownBy(() -> explain(query)).hasMessageContaining("VariableAlreadyBound");
     // the same name kept as a scalar, with the second call yielding another name, streams
     assertThat(explain(query.replace("YIELD values AS i", "YIELD values AS j"))).doesNotContain("EAGER");
   }
