@@ -60,6 +60,12 @@ final class BoltQueryStream {
   /** Rows of a system query (SHOW DATABASES, CALL dbms.components(), ...) answered without the engine. */
   List<List<Object>> syntheticResults;
 
+  /**
+   * The columns of {@link #syntheticResults} that a {@code WHERE} with no {@code YIELD} answers: the ones the bare command does, a
+   * subset of {@link #fields} when the command has more columns than those (issue #13924). Null when {@link #fields} are all of them.
+   */
+  List<String> syntheticDefaultFields;
+
   /** The statement writes, or could not be analyzed (which counts as a write): what the summary's query type is read from. */
   boolean writeOperation;
   /** An index or constraint statement, reported with the query type {@code s} (issue #11972). */
@@ -112,6 +118,7 @@ final class BoltQueryStream {
     fields = null;
     firstResult = null;
     syntheticResults = null;
+    syntheticDefaultFields = null;
     planMetadata = null;
     planMetadataKey = null;
     runningQuery = null;

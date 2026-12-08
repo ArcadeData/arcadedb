@@ -23,6 +23,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.vector.RecordPredicateRidSet;
@@ -139,6 +140,9 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
+    // a null index name is named, rather than dereferenced into a NullPointerException (issue #12809)
+    if (args[0] == null)
+      throw new InvalidArgumentException(DISPLAY_NAME + "(): indexName cannot be null");
     return search(args[0].toString(), args[1], args[2], args.length > 3 ? args[3] : null, null, context,
         "db.index.vector.queryNodes()").stream();
   }
@@ -168,7 +172,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    *
    * @param options the {@code {where, filter, efSearch, rerank}} map of the procedure's fourth argument, {@code null} for none
    */
-  private static List<Result> search(final String indexSpec, final Object kArg, Object vectorArg, final Object options,
+  static List<Result> search(final String indexSpec, final Object kArg, Object vectorArg, final Object options,
       final Predicate<Document> filter, final CommandContext context, final String caller) {
     final int limit = extractLimit(kArg, caller);
 
@@ -371,7 +375,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * Resolves the index specification to a list of LSMVectorIndex instances.
    * Supports both ArcadeDB format (Type[property]) and direct index name.
    */
-  private static List<LSMVectorIndex> resolveVectorIndexes(final String indexSpec, final CommandContext context) {
+  static List<LSMVectorIndex> resolveVectorIndexes(final String indexSpec, final CommandContext context) {
     // A vector index over several labels (issue #10914) is one name for the per-type indexes it spans; they share the
     // similarity function, so their distances merge
     final List<TypeIndex> logical = MultiTypeIndexes.resolve(context.getDatabase().getSchema(), indexSpec);
