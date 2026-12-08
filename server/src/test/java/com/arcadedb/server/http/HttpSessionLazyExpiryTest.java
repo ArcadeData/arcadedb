@@ -33,6 +33,8 @@ import java.lang.reflect.Field;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -44,7 +46,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * backdating their clock, as {@link HttpSessionTimeoutRaceTest} does, so the lookup is the only thing that can end them.
  */
 class HttpSessionLazyExpiryTest {
-  private static final long TIMEOUT_MS = 600_000L;
+  private static final long TIMEOUT_MS   = 600_000L;
+  // A hang detector for the latches, not a latency bound: nothing is asserted about how long anything takes
+  private static final long WAIT_SECONDS = 120L;
 
   private DatabaseInternal   database;
   private File               databaseDirectory;
@@ -127,27 +131,39 @@ class HttpSessionLazyExpiryTest {
 
     final CountDownLatch started = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
+    final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+    final AtomicBoolean releasedInTime = new AtomicBoolean();
     final Thread worker = new Thread(() -> {
       try {
         session.execute(owner, () -> {
           started.countDown();
-          release.await(5, TimeUnit.SECONDS);
+          // generous on purpose: a command that gave up waiting would leave a session that really is idle, and the lookup below
+          // would end it for a reason that has nothing to do with what is tested
+          releasedInTime.set(release.await(WAIT_SECONDS, TimeUnit.SECONDS));
           return null;
         });
-      } catch (final Exception e) {
-        // reported by the assertions below
+      } catch (final Throwable e) {
+        workerFailure.set(e);
       }
     });
     worker.start();
-    assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+    try {
+      assertThat(started.await(WAIT_SECONDS, TimeUnit.SECONDS)).as("the command started").isTrue();
 
-    // a command that runs for longer than the timeout is not an idle session: the sweep leaves it alone, and so does the lookup
-    idleFor(session, TIMEOUT_MS + 1_000);
-    assertThat(sessionManager.getSessionById(owner, session.id)).isSameAs(session);
-    assertThat(tx[0].isActive()).isTrue();
+      // a command that runs for longer than the timeout is not an idle session: the sweep leaves it alone, and so does the lookup
+      idleFor(session, TIMEOUT_MS + 1_000);
+      assertThat(sessionManager.getSessionById(owner, session.id)).isSameAs(session);
+      assertThat(tx[0].isActive()).isTrue();
+    } finally {
+      release.countDown();
+      worker.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+    }
 
-    release.countDown();
-    worker.join(5_000);
+    assertThat(worker.isAlive()).as("the command ended").isFalse();
+    assertThat(workerFailure.get()).as("the command the lookup left alone ran to its end").isNull();
+    assertThat(releasedInTime.get()).as("the command was still running when the session was looked up").isTrue();
+    assertThat(tx[0].isActive()).as("the transaction of the command that ended").isTrue();
+    assertThat(sessionManager.getActiveSessions()).isEqualTo(1);
   }
 
   @Test

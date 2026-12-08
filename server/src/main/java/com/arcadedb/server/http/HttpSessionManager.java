@@ -126,6 +126,14 @@ public class HttpSessionManager {
     return expired;
   }
 
+  /**
+   * Resolves the session {@code txId} for {@code user}. Not a plain lookup: a session of that principal found idle for longer
+   * than the timeout is ended here ({@link HttpSession#cancelIfIdle}, the call the sweep makes) and not returned, so the timeout
+   * holds whatever the phase of the sweep (issue #13943).
+   *
+   * @return the session, or {@code null} when there is none under that id, when it belongs to another principal, or when it
+   * had expired and this call ended it
+   */
   public HttpSession getSessionById(final ServerSecurityUser user, final String txId) {
     // A ConcurrentHashMap refuses a null key where the HashMap answered "no such session": keep that answer
     final HttpSession session = txId != null ? sessions.get(txId) : null;
