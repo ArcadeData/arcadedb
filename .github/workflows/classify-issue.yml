@@ -222,7 +222,8 @@ jobs:
   classify-issue:
     needs: select
     if: needs.select.result == 'success' && needs.select.outputs.classify != '[]'
-    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
+    # Not ubuntu-slim: the model reads the issue through a sandboxed shell, which does not work there.
+    runs-on: ubuntu-latest
     # One job per issue, three at a time: a burst can never hold more than three runners, and one
     # issue the classifier chokes on does not stop the others.
     strategy:
@@ -271,9 +272,11 @@ jobs:
             Classify GitHub issue ${{ env.ISSUE_NUMBER }} of that repository.
 
             Read the issue with `gh issue view ${{ env.ISSUE_NUMBER }}` and list the
-            labels that already exist in the repository with `gh label list`. Decide which of
-            the existing labels fit the issue. Never invent a label that does not already
-            exist, and never pick `high_priority`, which the sponsor job owns.
+            labels that already exist in the repository with `gh label list --limit 500`. Decide
+            which of the existing labels fit the issue: the type of the report (`bug`,
+            `enhancement` or `question`) and every area label for the parts of the product it
+            touches (for example `engine`, `sql`, `server` or `ha`). Never invent a label that
+            does not already exist, and never pick `high_priority`, which the sponsor job owns.
 
             Then triage the gravity of the issue on exactly one of these three levels:
 
@@ -356,9 +359,11 @@ jobs:
             Classify GitHub issue ${{ env.ISSUE_NUMBER }} of that repository.
 
             Read the issue with `gh issue view ${{ env.ISSUE_NUMBER }}` and list the
-            labels that already exist in the repository with `gh label list`. Decide which of
-            the existing labels fit the issue. Never invent a label that does not already
-            exist, and never pick `high_priority`, which the sponsor job owns.
+            labels that already exist in the repository with `gh label list --limit 500`. Decide
+            which of the existing labels fit the issue: the type of the report (`bug`,
+            `enhancement` or `question`) and every area label for the parts of the product it
+            touches (for example `engine`, `sql`, `server` or `ha`). Never invent a label that
+            does not already exist, and never pick `high_priority`, which the sponsor job owns.
 
             Then triage the gravity of the issue on exactly one of these three levels:
 

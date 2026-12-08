@@ -870,9 +870,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         if (isForwardedQueryId(forwardedQuery))
           exchange.putAttachment(FORWARDED_QUERY_ID, forwardedQuery.strip());
 
-        final HeaderValues forwardedUserValues = exchange.getRequestHeaders().get(PeerRequest.FORWARDED_USER_HEADER);
-        if (forwardedUserValues != null && !forwardedUserValues.isEmpty()) {
-          user = resolveForwardedUser(exchange, forwardedUserValues.getFirst());
+        // The principal travels in one of two headers: as it is written when it is printable ASCII, encoded otherwise
+        // (issue #13941, see PeerRequest). Which one was used is the relaying node's choice and changes nothing here.
+        final String forwardedUserPlain = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER);
+        final String forwardedUserEncoded = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_ENCODED_HEADER);
+        if (forwardedUserPlain != null || forwardedUserEncoded != null) {
+          final String forwardedUserName;
+          try {
+            forwardedUserName = PeerRequest.forwardedUserOf(forwardedUserPlain, forwardedUserEncoded);
+          } catch (final IllegalArgumentException e) {
+            // Refused like a principal this node does not know: a name that cannot be read is never guessed at
+            exchange.setStatusCode(401);
+            sendErrorResponse(exchange, 401, "Malformed forwarded user", null, null);
+            return;
+          }
+          user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
         } else if (authorization == null || authorization.isEmpty()) {
@@ -1518,6 +1530,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           retryAfter);
     }
 
+    // 503: a write a follower had to forward found no elected leader within its wait. Nothing was executed and an election clears
+    // it. A TransactionException on purpose (not a NeedRetryException), so the retry loop of the request does not repeat the wait
+    final LeaderNotAvailableException noLeader = firstOf(e, cause, LeaderNotAvailableException.class);
+    if (noLeader != null)
+      return retryable(noLeader, RETRY_WHEN_LESS_BUSY);
+    // 503: a read that asked for a consistency level could not be confirmed against the quorum within its wait. Nothing was served.
+    // Not a NeedRetryException for the same reason: the retry loop of the request would wait for the quorum again on every attempt
+    final ReadConsistencyNotConfirmedException readNotConfirmed = firstOf(e, cause, ReadConsistencyNotConfirmedException.class);
+    if (readNotConfirmed != null)
+      return retryable(readNotConfirmed, RETRY_WHEN_LESS_BUSY);
     // 503: the conflict is transient and the same request can succeed as issued. Reached from inside the
     // auto-commit wrapper as well since #6201, which is where the engine raises most of them.
     final NeedRetryException retryable = firstOf(e, cause, NeedRetryException.class);
@@ -1761,6 +1783,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ErrorClassification buried = classifyBuriedFailure(e, cause);
     if (buried != null)
       return buried;
+
+    // A failure of the caller's own script - a JavaScript one that does not compile, or that fails while it runs
+    // (issue #14073). The script is the caller's, so it is the caller's mistake, exactly like the statement that does
+    // not parse and the function that does not exist, which the arms above answer 400. After every typed arm and the
+    // buried-failure search, so a failure the chain names keeps its own answer, and ahead of the generic
+    // CommandExecutionException arm below, which it extends and which answers 500.
+    final CommandScriptException scriptFailure = firstOf(e, cause, CommandScriptException.class);
+    if (scriptFailure != null)
+      return new ErrorClassification(400, "Cannot execute command", scriptFailure, null, ErrorLogKind.USER);
 
     // From here on nothing identified the failure as a client error, so the two generic wrappers answer for
     // whatever they carry. UNEXPECTED INTERNAL ERROR: log the FULL stack trace - passing the throwable is what
@@ -2525,7 +2556,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
-   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User}, answering 401 and returning
+   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User} or its encoded form, answering 401 and returning
    * null when this node does not know that user. Only ever called after {@link #isValidClusterToken} has
    * accepted the request's cluster token.
    */
