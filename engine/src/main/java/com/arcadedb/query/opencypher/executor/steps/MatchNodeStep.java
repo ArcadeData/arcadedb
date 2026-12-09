@@ -559,6 +559,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
    */
   private void bringSnapshotUpToCommittedBatches() {
     final Database database = context.getDatabase();
+    // Compacted in place: the snapshot is only ever the ArrayList recordingIterator filled
     final List<Identifiable> snapshot = cachedFullScanCandidates;
     int kept = 0;
     for (int i = 0; i < snapshot.size(); i++) {

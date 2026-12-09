@@ -136,16 +136,16 @@ public class SubqueryStep extends AbstractExecutionStep {
     }
 
     /** Whether a batch that wrote something committed since {@link #seen()}. */
-    public boolean moved() {
+    boolean moved() {
       return moved;
     }
 
-    /** The vertices the batches created since {@link #seen()}, in creation order. */
-    public List<RID> createdVertices() {
+    /** The vertices the batches created since {@link #seen()}, in creation order: the list itself, for the watching step to read. */
+    List<RID> createdVertices() {
       return createdVertices;
     }
 
-    public void seen() {
+    void seen() {
       moved = false;
       createdVertices.clear();
     }

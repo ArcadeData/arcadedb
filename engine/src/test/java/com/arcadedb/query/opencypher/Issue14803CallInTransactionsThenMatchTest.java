@@ -20,6 +20,8 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -33,7 +35,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #14803: a MATCH that does not use the outer row, after {@code CALL { ... } IN TRANSACTIONS OF n ROWS}, replayed the
  * candidates it scanned for the first outer row to every later one (the snapshot of issue #6602). The rows of a later batch
  * reach the MATCH after that batch committed, so they saw only the first batch's records, with their values as they were then.
- * Each row now sees what has been committed when it runs.
+ * Each row now sees what the batches have committed when it runs.
+ * <p>
+ * That is the semantics chosen here, and what these tests assert: row {@code i} of {@code OF 1 ROW} sees the work of {@code i}
+ * batches. Neo4j runs every batch before the MATCH, so every row sees all of them there. Making IN TRANSACTIONS eager is a
+ * change of the planner of its own, and a test below that then answers more is not a regression.
  */
 class Issue14803CallInTransactionsThenMatchTest extends TestHelper {
 
@@ -187,6 +193,28 @@ class Issue14803CallInTransactionsThenMatchTest extends TestHelper {
     } finally {
       internal.setGlobalVariable("cypherInTransactionsBatchCommits", null);
     }
+  }
+
+  /** What a batch reports to the MATCH: the vertices it created and still holds, not an edge, a document or a deleted vertex. */
+  @Test
+  void aTransactionAnswersTheVerticesItCreatedAndDidNotDelete() {
+    database.getSchema().createVertexType("V");
+    database.getSchema().createEdgeType("E");
+    database.getSchema().createDocumentType("D");
+
+    database.begin();
+    final MutableVertex first = database.newVertex("V").save();
+    final MutableVertex second = database.newVertex("V").save();
+    final MutableVertex deleted = database.newVertex("V").save();
+    first.newEdge("E", second);
+    database.newDocument("D").save();
+    deleted.delete();
+
+    final List<RID> created = new ArrayList<>();
+    ((DatabaseInternal) database).getTransaction().collectCreatedVertexIds(created);
+    database.commit();
+
+    assertThat(created).containsExactly(first.getIdentity(), second.getIdentity());
   }
 
   private long count(final String cypher) {
