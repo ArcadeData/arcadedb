@@ -21,8 +21,10 @@ package com.arcadedb;
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.TypeBuilder;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
@@ -263,7 +265,7 @@ public enum GlobalConfiguration {
 
   TX_WAL_FILES("arcadedb.txWalFiles", SCOPE.DATABASE,
       "Number of concurrent files to use for tx log, at most 1024. 0 or a negative value = available cores, which is also the default",
-      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1), null, () -> 1_024),
+      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1), null, () -> TransactionManager.MAX_WAL_FILES),
 
   TX_WAL_IDLE_TIMEOUT("arcadedb.txWalIdleTimeout", SCOPE.DATABASE, """
       Milliseconds a WAL file of the pool can stay without writes before the WAL housekeeping closes and removes it, \
@@ -281,7 +283,8 @@ public enum GlobalConfiguration {
       Boolean.class, true),
 
   TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE,
-      "Default number of buckets to create per type, from 1 to 32 (the most a type can have)", Integer.class, 1, () -> 1, () -> 32),
+      "Default number of buckets to create per type, from 1 to 32 (the most a type can be created with)", Integer.class, 1, () -> 1,
+      () -> TypeBuilder.MAX_BUCKETS),
 
   BUCKET_DEFAULT_PAGE_SIZE("arcadedb.bucketDefaultPageSize", SCOPE.DATABASE,
       "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Default is 64KB",
@@ -1360,8 +1363,9 @@ public enum GlobalConfiguration {
       levels is enough to exhaust the default JVM thread stack with a payload of only a few KB; a query past this \
       limit is rejected as a normal parse error instead of crashing the worker thread with a StackOverflowError. Real-world queries rarely nest \
       more than a handful of levels, so the default is deliberately generous while staying far below the point \
-      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it.""",
-      Integer.class, 200),
+      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it. \
+      Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   CYPHER_MAX_CLAUSES("arcadedb.cypher.maxClauses", SCOPE.DATABASE,
       """
@@ -4804,14 +4808,14 @@ public enum GlobalConfiguration {
           "Global setting '" + key + "=" + coerced + "' is not valid. Maximum is " + maximum.getAsInt());
   }
 
-  /** The largest value this setting accepts, or {@code null} when it has no ceiling. */
-  public Integer getMaximum() {
-    return maximum != null ? maximum.getAsInt() : null;
-  }
-
   /** The smallest value this setting accepts, or {@code null} when it has no floor. */
   public Integer getMinimum() {
     return minimum != null ? minimum.getAsInt() : null;
+  }
+
+  /** The largest value this setting accepts, or {@code null} when it has no ceiling. */
+  public Integer getMaximum() {
+    return maximum != null ? maximum.getAsInt() : null;
   }
 
   /**

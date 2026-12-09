@@ -85,6 +85,13 @@ public class TransactionManager {
    * snapshot transfer ships this marker alongside the data files (issue #5277).
    */
   public static final String LAST_TX_ID_FILE_NAME = "last-tx-id.bin";
+  /**
+   * The most WAL files a database's pool holds (issue #15054): the ceiling of {@link GlobalConfiguration#TX_WAL_FILES}, and the cap
+   * {@link #walFilePoolSize} applies to a value that reached the configuration without that check (a programmatic
+   * {@code ContextConfiguration.setValue}). A stored 2147483647 made every open of the database fail with an
+   * {@code OutOfMemoryError} on the pool array.
+   */
+  public static final int MAX_WAL_FILES = 1_024;
   private static final long HOUSEKEEPING_PERIOD_MS = 1000;
   private static final long SLOW_GROUP_COMMIT_FLUSH_MS = 1000;
 
@@ -2877,11 +2884,12 @@ public class TransactionManager {
    * {@link #writeTransactionToWAL}, on the first write, for the life of the database (issue #7121). Translating at
    * the read site is the idiom the other "0 = auto" settings already use (see {@code QueryEngineManager}'s
    * {@code autoSizeThreads} for {@code QUERY_PARALLELISM_POOL_THREADS}). A negative value resolves the same way
-   * rather than throwing {@code NegativeArraySizeException} deeper in.
+   * rather than throwing {@code NegativeArraySizeException} deeper in. A value past {@link #MAX_WAL_FILES} is capped there
+   * rather than allocated (issue #15054).
    */
   static int walFilePoolSize(final ContextConfiguration configuration) {
     final int configured = configuration.getValueAsInteger(GlobalConfiguration.TX_WAL_FILES);
-    return configured > 0 ? configured : Math.max(Runtime.getRuntime().availableProcessors(), 1);
+    return Math.min(configured > 0 ? configured : Math.max(Runtime.getRuntime().availableProcessors(), 1), MAX_WAL_FILES);
   }
 
   private void createWALFilePool() {
