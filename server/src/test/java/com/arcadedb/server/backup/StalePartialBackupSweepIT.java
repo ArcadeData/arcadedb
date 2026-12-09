@@ -37,7 +37,9 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -212,6 +214,47 @@ class StalePartialBackupSweepIT {
       assertThat(new File(databaseBackupDir, "issue13533.zip")).as("the new archive").exists();
       assertThat(new File(databaseBackupDir, "issue13533.zip" + BackupRetentionManager.PARTIAL_SUFFIX))
           .as("a completed backup leaves no partial of its own").doesNotExist();
+    }
+
+    /**
+     * Issue #15237: nothing requires the name of a backup to end in {@code .zip}, and the partial a cut backup leaves is the name
+     * it was given plus {@code .partial}, so it has to be swept whatever the name is.
+     */
+    @Test
+    void aSqlBackupSweepsThePartialOfACustomNameWithoutZipExtension() throws Exception {
+      final File databaseBackupDir = new File(serverBackupDir, getDatabaseName());
+
+      final List<File> archives = new ArrayList<>();
+      final List<File> stalePartials = new ArrayList<>();
+      for (final String name : new String[] { "nightly.bak", "nightly" }) {
+        final HttpResponse<String> response = postSqlCommand("BACKUP DATABASE '" + name + "'");
+        assertThat(response.statusCode()).as("a name with no .zip is accepted: " + response.body()).isEqualTo(200);
+
+        // The archive is written under the name as given, so the partial of a backup of that name is that name plus the suffix
+        final File archive = new File(databaseBackupDir, name);
+        assertThat(archive).as("the archive is written under the name as given").isFile();
+        archives.add(archive);
+
+        // What a backup of this name leaves when the process is killed mid-write, long enough ago to be nobody's
+        final File partial = new File(databaseBackupDir, name + BackupRetentionManager.PARTIAL_SUFFIX);
+        Files.writeString(partial.toPath(), "x");
+        assertThat(partial.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000))
+            .isTrue();
+        stalePartials.add(partial);
+      }
+
+      // Written a moment ago: a backup of this name may still be at it
+      final File freshPartial = new File(databaseBackupDir, "running" + BackupRetentionManager.PARTIAL_SUFFIX);
+      Files.writeString(freshPartial.toPath(), "x");
+
+      final HttpResponse<String> response = postSqlCommand("BACKUP DATABASE");
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+
+      for (final File partial : stalePartials)
+        assertThat(partial).as("the partial a crashed backup of a custom name without .zip left").doesNotExist();
+      assertThat(freshPartial).as("a partial that may belong to a running backup").exists();
+      for (final File archive : archives)
+        assertThat(archive).as("a complete archive is never swept").exists();
     }
   }
 

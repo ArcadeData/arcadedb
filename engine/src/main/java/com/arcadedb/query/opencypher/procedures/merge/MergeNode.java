@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -29,6 +30,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.schema.DocumentType;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -111,9 +113,10 @@ public class MergeNode implements CypherProcedure {
 
     // Extract arguments
     final List<String> labels = extractLabels(args[0]);
-    final Map<String, Object> matchProps = extractMap(args[1], "matchProps");
-    final Map<String, Object> createProps = optionalMapArg(args, 2, "createProps");
-    final Map<String, Object> onMatchProps = optionalMapArg(args, 3, "onMatchProps");
+    final Map<String, Object> rawMatchProps = extractMap(args[1], "matchProps");
+    final Map<String, Object> matchProps = MergeProperties.identifying(rawMatchProps, getName(), "node");
+    final Map<String, Object> rawCreateProps = optionalMapArg(args, 2, "createProps");
+    final Map<String, Object> rawOnMatchProps = optionalMapArg(args, 3, "onMatchProps");
 
     if (labels.isEmpty()) {
       throw new IllegalArgumentException(getName() + "(): at least one label is required");
@@ -128,16 +131,22 @@ public class MergeNode implements CypherProcedure {
     Labels.ensureCompositeType(database.getSchema(), labels);
 
     // Try to find existing node matching the criteria
-    final Vertex existingNode = findMatchingNode(database, typeName, labels, matchProps);
+    final Vertex existingNode = findMatchingNode(database, typeName, labels, matchProps, rawMatchProps);
 
     if (existingNode != null) {
+      // Each map is brought to stored values on the branch that uses it only, as ON CREATE SET and ON MATCH SET are
+      final Map<String, Object> onMatchProps = MergeProperties.toMatch(rawOnMatchProps);
       // Apply onMatchProps to the existing node, mirroring how createProps is applied on the create branch
       if (onMatchProps != null && !onMatchProps.isEmpty()) {
         final MutableVertex mutableNode = existingNode.modify();
         // onMatchProps are constants, not computed from the node read above: nothing for the stale-read refusal (#8610)
         mutableNode.clearBasedOnStaleRead();
         for (final Map.Entry<String, Object> entry : onMatchProps.entrySet()) {
-          mutableNode.set(entry.getKey(), entry.getValue());
+          // SET n += {k: null} removes the property
+          if (entry.getValue() == null)
+            mutableNode.remove(entry.getKey());
+          else
+            mutableNode.set(entry.getKey(), entry.getValue());
         }
         mutableNode.save();
         return createResultStream(mutableNode);
@@ -147,6 +156,7 @@ public class MergeNode implements CypherProcedure {
     }
 
     // Create new node with both matchProps and createProps
+    final Map<String, Object> createProps = MergeProperties.toCreate(rawCreateProps);
     final MutableVertex newNode = database.newVertex(typeName);
 
     // Apply matchProps
@@ -169,7 +179,17 @@ public class MergeNode implements CypherProcedure {
   }
 
   /**
-   * Finds an existing vertex with the given type/labels that matches all the specified properties.
+   * Finds an existing vertex that carries every label and matches all the specified properties, the way the MERGE clause
+   * finds one.
+   * <p>
+   * A node carrying more labels than asked is a match too: {@code (:X:Y:Z)} for {@code ['X','Y']}. Its type {@code X~Y~Z}
+   * has the supertypes {@code X}, {@code Y} and {@code Z}, not {@code X~Y}, so a lookup in the composite type of the
+   * requested labels alone missed it and a duplicate was created (issue #14798). The lookup therefore runs in every type
+   * that carries all the labels ({@link Labels#matchingVertexTypes}, the set MATCH and MERGE scan), and not in the first
+   * label polymorphically: that would read every {@code X} node to find the few that are also {@code Y}, reach types the
+   * call does not name, and use only the indexes of whichever label was written first. Each query is polymorphic, so only
+   * the types with no ancestor in the set are queried and no record is read twice. The composite type of the requested
+   * labels goes first: a node with exactly those labels is found by the one query the lookup always ran.
    * <p>
    * The type name and every match-property key are caller-supplied - {@code merge.node(labels, matchProps, ...)}
    * takes them straight from the procedure arguments - so both are emitted through {@link Identifier#quote}
@@ -180,38 +200,97 @@ public class MergeNode implements CypherProcedure {
    * (issue #8072).
    */
   private Vertex findMatchingNode(final Database database, final String typeName,
-                                  final List<String> labels, final Map<String, Object> matchProps) {
-    // Build query to find matching node
-    final StringBuilder query = new StringBuilder("SELECT FROM ");
-    query.append(Identifier.quote(typeName));
-
-    final List<Object> queryParams = new ArrayList<>();
+                                  final List<String> labels, final Map<String, Object> matchProps,
+                                  final Map<String, Object> rawMatchProps) {
+    // Build the condition of the query to find the matching node, the same for every type it runs in
+    final StringBuilder where = new StringBuilder();
+    final Object[] queryParams;
 
     if (matchProps != null && !matchProps.isEmpty()) {
-      query.append(" WHERE ");
-      boolean first = true;
+      queryParams = new Object[matchProps.size()];
+      int i = 0;
       for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
-        if (!first) {
-          query.append(" AND ");
-        }
-        query.append(Identifier.quote(entry.getKey())).append(" = ?");
-        queryParams.add(entry.getValue());
-        first = false;
+        where.append(i == 0 ? " WHERE " : " AND ");
+        where.append(Identifier.quote(entry.getKey())).append(" = ?");
+        queryParams[i++] = entry.getValue();
+      }
+    } else
+      queryParams = new Object[0];
+
+    // A single label names one type, and its polymorphic query reaches every node that carries it
+    if (labels.size() == 1)
+      return findMatchingNodeInType(database, typeName, where, queryParams, rawMatchProps);
+
+    final List<DocumentType> types = Labels.matchingVertexTypes(database.getSchema(), labels, false);
+
+    boolean compositeTypeIsQueried = false;
+    for (int i = 0; i < types.size(); i++) {
+      final DocumentType type = types.get(i);
+      if (typeName.equals(type.getName())) {
+        compositeTypeIsQueried = hasNoAncestorIn(type, types);
+        break;
       }
     }
 
-    query.append(" LIMIT 1");
+    if (compositeTypeIsQueried) {
+      final Vertex found = findMatchingNodeInType(database, typeName, where, queryParams, rawMatchProps);
+      if (found != null)
+        return found;
+    }
 
-    try (final ResultSet resultSet = database.query("sql", query.toString(), queryParams.toArray())) {
-      if (resultSet.hasNext()) {
+    for (int i = 0; i < types.size(); i++) {
+      final DocumentType type = types.get(i);
+      if (typeName.equals(type.getName()) || !hasNoAncestorIn(type, types))
+        continue;
+      final Vertex found = findMatchingNodeInType(database, type.getName(), where, queryParams, rawMatchProps);
+      if (found != null)
+        return found;
+    }
+
+    return null;
+  }
+
+  /**
+   * Whether no other type of {@code types} is an ancestor of {@code type}: a polymorphic query of that ancestor already
+   * returns the records of {@code type}.
+   */
+  private static boolean hasNoAncestorIn(final DocumentType type, final List<DocumentType> types) {
+    for (int i = 0; i < types.size(); i++) {
+      final DocumentType other = types.get(i);
+      if (other != type && type.instanceOf(other.getName()))
+        return false;
+    }
+    return true;
+  }
+
+  private static Vertex findMatchingNodeInType(final Database database, final String typeName, final CharSequence where,
+      final Object[] queryParams, final Map<String, Object> rawMatchProps) {
+    final String query = "SELECT FROM " + Identifier.quote(typeName) + where;
+
+    // No LIMIT: the SQL = compares a stored number with a temporal as epoch milliseconds, so a candidate is checked the way a MATCH compares an
+    // inline property (a number is not a temporal) and the first one that passes is the match. The result set is read lazily: the walk
+    // stops at it, as LIMIT 1 did
+    try (final ResultSet resultSet = database.query("sql", query, queryParams)) {
+      while (resultSet.hasNext()) {
         final Result result = resultSet.next();
         if (result.isVertex()) {
-          return result.getVertex().get();
+          final Vertex candidate = result.getVertex().get();
+          if (matchesIdentifyingProperties(candidate, rawMatchProps))
+            return candidate;
         }
       }
     }
 
     return null;
+  }
+
+  private static boolean matchesIdentifyingProperties(final Vertex candidate, final Map<String, Object> rawMatchProps) {
+    if (rawMatchProps == null)
+      return true;
+    for (final Map.Entry<String, Object> entry : rawMatchProps.entrySet())
+      if (!InlineProperties.matchesProperty(candidate, entry.getKey(), entry.getValue()))
+        return false;
+    return true;
   }
 
   private Stream<Result> createResultStream(final Vertex node) {
