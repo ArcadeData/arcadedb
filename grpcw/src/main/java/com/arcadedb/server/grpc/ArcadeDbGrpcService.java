@@ -612,12 +612,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * {@code timeout_ms} hint, only {@code database}, or a blank id) asks for nothing and runs like a request without the
    * field, in the per-call transaction: it used to run in no transaction at all, so a failing script kept its earlier
    * statements (issue #14925).
+   * <p>
+   * The flags are read by {@link #opensCallTransaction}, the one test of "the client asked for a transaction around the call":
+   * the transaction {@code executeCommandInternal} begins and the one the retry wrapper stays out of are then the same by
+   * construction.
    */
   private static boolean asksForCallTransaction(final ExecuteCommandRequest req) {
-    if (!req.hasTransaction())
-      return false;
-    final var tx = req.getTransaction();
-    return tx.getBegin() || tx.getCommit() || tx.getRollback();
+    return req.hasTransaction() && opensCallTransaction(req.getTransaction());
   }
 
   /**
@@ -1148,6 +1149,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * retry would discard work the client owns.
    */
   private ExecuteCommandResponse executeCommandWithRetries(final ExecuteCommandRequest req, final long t0, final Database db) {
+    // A commit or rollback flag without begin stays out of the retry wrapper on purpose, like begin: it opens the client-managed
+    // transaction of the call (issue #14203), which the wrapper's own transaction would replace and its retry re-run
     if (asksForCallTransaction(req) || db.isTransactionActive())
       return executeCommandInternal(req, t0, db, false);
 
@@ -1199,13 +1202,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       // Auto-wrap in a tx if the client didn't ask for one and none is active (only for non-external)
       final boolean activeAtEntry = db.isTransactionActive();
-      final boolean autoWrap = !isExternalTransaction && !asksForCallTransaction(req) && !activeAtEntry;
+      final boolean callTransaction = asksForCallTransaction(req);
+      final boolean autoWrap = !isExternalTransaction && !callTransaction && !activeAtEntry;
 
       if (isExternalTransaction) {
         // Transaction already started via beginTransaction() - don't begin again
         LogManager.instance().log(this, Level.FINE,
             "executeCommandInternal(): external transaction - tx already active, not beginning");
-      } else if (hasTx && opensCallTransaction(tx)) {
+      } else if (callTransaction) {
         db.begin();
         // The client asked for this transaction and ends it with its own commit/rollback flag: an HA replica runs the
         // statement in it rather than forwarding it, which would commit it on the leader whatever the flag says (#10040)

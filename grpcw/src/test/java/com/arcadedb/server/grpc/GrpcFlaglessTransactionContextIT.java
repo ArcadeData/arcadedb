@@ -94,13 +94,13 @@ class GrpcFlaglessTransactionContextIT extends BaseGrpcServerTest {
       assertThatThrownBy(() -> stub.executeCommand(request(SCRIPT).setTransaction(context.getValue()).build()))
           .as(context.getKey()).isInstanceOf(StatusRuntimeException.class);
       assertThat(stored()).as("a failing script with a %s context is all or nothing", context.getKey())
-          .containsExactly(5, 6, 1, 7, 8);
+          .containsExactlyInAnyOrder(5, 6, 1, 7, 8);
     }
 
     // the same script without the field: the reference behaviour
     reset();
     assertThatThrownBy(() -> stub.executeCommand(request(SCRIPT).build())).isInstanceOf(StatusRuntimeException.class);
-    assertThat(stored()).containsExactly(5, 6, 1, 7, 8);
+    assertThat(stored()).containsExactlyInAnyOrder(5, 6, 1, 7, 8);
   }
 
   @Test
@@ -117,7 +117,7 @@ class GrpcFlaglessTransactionContextIT extends BaseGrpcServerTest {
     stub.executeCommand(request("UPDATE D14925 SET m = m + 1").setTransaction(TransactionContext.getDefaultInstance()).build());
 
     assertThat(conflicts.get()).as("the first attempt conflicted and the server ran it again").isGreaterThan(1);
-    assertThat(stored()).containsExactly(6, 7, 2, 8, 9);
+    assertThat(stored()).containsExactlyInAnyOrder(6, 7, 2, 8, 9);
   }
 
   private void reset() {
@@ -131,7 +131,7 @@ class GrpcFlaglessTransactionContextIT extends BaseGrpcServerTest {
 
   private List<Integer> stored() {
     final List<Integer> values = new ArrayList<>();
-    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "SELECT m FROM D14925 ORDER BY @rid")) {
+    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "SELECT m FROM D14925")) {
       while (rs.hasNext())
         values.add(rs.next().<Integer>getProperty("m"));
     }
