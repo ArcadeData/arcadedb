@@ -30,6 +30,7 @@ import com.arcadedb.graph.NeighborView;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.Arrays;
@@ -716,6 +717,10 @@ public final class DegreeProductOp implements CountOp {
       for (int a = 0; a < arms.length; a++)
         if (matchesNothing[a] && !arms[a].optional)
           return 0;
+      // A label names vertices only: an edge type of that name (one namespace holds every type) matches no node, as the plan
+      // without the push-down answers, instead of handing its records to the vertex cast below (issue #14076)
+      if (centralLabel != null && !(database.getSchema().getTypeOrNull(centralLabel) instanceof VertexType))
+        return 0;
 
       long total = 0;
       for (final Iterator<? extends Identifiable> it = database.iterateType(centralLabel, true); it.hasNext(); ) {
@@ -815,7 +820,17 @@ public final class DegreeProductOp implements CountOp {
         // the property predicate reads the neighbor, once per neighbor across the whole count (issue #9595)
         if (filter != null && !filter.acceptsRid(neighbor))
           continue;
-        count += lastHop ? 1 : countPath((VertexInternal) database.lookupByRID(neighbor, false), a, hop + 1);
+        if (lastHop)
+          ++count;
+        else {
+          // A vertex a commit deleted since the adjacency named it adds no path (issue #14615). Loaded here rather than lazily:
+          // countPath reads its edge-list head first thing, so the content is read either way (measured: same cost). A lazy
+          // record skipped a vanished vertex under READ_COMMITTED only because the edge-list read swallows the failure, and
+          // failed the count under REPEATABLE_READ, which loads on lookup
+          final Vertex next = CSRCountUtils.lookupVertexOrNull(database, neighbor);
+          if (next != null)
+            count += countPath((VertexInternal) next, a, hop + 1);
+        }
       }
       return count;
     }
