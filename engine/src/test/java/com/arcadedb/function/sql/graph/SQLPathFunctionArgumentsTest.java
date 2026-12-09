@@ -73,6 +73,25 @@ class SQLPathFunctionArgumentsTest extends TestHelper {
         .containsExactly(chain);
   }
 
+  /**
+   * The shared argument reader keeps what each function did with a string before issue #14892: astar(), dijkstra(),
+   * cchShortestPath() and duanSSSP() read it as the name of a property of the current record, shortestPath() and
+   * bellmanFord() never did and still refuse it.
+   */
+  @Test
+  void aStringIsAPropertyNameOnlyWhereItWasBefore() {
+    database.transaction(() -> database.command("sql", "UPDATE V SET target = ? WHERE id = 0", chain[2]));
+
+    for (final String function : new String[] { "dijkstra", "astar", "cchShortestPath", "duanSSSP" })
+      assertThat(path("SELECT " + function + "(@this, 'target', 'w', {direction: 'OUT'}) AS p FROM V WHERE id = 0"))
+          .containsExactly(chain);
+
+    assertThatThrownBy(() -> path("SELECT shortestPath(@this, 'target') AS p FROM V WHERE id = 0"))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("destinationVertex must be a vertex record");
+    assertThatThrownBy(() -> path("SELECT bellmanFord(@this, 'target', 'w', 'OUT') AS p FROM V WHERE id = 0"))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("destinationVertex must be a vertex record");
+  }
+
   /** Issue #14892: {@code bellmanFord()} refused nothing, it answered {@code []} for a null or a non-vertex argument. */
   @Test
   void bellmanFordRefusesANonVertexLikeTheOtherPathFunctions() {

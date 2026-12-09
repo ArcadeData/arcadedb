@@ -215,7 +215,7 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
     if (dist[endIdx] == Double.MAX_VALUE)
       return new LinkedList<>();
 
-    // Reconstruct path with cycle guard (negative cycles may corrupt prev[])
+    // Reconstruct path. A reachable negative cycle was refused above, so prev[] is a tree; the guard stays as a defence
     final LinkedList<Vertex> path = new LinkedList<>();
     int current = endIdx;
     final Set<Integer> visited = new HashSet<>();
