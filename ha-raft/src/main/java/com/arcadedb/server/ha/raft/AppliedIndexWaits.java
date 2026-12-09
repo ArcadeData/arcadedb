@@ -56,6 +56,9 @@ final class AppliedIndexWaits {
   // interval instead of the full quorumTimeout.
   private static final long                  APPLY_WAIT_RECHECK_INTERVAL_MS = 1000L;
 
+  /** {@code deadlineNanos} of a ReadIndex that has no budget of its own. */
+  private static final long                  NO_DEADLINE                    = Long.MIN_VALUE;
+
   // Bumped on every Raft configuration change this node observes (issue #9606): a consistent read waiting in
   // awaitAppliedIndex() asks whether this node is still a member only when it moved, or once per recheck interval
   private final    AtomicLong                membershipChanges     = new AtomicLong();
@@ -349,9 +352,6 @@ final class AppliedIndexWaits {
       throw new ReplicationException("ReadIndex RPC failed: " + e.getCause(), e.getCause());
     }
   }
-
-  /** {@code deadlineNanos} of a ReadIndex that has no budget of its own. */
-  private static final long NO_DEADLINE = Long.MIN_VALUE;
 
   private long readIndexOf(final RaftClientReply reply, final boolean expectSelfIsLeader, final long deadlineNanos) {
     if (reply.isSuccess())
