@@ -504,6 +504,34 @@ class VectorApproxDistanceTest {
               Map.of("packed", List.of(0), "median", 0.1, "originalLength", 8) }, context)).isEqualTo(1f);
     }
 
+    /**
+     * Whatever vector.quantizeBinary() answers, its readers take. The mean of two large finite middle values overflowed to an
+     * infinite median (every bit clear, and a map the reader then refused), and a vector whose middle elements are not finite
+     * has a median that is not finite either: the readers accepted that result while it was a record.
+     */
+    @Test
+    void everyResultQuantizeBinaryProducesIsReadBack() {
+      final SQLFunctionVectorQuantizeBinary quantizeBinary = new SQLFunctionVectorQuantizeBinary();
+      final SQLFunctionVectorDequantizeBinary dequantizeBinary = new SQLFunctionVectorDequantizeBinary();
+      final BasicCommandContext context = new BasicCommandContext();
+
+      final Object large = quantizeBinary.execute(null, null, null, new Object[] { new float[] { 3e38f, 2.5e38f } }, context);
+      assertThat((Float) ((Map<?, ?>) large).get("median")).isBetween(2.5e38f, 3e38f);
+      assertThat((float[]) dequantizeBinary.execute(null, null, null, new Object[] { large }, context)).containsExactly(1f, -1f);
+
+      final Object infinite = quantizeBinary.execute(null, null, null,
+          new Object[] { new float[] { Float.POSITIVE_INFINITY, 1f, Float.POSITIVE_INFINITY } }, context);
+      assertThat((float[]) dequantizeBinary.execute(null, null, null, new Object[] { infinite }, context)).containsExactly(1f, -1f, 1f);
+
+      final Object notANumber = quantizeBinary.execute(null, null, null, new Object[] { new float[] { Float.NaN, 1f, Float.NaN } },
+          context);
+      assertThat((float[]) dequantizeBinary.execute(null, null, null, new Object[] { notANumber }, context)).hasSize(3);
+
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(1), "median", "0.1", "originalLength", 3) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'median'");
+    }
+
     @Test
     void binaryResultsOfDifferentLengthsAreRefusedAsAnArgumentError() {
       assertThatThrownBy(() -> {

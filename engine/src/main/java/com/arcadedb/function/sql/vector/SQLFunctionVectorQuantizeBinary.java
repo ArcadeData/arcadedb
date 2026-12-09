@@ -135,7 +135,11 @@ public class SQLFunctionVectorQuantizeBinary extends SQLFunctionVectorAbstract {
       if (!(value instanceof Map<?, ?> map) || !map.containsKey("packed"))
         return null;
       final byte[] packed = resultBytes(map, "packed", NAME);
-      final float median = resultFloat(map, "median", NAME);
+      // Any number: no reader computes with the median, and vector.quantizeBinary() itself answers a non-finite one for a
+      // vector whose middle elements are not finite, a result its readers accepted before it became a map
+      if (!(map.get("median") instanceof Number medianNumber))
+        throw new CommandSQLParsingException("A " + NAME + "() result needs a number under 'median', found: " + map.get("median"));
+      final float median = medianNumber.floatValue();
       // Read as a whole number, not through a float: 2.5 is no length, and a float holds no odd integer above 2^24
       int originalLength = -1;
       if (map.get("originalLength") instanceof Number number)

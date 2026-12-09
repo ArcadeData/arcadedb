@@ -478,7 +478,14 @@ public final class VectorUtils {
     for (int i = 1; i < upper; i++)
       if (keys[i] > lower)
         lower = keys[i];
-    return (fromSortableKey(lower) + upperValue) / 2.0f;
+    final float lowerValue = fromSortableKey(lower);
+    final float sum = lowerValue + upperValue;
+    // Two large finite values of one sign overflow their sum, and the mean of two finite numbers was answered as an
+    // infinity, which no element reaches: every bit of the BINARY code came out clear. Halve first, only then, so every
+    // other input keeps the bits it always had.
+    if (Float.isInfinite(sum) && Float.isFinite(lowerValue) && Float.isFinite(upperValue))
+      return lowerValue / 2.0f + upperValue / 2.0f;
+    return sum / 2.0f;
   }
 
   /**
