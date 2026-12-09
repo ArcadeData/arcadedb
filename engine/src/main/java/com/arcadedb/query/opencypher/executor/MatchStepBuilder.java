@@ -1545,8 +1545,8 @@ final class MatchStepBuilder {
    * ones before them the input list is returned unchanged.
    * <p>
    * Safety gate: reordering is only attempted when no part can read a variable another part defines.
-   * That can only happen in an inline node/relationship property that is an expression, a dynamic
-   * label or an inline WHERE (e.g. the correlated {@code MATCH (person), (p:Person {name: person.name})...}
+   * That can only happen in an inline node/relationship property that is an expression reading a
+   * variable no earlier clause bound, a dynamic label or an inline WHERE (e.g. the correlated {@code MATCH (person), (p:Person {name: person.name})...}
    * rewrite emitted by {@code COUNT { ... }}). Such a reference is a data dependency that forbids moving
    * the referencing part ahead of its producer; when any part has one we conservatively keep the written
    * order. The two passes that rank parts by their shape (the labels of a node, the relationships of a
@@ -1559,11 +1559,12 @@ final class MatchStepBuilder {
 
     // Node variables per pattern part (anonymous nodes never bridge two parts). Bail out entirely if
     // any part could read another part's variable.
+    final Set<String> earlierClauses = outerBound == null ? Set.of() : outerBound;
     boolean pure = true;
     final List<Set<String>> partVars = new ArrayList<>(n);
     for (final PathPattern part : pathPatterns) {
       if (!isStructurallyPure(part)) {
-        if (readsVariables(part))
+        if (readsVariables(part, earlierClauses))
           return pathPatterns;
         pure = false;
       }
@@ -1591,7 +1592,7 @@ final class MatchStepBuilder {
     // Parts with constant properties, and every part of a MATCH that follows another clause, are ordered by connectivity only,
     // inside the slots they already hold
     if (!pure || outerBound != null)
-      return connectWithinSlots(pathPatterns, components.values(), partVars, outerBound == null ? Set.of() : outerBound);
+      return connectWithinSlots(pathPatterns, components.values(), partVars, earlierClauses);
 
     // Order the parts inside every component so the most selective occurrence of a shared variable
     // binds first (issue #5116). A node variable may repeat across single-node parts with different
@@ -1708,26 +1709,21 @@ final class MatchStepBuilder {
   }
 
   /**
-   * A part reads a variable when an inline property is an expression (a constant or a parameter is stored as a
-   * plain value), or when it carries a dynamic label or an inline WHERE: the part then depends on the part that
-   * binds the variable and cannot be moved ahead of it.
+   * A part may read a variable of another part when an inline property is an expression that reads a variable no earlier
+   * clause bound ({@code outerBound}), or that is not deterministic or not fully analysable, or when it carries a dynamic
+   * label or an inline WHERE: the part then depends on the part that binds the variable and cannot be moved ahead of it.
+   * A constant or a parameter (stored as a plain value), and an expression reading only what the row already holds
+   * ({@code UNWIND $rows AS r MATCH (a {id: r.a}), ...}), read nothing a part of this MATCH binds.
    */
-  private static boolean readsVariables(final PathPattern part) {
+  private static boolean readsVariables(final PathPattern part, final Set<String> outerBound) {
     for (final NodePattern node : part.getNodes())
-      if (node.hasDynamicLabels() || node.hasWhereExpression() || hasExpressionValue(node.getProperties()))
+      if (node.hasDynamicLabels() || node.hasWhereExpression() || !readsOnlyEarlierClauses(node.getProperties(), outerBound))
         return true;
     for (int i = 0; i < part.getRelationshipCount(); i++) {
       final RelationshipPattern rel = part.getRelationship(i);
-      if (rel.hasWhereExpression() || hasExpressionValue(rel.getProperties()))
+      if (rel.hasWhereExpression() || !readsOnlyEarlierClauses(rel.getProperties(), outerBound))
         return true;
     }
-    return false;
-  }
-
-  private static boolean hasExpressionValue(final Map<String, Object> properties) {
-    for (final Object value : properties.values())
-      if (value instanceof Expression)
-        return true;
     return false;
   }
 

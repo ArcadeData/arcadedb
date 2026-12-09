@@ -107,6 +107,36 @@ class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
   }
 
   @Test
+  void aPropertyReadingOnlyWhatAnEarlierClauseBoundDoesNotPinTheOrder() {
+    // the group names come from the row: the maps are expressions, but they read nothing a pattern of this MATCH binds
+    final String before = "WITH 'g1' AS n1, 'g2' AS n2 ";
+    final String last = "(x:L)-[:IN]->(gx:G {name: n1}), (y:L)-[:IN]->(gy:G {name: n2}), " + CONNECTING;
+    final String second = "(x:L)-[:IN]->(gx:G {name: n1}), " + CONNECTING + ", (y:L)-[:IN]->(gy:G {name: n2})";
+    assertThat(pairs(before, last)).hasSize(PAIRS).isEqualTo(pairs(before, second));
+    final long slowWork = profileTotalRows(before, last);
+    assertThat(slowWork).as("rows processed with the connecting pattern last (%d)", slowWork)
+        .isEqualTo(profileTotalRows(before, second)).isLessThan((long) PAIRS * PAIRS);
+  }
+
+  @Test
+  void aComputedPropertyReadingNoVariableDoesNotPinTheOrder() {
+    final String last = "(x:L)-[:IN]->(gx:G {name: toLower('G1')}), (y:L)-[:IN]->(gy:G {name: toLower('G2')}), " + CONNECTING;
+    final String second = "(x:L)-[:IN]->(gx:G {name: toLower('G1')}), " + CONNECTING + ", (y:L)-[:IN]->(gy:G {name: toLower('G2')})";
+    assertThat(pairs(last)).hasSize(PAIRS).isEqualTo(pairs(second));
+    assertThat(profileTotalRows(last)).isEqualTo(profileTotalRows(second)).isLessThan((long) PAIRS * PAIRS);
+  }
+
+  @Test
+  void aPropertyReadingTheRowStillWaitsForThePartThatBindsIt() {
+    // the third part shares x with the first one, so connectivity alone would walk it second; its map reads y, which this MATCH
+    // binds (not the WITH), and there y is not bound yet and no row matches
+    final String before = "WITH 'g1' AS n1 ";
+    final List<String> rows = pairs(before,
+        "(x:L)-[:IN]->(gx:G {name: n1}), (y:L)-[:IN]->(gy:G {name: 'g2'}), (x)-[:FOLLOWS]->(f:L {id: y.id}), (x)-[:KNOWS]-(y)");
+    assertThat(rows).hasSize(PAIRS).first().isEqualTo("1>" + (PAIRS + 1));
+  }
+
+  @Test
   void aSingleNodeKeepsItsWrittenPositionBetweenTheChains() {
     // (y:L) written third: it must not be taken before the connector, where it would bind every L for each row of the first chain
     final String written = FIRST_CHAIN + ", " + SECOND_CHAIN + ", (y:L), " + CONNECTING;
