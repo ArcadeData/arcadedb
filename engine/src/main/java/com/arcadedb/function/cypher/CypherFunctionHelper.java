@@ -18,7 +18,9 @@
  */
 package com.arcadedb.function.cypher;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
@@ -42,6 +44,7 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -367,7 +370,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a List, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a list
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a list
    */
   public static List<Object> requireListArgument(final Object value, final String functionName) {
     if (value == null)
@@ -410,6 +413,26 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * Answers a number read from the input as one of the two numeric types Cypher has: an INTEGER (a {@code Long}) for a
+   * {@code Long}, {@code Integer}, {@code Short} or {@code Byte}, a FLOAT (a {@code Double}) for anything else. A stored
+   * property keeps the Java type of its schema type ({@code Integer}, {@code Float}, {@code BigDecimal} ...), so an
+   * aggregation that answers one of its input values (a percentile, issue #13794) must not hand that type back as it is.
+   */
+  public static Number asCypherNumber(final Number value) {
+    if (value instanceof Long)
+      return value;
+    if (value instanceof Integer i)
+      return i.longValue();
+    if (value instanceof Short s)
+      return s.longValue();
+    if (value instanceof Byte b)
+      return b.longValue();
+    if (value instanceof Double)
+      return value;
+    return value.doubleValue();
+  }
+
+  /**
    * Resolves the argument of a numeric Cypher function - {@code abs()}, {@code sqrt()}, {@code sign()}, {@code round()},
    * the trigonometric and logarithmic ones - to a Number.
    * <p>
@@ -420,7 +443,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a Number, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a number
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a number
    */
   public static Number requireNumberArgument(final Object value, final String functionName) {
     if (value == null)
@@ -440,7 +463,7 @@ public final class CypherFunctionHelper {
    * INTEGER, so it is returned as it is: the caller decides what it means (past the end of a string or a list, usually).
    * The caller handles {@code null} first, as each one propagates it in its own way.
    *
-   * @throws CommandSemanticException when the argument is not a number, or not a whole one in the long range
+   * @throws TypeMismatchException when the argument is not a number; CommandSemanticException when it is not a whole one in the long range
    */
   public static long requireWholeNumberArgument(final Object value, final String functionName, final String argumentName) {
     // the same wording as requireNumberArgument, which the parse-time check of left()/right()/substring() shares (#6609)
@@ -514,7 +537,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a String, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a String
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a String
    */
   public static String requireStringArgument(final Object value, final String functionName) {
     if (value == null)
@@ -865,14 +888,27 @@ public final class CypherFunctionHelper {
   /**
    * Builds the error raised when a function is handed an argument outside its input domain, e.g. {@code size(42)}
    * (issue #5477) or {@code head(42)} (issue #5476). Answering {@code null} instead would be indistinguishable from legal
-   * Cypher null propagation, so a wrong query would look like a successful one. A {@link CommandSemanticException} makes the
-   * HTTP layer report 400 Bad Request with this message rather than a 500.
+   * Cypher null propagation, so a wrong query would look like a successful one. A {@link TypeMismatchException} is a client
+   * error: the HTTP layer reports 400 Bad Request with this message rather than a 500, and Bolt reports Neo4j's
+   * {@code TypeError}, the code of a value of the wrong type found while the query runs (issue #13859).
    *
    * @param functionName  function name without parentheses, e.g. {@code "size"}
    * @param expectedTypes the input domain, phrased for the message, e.g. {@code "a STRING, a LIST<ANY> or a MAP"}
    * @param value         the offending argument (never {@code null}: null propagation is not a type error)
    */
-  public static CommandSemanticException typeMismatch(final String functionName, final String expectedTypes,
+  public static TypeMismatchException typeMismatch(final String functionName, final String expectedTypes,
+      final Object value) {
+    return new TypeMismatchException(
+        "Type mismatch: " + functionName + "() expects " + expectedTypes + " argument but got " + cypherTypeName(value));
+  }
+
+  /**
+   * {@link #typeMismatch} for an argument whose type is readable in the query text (a literal, a map or a list constructor): it is
+   * refused when the statement is parsed, before anything runs, so it is a {@link CommandSemanticException}, the nearest of Neo4j's
+   * compile-time refusal (a {@code SyntaxError}, issue #4999) that ArcadeDB has. A value only known at run time is a
+   * {@link TypeMismatchException} (issue #13859).
+   */
+  public static CommandSemanticException staticTypeMismatch(final String functionName, final String expectedTypes,
       final Object value) {
     return new CommandSemanticException(
         "Type mismatch: " + functionName + "() expects " + expectedTypes + " argument but got " + cypherTypeName(value));
@@ -1121,6 +1157,8 @@ public final class CypherFunctionHelper {
    */
   private static final class StatementClock {
     private Map<String, Object> values;
+    // Whether the transaction the statement runs in has been offered this clock as its own (see offerToTransaction)
+    private boolean             transactionOffered;
 
     private Map<String, Object> values() {
       if (values == null) {
@@ -1144,9 +1182,14 @@ public final class CypherFunctionHelper {
    * {@code X.realtime()} at each evaluation. One source keeps the two clocks in the same zone, so
    * {@code localdatetime.realtime()} and {@code localdatetime()} never differ by a zone offset, and {@code datetime.realtime()}
    * carries the zone {@code datetime()} carries (issue #13853).
+   * <p>
+   * The reading is in UTC, not in the JVM's default zone: the reference implementation's clock answers UTC whatever the host's
+   * time zone is (its default statement time zone is {@code Z}), so {@code datetime()} renders {@code ...Z} with timezone
+   * {@code Z}, and {@code date()}, {@code localtime()} and {@code localdatetime()} answer the UTC calendar day and wall time
+   * (issue #13822).
    */
   private static ZonedDateTime readWallClock() {
-    return ZonedDateTime.now();
+    return ZonedDateTime.now(ZoneOffset.UTC);
   }
 
   /**
@@ -1191,7 +1234,11 @@ public final class CypherFunctionHelper {
    * always reported the time of day at UTC.
    */
   public static Map<String, Object> getStatementTime(final CommandContext context) {
-    return statementClock(context).values();
+    final StatementClock clock = statementClock(context);
+    // The first statement of a transaction to read a clock gives the transaction its instant, whichever clock it read (issue #15230)
+    if (!clock.transactionOffered)
+      offerToTransaction(context, clock);
+    return clock.values();
   }
 
   /**
@@ -1205,14 +1252,112 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
-   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()}, {@code X.statement()} and {@code X.transaction()},
-   * and the wall clock at this very evaluation for {@code X.realtime()}, which exists to move inside a statement
-   * (issue #13853).
+   * The three clocks of the temporal functions: {@code X()} and {@code X.statement()} answer the instant frozen for the statement,
+   * {@code X.transaction()} the one frozen for the whole transaction, and {@code X.realtime()} the wall clock at each evaluation.
    */
-  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final boolean realtime) {
+  public enum Clock {
+    STATEMENT, TRANSACTION, REALTIME
+  }
+
+  /**
+   * Name under which the transaction clock is attached to the transaction (see {@link #getTransactionTime(CommandContext)}).
+   */
+  private static final String TRANSACTION_CLOCK_ATTACHMENT = "cypher.transactionClock";
+
+  /**
+   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but pinned for the whole
+   * transaction: Neo4j answers the same {@code datetime.transaction()} in every statement of a transaction, where
+   * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
+   * <p>
+   * The first statement of the transaction that reads any clock ({@code datetime()}, {@code date.statement()}, {@code timestamp()},
+   * {@code X.realtime()}, {@code X.transaction()}...) attaches its own statement clock to the transaction, so that statement's {@code X()} and
+   * {@code X.transaction()} agree, the instant is never later than the statement clock of any statement of the transaction (the
+   * rows a statement stamped with {@code datetime()} are inside a later {@code WHERE e.at >= datetime.transaction()}, issue #15230),
+   * and every later statement reads the same instant until the transaction ends, by commit or by rollback
+   * ({@code TransactionContext.reset()} releases it). Without a transaction the statement is its own: the statement clock answers.
+   * <p>
+   * The outermost active transaction holds it, the one the client sees begin and end, not a nested one a statement opened.
+   */
+  public static Map<String, Object> getTransactionTime(final CommandContext context) {
+    return transactionClock(context).values();
+  }
+
+  private static StatementClock transactionClock(final CommandContext context) {
+    final StatementClock statementClock = statementClock(context);
+    final TransactionContext transaction = outermostActiveTransaction(context);
+    if (transaction == null)
+      return statementClock;
+    if (transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) instanceof StatementClock clock)
+      return clock;
+    // The instant a statement reads is not state it can take back: a failed statement that read it leaves the same transaction
+    // clock behind, which is what the next statement of the transaction has to see
+    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, statementClock);
+    return statementClock;
+  }
+
+  /**
+   * Gives the transaction the clock of the statement that is reading a clock for the first time, unless an earlier statement gave it
+   * one. The instant of the statement clock is read here, before the caller reads whatever it came for, so the transaction instant is
+   * never later than the reading that pinned it, a {@code X.realtime()} one included. Done once per statement clock, so a row-by-row
+   * evaluation of {@code datetime()} pays for a flag and nothing else. A statement outside a transaction has nothing to offer it to,
+   * and nothing is read for it.
+   */
+  private static void offerToTransaction(final CommandContext context, final StatementClock clock) {
+    clock.transactionOffered = true;
+    final TransactionContext transaction = outermostActiveTransaction(context);
+    if (transaction != null && transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) == null) {
+      clock.values();
+      transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
+    }
+  }
+
+  /**
+   * {@code X.realtime()} reads the wall clock at each evaluation and never the statement clock, but it is a clock reading all the
+   * same: the first statement of a transaction to read one of them pins the transaction instant, so a row stamped with
+   * {@code datetime.realtime()} is inside a later {@code WHERE e.at >= datetime.transaction()} (issue #15230).
+   */
+  private static void offerBeforeRealtime(final CommandContext context) {
+    final StatementClock clock = statementClock(context);
+    if (!clock.transactionOffered)
+      offerToTransaction(context, clock);
+  }
+
+  private static TransactionContext outermostActiveTransaction(final CommandContext context) {
+    final DatabaseInternal database = context.getDatabase();
+    return database != null ? database.outermostActiveTransaction() : null;
+  }
+
+  /**
+   * What the no-argument constructor of the temporal {@code type} answers from {@code clock}: {@code X()} and
+   * {@code X.statement()}, {@code X.transaction()}, {@code X.realtime()}.
+   */
+  public static Object getClockValue(final CommandContext context, final String type, final Clock clock) {
+    return switch (clock) {
+      case REALTIME -> {
+        offerBeforeRealtime(context);
+        yield getRealtimeValue(type);
+      }
+      case TRANSACTION -> getTransactionTime(context).get(type);
+      case STATEMENT -> getStatementTime(context).get(type);
+    };
+  }
+
+  /**
+   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
+   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()} and {@code X.statement()}, the transaction's
+   * ({@link #getTransactionTime(CommandContext)}) for {@code X.transaction()}, and the wall clock at this very evaluation for
+   * {@code X.realtime()}, which exists to move inside a statement (issues #13853, #13852).
+   */
+  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final Clock clock) {
     // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
-    return realtime ? ZonedDateTime.now(zone) : getStatementTime(context, zone);
+    return switch (clock) {
+      case REALTIME -> {
+        offerBeforeRealtime(context);
+        yield ZonedDateTime.now(zone);
+      }
+      case TRANSACTION -> ((CypherDateTime) getTransactionTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
+      case STATEMENT -> getStatementTime(context, zone);
+    };
   }
 
   /**
@@ -1257,11 +1402,16 @@ public final class CypherFunctionHelper {
    * as a selection on the truncated value applies them ({@link TemporalMapFields}). Only the calendar fields and
    * {@code dayOfWeek} used to apply, the rest were dropped (issue #12297).
    */
-  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> map) {
-    if (map == null || map.isEmpty())
+  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> adjustments) {
+    if (adjustments == null || adjustments.isEmpty())
       return date;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
-    return TemporalMapFields.resolveDate(map, date, false);
+    try {
+      return TemporalMapFields.resolveDate(map, date, false);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1269,11 +1419,16 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return time;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
-    return TemporalMapFields.adjustTruncatedTime(time, map);
+    try {
+      return TemporalMapFields.adjustTruncatedTime(time, map);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1281,12 +1436,25 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return dt;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);
-    return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
-        TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    try {
+      return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
+          TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
+  }
+
+  /**
+   * A field of the adjustment map outside its range (a month of 13, a second of 61) is the caller's error, as the temporal
+   * constructors answer it, not the bare {@code DateTimeException} every wire reports as an internal error (issue #14322).
+   */
+  private static CommandSemanticException outOfRangeAdjustment(final DateTimeException e) {
+    return new CommandSemanticException("truncate() " + e.getMessage());
   }
 
 }

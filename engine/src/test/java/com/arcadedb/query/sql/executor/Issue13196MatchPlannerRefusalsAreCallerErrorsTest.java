@@ -90,6 +90,25 @@ class Issue13196MatchPlannerRefusalsAreCallerErrorsTest extends TestHelper {
   }
 
   @Test
+  void anAliasTypedWithTwoUnrelatedTypesIsRefused() {
+    assertRefused("MATCH {type: V13196, as: a}, {type: Doc13196, as: a} RETURN a",
+        "classes defined for alias a (Doc13196, V13196) are not in the same hierarchy");
+  }
+
+  @Test
+  void anAliasGivenTwoBucketsIsRefused() {
+    final String vertexBucket = database.getSchema().getType("V13196").getBuckets(false).getFirst().getName();
+    final String documentBucket = database.getSchema().getType("Doc13196").getBuckets(false).getFirst().getName();
+    assertRefused("MATCH {bucket: " + vertexBucket + ", as: a}, {bucket: " + documentBucket + ", as: a} RETURN a",
+        "Invalid expression for alias a cannot be of both buckets " + vertexBucket + " and " + documentBucket);
+  }
+
+  @Test
+  void anAliasGivenTwoRidsIsRefused() {
+    assertRefused("MATCH {rid: #1:0, as: a}, {rid: #1:1, as: a} RETURN a", "Invalid expression for alias a cannot be of both RIDs #1:0 and #1:1");
+  }
+
+  @Test
   void theRefusalsAreNotCommandExecutionExceptions() {
     // the HTTP handler answers a CommandExecutionException with 500: a refusal of the statement must be a parsing exception
     assertThatThrownBy(() -> drain("MATCH {type: V13196, as: a}, NOT {as: z}.out(){as: b} RETURN a"))//

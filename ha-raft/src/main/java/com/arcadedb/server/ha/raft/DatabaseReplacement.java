@@ -108,14 +108,25 @@ final class DatabaseReplacement {
   /**
    * Whether an entry of {@code type} at or below the applied index a leader served the installed copy at has nothing
    * left to do on this node (issue #8579). Only the entries whose whole effect is the database's own files qualify: a
-   * transaction and a schema change. Every other type that names a database also acts on this node's own state (the
-   * bootstrap baselines and the readiness holders they release, the install and drop bookkeeping), which a copy of the
-   * database's files does not carry. An entry this node originated is always applied: its apply publishes a commit a
-   * local caller is waiting on. So is every entry while ANY local commit is pending, whatever database it is for: a
-   * coarse test, but one that can only fall back to applying the entry again, never skip one it should not. It is also
-   * why skipping a transaction's whole apply - its local-commit claim and page-version release included - leaves
-   * nothing behind: a claim needs a pending local commit, and the page-version reservations of this database were
-   * cleared by the install that recorded the boundary ({@code runUnderInstallGate}).
+   * transaction, a schema change and a configuration change (issue #9763). Every other type that names a database also
+   * acts on this node's own state (the bootstrap baselines and the readiness holders they release, the install and drop
+   * bookkeeping), which a copy of the database's files does not carry. An entry this node originated is always applied:
+   * its apply publishes a commit a local caller is waiting on.
+   * <p>
+   * A TRANSACTION entry is also applied while ANY local commit is pending, whatever database it is for: a coarse test, but
+   * one that can only fall back to applying the entry again, never skip one it should not, because the page versions make
+   * a second apply of a transaction idempotent. It is needed because the apply of a transaction is what claims a pending
+   * local commit (a transaction a follower originated is recognised by that claim, not by {@code originatedLocally}) and
+   * releases its page-version reservations. It is also why skipping a transaction's whole apply - its local-commit claim
+   * and page-version release included - leaves nothing behind: a claim needs a pending local commit, so a transaction is
+   * only skipped when none is pending, and the page-version reservations of this database were cleared by the install
+   * that recorded the boundary ({@code runUnderInstallGate}).
+   * <p>
+   * A schema or a configuration entry claims nothing and releases nothing, so a pending local commit gives it no reason
+   * to be applied again, and a reason not to (issue #14422): a schema document is written whole and a configuration entry
+   * sets every setting it names, so applying one the installed copy already carries does not redo what the copy has, it
+   * rolls the copy back to the schema or the settings of that entry until the replay catches up, and a type created in
+   * between disappears from the schema while its files are there.
    * <p>
    * SAFETY INVARIANT: leaving an entry out is correct only because the leader reads the applied index it reports
    * BEFORE it captures the copy it serves, and refuses to serve a database it has quarantined (issues #8454, #8468,
@@ -123,7 +134,10 @@ final class DatabaseReplacement {
    * skip into a silent loss of the entries in between.
    */
   boolean isCarriedByInstalledCopy(final RaftLogEntryType type, final boolean originatedLocally) {
-    if (originatedLocally || sm.pendingLocalCommits() > 0)
+    if (originatedLocally)
+      return false;
+    // A pending local commit only matters to a transaction entry: its apply is what claims the commit (issue #14422)
+    if (type == RaftLogEntryType.TX_ENTRY && sm.pendingLocalCommits() > 0)
       return false;
     // A database's configuration.json is a file of the database's own too, archived with the copy and read back when
     // the installed copy is opened (issue #9763)
@@ -247,6 +261,10 @@ final class DatabaseReplacement {
         // so this node stepped down (clearing its ledger) before the download could succeed, and a node elected
         // mid-install takes no reservation on this database until the replacement ends (see startTransaction).
         sm.pageVersions.clear(dbName);
+        // Nor does the marker of a schema session of the copy just replaced say anything about the leader's (issue #14592): left
+        // behind, the next start would quarantine and resync a copy that is the committed one. No session can be open here, for
+        // the reason given above: only a leader opens one
+        sm.appliedIndexes.closeSchemaSession(dbName);
         // Recorded on success only, and still under the lock (issue #8577): a failed install leaves the old copy in
         // place, so the waiting entries must still be applied to it, not skipped. Recording here - before the
         // unlock below - is what makes the boundary visible to every entry that re-acquires this gate afterward,

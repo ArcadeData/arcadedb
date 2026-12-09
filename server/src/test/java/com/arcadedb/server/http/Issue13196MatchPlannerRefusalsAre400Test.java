@@ -97,6 +97,21 @@ class Issue13196MatchPlannerRefusalsAre400Test extends BaseGraphServerTest {
   }
 
   @Test
+  void anAliasTypedWithTwoUnrelatedTypesAnswers400() throws Exception {
+    createFixtures();
+    assertThat(command("sql", "CREATE DOCUMENT TYPE Doc13196").status).isEqualTo(200);
+
+    assertRefused("MATCH {type: V13196, as: a}, {type: Doc13196, as: a} RETURN a", "are not in the same hierarchy");
+  }
+
+  @Test
+  void anAliasGivenTwoRidsAnswers400() throws Exception {
+    createFixtures();
+
+    assertRefused("MATCH {rid: #1:0, as: a}, {rid: #1:1, as: a} RETURN a", "cannot be of both RIDs");
+  }
+
+  @Test
   void theStatementsTheRefusalsGuardAreStillAnswered() throws Exception {
     createFixtures();
 
