@@ -31,8 +31,10 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * {@code lowValue} (default {@code -1.0}) when clear; the {@code ±1} default is the convention used by
  * binary embeddings with dot-product / Hamming scoring.
  * <p>
- * Accepts the {@link BinaryQuantizationResult} object returned by {@code vector.quantizeBinary()}
- * directly, so {@code vectorDequantizeBinary(vectorQuantizeBinary([...]))} works without unpacking.
+ * Accepts the map {@code vector.quantizeBinary()} returns ({@code packed}, {@code median}, {@code originalLength}),
+ * directly or once it has been stored in a record or sent back by a client (read through
+ * {@link BinaryQuantizationResult#of(Object)}), so {@code vectorDequantizeBinary(vectorQuantizeBinary([...]))} works
+ * without unpacking.
  *
  * Example: vectorDequantizeBinary(vectorQuantizeBinary([0.1, 0.5, 0.9])) -> [-1.0, 1.0, 1.0]
  *

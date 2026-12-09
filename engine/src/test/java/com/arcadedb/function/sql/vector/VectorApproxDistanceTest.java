@@ -465,5 +465,53 @@ class VectorApproxDistanceTest {
           new Object[] { Map.of("quantized", List.of(1), "min", 0.9, "max", 0.1) }, context))
           .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("min <= max");
     }
+
+    /**
+     * A binary result map is held to the shape the function produces. A set bit past originalLength, or a spare byte, was
+     * counted by the Hamming distance and gave a normalized distance above 1 (8 differing bits over a length of 3).
+     */
+    @Test
+    void aBinaryResultMapWithBitsPastItsLengthIsRefused() {
+      final SQLFunctionVectorApproxDistance approxDistance = new SQLFunctionVectorApproxDistance();
+      final SQLFunctionVectorDequantizeBinary dequantizeBinary = new SQLFunctionVectorDequantizeBinary();
+      final BasicCommandContext context = new BasicCommandContext();
+      final Map<String, Object> zero = Map.of("packed", List.of(0), "median", 0.1, "originalLength", 3);
+
+      // Bits 3..7 set past a length of 3
+      assertThatThrownBy(() -> approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(-1), "median", 0.1, "originalLength", 3), zero }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("bits past its originalLength");
+      // A second byte a length of 3 has no use for
+      assertThatThrownBy(() -> approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(0, -1), "median", 0.1, "originalLength", 3), zero }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("originalLength in [9, 16]");
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(), "median", 0.1, "originalLength", 1) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("originalLength");
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(1), "median", 0.1, "originalLength", 2.5) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("integer originalLength");
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(1), "median", 0.1, "originalLength", "3") }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("originalLength");
+
+      // Every bit of the length differing is the largest distance there is: 1
+      assertThat((float) approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(0b111), "median", 0.1, "originalLength", 3), zero }, context)).isEqualTo(1f);
+      // A length that fills its last byte has no padding to check, and the sign bit of that byte is data
+      assertThat((float) approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(-1), "median", 0.1, "originalLength", 8),
+              Map.of("packed", List.of(0), "median", 0.1, "originalLength", 8) }, context)).isEqualTo(1f);
+    }
+
+    @Test
+    void binaryResultsOfDifferentLengthsAreRefusedAsAnArgumentError() {
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql",
+            "SELECT vector.approxDistance(vector.quantizeBinary([0.1, -0.5, 0.9]), vector.quantizeBinary([0.1, -0.5, 0.9, 0.3])) AS d")) {
+          rs.next();
+        }
+      }).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("must have same length: 3 vs 4");
+    }
   }
 }

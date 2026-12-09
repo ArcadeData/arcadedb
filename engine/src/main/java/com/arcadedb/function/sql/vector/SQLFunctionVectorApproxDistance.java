@@ -46,13 +46,14 @@ import java.util.Locale;
  *      shape of the two vectors (a cosine-like proxy), not their L2 distance
  *
  * Signatures:
- * - vectorApproxDistance(result1, result2)  - the quantization type is inferred from the result objects
+ * - vectorApproxDistance(result1, result2)  - the quantization type is inferred from the result maps
  *                                             returned by vectorQuantizeInt8()/vectorQuantizeBinary()
  * - vectorApproxDistance(quantized1, quantized2, 'INT8' | 'BINARY')
  *
- * INT8 accepts a QuantizationResult or a raw int8 byte array. BINARY requires the BinaryQuantizationResult
- * returned by vectorQuantizeBinary() (the packed bits alone are not enough - the Hamming distance needs the
- * original length carried by the result object).
+ * A result is the map the quantize function returns, directly or once it has been stored in a record or sent back
+ * by a client. INT8 accepts a vectorQuantizeInt8() result ({quantized, min, max}) or a raw int8 byte array. BINARY
+ * requires the vectorQuantizeBinary() result ({packed, median, originalLength}): the packed bits alone are not
+ * enough, the Hamming distance needs the original length carried by the result.
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
@@ -207,17 +208,23 @@ public class SQLFunctionVectorApproxDistance extends SQLFunctionVectorAbstract {
    * Compute normalized Hamming distance on binary quantized vectors.
    */
   private float computeBinaryDistance(final Object q1Obj, final Object q2Obj) {
-    if (!(q1Obj instanceof SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult bq1))
-      throw new CommandSQLParsingException("Expected BinaryQuantizationResult, found: " + q1Obj.getClass().getSimpleName());
+    if (!(q1Obj instanceof BinaryQuantizationResult bq1))
+      throw new CommandSQLParsingException(binaryResultExpected(q1Obj));
 
-    if (!(q2Obj instanceof SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult bq2))
-      throw new CommandSQLParsingException("Expected BinaryQuantizationResult, found: " + q2Obj.getClass().getSimpleName());
+    if (!(q2Obj instanceof BinaryQuantizationResult bq2))
+      throw new CommandSQLParsingException(binaryResultExpected(q2Obj));
 
-    // Get Hamming distance
+    // Get Hamming distance (refuses two results of different lengths)
     final int hammingDistance = bq1.hammingDistance(bq2);
 
     // Normalize to [0, 1]: divide by max possible distance (original length)
     return (float) hammingDistance / bq1.originalLength();
+  }
+
+  private static String binaryResultExpected(final Object found) {
+    // An INT8 result was read into its record: name it as the caller knows it, not by the engine's class
+    final String what = found instanceof QuantizationResult ? "a vector.quantizeInt8() result" : found.getClass().getSimpleName();
+    return "BINARY distance expects a vector.quantizeBinary() result, found: " + what;
   }
 
   private byte[] toByteArray(final Object quantized) {
