@@ -1698,7 +1698,7 @@ final class MatchStepBuilder {
     List<PathPattern> result = null;
     for (final List<Integer> slots : components) {
       final List<Integer> ordered = connectedOrder(pathPatterns, slots, partVars, outerBound);
-      if (ordered == slots)
+      if (ordered.equals(slots))
         continue;
       if (result == null)
         result = new ArrayList<>(pathPatterns);
