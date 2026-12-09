@@ -151,7 +151,7 @@ public class DeleteExecutionPlanner {
   }
 
   private boolean handleIndexAsTarget(final DeleteExecutionPlan result, final IndexIdentifier indexIdentifier,
-      WhereClause whereClause,
+      final WhereClause whereClause,
       final CommandContext context) {
     if (indexIdentifier == null) {
       return false;
@@ -161,7 +161,7 @@ public class DeleteExecutionPlanner {
     if (index == null) {
       throw new SchemaException("Index not found: " + indexName);
     }
-    List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
+    final List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
 
     switch (indexIdentifier.getType()) {
     case INDEX:
@@ -176,17 +176,13 @@ public class DeleteExecutionPlanner {
         throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
       } else {
         final AndBlock andBlock = flattenedWhereClause.getFirst();
+        // the index does all the filtering and this branch returns: the WHERE clause is kept only to name it in a refusal
         if (andBlock.getSubBlocks().size() == 1) {
-
-          whereClause = null;//The WHERE clause won't be used anymore, the index does all the filtering
-          flattenedWhereClause = null;
           keyCondition = getKeyCondition(andBlock);
           if (keyCondition == null) {
             throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
           }
         } else if (andBlock.getSubBlocks().size() == 2) {
-          whereClause = null;//The WHERE clause won't be used anymore, the index does all the filtering
-          flattenedWhereClause = null;
           keyCondition = getKeyCondition(andBlock);
           ridCondition = getRidCondition(andBlock);
           if (keyCondition == null || ridCondition == null) {
@@ -196,12 +192,9 @@ public class DeleteExecutionPlanner {
           throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
         }
       }
+      // The rid condition is applied by the step itself, to the entries it removes: its rows carry no "rid", so a filter after it
+      // would drop every one of them and the statement would answer a count of 0 for entries it removed
       result.chain(new DeleteFromIndexStep(index, keyCondition, null, ridCondition, context));
-      if (ridCondition != null) {
-        final WhereClause where = new WhereClause();
-        where.setBaseExpression(ridCondition);
-        result.chain(new FilterStep(where, context));
-      }
       return true;
     case VALUES:
       result.chain(new FetchFromIndexValuesStep(index, true, context));
