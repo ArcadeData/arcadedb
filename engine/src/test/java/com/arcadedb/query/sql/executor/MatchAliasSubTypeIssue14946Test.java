@@ -81,10 +81,14 @@ class MatchAliasSubTypeIssue14946Test extends TestHelper {
       for (int i = 10; i < 160; i++)
         database.newVertex("B1").set("k", i).save();
     });
-    assertThat(ks("MATCH {type: V1, as: a, where: (k = 1)}.out('K'){as: b, type: V1}, {as: b, type: B1} RETURN b.k AS k ORDER BY k"))
-        .containsExactly(3);
-    assertThat(ks("MATCH {type: V1, as: a, where: (k = 1)}.out('K'){as: b, type: V1, while: ($depth < 2)}, {as: b, type: B1} "
-        + "RETURN b.k AS k ORDER BY k")).containsExactly(3);
+    final String plain = "MATCH {type: V1, as: a, where: (k = 1)}.out('K'){as: b, type: V1}, {as: b, type: B1} RETURN b.k AS k ORDER BY k";
+    final String recursive = "MATCH {type: V1, as: a, where: (k = 1)}.out('K'){as: b, type: V1, while: ($depth < 2)}, {as: b, type: B1} "
+        + "RETURN b.k AS k ORDER BY k";
+    // the case is only meaningful while b is reached by the forward walk from a, never fetched as a root of its own
+    assertForwardWalkReachesB(plain);
+    assertForwardWalkReachesB(recursive);
+    assertThat(ks(plain)).containsExactly(3);
+    assertThat(ks(recursive)).containsExactly(3);
     assertThat(ks("MATCH {type: V1, as: a}.out('K'){as: b}, {type: A1, as: a} RETURN a.k AS k")).isEmpty();
   }
 
@@ -114,6 +118,13 @@ class MatchAliasSubTypeIssue14946Test extends TestHelper {
     assertThatThrownBy(() -> ks("MATCH {bucket: " + v1Bucket + ", as: x}, {bucket: " + a1Bucket + ", as: x} RETURN x"))
         .isInstanceOf(CommandSQLParsingException.class)
         .hasMessageContaining("cannot be of both buckets");
+  }
+
+  private void assertForwardWalkReachesB(final String query) {
+    try (final ResultSet rs = database.query("sql", "EXPLAIN " + query)) {
+      final String plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      assertThat(plan).contains("---->").doesNotContain("PREFETCH b").doesNotContain("<----");
+    }
   }
 
   private List<Integer> ks(final String query) {
