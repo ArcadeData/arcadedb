@@ -610,6 +610,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   /**
+   * True when an ExecuteCommand's inline transaction context asks for a transaction around the call ({@code begin}, or the
+   * {@code commit} or {@code rollback} that ends one). A context with none of them (empty, only the {@code read_only} or
+   * {@code timeout_ms} hint, only {@code database}, or a blank id) asks for nothing and runs like a request without the
+   * field, in the per-call transaction: it used to run in no transaction at all, so a failing script kept its earlier
+   * statements (issue #14925).
+   * <p>
+   * The flags are read by {@link #opensCallTransaction}, the one test of "the client asked for a transaction around the call":
+   * the transaction {@code executeCommandInternal} begins and the one the retry wrapper stays out of are then the same by
+   * construction.
+   */
+  private static boolean asksForCallTransaction(final ExecuteCommandRequest req) {
+    return req.hasTransaction() && opensCallTransaction(req.getTransaction());
+  }
+
+  /**
    * gRPC status for a write/stream RPC that carried a non-blank transaction id no longer registered on the
    * server. FAILED_PRECONDITION signals the client that the transaction it believed it was inside is gone,
    * so the call must not silently fall through to a per-call auto-commit and lose the atomicity the client
@@ -1132,12 +1147,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * attempts, exactly as the HTTP handler does (issue #10942); {@code ABORTED} reaches the client only once they are used up.
    * <p>
    * Re-running is safe for the reason it is safe over HTTP: each failed attempt has rolled its own transaction back before the
-   * exception leaves {@code LocalDatabase.transaction}, so the next one starts from committed state. A command that carries a
-   * transaction in the request, or runs inside one already active, is never retried: the retry would discard work the
-   * client owns.
+   * exception leaves {@code LocalDatabase.transaction}, so the next one starts from committed state. A command whose request
+   * asks for a transaction ({@link #asksForCallTransaction}), or that runs inside one already active, is never retried: the
+   * retry would discard work the client owns.
    */
   private ExecuteCommandResponse executeCommandWithRetries(final ExecuteCommandRequest req, final long t0, final Database db) {
-    if (req.hasTransaction() || db.isTransactionActive())
+    // A commit or rollback flag without begin stays out of the retry wrapper on purpose, like begin: it opens the client-managed
+    // transaction of the call (issue #14203), which the wrapper's own transaction would replace and its retry re-run
+    if (asksForCallTransaction(req) || db.isTransactionActive())
       return executeCommandInternal(req, t0, db, false);
 
     // LocalDatabase.transaction() owns the retry loop: the rollback between attempts and the jittered back-off that keeps
@@ -1186,15 +1203,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): hasTx = %s tx = %s isExternal = %s",
           hasTx, tx, isExternalTransaction);
 
-      // Auto-wrap in a tx if the client didn't send a tx and none is active (only for non-external)
+      // Auto-wrap in a tx if the client didn't ask for one and none is active (only for non-external)
       final boolean activeAtEntry = db.isTransactionActive();
-      final boolean autoWrap = !isExternalTransaction && !hasTx && !activeAtEntry;
+      final boolean callTransaction = asksForCallTransaction(req);
+      final boolean autoWrap = !isExternalTransaction && !callTransaction && !activeAtEntry;
 
       if (isExternalTransaction) {
         // Transaction already started via beginTransaction() - don't begin again
         LogManager.instance().log(this, Level.FINE,
             "executeCommandInternal(): external transaction - tx already active, not beginning");
-      } else if (hasTx && opensCallTransaction(tx)) {
+      } else if (callTransaction) {
         db.begin();
         // The client asked for this transaction and ends it with its own commit/rollback flag: an HA replica runs the
         // statement in it rather than forwarding it, which would commit it on the leader whatever the flag says (#10040)
