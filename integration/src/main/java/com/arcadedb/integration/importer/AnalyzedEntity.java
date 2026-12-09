@@ -60,9 +60,18 @@ public class AnalyzedEntity {
   }
 
   public void getOrCreateProperty(final String name, final String content) {
+    getOrCreateProperty(name, content, properties.size());
+  }
+
+  /**
+   * Same as {@link #getOrCreateProperty(String, String)}, but a property created here takes the given column index instead of the
+   * count of the properties that exist. A positional source (CSV/TSV) reads every value back as {@code row[property.getIndex()]},
+   * so the index must be the column the value came from (issue #14230).
+   */
+  public void getOrCreateProperty(final String name, final String content, final int index) {
     AnalyzedProperty property = properties.get(name);
     if (property == null) {
-      property = new AnalyzedProperty(name, Type.STRING, maxValueSampling, properties.size());
+      property = new AnalyzedProperty(name, Type.STRING, maxValueSampling, index);
       properties.put(property.getName(), property);
     }
 

@@ -429,7 +429,7 @@ class DateUtilsTest {
 
   /**
    * Issue #12936: the date-time an index range bound of a DATETIME key takes for a numeric string, the epoch count the scan's
-   * comparison reads it as, in NANOS as that comparison does. No date-time for what that comparison refuses.
+   * comparison reads it as, exactly as that comparison does (issue #15004). No date-time for what that comparison refuses.
    */
   @Test
   void numericStringAsDateTimeReadsTheEpochCountTheScanReads() {
@@ -442,8 +442,9 @@ class DateUtilsTest {
     assertThat(DateUtils.numericStringAsDateTime(null, "1704067200123456789", Instant.class))
         .isEqualTo(Instant.ofEpochSecond(1704067200L, 123_456_789));
     assertThat(DateUtils.numericStringAsDateTime(null, "10", Instant.class)).isEqualTo(Instant.ofEpochSecond(10));
-    // past 2262 the count of nanoseconds saturates, as it does for the stored value the scan compares with
-    assertThat(DateUtils.numericStringAsDateTime(null, "9999999999", Instant.class)).isEqualTo(Instant.ofEpochSecond(0, Long.MAX_VALUE));
+    // past 2262 too the count is the instant it names, as the scan reads it: a count of nanoseconds saturated there (issue #15004)
+    assertThat(DateUtils.numericStringAsDateTime(null, "9999999999", Instant.class)).isEqualTo(Instant.ofEpochSecond(9_999_999_999L));
+    assertThat(DateUtils.numericStringAsDateTime(null, "9223372036854775807", Instant.class)).isEqualTo(Instant.ofEpochSecond(0, Long.MAX_VALUE));
 
     // no epoch count: not digits, nothing, more digits than a long holds
     assertThat(DateUtils.numericStringAsDateTime(null, "2024-01-01", LocalDateTime.class)).isNull();
