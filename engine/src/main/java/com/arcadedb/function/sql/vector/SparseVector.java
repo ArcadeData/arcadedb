@@ -233,7 +233,11 @@ public class SparseVector {
       return null;
     try {
       final int[] indices = VectorUtils.toIntArray(map.get("indices"));
-      final float[] vals = VectorUtils.toFloatArray(map.get("values"));
+      // VectorUtils.toFloatArray does not refuse a null: it fails on it with a NullPointerException
+      final Object rawValues = map.get("values");
+      if (rawValues == null)
+        throw new IllegalArgumentException("values is missing");
+      final float[] vals = VectorUtils.toFloatArray(rawValues);
       final Object dims = map.get("dimensions");
       if (dims == null)
         return new SparseVector(indices, vals);

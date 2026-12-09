@@ -23,9 +23,11 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
 import org.assertj.core.data.Offset;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -103,7 +105,9 @@ class Issue15013SparseVectorResultMapTest extends TestHelper {
   void aMapSentByAClientIsAccepted() {
     // The shape a JSON parameter brings: lists of numbers, a Long dimensions
     final Map<String, Object> client = Map.of("indices", List.of(1L, 3L), "values", List.of(0.5, 0.7), "dimensions", 4L);
-    try (final ResultSet rs = database.query("sql", "SELECT vector.sparseDot(?, vector.sparseCreate([1], [2.0])) AS dot", client)) {
+    // A named parameter: a Map passed as the only argument is the parameter map itself, not the first positional one
+    try (final ResultSet rs = database.query("sql", "SELECT vector.sparseDot(:v, vector.sparseCreate([1], [2.0])) AS dot",
+        Map.of("v", client))) {
       assertThat(rs.next().<Float>getProperty("dot")).isCloseTo(1.0f, Offset.offset(1e-6f));
     }
   }
@@ -122,5 +126,44 @@ class Issue15013SparseVectorResultMapTest extends TestHelper {
     assertThatThrownBy(() -> SparseVector.of(fractionalDims)).isInstanceOf(CommandSQLParsingException.class);
 
     assertThat(SparseVector.of(Map.of("other", 1))).isNull();
+  }
+
+  @Test
+  void aSparseMapWithoutValuesIsRefusedAsInvalid() {
+    // 'indices' alone reached VectorUtils.toFloatArray(null): a NullPointerException instead of the refusal
+    final Map<String, Object> noValues = Map.of("indices", List.of(1));
+    assertThatThrownBy(() -> SparseVector.of(noValues)).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("Invalid sparse vector").hasMessageContaining("values");
+
+    final Map<String, Object> nullValues = new HashMap<>();
+    nullValues.put("indices", List.of(1));
+    nullValues.put("values", null);
+    assertThatThrownBy(() -> SparseVector.of(nullValues)).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("Invalid sparse vector");
+
+    final Map<String, Object> nullIndices = new HashMap<>();
+    nullIndices.put("indices", null);
+    nullIndices.put("values", List.of(0.5));
+    assertThatThrownBy(() -> SparseVector.of(nullIndices)).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("Invalid sparse vector");
+
+    // The same refusal through the functions that read a sparse vector
+    final Map<String, Object> params = Map.of("v", noValues);
+    assertThatThrownBy(() -> database.query("sql", "SELECT vector.sparseToDense(:v) AS dense", params).next())
+        .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("Invalid sparse vector");
+    assertThatThrownBy(
+        () -> database.query("sql", "SELECT vector.sparseDot(:v, vector.sparseCreate([1], [2.0])) AS dot", params).next())
+        .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("Invalid sparse vector");
+  }
+
+  @Test
+  void aSparseResultIsSerializedToJsonAsItsArrays() {
+    // What an HTTP client receives: the arrays, where the object arrived as its toString()
+    try (final ResultSet rs = database.query("sql", "SELECT vector.sparseCreate([3, 1], [0.75, 0.5]) AS v")) {
+      final JSONObject v = rs.next().toJSON().getJSONObject("v");
+      assertThat(v.getJSONArray("indices").toListOfIntegers()).containsExactly(1, 3);
+      assertThat(v.getJSONArray("values").toListOfFloats()).containsExactly(0.5f, 0.75f);
+      assertThat(v.getInt("dimensions")).isEqualTo(4);
+    }
   }
 }
