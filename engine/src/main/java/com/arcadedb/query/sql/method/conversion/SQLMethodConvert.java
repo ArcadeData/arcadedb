@@ -24,6 +24,8 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.schema.Type;
 
+import java.time.Duration;
+import java.time.Period;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Locale;
@@ -98,7 +100,9 @@ public class SQLMethodConvert extends AbstractSQLMethod {
 
     if (clazz.isInstance(value))
       return clazz;
-    if (clazz.isEnum())
+    // java.time.Duration and Period are in the type table because a DURATION is written from them (issue #13935), but the
+    // conversion has no case that produces either: the value would come back unconverted
+    if (clazz.isEnum() || clazz == Duration.class || clazz == Period.class)
       return null;
     return Collection.class.isAssignableFrom(clazz) || Type.getTypeByClass(clazz) != null ? clazz : null;
   }
