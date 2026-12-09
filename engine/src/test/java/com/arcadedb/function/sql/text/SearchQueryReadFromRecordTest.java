@@ -24,6 +24,7 @@ import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.IndexableSQLFunction;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -115,6 +116,45 @@ class SearchQueryReadFromRecordTest extends TestHelper {
 
   // Regression: #13423
   @Test
+  void aQueryReadFromTheRecordInASubQueryIsNotReadFromTheRowOfTheEnclosingStatement() {
+    // while a sub-query is planned the row of the enclosing statement is $current, which a function or a method falls back to with
+    // no record: the probe must not take it for the record, or the index is searched for the term of the outer row
+    for (final String call : new String[] { "SEARCH_INDEX('P[name]', ifnull(term, $parent.$current.term))",
+        "SEARCH_INDEX('P[name]', ''.append(term))", "SEARCH_FIELDS(['name'], ifnull(term, 'c'))" }) {
+      final String subQuery = "(SELECT name FROM P WHERE " + call + " = true ORDER BY name)";
+      for (final String sql : new String[] { "SELECT term, " + subQuery + " AS hits FROM Q ORDER BY term",
+          "SELECT term, $hits AS hits FROM Q LET $hits = " + subQuery + " ORDER BY term" }) {
+        final List<Result> rows = rows(sql, Map.of());
+        assertThat(rows).as(sql).hasSize(2);
+        for (final Result row : rows) {
+          final List<String> hits = new ArrayList<>();
+          for (final Object hit : row.<List<Object>>getProperty("hits"))
+            hits.add(((Result) hit).getProperty("name"));
+          assertThat(hits).as(sql + " for " + row.getProperty("term")).containsExactly("a b", "x y");
+        }
+      }
+    }
+  }
+
+  // Regression: #13423
+  @Test
+  void anIndexNameReadThroughATraversalOfTheRecordIsResolvedPerRecord() {
+    database.command("sql", "CREATE VERTEX TYPE Other");
+    database.command("sql", "CREATE PROPERTY Other.name STRING");
+    database.command("sql", "CREATE INDEX ON Other (name) FULL_TEXT");
+    database.command("sql", "CREATE EDGE TYPE E");
+    database.transaction(() -> database.command("sql",
+        "CREATE EDGE E FROM (SELECT FROM P WHERE name = 'a b') TO (SELECT FROM P WHERE name = 'c d')"));
+
+    // with no record out('E') has no vertex, and ifnull() turns that into the name of the empty index of Other: the plan must not
+    // search it, the record linked to a P searches the index of P
+    final String sql = "SELECT name FROM P WHERE SEARCH_INDEX(ifnull(out('E')[0].@type, 'Other') + '[name]', 'a') = true";
+    assertThat(names(sql, Map.of())).containsExactly("a b");
+    assertThat(plan(sql, Map.of())).doesNotContain(INDEXED_FETCH);
+  }
+
+  // Regression: #13423
+  @Test
   void theProbeTellsAReadOfTheRecordFromAValueKnownWhenTheStatementRuns() {
     final SQLAntlrParser parser = new SQLAntlrParser(database);
     final BasicCommandContext parent = new BasicCommandContext();
@@ -125,8 +165,16 @@ class SearchQueryReadFromRecordTest extends TestHelper {
     context.setInputParameters(Map.of("q", "a"));
 
     for (final String expression : new String[] { "term", "ifnull(term, 'c')", "term + ''", "@type", "@type + '[name]'",
-        "geo.geomFromText(area)", "[term]" })
+        "geo.geomFromText(area)", "[term]", "out('E')", "out('E')[0].@type", "ifnull(out('E')[0].name, 'x')" })
       assertThat(IndexableSQLFunction.readsTheRecord(parser.parseExpression(expression), context)).as(expression).isTrue();
+
+    // the row of an enclosing statement, as $current while a sub-query is planned, is not the record
+    final Map<String, Object> outerRow = Map.of("term", "a", "name", "a b");
+    parent.setVariable("current", new ResultInternal(outerRow));
+    for (final String expression : new String[] { "ifnull(term, 'c')", "''.append(term)", "out('E')" })
+      assertThat(IndexableSQLFunction.readsTheRecord(parser.parseExpression(expression), context)).as(expression).isTrue();
+    assertThat(IndexableSQLFunction.readsTheRecord(parser.parseExpression("$parent.$current.term"), context)).isFalse();
+    parent.setVariable("current", null);
 
     // the parent row of a sub-query is not set here, as it is not while a statement with no parent is planned
     for (final String expression : new String[] { "'a'", ":q", "'a' + ''", "$parent.$current.term", "$parent.$current.@type",

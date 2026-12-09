@@ -97,6 +97,10 @@ public class MethodCall extends SimpleNode {
       final Iterable<Identifiable> iPossibleResults) {
     final List<Object> paramValues = new ArrayList<Object>();
     Object val = context.getVariable("current");
+    // Asked what the call reads with no record, the implicit $current (in a sub-query, the row of the enclosing statement) is not the
+    // record its arguments are read from (issue #13423). Only arguments read it, so a call with none pays nothing for the question
+    if (val != null && !params.isEmpty() && SuffixIdentifier.probesEveryRead(context))
+      val = null;
     if (val == null && targetObjects == null) {
       return null;
     }

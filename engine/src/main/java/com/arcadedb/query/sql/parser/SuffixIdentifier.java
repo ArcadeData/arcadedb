@@ -188,8 +188,7 @@ public class SuffixIdentifier extends SimpleNode {
 
       // A planner that asks whether an expression reads the record at all is told so for a property too: with no record it is
       // null, and an expression can turn that null into a value no record holds (issue #13423)
-      if (currentRecord == null && context != null && !isContextVariable(varName)
-          && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ)
+      if (currentRecord == null && !isContextVariable(varName) && probesEveryRead(context))
         throw needsARecord("property '" + varName + "'");
 
       // Return null instead of the variable name for uninitialized variables (issue #1939)
@@ -275,8 +274,7 @@ public class SuffixIdentifier extends SimpleNode {
       }
       // The arguments of a function are evaluated on a missing row: a property read there is refused to a caller that asks about
       // every read of the row, as with no record (issue #13423)
-      if (readsTheRow && context != null && !isContextVariable(varName)
-          && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ)
+      if (readsTheRow && !isContextVariable(varName) && probesEveryRead(context))
         throw needsARecord("property '" + varName + "'");
       return null;
     }
@@ -286,8 +284,7 @@ public class SuffixIdentifier extends SimpleNode {
     }
 
     // No row has always been null here. Only a caller that asks about every read is refused
-    if (recordAttribute != null && readsTheRow && context != null
-        && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ)
+    if (recordAttribute != null && readsTheRow && probesEveryRead(context))
       throw needsARecord(recordAttribute);
 
     return null;
@@ -302,9 +299,19 @@ public class SuffixIdentifier extends SimpleNode {
     return needsARecord("record attribute '" + recordAttribute.name + "'");
   }
 
-  private static CommandSemanticException needsARecord(final String what) {
+  /** The refusal of a read of the record ({@code what}: a property, a traversal) to a caller that asks about every read. */
+  public static CommandSemanticException needsARecord(final String what) {
     return new CommandSemanticException(
         "The " + what + " cannot be resolved because there is no current record: the value must be a constant, not read from a record");
+  }
+
+  /**
+   * Whether the caller evaluating with no record asks about every read of the record ({@link #IN_EVERY_READ}): then "no record"
+   * means none, so the implicit {@code $current} an expression falls back to (the row of the enclosing statement, in a sub-query)
+   * is not taken for it, and what would read the record is refused instead of answered null (issue #13423).
+   */
+  public static boolean probesEveryRead(final CommandContext context) {
+    return context != null && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ;
   }
 
   public Object execute(final Map currentRecord, final CommandContext context) {
