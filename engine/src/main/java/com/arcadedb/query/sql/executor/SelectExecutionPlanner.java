@@ -1730,6 +1730,9 @@ public class SelectExecutionPlanner {
 
     //split for aggregate projections
     final AggregateProjectionSplit result = new AggregateProjectionSplit();
+    // CARRIED $ COLUMNS (#14875) BY THE TEXT OF THEIR EXPRESSION, SO A GROUP BY ON THE SAME $ VARIABLE GROUPS ON THE CARRIED COLUMN
+    // INSTEAD OF EVALUATING IT A SECOND TIME PER RECORD
+    Map<String, Identifier> carriedKeys = null;
     for (final ProjectionItem item : info.projection.getItems()) {
       result.reset();
       if (isAggregate(item, context)) {
@@ -1753,6 +1756,11 @@ public class SelectExecutionPlanner {
           preAggregate.getItems().add(preItem);
           aggregate.getItems().add(projectionFromAlias(carried));
           postAggregate.getItems().add(new ProjectionItem(new Expression(carried), alias, null));
+          if (item.nestedProjection == null && item.getExpression() != null && item.getExpression().isBaseIdentifier()) {
+            if (carriedKeys == null)
+              carriedKeys = new HashMap<>();
+            carriedKeys.putIfAbsent(item.getExpression().toString(), carried);
+          }
           continue;
         }
         preAggregate.getItems().add(item);
@@ -1777,7 +1785,7 @@ public class SelectExecutionPlanner {
       }
       info.projection = postAggregate;
 
-      addGroupByExpressionsToProjections(info, context);
+      addGroupByExpressionsToProjections(info, context, carriedKeys);
     } else
       handleGroupByNoSplit(info, context);
   }
@@ -1816,7 +1824,8 @@ public class SelectExecutionPlanner {
    * if GROUP BY is performed on an expression that is not explicitly in the pre-aggregate projections, then that expression has to
    * be put in the pre-aggregate (only here, in subsequent steps it's removed)
    */
-  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context) {
+  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context,
+      final Map<String, Identifier> carriedKeys) {
     if (info.groupBy == null || info.groupBy.getItems() == null || info.groupBy.getItems().size() == 0) {
       return;
     }
@@ -1827,7 +1836,14 @@ public class SelectExecutionPlanner {
         throw new CommandExecutionException("Cannot group by an aggregate function");
       }
       boolean found = false;
-      if (info.preAggregateProjection != null) {
+      if (carriedKeys != null && exp.isBaseIdentifier()) {
+        final Identifier carried = carriedKeys.get(exp.toString());
+        if (carried != null) {
+          found = true;
+          newGroupBy.getItems().add(new Expression(carried));
+        }
+      }
+      if (!found && info.preAggregateProjection != null) {
         for (final String alias : info.preAggregateProjection.getAllAliases()) {
           //if it's a simple identifier and it's the same as one of the projections in the query,
           //then the projection itself is used for GROUP BY without recalculating; in all the other cases, it is evaluated separately

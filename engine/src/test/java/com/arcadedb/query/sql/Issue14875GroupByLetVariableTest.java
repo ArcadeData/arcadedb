@@ -78,6 +78,45 @@ class Issue14875GroupByLetVariableTest extends TestHelper {
     assertThat(column("SELECT $x AS key, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY key", "key")).containsExactly("a", "b");
   }
 
+  @Test
+  void twoLetKeysKeepTheirOwnValues() {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql",
+        "SELECT $x, $y, count(*) AS c FROM P LET $x = g, $y = k % 2 GROUP BY $x, $y ORDER BY $x, $y")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.getProperty("$x") + "/" + row.getProperty("$y") + "=" + row.getProperty("c"));
+      }
+    }
+    assertThat(rows).containsExactly("a/0=1", "a/1=1", "b/1=1");
+  }
+
+  @Test
+  void letKeyMixedWithAPropertyKey() {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "SELECT $x, k, count(*) AS c FROM P LET $x = g GROUP BY $x, k ORDER BY k")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.getProperty("$x") + "/" + row.getProperty("k") + "=" + row.getProperty("c"));
+      }
+    }
+    assertThat(rows).containsExactly("a/1=1", "a/2=1", "b/3=1");
+  }
+
+  @Test
+  void propertyAliasedAsDollarName() {
+    assertThat(column("SELECT g AS $y, count(*) AS c FROM P GROUP BY g ORDER BY $y", "$y")).containsExactly("a", "b");
+  }
+
+  @Test
+  void groupByReusesTheCarriedLetKey() {
+    // THE GROUP BY KEY IS THE CARRIED COLUMN: $x IS NOT EVALUATED A SECOND TIME PER RECORD UNDER A GROUP BY ALIAS OF ITS OWN
+    try (final ResultSet rs = database.command("sql", "EXPLAIN SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x")) {
+      final String plan = rs.next().getProperty("executionPlanAsString");
+      assertThat(plan).contains("LET_KEY").doesNotContain("GROUP_BY_ALIAS");
+    }
+  }
+
   private List<Object> column(final String sql, final String name) {
     final List<Object> values = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", sql)) {
