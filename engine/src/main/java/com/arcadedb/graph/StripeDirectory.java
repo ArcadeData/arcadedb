@@ -324,8 +324,10 @@ public class StripeDirectory extends BaseRecord implements RecordInternal {
   }
 
   /**
-   * Gives this directory back, in place, the content {@link #snapshotContent} copied: a statement that set a stripe's head on the
-   * object the transaction queued for its commit, and was taken back, leaves it naming chains that exist no more.
+   * Gives this directory back the content {@link #snapshotContent} copied: a statement that set a stripe's head on the object the
+   * transaction queued for its commit, and was taken back, leaves it naming chains that exist no more. The object stays the same (the
+   * transaction's caches and the edge list that hold it see the restored slots), but its buffer is REPLACED by a copy of the snapshot,
+   * never written into: the buffer it had can be a view of a page.
    */
   public synchronized void restoreContent(final Binary snapshot) {
     final Binary restored = snapshot.copyOfContent();

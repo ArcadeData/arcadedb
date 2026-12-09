@@ -21,10 +21,11 @@ package com.arcadedb.database;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -33,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A statement that fails inside a transaction is taken back on its own and the transaction goes on (#10346). The edge list of a
- * super-node (promoted to the striped layout) keeps its stripe heads in a {@link com.arcadedb.graph.StripeDirectory}, a record that
+ * super-node (promoted to the striped layout) keeps its stripe heads in a {@link StripeDirectory}, a record that
  * is neither a document nor an edge segment: a failing statement that read the directory after an earlier statement of the same
  * transaction had written it used to make the whole transaction uncommittable, whatever the statement did.
  */
@@ -41,23 +42,13 @@ class StatementSavepointSuperNodeTest extends TestHelper {
   private static final int THRESHOLD = 8;
   private static final int EDGES     = 40;
 
-  private int savedThreshold;
-  private int savedStripes;
-
   @BeforeEach
   void promoteEarly() {
-    savedThreshold = GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD.getValueAsInteger();
-    savedStripes = GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.getValueAsInteger();
-    GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD.setValue(THRESHOLD);
-    GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.setValue(2);
+    // Both settings are read from the database's own configuration: set there, they do not leak to the other tests of the JVM
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, THRESHOLD);
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_STRIPES, 2);
     database.command("sql", "CREATE VERTEX TYPE V").close();
     database.command("sql", "CREATE EDGE TYPE E").close();
-  }
-
-  @AfterEach
-  void restore() {
-    GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD.setValue(savedThreshold);
-    GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.setValue(savedStripes);
   }
 
   private long edgeCount() {
@@ -70,6 +61,11 @@ class StatementSavepointSuperNodeTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", "SELECT outE().size() AS c FROM " + vertex)) {
       return rs.next().<Number>getProperty("c").longValue();
     }
+  }
+
+  private boolean isSuperNode(final RID vertex) {
+    final RID head = ((VertexInternal) vertex.asVertex()).getOutEdgesHeadChunk();
+    return head != null && database.lookupByRID(head, true) instanceof StripeDirectory;
   }
 
   private void assertDatabaseIsConsistent() {
@@ -121,6 +117,42 @@ class StatementSavepointSuperNodeTest extends TestHelper {
 
     assertThat(edgeCount()).isEqualTo(EDGES + 1L);
     assertThat(outDegree(hubRid)).isEqualTo(EDGES + 1L);
+    assertDatabaseIsConsistent();
+  }
+
+  @Test
+  void aStatementThatFailsAfterRewritingADirectoryNotYetQueuedTakesItBack() {
+    database.begin();
+    final MutableVertex hub = database.newVertex("V").set("id", 0).save();
+    final RID hubRid = hub.getIdentity();
+    final RID other = database.newVertex("V").set("id", 1).save().getIdentity();
+
+    // STOPS RIGHT AFTER THE PROMOTION: THE DIRECTORY IS CREATED WITH A FIRST CHUNK FOR EVERY STRIPE, AND NO SLOT OF IT IS REWRITTEN YET
+    int edges = 0;
+    while (!isSuperNode(hubRid)) {
+      hub.newEdge("E", hub, "n", edges++);
+      assertThat(edges).as("the vertex is promoted to a super-node").isLessThan(1000);
+    }
+    final RID directory = ((VertexInternal) hubRid.asVertex()).getOutEdgesHeadChunk();
+    final Binary promoted = ((StripeDirectory) database.lookupByRID(directory, true)).snapshotContent();
+
+    // THE EDGES TO THE SAME TARGET GO TO ONE STRIPE, AND FILL ITS FIRST CHUNK: THE STATEMENT SETS A NEW HEAD IN THE DIRECTORY BEFORE
+    // THE LAST TARGET, WHICH DOES NOT EXIST, FAILS IT
+    final StringBuilder targets = new StringBuilder();
+    for (int i = 0; i < EDGES; i++)
+      targets.append(other).append(", ");
+    targets.append("#99:99999");
+    assertThatThrownBy(() -> database.command("sql", "CREATE EDGE E FROM " + hubRid + " TO [" + targets + "]").close()).isInstanceOf(
+        RuntimeException.class);
+
+    assertThat(((StripeDirectory) database.lookupByRID(directory, true)).snapshotContent().toByteArray()).isEqualTo(
+        promoted.toByteArray());
+    assertThat(outDegree(hubRid)).isEqualTo(edges);
+    database.command("sql", "CREATE EDGE E FROM " + hubRid + " TO " + other).close();
+    database.commit();
+
+    assertThat(edgeCount()).isEqualTo(edges + 1L);
+    assertThat(outDegree(hubRid)).isEqualTo(edges + 1L);
     assertDatabaseIsConsistent();
   }
 }
