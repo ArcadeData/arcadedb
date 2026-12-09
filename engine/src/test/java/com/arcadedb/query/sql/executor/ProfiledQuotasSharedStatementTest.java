@@ -107,7 +107,7 @@ class ProfiledQuotasSharedStatementTest {
 
   /** Root first, so the plan of the UPDATE's source (its target and WHERE) is cached before the capped user runs the text. */
   @Test
-  void aCachedSourcePlanDoesNotLiftTheCapOfTheNextUpdate() {
+  void aCachedSourcePlanServesTheUpdateOfACappedUserWhichWritesEveryRecord() {
     assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true WHERE id >= 0")).isEqualTo(RECORDS);
 
     bindUser(quotas(CAP, -1L));
@@ -118,9 +118,9 @@ class ProfiledQuotasSharedStatementTest {
     assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true WHERE id >= 0")).isEqualTo(RECORDS);
   }
 
-  /** {@link #aCachedSourcePlanDoesNotLiftTheCapOfTheNextUpdate} for a DELETE. */
+  /** {@link #aCachedSourcePlanServesTheUpdateOfACappedUserWhichWritesEveryRecord} for a DELETE. */
   @Test
-  void aCachedSourcePlanDoesNotLiftTheCapOfTheNextDelete() {
+  void aCachedSourcePlanServesTheDeleteOfACappedUserWhichDeletesEveryRecord() {
     assertThat(affectedAndRolledBack("DELETE FROM Doc WHERE id >= 0")).isEqualTo(RECORDS);
 
     bindUser(quotas(CAP, -1L));
@@ -194,7 +194,7 @@ class ProfiledQuotasSharedStatementTest {
   }
 
   @Test
-  void aCappedUserDoesNotTruncateTheUpdateOfTheNextUser() {
+  void theUpdateOfACappedUserAndOfTheNextUserWriteEveryRecord() {
     bindUser(quotas(CAP, -1L));
     assertThat(affected("UPDATE Doc SET touched = true")).as("the quota caps the answer, not the records written").isEqualTo(RECORDS);
 
@@ -204,7 +204,7 @@ class ProfiledQuotasSharedStatementTest {
   }
 
   @Test
-  void aCappedUserDoesNotTruncateTheDeleteOfTheNextUser() {
+  void theDeleteOfACappedUserLeavesNoRecordToTheNextUser() {
     bindUser(quotas(CAP, -1L));
     assertThat(affected("DELETE FROM Doc")).as("the quota caps the answer, not the records written").isEqualTo(RECORDS);
 

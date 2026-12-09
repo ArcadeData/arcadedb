@@ -51,8 +51,10 @@ public class DeleteExecutionPlanner {
   private final boolean     unsafe;
   private final boolean     deleteVertex;
   private final DmlSourcePlanKey sourcePlanKey;
+  private final boolean     answerCappedAtProfiledQuota;
 
   public DeleteExecutionPlanner(final DeleteStatement stm) {
+    this.answerCappedAtProfiledQuota = stm.isAnswerCappedAtProfiledQuota();
     this.sourcePlanKey = stm.getSourcePlanKey();
     this.fromClause = stm.getFromClause() == null ? null : stm.getFromClause().copy();
     this.whereClause = stm.getWhereClause() == null ? null : stm.getWhereClause().copy();
@@ -66,8 +68,9 @@ public class DeleteExecutionPlanner {
 
   public DeleteExecutionPlan createExecutionPlan(final CommandContext context) {
     final DeleteExecutionPlan result = new DeleteExecutionPlan(context, 0);
-    // The quota of the user caps the rows the statement answers, not the records it deletes (issue #12888)
-    result.capAnswerAtQuota(context);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it deletes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
 
     if (deleteVertex)
       checkVertexTarget(context);

@@ -41,7 +41,7 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
   // Set by limitAnswer() only: the rows in result then count against both heap limits until the plan is closed
   private OperationHeapLimit answerLimit;
   // The rows the plan answers at most, -1 for no cap: the resultSetLimit of the current user, which caps what a statement answers and
-  // never the records it writes (issue #12888). Set by capAnswerAtQuota(), by the planner of a statement that writes
+  // never the records it writes (issue #12888). Set by capAnswerAtQuota(), for the statement the user is answered by only
   private long answerQuota = -1L;
 
   public UpdateExecutionPlan(final CommandContext context, final int limit) {
@@ -60,8 +60,12 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
    * Makes the plan answer at most the {@code resultSetLimit} of the current user's groups, after it has written every record its
    * statement matches. A statement run as a part of one the quota already caps (a function an openCypher statement calls) answers
    * all its rows, as {@link com.arcadedb.query.sql.parser.Statement#tighterProfiledLimit} does for a read.
+   * <p>
+   * Called where a SELECT takes the quota as its LIMIT, and nowhere else: by the statement the query engine executes and for a
+   * statement of a script. The plan of a statement nested in another one (a LET clause, a subquery) is built without it, so it
+   * answers every row to the statement that reads it, as a nested SELECT does (issue #15069).
    */
-  void capAnswerAtQuota(final CommandContext context) {
+  public void capAnswerAtQuota(final CommandContext context) {
     answerQuota = ProfiledLimitScope.isActive() ? -1L : context.getDatabase().getResultSetLimit();
   }
 

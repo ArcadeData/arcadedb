@@ -61,6 +61,8 @@ public class Statement extends SimpleNode {
   public String    originalStatementAsString;
   public Limit     limit   = null;
   public Timeout   timeout = null;
+  // See isAnswerCappedAtProfiledQuota(): only ever set on a statement a script parsed for one execution
+  private boolean  answerCappedAtProfiledQuota;
   // Only for internal use: memo of CorrelatedSubQueryCache#isCacheable(this), null until first asked. The answer is a
   // reflective walk of this (immutable once parsed) tree, and the same parsed instance is handed out by the statement
   // cache to every execution of the same text, so it is computed once rather than on every execution.
@@ -771,6 +773,16 @@ public class Statement extends SimpleNode {
     return true;
   }
 
+  /**
+   * Whether the plan of this statement caps the rows it answers at the {@code resultSetLimit} of the current user's groups: a
+   * statement of a script that writes records, which {@link #applyTighterProfiledLimit} marks where it gives a statement that
+   * reads its LIMIT. Never set on a statement the statement cache shares: the one the query engine executes caps its plan when
+   * it executes, and one nested in another statement (a LET clause, a subquery) is not capped, as a nested SELECT is not.
+   */
+  public final boolean isAnswerCappedAtProfiledQuota() {
+    return answerCappedAtProfiledQuota;
+  }
+
   /** The value of this statement's LIMIT for an execution bound to {@code params}, or null when it has none or it is unknown. */
   private Number ownLimit(final Map<String, Object> params) {
     if (limit == null)
@@ -840,6 +852,11 @@ public class Statement extends SimpleNode {
    * @param params the parameters bound to this execution, which a {@code LIMIT :n} or {@code LIMIT ?} reads; may be null
    */
   public final void applyTighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    if (!takesProfiledLimit()) {
+      // A STATEMENT THAT WRITES: ITS PLAN CAPS THE ROWS IT ANSWERS ONCE EVERY RECORD IS WRITTEN
+      answerCappedAtProfiledQuota = true;
+      return;
+    }
     final long profiledLimit = tighterProfiledLimit(database, params);
     if (profiledLimit > -1)
       setLimit(new Limit().setValue(NumberUtils.saturateToInt(profiledLimit)));

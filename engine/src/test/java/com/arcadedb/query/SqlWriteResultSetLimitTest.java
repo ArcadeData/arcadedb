@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -160,6 +161,88 @@ class SqlWriteResultSetLimitTest {
     bindUser(null);
     assertThat(countOf("SELECT FROM Item WHERE touched = true")).isEqualTo(30);
     assertThat(countOf("SELECT FROM Item")).isEqualTo(30);
+  }
+
+  /** The last statement of a script answers the script's caller: its rows are capped, after every record is written. */
+  @Test
+  void aScriptStatementThatReturnsRecordsAnswersTheQuotaAndWritesEveryRecord() {
+    bindUser(quota(QUOTA));
+    final List<Result> answer = inTransaction(
+        () -> database.command("sqlscript", "UPDATE Item SET touched = true RETURN AFTER WHERE k > 0;"));
+    assertThat(answer).hasSize(QUOTA);
+
+    bindUser(null);
+    assertThat(countOf("SELECT FROM Item WHERE touched = true")).isEqualTo(RECORDS);
+  }
+
+  /**
+   * The quota used to become the LIMIT of the statement, and a delete from an index takes none: a user under a quota was refused
+   * with "Cannot apply a LIMIT on a delete from index".
+   */
+  @Test
+  void aDeleteFromAnIndexIsNotRefusedForALimitTheUserNeverWrote() {
+    database.command("sql", "CREATE DOCUMENT TYPE Keyed BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY Keyed.key INTEGER");
+    database.command("sql", "CREATE INDEX ON Keyed (key) NOTUNIQUE");
+    database.transaction(() -> {
+      for (int k = 0; k < 10; k++)
+        database.newDocument("Keyed").set("key", k).save();
+    });
+    final String indexName = database.getSchema().getType("Keyed").getAllIndexes(false).iterator().next().getIndexesOnBuckets()[0]
+        .getName();
+
+    bindUser(quota(QUOTA));
+    final List<Result> answer = inTransaction(() -> database.command("sql", "DELETE FROM INDEX:`" + indexName + "` WHERE key >= 0"));
+    assertThat(answer).hasSize(1);
+    assertThat(answer.getFirst().<Number>getProperty("count").intValue()).isEqualTo(10);
+  }
+
+  /**
+   * The answer of a statement is capped where the answer of a SELECT is, so a script variable holds as many rows of an UPDATE as
+   * it holds of a SELECT over the same records. Every record is written whatever the variable holds.
+   */
+  @Test
+  void anUpdateAssignedToAScriptVariableAnswersTheRowsASelectDoes() {
+    bindUser(quota(QUOTA));
+    final List<Result> answer = inTransaction(() -> database.command("sqlscript", """
+        LET $s = SELECT FROM Item WHERE k > 0;
+        LET $u = UPDATE Item SET touched = true RETURN AFTER WHERE k > 0;
+        RETURN { "selected": $s.size(), "updated": $u.size() };"""));
+    assertThat(answer).hasSize(1);
+    final Map<String, Object> sizes = answer.getFirst().getProperty("value");
+    assertThat(sizes.get("updated")).isEqualTo(sizes.get("selected")).isEqualTo(QUOTA);
+
+    bindUser(null);
+    assertThat(countOf("SELECT FROM Item WHERE touched = true")).isEqualTo(RECORDS);
+  }
+
+  /**
+   * A statement run as a part of one the quota already caps (the body of a function an openCypher statement calls) answers every
+   * row to it: the outer statement caps what the user is answered.
+   */
+  @Test
+  void anUpdateRunInsideACappedStatementAnswersEveryRow() {
+    bindUser(quota(QUOTA));
+    ProfiledLimitScope.enter();
+    try {
+      assertThat(inTransaction(() -> database.command("sql", "UPDATE Item SET touched = true RETURN AFTER WHERE k > 0"))).hasSize(RECORDS);
+      assertThat(inTransaction(() -> database.command("sql", "DELETE FROM Item RETURN BEFORE WHERE k > 10"))).hasSize(RECORDS - 10);
+    } finally {
+      ProfiledLimitScope.exit();
+    }
+  }
+
+  /** The statement cache hands one statement to every user: the cap on its answer belongs to the user, not to the text. */
+  @Test
+  void theCapOnAnAnswerBelongsToItsUserNotToTheStatementText() {
+    final String update = "UPDATE Item SET touched = true RETURN AFTER WHERE k > 0";
+    assertThat(inTransaction(() -> database.command("sql", update))).hasSize(RECORDS);
+
+    bindUser(quota(QUOTA));
+    assertThat(inTransaction(() -> database.command("sql", update))).hasSize(QUOTA);
+
+    bindUser(null);
+    assertThat(inTransaction(() -> database.command("sql", update))).hasSize(RECORDS);
   }
 
   /** What the same user reads is still capped: only the writes are out of the quota's reach. */

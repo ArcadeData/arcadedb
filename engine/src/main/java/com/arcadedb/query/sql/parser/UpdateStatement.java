@@ -141,6 +141,8 @@ public class UpdateStatement extends Statement {
     boolean success = false;
     try {
       final UpdateExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);
@@ -161,6 +163,8 @@ public class UpdateStatement extends Statement {
     boolean success = false;
     try {
       final UpdateExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);
