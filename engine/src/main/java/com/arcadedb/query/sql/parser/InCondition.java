@@ -30,7 +30,10 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,7 +44,7 @@ import java.util.stream.Collectors;
 public class InCondition extends BooleanExpression {
   public Expression            left;
   public BinaryCompareOperator operator;
-  public SelectStatement       rightStatement;
+  public Statement             rightStatement;
   public InputParameter        rightParam;
   public MathExpression        rightMathExpression;
   /**
@@ -278,7 +281,7 @@ public class InCondition extends BooleanExpression {
     return left.execute(currentRecord, context);
   }
 
-  protected static Object executeQuery(final SelectStatement rightStatement, final CommandContext context) {
+  protected static Object executeQuery(final Statement rightStatement, final CommandContext context) {
     // THE ENCLOSING CONTEXT IS THE PARENT, SO A VARIABLE OF IT ($matched, $parent...) IS VISIBLE TO THE SUBQUERY
     try (final ResultSet result = rightStatement.execute(context.getDatabase(), context.getInputParameters(), context)) {
       return result.stream()
@@ -634,7 +637,7 @@ public class InCondition extends BooleanExpression {
     this.left = left;
   }
 
-  public SelectStatement getRightStatement() {
+  public Statement getRightStatement() {
     return rightStatement;
   }
 
@@ -654,6 +657,39 @@ public class InCondition extends BooleanExpression {
     this.rightMathExpression = rightMathExpression;
   }
 
+  /**
+   * Whether a BY ITEM index holds an entry for every value of the right side: it holds one per ITEM of the list, so a value that is
+   * itself a list or a map (`tags IN [['a']]`, which the scan matches against the whole list) has none, and the lookup would lose the
+   * rows the scan answers. The decision reads the values, so a plan made for one binding is not reused for another (issue #15219).
+   * Only literals and bound parameters are read at plan time: any other expression (a function call) would be invoked once more than
+   * the query asks, and could answer another shape when the lookup evaluates it, so the index is not used for it (issue #6179).
+   */
+  private boolean everyValueIsAnItemKey(final IndexSearchInfo info) {
+    if (rightParam == null && !rightMathExpression.isLiteral(true))
+      return false;
+    if (rightParam != null || !rightMathExpression.isLiteral())
+      info.setPlanDependsOnValue();
+    final Object values = evaluateRight((Result) null, info.getContext());
+    if (values instanceof Collection<?> collection) {
+      for (final Object value : collection)
+        if (!isItemKey(value))
+          return false;
+      return true;
+    }
+    if (MultiValue.isSequenceArray(values)) {
+      for (int i = 0, length = Array.getLength(values); i < length; i++)
+        if (!isItemKey(Array.get(values, i)))
+          return false;
+      return true;
+    }
+    // a one-shot iterator would be consumed here, before the lookup reads it
+    return !(values instanceof Iterator<?> || values instanceof Iterable<?>) && isItemKey(values);
+  }
+
+  private static boolean isItemKey(final Object value) {
+    return !(value instanceof Collection<?> || value instanceof Map<?, ?> || MultiValue.isSequenceArray(value));
+  }
+
   public boolean isIndexAware(final IndexSearchInfo info) {
     // A NOT IN has no negated-cursor counterpart in FetchFromIndexStep: every branch below builds a cursor
     // over the values that DO match, not their complement, so treating a `not` condition as index-aware here
@@ -668,10 +704,9 @@ public class InCondition extends BooleanExpression {
     // Handle normal syntax: field IN [values]
     if (left.isBaseIdentifier()) {
       if (info.getField().equals(left.getDefaultAlias().getStringValue())) {
-        if (rightMathExpression != null) {
-          return rightMathExpression.isEarlyCalculated(info.getContext());
-        } else
-          return rightParam != null;
+        final boolean resolvable = rightMathExpression != null ? rightMathExpression.isEarlyCalculated(info.getContext()) : rightParam != null;
+        // everyValueIsAnItemKey reads the values, so it also marks the plan as valid for this binding only
+        return resolvable && (!info.isIndexByItem() || everyValueIsAnItemKey(info));
       }
     }
 

@@ -23,6 +23,8 @@ import com.arcadedb.GlobalConfiguration;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -30,7 +32,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * The readiness and liveness probes of {@code ServerControlPlane}: a failed Raft log, the bootstrap window, an escalated
- * crash loop and a critical halt.
+ * crash loop, a critical halt, a stopped replication and a dead plugin listener.
  */
 class ServerReadinessTest {
   /*
@@ -452,6 +454,162 @@ class ServerReadinessTest {
       server.setHA(ha);
 
       assertThat(new ServerControlPlane(server).notReadyReason()).isEqualTo("Server not started yet");
+    }
+  }
+
+  // Regression: #12552
+  // Regression tests for issue #12552: {@code /api/v1/ready} kept answering 204 on a node whose replication had stopped
+  // with nothing recovering it, and whose Bolt listener thread had died of an {@code OutOfMemoryError}. Both are reported
+  // whether or not {@code arcadedb.server.readinessRequiresHA} is on: the node is not behind, it has stopped.
+  @Nested
+  class DeadListenersAndStoppedReplication {
+    // Regression for #12552
+    @Test
+    void aStoppedReplicationIsNotReadyWithoutReadinessRequiresHA() {
+      final String reason = new ServerControlPlane(onlineServerWith(new FailingHAPlugin(
+          "Raft state machine cannot apply entries: the Ratis StateMachineUpdater thread 'n2-StateMachineUpdater' has terminated"),
+          haConfiguration())).notReadyReason();
+
+      assertThat(reason).isNotNull().contains("StateMachineUpdater");
+    }
+
+    // Regression for #12552
+    @Test
+    void aHealthyReplicationStaysReady() {
+      assertThat(new ServerControlPlane(onlineServerWith(new FailingHAPlugin(null), haConfiguration())).notReadyReason())
+          .isNull();
+    }
+
+    // Regression for #12552: the Bolt listener died while the rest of the server stayed up
+    @Test
+    void aDeadPluginListenerIsNotReady() {
+      final FakeArcadeDBServer server = FakeArcadeDBServer.create(new ContextConfiguration());
+      server.online();
+      server.plugins(listenerPlugin(null), listenerPlugin("Bolt listener thread 'n2 BOLT listening at 0.0.0.0:7687' has terminated"));
+
+      assertThat(new ServerControlPlane(server).notReadyReason()).isNotNull().contains("BOLT listening");
+    }
+
+    // Regression for #12552
+    @Test
+    void livePluginListenersStayReady() {
+      final FakeArcadeDBServer server = FakeArcadeDBServer.create(new ContextConfiguration());
+      server.online();
+      server.plugins(listenerPlugin(null));
+
+      assertThat(new ServerControlPlane(server).notReadyReason()).isNull();
+    }
+
+    // Regression for #12552: a plugin that throws while asked does not turn the probe into a 500
+    @Test
+    void aListenerSignalThatCannotBeReadDoesNotFailTheProbe() {
+      final FakeArcadeDBServer server = FakeArcadeDBServer.create(new ContextConfiguration());
+      server.online();
+      server.plugins(new ServerPlugin() {
+        @Override
+        public void startService() {
+        }
+
+        @Override
+        public String getListenerFailure() {
+          throw new IllegalStateException("not initialized");
+        }
+      });
+
+      assertThat(new ServerControlPlane(server).notReadyReason()).isNull();
+    }
+
+    private static ServerPlugin listenerPlugin(final String failure) {
+      return new ServerPlugin() {
+        @Override
+        public void startService() {
+        }
+
+        @Override
+        public String getListenerFailure() {
+          return failure;
+        }
+      };
+    }
+
+    private static ArcadeDBServer onlineServerWith(final HAServerPlugin ha, final ContextConfiguration configuration) {
+      final FakeArcadeDBServer server = FakeArcadeDBServer.create(configuration);
+      server.online();
+      server.setHA(ha);
+      return server;
+    }
+
+    private static ContextConfiguration haConfiguration() {
+      final ContextConfiguration configuration = new ContextConfiguration();
+      configuration.setValue(GlobalConfiguration.HA_ENABLED, true);
+      configuration.setValue(GlobalConfiguration.SERVER_READINESS_REQUIRES_HA, false);
+      return configuration;
+    }
+
+    /** An HA layer that is healthy in every respect but, optionally, a stopped replication. */
+    private static final class FailingHAPlugin implements HAServerPlugin {
+      private final String replicationFailure;
+
+      private FailingHAPlugin(final String replicationFailure) {
+        this.replicationFailure = replicationFailure;
+      }
+
+      @Override
+      public String getReplicationFailureReason() {
+        return replicationFailure;
+      }
+
+      @Override
+      public void startService() {
+      }
+
+      @Override
+      public boolean isLeader() {
+        return false;
+      }
+
+      @Override
+      public String getLeaderName() {
+        return "leader";
+      }
+
+      @Override
+      public ELECTION_STATUS getElectionStatus() {
+        return ELECTION_STATUS.DONE;
+      }
+
+      @Override
+      public String getClusterName() {
+        return "test";
+      }
+
+      @Override
+      public Map<String, Object> getStats() {
+        return Map.of();
+      }
+
+      @Override
+      public int getConfiguredServers() {
+        return 3;
+      }
+
+      @Override
+      public String getLeaderAddress() {
+        return "leader:2480";
+      }
+
+      @Override
+      public String getReplicaAddresses() {
+        return "";
+      }
+
+      @Override
+      public void shutdownRemoteServer(final String serverName) {
+      }
+
+      @Override
+      public void disconnectCluster() {
+      }
     }
   }
 }
