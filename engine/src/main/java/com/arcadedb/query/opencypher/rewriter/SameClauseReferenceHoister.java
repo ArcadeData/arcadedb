@@ -37,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Clause-level rewrite that moves an inline property entry whose value reads a variable the same MATCH clause declares into the
@@ -49,13 +50,17 @@ import java.util.Set;
  * ({@code n.q} in {@code (n {p: n.q})}, {@code b.p} in {@code (a {p: b.p})-[:R]->(b)}, {@code r.v} in {@code -[r {w: r.v}]->})
  * resolved to null and the entry matched nothing: the statement answered no row, with no error, where Neo4j answers the rows
  * whose properties agree. Entries that read only variables of earlier clauses, parameters or literals are left in the pattern, where
- * the planner seeks them from an index.
+ * the planner seeks them from an index. The rewrite sees one clause at a time, so a variable an earlier clause bound and this clause
+ * names again in its pattern ({@code (a)} in {@code MATCH (a:A) MATCH (a), (b {k: a.k})}) counts as declared here: its entries
+ * move too, which answers the same rows.
  * <p>
  * An anonymous element that has such an entry gets a generated variable (see {@link InternalVariables}), so the predicate can name
  * it. The entries of a variable-length relationship ({@code -[r:R*1..3 {w: 1}]->} constrains every relationship of the path, not
  * the list the variable is bound to), of a bare-parameter map and of a {@code shortestPath()} pattern are left where they are.
  */
 public final class SameClauseReferenceHoister {
+  // Numbers the variables generated for anonymous elements; global, see variableOf()
+  private static final AtomicLong GENERATED_VARIABLE_COUNTER = new AtomicLong();
 
   private SameClauseReferenceHoister() {
   }
@@ -87,7 +92,6 @@ public final class SameClauseReferenceHoister {
 
     BooleanExpression hoisted = null;
     List<PathPattern> newPaths = null;
-    int anonymous = 0;
 
     final List<PathPattern> paths = match.getPathPatterns();
     for (int p = 0; p < paths.size(); p++) {
@@ -99,18 +103,14 @@ public final class SameClauseReferenceHoister {
       final List<NodePattern> nodes = path.getNodes();
       for (int i = 0; i < nodes.size(); i++) {
         final NodePattern node = nodes.get(i);
-        final Map<String, Object> kept = new LinkedHashMap<>();
-        final List<Map.Entry<String, Expression>> moved = movedEntries(node.getProperties(), declared, kept);
-        if (moved.isEmpty())
+        final List<Map.Entry<String, Expression>> moved = movedEntries(node.getProperties(), declared);
+        if (moved == null)
           continue;
-        String variable = node.getVariable();
-        if (variable == null)
-          variable = InternalVariables.PREFIX + "ref" + anonymous++;
-        for (final Map.Entry<String, Expression> entry : moved)
-          hoisted = and(hoisted, equality(variable, entry));
+        final String variable = variableOf(node.getVariable());
+        hoisted = and(hoisted, equalities(variable, moved));
         if (newNodes == null)
           newNodes = new ArrayList<>(nodes);
-        newNodes.set(i, node.withVariable(variable).withProperties(kept));
+        newNodes.set(i, node.withVariable(variable).withProperties(keptEntries(node.getProperties(), moved)));
       }
 
       List<RelationshipPattern> newRelationships = null;
@@ -119,18 +119,15 @@ public final class SameClauseReferenceHoister {
         final RelationshipPattern relationship = relationships.get(i);
         if (relationship.isVariableLength())
           continue;
-        final Map<String, Object> kept = new LinkedHashMap<>();
-        final List<Map.Entry<String, Expression>> moved = movedEntries(relationship.getProperties(), declared, kept);
-        if (moved.isEmpty())
+        final List<Map.Entry<String, Expression>> moved = movedEntries(relationship.getProperties(), declared);
+        if (moved == null)
           continue;
-        String variable = relationship.getVariable();
-        if (variable == null)
-          variable = InternalVariables.PREFIX + "ref" + anonymous++;
-        for (final Map.Entry<String, Expression> entry : moved)
-          hoisted = and(hoisted, equality(variable, entry));
+        final String variable = variableOf(relationship.getVariable());
+        hoisted = and(hoisted, equalities(variable, moved));
         if (newRelationships == null)
           newRelationships = new ArrayList<>(relationships);
-        newRelationships.set(i, relationship.withVariableAndProperties(variable, kept));
+        newRelationships.set(i,
+            relationship.withVariableAndProperties(variable, keptEntries(relationship.getProperties(), moved)));
       }
 
       if (newNodes == null && newRelationships == null)
@@ -148,24 +145,60 @@ public final class SameClauseReferenceHoister {
   }
 
   /**
-   * The entries of {@code properties} whose value is an expression that reads a declared variable; the others go to {@code kept},
-   * in their order.
+   * The variable the moved entries are checked against: the element's own, or a fresh generated one for an anonymous element.
+   * The generated name comes from a counter shared by every clause, never one that restarts per clause: a later MATCH, or an
+   * {@code EXISTS { }} / {@code COUNT { }} body, that generated the same name would find it bound already and join its anonymous
+   * element to this one (same reason as {@code ParserUtils.newLabelExpressionVariable()}).
    */
-  private static List<Map.Entry<String, Expression>> movedEntries(final Map<String, Object> properties, final Set<String> declared,
-      final Map<String, Object> kept) {
-    final List<Map.Entry<String, Expression>> moved = new ArrayList<>();
+  private static String variableOf(final String variable) {
+    return variable != null ? variable : InternalVariables.PREFIX + "ref" + GENERATED_VARIABLE_COUNTER.getAndIncrement();
+  }
+
+  /**
+   * The entries of {@code properties} whose value is an expression that reads a declared variable, in their order, or null when
+   * there is none (the common case, which allocates nothing).
+   */
+  private static List<Map.Entry<String, Expression>> movedEntries(final Map<String, Object> properties, final Set<String> declared) {
+    List<Map.Entry<String, Expression>> moved = null;
     for (final Map.Entry<String, Object> entry : properties.entrySet()) {
-      if (entry.getValue() instanceof Expression expression && CypherReferencedVariables.of(expression).referencesAny(declared))
+      if (entry.getValue() instanceof Expression expression && CypherReferencedVariables.of(expression).referencesAny(declared)) {
+        if (moved == null)
+          moved = new ArrayList<>(2);
         moved.add(Map.entry(entry.getKey(), expression));
-      else
-        kept.put(entry.getKey(), entry.getValue());
+      }
     }
     return moved;
   }
 
-  private static BooleanExpression equality(final String variable, final Map.Entry<String, Expression> entry) {
-    return new ComparisonExpression(new PropertyAccessExpression(variable, entry.getKey()), ComparisonExpression.Operator.EQUALS,
-        entry.getValue());
+  /**
+   * The entries of {@code properties} that stay in the pattern, in their order, or null when every entry moved: an element whose
+   * map is left empty then reads as one written without a map, as the equivalent {@code MATCH (n) WHERE ...} spelling does, and
+   * keeps the planner paths that are reserved for elements with no inline map.
+   */
+  private static Map<String, Object> keptEntries(final Map<String, Object> properties,
+      final List<Map.Entry<String, Expression>> moved) {
+    if (moved.size() == properties.size())
+      return null;
+    final Map<String, Object> kept = new LinkedHashMap<>();
+    for (final Map.Entry<String, Object> entry : properties.entrySet())
+      if (!isMoved(entry.getKey(), moved))
+        kept.put(entry.getKey(), entry.getValue());
+    return kept;
+  }
+
+  private static boolean isMoved(final String key, final List<Map.Entry<String, Expression>> moved) {
+    for (final Map.Entry<String, Expression> entry : moved)
+      if (entry.getKey().equals(key))
+        return true;
+    return false;
+  }
+
+  private static BooleanExpression equalities(final String variable, final List<Map.Entry<String, Expression>> moved) {
+    BooleanExpression result = null;
+    for (final Map.Entry<String, Expression> entry : moved)
+      result = and(result, new ComparisonExpression(new PropertyAccessExpression(variable, entry.getKey()),
+          ComparisonExpression.Operator.EQUALS, entry.getValue()));
+    return result;
   }
 
   private static BooleanExpression and(final BooleanExpression left, final BooleanExpression right) {

@@ -19,6 +19,11 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.MatchClause;
+import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.opencypher.rewriter.SameClauseReferenceHoister;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -108,6 +113,59 @@ class CypherInlinePropertySameClauseReferenceTest extends TestHelper {
     assertThat(count("MATCH (a)-[r:R*1..2 {w: 1}]->(b) RETURN count(*) AS c")).as("a literal on a variable-length relationship")
         .isEqualTo(1L);
     assertThat(count("UNWIND [1, 2] AS x MATCH (n {p: x}) RETURN count(*) AS c")).as("a variable of UNWIND").isEqualTo(3L);
+  }
+
+  @Test
+  void anonymousElementsOfTwoClausesAreNotJoined() {
+    // first clause: the anonymous node is a (a.p = b.p over a-[:R]->b); second: it is b (b.p = a.q over b-[:S]->a)
+    assertThat(count("MATCH ({p: x.p})-[:R]->(x) MATCH ({p: y.q})-->(y) RETURN count(*) AS c")).as("two anonymous nodes")
+        .isEqualTo(1L);
+    // first clause: only a-[:R {w: 2}]->c has w = c.q; second: a-[:R {w: 1}]->b and a-[:R {w: 2}]->c have w = the end's p
+    assertThat(count("MATCH (a)-[{w: b.q}]->(b) MATCH (c)-[{w: d.p}]->(d) RETURN count(*) AS c")).as("two anonymous relationships")
+        .isEqualTo(2L);
+  }
+
+  @Test
+  void anonymousElementOfASubqueryBodyIsNotJoinedToTheOuterOne() {
+    assertThat(count("MATCH ({p: x.p})-[:R]->(x) WHERE EXISTS { ({p: y.q})-->(y) } RETURN count(*) AS c")).as("bare pattern body")
+        .isEqualTo(1L);
+    assertThat(count("MATCH ({p: x.p})-[:R]->(x) WHERE EXISTS { MATCH ({p: y.q})-->(y) } RETURN count(*) AS c")).as("MATCH body")
+        .isEqualTo(1L);
+    assertThat(count("MATCH ({p: x.p})-[:R]->(x) RETURN COUNT { ({p: y.q})-->(y) } AS c")).as("COUNT body").isEqualTo(1L);
+  }
+
+  @Test
+  void anInlineEntryAndAnExplicitWhereBothApply() {
+    assertThat(count("MATCH (n {p: n.q}) WHERE n:B RETURN count(*) AS c")).as("c only").isEqualTo(1L);
+    assertThat(count("MATCH (n {p: n.q}) WHERE n.q = 1 RETURN count(*) AS c")).as("a only").isEqualTo(1L);
+    assertThat(count("MATCH (n {p: n.q, q: 2}) RETURN count(*) AS c")).as("a kept literal entry and a moved one").isEqualTo(1L);
+  }
+
+  @Test
+  void theRewrittenClause() {
+    final MatchClause moved = firstMatch("MATCH (n {p: n.q}) RETURN n");
+    final NodePattern node = moved.getPathPatterns().getFirst().getFirstNode();
+    assertThat(node.hasExplicitProperties()).as("no entry is left, so no map is left either").isFalse();
+    assertThat(node.getProperties()).isEmpty();
+    assertThat(moved.hasWhereClause()).isTrue();
+    assertThat(SameClauseReferenceHoister.hoist(moved)).as("nothing left to move").isSameAs(moved);
+
+    final MatchClause kept = firstMatch("MATCH (n {p: n.q, q: 2}) RETURN n");
+    assertThat(kept.getPathPatterns().getFirst().getFirstNode().getProperties()).containsOnlyKeys("q");
+
+    final MatchClause literal = firstMatch("MATCH (n {p: 1}) RETURN n");
+    assertThat(literal.hasWhereClause()).isFalse();
+    assertThat(SameClauseReferenceHoister.hoist(literal)).isSameAs(literal);
+
+    final String first = firstMatch("MATCH ({p: x.p})-->(x) RETURN x").getPathPatterns().getFirst().getFirstNode().getVariable();
+    final String second = firstMatch("MATCH ({p: x.p})-->(x) RETURN x").getPathPatterns().getFirst().getFirstNode().getVariable();
+    assertThat(InternalVariables.isInternal(first)).isTrue();
+    assertThat(second).as("generated names never repeat").isNotEqualTo(first);
+  }
+
+  private static MatchClause firstMatch(final String cypher) {
+    final CypherStatement statement = new Cypher25AntlrParser().parse(cypher);
+    return statement.getMatchClauses().getFirst();
   }
 
   private long count(final String cypher) {
