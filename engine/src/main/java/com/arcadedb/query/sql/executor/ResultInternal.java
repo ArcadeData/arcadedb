@@ -56,7 +56,7 @@ public class ResultInternal implements Result {
   public static final String FORWARDED_ROW_METADATA = "@forwardedRow";
 
   // A new field that carries row state must also be checked by rewrapElement() and rebindSingleProperty(), or a filtered scan
-  // moves it to another record
+  // moves it to another record, and copied by copyOfRow()
   protected final Database database;
   protected final Object value;
   protected Map<String, Object> content;
@@ -346,6 +346,30 @@ public class ResultInternal implements Result {
   public ResultInternal(final Object value) {
     this.value = value;
     this.database = null;
+  }
+
+  private ResultInternal(final ResultInternal source) {
+    this.database = source.database;
+    this.value = source.value;
+    this.element = source.element;
+    this.content = source.content == null ? null : new LinkedHashMap<>(source.content);
+    this.temporaryContent = source.temporaryContent == null ? null : new HashMap<>(source.temporaryContent);
+    this.metadata = source.metadata == null ? null : new HashMap<>(source.metadata);
+    this.tombstones = source.tombstones == null ? null : new HashSet<>(source.tombstones);
+    // built once per statement and shared by every row it produces: never written through a row
+    this.projectionSourceType = source.projectionSourceType;
+    this.projectionSourceColumns = source.projectionSourceColumns;
+    this.projectionExcludes = source.projectionExcludes;
+  }
+
+  /**
+   * A row of its own that answers what this one answers: the same element and value, and its own copy of the properties, the
+   * removed properties, the temporary properties and the metadata. A step that hands on rows something else still holds (a
+   * variable, the outer row of a {@code $parent.$current} subquery) hands on copies, so a later step that writes on its row (a
+   * per-record LET sets metadata) does not change them (issue #14674). Only for a plain row: a subclass may hold more state.
+   */
+  ResultInternal copyOfRow() {
+    return new ResultInternal(this);
   }
 
   @Override

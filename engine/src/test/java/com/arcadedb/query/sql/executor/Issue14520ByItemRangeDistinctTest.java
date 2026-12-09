@@ -98,9 +98,9 @@ class Issue14520ByItemRangeDistinctTest extends TestHelper {
     assertThat(ids("SELECT id FROM T WHERE l >= 10")).containsExactly(3, 5);
     assertThat(ids("SELECT id FROM T WHERE l BETWEEN 2 AND 11")).containsExactly(1, 2, 3, 5);
     assertThat(ids("SELECT id FROM T WHERE l > 0 AND l < 3")).containsExactly(1, 2);
-    // an equality over an item the record holds twice
-    assertThat(ids("SELECT id FROM T WHERE l = 1")).containsExactly(1, 2);
-    assertThat(ids("SELECT id FROM T WHERE l = 4")).containsExactly(5);
+    // a lookup of an item the record holds twice (an equality `l = 1` compares the whole list, issue #15219)
+    assertThat(ids("SELECT id FROM T WHERE l CONTAINS 1")).containsExactly(1, 2);
+    assertThat(ids("SELECT id FROM T WHERE l CONTAINS 4")).containsExactly(5);
   }
 
   @Test
