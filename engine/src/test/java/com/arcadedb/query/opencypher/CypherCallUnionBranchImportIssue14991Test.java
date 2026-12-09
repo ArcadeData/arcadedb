@@ -97,6 +97,27 @@ class CypherCallUnionBranchImportIssue14991Test extends TestHelper {
   }
 
   @Test
+  void nestedCallUnionInsideABranch() {
+    final Map<Long, List<Long>> rows = collectPerRow("MATCH (n:U) CALL { WITH n RETURN 0 AS o UNION ALL MATCH (n:U) "
+        + "CALL { WITH n RETURN n.id * 10 AS p UNION ALL MATCH (n:U) WHERE n.id = 1 RETURN -1 AS p } RETURN p AS o } "
+        + "RETURN n.id AS id, collect(o) AS os");
+    assertThat(rows).hasSize(3);
+    for (final List<Long> os : rows.values())
+      assertThat(os).containsExactlyInAnyOrder(0L, 10L, 20L, 30L, -1L, -1L, -1L);
+  }
+
+  @Test
+  void twoCallUnionsInARow() {
+    final Map<Long, List<Long>> rows = collectPerRow("MATCH (n:U) CALL { WITH n RETURN n.id AS o UNION ALL MATCH (n:U) RETURN 0 AS o } "
+        + "CALL { MATCH (n:U) WHERE n.id = 3 RETURN 100 AS q UNION ALL WITH n, o RETURN n.id * 10 + o AS q } "
+        + "RETURN n.id AS id, collect(q) AS os");
+    // per outer n the first CALL answers n.id and three 0s; for each of those rows the second answers 100 and n.id * 10 + o
+    assertThat(rows.get(1L)).containsExactlyInAnyOrder(100L, 11L, 100L, 10L, 100L, 10L, 100L, 10L);
+    assertThat(rows.get(2L)).containsExactlyInAnyOrder(100L, 22L, 100L, 20L, 100L, 20L, 100L, 20L);
+    assertThat(rows.get(3L)).containsExactlyInAnyOrder(100L, 33L, 100L, 30L, 100L, 30L, 100L, 30L);
+  }
+
+  @Test
   void explicitScopeImportsIntoEveryBranch() {
     for (final String scope : new String[] { "(n)", "(*)" }) {
       final Map<Long, List<Long>> rows = collectPerRow("MATCH (n:U) CALL " + scope + " { RETURN n.id AS o "

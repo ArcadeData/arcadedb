@@ -988,9 +988,17 @@ public class SubqueryStep extends AbstractExecutionStep {
       // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator);
-      // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports
-      if (innerMayWrite)
+      // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
+      // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)
+      if (innerMayWrite) {
         innerPlan.setEnclosingSelection(enclosing.inBody(importAllVariables ? null : importedVariables, null));
+        if (branchImports != null) {
+          final SelectionPredicates[] perBranch = new SelectionPredicates[branchImports.size()];
+          for (int i = 0; i < perBranch.length; i++)
+            perBranch[i] = enclosing.inBody(branchImports.get(i), null);
+          innerPlan.setBranchEnclosingSelections(perBranch);
+        }
+      }
     }
     if (branchImports != null) {
       final Result[] seedRows = new Result[branchImports.size()];

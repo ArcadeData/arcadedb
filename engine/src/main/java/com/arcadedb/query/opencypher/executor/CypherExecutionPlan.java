@@ -226,6 +226,11 @@ public class CypherExecutionPlan {
    * the records a write of the body targets (issue #12593). Null for a statement of its own.
    */
   private SelectionPredicates enclosingSelection;
+  /**
+   * For a UNION body whose branches import different outer variables: the enclosing predicates branch {@code i} sees, in place of
+   * {@link #enclosingSelection} (issue #14991). Null otherwise.
+   */
+  private SelectionPredicates[] branchEnclosingSelections;
 
   /** Marks {@link #declaredColumns} as read and found unknown before the run. */
   private static final Object NO_DECLARED_COLUMNS = new Object();
@@ -761,6 +766,14 @@ public class CypherExecutionPlan {
     this.enclosingSelection = enclosing;
   }
 
+  /**
+   * {@link #setEnclosingSelection}, for a UNION body whose branches see different outer variables: branch {@code i} checks its
+   * writes against {@code perBranch[i]}, the enclosing predicates on the variables that branch imports (issue #14991).
+   */
+  public void setBranchEnclosingSelections(final SelectionPredicates[] perBranch) {
+    this.branchEnclosingSelections = perBranch;
+  }
+
   SelectionPredicates getEnclosingSelection() {
     return enclosingSelection;
   }
@@ -788,11 +801,12 @@ public class CypherExecutionPlan {
     // Handle UNION inside CALL subqueries: execute each branch with the seed row
     if (statement instanceof UnionStatement unionStmt) {
       if (seededBranchPlans == null) {
-        final List<CypherExecutionPlan> plans = new ArrayList<>();
-        for (final CypherStatement branch : unionStmt.getQueries()) {
-          final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branch, parameters, configuration, null,
+        final List<CypherStatement> branches = unionStmt.getQueries();
+        final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
+        for (int i = 0; i < branches.size(); i++) {
+          final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
               expressionEvaluator);
-          branchPlan.setEnclosingSelection(enclosingSelection);
+          branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
           plans.add(branchPlan);
         }
         seededBranchPlans = plans;
@@ -823,8 +837,7 @@ public class CypherExecutionPlan {
         CreatedReadonlyRecords.inherit(ctx, outerContext);
       }
       final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates,
-          branchPlan -> branchPlan.executeWithSeedRow(branchSeedRows == null ? seedRow : branchSeedRows[branchPlans.indexOf(branchPlan)],
-              outerContext, batchSize), ctx);
+          i -> branchPlans.get(i).executeWithSeedRow(branchSeedRows == null ? seedRow : branchSeedRows[i], outerContext, batchSize), ctx);
       return unionStep.syncPull(ctx, batchSize);
     }
 

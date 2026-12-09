@@ -1047,6 +1047,35 @@ class GuardedWriteConcurrentCommitTest {
       assertThat(cypherValue("claimed")).isEqualTo("A");
     }
 
+    // Regression: #14991
+    /**
+     * A UNION branch of an implicit-scope body with no importing WITH does not see the outer {@code r}: its own {@code r} is a fresh
+     * variable, and the outer predicate on {@code r} is not checked against it, even when another branch imports {@code r}.
+     */
+    @Test
+    void cypherSetInAUnionBranchThatImportsNothingIsNotCheckedAgainstTheOuterPredicates() {
+      final boolean committed = runWithConcurrentCommit("UPDATE R SET claimed = 'A' WHERE k = 'r0'", () -> database.command("opencypher",
+          "MATCH (r:R {k: 'r0'}) WHERE r.claimed IS NULL CALL { WITH r RETURN 0 AS o "
+              + "UNION ALL MATCH (r:R {k: 'r0'}) WHERE race12593.interleave(r) SET r.n = 9 RETURN 1 AS o } RETURN count(*) AS c",
+          Map.of()).close());
+
+      assertThat(committed).isTrue();
+      assertThat(((Number) cypherValue("n")).intValue()).isEqualTo(9);
+      assertThat(cypherValue("claimed")).isEqualTo("A");
+    }
+
+    // Regression: #14991
+    /** ...while the branch that imports {@code r} still checks its write against the outer predicate on it. */
+    @Test
+    void cypherSetInAUnionBranchThatImportsTheVariableDoesNotClaimAVertexClaimedAfterItsWhere() {
+      final boolean committed = runWithConcurrentCommit(CONCURRENT_CLAIM, () -> database.command("opencypher",
+          "MATCH (r:R {k: 'r0'}) WHERE r.claimed IS NULL AND race12593.interleave(r) CALL { WITH r SET r.claimed = 'B' RETURN 0 AS o "
+              + "UNION ALL MATCH (x:R) RETURN 1 AS o } RETURN count(*) AS c", Map.of()).close());
+
+      assertThat(committed).as("refused with a retryable conflict").isFalse();
+      assertThat(cypherValue("claimed")).isEqualTo("A");
+    }
+
     // ---------------------------------------------------------------- a WITH that renames the variable
 
     // Regression: #12593
