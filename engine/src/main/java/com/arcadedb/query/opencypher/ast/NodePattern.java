@@ -18,10 +18,14 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.sql.executor.Result;
+
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Represents a node pattern in a Cypher query.
@@ -34,6 +38,8 @@ import java.util.Objects;
  * - (n:Person WHERE n.age > 18) - node with an inline WHERE predicate
  */
 public class NodePattern implements PatternElement {
+  private static final String[] NO_VARIABLES = new String[0];
+
   private final String variable;
   private final List<String> labels;
   private final List<Expression> dynamicLabels;
@@ -42,6 +48,8 @@ public class NodePattern implements PatternElement {
   private final String propertiesParameterName;
   private final boolean labelDisjunction;
   private final BooleanExpression whereExpression;
+  /** The variables the dynamic labels read, empty when there is none. */
+  private final String[] dynamicLabelVariables;
 
   public NodePattern(final String variable, final List<String> labels, final Map<String, Object> properties) {
     this(variable, labels, properties, null);
@@ -74,6 +82,30 @@ public class NodePattern implements PatternElement {
     this.propertiesParameterName = propertiesParameterName;
     this.labelDisjunction = labelDisjunction;
     this.whereExpression = whereExpression;
+    this.dynamicLabelVariables = readVariables(this.dynamicLabels);
+  }
+
+  private static String[] readVariables(final List<Expression> expressions) {
+    if (expressions.isEmpty())
+      return NO_VARIABLES;
+    final Set<String> variables = new LinkedHashSet<>();
+    for (final Expression expression : expressions)
+      variables.addAll(WhereClause.collectExpressionVariables(expression));
+    return variables.toArray(new String[0]);
+  }
+
+  /**
+   * Whether every variable the dynamic labels read is bound in {@code row}, so they can be evaluated before the node is bound. A
+   * dynamic label of a MATCH pattern is a filter over the bound pattern: it may read a variable the same MATCH binds later, or
+   * the node's own variable (issue #14099), and the predicate the parser adds to the node answers for it then.
+   *
+   * @param row the row the node is matched against, null when there is none
+   */
+  public boolean areDynamicLabelsBoundIn(final Result row) {
+    for (final String variable : dynamicLabelVariables)
+      if (row == null || !row.hasProperty(variable))
+        return false;
+    return true;
   }
 
   /**
