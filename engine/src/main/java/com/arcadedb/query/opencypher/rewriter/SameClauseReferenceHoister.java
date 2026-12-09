@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 
@@ -83,9 +84,13 @@ public final class SameClauseReferenceHoister {
       for (final NodePattern node : path.getNodes())
         if (node.getVariable() != null)
           declared.add(node.getVariable());
-      for (final RelationshipPattern relationship : path.getRelationships())
+      for (final RelationshipPattern relationship : path.getRelationships()) {
         if (relationship.getVariable() != null)
           declared.add(relationship.getVariable());
+        // the group variables of a quantified path are bound by the MATCH too, as lists ({a {p: size(x)}} ((x)-->(y)){1,2})
+        if (relationship instanceof QuantifiedPathPattern quantified)
+          declared.addAll(quantified.getGroupVariables());
+      }
     }
     if (declared.isEmpty())
       return match;

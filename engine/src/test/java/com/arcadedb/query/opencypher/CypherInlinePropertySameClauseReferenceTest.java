@@ -135,6 +135,15 @@ class CypherInlinePropertySameClauseReferenceTest extends TestHelper {
   }
 
   @Test
+  void aNodeThatReadsAGroupVariableOfAQuantifiedPath() {
+    // a-[:R]->b and a-[:R]->c are the only R paths, one repetition each: size(x) = 1 = a.p
+    assertThat(count("MATCH (a) ((x)-[r:R]->(y)){1,2} (b) WHERE a.p = size(x) RETURN count(*) AS c")).as("the WHERE spelling")
+        .isEqualTo(2L);
+    assertThat(count("MATCH (a {p: size(x)}) ((x)-[r:R]->(y)){1,2} (b) RETURN count(*) AS c")).as("the inline spelling")
+        .isEqualTo(2L);
+  }
+
+  @Test
   void anInlineEntryAndAnExplicitWhereBothApply() {
     assertThat(count("MATCH (n {p: n.q}) WHERE n:B RETURN count(*) AS c")).as("c only").isEqualTo(1L);
     assertThat(count("MATCH (n {p: n.q}) WHERE n.q = 1 RETURN count(*) AS c")).as("a only").isEqualTo(1L);
