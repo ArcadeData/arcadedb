@@ -112,6 +112,19 @@ class Issue14827ShortestPathGraphReadingPredicateTest extends TestHelper {
     assertThat(idsOf(query)).containsExactly(List.of(0, 2, 3));
   }
 
+  @Test
+  void subqueryLocalNameThatALaterClauseAlsoBindsStillRestrictsTheSearch() {
+    // x is local to the EXISTS body: the x the MATCH after the WITH binds is not in scope of this WHERE
+    final String query = """
+        MATCH (a:SpN {id:0}), (b:SpN {id:3})
+        MATCH p = shortestPath((a)-[*]-(b))
+        WHERE EXISTS { MATCH (x:SpN {id:1}) WHERE x IN nodes(p) }
+        WITH p
+        MATCH (x:SpN {id:0})
+        RETURN [n IN nodes(p) | n.id] AS ids""";
+    assertThat(idsOf(query)).containsExactly(List.of(0, 1, 2, 3));
+  }
+
   private List<List<Integer>> idsOf(final String query) {
     final List<List<Integer>> rows = new ArrayList<>();
     try (final ResultSet rs = database.query("opencypher", query)) {

@@ -40,6 +40,12 @@ import java.util.Map;
  */
 public class MapProjectionExpression implements Expression {
 
+  private final String variableName;
+  private final List<ProjectionElement> elements;
+  private final String text;
+  // True when any element is .*: all properties are copied once, before every other item, wherever .* is written (issue #14017)
+  private final boolean includeAllProperties;
+
   /**
    * Represents a single element in the map projection.
    */
@@ -98,14 +104,17 @@ public class MapProjectionExpression implements Expression {
     }
   }
 
-  private final String variableName;
-  private final List<ProjectionElement> elements;
-  private final String text;
-
   public MapProjectionExpression(final String variableName, final List<ProjectionElement> elements, final String text) {
     this.variableName = variableName;
     this.elements = elements;
     this.text = text;
+    boolean all = false;
+    for (final ProjectionElement element : elements)
+      if (element.isAllProperties()) {
+        all = true;
+        break;
+      }
+    this.includeAllProperties = all;
   }
 
   @Override
@@ -119,11 +128,14 @@ public class MapProjectionExpression implements Expression {
 
     final Map<String, Object> projectedMap = new LinkedHashMap<>();
 
+    // .* is applied before every other item, wherever it is written: the explicit entries and the selectors after it override it, and one written before it
+    // is not overwritten by it, as in Neo4j (n {a: 9, .*} keeps a = 9, issue #14017)
+    // A repeated .* is copied once: the flag is computed in the constructor, so a row pays no pre-pass over the elements
+    if (includeAllProperties)
+      addAllProperties(variable, projectedMap);
+
     for (final ProjectionElement element : elements) {
-      if (element.isAllProperties()) {
-        // Add all properties from the source
-        addAllProperties(variable, projectedMap);
-      } else if (element.isPropertySelector()) {
+      if (element.isPropertySelector()) {
         // Add single property: .propertyName
         final Object value = getProperty(variable, element.getPropertyName());
         projectedMap.put(element.getPropertyName(), value);
