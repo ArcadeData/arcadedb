@@ -502,8 +502,7 @@ class SuperNodeStripingTest extends TestHelper {
     insertEdges(hubRID, 10);
 
     // SIMULATE CORRUPTION: the IN head chunk record vanishes
-    database.transaction(
-        () -> database.lookupByRID(((VertexInternal) hubRID.asVertex(true)).getInEdgesHeadChunk(), true).delete());
+    database.transaction(() -> deleteRecordAtLowLevel(database, ((VertexInternal) hubRID.asVertex(true)).getInEdgesHeadChunk()));
 
     // A WRITE must fail with a retryable exception, not silently rebuild the head
     assertThatThrownBy(() -> database.transaction(() -> {
@@ -541,7 +540,7 @@ class SuperNodeStripingTest extends TestHelper {
     // PICK A POST-PROMOTION SOURCE AND DROP ITS GEN-1 STRIPE HEAD (simulates the publication window)
     final RID victim = sources.getLast();
     final int slot = StripeDirectory.stripeOf(victim, directory.getStripes(1));
-    database.transaction(() -> database.lookupByRID(directory.getHead(1, slot), true).delete());
+    database.transaction(() -> deleteRecordAtLowLevel(database, directory.getHead(1, slot)));
 
     // NEIGHBOUR-KEYED LOOKUPS AND REMOVALS: RETRYABLE CONFLICT, NEVER A SILENT SKIP
     assertThatThrownBy(() -> database.transaction(() -> hubRID.asVertex(true).isConnectedTo(victim, Vertex.DIRECTION.IN)))

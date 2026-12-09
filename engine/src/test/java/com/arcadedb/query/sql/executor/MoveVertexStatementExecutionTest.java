@@ -570,6 +570,333 @@ class MoveVertexStatementExecutionTest extends TestHelper {
         .hasMessageContaining("Missing payload for MOVE VERTEX ... CONTENT");
   }
 
+  // ---- #14552: the SET / MERGE / CONTENT values reach the vertex before it is saved and validated in the target type ----
+
+  /** The target type of the issue: a MANDATORY property, a MAX, a NOTNULL, a MIN and a READONLY one. */
+  private void createIssue14552Types() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552Source");
+      final VertexType target = database.getSchema().createVertexType("Issue14552Target");
+      target.createProperty("m", Type.STRING).setMandatory(true);
+      target.createProperty("k", Type.INTEGER).setMax("5");
+      target.createProperty("n", Type.INTEGER).setNotNull(true);
+      target.createProperty("lo", Type.INTEGER).setMin("3");
+      final VertexType readOnly = database.getSchema().createVertexType("Issue14552ReadOnly");
+      readOnly.createProperty("r", Type.STRING).setReadonly(true);
+      database.command("sql", "CREATE VERTEX Issue14552Source SET k = 1, n = 1, lo = 4").close();
+      database.command("sql", "CREATE VERTEX Issue14552Source SET k = 9, n = 1, lo = 4").close();
+    });
+    database.setAutoTransaction(true);
+  }
+
+  private Result moveVertexOfIssue14552(final String where, final String tail) {
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = " + where + ") TO TYPE:Issue14552Target " + tail)) {
+      final Result moved = rs.next();
+      assertThat(rs.hasNext()).isFalse();
+      return moved;
+    }
+  }
+
+  /** A MANDATORY property of the target type is given by the SET of the same statement, as INSERT INTO X SET does. */
+  @Test
+  void aSetCanSatisfyAMandatoryPropertyOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("1", "SET m = 'x'");
+
+    assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552Target");
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552Target")) {
+      final Result stored = rs.next();
+      assertThat(stored.<String>getProperty("m")).isEqualTo("x");
+      assertThat(stored.<Integer>getProperty("k")).isEqualTo(1);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** The same for MERGE. */
+  @Test
+  void aMergeCanSatisfyAMandatoryPropertyOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("1", "MERGE {\"m\": \"x\"}");
+
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    assertThat(moved.<Integer>getProperty("k")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Target")).isEqualTo(1);
+  }
+
+  /** The same for CONTENT, which replaces every property. */
+  @Test
+  void aContentCanSatisfyTheConstraintsOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("1", "CONTENT {\"k\": 1, \"m\": \"x\", \"n\": 2}");
+
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    assertThat(moved.<Integer>getProperty("n")).isEqualTo(2);
+    assertThat(moved.hasProperty("lo")).as("CONTENT replaced the old properties").isFalse();
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Target")).isEqualTo(1);
+  }
+
+  /** A value over the MAX of the target type is brought under it by the SET of the same statement. */
+  @Test
+  void aSetCanBringAValueUnderTheMaxOfTheTargetType() {
+    createIssue14552Types();
+
+    final Result moved = moveVertexOfIssue14552("9", "SET m = 'x', k = 2");
+
+    assertThat(moved.<Integer>getProperty("k")).isEqualTo(2);
+    assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552Target")) {
+      final Result stored = rs.next();
+      assertThat(stored.<Integer>getProperty("k")).isEqualTo(2);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** A NOTNULL and a MIN of the target type: a value the vertex does not have, and one below the MIN, both given by the SET. */
+  @Test
+  void aSetCanSatisfyANotNullAndAMinOfTheTargetType() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552NnSource");
+      final VertexType target = database.getSchema().createVertexType("Issue14552NnTarget");
+      target.createProperty("n", Type.INTEGER).setNotNull(true);
+      target.createProperty("lo", Type.INTEGER).setMin("3");
+      database.command("sql", "CREATE VERTEX Issue14552NnSource SET n = null, lo = 1").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552NnSource) TO TYPE:Issue14552NnTarget SET n = 7, lo = 5")) {
+      final Result moved = rs.next();
+      assertThat(moved.<Integer>getProperty("n")).isEqualTo(7);
+      assertThat(moved.<Integer>getProperty("lo")).isEqualTo(5);
+    }
+    assertThat(countRecords("Issue14552NnSource")).isZero();
+    assertThat(countRecords("Issue14552NnTarget")).isEqualTo(1);
+  }
+
+  /** A READONLY property of the target type can be given, as it can on a new record: the move creates the vertex there. */
+  @Test
+  void aSetCanGiveAReadonlyPropertyOfTheTargetType() {
+    createIssue14552Types();
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = 9) TO TYPE:Issue14552ReadOnly SET r = 'x'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552ReadOnly");
+      assertThat(moved.<String>getProperty("r")).isEqualTo("x");
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552ReadOnly")) {
+      assertThat(rs.next().<String>getProperty("r")).isEqualTo("x");
+      assertThat(rs.hasNext()).isFalse();
+    }
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+  }
+
+  /** The bucket form goes through the same move, so it takes the values the same way. */
+  @Test
+  void aSetCanSatisfyAMandatoryPropertyWhenMovingToABucket() {
+    createIssue14552Types();
+    final String bucket = database.getSchema().getType("Issue14552Target").getBuckets(false).getFirst().getName();
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = 1) TO BUCKET:" + bucket + " SET m = 'x'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552Target");
+      assertThat(moved.<String>getProperty("m")).isEqualTo("x");
+    }
+    assertThat(countRecords("Issue14552Source")).isEqualTo(1);
+    assertThat(countRecords("Issue14552Target")).isEqualTo(1);
+  }
+
+  /** The values of the SET are written to the vertex that is moved and the edges follow it: nothing is left of the old record. */
+  @Test
+  void aMoveWithASetKeepsTheEdgesOfTheVertex() {
+    aMoveKeepsTheEdgesOfTheVertex("SET m = 'x'");
+  }
+
+  /** The same for MERGE. */
+  @Test
+  void aMoveWithAMergeKeepsTheEdgesOfTheVertex() {
+    aMoveKeepsTheEdgesOfTheVertex("MERGE {\"m\": \"x\"}");
+  }
+
+  /** The same for CONTENT, which replaces every property. */
+  @Test
+  void aMoveWithAContentKeepsTheEdgesOfTheVertex() {
+    aMoveKeepsTheEdgesOfTheVertex("CONTENT {\"k\": 1, \"m\": \"x\", \"n\": 2}");
+  }
+
+  private void aMoveKeepsTheEdgesOfTheVertex(final String tail) {
+    createIssue14552Types();
+    database.transaction(() -> {
+      database.getSchema().createEdgeType("Issue14552Edge");
+      database.command("sql",
+          "CREATE EDGE Issue14552Edge FROM (SELECT FROM Issue14552Source WHERE k = 1) TO (SELECT FROM Issue14552Source WHERE k = 9)")
+          .close();
+    });
+
+    final Result moved = moveVertexOfIssue14552("1", tail);
+
+    final Vertex movedVertex = moved.getVertex().get();
+    assertThat(movedVertex.countEdges(Vertex.DIRECTION.OUT, "Issue14552Edge")).isEqualTo(1);
+    assertThat(movedVertex.countEdges(Vertex.DIRECTION.IN, "Issue14552Edge")).isZero();
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552Source")) {
+      final Vertex remaining = rs.next().getVertex().get();
+      assertThat(remaining.countEdges(Vertex.DIRECTION.IN, "Issue14552Edge")).isEqualTo(1);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** A SET that does not satisfy the target type is still refused, and the refusal moves nothing. */
+  @Test
+  void aSetThatDoesNotSatisfyTheTargetTypeIsStillRefused() {
+    createIssue14552Types();
+
+    assertThatThrownBy(() -> database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = 9) TO TYPE:Issue14552Target SET m = 'x'").close())
+        .hasMessageContaining("greater than 5");
+
+    assertThat(countRecords("Issue14552Source")).as("the source stayed").isEqualTo(2);
+    assertThat(countRecords("Issue14552Target")).isZero();
+  }
+
+  /**
+   * A property both types declare, with different types: the values of the SET / MERGE / CONTENT are read as the TARGET type declares
+   * the property, as INSERT INTO does. Read by the source type first they were refused, or changed, before the target saw them.
+   */
+  @Test
+  void theValuesOfTheStatementAreConvertedByTheTargetTypeNotBySourceType() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552ConvSource").createProperty("x", Type.INTEGER);
+      database.getSchema().createVertexType("Issue14552ConvTarget").createProperty("x", Type.STRING);
+      for (int i = 0; i < 4; i++)
+        database.command("sql", "CREATE VERTEX Issue14552ConvSource SET x = " + i).close();
+    });
+    database.setAutoTransaction(true);
+
+    for (final String tail : new String[] { "SET x = 'abc'", "MERGE {\"x\": \"abc\"}", "CONTENT {\"x\": \"abc\"}" })
+      try (final ResultSet rs = database.command("sql",
+          "MOVE VERTEX (SELECT FROM Issue14552ConvSource LIMIT 1) TO TYPE:Issue14552ConvTarget " + tail)) {
+        assertThat(rs.next().<String>getProperty("x")).as(tail).isEqualTo("abc");
+      }
+
+    final String bucket = database.getSchema().getType("Issue14552ConvTarget").getBuckets(false).getFirst().getName();
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552ConvSource LIMIT 1) TO BUCKET:" + bucket + " SET x = 'abc'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552ConvTarget");
+      assertThat(moved.<String>getProperty("x")).isEqualTo("abc");
+    }
+    assertThat(countRecords("Issue14552ConvSource")).isZero();
+    assertThat(countRecords("Issue14552ConvTarget")).isEqualTo(4);
+  }
+
+  /** A property only the source type declares: the target type holds whatever the statement gives it, as it holds an INSERT's. */
+  @Test
+  void aPropertyOnlyTheSourceTypeDeclaresTakesWhateverTheStatementGives() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552LooseSource").createProperty("x", Type.INTEGER);
+      database.getSchema().createVertexType("Issue14552LooseTarget");
+      database.command("sql", "CREATE VERTEX Issue14552LooseSource SET x = 1").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552LooseSource) TO TYPE:Issue14552LooseTarget SET x = 'abc'")) {
+      final Result moved = rs.next();
+      assertThat(moved.getElement().get().getTypeName()).isEqualTo("Issue14552LooseTarget");
+      assertThat(moved.<String>getProperty("x")).isEqualTo("abc");
+    }
+    assertThat(countRecords("Issue14552LooseSource")).isZero();
+    assertThat(countRecords("Issue14552LooseTarget")).isEqualTo(1);
+  }
+
+  /** The time of a DATETIME of the target type survives a source type that declares the same property as a DATE. */
+  @Test
+  void aDatetimeOfTheTargetTypeKeepsItsTimeWhenTheSourceTypeDeclaresADate() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552DateSource").createProperty("d", Type.DATE);
+      database.getSchema().createVertexType("Issue14552DateTarget").createProperty("d", Type.DATETIME);
+      database.command("sql", "CREATE VERTEX Issue14552DateSource SET d = date('2024-01-01', 'yyyy-MM-dd')").close();
+    });
+    database.setAutoTransaction(true);
+    final String value = "date('2024-05-06 10:20:30', 'yyyy-MM-dd HH:mm:ss')";
+
+    final Object inserted;
+    try (final ResultSet rs = database.command("sql", "INSERT INTO Issue14552DateTarget SET d = " + value)) {
+      inserted = rs.next().getProperty("d");
+    }
+    try (final ResultSet rs = database.command("sql", "MOVE VERTEX (SELECT FROM Issue14552DateSource) TO TYPE:Issue14552DateTarget SET d = " + value)) {
+      assertThat(rs.next().<Object>getProperty("d")).as("as INSERT INTO gives it").isEqualTo(inserted);
+    }
+  }
+
+  /** A REMOVE of a property the SOURCE type makes MANDATORY is not refused: the vertex is validated in the target type alone. */
+  @Test
+  void aRemoveOfAPropertyMandatoryInTheSourceTypeIsNotRefused() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552MandSource").createProperty("s", Type.STRING).setMandatory(true);
+      database.getSchema().createVertexType("Issue14552MandTarget");
+      database.command("sql", "CREATE VERTEX Issue14552MandSource SET s = 'a', keep = 1").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql", "MOVE VERTEX (SELECT FROM Issue14552MandSource) TO TYPE:Issue14552MandTarget REMOVE s")) {
+      final Result moved = rs.next();
+      assertThat(moved.hasProperty("s")).isFalse();
+      assertThat(moved.<Integer>getProperty("keep")).isEqualTo(1);
+    }
+    assertThat(countRecords("Issue14552MandSource")).isZero();
+    assertThat(countRecords("Issue14552MandTarget")).isEqualTo(1);
+  }
+
+  /**
+   * A move re-creates the vertex, so a READONLY property of the target type can be given by the statement even when the type does not
+   * change, as INSERT INTO gives it: what the record holds after the move is a new record's, not the update of the old one.
+   */
+  @Test
+  void aMoveInsideOneTypeCanGiveItsReadonlyProperty() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552SameType").createProperty("r", Type.STRING).setReadonly(true);
+      database.command("sql", "CREATE VERTEX Issue14552SameType SET r = 'old'").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql", "MOVE VERTEX (SELECT FROM Issue14552SameType) TO TYPE:Issue14552SameType SET r = 'new'")) {
+      assertThat(rs.next().<String>getProperty("r")).isEqualTo("new");
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Issue14552SameType")) {
+      assertThat(rs.next().<String>getProperty("r")).isEqualTo("new");
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /** A SET expression reads the properties the vertex holds, as before the move: the record it is written to starts as a copy of them. */
+  @Test
+  void aSetExpressionReadsThePropertiesOfTheMovedVertex() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Issue14552ExprSource");
+      database.getSchema().createVertexType("Issue14552ExprTarget");
+      database.command("sql", "CREATE VERTEX Issue14552ExprSource SET a = 1, b = 5").close();
+    });
+    database.setAutoTransaction(true);
+
+    try (final ResultSet rs = database.command("sql",
+        "MOVE VERTEX (SELECT FROM Issue14552ExprSource) TO TYPE:Issue14552ExprTarget SET a = b, b = a, sum = a + b")) {
+      final Result moved = rs.next();
+      assertThat(moved.<Integer>getProperty("a")).as("every right-hand side reads the row as it was").isEqualTo(5);
+      assertThat(moved.<Integer>getProperty("b")).isEqualTo(1);
+      assertThat(moved.<Integer>getProperty("sum")).isEqualTo(6);
+    }
+  }
+
   // ---- #7148: moving a vertex must not reverse incoming edges ----
 
   /** Regression test for issue #7148. */
