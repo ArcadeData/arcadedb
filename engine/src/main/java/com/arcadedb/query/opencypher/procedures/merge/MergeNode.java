@@ -112,9 +112,10 @@ public class MergeNode implements CypherProcedure {
 
     // Extract arguments
     final List<String> labels = extractLabels(args[0]);
-    final Map<String, Object> matchProps = extractMap(args[1], "matchProps");
-    final Map<String, Object> createProps = optionalMapArg(args, 2, "createProps");
-    final Map<String, Object> onMatchProps = optionalMapArg(args, 3, "onMatchProps");
+    final Map<String, Object> rawMatchProps = extractMap(args[1], "matchProps");
+    final Map<String, Object> matchProps = MergeProperties.identifying(rawMatchProps, getName(), "node");
+    final Map<String, Object> rawCreateProps = optionalMapArg(args, 2, "createProps");
+    final Map<String, Object> rawOnMatchProps = optionalMapArg(args, 3, "onMatchProps");
 
     if (labels.isEmpty()) {
       throw new IllegalArgumentException(getName() + "(): at least one label is required");
@@ -129,16 +130,22 @@ public class MergeNode implements CypherProcedure {
     Labels.ensureCompositeType(database.getSchema(), labels);
 
     // Try to find existing node matching the criteria
-    final Vertex existingNode = findMatchingNode(database, labels, matchProps);
+    final Vertex existingNode = findMatchingNode(database, typeName, labels, matchProps, rawMatchProps);
 
     if (existingNode != null) {
+      // Each map is brought to stored values on the branch that uses it only, as ON CREATE SET and ON MATCH SET are
+      final Map<String, Object> onMatchProps = MergeProperties.toMatch(rawOnMatchProps);
       // Apply onMatchProps to the existing node, mirroring how createProps is applied on the create branch
       if (onMatchProps != null && !onMatchProps.isEmpty()) {
         final MutableVertex mutableNode = existingNode.modify();
         // onMatchProps are constants, not computed from the node read above: nothing for the stale-read refusal (#8610)
         mutableNode.clearBasedOnStaleRead();
         for (final Map.Entry<String, Object> entry : onMatchProps.entrySet()) {
-          mutableNode.set(entry.getKey(), entry.getValue());
+          // SET n += {k: null} removes the property
+          if (entry.getValue() == null)
+            mutableNode.remove(entry.getKey());
+          else
+            mutableNode.set(entry.getKey(), entry.getValue());
         }
         mutableNode.save();
         return createResultStream(mutableNode);
@@ -148,6 +155,7 @@ public class MergeNode implements CypherProcedure {
     }
 
     // Create new node with both matchProps and createProps
+    final Map<String, Object> createProps = MergeProperties.toCreate(rawCreateProps);
     final MutableVertex newNode = database.newVertex(typeName);
 
     // Apply matchProps
@@ -170,15 +178,7 @@ public class MergeNode implements CypherProcedure {
   }
 
   /**
-   * Finds an existing vertex that carries every label and matches all the specified properties, the way the MERGE clause
-   * finds one.
-   * <p>
-   * The SQL query only narrows the candidates, so an index on the first label still answers: SQL {@code =} converts between
-   * types ({@code '1' = 1}, {@code 7 = [7]}, a text against a DATE), so every candidate is checked again with the comparison
-   * every pattern path uses, {@link InlineProperties#matchesProperty}, which keeps the declared-type conversion of issues
-   * #9693, #9695 and #9794 (issue #14797). The query is on the first label rather than the composite type, polymorphically,
-   * so a node carrying more labels than asked ({@code X~Y~Z} for {@code ['X','Y']}, whose supertypes are {@code X}, {@code Y}
-   * and {@code Z}, not {@code X~Y}) is a candidate too, then held to every label as MATCH and MERGE do (issue #14798).
+   * Finds an existing vertex with the given type/labels that matches all the specified properties.
    * <p>
    * The type name and every match-property key are caller-supplied - {@code merge.node(labels, matchProps, ...)}
    * takes them straight from the procedure arguments - so both are emitted through {@link Identifier#quote}
@@ -188,9 +188,12 @@ public class MergeNode implements CypherProcedure {
    * rest of the statement into the identifier. Same defect and same helper as the Postgres COPY path in #7858
    * (issue #8072).
    */
-  private Vertex findMatchingNode(final Database database, final List<String> labels, final Map<String, Object> matchProps) {
+  private Vertex findMatchingNode(final Database database, final String typeName,
+                                  final List<String> labels, final Map<String, Object> matchProps,
+                                  final Map<String, Object> rawMatchProps) {
+    // Build query to find matching node
     final StringBuilder query = new StringBuilder("SELECT FROM ");
-    query.append(Identifier.quote(labels.get(0)));
+    query.append(Identifier.quote(typeName));
 
     final List<Object> queryParams = new ArrayList<>();
 
@@ -198,21 +201,25 @@ public class MergeNode implements CypherProcedure {
       query.append(" WHERE ");
       boolean first = true;
       for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
-        if (!first)
+        if (!first) {
           query.append(" AND ");
+        }
         query.append(Identifier.quote(entry.getKey())).append(" = ?");
         queryParams.add(entry.getValue());
         first = false;
       }
     }
 
+    // No LIMIT: the SQL = compares a stored number with a temporal as epoch milliseconds, so a candidate is checked the way a MATCH compares an
+    // inline property (a number is not a temporal) and the first one that passes is the match. The result set is read lazily: the walk
+    // stops at it, as LIMIT 1 did
     try (final ResultSet resultSet = database.query("sql", query.toString(), queryParams.toArray())) {
       while (resultSet.hasNext()) {
         final Result result = resultSet.next();
         if (result.isVertex()) {
-          final Vertex vertex = result.getVertex().get();
-          if (Labels.matches(vertex, labels, false) && matchesProperties(vertex, matchProps))
-            return vertex;
+          final Vertex candidate = result.getVertex().get();
+          if (matchesIdentifyingProperties(candidate, rawMatchProps))
+            return candidate;
         }
       }
     }
@@ -220,14 +227,12 @@ public class MergeNode implements CypherProcedure {
     return null;
   }
 
-  private static boolean matchesProperties(final Vertex vertex, final Map<String, Object> matchProps) {
-    if (matchProps == null)
+  private static boolean matchesIdentifyingProperties(final Vertex candidate, final Map<String, Object> rawMatchProps) {
+    if (rawMatchProps == null)
       return true;
-    for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
-      final Object expected = entry.getValue();
-      if (expected == null ? vertex.get(entry.getKey()) != null : !InlineProperties.matchesProperty(vertex, entry.getKey(), expected))
+    for (final Map.Entry<String, Object> entry : rawMatchProps.entrySet())
+      if (!InlineProperties.matchesProperty(candidate, entry.getKey(), entry.getValue()))
         return false;
-    }
     return true;
   }
 
