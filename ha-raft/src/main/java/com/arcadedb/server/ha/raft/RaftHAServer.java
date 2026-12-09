@@ -283,7 +283,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // health-monitor thread, and by a read that checked the leader itself.
   private volatile boolean                   leaderCommitCacheAhead;
   private volatile long                      leaderCommitCacheWarnedAtMs;
-  // Only the build or replacement of the probe client holds it, never the call made through it; stop() never takes it.
+  // Only the build or replacement of the probe client holds it, never the call made through it nor the closing of a
+  // retired client; stop() never takes it.
   private final    Object                    leaderCommitProbeClientLock = new Object();
   // Issue #8342: this follower's own view of a zero-progress stall behind its leader, measured against
   // leaderReportedCommitIndex above. Written by the health-monitor thread (trackFollowerStall), read by
@@ -3605,11 +3606,15 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     if (leaderCommitProbeClosed)
       return -1L;
     RaftClient client = null;
+    // Detached under the lock and closed after it (the finally): closing a Ratis client waits for its channels to terminate,
+    // and a read that needs the lock must not wait for that (review of PR #15394)
+    RaftClient retired = null;
+    RaftClient abandoned = null;
     try {
       synchronized (leaderCommitProbeClientLock) {
         client = leaderCommitProbeClient.get();
         if (client == null || !leader.equals(leaderCommitProbeTarget)) {
-          closeProbeClient(leaderCommitProbeClient.getAndSet(null));
+          retired = leaderCommitProbeClient.getAndSet(null);
           client = newLeaderCommitProbeClient(leader);
           if (client == null)
             return -1L;
@@ -3617,7 +3622,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
           leaderCommitProbeClient.set(client);
           if (leaderCommitProbeClosed) {
             // stop() ran while this client was being built: it may have found the reference still empty.
-            closeProbeClient(leaderCommitProbeClient.getAndSet(null));
+            abandoned = leaderCommitProbeClient.getAndSet(null);
             return -1L;
           }
         }
@@ -3634,6 +3639,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       if (client != null && leaderCommitProbeClient.compareAndSet(client, null))
         closeProbeClient(client);
       return -1L;
+    } finally {
+      closeProbeClient(retired);
+      closeProbeClient(abandoned);
     }
   }
 
