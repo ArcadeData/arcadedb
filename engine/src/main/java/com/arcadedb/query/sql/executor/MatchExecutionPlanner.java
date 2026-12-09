@@ -205,7 +205,7 @@ public class MatchExecutionPlanner {
         result.chain(new DistinctExecutionStep(context));
       }
       if (groupBy != null) {
-        throw new CommandExecutionException(
+        throw new CommandSQLParsingException(
             "Cannot execute GROUP BY in MATCH query with RETURN $elements, $pathElements, $patterns or $paths");
       }
 
@@ -312,13 +312,13 @@ public class MatchExecutionPlanner {
       final List<MatchExpression> notMatchExpressions, final CommandContext context) {
     for (final MatchExpression exp : notMatchExpressions) {
       if (pattern.aliasToNode.get(exp.getOrigin().getAlias()) == null) {
-        throw new CommandExecutionException("""
+        throw new CommandSQLParsingException("""
             This kind of NOT expression is not supported (yet). \
             The first alias in a NOT expression has to be present in the positive pattern""");
       }
 
       if (exp.getOrigin().getFilter() != null) {
-        throw new CommandExecutionException(
+        throw new CommandSQLParsingException(
             """
                 This kind of NOT expression is not supported (yet): \
                 WHERE condition on the initial alias""");
@@ -329,7 +329,7 @@ public class MatchExecutionPlanner {
       final List<AbstractExecutionStep> steps = new ArrayList<>();
       for (final MatchPathItem item : exp.getItems()) {
         if (item instanceof MultiMatchPathItem) {
-          throw new CommandExecutionException("This kind of NOT expression is not supported (yet): " + item);
+          throw new CommandSQLParsingException("This kind of NOT expression is not supported (yet): " + item);
         }
         final PatternEdge edge = new PatternEdge();
         edge.item = item;
@@ -524,7 +524,7 @@ public class MatchExecutionPlanner {
   private void joinRootOf(final SelectExecutionPlan plan, final EdgeTraversal edge, final CommandContext context) {
     final PatternNode source = edge.out ? edge.edge.out : edge.edge.in;
     if (source.isOptionalNode())
-      throw new CommandExecutionException("""
+      throw new CommandSQLParsingException("""
           This query contains MATCH conditions that cannot be evaluated, \
           like an undefined alias or a circular dependency on a $matched condition.""");
     final String alias = source.alias;
@@ -688,7 +688,7 @@ public class MatchExecutionPlanner {
         // We didn't manage to find a valid root, and yet we haven't constructed a complete schedule.
         // This means there must be a cycle in our dependency graph, or all dependency-free nodes are optional.
         // Therefore, the query is invalid.
-        throw new CommandExecutionException("""
+        throw new CommandSQLParsingException("""
             This query contains MATCH conditions that cannot be evaluated, \
             like an undefined alias or a circular dependency on a $matched condition.""");
       }
@@ -1224,7 +1224,7 @@ public class MatchExecutionPlanner {
           next = i;
 
       if (next < 0)
-        throw new CommandExecutionException("""
+        throw new CommandSQLParsingException("""
             This query contains MATCH conditions that cannot be evaluated, \
             like an undefined alias or a circular dependency on a $matched condition.""");
 
@@ -1558,7 +1558,7 @@ public class MatchExecutionPlanner {
         } else {
           final String lower = getLowerSubclass(context.getDatabase(), typez, previousClass);
           if (lower == null) {
-            throw new CommandExecutionException(
+            throw new CommandSQLParsingException(
                 "classes defined for alias " + alias + " (" + typez + ", " + previousClass + ") are not in the same hierarchy");
           }
           aliasUserTypes.put(alias, lower);
@@ -1571,7 +1571,7 @@ public class MatchExecutionPlanner {
         if (previousCluster == null) {
           aliasClusters.put(alias, bucketName);
         } else if (!previousCluster.equalsIgnoreCase(bucketName)) {
-          throw new CommandExecutionException(
+          throw new CommandSQLParsingException(
               "Invalid expression for alias " + alias + " cannot be of both buckets " + previousCluster + " and " + bucketName);
         }
       }
@@ -1582,7 +1582,7 @@ public class MatchExecutionPlanner {
         if (previousRid == null) {
           aliasRids.put(alias, rid);
         } else if (!previousRid.equals(rid)) {
-          throw new CommandExecutionException(
+          throw new CommandSQLParsingException(
               "Invalid expression for alias " + alias + " cannot be of both RIDs " + previousRid + " and " + rid);
         }
       }

@@ -20,7 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import org.junit.jupiter.api.BeforeEach;
@@ -450,7 +450,7 @@ class MatchAliasPlanningTest {
     void aMiddleNodeReadingBothEndsIsRefusedNotAnsweredWrong() {
       assertThatThrownBy(() -> rows("MATCH {type: V, as: a0}.out('A'){as: a1, where: ($matched.a0.c = c AND $matched.a2.c = c)}"
           + ".in('A'){type: W, as: a2} RETURN a0.id AS a0, a1.id AS a1, a2.id AS a2"))//
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("cannot be evaluated");
+          .isExactlyInstanceOf(CommandSQLParsingException.class).hasMessageContaining("cannot be evaluated");
     }
 
     // Regression: #12943
@@ -464,7 +464,7 @@ class MatchAliasPlanningTest {
     void anUndoneStartThatOnlyItCouldWalkFromIsRefusedNotAnsweredWrong() {
       assertThatThrownBy(() -> rows("MATCH {type: V, as: x}.out('A'){as: n, where: ($matched.x.c = c)}, "
           + "{type: W, as: r}.out('A'){as: n, while: (c > 0), maxDepth: 1} RETURN x.id AS x, n.id AS n, r.id AS r"))//
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("cannot be evaluated");
+          .isExactlyInstanceOf(CommandSQLParsingException.class).hasMessageContaining("cannot be evaluated");
     }
 
     // Regression: #12943
