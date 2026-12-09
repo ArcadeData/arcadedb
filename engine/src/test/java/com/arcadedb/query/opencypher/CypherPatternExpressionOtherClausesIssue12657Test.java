@@ -78,6 +78,9 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
           "MATCH (p:P) CREATE (:Q {v: (p)-->()})",//
           "MATCH (p:P) MERGE (:Q {v: (p)-->()})",//
           "MATCH (p:P) MATCH (q:P {n: (p)-->()}) RETURN q.n AS n",//
+          // the entry of a read pattern that repeats a key is a predicate of its own, parsed apart from the map (issue #14038)
+          "MATCH (p:P) MATCH (q:P {n: 'a', n: (p)-->()}) RETURN q.n AS n",//
+          "MATCH (p:P) MATCH (p)-[r:K {w: 1, w: (p)-->()}]->(q) RETURN q.n AS n",//
           "MATCH (p:P) INSERT (:Q {v: (p)-->()})",//
           "MATCH (p:P) SET p = {v: (p)-->()}",//
           "MATCH (p:P) SET p += {v: (p)-->()}",//
@@ -134,6 +137,24 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
     assertRefused("WHEN size(()-->()) > 0 THEN RETURN 1 AS n ELSE RETURN 2 AS n", "COUNT {}");
     assertRefused("WHEN toString(()-->()) = 'true' THEN RETURN 1 AS n ELSE RETURN 2 AS n",
         "contexts that evaluate to a boolean");
+  }
+
+  /**
+   * The value of a session parameter has no row, but an anonymous pattern needs none to be evaluated: it is refused when the
+   * statement is parsed, before a session is asked for.
+   */
+  @Test
+  void valueOfASessionParameterIsChecked() {
+    assertRefused("SESSION SET $x = size(()-->())", "COUNT {}");
+    assertRefused("SESSION SET $x = [()-->()]", "contexts that evaluate to a boolean");
+    assertRefused("SESSION SET $x = ()-->()", "contexts that evaluate to a boolean");
+  }
+
+  /** So are the transaction ids of the two administration statements that take an expression. */
+  @Test
+  void transactionIdsOfShowAndTerminateAreChecked() {
+    assertRefused("SHOW TRANSACTIONS toString(()-->())", "contexts that evaluate to a boolean");
+    assertRefused("TERMINATE TRANSACTIONS toString(()-->())", "contexts that evaluate to a boolean");
   }
 
   /** A pattern expression in a boolean position of the clause expression keeps answering. */

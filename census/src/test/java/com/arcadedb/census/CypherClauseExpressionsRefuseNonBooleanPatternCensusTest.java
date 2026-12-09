@@ -71,15 +71,15 @@ class CypherClauseExpressionsRefuseNonBooleanPatternCensusTest {
           + "inside an expression that a clause walked",//
       LAYER + "ExpressionTypeDetector#", "reads the type of a part of an expression the clause already walked"));
 
-  /** Calls outside the expression layer that no row reaches, each with why they need no refusal. */
+  /**
+   * Calls outside the expression layer that parse no expression of the statement, each with why they need no refusal. "The
+   * statement has no row" is not a reason: an anonymous pattern ({@code ()-->()}) is evaluated without one, which is why the value
+   * of {@code SESSION SET} and the ids of {@code SHOW} / {@code TERMINATE TRANSACTIONS} carry the walk.
+   */
   private static final Map<String, String> NO_ROW_IN_SCOPE = new TreeMap<>(Map.of(//
       CLAUSES + "buildSearchClause",
       "the index of a SEARCH, read from a $parameter's text: a name, not an expression of the row (the query vector goes through "
-          + "parseClauseExpression)",//
-      "query/opencypher/parser/CypherCommandBuilder#handleSessionCommand",
-      "SET $parameter = expr of a session: no MATCH and no row, so no variable a pattern could be bound to",//
-      "query/opencypher/parser/CypherCommandBuilder#transactionIdExpression",
-      "the transaction ids of SHOW and TERMINATE TRANSACTIONS: an administration statement with no row"));
+          + "parseClauseExpression)"));
 
   @Test
   void noClauseHandsAnExpressionToTheBuilderWithoutTheRefusalOfANonBooleanPattern() throws Exception {
