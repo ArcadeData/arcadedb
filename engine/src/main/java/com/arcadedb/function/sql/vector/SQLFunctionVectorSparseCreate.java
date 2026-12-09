@@ -79,7 +79,11 @@ public class SQLFunctionVectorSparseCreate extends SQLFunctionVectorAbstract {
 
     if (params.length == 2) {
       // Infer dimensions from max index. A map, not the SparseVector: the object has no representation outside the engine
-      return new SparseVector(indices, values).toMap();
+      try {
+        return new SparseVector(indices, values).toMap();
+      } catch (final IllegalArgumentException e) {
+        throw new CommandSQLParsingException(NAME + ": " + e.getMessage(), e);
+      }
     } else {
       // Explicit dimensions. intValue() READ 2.9 AS 2 - A VECTOR OF A DIMENSION THE CALLER DID NOT ASK FOR, AND EVERY
       // LATER sparseDot/sparseNeighbors COMPUTED ON IT - AND 3000000000 AS A NEGATIVE INT (issue #10699)

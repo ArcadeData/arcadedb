@@ -157,6 +157,48 @@ class Issue15013SparseVectorResultMapTest extends TestHelper {
   }
 
   @Test
+  void anEmptyDenseVectorRoundTripsThroughItsZeroDimensionMap() {
+    // denseToSparse([]) answers dimensions 0: the map the producer builds must be one the consumers read
+    try (final ResultSet rs = database.query("sql",
+        "SELECT vector.sparseToDense(vector.denseToSparse([])) AS dense, vector.sparseToDense([].asSparse()) AS method")) {
+      final Result row = rs.next();
+      assertThat(row.<float[]>getProperty("dense")).isEmpty();
+      assertThat(row.<float[]>getProperty("method")).isEmpty();
+    }
+
+    final Map<String, Object> negative = Map.of("indices", List.of(), "values", List.of(), "dimensions", -1);
+    assertThatThrownBy(() -> SparseVector.of(negative)).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("dimensions");
+    final Map<String, Object> zeroWithAnIndex = Map.of("indices", List.of(0), "values", List.of(0.5), "dimensions", 0);
+    assertThatThrownBy(() -> SparseVector.of(zeroWithAnIndex)).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("out of bounds");
+  }
+
+  @Test
+  void anIndexThatLeavesNoDimensionsToInferIsRefused() {
+    // The largest int as an index: the inferred dimensions (index + 1) wrapped to a negative number
+    final Map<String, Object> largest = Map.of("indices", List.of(Integer.MAX_VALUE), "values", List.of(1.0));
+    assertThatThrownBy(() -> SparseVector.of(largest)).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("Invalid sparse vector").hasMessageContaining("2147483647");
+
+    assertThatThrownBy(() -> database.query("sql", "SELECT vector.sparseCreate([2147483647], [1.0]) AS v").next())
+        .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("2147483647");
+  }
+
+  @Test
+  void aStringPropertyRefusesASparseResult() {
+    // The arrays have no text form: a declared STRING refuses the map instead of storing the identity of its arrays
+    database.command("sql", "CREATE DOCUMENT TYPE S");
+    database.command("sql", "CREATE PROPERTY S.v STRING");
+    assertThatThrownBy(
+        () -> database.transaction(() -> database.command("sql", "INSERT INTO S SET v = vector.sparseCreate([1], [0.5])")))
+        .isInstanceOf(RuntimeException.class);
+    try (final ResultSet rs = database.query("sql", "SELECT count() AS c FROM S")) {
+      assertThat(rs.next().<Long>getProperty("c")).isZero();
+    }
+  }
+
+  @Test
   void aSparseResultIsSerializedToJsonAsItsArrays() {
     // What an HTTP client receives: the arrays, where the object arrived as its toString()
     try (final ResultSet rs = database.query("sql", "SELECT vector.sparseCreate([3, 1], [0.75, 0.5]) AS v")) {

@@ -66,6 +66,10 @@ public class SparseVector {
         maxIndex = indices[i];
     }
 
+    // maxIndex + 1 wraps to a negative number, and toDense() then fails on the size of its array
+    if (maxIndex == Integer.MAX_VALUE)
+      throw new IllegalArgumentException("Index " + maxIndex + " is too large to infer the dimensions from");
+
     this.dimensions = maxIndex + 1;
   }
 
@@ -244,8 +248,9 @@ public class SparseVector {
       if (!(dims instanceof Number number))
         throw new IllegalArgumentException("dimensions must be a number, found: " + dims);
       final int dimensions = NumberUtils.toIntWhole(number);
-      if (dimensions <= 0)
-        throw new IllegalArgumentException("dimensions must be positive, found: " + dimensions);
+      // Zero is the dimensions of an empty dense vector, which denseToSparse([]) answers: no index fits it
+      if (dimensions < 0)
+        throw new IllegalArgumentException("dimensions must not be negative, found: " + dimensions);
       return new SparseVector(indices, vals, dimensions);
     } catch (final IllegalArgumentException | ArithmeticException e) {
       throw new CommandSQLParsingException("Invalid sparse vector: " + e.getMessage());
