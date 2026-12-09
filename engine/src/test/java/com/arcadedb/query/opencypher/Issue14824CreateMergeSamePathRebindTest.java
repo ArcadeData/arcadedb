@@ -59,6 +59,43 @@ class Issue14824CreateMergeSamePathRebindTest extends TestHelper {
     assertThat(nodeCount()).isZero();
   }
 
+  /** The repeat is refused wherever a CREATE or MERGE is written: in a {@code CALL { }} body and in a {@code FOREACH} body too. */
+  @Test
+  void aRepeatWithLabelsOrPropertiesIsRefusedInSubqueryAndForeachBodies() {
+    assertRefused("CALL { CREATE (n:A)-[:T]->(n:B) }");
+    assertRefused("CALL { MERGE (n)-[:T]->(n {v: 1}) }");
+    assertRefused("FOREACH (i IN [1] | CREATE (n:A)-[:T]->(n:B))");
+    assertRefused("FOREACH (i IN [1] | MERGE (n:A)-[:T]->(n {v: i}))");
+    assertRefused("FOREACH (i IN [1] | FOREACH (j IN [1] | CREATE (n)-[:T]->(n:$('B'))))");
+    assertRefused("CALL { FOREACH (i IN [1] | CREATE (n)-[:T]->(n {})) }");
+    assertThat(nodeCount()).isZero();
+  }
+
+  /**
+   * A variable bound by an earlier clause is redefined the same way by a {@code $(expr)} label, and in a MERGE by an explicit
+   * {@code {}}: both were accepted and the label or map dropped, while static labels and properties were refused already.
+   */
+  @Test
+  void anEarlierBoundNodeRedefinedWithDynamicLabelsOrAnEmptyMapIsRefused() {
+    database.command("opencypher", "CREATE (:P)").close();
+    assertRefused("MATCH (n:P) CREATE (n:$('X'))-[:T]->()");
+    assertRefused("MATCH (n:P) MERGE (n:$('X'))-[:T]->()");
+    assertRefused("MATCH (n:P) MERGE (n {})-[:T]->()");
+    assertThat(nodeCount()).isEqualTo(1);
+    // Referring to the bound node, without redefining it, stays the way to attach to it
+    database.command("opencypher", "MATCH (n:P) MERGE (n)-[:T]->(:Q)").close();
+    assertThat(nodeCount()).isEqualTo(2);
+  }
+
+  /** A bare repeat in a FOREACH body is a self-loop there too. */
+  @Test
+  void aBareRepeatInAForeachBodyIsASelfLoop() {
+    database.command("opencypher", "FOREACH (i IN [1, 2] | CREATE (n:F {i: i})-[:T]->(n))").close();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:F)-[:T]->(n) RETURN count(n) AS c")) {
+      assertThat(rs.next().<Number>getProperty("c").intValue()).isEqualTo(2);
+    }
+  }
+
   /** The cross-pattern form was refused already (TCK Create1 [15]); it stays refused. */
   @Test
   void theCommaFormStaysRefused() {
@@ -77,7 +114,7 @@ class Issue14824CreateMergeSamePathRebindTest extends TestHelper {
     database.command("opencypher", "MERGE (n:C {v: 2})-[:T]->(n)").close();
     database.command("opencypher", "MERGE (n:C {v: 2})-[:T]->(n)").close();
     assertThat(nodeCount()).isEqualTo(4);
-    try (final ResultSet rs = database.query("opencypher", "MATCH (n)-[:T]->(n) RETURN count(*) AS c")) {
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n)-[:T]->(n) RETURN count(n) AS c")) {
       assertThat(rs.next().<Number>getProperty("c").intValue()).isEqualTo(2);
     }
   }
