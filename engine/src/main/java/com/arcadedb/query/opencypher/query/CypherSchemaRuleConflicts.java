@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
@@ -100,6 +101,38 @@ final class CypherSchemaRuleConflicts {
         "An equivalent constraint already exists, '" + describeConstraint(existingName, existingKind, ddl) + "'. "
             + refused.getMessage();
     return new EquivalentIndexException(message, AlreadyExistsException.Kind.CONSTRAINT, underAnotherName);
+  }
+
+  /**
+   * Refuses a schema that lists a label, a relationship type or a property more than once ({@code FOR (n:A|A)},
+   * {@code ON (n.q, n.q)}, {@code ON EACH [n.s, n.s]}, {@code REQUIRE (n.q, n.q) IS UNIQUE | NODE KEY}), with the text of
+   * Neo4j's RepeatedLabelInSchema / RepeatedRelationshipTypeInSchema / RepeatedPropertyInCompositeSchema (issue #13952). The
+   * lists are a few names long, so the pairs are compared in place rather than through a set.
+   */
+  static void requireNoRepeatedComponent(final CypherDDLStatement ddl) {
+    final String component;
+    if (hasRepeated(ddl.getLabelNames()))
+      component = ddl.isForRelationship() ? "relationship type" : "label";
+    else if (hasRepeated(ddl.getPropertyNames()))
+      component = "property";
+    else
+      return;
+    throw new CommandSemanticException(
+        (ddl.getKind() == CypherDDLStatement.Kind.CREATE_CONSTRAINT ? "Constraint" : "Index") + " on " + schemaPattern(ddl.isForRelationship(),
+            ddl.getLabelNames(), ddl.getPropertyNames()) + " includes a " + component + " more than once.");
+  }
+
+  private static boolean hasRepeated(final List<String> names) {
+    if (names == null)
+      return false;
+    final int size = names.size();
+    for (int i = 1; i < size; i++) {
+      final String name = names.get(i);
+      for (int j = 0; j < i; j++)
+        if (name.equals(names.get(j)))
+          return true;
+    }
+    return false;
   }
 
   /** {@code (:Label {a, b})} for a node, {@code ()-[:TYPE {a, b}]-()} for a relationship, as Neo4j writes a schema. */

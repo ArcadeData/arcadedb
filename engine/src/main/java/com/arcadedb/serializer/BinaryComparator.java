@@ -353,7 +353,9 @@ public class BinaryComparator {
         final List v1 = value1.getClass().isArray() ? arrayToList(value1) : (List) value1;
         final List v2 = value2.getClass().isArray() ? arrayToList(value2) : (List) value2;
 
-        return CollectionUtils.compare(v1, v2);
+        // the total order of index keys: a lookup list with an element no stored element can be ordered against matches nothing
+        // instead of throwing (issue #13425)
+        return CollectionUtils.compareIndexKeys(v1, v2);
       }
       if (isArrayOfType(type2))
         return compareSequences(value1, value2);

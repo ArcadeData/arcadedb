@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.http.RetryLaterException;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -29,6 +30,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
+import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.exceptions.NotLeaderException;
@@ -301,13 +303,25 @@ final class AppliedIndexWaits {
    *                           a {@link ReplicationException} is thrown with leader info
    */
   public long fetchReadIndex(final boolean expectSelfIsLeader) {
+    final RaftClient client = ha.raftClient;
+    if (client == null)
+      throw notStartedYet();
     try {
-      return readIndexOf(ha.raftClient.io().sendReadOnly(Message.EMPTY), expectSelfIsLeader);
+      return readIndexOf(client.io().sendReadOnly(Message.EMPTY), expectSelfIsLeader);
     } catch (final ReplicationException e) {
       throw e;
     } catch (final IOException e) {
       throw new ReplicationException("ReadIndex RPC failed: " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * The refusal of a read that needs the ReadIndex while the Raft client of this node is not started yet: retryable (HTTP 503 with a
+   * Retry-After), as the read gate of the HTTP layer answers the same window. Only this condition: the other failures of a ReadIndex
+   * keep being a {@link ReplicationException}.
+   */
+  private static RetryLaterException notStartedYet() {
+    return new RetryLaterException("ReadIndex unavailable: the Raft client of this node is not started yet", 1L);
   }
 
   /**
@@ -317,7 +331,10 @@ final class AppliedIndexWaits {
    * client back, and it is cancelled when the wait gives up.
    */
   public long fetchReadIndex(final boolean expectSelfIsLeader, final long timeoutMs) {
-    final CompletableFuture<RaftClientReply> request = ha.raftClient.async().sendReadOnlyUnordered(Message.EMPTY);
+    final RaftClient client = ha.raftClient;
+    if (client == null)
+      throw notStartedYet();
+    final CompletableFuture<RaftClientReply> request = client.async().sendReadOnlyUnordered(Message.EMPTY);
     try {
       return readIndexOf(request.get(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS), expectSelfIsLeader);
     } catch (final TimeoutException e) {

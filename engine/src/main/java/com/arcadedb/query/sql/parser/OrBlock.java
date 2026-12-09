@@ -146,6 +146,17 @@ public class OrBlock extends BooleanExpression {
     return false;
   }
 
+  /** Every arm is cheap and infallible, so the whole disjunction is (issue #13962). */
+  @Override
+  public boolean isCheapAndInfallible() {
+    if (subBlocks == null || subBlocks.isEmpty())
+      return false;
+    for (final BooleanExpression arm : subBlocks)
+      if (arm == null || !arm.isCheapAndInfallible())
+        return false;
+    return true;
+  }
+
   public List<BooleanExpression> getSubBlocks() {
     return subBlocks;
   }

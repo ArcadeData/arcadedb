@@ -764,4 +764,102 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
     assertThat(byFrom(days)).isEqualTo(expected);
     assertThat(days.buckets().getFirst().key()).endsWith("T06:00Z");
   }
+
+  /*
+   * A FACETS histogram or range on a property it cannot bucket, and a histogram above the bucket cap, are the caller's mistake: they are
+   * refused as a bad query (HTTP 400), as STATS on a non-numeric property is, never as an execution failure (HTTP 500).
+   */
+  private void createClientErrorSchema() {
+    database.command("sql", "CREATE DOCUMENT TYPE T");
+    database.command("sql", "CREATE PROPERTY T.s STRING");
+    database.command("sql", "CREATE PROPERTY T.dt DATETIME");
+    database.command("sql", "CREATE PROPERTY T.i LONG");
+    database.command("sql", "CREATE INDEX ON T (s) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON T (dt) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON T (i) COLUMNAR");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO T SET s = 'a', dt = sysdate(), i = 0");
+      database.command("sql", "INSERT INTO T SET s = 'b', dt = sysdate(), i = 5");
+      database.command("sql", "INSERT INTO T SET s = 'c', dt = sysdate(), i = " + Long.MAX_VALUE);
+    });
+    FacetOracle.awaitCaughtUp(database);
+  }
+
+  private void facets(final String facets) {
+    try (final ResultSet rs = database.query("sql", "SELECT FROM T FACETS " + facets)) {
+      rs.getFacets();
+    }
+  }
+
+  // Regression: #12760
+  @Test
+  void histogramOnStringIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("s HISTOGRAM FIXED 10")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("HISTOGRAM needs a number or date property");
+  }
+
+  // Regression: #12760
+  @Test
+  void rangesOnStringIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("s RANGES ([1, 2) AS 'x')")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("RANGES needs a number or date property");
+  }
+
+  // Regression: #12760
+  @Test
+  void fixedNumberOnDateTimeIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("dt HISTOGRAM FIXED 1")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("needs a number property");
+  }
+
+  // Regression: #12760
+  @Test
+  void tooManyBucketsFromTheDataIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 0.000001")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("FACETS i: the histogram would have more than 100000 buckets").hasMessageNotContaining("BOUNDS");
+  }
+
+  // Regression: #12760
+  @Test
+  void boundsDoNotLimitTheBucketsOfValuesOutsideThem() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 1 BOUNDS [0, 10]")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("FACETS i: the histogram would have more than 100000 buckets").hasMessageNotContaining("BOUNDS");
+  }
+
+  // Regression: #12760
+  @Test
+  void bucketCapFromBoundsAndFromTheDataSayTheSame() {
+    createClientErrorSchema();
+    // the same refusal whether the compiler sees it in BOUNDS or the collector in the values
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 1 BOUNDS [0, 1000000]")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessage("FACETS i: the histogram would have more than 100000 buckets");
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 1")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessage("FACETS i: the histogram would have more than 100000 buckets");
+  }
+
+  // Regression: #12760
+  @Test
+  void bucketsBeyondTheRepresentableRangeAreRefusedAsBadQuery() {
+    createClientErrorSchema();
+    database.command("sql", "CREATE DOCUMENT TYPE U");
+    database.command("sql", "CREATE PROPERTY U.v LONG");
+    database.command("sql", "CREATE INDEX ON U (v) COLUMNAR");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO U SET v = " + (Long.MAX_VALUE - 5));
+      database.command("sql", "INSERT INTO U SET v = " + Long.MAX_VALUE);
+    });
+    FacetOracle.awaitCaughtUp(database);
+
+    // the end of the last bucket does not fit a long: BOUNDS cannot help, they only widen the span
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM U FACETS v HISTOGRAM FIXED 10")) {
+        rs.getFacets();
+      }
+    }).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("FACETS v:").hasMessageNotContaining("BOUNDS");
+  }
 }

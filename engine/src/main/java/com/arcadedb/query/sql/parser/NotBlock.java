@@ -62,6 +62,11 @@ public class NotBlock extends BooleanExpression {
     return result;
   }
 
+  @Override
+  public boolean isCheapAndInfallible() {
+    return sub != null && sub.isCheapAndInfallible();
+  }
+
   public BooleanExpression getSub() {
     return sub;
   }

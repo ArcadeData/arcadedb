@@ -310,8 +310,11 @@ public class GeoUtils {
   public static double haversineRadians(final double lon1, final double lat1, final double lon2, final double lat2) {
     final double deltaLat = Math.toRadians(lat2 - lat1);
     final double deltaLon = Math.toRadians(lon2 - lon1);
-    final double h = Math.pow(Math.sin(deltaLat / 2), 2)
-        + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.pow(Math.sin(deltaLon / 2), 2);
+    // h is a squared sine, so it belongs to [0, 1], but the sum rounds a few ULPs outside: above 1 near the antipodes, and below 0
+    // for a latitude past a pole (a raw map reaches here without the check point() makes). sqrt(h) or sqrt(1 - h) is NaN
+    // there (issue #12972). Math.min and Math.max keep a NaN coordinate NaN, which is what an empty geometry answers (#12277)
+    final double h = Math.max(0.0, Math.min(1.0, Math.pow(Math.sin(deltaLat / 2), 2)
+        + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.pow(Math.sin(deltaLon / 2), 2)));
     return 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
   }
 

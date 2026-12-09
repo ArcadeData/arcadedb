@@ -568,4 +568,45 @@ class SQLTimeFunctionRegressionTest {
       }
     }
   }
+
+  /**
+   * Regression for #12755: {@code ts.movingAvg} read a window of 0, a negative window, a fraction or an options map without
+   * {@code window} as a window of 1 (or truncated it), answering the unaveraged series.
+   */
+  @Nested
+  class MovingAvgWindow extends TestHelper {
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createDocumentType("Ma12755");
+      database.transaction(() -> {
+        for (int i = 1; i <= 6; i++)
+          database.newDocument("Ma12755").set("v", i).save();
+      });
+    }
+
+    // Regression: #12755
+    @Test
+    void aWindowThatIsNotAtLeastOneWholeRowIsRefused() {
+      for (final String window : List.of("0", "-2", "{}", "{ window: 0 }", "{ window: -1 }", "2.5", "{ window: 2.5 }", "null"))
+        assertThatThrownBy(() -> average(window)).as("window " + window).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    // Regression: #12755
+    @Test
+    void aValidWindowStillAverages() {
+      assertThat(average("3")).containsExactly(1.0, 1.5, 2.0, 3.0, 4.0, 5.0);
+      assertThat(average("{ window: 2 }")).containsExactly(1.0, 1.5, 2.5, 3.5, 4.5, 5.5);
+      assertThat(average("1")).containsExactly(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+      assertThat(average("'2'")).containsExactly(1.0, 1.5, 2.5, 3.5, 4.5, 5.5);
+      assertThat(average("100")).containsExactly(1.0, 1.5, 2.0, 2.5, 3.0, 3.5);
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Double> average(final String window) {
+      try (final ResultSet rs = database.query("sql", "SELECT ts.movingAvg(v, " + window + ") AS r FROM Ma12755")) {
+        return (List<Double>) rs.next().getProperty("r");
+      }
+    }
+  }
 }

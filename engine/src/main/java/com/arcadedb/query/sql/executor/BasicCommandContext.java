@@ -60,6 +60,8 @@ public class BasicCommandContext implements CommandContext {
    * every record they hold (issue #12565). False, the safe answer, unless the command's planner sets it.
    */
   protected          boolean              currentRecordsOnly      = false;
+  /** Whether the statement runs for a query, which only reads. See {@link #isReadOnly()}. */
+  protected          boolean              readOnly                = false;
   /**
    * {@link Long#MIN_VALUE} means "not resolved yet" for the two fields below.
    * <p>
@@ -668,6 +670,17 @@ public class BasicCommandContext implements CommandContext {
   }
 
   @Override
+  public boolean isReadOnly() {
+    return readOnly || (parent != null && parent.isReadOnly());
+  }
+
+  /** Marks the statement that runs in this context as one of a query. A context nested in this one is marked by it. */
+  public BasicCommandContext setReadOnly(final boolean readOnly) {
+    this.readOnly = readOnly;
+    return this;
+  }
+
+  @Override
   public CommandContext copy() {
     return copyInto(new BasicCommandContext());
   }
@@ -688,6 +701,7 @@ public class BasicCommandContext implements CommandContext {
     copy.child = child;
     copy.profiling = profiling;
     copy.currentRecordsOnly = currentRecordsOnly;
+    copy.readOnly = readOnly;
     // The deadline is the command's, not the context's: a parallel bucket-scan worker that gets its own copy
     // must share the budget rather than restart it. Resolved here rather than copied as-is, because copying an
     // unresolved deadline is the same thing as not copying one - every worker would then read the clock for

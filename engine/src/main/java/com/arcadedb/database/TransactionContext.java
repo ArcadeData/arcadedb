@@ -41,6 +41,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeEntryLocator;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.MutableEdgeSegment;
 import com.arcadedb.graph.MutableVertex;
@@ -271,6 +272,9 @@ public class TransactionContext implements Transaction {
   // #11234: the edge-list segments this transaction deleted, each with the segment the chain was relinked to around it (null
   // when the whole list went), see edgeSegmentDeleted()
   private       Map<RID, RID>                        deletedEdgeSegments;
+  // #13490: where the removal walks of long edge lists found the entries, so the next removal from the same list does not walk it
+  // again, see EdgeEntryLocator
+  private       EdgeEntryLocator                     edgeEntryLocator;
   // TX_PAGE_SLOT_MERGE (#5381): the general form of the edge-append merge. Two transactions writing DIFFERENT record
   // slots on the same bucket page (logically-unrelated records that merely share a page) conflict at page
   // granularity even though their changes commute. On such a commit-time conflict we re-apply THIS transaction's
@@ -425,6 +429,12 @@ public class TransactionContext implements Transaction {
   // apart from commitCount because the two answer different questions: both make a block unsafe to replay, but only a local commit
   // publishes the writes buffered HERE, which the async worker's shared batch must otherwise keep tracking (see getLocalCommitCount)
   private       long                                 writesCommittedByAnotherNode = 0;
+  // Blocks of a SQL script nested above this context that committed writes (issue #14780). Apart from commitCount for the same
+  // reason as writesCommittedByAnotherNode: the commit published the nested block's writes, not the ones buffered here
+  private       long                                 nestedBlockCommits           = 0;
+  // Schema changes of this context's blocks (issue #14550): a schema statement is not part of the transaction, so no rollback takes it
+  // back and a block that made one is unsafe to replay. Kept apart from commitCount for the reason above: no buffered write was published
+  private       long                                 schemaChanges                = 0;
   // The edges of unidirectional types this context's transactions created or deleted, for the queries that read their
   // incoming side (issue #8625). Created on the first such change; outlives the transaction, like the context.
   private       UnidirectionalEdgeChanges            unidirectionalEdgeChanges;
@@ -460,6 +470,9 @@ public class TransactionContext implements Transaction {
   // or rebases onto, so a commit that a vertex-page apply overlapped is refused once phase 1 read every page it builds on
   private       long                                 vertexPageAppliesAtChecks;
   private       boolean                              vertexDeleteChecked;
+  // #15007: vertices this transaction named by a RID it read and wrote a relationship to, which must still be the vertex it read at the
+  // commit: a vertex deleted since the transaction began can have left its RID to another one, and the relationship would join that
+  private       RidHashSet                           verticesReadByRid;
   // #10588: TransactionManager.getIndexRegistrationSequence() when this transaction began. An index bound to a type after it owes
   // this transaction's writes to the buckets it covers an entry each, made up at the commit
   private       long                                 indexRegistrationSequenceAtBegin;
@@ -545,7 +558,8 @@ public class TransactionContext implements Transaction {
   // save, and refused the record a restore completed and put back to that value. Only a restore fills it
   private       Map<RID, Map<String, Object>>        readonlyValuesOfDeferredWrites = null;
   private       Database.TRANSACTION_ISOLATION_LEVEL isolationLevel              = Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
-  private       LocalTransactionExplicitLock         explicitLock;
+  // #14899: the commit of this REPEATABLE_READ transaction reached its unique-key check, see releaseSnapshot()
+  private       boolean                              snapshotReleased;
   // INVARIANT (#4941/#4959): this field is written by exactly two paths. (1) setRequester(), the explicit
   // protocol-session identity, which always wins. (2) captureRequester(), the lazy owner-thread capture,
   // called ONLY from the lock-ACQUISITION paths (lockFilesInOrder's tryLockFiles, LocalDatabase's
@@ -627,6 +641,7 @@ public class TransactionContext implements Transaction {
 
     // #10712: THE COUNTERS A REPEATABLE_READ TRANSACTION PINS ARE ITS OWN, AS reset() ALSO SAYS
     snapshotBucketCounts = null;
+    snapshotReleased = false;
 
     status = STATUS.BEGUN;
     replicationBasePosition = -1L;
@@ -703,12 +718,16 @@ public class TransactionContext implements Transaction {
    * a later commit hand back a value a stale snapshot could match.
    * <p>
    * It also counts the writes of the block another node committed (issue #12635, see
-   * {@link #reportWriteCommittedByAnotherNode()}): those are durable too, so the block must not be replayed either.
+   * {@link #reportWriteCommittedByAnotherNode()}): those are durable too, so the block must not be replayed either. And the
+   * schema changes the block made (issue #14550, see {@link #reportSchemaChange()}): the rollback does not take them back.
+   * <p>
+   * And the blocks of a SQL script nested above it that committed writes (issue #14780, see {@link #reportCommitOfNestedBlock()}).
    *
-   * @return the number of transactions committed under this context so far, plus the writes another node committed for it
+   * @return the number of transactions committed under this context so far, plus the writes another node or a nested script block
+   * committed for it and the schema changes made under it
    */
   public long getCommitCount() {
-    return commitCount + writesCommittedByAnotherNode;
+    return commitCount + writesCommittedByAnotherNode + nestedBlockCommits + schemaChanges;
   }
 
   /**
@@ -749,6 +768,16 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Records on THIS context that a {@code BEGIN ... COMMIT} block of a SQL script, nested above it, committed writes (issue #14780).
+   * Called by the script's {@code COMMIT} on every transaction still stacked under the one it closed. A retry loop around the script
+   * samples one of them, and the commit popped the context whose count moved, so the loop replayed the script and committed the
+   * block a second time. Not counted by {@link #getLocalCommitCount()}: the writes buffered in THIS context are still uncommitted.
+   */
+  public void reportCommitOfNestedBlock() {
+    ++nestedBlockCommits;
+  }
+
+  /**
    * Records on THIS context a write of the block that another node committed: a statement a replica forwarded to the leader,
    * which answered it (issue #12635). Called once the leader's answer is in, and only then, on every transaction stacked on the
    * thread: see {@link DatabaseContext.DatabaseContextTL#reportWriteCommittedByAnotherNode()}.
@@ -760,6 +789,21 @@ public class TransactionContext implements Transaction {
    */
   public void reportWriteCommittedByAnotherNode() {
     ++writesCommittedByAnotherNode;
+  }
+
+  /**
+   * Records on THIS context a schema change a statement of the block made (issue #14550): a type, a property, an index or a setting
+   * created, altered or dropped. The schema is not part of the transaction, so a rollback takes none of it back, and a retry loop that
+   * replays the block runs the statement a second time against the schema the first one left, which fails on it ("Type already
+   * exists") and hides the failure that ended the first attempt.
+   * <p>
+   * The same witness as {@link #reportWriteCommittedByAnotherNode()}, for the same reason, and reported the same way (see
+   * {@link DatabaseContext.DatabaseContextTL#reportSchemaChange()}). Called by the SQL schema statements, and only when the statement
+   * asked for the schema to be saved: {@code CREATE ... IF NOT EXISTS} on a type that is there changes nothing, and replaying it is as
+   * safe as before.
+   */
+  public void reportSchemaChange() {
+    ++schemaChanges;
   }
 
   /**
@@ -850,10 +894,14 @@ public class TransactionContext implements Transaction {
     return explicitLockedFiles != null;
   }
 
+  /**
+   * A new explicit lock request, with no type or bucket in it. Never a cached one: this context is reused by every transaction of the
+   * thread, and a request that outlived its transaction took the files of every type and bucket any earlier request on the thread had
+   * named into the next one, so a {@code LOCK TYPE A} also locked what a previous script locked and the commit check that every
+   * modified file is locked found a type the script never asked for covered.
+   */
   public LocalTransactionExplicitLock lock() {
-    if (explicitLock == null)
-      explicitLock = new LocalTransactionExplicitLock(this);
-    return explicitLock;
+    return new LocalTransactionExplicitLock(this);
   }
 
   public Database.TRANSACTION_ISOLATION_LEVEL getIsolationLevel() {
@@ -866,9 +914,36 @@ public class TransactionContext implements Transaction {
    * keeps its level after the transaction ended (a session restarts its transaction at it), so a read outside a transaction must not
    * pin pages or snapshots as a {@code REPEATABLE_READ} transaction does: nothing would ever release them, and every later read of the
    * thread, the next transaction's included, would answer from them.
+   * <p>
+   * A commit ends it before the transaction does, at its unique-key check: see {@link #releaseSnapshot()}.
    */
   public boolean isRepeatableRead() {
-    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive();
+    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive() && !snapshotReleased;
+  }
+
+  /**
+   * Ends the snapshot of a {@code REPEATABLE_READ} transaction that is committing: the pages it pinned are released and nothing is
+   * pinned any more, so every read from here on answers as under {@code READ_COMMITTED}. The commit calls it before its unique-key
+   * check, which asks about the state the commit is going to change, not about the one the application read (#14899): a key another
+   * transaction committed into the bucket index of another bucket is only in the current pages, and this transaction writes none of
+   * that index, so no page-version check would refuse it. Releasing everything, rather than the files the check is known to read,
+   * covers the records it loads too (a holder of the key, in whichever bucket).
+   * <p>
+   * The pages the transaction wrote are not released and keep the version they were read at, so the commit still refuses a
+   * concurrent change to a record it wrote. Every record is written by the time this runs: what follows writes index pages, on
+   * their current version as a {@code READ_COMMITTED} commit does, and the commit-time merges replay on a newer page only the
+   * record writes they can check byte for byte.
+   */
+  void releaseSnapshot() {
+    if (status != STATUS.COMMIT_1ST_PHASE)
+      return;
+    // CHECKED AT EVERY ISOLATION LEVEL, SO ANY COMMIT OF A UNIQUE KEY IN THE TESTS CATCHES A WRITE MOVED PAST THIS POINT
+    assert updatedRecords == null : "records must be written before the unique-key check of the commit (#14899)";
+    if (!isRepeatableRead())
+      return;
+    // NOT clear(): reset() tells an oversized table to replace by its size, which would be 0 by then
+    immutablePages = clearOrReplace(immutablePages, PAGES_CACHE_CAPACITY);
+    snapshotReleased = true;
   }
 
   /** #5064: see the {@code remotelyCommitted} field - HA-layer only, call after quorum commit, before phase 2. */
@@ -1407,6 +1482,9 @@ public class TransactionContext implements Transaction {
     // Records read after the statement wrote a page describe a page that is back to what it was
     immutableRecordsCache = new HashMap<>(RECORDS_CACHE_CAPACITY);
 
+    // #13490: the chunks the removal walks recorded may be chunks the statement created, whose RIDs can now be handed out again
+    edgeEntryLocator = null;
+
     if (unidirectionalEdgeChanges != null)
       unidirectionalEdgeChanges.statementRolledBack(unidirectionalSequence);
   }
@@ -1781,6 +1859,19 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #setAttachment(String, Object)} for state that is the same whichever way the statement that attached it ends, so that
+   * attaching it does not make the statement one that cannot be taken back (see {@link StatementSavepoint}): a failed statement is
+   * rolled back to its savepoint and the attachment stays, which is what the next statement of the transaction has to find. The
+   * Cypher transaction clock ({@code datetime.transaction()}) is the case: an instant pinned for the whole transaction (issue
+   * #13852). State a statement's failure should undo does not belong here.
+   */
+  public void setAttachmentOutsideStatements(final String key, final Object value) {
+    if (attachments == null)
+      attachments = new HashMap<>(4);
+    attachments.put(key, value);
+  }
+
+  /**
    * Whether the CLIENT opened this transaction - a Postgres {@code BEGIN}, an HTTP {@code /begin}, a Bolt {@code BEGIN},
    * a gRPC {@code BeginTransaction} - and so decides with its own {@code COMMIT} or {@code ROLLBACK} what becomes of every
    * statement it sends meanwhile, as opposed to a transaction a server opened around one request on the client's behalf
@@ -1789,6 +1880,16 @@ public class TransactionContext implements Transaction {
    */
   public boolean isClientManaged() {
     return clientManaged;
+  }
+
+  /** Makes each write of a UNIQUE key ask the committed index for it at once: see {@link TransactionIndexContext#armEarlyUniqueCheck()}. */
+  public void armEarlyUniqueCheck() {
+    indexChanges.armEarlyUniqueCheck();
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} was called since this transaction began. Released by {@link #reset()}. */
+  public boolean isEarlyUniqueCheckArmed() {
+    return indexChanges.isEarlyUniqueCheckArmed();
   }
 
   /** Declares this transaction opened by the client. See {@link #isClientManaged()}. */
@@ -2840,6 +2941,16 @@ public class TransactionContext implements Transaction {
     if (edgeAppendPoisonedPages == null)
       edgeAppendPoisonedPages = new LongHashSet();
     edgeAppendPoisonedPages.add(packPageKey(fileId, pageNumber));
+  }
+
+  /**
+   * Where the removal walks of this transaction found the entries of long edge lists (issue #13490), or {@code null} when none
+   * recorded any and {@code create} is false.
+   */
+  public EdgeEntryLocator getEdgeEntryLocator(final boolean create) {
+    if (edgeEntryLocator == null && create)
+      edgeEntryLocator = new EdgeEntryLocator();
+    return edgeEntryLocator;
   }
 
   /**
@@ -4582,6 +4693,7 @@ public class TransactionContext implements Transaction {
     resetEdgeAppendReads();
     edgeAppendPoisonedPages = null;
     deletedEdgeSegments = null;
+    edgeEntryLocator = null;
     slotRebaseByPage = null;
     slotRebasePoisonedPages = null;
     slotRebaseTrackedBytes = 0;
@@ -4868,6 +4980,8 @@ public class TransactionContext implements Transaction {
       // #11498: BEFORE the deferred writes below, so a vertex whose edge-list head a concurrent transaction moved is written as
       // the merge of the two, and a write that cannot be merged fails here rather than after the work that follows
       vertexPageAppliesAtChecks = database.getTransactionManager().getVertexPageAppliesStarted();
+      if (verticesReadByRid != null)
+        verticesReadByRid.forEach((bucketId, position) -> refuseVertexChangedSinceBegin(new RID(bucketId, position), isLeader));
       if (updatedRecords != null) {
         overflowFilledEdgeChunks(isLeader);
         mergeEdgeListHeads(isLeader);
@@ -4931,7 +5045,7 @@ public class TransactionContext implements Transaction {
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
-      indexChanges.commit();
+      indexChanges.commit(this);
 
       // #11526: the index replay writes only the files addFilesToLock named, so what this finds is a file an enclosing frame of this
       // requester already holds (tryLockFiles leaves those out of lockedFiles: a sparse vector index flushing its own transaction
@@ -5052,6 +5166,14 @@ public class TransactionContext implements Transaction {
         txId = database.getTransactionManager().getNextTransactionId();
         //LogManager.instance().log(this, Level.FINE, "Creating buffer for TX %d (threadId=%d)", txId, Thread.currentThread().threadId());
         result = database.getTransactionManager().createTransactionBuffer(txId, pages);
+      } else {
+        // A commit that is not logged still takes an id, and the id is simply not written anywhere (txId stays -1, so phase 2 and
+        // the fence reason are untouched). The counter is the freshness certificate of a Graph Analytical View's persisted CSR, and
+        // a counter that stood still across such a commit lets a file that does not hold its records be reused as current after
+        // the next reopen. Skipped ids cost nothing: recovery only raises the counter past the highest id the WAL holds. A commit
+        // applied from the replication log (TransactionManager.applyChanges) does not pass here either way, and is covered by
+        // GraphAnalyticalView.isBehindReplicatedCommits().
+        database.getTransactionManager().getNextTransactionId();
       }
 
       return new TransactionPhase1(result, pages);
@@ -5890,6 +6012,7 @@ public class TransactionContext implements Transaction {
     resetEdgeAppendReads();
     edgeAppendPoisonedPages = null;
     deletedEdgeSegments = null;
+    edgeEntryLocator = null;
     slotRebaseByPage = null;
     slotRebasePoisonedPages = null;
     slotRebaseTrackedBytes = 0;
@@ -5904,6 +6027,7 @@ public class TransactionContext implements Transaction {
     snapshotChunkChains = null;
     snapshotRecordContents = null;
     snapshotBucketCounts = null;
+    snapshotReleased = false;
     bucketRecordDelta.clear();
     if (deletedRecordsInTx.size() > DELETED_SET_CAPACITY * 3 / 4)
       deletedRecordsInTx = new RidHashSet(DELETED_SET_CAPACITY);
@@ -5916,6 +6040,7 @@ public class TransactionContext implements Transaction {
     outHeadsReadFromOwnImage = null;
     inHeadsReadFromOwnImage = null;
     mergedEdgeListBases = null;
+    verticesReadByRid = null;
     vertexDeleteChecked = false;
     edgeListHeadMergeRefused = false;
     newRecords.clear();
@@ -7461,6 +7586,19 @@ public class TransactionContext implements Transaction {
   /** How many lightweight edge entries this transaction appended to the edge list {@code entry} names (#10315). */
   public int getLightEdgeEntriesAppended(final LightEdgeEntry entry) {
     return lightEdgeEntryCounter(entry, APPENDED);
+  }
+
+  /**
+   * #15007: the commit is refused, with a retryable {@link ConcurrentModificationException}, when the vertex at {@code rid} was
+   * deleted by a commit after this transaction began, unless this transaction created the vertex there. For a write that names a
+   * vertex by a RID it read (the other end of a relationship it re-creates): once that vertex is deleted, its RID can be taken by a
+   * vertex created since, and the commit would join the relationship to it. Checked under the commit lock, with the deletes
+   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too.
+   */
+  public void requireVertexNotDeletedSinceBegin(final RID rid) {
+    if (verticesReadByRid == null)
+      verticesReadByRid = new RidHashSet(16);
+    verticesReadByRid.add(rid);
   }
 
   /**

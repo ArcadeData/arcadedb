@@ -43,7 +43,16 @@
 #   - `docker` failed: use "Re-run failed jobs" on this run. Never dispatch again, Central would reject the duplicate
 #     version. The re-run builds and pushes the images again; the fabric8 build is not byte for byte reproducible, so
 #     the digest may differ from the first attempt's, which is fine: `sign-image` signs the digest of the push it
-#     follows.
+#     follows. A re-run replays the workflow file of the ORIGINAL run: when the failure is in this workflow itself
+#     (26.12.1), merge the fix and resume instead (below).
+#
+# Resume: dispatch from main with the same `releaseversion` and `nextversion` and `resume_from_run` set to the id of
+# the run whose `central` and `attest` succeeded but whose `docker` did not. `preflight`, `credentials` and `central`
+# are skipped (the jars are on Central already); `resume` checks that run, copies its `release-dist` and
+# `release-jars` artifacts into this run, and pins `docker` and `tag` to the commit it built. `attest` attests the
+# same files again (idempotent), then `docker`, `sign-image` and `tag` run as on a release, from this run's workflow
+# file. The run keeps the title `release <version>`, so release-assets.yml finds it. Only for a failure after
+# `attest`: the copied artifacts expire after 90 days.
 #   - `sign-image` failed: use "Re-run failed jobs". It signs the same digest again (signing and attesting are
 #     idempotent), nothing is rebuilt. No tag exists yet.
 #   - `tag` failed: use "Re-run failed jobs" if it failed before pushing the tag. If "Commit next development version"
@@ -75,6 +84,10 @@ on:
         description: "Rehearsal (forks only): never publishes to Maven Central; pushes images to DOCKER_NAMESPACE and tags the fork"
         type: boolean
         default: false
+      resume_from_run:
+        description: "Resume (leave empty for a release): id of the run of this version whose central and attest succeeded and whose docker did not; skips straight to attest, docker, sign-image and tag"
+        required: false
+        default: ""
 
 env:
   RELEASE_VERSION: ${{ github.event.inputs.releaseversion }}
@@ -85,6 +98,8 @@ jobs:
   # A release with a fixable critical vulnerability must stop before the first irreversible step: Central rejects a
   # second deployment of the same version, so finding it afterwards means burning a version number.
   preflight:
+    # A resume builds nothing new before `docker`: the release already passed this gate in the run it resumes.
+    if: ${{ !inputs.resume_from_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -130,7 +145,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Set release version
         run: .github/scripts/set-release-version.sh "${RELEASE_VERSION}"
@@ -159,8 +184,9 @@ jobs:
   # jars are already on Central. Publishes nothing. A rehearsal skips Central and the keyservers (it never publishes
   # and signs with a test key) and checks push on its own DOCKER_NAMESPACE.
   credentials:
-    # Job-level, so a dispatch from any other ref never starts a runner holding the release secrets.
-    if: ${{ github.ref == 'refs/heads/main' }}
+    # Job-level, so a dispatch from any other ref never starts a runner holding the release secrets. Skipped on a
+    # resume: the version is on Central by then, which this check reports as a failure.
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.resume_from_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -187,6 +213,7 @@ jobs:
 
   central:
     needs: [ preflight, credentials ]
+    if: ${{ !inputs.resume_from_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -200,12 +227,22 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
           server-id: central
           server-username: MAVEN_USERNAME
           server-password: MAVEN_PASSWORD
           gpg-private-key: ${{ !inputs.rehearsal && secrets.MAVEN_GPG_PRIVATE_KEY || '' }}
           gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Set release version
         run: .github/scripts/set-release-version.sh "${RELEASE_VERSION}"
@@ -300,12 +337,98 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # Stands in for `central` on a resume: it publishes nothing, it hands `attest` the files the resumed run built and
+  # Central received, and pins the commit `docker` and `tag` build to the one that run released.
+  resume:
+    if: ${{ inputs.resume_from_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Refuse a dispatch from a ref other than main
+        if: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::dispatch mvn-release.yml from main (got ${GITHUB_REF}); the release signer identity accepts only refs/heads/main" >&2
+          exit 1
+
+      - name: Check the run to resume
+        id: source
+        run: |
+          set -euo pipefail
+          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::resume_from_run '${RUN_ID}' is not a run id" >&2
+            exit 1
+          fi
+          run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")"
+          jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+          path="$(jq -r .path <<<"${run}")"
+          title="$(jq -r .display_title <<<"${run}")"
+          branch="$(jq -r .head_branch <<<"${run}")"
+          status="$(jq -r .status <<<"${run}")"
+          sha="$(jq -r .head_sha <<<"${run}")"
+          fail() { echo "::error::run ${RUN_ID} cannot be resumed: $1" >&2; exit 1; }
+          [[ "${path}" == ".github/workflows/mvn-release.yml" ]] || fail "it is a run of ${path}, not of mvn-release.yml"
+          [[ "${title}" == "${EXPECTED_TITLE}" ]] || fail "its title is '${title}', expected '${EXPECTED_TITLE}'"
+          [[ "${branch}" == "main" ]] || fail "it ran on ${branch}, not main"
+          [[ "${status}" == "completed" ]] || fail "it is still ${status}"
+          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || fail "its head sha '${sha}' is not a commit"
+          result() { jq -r --arg n "$1" '[.jobs[] | select(.name == $n) | .conclusion][0] // "missing"' <<<"${jobs}"; }
+          [[ "$(result central)" == "success" ]] || fail "its central job is $(result central), not success: nothing to resume"
+          [[ "$(result attest)" == "success" ]] || fail "its attest job is $(result attest): use Re-run failed jobs on it"
+          [[ "$(result docker)" != "success" ]] || fail "its docker job succeeded: use Re-run failed jobs on it"
+          echo "Resuming run ${RUN_ID} (${title}) at ${sha}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.resume_from_run }}
+          EXPECTED_TITLE: release ${{ inputs.releaseversion }}${{ inputs.rehearsal && ' (rehearsal)' || '' }}
+
+      - name: Download the distributions and SBOMs of the resumed run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: release-dist
+          run-id: ${{ inputs.resume_from_run }}
+          github-token: ${{ github.token }}
+
+      - name: Download the jars of the resumed run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-jars
+          path: release-jars
+          run-id: ${{ inputs.resume_from_run }}
+          github-token: ${{ github.token }}
+
+      # Same names, layout and retention as `central` uploads them, so `attest` and release-assets.yml read this run
+      # exactly as they read a release run.
+      - name: Upload release distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: release-dist/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload release jars
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-jars
+          path: release-jars/
+          if-no-files-found: error
+          retention-days: 90
+
   # Its own job so that a failed attestation, which can only happen once the jars are PUBLISHED, is recovered with
   # "Re-run failed jobs" that re-runs this job alone. Inside `central` the re-run would repeat the deploy and Central
   # would reject the duplicate. It attests the files `central` built and uploaded, so the digests are the ones Central
   # received. A rehearsal attests too: it exercises the permissions and paths a release needs.
   attest:
-    needs: central
+    needs: [central, resume]
+    # Exactly one of `central` and `resume` runs. Every later job states its own condition too: a skipped ancestor
+    # otherwise skips the whole chain.
+    if: ${{ !cancelled() && (needs.central.result == 'success' || needs.resume.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -353,7 +476,8 @@ jobs:
 
   # Builds and pushes. No `id-token`: the Maven build and its plugins run here.
   docker:
-    needs: [central, attest]
+    needs: [attest, resume]
+    if: ${{ !cancelled() && needs.attest.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -372,7 +496,10 @@ jobs:
           echo "::error::a rehearsal needs the repository variable DOCKER_NAMESPACE set to the fork's own Docker Hub namespace" >&2
           exit 1
 
+      # On a resume, the commit the resumed run released, not whatever main is now.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resume.outputs.sha }}
 
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -391,18 +518,31 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Set release version
         run: .github/scripts/set-release-version.sh "${RELEASE_VERSION}"
 
       # Builds `package` and the modules it needs from this tree (-am), so nothing is resolved from Maven Central,
       # where PUBLISHED does not yet mean downloadable. The `docker` profile builds the images in `package` and pushes
-      # them in `deploy`. -DskipPublishing=true: central-publishing-maven-plugin is part of the default build and
-      # would otherwise try to upload the release to Central a second time.
+      # them in `deploy`. central-publishing-maven-plugin replaces maven-deploy-plugin in `deploy` for every module and
+      # would otherwise upload the release to Central a second time. -DskipUpload=true stops it: it only writes the
+      # bundle locally and never reads the `central` server credentials, which this job does not have.
+      # -DskipPublishing=true is NOT enough: on a release version plugin 0.12.0 still looks the credentials up before
+      # honouring it, and fails with "Unable to get publisher server properties for server id: central" (26.12.1).
       # -Ddocker.image.prefix: the image is ${NS}/arcadedb (package/pom.xml defaults to arcadedata).
       - name: Build and push Docker images
-        run: ./mvnw -Pdocker -DskipPublishing=true "-Ddocker.image.prefix=${NS}" --batch-mode --errors --show-version -DskipTests=true -pl package -am deploy
+        run: ./mvnw -Pdocker -DskipPublishing=true -DskipUpload=true "-Ddocker.image.prefix=${NS}" --batch-mode --errors --show-version -DskipTests=true -pl package -am deploy
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
@@ -431,6 +571,7 @@ jobs:
   # only, rehearsals refused in ArcadeData/arcadedb), so the job needs no release gate of its own.
   sign-image:
     needs: docker
+    if: ${{ !cancelled() && needs.docker.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -522,22 +663,35 @@ jobs:
   # and commits too, on the fork (rehearsals are refused in ArcadeData/arcadedb), so the fork's GitHub release can be
   # created from a real tag and run the rest of the chain.
   tag:
-    needs: sign-image
+    needs: [sign-image, resume]
+    if: ${{ !cancelled() && needs.sign-image.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       # Full history: the next-version push merges whatever reached main meanwhile, which needs the merge base.
+      # On a resume, the commit the resumed run released (a detached HEAD), so the tag names the tree Central received.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ needs.resume.outputs.sha }}
 
       - name: Set up JDK 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Set release version
         run: .github/scripts/set-release-version.sh "${RELEASE_VERSION}"
@@ -573,6 +727,7 @@ jobs:
           # PRs merged to main while this run waited on Central would reject a plain push. Merge rather than rebase:
           # a rebase would rewrite the release commit and leave the tag unreachable from main.
           git pull --no-rebase --no-edit origin main
-          git push origin main
+          # HEAD, not the local branch: on a resume the checkout is a detached commit with no local main.
+          git push origin HEAD:main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

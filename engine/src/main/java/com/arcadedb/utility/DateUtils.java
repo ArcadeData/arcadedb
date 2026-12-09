@@ -481,7 +481,7 @@ public class DateUtils {
     try {
       return switch (value) {
         case null -> null;
-        // millisecond types: narrowed toward zero as convertTimestamp narrows them, widened exactly
+        // millisecond types: narrowed by flooring as convertTimestamp narrows them, widened exactly
         case Date date -> millisToUnit(date.getTime(), unitsPerSecond);
         case Calendar calendar -> millisToUnit(calendar.getTimeInMillis(), unitsPerSecond);
         case LocalDateTime localDateTime -> secondsToUnit(localDateTime.toEpochSecond(ZoneOffset.UTC), localDateTime.getNano(), unitsPerSecond);
@@ -546,10 +546,10 @@ public class DateUtils {
     }
   }
 
-  /** Epoch millis as a count of the unit {@code unitsPerSecond} names: seconds truncated toward zero, finer units exactly. */
+  /** Epoch millis as a count of the unit {@code unitsPerSecond} names: seconds floored, finer units exactly. */
   private static long millisToUnit(final long millis, final long unitsPerSecond) {
     if (unitsPerSecond == 1L)
-      return millis / 1_000L;
+      return Math.floorDiv(millis, 1_000L);
     return Math.multiplyExact(millis, unitsPerSecond / 1_000L);
   }
 
@@ -989,7 +989,14 @@ public class DateUtils {
   public static long convertTimestamp(final long timestamp, final ChronoUnit from, final ChronoUnit to) {
     if (from == to)
       return timestamp;
-    return toTimeUnit(to).convert(timestamp, toTimeUnit(from));
+    final TimeUnit fromUnit = toTimeUnit(from);
+    final TimeUnit toUnit = toTimeUnit(to);
+    if (toUnit.compareTo(fromUnit) < 0)
+      return toUnit.convert(timestamp, fromUnit);
+    // Narrowing FLOORS, as every other narrowing of an instant here does (LocalDateTime, Instant, ZonedDateTime, a count of
+    // epoch units): TimeUnit.convert() truncates TOWARD ZERO, which for an instant before the epoch with a fractional part is the
+    // LATER unit - 1969-12-31T23:59:59.999 in seconds would be 1970-01-01T00:00:00, one second after the instant it names
+    return Math.floorDiv(timestamp, fromUnit.convert(1, toUnit));
   }
 
   private static TimeUnit toTimeUnit(final ChronoUnit unit) {
@@ -1486,6 +1493,14 @@ public class DateUtils {
 
     if (date.getClass().equals(dateImplementation))
       return date;
+
+    // the same instant, nanoseconds included, in the zone dateTime() reads a stored DATETIME into: these classes had no arm, so
+    // a number came back as the number and a LocalDateTime as a LocalDateTime (issue #14649)
+    if (dateImplementation.equals(Instant.class) || dateImplementation.equals(ZonedDateTime.class)) {
+      final Instant dateInstant = toInstant(date);
+      final Instant instant = dateInstant != null ? dateInstant : Instant.ofEpochMilli(dateTimeToTimestampExact(null, date, ChronoUnit.MILLIS));
+      return dateImplementation.equals(Instant.class) ? instant : ZonedDateTime.ofInstant(instant, UTC_ZONE_ID);
+    }
 
     // dateTimeToTimestamp() saturates a DATE past the millisecond range, which orders it right in a comparison but is another
     // instant as a converted value (issue #11625): a date-time takes the date's midnight exactly, and a Date or a Calendar,

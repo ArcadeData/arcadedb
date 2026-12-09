@@ -75,6 +75,9 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
       return true;
     if (!(o instanceof Document))
       return false;
+    // A NEW RECORD IS EQUAL TO ITSELF ONLY (ISSUE #14363): COMPARING IT BY CONTENT WOULD MAKE THE EQUALITY ONE-WAY
+    if (o instanceof BaseRecord record && record.isAwaitingIdentity())
+      return false;
     final Document that = (Document) o;
 
     final Map<String, Object> propsMap = me.toMap();

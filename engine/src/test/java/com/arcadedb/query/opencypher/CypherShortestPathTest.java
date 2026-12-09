@@ -18,15 +18,28 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
+import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.executor.AbstractExecutionStep;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -36,13 +49,14 @@ import org.junit.jupiter.api.Timeout;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * shortestPath and allShortestPaths.
+ * shortestPath and allShortestPaths: unbound endpoints, streaming, parallel edges and WHERE predicates on the path.
  * <p>
  * Each nested class holds the regression tests of the GitHub issue its name carries.
  */
@@ -302,6 +316,571 @@ class CypherShortestPathTest {
       try (final ResultSet rs = database.query("opencypher", "MATCH ()-[r:S]->() RETURN count(r) AS c")) {
         assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
       }
+    }
+  }
+
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/8995
+   * <p>
+   * {@code allShortestPaths()} must return one path per distinct co-shortest path, and two parallel
+   * relationships between the same pair of nodes make two distinct paths. The unconstrained layered BFS
+   * recorded the parent VERTEX once per relationship and rebuilt each hop with the first relationship it
+   * found between the two vertices, so the right number of rows came back but every row walked the same
+   * relationship: {@code [11, 20]} twice instead of {@code [10, 20]} and {@code [11, 20]}.
+   * <p>
+   * Every evaluator of the pattern is exercised: the MATCH form directed, undirected, type-filtered, over a
+   * unidirectional edge type and with an inline edge filter (the edge-aware BFS, which was already right and
+   * stays a control), and the {@code RETURN allShortestPaths(...)} expression form, which used to answer
+   * with a single path whatever the graph held.
+   */
+  @Nested
+  class AllShortestPathsParallelEdges extends TestHelper {
+
+    private void createIssueGraph() {
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:N {id: 1}), (b:N {id: 2}), (c:N {id: 3}),
+                 (a)-[:R {eid: 10}]->(b), (a)-[:R {eid: 11}]->(b), (b)-[:R {eid: 20}]->(c)"""));
+    }
+
+    // Regression: #8995
+    @Test
+    void directedAllShortestPathsReturnsOnePathPerParallelRelationship() {
+      createIssueGraph();
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void undirectedAllShortestPathsReturnsOnePathPerParallelRelationship() {
+      createIssueGraph();
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*]-(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void everyRowIsADistinctPath() {
+      createIssueGraph();
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH p = allShortestPaths((a:N {id: 1})-[*]->(c:N {id: 3})) RETURN count(DISTINCT p) AS distinctPaths, count(*) AS rows")) {
+        final Result row = rs.next();
+        assertThat(row.<Number>getProperty("distinctPaths").longValue()).isEqualTo(2L);
+        assertThat(row.<Number>getProperty("rows").longValue()).isEqualTo(2L);
+      }
+    }
+
+    // Regression: #8995
+    @Test
+    void fixedLengthControlAgreesWithAllShortestPaths() {
+      createIssueGraph();
+      assertThat(eidLists("MATCH p = (a:N {id: 1})-[*2]->(c:N {id: 3}) RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void parallelRelationshipsOnEveryHopMultiplyThePaths() {
+      // Two parallel relationships on each of two hops: 2 x 2 = 4 distinct paths, including the hop into the target.
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:N {id: 1}), (b:N {id: 2}), (c:N {id: 3}),
+                 (a)-[:R {eid: 10}]->(b), (a)-[:R {eid: 11}]->(b),
+                 (b)-[:R {eid: 20}]->(c), (b)-[:R {eid: 21}]->(c)"""));
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(10, 21), List.of(11, 20), List.of(11, 21));
+    }
+
+    // Regression: #8995
+    @Test
+    void undirectedPatternCountsRelationshipsPointingEitherWay() {
+      // a -> b, a -> b and b -> a: an undirected pattern walks all three, a directed one only the first two.
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:N {id: 1}), (b:N {id: 2}), (c:N {id: 3}),
+                 (a)-[:R {eid: 10}]->(b), (a)-[:R {eid: 11}]->(b), (b)-[:R {eid: 12}]->(a),
+                 (b)-[:R {eid: 20}]->(c)"""));
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*]-(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20), List.of(12, 20));
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void typeFilterKeepsOnlyParallelRelationshipsOfTheDeclaredTypes() {
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:N {id: 1}), (b:N {id: 2}), (c:N {id: 3}),
+                 (a)-[:R {eid: 10}]->(b), (a)-[:S {eid: 15}]->(b), (b)-[:R {eid: 20}]->(c)"""));
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[:R*]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactly(List.of(10, 20));
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[:R|S*]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(15, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void parallelRelationshipsOfAUnidirectionalTypeAreFoundFromTheTargetSide() {
+      // A unidirectional edge type stores no incoming side, so walking (t)<-[:U*]-(q) reaches the edges
+      // through the query's incoming-edge lookup (issue #8625); both parallel edges must still be told apart.
+      database.getSchema().createVertexType("Q");
+      database.getSchema().createVertexType("T");
+      database.getSchema().buildEdgeType().withName("U").withBidirectional(false).create();
+      database.transaction(() -> {
+        final MutableVertex q = database.newVertex("Q").set("id", 1).save();
+        final MutableVertex t = database.newVertex("T").set("id", 2).save();
+        q.newEdge("U", t, "eid", 30);
+        q.newEdge("U", t, "eid", 31);
+      });
+      assertThat(eidLists("MATCH (t:T {id: 2}), (q:Q {id: 1}) MATCH p = allShortestPaths((t)<-[:U*]-(q)) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(30), List.of(31));
+      assertThat(eidLists("MATCH (t:T {id: 2}), (q:Q {id: 1}) MATCH p = allShortestPaths((q)-[:U*]->(t)) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(30), List.of(31));
+      assertThat(expressionEidLists("MATCH (t:T {id: 2}), (q:Q {id: 1}) RETURN allShortestPaths((t)<-[:U*]-(q)) AS ps"))
+          .containsExactlyInAnyOrder(List.of(30), List.of(31));
+      assertThat(expressionEidLists("MATCH (t:T {id: 2}), (q:Q {id: 1}) RETURN allShortestPaths((t)-[:U*]-(q)) AS ps"))
+          .containsExactlyInAnyOrder(List.of(30), List.of(31));
+    }
+
+    // Regression: #8995
+    @Test
+    void inlineEdgeFilterFormStillReturnsOnePathPerParallelRelationship() {
+      // Control: the edge-aware BFS behind an inline WHERE always tracked the relationship it walked.
+      createIssueGraph();
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[r:R* WHERE r.eid > 0]->(c:N {id: 3})) "
+          + "RETURN [x IN relationships(p) | x.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void expressionFormReturnsEveryCoShortestPath() {
+      createIssueGraph();
+      assertThat(expressionEidLists("MATCH (a:N {id: 1}), (c:N {id: 3}) RETURN allShortestPaths((a)-[*]->(c)) AS ps"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+      assertThat(expressionEidLists("MATCH (a:N {id: 1}), (c:N {id: 3}) RETURN allShortestPaths((a)-[*]-(c)) AS ps"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void expressionFormWithAnInlineEdgeFilterReturnsEveryCoShortestPath() {
+      createIssueGraph();
+      assertThat(expressionEidLists(
+          "MATCH (a:N {id: 1}), (c:N {id: 3}) RETURN allShortestPaths((a)-[r:R* WHERE r.eid > 0]->(c)) AS ps"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+    }
+
+    // Regression: #8995
+    @Test
+    void expressionFormReturnsCoShortestPathsThroughDistinctVertices() {
+      // Not only parallel relationships: two co-shortest paths through different middle vertices.
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:N {id: 1}), (b1:N {id: 2}), (b2:N {id: 4}), (c:N {id: 3}),
+                 (a)-[:R {eid: 10}]->(b1), (b1)-[:R {eid: 20}]->(c),
+                 (a)-[:R {eid: 11}]->(b2), (b2)-[:R {eid: 21}]->(c)"""));
+      assertThat(expressionEidLists("MATCH (a:N {id: 1}), (c:N {id: 3}) RETURN allShortestPaths((a)-[*]->(c)) AS ps"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 21));
+    }
+
+    // Regression: #8995
+    @Test
+    void hopBoundsStillApplyOverParallelRelationships() {
+      createIssueGraph();
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*2..3]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrder(List.of(10, 20), List.of(11, 20));
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*..1]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .as("the shortest paths are 2 hops, so a 1-hop bound yields nothing")
+          .isEmpty();
+      assertThat(expressionEidLists("MATCH (a:N {id: 1}), (c:N {id: 3}) RETURN allShortestPaths((a)-[*..1]->(c)) AS ps"))
+          .isEmpty();
+    }
+
+    // Regression: #8995
+    @Test
+    void expressionFormAnswersTheSelfPairByTheMinimum() {
+      createIssueGraph();
+      // The zero-length path answers only a minimum of zero; [*] declares at least one hop (issues #7017, #11913)
+      try (final ResultSet rs = database.query("opencypher", "MATCH (a:N {id: 1}) RETURN allShortestPaths((a)-[*0..]-(a)) AS ps")) {
+        final List<?> paths = rs.next().getProperty("ps");
+        assertThat(paths).hasSize(1);
+        assertThat(((TraversalPath) paths.get(0)).getVertices()).hasSize(1);
+      }
+      try (final ResultSet rs = database.query("opencypher", "MATCH (a:N {id: 1}) RETURN allShortestPaths((a)-[*]-(a)) AS ps")) {
+        assertThat(rs.next().<List<?>>getProperty("ps")).isEmpty();
+      }
+    }
+
+    // Regression: #8995
+    @Test
+    void coShortestPathsThroughDistinctVerticesAndParallelRelationshipsCombine() {
+      // A diamond with a parallel pair on one side: 2 + 1 = 3 paths, the target having two parents.
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:N {id: 1}), (b1:N {id: 2}), (b2:N {id: 4}), (c:N {id: 3}),
+                 (a)-[:R {eid: 10}]->(b1), (a)-[:R {eid: 11}]->(b1), (b1)-[:R {eid: 20}]->(c),
+                 (a)-[:R {eid: 12}]->(b2), (b2)-[:R {eid: 21}]->(c)"""));
+      final List<List<Object>> expected = List.of(List.of(10, 20), List.of(11, 20), List.of(12, 21));
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*]->(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrderElementsOf(expected);
+      assertThat(eidLists("MATCH p = allShortestPaths((a:N {id: 1})-[*]-(c:N {id: 3})) "
+          + "RETURN [r IN relationships(p) | r.eid] AS rels"))
+          .containsExactlyInAnyOrderElementsOf(expected);
+      assertThat(expressionEidLists("MATCH (a:N {id: 1}), (c:N {id: 3}) RETURN allShortestPaths((a)-[*]->(c)) AS ps"))
+          .containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    // Regression: #8995
+    @Test
+    @Timeout(120)
+    void theCommandTimeoutStopsThePathEnumerationNotOnlyTheSearch() {
+      // 12 hops of 4 parallel relationships: the BFS touches 13 vertices, the enumeration 4^12 = 16.7M paths. The MATCH
+      // form streams them (issue #9123), so the step's per-row check stops it; the RETURN expression has to build the whole
+      // list, so only a check inside the back-tracking walk can stop that one. Without them the query runs out of memory or
+      // never returns.
+      final int hops = 12;
+      database.getSchema().createVertexType("Chain");
+      database.getSchema().createEdgeType("P");
+      database.transaction(() -> {
+        MutableVertex previous = database.newVertex("Chain").set("id", 0).save();
+        for (int i = 1; i <= hops; i++) {
+          final MutableVertex next = database.newVertex("Chain").set("id", i).save();
+          for (int k = 0; k < 4; k++)
+            previous.newEdge("P", next, "w", 1);
+          previous = next;
+        }
+      });
+
+      // 100 ms: generous enough that a cold JIT or a GC pause cannot spend it inside the 13-vertex BFS or planning, and
+      // still orders of magnitude short of enumerating 16.7M paths. The stack-trace assertions naming the enumeration
+      // ARE the point of the test: they tell this guard apart from the BFS one right before it.
+      database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 100L);
+      try {
+        final String target = "MATCH (a:Chain {id: 0}), (b:Chain {id: " + hops + "}) ";
+        assertThatThrownBy(() -> countRows(target + "MATCH p = allShortestPaths((a)-[:P*]->(b)) RETURN p"))
+            .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
+            .hasStackTraceContaining("ShortestPathStep$1.fetchMore");
+        assertThatThrownBy(() -> countRows(target + "MATCH p = allShortestPaths((a)-[r:P* WHERE r.w > 0]->(b)) RETURN p"))
+            .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
+            .hasStackTraceContaining("ShortestPathStep$1.fetchMore");
+        assertThatThrownBy(() -> countRows(target + "RETURN size(allShortestPaths((a)-[:P*]->(b))) AS n"))
+            .hasStackTraceContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey())
+            .hasStackTraceContaining("PathEnumerator");
+      } finally {
+        database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 0L);
+      }
+    }
+
+    private long countRows(final String query) {
+      long n = 0;
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          rs.next();
+          ++n;
+        }
+      }
+      return n;
+    }
+
+    private List<List<Object>> eidLists(final String query) {
+      final List<List<Object>> out = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          out.add(new ArrayList<>(rs.next().<List<?>>getProperty("rels")));
+      }
+      return out;
+    }
+
+    private List<List<Object>> expressionEidLists(final String query) {
+      final List<List<Object>> out = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        final List<?> paths = rs.next().getProperty("ps");
+        for (final Object path : paths) {
+          final List<Object> eids = new ArrayList<>();
+          for (final Edge edge : ((TraversalPath) path).getEdges())
+            eids.add(edge.get("eid"));
+          out.add(eids);
+        }
+        assertThat(rs.hasNext()).isFalse();
+      }
+      return out;
+    }
+  }
+
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/13574: a {@code WHERE} predicate on the path variable of a
+   * {@code shortestPath()} / {@code allShortestPaths()} pattern restricts the paths the search may answer (Neo4j answers the
+   * shortest path that satisfies it), instead of filtering the one path the search found first.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class ShortestPathWherePredicate extends TestHelper {
+    private static final String ISSUE_QUERY = """
+        MATCH p = shortestPath((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+        WHERE any(n IN nodes(p) WHERE n.title = $m)
+        RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createVertexType("Person");
+      database.getSchema().createVertexType("Movie");
+      database.getSchema().createEdgeType("R");
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (k:Person {name:'K'})-[:R]->(m1:Movie {title:'M1'})<-[:R]-(a:Person {name:'A'}),
+                 (k)-[:R]->(m2:Movie {title:'M2'})<-[:R]-(a),
+                 (k)-[:R]->(x:Movie {title:'X'})-[:R]->(m3:Movie {title:'M3'})-[:R]->(a)"""));
+    }
+
+    // Regression: #13574
+    @Test
+    void bothTiedShortestPathsAreFoundByTheirPredicate() {
+      assertThat(namesOf(ISSUE_QUERY, Map.of("m", "M1"))).containsExactly(List.of("K", "M1", "A"));
+      assertThat(namesOf(ISSUE_QUERY, Map.of("m", "M2"))).containsExactly(List.of("K", "M2", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void sizeOfListComprehensionPredicateIsHonouredToo() {
+      final String query = """
+          MATCH p = shortestPath((p1:Person {name:'K'})-[*]-(p2:Person {name:'A'}))
+          WHERE size([n IN nodes(p) WHERE n.title = $m]) > 0
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(query, Map.of("m", "M1"))).containsExactly(List.of("K", "M1", "A"));
+      assertThat(namesOf(query, Map.of("m", "M2"))).containsExactly(List.of("K", "M2", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void predicateForcesALongerShortestPath() {
+      // No path of length 2 goes through M3: the shortest that does is K-X-M3-A, of length 3
+      assertThat(namesOf(ISSUE_QUERY, Map.of("m", "M3"))).containsExactly(List.of("K", "X", "M3", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void allShortestPathsAnswersEveryPassingPathOfTheFirstLengthThatHasOne() {
+      final String query = """
+          MATCH p = allShortestPaths((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+          WHERE none(n IN nodes(p) WHERE coalesce(n.title, '') IN ['M1', 'M2'])
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(query, Map.of())).containsExactly(List.of("K", "X", "M3", "A"));
+
+      final String twoOfThree = """
+          MATCH p = allShortestPaths((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+          WHERE length(p) >= 2 AND none(n IN nodes(p) WHERE coalesce(n.title, '') = 'X')
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(twoOfThree, Map.of())).containsExactlyInAnyOrder(List.of("K", "M1", "A"), List.of("K", "M2", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void predicateThatRejectsEveryPathAnswersNoRow() {
+      assertThat(namesOf(ISSUE_QUERY, Map.of("m", "nope"))).isEmpty();
+
+      final String all = """
+          MATCH p = allShortestPaths((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+          WHERE any(n IN nodes(p) WHERE n.title = 'nope')
+          RETURN p""";
+      assertThat(namesOf(all.replace("RETURN p", "RETURN [n IN nodes(p) | n.name] AS names"), Map.of())).isEmpty();
+    }
+
+    // Regression: #13574
+    @Test
+    void hopUpperBoundStillBoundsThePredicateSearch() {
+      final String query = """
+          MATCH p = shortestPath((:Person {name:'K'})-[*..2]-(:Person {name:'A'}))
+          WHERE any(n IN nodes(p) WHERE n.title = $m)
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(query, Map.of("m", "M3"))).isEmpty();
+      assertThat(namesOf(query, Map.of("m", "M1"))).containsExactly(List.of("K", "M1", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void directionAndPredicateOnBoundEndpoints() {
+      // Directed K->A: K-M1-A and K-M2-A walk M1/M2->A against the arrows, so the only directed path is K-X-M3-A
+      final String directed = """
+          MATCH (k:Person {name:'K'}), (a:Person {name:'A'})
+          MATCH p = shortestPath((k)-[:R*]->(a))
+          WHERE any(n IN nodes(p) WHERE n.title = 'M3')
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(directed, Map.of())).containsExactly(List.of("K", "X", "M3", "A"));
+
+      final String predicateOnPathAndEndpoint = """
+          MATCH (k:Person {name:'K'}), (a:Person {name:'A'})
+          MATCH p = shortestPath((k)-[:R*]-(a))
+          WHERE a.name = 'A' AND any(r IN relationships(p) WHERE startNode(r).title = 'X')
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(predicateOnPathAndEndpoint, Map.of())).containsExactly(List.of("K", "X", "M3", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void directedShortestPathWithoutPredicate() {
+      final String directed = """
+          MATCH (k:Person {name:'K'}), (a:Person {name:'A'})
+          MATCH p = shortestPath((k)-[:R*]->(a))
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(directed, Map.of())).containsExactly(List.of("K", "X", "M3", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void predicateCombinesWithInlineRelationshipConstraint() {
+      database.transaction(() -> database.command("opencypher", "MATCH ()-[r:R]->(:Movie {title:'M1'}) SET r.blocked = true"));
+      final String query = """
+          MATCH p = shortestPath((:Person {name:'K'})-[r:R* WHERE r.blocked IS NULL]-(:Person {name:'A'}))
+          WHERE any(n IN nodes(p) WHERE n.title IN [$m, 'M3'])
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      // Both M1 relationships are refused by the inline WHERE, so the predicate falls through to the longer M3 path
+      assertThat(namesOf(query, Map.of("m", "M1"))).containsExactly(List.of("K", "X", "M3", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void optionalMatchKeepsTheRowWithANullPathWhenNoPathPasses() {
+      final String query = """
+          MATCH (k:Person {name:'K'}), (a:Person {name:'A'})
+          OPTIONAL MATCH p = shortestPath((k)-[*]-(a))
+          WHERE any(n IN nodes(p) WHERE n.title = $m)
+          RETURN k.name AS k, [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      try (final ResultSet rs = database.query("opencypher", query, Map.of("m", "M1"))) {
+        assertThat(rs.hasNext()).isTrue();
+        assertThat(rs.next().<List<String>>getProperty("names")).containsExactly("K", "M1", "A");
+        assertThat(rs.hasNext()).isFalse();
+      }
+      try (final ResultSet rs = database.query("opencypher", query, Map.of("m", "nope"))) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result row = rs.next();
+        assertThat(row.<String>getProperty("k")).isEqualTo("K");
+        assertThat(row.<Object>getProperty("names")).isNull();
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    // Regression: #13574
+    @Test
+    void undirectedSelfLoopIsOneRelationshipNotTwoPaths() {
+      database.transaction(() -> database.command("opencypher", "MATCH (m:Movie {title:'M1'}) CREATE (m)-[:R]->(m)"));
+      final String query = """
+          MATCH p = allShortestPaths((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+          WHERE length(p) = 3 AND any(n IN nodes(p) WHERE n.title = 'M1')
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names""";
+      assertThat(namesOf(query, Map.of())).containsExactly(List.of("K", "M1", "M1", "A"));
+    }
+
+    // Regression: #13574
+    @Test
+    void limitStopsTheLazySearch() {
+      final String query = """
+          MATCH p = allShortestPaths((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+          WHERE length(p) = 2
+          RETURN [n IN nodes(p) | coalesce(n.name, n.title)] AS names LIMIT 1""";
+      assertThat(namesOf(query, Map.of())).hasSize(1);
+    }
+
+    // Regression: #13574
+    @Test
+    void stepEvaluatesThePredicateOnlyForThePathsItIsAskedFor() {
+      // Two passing paths of length 2 (through M1 and through M2): pulling one row must evaluate the predicate on one candidate only
+      final int[] evaluations = new int[1];
+      final BooleanExpression countingPredicate = new BooleanExpression() {
+        @Override
+        public boolean evaluate(final Result result, final CommandContext context) {
+          evaluations[0]++;
+          return true;
+        }
+
+        @Override
+        public String getText() {
+          return "counting";
+        }
+      };
+
+      database.transaction(() -> {
+        final BasicCommandContext context = new BasicCommandContext();
+        context.setDatabase(database);
+
+        final Vertex k = database.query("opencypher", "MATCH (k:Person {name:'K'}) RETURN k").next().getProperty("k");
+        final Vertex a = database.query("opencypher", "MATCH (a:Person {name:'A'}) RETURN a").next().getProperty("a");
+        final AbstractExecutionStep input = oneRowStep(context, k, a);
+
+        final ShortestPathPattern pattern = new ShortestPathPattern(
+            List.of(new NodePattern("k", null, null), new NodePattern("a", null, null)),
+            List.of(new RelationshipPattern(null, List.of("R"), Direction.BOTH, null, 1, 2)), "p", true);
+        final ShortestPathStep step = new ShortestPathStep("k", "a", "p", pattern, countingPredicate, context);
+        step.setPrevious(input);
+
+        final ResultSet rs = step.syncPull(context, 1);
+        assertThat(rs.hasNext()).isTrue();
+        assertThat(rs.next().<Object>getProperty("p")).isNotNull();
+        assertThat(evaluations[0]).isEqualTo(1);
+
+        // shortestPath() stops after its first passing path, even when the consumer keeps reading
+        evaluations[0] = 0;
+        final ShortestPathPattern single = new ShortestPathPattern(pattern.getNodes(), pattern.getRelationships(), "p", false);
+        final ShortestPathStep singleStep = new ShortestPathStep("k", "a", "p", single, countingPredicate, context);
+        singleStep.setPrevious(oneRowStep(context, k, a));
+        final ResultSet all = singleStep.syncPull(context, 100);
+        int rows = 0;
+        while (all.hasNext()) {
+          all.next();
+          rows++;
+        }
+        assertThat(rows).isEqualTo(1);
+        assertThat(evaluations[0]).isEqualTo(1);
+      });
+    }
+
+    // Regression: #13574
+    @Test
+    void withoutPredicateTheShortestPathIsUnchanged() {
+      final String query = """
+          MATCH p = shortestPath((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+          RETURN length(p) AS len""";
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        assertThat(rs.next().<Number>getProperty("len").intValue()).isEqualTo(2);
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    private static AbstractExecutionStep oneRowStep(final CommandContext context, final Vertex k, final Vertex a) {
+      return new AbstractExecutionStep(context) {
+        private boolean done;
+
+        @Override
+        public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
+          final InternalResultSet rs = new InternalResultSet();
+          if (!done) {
+            done = true;
+            rs.add(new ResultInternal().setProperty("k", k).setProperty("a", a));
+          }
+          return rs;
+        }
+      };
+    }
+
+    private List<List<String>> namesOf(final String query, final Map<String, Object> params) {
+      final List<List<String>> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, params)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          rows.add(row.getProperty("names"));
+        }
+      }
+      return rows;
     }
   }
 }

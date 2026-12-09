@@ -254,14 +254,10 @@ final class FullTextFunctionSearch {
    */
   private Map<RID, Float> searchAll(final int limit, final WorkGuard guard, final RIDFilter ridFilter,
       final FullTextPostingsReuse reuse) {
-    if (indexes.size() == 1)
-      return FullTextSearch.search(indexes.getFirst(), query, limit, guard, restrictedFields, ridFilter, reuse);
-    // a record belongs to one type, so no two indexes match the same RID and putAll never overwrites; each index brings up to `limit`
-    // matches, so the plan's own limit trims the union (the best `limit` of it contain the global best)
-    final Map<RID, Float> merged = new HashMap<>();
-    for (final TypeIndex index : indexes)
-      merged.putAll(FullTextSearch.search(index, query, limit, guard, restrictedFields, ridFilter, reuse));
-    return merged;
+    // a record belongs to one type, so no two indexes match the same RID and the merge never overwrites; each index brings up to
+    // `limit` matches, so the plan's own limit trims the union (the best `limit` of it contain the global best). A fuzzy term expands
+    // to the best terms of all the indexes together (issue #12478)
+    return FullTextSearch.search(indexes, query, limit, guard, restrictedFields, ridFilter, reuse);
   }
 
   /** Every match with its score, cached for the statement. Stops when the statement is terminated or past its deadline. */

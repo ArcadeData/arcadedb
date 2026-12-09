@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.log.LogManager;
@@ -70,6 +71,15 @@ public class SQLTriggerExecutor implements TriggerExecutor {
 
   @Override
   public boolean execute(final Database database, final Record record, final Record oldRecord) {
+    final int outerNesting = UserCodeNesting.enter(database, "SQL trigger", triggerName);
+    try {
+      return executeNested(database, record, oldRecord);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
+
+  private boolean executeNested(final Database database, final Record record, final Record oldRecord) {
     try {
       // Bound both ways: as $record/$oldRecord (a CommandContext variable, so $record.field navigation works -
       // see #command's javadoc) and as record/oldRecord (an input parameter, so :record/? substitution works
@@ -84,6 +94,8 @@ public class SQLTriggerExecutor implements TriggerExecutor {
 
       final String sql = trigger.getActionCode();
       return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+    } catch (final UserCodeNesting.UserCodeNestingException e) {
+      throw e;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.SEVERE, "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
       throw new TriggerExecutionException("SQL trigger '" + triggerName + "' failed: " + e.getMessage(), e);
@@ -98,6 +110,15 @@ public class SQLTriggerExecutor implements TriggerExecutor {
    */
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
+    final int outerNesting = UserCodeNesting.enter(database, "SQL trigger", triggerName);
+    try {
+      return executeBeforeReadNested(database, rid);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
+
+  private boolean executeBeforeReadNested(final Database database, final RID rid) {
     try {
       final Map<String, Object> bindings = new HashMap<>();
       bindings.put("rid", rid);
@@ -105,6 +126,8 @@ public class SQLTriggerExecutor implements TriggerExecutor {
 
       final String sql = trigger.getActionCode();
       return consume(database, sql, sqlEngine(database).command(sql, new ContextConfiguration(), bindings, bindings));
+    } catch (final UserCodeNesting.UserCodeNestingException e) {
+      throw e;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.SEVERE, "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
       throw new TriggerExecutionException("SQL trigger '" + triggerName + "' failed: " + e.getMessage(), e);

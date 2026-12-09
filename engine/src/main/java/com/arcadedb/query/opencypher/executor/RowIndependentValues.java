@@ -23,6 +23,7 @@ import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.ListIndexExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
@@ -94,6 +95,25 @@ public final class RowIndependentValues {
       return isParameterDerived(index.getListExpression()) && !(index.getListExpression() instanceof LiteralExpression)
           && (index.getIndexExpression() instanceof LiteralExpression || index.getIndexExpression() instanceof ParameterExpression);
     return false;
+  }
+
+  /**
+   * Whether {@code expression}, the whole right side of an IN, is a list the statement computes ({@code range(0, $max)}, a list
+   * comprehension, a variable bound to one) rather than one the caller wrote out or passed: a parameter or a part of one, or a list
+   * literal of such values ({@code ['a', $b]}). A computed list can be far longer than the type it is matched against, and is read
+   * by a scan of the type rather than built into one key per item when it is (issues #11890, #13966); the caller's list is already
+   * in memory, and is sought.
+   */
+  public static boolean isComputedList(final Expression expression) {
+    if (isParameterDerived(expression))
+      return false;
+    if (expression instanceof ListExpression literal) {
+      for (final Expression element : literal.getElements())
+        if (!isParameterDerived(element))
+          return true;
+      return false;
+    }
+    return true;
   }
 
   /** Whether {@code expression} can be evaluated once, without a row, and stand for its value on every row of the statement. */

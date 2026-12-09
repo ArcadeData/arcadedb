@@ -23,7 +23,6 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ExistingRecordsCheck;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
@@ -111,6 +110,10 @@ public class CreatePropertyStatement extends DDLStatement {
 
     final Type type = Type.valueOf(propertyType.getStringValue().toUpperCase(Locale.ENGLISH));
 
+    // The CUSTOM values are read before the property exists: a value the statement refuses (one that needs a record, issue #12809)
+    // must not leave the property it was declared on behind
+    final Map<String, Object> customValues = evaluateCustomProperties(context);
+
     // CREATE IT LOCALLY
     final String ofTypeAsString = ofType != null ? ofType.getStringValue() : null;
     final Property internalProp;
@@ -146,16 +149,21 @@ public class CreatePropertyStatement extends DDLStatement {
       throw e;
     }
 
-    if (!customProperties.isEmpty()) {
-      final Map<String, Object> applied = new LinkedHashMap<>();
-      for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet()) {
-        final String key = entry.getKey().getStringValue();
-        final Object value = entry.getValue().execute((Identifiable) null, context);
-        internalProp.setCustomValue(key, value);
-        applied.put(key, value);
-      }
-      result.setProperty("custom", applied);
+    if (!customValues.isEmpty()) {
+      for (final Map.Entry<String, Object> entry : customValues.entrySet())
+        internalProp.setCustomValue(entry.getKey(), entry.getValue());
+      result.setProperty("custom", customValues);
     }
+  }
+
+  /** The {@code CUSTOM} values of the statement, computed, in the order they were declared. */
+  private Map<String, Object> evaluateCustomProperties(final CommandContext context) {
+    if (customProperties.isEmpty())
+      return Map.of();
+    final Map<String, Object> evaluated = new LinkedHashMap<>();
+    for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
+      evaluated.put(entry.getKey().getStringValue(), PropertyAttributeValues.evaluateConstant(entry.getValue(), context));
+    return evaluated;
   }
 
   @Override

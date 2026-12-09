@@ -90,6 +90,8 @@ public class RedisQueryEngine implements QueryEngine {
   private static final Pattern LINE_SEPARATOR = Pattern.compile("\\R");
   private static final Pattern COMMAND_PATTERN = Pattern.compile("(\\{[^{}]*(?:\\{[^{}]*\\}[^{}]*)*\\})|\"([^\"]*)\"|'([^']*)'|(\\S+)");
   private static final String RAM_OVERLAY_ATTACHMENT = "redis.ramOverlay";
+  // The RESP kind of the one RedisException that is not the caller's mistake: a transient condition of the server (issue #14112)
+  private static final String RETRYABLE_KIND = "TRYAGAIN";
   /** The commands that take a value from the shared RAM map and so keep a {@link RamSlot} across retries. */
   private static final Set<String> RAM_SLOT_COMMANDS = Set.of("INCR", "INCRBY", "INCRBYFLOAT", "DECR", "DECRBY", "GETDEL");
 
@@ -243,7 +245,20 @@ public class RedisQueryEngine implements QueryEngine {
         resultSet = executeSingleCommand(query, heap);
       answered = true;
       return resultSet;
-    } catch (final RedisException | CommandParsingException | SchemaException e) {
+    } catch (final RedisException e) {
+      // The refusals this module raises are the CALLER's mistakes: "value is not an integer or out of range", "value is not a valid
+      // float", "increment or decrement would overflow", a composite index key that is not a JSON array. The RESP wire of the same
+      // server answers them with the Redis error reply, so the HTTP surface must answer them as the client errors they are instead of
+      // a 500 "Internal error" that every monitoring counts as an availability problem (issue #14112). Translated the one way this
+      // engine translates every such refusal (the argument count, a malformed RID), so the exception a caller reads does not depend
+      // on which check refused the command.
+      // The one exception is the refusal that carries the RESP kind TRYAGAIN (RedisIndexKeys.lookup: the index is being created,
+      // rebuilt or dropped, issue #9811). The command is right and the same one succeeds a moment later, so it is the retryable
+      // refusal the wire already makes of it: a 503 the client sends again, not a 400 it must never repeat.
+      if (RETRYABLE_KIND.equals(e.getKind()))
+        throw new NeedRetryException(e.getMessage(), e);
+      throw badRequest(e);
+    } catch (final CommandParsingException | SchemaException e) {
       // a missing index is the caller's mistake (issue #11384): neither a server error logged SEVERE nor a command that cannot be read
       throw e;
     } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException e) {
@@ -541,10 +556,6 @@ public class RedisQueryEngine implements QueryEngine {
   }
 
   /**
-   * A command the caller got wrong (argument count, malformed RID) is a client error, as the per-command checks of this engine always
-   * were: a {@link RedisException} would be answered as an internal error (HTTP 500).
-   */
-  /**
    * A RID argument, refused as a bad request when it is not one, like any other malformed argument: only the parse is converted,
    * so a failure of the lookup that follows still reaches the caller as what it is.
    */
@@ -556,6 +567,14 @@ public class RedisQueryEngine implements QueryEngine {
     }
   }
 
+  /**
+   * A command the caller got wrong (argument count, malformed RID, an amount that is not a number) is a client error, as the
+   * per-command checks of this engine always were: a {@link RedisException} would be answered as an internal error (HTTP 500).
+   * <p>
+   * Every {@link RedisException} that leaves this engine is answered this way, except the one of the kind {@link #RETRYABLE_KIND},
+   * so only a refusal of what the caller sent may be raised as one on a path this engine reaches. A fault of the server must be
+   * another exception, or it would be answered as a 400.
+   */
   private static CommandParsingException badRequest(final RedisException e) {
     return new CommandParsingException(e.getMessage(), e);
   }

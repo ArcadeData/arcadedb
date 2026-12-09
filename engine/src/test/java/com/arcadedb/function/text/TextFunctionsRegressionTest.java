@@ -789,4 +789,38 @@ class TextFunctionsRegressionTest {
       assertThat(germanResult).isEqualTo(usResult);
     }
   }
+
+  /**
+   * Regression for #12727: {@code text.random(length)} allocated {@code length} characters with no ceiling, so a large length was an
+   * {@code OutOfMemoryError} where {@code text.lpad} / {@code text.rpad} answer a client error past 10 MiB.
+   */
+  @Nested
+  class RandomLengthCeiling {
+
+    // Regression: #12727
+    @Test
+    void aLengthPastTheCeilingIsRefusedNotAllocated() {
+      final TextRandom random = new TextRandom();
+      for (final Object length : new Object[] { Integer.MAX_VALUE, 1_500_000_000, AbstractTextFunction.MAX_RESULT_LENGTH + 1 })
+        assertThatThrownBy(() -> random.execute(new Object[] { length }, null)).as("length " + length)
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exceeds maximum allowed");
+    }
+
+    // Regression: #12727
+    @Test
+    void aLengthAtTheCeilingStillAnswers() {
+      final Object result = new TextRandom().execute(new Object[] { AbstractTextFunction.MAX_RESULT_LENGTH, "ab" }, null);
+      assertThat(result).isInstanceOf(String.class);
+      assertThat(((String) result).length()).isEqualTo(AbstractTextFunction.MAX_RESULT_LENGTH);
+    }
+
+    // Regression: #12727
+    @Test
+    void theThreeGeneratorsShareOneCeiling() {
+      final int tooLong = AbstractTextFunction.MAX_RESULT_LENGTH + 1;
+      assertThatThrownBy(() -> new TextLpad().execute(new Object[] { "a", tooLong, "x" }, null)).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> new TextRpad().execute(new Object[] { "a", tooLong, "x" }, null)).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> new TextRandom().execute(new Object[] { tooLong }, null)).isInstanceOf(IllegalArgumentException.class);
+    }
+  }
 }

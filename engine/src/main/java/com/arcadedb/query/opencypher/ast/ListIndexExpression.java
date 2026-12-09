@@ -24,6 +24,8 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
@@ -86,6 +88,16 @@ public class ListIndexExpression implements PropertyReadExpression {
       // a persisted node-valued property is a LINK: read through it as a.link.v does, rather than answer null (#9701)
       if (listValue instanceof RID rid)
         return PropertyAccessExpression.readLinkedProperty(rid, key);
+      // temporal['year'] reads the field the way temporal.year does, and a name that is not a field is a type error (#13811). A native
+      // temporal, a java.time Duration or Period included (a parameter, a value read off a map), is wrapped first (issue #13878)
+      if (listValue instanceof CypherTemporalValue temporal)
+        return temporal.getTemporalPropertyOrThrow(key);
+      if (TemporalUtil.isTemporalValue(listValue) && TemporalUtil.fromCoreJavaType(listValue) instanceof CypherTemporalValue temporal)
+        return temporal.getTemporalPropertyOrThrow(key);
+      // a number, a string or a boolean has no properties: the caller's error, as the dot form of the access says (issue #13878)
+      if (listValue instanceof Number || listValue instanceof CharSequence || listValue instanceof Boolean)
+        throw new TypeMismatchException(
+            "TypeError: Cannot access property '" + key + "' on a " + CypherFunctionHelper.cypherTypeName(listValue) + " value");
       // List with string index is a type error in Cypher
       if (isListLike)
         throw new TypeMismatchException("TypeError: List index must be a number, got: STRING");

@@ -50,11 +50,14 @@ import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.CypherVertexReload;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
@@ -117,12 +120,18 @@ public class MergeStep extends AbstractExecutionStep {
   private final MergeClause        mergeClause;
   private final ExpressionEvaluator evaluator;
   private final SetClauseApplier    setApplier;
+  private final SelectionPredicates selection;
   // The SET clause that follows this MERGE and that this step applies itself (issue #8735), and what that takes
   private       SetClause           absorbedSet;
   private       SetClauseApplier    absorbedSetApplier;
+  // The statement's record of the nodes and relationships it created whose type has a READONLY property (issue #14551), resolved on
+  // the first creation
+  private       CreatedReadonlyRecords createdRecords;
   // The ON CREATE SET (and absorbed SET) items written with a created node, resolved once, on the first creation
   private       boolean             createItemsResolved;
   private       List<SetClause.SetItem> createItems;
+  // Whether the last node createPatternVertex created took the SET items it was handed in its first save (issue #13481)
+  private       boolean             lastCreateFolded;
   // Display-only: the index the last node lookup read, for the profile (issue #11576). Written per row by the one thread running
   // the step, read by prettyPrint after it
   private       String              usedIndexName;
@@ -150,10 +159,20 @@ public class MergeStep extends AbstractExecutionStep {
 
   public MergeStep(final MergeClause mergeClause, final CommandContext context,
                    final CypherFunctionFactory functionFactory) {
+    this(mergeClause, context, functionFactory, SelectionPredicates.NONE);
+  }
+
+  /**
+   * @param selection the predicates that selected the records the actions of the MERGE (and a SET it absorbs) write: those of the
+   *                  clauses before it and of its own pattern, evaluated again on a target reloaded with changed content (#12593)
+   */
+  public MergeStep(final MergeClause mergeClause, final CommandContext context,
+                   final CypherFunctionFactory functionFactory, final SelectionPredicates selection) {
     super(context);
     this.mergeClause = mergeClause;
     this.evaluator = new ExpressionEvaluator(functionFactory);
-    this.setApplier = SetClauseApplier.forMergeAction(context, this.evaluator);
+    this.selection = selection;
+    this.setApplier = SetClauseApplier.forMergeAction(context, this.evaluator, selection);
   }
 
   @Override
@@ -217,6 +236,7 @@ public class MergeStep extends AbstractExecutionStep {
 
           // A MERGE that writes properties runs for every row before it hands out the first one (issue #12656)
           final boolean writesForEveryRowFirst = drainsBeforeHandingOut();
+          final boolean writesProperties = writesPropertiesOrLabels();
           // The drain is one uninterrupted region the statement-level deadline check cannot reach, as in EagerStep (#6266)
           final WorkGuard guard = writesForEveryRowFirst ? WorkGuard.forCommandDeadline(context) : null;
           if (writesForEveryRowFirst)
@@ -235,6 +255,15 @@ public class MergeStep extends AbstractExecutionStep {
                 // pattern of the MERGE then starts from: merged against the live record, not the deleted one (issue #13655).
                 // Free while the statement replaced nothing
                 labelReplacements.redirect(inputResult);
+                // ...and a node the pattern only reads ({v: x.c}), or reads through a list or a map the row holds
+                // ({v: held.n.c}), is read as the earlier rows left it, not as the row got it (issue #14500). Only a MERGE that
+                // writes properties or labels can leave one different, and only once the transaction has written something: a
+                // plain MERGE, and the rows before the first write, pay nothing. The row comes from an earlier step and has no
+                // map of written records of this clause, so the transaction's own copy is the only one to line it up with
+                if (writesProperties && WrittenCopy.resolves(context)) {
+                  SetClauseApplier.alignAliasesWithWrittenDocs(inputResult, Map.of(), context);
+                  HeldCollectionRefresher.of(context).refresh(inputResult);
+                }
                 final List<Result> mergedResults = executeMerge(inputResult, labelReplacements);
                 buffer.addAll(mergedResults);
                 if (heapLimit != null)
@@ -294,7 +323,16 @@ public class MergeStep extends AbstractExecutionStep {
    * the input takes (issue #12656). The plain MERGE, and one that ends the statement, keep streaming.
    */
   private boolean drainsBeforeHandingOut() {
-    return !streamsRows && (mergeClause.hasOnCreateSet() || mergeClause.hasOnMatchSet() || absorbedSet != null);
+    return !streamsRows && writesPropertiesOrLabels();
+  }
+
+  /**
+   * Whether the MERGE writes properties or labels of the records it binds besides the pattern it merges: an ON CREATE SET, an ON
+   * MATCH SET or a SET it absorbed. Only then can an earlier row of the MERGE leave a record a later row reads different from
+   * the copy that row holds (issue #14500): a plain MERGE only creates records, and reads no write of its own.
+   */
+  private boolean writesPropertiesOrLabels() {
+    return mergeClause.hasOnCreateSet() || mergeClause.hasOnMatchSet() || absorbedSet != null;
   }
 
   /**
@@ -455,7 +493,8 @@ public class MergeStep extends AbstractExecutionStep {
       if (variable != null)
         baseResult.setProperty(variable, vertex);
       baseResult.setProperty(WAS_CREATED, true);
-      if (folded != null)
+      // A label that could not be folded leaves the whole SET to the applier, for this node (issue #13481)
+      if (folded != null && lastCreateFolded)
         baseResult.setProperty(CREATE_SET_FOLDED, true);
       bindSingleNodePath(baseResult, pathPattern, vertex);
       return List.of(baseResult);
@@ -1825,7 +1864,16 @@ public class MergeStep extends AbstractExecutionStep {
 
   private boolean isOnCreateSetFoldable(final String variable) {
     return mergeClause.hasOnCreateSet()
-        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, List.of(variable));
+        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, createdVariables(variable), true);
+  }
+
+  /**
+   * What a single-node MERGE binds when it creates: the node, and the path variable of {@code MERGE p = (n ...)}, which is bound
+   * only once the node is created. A folded value reading either would be evaluated before it is bound.
+   */
+  private List<String> createdVariables(final String variable) {
+    final String pathVariable = mergeClause.getPathPattern().getPathVariable();
+    return pathVariable != null ? List.of(variable, pathVariable) : List.of(variable);
   }
 
   /**
@@ -1841,7 +1889,7 @@ public class MergeStep extends AbstractExecutionStep {
     final PathPattern pathPattern = mergeClause.getPathPattern();
     if (pathPattern.isSingleNode()) {
       final String variable = pathPattern.getFirstNode().getVariable();
-      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, List.of(variable)))
+      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, createdVariables(variable), true))
         return false;
       // Folded after ON CREATE SET, so that one has to fold as well: a created node takes both in one write or neither
       if (mergeClause.hasOnCreateSet() && !isOnCreateSetFoldable(variable))
@@ -1849,7 +1897,8 @@ public class MergeStep extends AbstractExecutionStep {
     } else if (!isRelationshipSetFoldable(pathPattern, setClause))
       return false;
     absorbedSet = setClause;
-    absorbedSetApplier = SetClauseApplier.forSetClause(context, evaluator);
+    // The SET follows the MERGE directly, so the predicates in force at it are the MERGE's own
+    absorbedSetApplier = SetClauseApplier.forSetClause(context, evaluator, selection);
     return true;
   }
 
@@ -1878,7 +1927,7 @@ public class MergeStep extends AbstractExecutionStep {
         patternVariables.add(node.getVariable());
     if (pathPattern.getPathVariable() != null)
       patternVariables.add(pathPattern.getPathVariable());
-    if (!NewNodeSetFolding.isFoldable(setClause, variable::equals, patternVariables))
+    if (!NewNodeSetFolding.isFoldable(setClause, variable::equals, patternVariables, false))
       return false;
 
     final Map<String, Object> keys = relationship.hasProperties() ? relationship.getProperties() : Map.of();
@@ -1925,11 +1974,17 @@ public class MergeStep extends AbstractExecutionStep {
     return schema.existsType(type) && NewNodeSetFolding.fillsDefaults(schema.getType(type));
   }
 
+  private CreatedReadonlyRecords createdRecords() {
+    if (createdRecords == null)
+      createdRecords = CreatedReadonlyRecords.of(context);
+    return createdRecords;
+  }
+
   private Vertex createPatternVertex(final NodePattern nodePattern, final Result result,
       final List<SetClause.SetItem> foldedSet) {
     // No label written: land in the reserved sentinel directly, bypassing ensureCompositeType - see
     // CreateStep.createVertex for why (issue #6395 review).
-    final String typeName;
+    String typeName;
     if (nodePattern.hasLabels()) {
       // Introduced labels, validated here - see CreateStep.createVertex (issue #8100).
       Labels.requireUsableLabelNames(nodePattern.getLabels(), "a label in MERGE");
@@ -1938,6 +1993,20 @@ public class MergeStep extends AbstractExecutionStep {
       typeName = Labels.NO_LABEL_TYPE;
       context.getDatabase().getSchema().getOrCreateVertexType(Labels.NO_LABEL_TYPE);
     }
+    // The labels the folded SET adds are part of the type the node is created with (issue #13481), unless one brings a property
+    // definition: the SET is then applied to the saved node, as without folding
+    int labelsAddedBySet = 0;
+    List<SetClause.SetItem> foldedItems = foldedSet;
+    if (foldedSet != null) {
+      final NewNodeSetFolding.FoldedType folded = NewNodeSetFolding.withLabels(context.getDatabase().getSchema(), typeName, foldedSet);
+      if (folded == null)
+        foldedItems = null;
+      else {
+        typeName = folded.typeName();
+        labelsAddedBySet = folded.labelsAdded();
+      }
+    }
+    lastCreateFolded = foldedItems != null;
 
     final MutableVertex vertex = context.getDatabase().newVertex(typeName);
 
@@ -1948,12 +2017,13 @@ public class MergeStep extends AbstractExecutionStep {
 
     final int patternProperties = vertex.getPropertyNames().size();
     final int assignedBySet;
-    if (foldedSet != null)
-      assignedBySet = NewNodeSetFolding.applyAndSave(foldedSet, vertex, result, evaluator, context);
+    if (foldedItems != null)
+      assignedBySet = NewNodeSetFolding.applyAndSave(foldedItems, vertex, result, evaluator, context);
     else {
       assignedBySet = 0;
       vertex.save();
     }
+    createdRecords().register(vertex);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incNodesCreated();
@@ -1961,6 +2031,8 @@ public class MergeStep extends AbstractExecutionStep {
       // ArcadeDB dedups labels (Labels.ensureCompositeType), so count distinct labels only,
       // matching the actual number of labels added to the vertex.
       stats.addLabelsAdded((int) nodePattern.getLabels().stream().distinct().count());
+    if (labelsAddedBySet > 0)
+      stats.addLabelsAdded(labelsAddedBySet);
     stats.addPropertiesSet(patternProperties + assignedBySet);
 
     return vertex;
@@ -2056,6 +2128,8 @@ public class MergeStep extends AbstractExecutionStep {
       }
       edge = fromVertex.newEdge(type, toVertex, keyValues);
     }
+
+    createdRecords().register(edge);
 
     if (betweenExistingNodes) {
       // The match that did not find it read an edge list a concurrent MERGE may be appending the same relationship to (#11482)

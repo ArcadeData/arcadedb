@@ -1,0 +1,55 @@
+#
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# GitHub does not stop a pull request's runs when it is merged. This cancels the ones still queued or
+# running for the merged head commit, so they do not hold runners for a result nobody can act on.
+# Runs on main (push, merge_group) are not touched.
+#
+# pull_request_target, so that the token can cancel the runs of a fork's PR too. Nothing from the PR is
+# checked out or executed here: keep it that way.
+name: Cancel runs of merged PR
+
+on:
+  pull_request_target:
+    types: [closed]
+
+# Every job states its own scopes.
+permissions: {}
+
+jobs:
+  cancel:
+    # Pull requests of the bulk accounts are never built, scanned or reviewed here: they are not merged (their issues are fixed in groups).
+    if: ${{ github.event.pull_request.merged == true && !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel unfinished pull_request runs of the merged head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ids=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed") | .id')
+          for id in $ids; do
+            # A run can finish between the listing and the cancel.
+            gh run cancel "$id" -R "$REPO" || true
+          done

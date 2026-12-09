@@ -60,8 +60,8 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
 
   @Override
   public LocalTransactionExplicitLock bucket(final String bucketName) {
-    // Collected first: a bucket the user may not write leaves nothing behind in this lock, which the transaction can still use for
-    // the next one it asks
+    // Collected first: a bucket the user may not write leaves nothing behind in this request, so a caller that catches the refusal
+    // can go on naming other buckets and types on it
     collectBucketFileIds(bucketName);
     bucketNames.add(bucketName);
     return this;

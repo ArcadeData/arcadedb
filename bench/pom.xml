@@ -25,7 +25,7 @@
     <parent>
         <groupId>com.arcadedb</groupId>
         <artifactId>arcadedb-parent</artifactId>
-        <version>26.12.1-SNAPSHOT</version>
+        <version>27.1.1-SNAPSHOT</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
@@ -34,7 +34,31 @@
         <cyclonedx.skip>true</cyclonedx.skip>
         <allowIncompleteProjects>true</allowIncompleteProjects>
         <postgresql.version>42.7.15</postgresql.version>
+        <!-- The Neo4j driver (neo4j-java-driver 6.3.0) brings Netty 4.2.17.Final, which has CVE-2026-89044 (HTTP request
+             smuggling in the Transfer-Encoding handling, fixed in 4.2.21.Final), and reactor-core 3.7.19, which has
+             CVE-2026-47857 and CVE-2026-47863 (fixed in 3.9.0). Both are pinned here, in this module only: the bench
+             jar shades them, so nothing else in the build moves. The Meterian scan reads the Maven reactor from the
+             root pom, so it reports these findings for the bench even though the harness ships in no distribution. -->
+        <netty.version>4.2.21.Final</netty.version>
+        <reactor-core.version>3.9.0</reactor-core.version>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.projectreactor</groupId>
+                <artifactId>reactor-core</artifactId>
+                <version>${reactor-core.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <artifactId>arcadedb-bench</artifactId>
     <name>ArcadeDB benchmark runner</name>
@@ -114,6 +138,16 @@
             <groupId>org.neo4j.driver</groupId>
             <artifactId>neo4j-java-driver</artifactId>
             <version>${neo4j-driver.version}</version>
+            <exclusions>
+                <!-- OpenSSL bindings of Netty, optional: the bench talks Bolt to a local server and Netty falls back to
+                     the JDK TLS provider without them. Meterian reports three HIGH advisories on it, which are old Netty
+                     CVEs matched by artifact name (CVE-2015-2156, CVE-2021-37136, CVE-2026-62380) and have no safe
+                     version to move to, so the only way to clear them is not to ship it. -->
+                <exclusion>
+                    <groupId>io.netty</groupId>
+                    <artifactId>netty-tcnative-classes</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.postgresql</groupId>

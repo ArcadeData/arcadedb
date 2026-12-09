@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
@@ -185,18 +186,18 @@ public class ArrayRangeSelector extends SimpleNode {
   }
 
   public void setValue(final Object target, final Object value, final CommandContext context) {
-    if (target == null) {
-      return;
-    }
-    if (target.getClass().isArray()) {
-      setArrayValue(target, value, context);
-    } else if (target instanceof List list) {
-      setValue(list, value, context);
-    } else if (MultiValue.isMultiValue(value)) {
-      //TODO
-    }
-    //TODO
+    // any other target, or none, was dropped in silence while the statement reported "count: 1" (#14041)
+    if (target == null)
+      throw new CommandSemanticException(
+          "Cannot set the elements [" + this + "]: the property they belong to has no value. Set it to a LIST first");
 
+    if (target.getClass().isArray())
+      setArrayValue(target, value, context);
+    else if (target instanceof List list)
+      setValue(list, value, context);
+    else
+      throw new CommandSemanticException("Cannot set the elements [" + this + "]: the value they belong to is of type "
+          + target.getClass().getSimpleName() + ", and only a LIST can be written into by range");
   }
 
   public void setValue(final List target, final Object value, final CommandContext context) {
@@ -212,14 +213,11 @@ public class ArrayRangeSelector extends SimpleNode {
       target.clear();
       return;
     }
-    for (int i = 0; i <= to; i++) {
-      if (i < from && target.size() - 1 < i) {
-        target.set(i, null);
-      } else if (i >= from) {
-        target.set(i, value);
-      }
-      //else leave untouched the existing element
-    }
+    // past the end the list grows, padded with null, as for a single index: set() past the end answered an IOOBE (#14041)
+    while (target.size() <= to)
+      target.add(null);
+    for (int i = Math.max(from, 0); i <= to; i++)
+      target.set(i, value);
   }
 
   public void setValue(final Set target, final Object value, final CommandContext context) {
@@ -332,7 +330,10 @@ public class ArrayRangeSelector extends SimpleNode {
         count++;
       }
     } else {
-      throw new CommandExecutionException("Trying to remove elements from " + currentValue + " (" + currentValue.getClass().getSimpleName() + ")");
+      // A value that is not a collection cannot lose elements: the refusal is a client error (issue #14041), not an
+      // internal failure.
+      throw new CommandSemanticException("Cannot remove elements: the value they belong to is of type " + currentValue.getClass().getSimpleName()
+          + ", and only a LIST can lose elements");
     }
   }
   @Override

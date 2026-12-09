@@ -78,8 +78,9 @@ class TakenNameRefusalCensusTest {
       Map.entry("query/opencypher/query/CypherSchemaRuleConflicts#equivalentIndex", ANOTHER_DEFINITION),//
       Map.entry("query/opencypher/query/CypherSchemaRuleConflicts#equivalentConstraint", ANOTHER_DEFINITION),//
       // A CYPHER VARIABLE BOUND TWICE, OR WITH TWO TYPES, IN ONE STATEMENT: A PARSE ERROR, NOT A SCHEMA OBJECT NAME
-      Map.entry("query/opencypher/parser/VariableBindingValidator#checkCreateBinding", VARIABLE),//
-      Map.entry("query/opencypher/parser/VariableBindingValidator#checkMergeBinding", VARIABLE),//
+      Map.entry("query/opencypher/parser/VariableBindingValidator#checkCreateRebinding", VARIABLE),//
+      Map.entry("query/opencypher/parser/VariableBindingValidator#checkMergeRebinding", VARIABLE),//
+      Map.entry("query/opencypher/parser/VariableBindingValidator#checkRelationshipAndPathVariablesAreNew", VARIABLE),//
       Map.entry("query/opencypher/parser/CypherSemanticValidator#declareVar", VARIABLE),//
       Map.entry("query/opencypher/parser/FunctionArgumentValidator$FunctionArgumentChecks#checkUsedAs", VARIABLE),//
       Map.entry("query/opencypher/procedures/db/VectorSearchClauseProcedure#execute", "SEARCH ... SCORE AS naming a variable an "

@@ -127,7 +127,7 @@ public final class CorrelatedSubqueryRunner {
     // No physical plan: the optimizer is keyed on a query string this body never had, and the seed row is exactly the
     // input the physical operators do not model.
     final CypherExecutionPlan plan = new CypherExecutionPlan(database, body, parameters != null ? parameters : Map.of(),
-        database.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator());
+        context.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator());
     if (subqueryPlans != null)
       subqueryPlans.put(body, plan);
     return plan;
