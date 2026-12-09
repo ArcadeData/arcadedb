@@ -204,11 +204,17 @@ class HaSecurityMutationRoutingTwoNodeIT extends SharedClusterRaftHATest {
     final SecurityCatchUp catchUp = getRaftPlugin(leaderIndex).getRaftHAServer().getStateMachine().getSecurityCatchUp();
     catchUp.rearmForTests();
 
-    catchUp.afterSnapshotInstall(getServer(leaderIndex), getRaftPlugin(leaderIndex).getRaftHAServer());
+    try {
+      catchUp.afterSnapshotInstall(getServer(leaderIndex), getRaftPlugin(leaderIndex).getRaftHAServer());
 
-    waitUntil(() -> !catchUp.hasRequestedSinceStart(), WAIT_BUDGET_8034_MS,
-        "a snapshot-install follow-up that found this node leading asked nobody, so it must not spend the "
-            + "once-per-start request either");
+      waitUntil(() -> !catchUp.hasRequestedSinceStart(), WAIT_BUDGET_8034_MS,
+          "a snapshot-install follow-up that found this node leading asked nobody, so it must not spend the "
+              + "once-per-start request either");
+    } finally {
+      // The staged install also left the LEADER's security documents unconfirmed (#15270), a state a real leader never
+      // reaches and nothing clears on a leader: it would answer every later seed on this shared cluster 503.
+      catchUp.confirmedSince(catchUp.installGeneration());
+    }
   }
 
   // ------------------------------------------------------------------ capability reporting on a follower (#7549)

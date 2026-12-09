@@ -2,11 +2,14 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
-import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -15,13 +18,21 @@ import org.junit.jupiter.api.TestInfo;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests for CREATE clause in OpenCypher queries.
+ * Tests for CREATE clause in OpenCypher queries, including a CREATE of an edge to a vertex created in the same transaction
+ * under concurrent retries.
  */
 class OpenCypherCreateTest {
+  private static final String CREATE_NODE         = "CREATE (n:A $p) RETURN n";
+  private static final String CREATE_RELATIONSHIP = "CREATE (a:A)-[r:R $p]->(b:B) RETURN r";
+
   private Database database;
   private String databasePath;
 
@@ -315,5 +326,257 @@ class OpenCypherCreateTest {
       count++;
     }
     assertThat(count).isEqualTo(2);
+  }
+
+  // CREATE with a properties parameter bound to a value that is not a map (null, an integer, a list) created the element
+  // with no properties and reported success. Neo4j refuses the statement, so a client that binds the wrong value by mistake
+  // learns about it instead of committing a blank record.
+  // Regression: #13288
+  @Test
+  void nodeWithIntegerParameterIsRefused() {
+    assertRefused(CREATE_NODE, params(5), "expected Map but was INTEGER");
+  }
+
+  // Regression: #13288
+  @Test
+  void nodeWithNullParameterIsRefused() {
+    assertRefused(CREATE_NODE, params(null), "instead got NO_VALUE");
+  }
+
+  // Regression: #13288
+  @Test
+  void nodeWithListParameterIsRefused() {
+    assertRefused(CREATE_NODE, params(List.of(1)), "expected Map but was LIST<ANY>");
+  }
+
+  // Regression: #13288
+  @Test
+  void relationshipWithIntegerParameterIsRefused() {
+    assertRefused(CREATE_RELATIONSHIP, params(5), "expected Map but was INTEGER");
+  }
+
+  // Regression: #13288
+  @Test
+  void relationshipWithNullParameterIsRefused() {
+    assertRefused(CREATE_RELATIONSHIP, params(null), "instead got NO_VALUE");
+  }
+
+  // Regression: #13288
+  @Test
+  void relationshipWithListParameterIsRefused() {
+    assertRefused(CREATE_RELATIONSHIP, params(List.of(1)), "expected Map but was LIST<ANY>");
+  }
+
+  // Regression: #13288
+  @Test
+  void mapParameterStillSetsTheProperties() {
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", CREATE_NODE, params(Map.of("name", "x", "k", 1)))) {
+        final Vertex v = rs.next().<Vertex>getProperty("n");
+        assertThat(v.getString("name")).isEqualTo("x");
+        assertThat(v.getInteger("k")).isEqualTo(1);
+      }
+      try (final ResultSet rs = database.command("opencypher", CREATE_RELATIONSHIP, params(Map.of("w", 2)))) {
+        final Result r = rs.next();
+        assertThat(r.<Edge>getProperty("r").getInteger("w")).isEqualTo(2);
+      }
+    });
+    assertThat(count("A")).isEqualTo(2);
+    assertThat(count("R")).isEqualTo(1);
+  }
+
+  // Regression: #13288
+  @Test
+  void emptyMapParameterStillCreatesTheElement() {
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", CREATE_NODE, params(Map.of()))) {
+        assertThat(rs.next().<Vertex>getProperty("n").getPropertyNames()).isEmpty();
+      }
+      try (final ResultSet rs = database.command("opencypher", CREATE_RELATIONSHIP, params(Map.of()))) {
+        assertThat(rs.hasNext()).isTrue();
+        rs.next();
+      }
+    });
+    assertThat(count("A")).isEqualTo(2);
+    assertThat(count("R")).isEqualTo(1);
+  }
+
+  private void assertRefused(final String query, final Map<String, Object> params, final String expectedMessagePart) {
+    assertThatThrownBy(() -> database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", query, params)) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    })).isInstanceOf(CommandExecutionException.class).hasMessageContaining("'p'").hasMessageContaining(expectedMessagePart);
+
+    assertThat(count("A")).isZero();
+    assertThat(count("B")).isZero();
+    assertThat(count("R")).isZero();
+  }
+
+  private long count(final String type) {
+    if (!database.getSchema().existsType(type))
+      return 0;
+    return database.countType(type, true);
+  }
+
+  private static Map<String, Object> params(final Object value) {
+    final Map<String, Object> params = new HashMap<>();
+    params.put("p", value);
+    return params;
+  }
+
+  /*
+   * Reproduction attempt for issue #661 / email #660:
+   * "java.lang.IllegalArgumentException: Target vertex is not persistent. Call save() on vertex first"
+   * thrown at GraphEngine.newEdge <- CreateStep.createEdge while executing the client's TRANSFER query:
+   *
+   * <pre>
+   *   MATCH (src:Account {accountNumber: $debitAcct})
+   *   MATCH (dst:Account {accountNumber: $creditAcct})
+   *   WHERE NOT EXISTS { MATCH (src)-[t:TRANSFER {transactionId: $tranId}]->(dst) }
+   *   CREATE (src)-[:TRANSFER {...}]->(dst)
+   * </pre>
+   *
+   * Faithful to the reported environment: single node, 32 buckets on Account and TRANSFER, txRetries=3,
+   * concurrent ingestion, each command wrapped in the client's own explicit transaction, and a
+   * (possibly non-race-proof) get-or-create of Account by accountNumber running under contention.
+   */
+  private static final String TRANSFER_QUERY = """
+      MATCH (src:Account {accountNumber: $debitAcct})
+      MATCH (dst:Account {accountNumber: $creditAcct})
+      WHERE NOT EXISTS {
+          MATCH (src)-[t:TRANSFER {transactionId: $tranId}]->(dst)
+      }
+      CREATE (src)-[:TRANSFER {
+          transactionId : $tranId,
+          amountPaid    : $amount,
+          isLaundering  : false
+      }]->(dst)
+      """;
+
+  // Regression: #661
+  /**
+   * Models the client pipeline under concurrency: each worker, inside its own explicit transaction,
+   * ensures both accounts exist (non-atomic get-or-create, like getOrGenAccount) and then runs the
+   * exact TRANSFER command.
+   * <p>
+   * Key to reproducing "Target vertex is not persistent": the dst account is created FRESH inside the
+   * same outer transaction as the TRANSFER (so it is an unsaved-on-rollback MutableVertex), while the
+   * src is a shared hot hub account whose OUT edge-list collides under concurrency, raising a
+   * ConcurrentModificationException. CreateStep runs the CREATE in a nested {@code transaction(block, true)}
+   * that RETRIES on ConcurrentModificationException; because it joined the caller's transaction, that
+   * retry rolls back the WHOLE outer transaction - resetting the freshly-created dst's RID to null - and
+   * then re-runs the CREATE with the now-stale dst binding.
+   */
+  @Test
+  void concurrentTransfersDoNotThrowTargetNotPersistent() throws Exception {
+    createTransferSchema();
+    final int threads = 8;
+    final int iterations = 80;
+    final int hubCount = 2; // few shared src hubs => heavy edge-list contention on src OUT head
+
+    // Pre-create and COMMIT the hub (src) accounts so they are persistent immutable vertices.
+    database.transaction(() -> {
+      for (int h = 0; h < hubCount; h++)
+        database.command("cypher", "CREATE (a:Account {accountNumber: $n})", Map.of("n", "HUB-" + h));
+    });
+
+    final AtomicLong success = new AtomicLong();
+    final AtomicLong retriesExhausted = new AtomicLong();
+    final ConcurrentLinkedQueue<Throwable> notPersistent = new ConcurrentLinkedQueue<>();
+    final ConcurrentLinkedQueue<Throwable> otherErrors = new ConcurrentLinkedQueue<>();
+
+    final CountDownLatch start = new CountDownLatch(1);
+    final CountDownLatch done = new CountDownLatch(threads);
+
+    for (int t = 0; t < threads; t++) {
+      final int threadId = t;
+      new Thread(() -> {
+        try {
+          start.await();
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+        for (int i = 0; i < iterations; i++) {
+          final String debit = "HUB-" + (i % hubCount);           // shared hot src => edge-list collisions
+          final String credit = "DST-" + threadId + "-" + i;      // brand-new dst, unique per transfer
+          final String tranId = "TX-" + threadId + "-" + i;
+          try {
+            database.transaction(() -> {
+              ensureAccount(debit);
+              ensureAccount(credit); // creates dst FRESH inside this same outer transaction
+              database.command("cypher", TRANSFER_QUERY,
+                  Map.of("debitAcct", debit, "creditAcct", credit, "tranId", tranId, "amount", 100.0));
+            });
+            success.incrementAndGet();
+          } catch (final Throwable e) {
+            if (messageChainContains(e, "Target vertex is not persistent"))
+              notPersistent.add(e);
+            else if (messageChainContains(e, "concurrent") || e.getClass().getSimpleName().contains("NeedRetry")
+                || e.getClass().getSimpleName().contains("ConcurrentModification"))
+              retriesExhausted.incrementAndGet();
+            else
+              otherErrors.add(e);
+          }
+        }
+        done.countDown();
+      }, "worker-" + t).start();
+    }
+
+    start.countDown();
+    done.await();
+
+    // The engine must never hand an unsaved vertex to edge creation. Transient MVCC conflicts
+    // (retriesExhausted / otherErrors) are an acceptable concurrency outcome the caller replays;
+    // "Target vertex is not persistent" is data corruption and must never occur (issue #661).
+    assertThat(notPersistent)
+        .as("Target vertex is not persistent must never be thrown; "
+            + "success=%d retriesExhausted(CME)=%d otherErrors=%d rootCause=%s",
+            success.get(), retriesExhausted.get(), otherErrors.size(), rootCauseMessage(notPersistent.peek()))
+        .isEmpty();
+    // Sanity: at least some transfers must have committed, otherwise the scenario exercised nothing.
+    assertThat(success.get()).isPositive();
+  }
+
+  private static String rootCauseMessage(Throwable e) {
+    if (e == null)
+      return "n/a";
+    Throwable root = e;
+    while (root.getCause() != null)
+      root = root.getCause();
+    return root.toString();
+  }
+
+  private void createTransferSchema() {
+    database.transaction(() -> {
+      final Schema schema = database.getSchema();
+      // 32 buckets each, as confirmed by the client (issue #665/#667). No UNIQUE index on accountNumber -
+      // the client has not confirmed one, matching Luca's "duplicate account" hypothesis (issue #674).
+      final VertexType account = schema.createVertexType("Account", 32);
+      account.createProperty("accountNumber", String.class);
+      final EdgeType transfer = schema.createEdgeType("TRANSFER", 32);
+      transfer.createProperty("transactionId", String.class);
+    });
+  }
+
+  /** Non-atomic get-or-create of an Account by accountNumber, mirroring a non-race-proof getOrGenAccount. */
+  private void ensureAccount(final String accountNumber) {
+    try (final var rs = database.query("cypher", "MATCH (a:Account {accountNumber: $n}) RETURN a",
+        Map.of("n", accountNumber))) {
+      if (rs.hasNext())
+        return;
+    }
+    database.command("cypher", "CREATE (a:Account {accountNumber: $n})", Map.of("n", accountNumber));
+  }
+
+  private static boolean messageChainContains(Throwable e, final String needle) {
+    for (Throwable c = e; c != null; c = c.getCause()) {
+      final String m = c.getMessage();
+      if (m != null && m.contains(needle))
+        return true;
+    }
+    return false;
   }
 }

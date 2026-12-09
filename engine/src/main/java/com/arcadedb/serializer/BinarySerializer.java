@@ -76,12 +76,14 @@ import org.locationtech.spatial4j.shape.Shape;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -914,7 +916,7 @@ public class BinarySerializer {
       break;
     }
     case BinaryTypes.TYPE_DURATION: {
-      final CypherDuration duration = (CypherDuration) value;
+      final CypherDuration duration = toCypherDuration(database, value);
       content.putNumber(duration.getMonths());
       content.putNumber(duration.getDays());
       content.putNumber(duration.getSeconds());
@@ -1007,6 +1009,7 @@ public class BinarySerializer {
       final byte[] valueTypes = new byte[mapSize];
       int validCount = 0;
       boolean nonStringTextKey = false;
+      boolean nonCypherDurationKey = false;
       for (final Map.Entry<Object, Object> entry : map.entrySet()) {
         try {
           Object entryKey = entry.getKey();
@@ -1042,7 +1045,8 @@ public class BinarySerializer {
               }
             } else
               nonStringTextKey = true;
-          }
+          } else if (entryKeyType == BinaryTypes.TYPE_DURATION && !(entryKey instanceof CypherDuration))
+            nonCypherDurationKey = true;
 
           keys[validCount] = entryKey;
           values[validCount] = entryValue;
@@ -1058,6 +1062,8 @@ public class BinarySerializer {
       }
       if (nonStringTextKey)
         checkTextKeysDoNotCollide(map);
+      if (nonCypherDurationKey)
+        checkDurationKeysDoNotCollide(database, map);
       content.putUnsignedNumber(validCount);
       for (int i = 0; i < validCount; ++i) {
         content.putByte(keyTypes[i]);
@@ -1195,6 +1201,26 @@ public class BinarySerializer {
       if ((key instanceof String || key instanceof Character || key instanceof Enum<?>) && !texts.add(key.toString()))
         throw new SerializationException("Cannot serialize a map with two keys of the same text '" + key
             + "': a Character or an enum key is stored as its text, as a String key is");
+  }
+
+  /**
+   * A java.time.Duration or Period key is stored as the CypherDuration it converts to (issue #13935), so it can be the same key
+   * as another one of the map ({@code Duration.ZERO} and {@code Period.ZERO}, {@code Period.ofYears(1)} and
+   * {@code Period.ofMonths(12)}): the map is refused, as for two keys of the same text, instead of coming back with one value.
+   * Only a map that has a key of that kind pays this pass.
+   */
+  private static void checkDurationKeysDoNotCollide(final Database database, final Map<Object, Object> map) {
+    final Set<CypherDuration> durations = new HashSet<>();
+    for (final Object key : map.keySet())
+      if ((key instanceof CypherDuration || key instanceof Duration || key instanceof Period) && !durations.add(
+          toCypherDuration(database, key)))
+        throw new SerializationException("Cannot serialize a map with two keys of the same duration '" + key
+            + "': a java.time.Duration or Period key is stored as a duration");
+  }
+
+  /** A java.time.Duration or Period is stored as the CypherDuration a declared DURATION property converts it to (issue #13935). */
+  private static CypherDuration toCypherDuration(final Database database, final Object value) {
+    return value instanceof CypherDuration duration ? duration : (CypherDuration) Type.convert(database, value, CypherDuration.class);
   }
 
   /**
