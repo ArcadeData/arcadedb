@@ -147,23 +147,24 @@ public class FunctionCall extends SimpleNode {
     if (function != null) {
       final Object[] functionParams = paramValues.toArray();
       function.checkArity(functionParams);
-      // AN AGGREGATE REACHED HERE IS OUTSIDE ANY AGGREGATION (INSERT/UPDATE SET...): THE FUNCTION IS A FRESH INSTANCE, CONFIGURED AS
-      // getAggregationContext() CONFIGURES IT AND FED THIS ONE INPUT, SO IT ANSWERS WHAT SELECT WITHOUT FROM DOES. ITS PER-ROW STEP
-      // ONLY ACCUMULATES FOR median(), percentile()..., WHICH STORED NULL
-      final boolean aggregate = isAggregateCall();
-      if (aggregate)
-        function.config(params.toArray());
-      final Object result;
+      if (isAggregateCall()) {
+        // AN AGGREGATE REACHED HERE IS OUTSIDE ANY AGGREGATION (INSERT/UPDATE SET, LET, WHERE...): ITS PER-ROW STEP ONLY ACCUMULATES
+        // FOR median(), percentile(), variance()..., WHICH STORED NULL (ISSUE #15024). getFunction() HANDS OUT A FRESH INSTANCE, SO
+        // IT IS FED THIS ONE INPUT THROUGH THE SAME AGGREGATION CONTEXT SELECT WITHOUT FROM USES, AND ANSWERS WHAT THAT ANSWERS
+        final FunctionAggregationContext aggregation = new FunctionAggregationContext(function.config(params.toArray()), params, false);
+        aggregation.applyEvaluated(targetObjects instanceof Result result ? result : null, functionParams, context);
+        return aggregation.getFinalValue();
+      }
+
       if (record instanceof Identifiable identifiable) {
-        result = function.execute(targetObjects, identifiable, null, functionParams, context);
-      } else if (record instanceof Result r) {
-        result = function.execute(targetObjects, r.getElement().orElse(null), null, functionParams, context);
+        return function.execute(targetObjects, identifiable, null, functionParams, context);
+      } else if (record instanceof Result result) {
+        return function.execute(targetObjects, result.getElement().orElse(null), null, functionParams, context);
       } else if (record == null) {
-        result = function.execute(targetObjects, null, null, functionParams, context);
+        return function.execute(targetObjects, null, null, functionParams, context);
       } else {
         throw new CommandExecutionException("Invalid value for $current: " + record);
       }
-      return aggregate ? function.getResult() : result;
     } else {
       throw new UnknownFunctionException(name, "Function not found: " + name);
     }

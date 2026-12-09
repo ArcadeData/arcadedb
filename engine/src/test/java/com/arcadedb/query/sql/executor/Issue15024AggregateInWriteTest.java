@@ -42,6 +42,7 @@ class Issue15024AggregateInWriteTest extends TestHelper {
   void anAggregateInAWriteStoresTheValueSelectWithoutFromAnswers() {
     assertThat(insert("median([1, 2, 3])")).isEqualTo(2.0);
     assertThat(insert("percentile([1, 2, 3], 0.5)")).isEqualTo(2.0);
+    // the SAMPLE variance and standard deviation of 1, 2, 3: sum((x - 2)^2) / (n - 1) = 2 / 2
     assertThat(insert("variance([1, 2, 3])")).isEqualTo(1.0);
     assertThat(insert("stddev([1, 2, 3])")).isEqualTo(1.0);
     assertThat(insert("concat('a')")).isEqualTo("a");
@@ -64,6 +65,20 @@ class Issue15024AggregateInWriteTest extends TestHelper {
     });
     try (final ResultSet rs = database.query("sql", "SELECT w FROM D WHERE id = 1")) {
       assertThat(rs.next().<Object>getProperty("w")).isEqualTo(5.0);
+    }
+  }
+
+  @Test
+  void anAggregateOutsideAnAggregationInAReadAnswersItsValue() {
+    database.transaction(() -> database.command("sql", "INSERT INTO D SET id = 1").close());
+
+    // the same evaluation path, reached by a per-row LET and by a condition, answered null as well
+    try (final ResultSet rs = database.query("sql", "SELECT $m AS m FROM D LET $m = median([1, 2, 3])")) {
+      assertThat(rs.next().<Object>getProperty("m")).isEqualTo(2.0);
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT id FROM D WHERE percentile([1, 2, 3], 0.5) = 2")) {
+      assertThat(rs.hasNext()).isTrue();
+      assertThat(rs.next().<Integer>getProperty("id")).isEqualTo(1);
     }
   }
 
