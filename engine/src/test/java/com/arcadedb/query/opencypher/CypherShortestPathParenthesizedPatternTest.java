@@ -22,6 +22,8 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -40,12 +42,13 @@ class CypherShortestPathParenthesizedPatternTest extends TestHelper {
     database.transaction(() -> database.command("opencypher", "CREATE (:P {n: 1})-[:K]->(:P {n: 2})").close());
   }
 
-  @Test
-  void aParenthesizedPathInTheExpressionIsRefusedWithAMessage() {
-    for (final String fn : new String[] { "shortestPath", "allShortestPaths" })
-      assertThatThrownBy(() -> database.query("opencypher", "MATCH (a:P {n: 1}), (b:P {n: 2}) RETURN " + fn + "(((a)-[:K*]-(b))) AS p").close())
-          .as(fn).isInstanceOf(CommandParsingException.class).hasMessageContaining("single relationship");
-    assertThatThrownBy(() -> database.query("opencypher", "RETURN allShortestPaths(((  )))").close()).isInstanceOf(CommandParsingException.class)
+  @ParameterizedTest
+  @ValueSource(strings = { "MATCH (a:P {n: 1}), (b:P {n: 2}) RETURN shortestPath(((a)-[:K*]-(b))) AS p",
+      "MATCH (a:P {n: 1}), (b:P {n: 2}) RETURN allShortestPaths(((a)-[:K*]-(b))) AS p",
+      // No node pattern anywhere, not even inside the parentheses
+      "RETURN allShortestPaths(((  )))" })
+  void aParenthesizedPathInTheExpressionIsRefusedWithAMessage(final String statement) {
+    assertThatThrownBy(() -> database.query("opencypher", statement).close()).isInstanceOf(CommandParsingException.class)
         .hasMessageContaining("single relationship");
   }
 
