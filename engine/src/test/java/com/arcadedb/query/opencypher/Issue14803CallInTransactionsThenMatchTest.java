@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -77,6 +78,119 @@ class Issue14803CallInTransactionsThenMatchTest extends TestHelper {
 
     // Each of the two rows matched the two X the batch created, so four were created after the MATCH
     assertThat(run("MATCH (x:X) RETURN count(x) AS c").getFirst().<Number>getProperty("c").longValue()).isEqualTo(6L);
+  }
+
+  /**
+   * What the clauses after the MATCH wrote for the rows of an earlier batch is not what a batch committed: a MATCH that fed on it
+   * at every batch boundary grew with what it had made itself, which is the growth of issue #6602 again. The MATCH is read ahead
+   * of the subquery after it by a hundred rows or so, hence the 60 nodes: with fewer rows, nothing is written before the last
+   * scan.
+   */
+  @Test
+  void aMatchAfterEachBatchDoesNotSeeTheWritesMadeAfterItForEarlierBatches() {
+    run("UNWIND range(1, 60) AS n CREATE (:X {id: 0})");
+
+    // Row i matches the 60 nodes and the i the batches have created: 61 + 62 + 63 + 64 nodes are created after the MATCH
+    assertThat(count("""
+        UNWIND range(1, 4) AS i CALL (i) { CREATE (:X {id: i}) } IN TRANSACTIONS OF 1 ROW
+        MATCH (x:X) CALL (x) { CREATE (:X {id: 100}) } RETURN count(*) AS c""")).isEqualTo(250L);
+
+    assertThat(count("MATCH (x:X) WHERE x.id < 100 RETURN count(x) AS c")).isEqualTo(64L);
+    assertThat(count("MATCH (x:X) WHERE x.id = 100 RETURN count(x) AS c")).isEqualTo(250L);
+  }
+
+  /** The rows of one batch see the same records, and the rows of the next batch what that batch added. */
+  @Test
+  void theRowsOfEachBatchSeeWhatTheBatchesBeforeThemCommitted() {
+    final List<Result> rows = run(
+        "UNWIND range(1, 6) AS i CALL (i) { CREATE (:X {id: i}) } IN TRANSACTIONS OF 2 ROWS MATCH (x:X) RETURN i, count(x) AS c");
+
+    assertThat(rows).hasSize(6);
+    for (final Result row : rows) {
+      final long i = row.<Number>getProperty("i").longValue();
+      assertThat(row.<Number>getProperty("c").longValue()).as("row %s", i).isEqualTo(i + i % 2);
+    }
+  }
+
+  /** A record a batch deleted is not matched by the rows of that batch: before, the copy scanned for the first row was. */
+  @Test
+  void aMatchAfterEachBatchDoesNotSeeTheRecordsTheBatchDeleted() {
+    run("CREATE (:X {id: 1}), (:X {id: 2}), (:X {id: 3})");
+
+    final List<Result> rows = run(
+        "UNWIND [1, 2] AS i CALL (i) { MATCH (d:X {id: i}) DELETE d } IN TRANSACTIONS OF 1 ROW MATCH (x:X) RETURN i, count(x) AS c");
+
+    assertThat(rows).hasSize(2);
+    for (final Result row : rows)
+      assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(3L - row.<Number>getProperty("i").longValue());
+  }
+
+  /** Only the nodes the pattern can match are added: not the nodes of another label, and never a relationship. */
+  @Test
+  void aMatchAfterEachBatchSeesOnlyTheNodesOfItsPattern() {
+    List<Result> rows = run(
+        "UNWIND [1, 2, 3] AS i CALL (i) { CREATE (:A {id: i})-[:R]->(:B {id: i}) } IN TRANSACTIONS OF 1 ROW MATCH (a:A) RETURN i, count(a) AS c");
+    assertThat(rows).hasSize(3);
+    for (final Result row : rows)
+      assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(row.<Number>getProperty("i").longValue());
+
+    // Three A and three B are there already
+    rows = run(
+        "UNWIND [1, 2, 3] AS i CALL (i) { CREATE (:A {id: i})-[:R]->(:B {id: i}) } IN TRANSACTIONS OF 1 ROW MATCH (n) RETURN i, count(n) AS c");
+    assertThat(rows).hasSize(3);
+    for (final Result row : rows)
+      assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(6L + 2L * row.<Number>getProperty("i").longValue());
+  }
+
+  /**
+   * A MATCH before the CALL is not after its batches: the nodes they create are writes made after the MATCH, which it must not
+   * grow from (issue #6602). The MATCH is read ahead of the batches by a hundred rows or so, hence the 60 nodes.
+   */
+  @Test
+  void aMatchBeforeTheCallDoesNotSeeWhatItsBatchesCreate() {
+    run("UNWIND range(1, 60) AS n CREATE (:X {id: n})");
+
+    assertThat(count(
+        "UNWIND range(1, 3) AS i MATCH (x:X) CALL (i) { CREATE (:X {id: 0}) } IN TRANSACTIONS OF 1 ROW RETURN count(*) AS c"))
+        .isEqualTo(180L);
+    assertThat(count("MATCH (x:X) RETURN count(x) AS c")).isEqualTo(240L);
+  }
+
+  /** The same statement inside a subquery: the MATCH and the CALL before it are steps of the body's own plan. */
+  @Test
+  void aMatchAfterEachBatchSeesItInsideASubqueryToo() {
+    final List<Result> rows = run("""
+        CALL {
+          UNWIND [1, 2, 3] AS i CALL (i) { CREATE (:X {id: i}) } IN TRANSACTIONS OF 1 ROW MATCH (x:X) RETURN i, count(x) AS c
+        }
+        RETURN i, c""");
+
+    assertThat(rows).hasSize(3);
+    for (final Result row : rows)
+      assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(row.<Number>getProperty("i").longValue());
+  }
+
+  /**
+   * What the batches committed is not kept in a variable of the statement: a variable that is not set is looked up in the global
+   * variables of the database, which any client may write, and a value there under the name the count had broke every such MATCH.
+   */
+  @Test
+  void aGlobalVariableOfTheDatabaseDoesNotReachTheMatch() {
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    internal.setGlobalVariable("cypherInTransactionsBatchCommits", "not a number");
+    try {
+      run("CREATE (:P {v: 0}), (:P {v: 0})");
+      assertThat(count("UNWIND [1, 2, 3] AS i MATCH (p:P) RETURN count(*) AS c")).isEqualTo(6L);
+      assertThat(count(
+          "UNWIND [1, 2, 3] AS i CALL (i) { CREATE (:X {id: i}) } IN TRANSACTIONS OF 1 ROW MATCH (x:X) RETURN count(*) AS c"))
+          .isEqualTo(6L);
+    } finally {
+      internal.setGlobalVariable("cypherInTransactionsBatchCommits", null);
+    }
+  }
+
+  private long count(final String cypher) {
+    return run(cypher).getFirst().<Number>getProperty("c").longValue();
   }
 
   private List<Result> run(final String cypher) {

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -56,6 +57,7 @@ import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExecutionStepInternal;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -161,9 +163,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
   // live cursor per row is exactly the mechanism issue #6602 exploits, and the RID list is far lighter than
   // the vertices it names.
   private       List<Identifiable>  cachedFullScanCandidates;
-  // The batches a CALL { } IN TRANSACTIONS before this step had committed when the scan above was opened: a batch that commits
-  // after it makes the snapshot stale, and the rows of that batch must see what it committed (issue #14803)
-  private       long                cachedAtBatchCommits;
+  // What the batches of the CALL { } IN TRANSACTIONS steps before this one committed since the snapshot above was taken or last
+  // brought up to date: the rows of a batch reach this step once the batch committed, and must see what it committed (issue
+  // #14803). Null when no such step comes before this one, which is every statement without IN TRANSACTIONS
+  private       SubqueryStep.CommittedBatches committedBatchesBefore;
   // The type whose polymorphic index set is held below, compared by identity so a re-resolved type (a
   // schema change mid-query) resolves afresh rather than answering from the old one's indexes.
   private       DocumentType        indexesResolvedForType;
@@ -175,8 +178,6 @@ public class MatchNodeStep extends AbstractExecutionStep {
   private       List<TypeIndex>     polymorphicIndexes;
   /** Context variable the plan sets to TRUE for a read-only statement; the scan hash below is only ever built for one. */
   public static final String READ_ONLY_STATEMENT_KEY = "cypherReadOnlyStatement";
-  /** Context variable counting the batches a {@code CALL { } IN TRANSACTIONS} of the statement committed (issue #14803). */
-  public static final String BATCH_COMMITS_KEY       = "cypherInTransactionsBatchCommits";
   /**
    * Upper bound on the records a transient scan hash may hold, so it cannot outweigh the scans it replaces. Each
    * concurrent query, and each unindexed chained MATCH step in it, holds its own hash (tens of MB at the cap).
@@ -520,13 +521,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * OPTIMIZATION: Uses ID filter when available to return single vertex.
    */
   private Iterator<Identifiable> getVertexIterator(final Result currentInputResult, final Map<String, Object> rowProperties) {
-    final long batchCommits = ((Number) context.getVariable(BATCH_COMMITS_KEY, 0L)).longValue();
     if (cachedFullScanCandidates != null) {
-      if (cachedAtBatchCommits == batchCommits)
-        return cachedFullScanCandidates.iterator();
-      // A batch of a CALL { } IN TRANSACTIONS before this step committed since the snapshot: the rows it passes on see what
-      // it committed, so the scan is opened again, and its records read afresh (issue #14803)
-      cachedFullScanCandidates = null;
+      if (committedBatchesBefore != null && committedBatchesBefore.moved())
+        bringSnapshotUpToCommittedBatches();
+      return cachedFullScanCandidates.iterator();
     }
 
     final Iterator<Identifiable> computed = computeVertexIterator(currentInputResult, rowProperties);
@@ -541,9 +539,77 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // MATCH (a:Anchor {id:$x}), (n) RETURN a, n LIMIT 5) - this scan is opened once, caching would buy
     // it nothing, and eagerly draining it would turn an O(LIMIT) scan into an O(N) one.
     if (prev != null && isRowIndependentFullScan())
-      return recordingIterator(computed, batchCommits);
+      return recordingIterator(computed);
 
     return computed;
+  }
+
+  /**
+   * Brings the snapshot up to what the batches of a {@code CALL { } IN TRANSACTIONS} before this step committed since it was
+   * taken (issue #14803): the rows of a batch reach this step after the batch committed, and replaying the snapshot as it was
+   * answered them with the records of the first batch only, in the state they were scanned in.
+   * <p>
+   * The records it holds are read again, so they carry what the batches wrote and one a batch deleted is gone, and the vertices
+   * the batches created that the pattern's labels can match are added. The type is deliberately not scanned again: a scan also
+   * meets what the clauses after this MATCH wrote for the rows of the batches before, and the MATCH would grow from its own
+   * writes at every batch boundary, which is what the snapshot is there to prevent (issue #6602). It also costs one read per
+   * record the snapshot holds and per vertex created, once per batch, whatever the size of the type.
+   * <p>
+   * A candidate held as a RID (an index answered it) is read per row anyway, and stays a RID.
+   */
+  private void bringSnapshotUpToCommittedBatches() {
+    final Database database = context.getDatabase();
+    final List<Identifiable> snapshot = cachedFullScanCandidates;
+    int kept = 0;
+    for (int i = 0; i < snapshot.size(); i++) {
+      Identifiable candidate = snapshot.get(i);
+      if (!(candidate instanceof RID))
+        try {
+          candidate = database.lookupByRID(candidate.getIdentity(), true);
+        } catch (final RecordNotFoundException e) {
+          continue;
+        }
+      snapshot.set(kept++, candidate);
+    }
+    if (kept < snapshot.size())
+      snapshot.subList(kept, snapshot.size()).clear();
+
+    final List<RID> created = committedBatchesBefore.createdVertices();
+    if (!created.isEmpty()) {
+      // A scan of the types only meets their records: a vertex of a type the labels do not select is not a candidate, and
+      // is not loaded. The labels are static here, a pattern with dynamic ones is never kept
+      final Schema schema = database.getSchema();
+      final List<String> labels = pattern.getLabels();
+      final boolean disjunction = pattern.isLabelDisjunction();
+      for (int i = 0; i < created.size(); i++) {
+        final RID rid = created.get(i);
+        if (!Labels.matches(schema.getTypeByBucketId(rid.getBucketId()), labels, disjunction))
+          continue;
+        try {
+          snapshot.add(database.lookupByRID(rid, true));
+        } catch (final RecordNotFoundException e) {
+          // Deleted by a later batch
+        }
+      }
+    }
+    committedBatchesBefore.seen();
+  }
+
+  /**
+   * Asks every {@code CALL { } IN TRANSACTIONS} before this step to report the batches it commits from now on: called when the
+   * snapshot is taken, which has seen everything committed until then. A CALL after this step is not asked: what its batches
+   * write is written after this MATCH.
+   */
+  private void watchCommittedBatchesBefore() {
+    ExecutionStepInternal step = prev;
+    while (step != null) {
+      if (step instanceof SubqueryStep subquery && subquery.isInTransactions()) {
+        if (committedBatchesBefore == null)
+          committedBatchesBefore = new SubqueryStep.CommittedBatches();
+        subquery.watchCommittedBatches(committedBatchesBefore);
+      }
+      step = step instanceof AbstractExecutionStep chained ? chained.getPrev() : null;
+    }
   }
 
   /**
@@ -556,7 +622,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * outer row ever produced), no full scan ever happens and no cache is ever populated - exactly the
    * pre-fix cost profile for that case.
    */
-  private Iterator<Identifiable> recordingIterator(final Iterator<Identifiable> source, final long batchCommits) {
+  private Iterator<Identifiable> recordingIterator(final Iterator<Identifiable> source) {
     final List<Identifiable> recorded = new ArrayList<>();
     return new Iterator<>() {
       @Override
@@ -564,7 +630,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         final boolean hasNext = source.hasNext();
         if (!hasNext && cachedFullScanCandidates == null) {
           cachedFullScanCandidates = recorded;
-          cachedAtBatchCommits = batchCommits;
+          watchCommittedBatchesBefore();
         }
         return hasNext;
       }
