@@ -6115,12 +6115,17 @@ public class SelectExecutionPlanner {
 
     final Collection<DocumentType> subTypes = typez.getSubTypes();
 
+    // the middle types a sub type recorded are not read from their sub types alone when a sibling gives the index up
+    final int recordedBefore = typesWithoutOwnRecords == null ? 0 : typesWithoutOwnRecords.size();
     final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
     for (final DocumentType subType : subTypes) {
       final List<ExecutionStepInternal> subSteps = handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info,
           context);
-      if (subSteps == null || subSteps.isEmpty())
+      if (subSteps == null || subSteps.isEmpty()) {
+        if (typesWithoutOwnRecords != null)
+          typesWithoutOwnRecords.subList(recordedBefore, typesWithoutOwnRecords.size()).clear();
         return false;
+      }
 
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
           fetchLimit() != null ? fetchLimit().getValue(context) : 0);
@@ -6142,7 +6147,9 @@ public class SelectExecutionPlanner {
   private void noOwnRecords(final DocumentType type) {
     if (typesWithoutOwnRecords == null)
       typesWithoutOwnRecords = new ArrayList<>(2);
-    typesWithoutOwnRecords.add(type.getName());
+    final String name = type.getName();
+    if (!typesWithoutOwnRecords.contains(name))
+      typesWithoutOwnRecords.add(name);
   }
 
   /**
