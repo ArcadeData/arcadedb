@@ -254,10 +254,8 @@ public final class CypherFunctionHelper {
     if (value == null)
       return ValueType.NULL;
     final List<?> list = listOrNull(value);
-    if (list == null) {
-      final String name = cypherTypeName(value);
-      return new ValueType(typeOrder(name), name, false, null, null);
-    }
+    if (list == null)
+      return ValueType.simple(cypherTypeName(value));
     if (list.isEmpty())
       return ValueType.list(ValueType.NOTHING, false);
     final Set<ValueType> members = new LinkedHashSet<>();
@@ -339,6 +337,16 @@ public final class CypherFunctionHelper {
     private static final int       UNION_ORDER = TYPE_ORDER.size() + 3;
     private static final ValueType NOTHING     = new ValueType(0, "NOTHING", false, null, null);
     private static final ValueType NULL        = new ValueType(1, "NULL", true, null, null);
+
+    /** One instance per type the order names, so that the elements of a long list do not allocate one type each. */
+    private static final Map<String, ValueType> SIMPLE_TYPES = TYPE_ORDER.stream()
+        .collect(Collectors.toUnmodifiableMap(name -> name, name -> new ValueType(typeOrder(name), name, false, null, null)));
+
+    /** The NOT NULL type of a value that is not a list, by its Cypher name. */
+    private static ValueType simple(final String name) {
+      final ValueType type = SIMPLE_TYPES.get(name);
+      return type != null ? type : new ValueType(typeOrder(name), name, false, null, null);
+    }
 
     private static ValueType list(final ValueType inner, final boolean nullable) {
       return new ValueType(LIST_ORDER, null, nullable, inner, null);
@@ -445,6 +453,10 @@ public final class CypherFunctionHelper {
     /**
      * The order Neo4j sorts types in: by type, NOT NULL before nullable; a list by its element type, so a list of one
      * type comes before a list of a union; a union by its members, the one with fewer first.
+     * <p>
+     * It answers 0 only for equal types, at every depth: two types Neo4j does not name share one place in the order and
+     * are told apart by their names, inside a list or a union as well. A tie left between two different types would make
+     * the union depend on the order of the elements, and would break the contract of the sort.
      */
     private static int compare(final ValueType x, final ValueType y) {
       if (x.isList() && y.isList())
@@ -454,48 +466,26 @@ public final class CypherFunctionHelper {
       if (x.order != y.order)
         return Integer.compare(x.order, y.order);
       final int comparison = Boolean.compare(x.nullable, y.nullable);
-      // two types Neo4j does not name share one place in the order: their names keep the union independent of the elements' order
       return comparison != 0 || x.name == null || y.name == null ? comparison : x.name.compareTo(y.name);
     }
 
+    /** Two lists, by their element types first, then NOT NULL before nullable. */
     private static int compareLists(final ValueType x, final ValueType y) {
-      int comparison;
-      if (x.inner.isList() && y.inner.isList())
-        comparison = compareLists(x.inner, y.inner);
-      else if (x.inner.isUnion() && y.inner.isUnion())
-        comparison = compareMembers(x.inner.members, y.inner.members);
-      else
-        comparison = Integer.compare(x.inner.order, y.inner.order);
-      if (comparison == 0)
-        comparison = Boolean.compare(x.inner.nullable, y.inner.nullable);
+      final int comparison = compare(x.inner, y.inner);
       return comparison != 0 ? comparison : Boolean.compare(x.nullable, y.nullable);
     }
 
-    /** Neo4j's {@code compareInnerLists}: it decides on the first pair of members that differ, and only on that pair. */
+    /**
+     * Neo4j's {@code compareInnerLists}: the union with fewer members first, then the first pair of members that differ
+     * decides.
+     */
     private static int compareMembers(final List<ValueType> x, final List<ValueType> y) {
       if (x.size() != y.size())
         return Integer.compare(x.size(), y.size());
       for (int i = 0; i < x.size(); i++) {
-        final ValueType hx = x.get(i);
-        final ValueType hy = y.get(i);
-        if (hx.equals(hy))
-          continue;
-        if (hx.order != hy.order)
-          return Integer.compare(hx.order, hy.order);
-        int comparison = 0;
-        if (hx.isList() && hy.isList()) {
-          if (hx.inner.isUnion() && hy.inner.isUnion())
-            comparison = compareMembers(hx.inner.members, hy.inner.members);
-          else if (hx.inner.isList() && hy.inner.isList())
-            comparison = compareLists(hx.inner, hy.inner);
-          else {
-            comparison = Integer.compare(hx.inner.order, hy.inner.order);
-            if (comparison == 0)
-              comparison = Boolean.compare(hx.inner.nullable, hy.inner.nullable);
-          }
-        } else if (hx.isUnion() && hy.isUnion())
-          comparison = compareMembers(hx.members, hy.members);
-        return comparison != 0 ? comparison : Boolean.compare(hx.nullable, hy.nullable);
+        final int comparison = compare(x.get(i), y.get(i));
+        if (comparison != 0)
+          return comparison;
       }
       return 0;
     }
