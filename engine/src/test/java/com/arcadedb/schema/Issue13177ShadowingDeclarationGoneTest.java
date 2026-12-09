@@ -33,13 +33,14 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Regression for issue #13177: a type's own declaration of a property shadows the same-name, same-kind declaration of a super type, so
- * its records are not held to the super type's MIN, MAX, REGEXP, MANDATORY or NOTNULL. Taking the shadowing declaration away
- * ({@code DROP PROPERTY} of it, {@code DROP TYPE} of the intermediate type that holds it, {@code ALTER TYPE ... SUPERTYPE -} of the
- * branch that holds it, {@code ALTER PROPERTY ... NAME} of it) was accepted over records that violate the declaration they then
- * start meeting, and every later write to such a record failed, including updates that do not touch the property. Each of them is
- * refused now, naming the first violating record and changing nothing, as {@code CREATE PROPERTY} and {@code ALTER PROPERTY} are over
- * stored records (#8943, #9112) and {@code ALTER TYPE ... SUPERTYPE +} is (#12030).
+ * Regression for issue #13177: a type's own declaration of a property shadows the declaration of the same name of a super type that a
+ * walk up meets only past it (#14766), so its records are not held to the super type's MIN, MAX, REGEXP, MANDATORY or NOTNULL. Taking
+ * the shadowing declaration away ({@code DROP PROPERTY} of it, {@code DROP TYPE} of the intermediate type that holds it,
+ * {@code ALTER PROPERTY ... NAME} of it) was accepted over records that violate the declaration they then start meeting, and every
+ * later write to such a record failed, including updates that do not touch the property. Each of them is refused now, naming the
+ * first violating record and changing nothing, as {@code CREATE PROPERTY} and {@code ALTER PROPERTY} are over stored records (#8943,
+ * #9112) and {@code ALTER TYPE ... SUPERTYPE +} is (#12030). {@code ALTER TYPE ... SUPERTYPE -} only removes paths up the hierarchy,
+ * so it never hands a record a declaration it was not held to.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -199,8 +200,8 @@ class Issue13177ShadowingDeclarationGoneTest extends TestHelper {
 
     assertThatThrownBy(() -> database.command("sql", "DROP TYPE M"))
         .isInstanceOf(ValidationException.class)
-        .hasMessageContaining("Cannot drop the type 'M': record " + violating[0] + " ")
-        .hasMessageContaining("of 'S'")
+        .hasMessageContaining("Cannot drop the type 'M': its sub type 'T' would be linked directly to 'S'")
+        .hasMessageContaining("record " + violating[0] + " ")
         .satisfies(e -> assertThat(((ValidationException) e).getKind()).isEqualTo(ValidationException.Kind.MIN));
 
     // nothing changed: M is still there, T is still under it, and the record can still be written
@@ -251,7 +252,8 @@ class Issue13177ShadowingDeclarationGoneTest extends TestHelper {
 
     assertThatThrownBy(() -> database.command("sql", "DROP TYPE M"))
         .isInstanceOf(ValidationException.class)
-        .hasMessageContaining("Cannot drop the type 'M': record " + violating[0] + " ");
+        .hasMessageContaining("Cannot drop the type 'M': ")
+        .hasMessageContaining("record " + violating[0] + " ");
     assertThat(database.getSchema().existsType("M")).isTrue();
 
     database.transaction(() -> database.command("sql", "UPDATE V SET p = 11"));
@@ -277,30 +279,57 @@ class Issue13177ShadowingDeclarationGoneTest extends TestHelper {
   }
 
   /**
-   * T inherits S.p through A and S, and A's declaration comes first in the lineage, so it is the one T's records are held to: the
-   * write path takes the first declaration of a name and kind along the lineage. Taking A out of T's super types leaves S.p as
-   * the one.
+   * T extends A and S, which both declare p: a record of T is a record of both, so it is held to both declarations already (#14766),
+   * and taking A out of T's super types cannot hand it one it was not held to. Removing a link only removes paths up the hierarchy,
+   * so no stored record is read for it.
    */
   @Test
-  void removeSuperTypeIsRefusedWhenItUnShadowsADeclarationOverViolatingRecords() {
+  void removeSuperTypeOfASiblingBranchNeverUnShadowsADeclaration() {
     database.command("sql", "CREATE DOCUMENT TYPE A");
     database.command("sql", "CREATE PROPERTY A.p INTEGER");
     database.command("sql", "CREATE DOCUMENT TYPE S");
     database.command("sql", "CREATE PROPERTY S.p INTEGER (MIN 10)");
     database.command("sql", "CREATE DOCUMENT TYPE T EXTENDS A, S");
-    final String[] violating = new String[1];
-    database.transaction(() -> violating[0] = insert("INSERT INTO T SET p = 5"));
 
-    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE T SUPERTYPE -A"))
-        .isInstanceOf(ValidationException.class)
-        .hasMessageContaining("Cannot remove the super type 'A' from the type 'T': record " + violating[0] + " ")
-        .hasMessageContaining("of 'S'");
-    assertThat(database.getSchema().getType("T").getSuperTypes()).extracting(DocumentType::getName).containsExactly("A", "S");
-    assertThatCode(() -> database.transaction(() -> database.command("sql", "UPDATE T SET other = 2"))).doesNotThrowAnyException();
+    // the sibling branch S already governs the records of T: the violating record never gets in
+    assertThatThrownBy(() -> database.transaction(() -> insert("INSERT INTO T SET p = 5"))).isInstanceOf(ValidationException.class);
+    database.transaction(() -> insert("INSERT INTO T SET p = 12"));
 
-    database.transaction(() -> database.command("sql", "UPDATE T SET p = 12"));
     assertThatCode(() -> database.command("sql", "ALTER TYPE T SUPERTYPE -A")).doesNotThrowAnyException();
     assertThat(database.getSchema().getType("T").getSuperTypes()).extracting(DocumentType::getName).containsExactly("S");
+    assertThatCode(() -> database.transaction(() -> database.command("sql", "UPDATE T SET other = 2"))).doesNotThrowAnyException();
+  }
+
+  /**
+   * A diamond: T extends M and N, M extends S, and only M redeclares S.p. The path through N reaches S.p first, so the records of T
+   * are already held to it, and dropping M.p hands them nothing new. A record of M itself is, and is read.
+   */
+  @Test
+  void dropPropertyInADiamondHoldsOnlyTheRecordsThatDidNotMeetTheDeclarationAlready() {
+    database.command("sql", "CREATE DOCUMENT TYPE S");
+    database.command("sql", "CREATE PROPERTY S.p INTEGER (MIN 10)");
+    database.command("sql", "CREATE DOCUMENT TYPE M");
+    database.command("sql", "CREATE PROPERTY M.p INTEGER");
+    database.command("sql", "ALTER TYPE M SUPERTYPE +S");
+    database.command("sql", "CREATE DOCUMENT TYPE N EXTENDS S");
+    database.command("sql", "CREATE DOCUMENT TYPE T EXTENDS M, N");
+
+    // T meets S.p through N already
+    assertThatThrownBy(() -> database.transaction(() -> insert("INSERT INTO T SET p = 5"))).isInstanceOf(ValidationException.class);
+    final String[] violating = new String[1];
+    database.transaction(() -> {
+      insert("INSERT INTO T SET p = 15");
+      violating[0] = insert("INSERT INTO M SET p = 5");
+    });
+
+    assertThatThrownBy(() -> database.command("sql", "DROP PROPERTY M.p"))
+        .isInstanceOf(ValidationException.class)
+        .hasMessageContaining("Cannot drop the property 'M.p': record " + violating[0] + " ")
+        .hasMessageContaining("of 'S'");
+    assertThat(database.getSchema().getType("M").existsProperty("p")).isTrue();
+
+    database.transaction(() -> database.command("sql", "DELETE FROM M WHERE p = 5"));
+    assertThatCode(() -> database.command("sql", "DROP PROPERTY M.p")).doesNotThrowAnyException();
   }
 
   /** A super type that shadows nothing is taken out over any records: what the type sees afterwards is a subset of what it saw. */
