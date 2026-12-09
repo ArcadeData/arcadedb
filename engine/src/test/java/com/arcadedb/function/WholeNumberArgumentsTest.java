@@ -550,8 +550,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/sql/math/NumericSum#get: l2i", 3),
         Map.entry("function/sql/math/NumericSum#get: i2b", 1),
         Map.entry("function/sql/math/NumericSum#get: i2s", 1),
-        // round(value) IS the rounding the function is asked for, and it is only reached below 2^52, where Math.round cannot
-        // saturate (issue #11627); round(value) and round(value, 0) share it since issue #12398
+        // round(value) IS the rounding the function is asked for; it saturates at the long range on purpose (issue #14085).
+        // round(value) and round(value, 0) share it since issue #12398
         Map.entry("function/math/RoundFunction#roundToNearestInteger: java/lang/Math.round", 1),
         // APOC's flag reading (issue #12105): a number is true when its whole part is not 0, so {recursive: 0.5} is false as in APOC
         Map.entry("function/map/MapRemoveKeys#recursive: java/lang/Number.longValue", 1),
@@ -562,9 +562,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/agg/AggPercentiles#execute: d2i", 2),
         Map.entry("function/agg/PercentileContFunction#getAggregatedResult: d2i", 2),
         Map.entry("function/agg/AggStatistics#execute: l2i", 3),
-        // a list index computed from the size of the collected values and clamped to it; and a value known to be Long/Integer
+        // a list index computed from the size of the collected values and clamped to it
         Map.entry("function/agg/PercentileDiscFunction#getAggregatedResult: d2i", 1),
-        Map.entry("function/agg/PercentileDiscFunction#getAggregatedResult: java/lang/Number.longValue", 1),
         // the APOC aggregates (#12102): longValue() of a value tested to be a Long/Integer/Short/Byte first, and a nearest-rank
         // index computed from the number of collected values and clamped to it
         Map.entry("function/agg/ApocAggregates#accumulate: java/lang/Number.longValue", 1),
