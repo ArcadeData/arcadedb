@@ -19,11 +19,16 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.SQLQueryEngine;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -36,7 +41,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * block holds, so the first root of the second block is reached by the last of the first at depth 1.
  */
 class TraverseLaterEntryPointsTest extends TestHelper {
-  private static final int ROOTS = 350;
+  private static final int    ROOTS           = 350;
+  // A projection that counts the records it expands, so a walk that expands a record again shows
+  private static final String EXPAND_FUNCTION = "traverseLaterEntryPoints_out";
 
   private void createRowOfRoots() {
     database.command("sql", "CREATE VERTEX TYPE Node");
@@ -100,5 +107,55 @@ class TraverseLaterEntryPointsTest extends TestHelper {
     for (final String strategy : new String[] { "DEPTH_FIRST", "BREADTH_FIRST" })
       assertThat(traverse("TRAVERSE out('Next') FROM (SELECT FROM Node WHERE root IS NOT NULL ORDER BY root) STRATEGY " + strategy))
           .as(strategy).hasSize(3 * ROOTS);
+  }
+
+  /**
+   * Walking an entry point again only pays off when the depth decides what is expanded. A walk with no bound, or with a WHILE that
+   * reads the record alone, expanded everything a record reaches the first time it met it, so an entry point an earlier block
+   * reached is not walked again: every record is expanded exactly once. Walking it again would expand, block after block, the
+   * whole row of roots that follows it, which on a chain is quadratic.
+   */
+  @Test
+  void aWalkTheDepthDoesNotBoundExpandsEveryRecordOnce() {
+    createRowOfRoots();
+
+    final AtomicInteger expansions = new AtomicInteger();
+    final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
+    sql.getFunctionFactory().register(new SQLFunctionAbstract(EXPAND_FUNCTION) {
+      @Override
+      public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+          final CommandContext context) {
+        expansions.incrementAndGet();
+        return currentRecord.asVertex().getVertices(Vertex.DIRECTION.OUT, "Next");
+      }
+
+      @Override
+      public String getSyntax() {
+        return EXPAND_FUNCTION + "()";
+      }
+    });
+    try {
+      final String roots = "(SELECT FROM Node WHERE root IS NOT NULL ORDER BY root)";
+      for (final String strategy : new String[] { "DEPTH_FIRST", "BREADTH_FIRST" })
+        for (final String bound : new String[] { "", " WHILE @type = 'Node'" }) {
+          expansions.set(0);
+          final String traverse = "TRAVERSE " + EXPAND_FUNCTION + "() FROM " + roots + bound + " STRATEGY " + strategy;
+          assertThat(traverse(traverse)).as(traverse).hasSize(3 * ROOTS);
+          assertThat(expansions.get()).as("expansions of " + traverse).isEqualTo(3 * ROOTS);
+        }
+    } finally {
+      sql.getFunctionFactory().unregister(EXPAND_FUNCTION);
+    }
+  }
+
+  /** A WHILE that reads the path of a record decides on the depth too, so it walks an entry point of a later block from depth 0. */
+  @Test
+  void everyRecordWithinAWhilePathOfAnEntryPointIsReturned() {
+    createRowOfRoots();
+
+    for (final String strategy : new String[] { "DEPTH_FIRST", "BREADTH_FIRST" })
+      assertThat(traverse(
+          "TRAVERSE out('Next') FROM (SELECT FROM Node WHERE root IS NOT NULL ORDER BY root) WHILE $path.size() <= 3 STRATEGY " + strategy))
+          .as(strategy + " WHILE $path.size() <= 3").hasSize(3 * ROOTS);
   }
 }

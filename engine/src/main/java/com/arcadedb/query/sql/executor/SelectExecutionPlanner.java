@@ -5697,7 +5697,7 @@ public class SelectExecutionPlanner {
    * read as a reference. Erring here is one-directional by construction: a real {@code $name} always survives the
    * scan, so the answer can only ever be too generous, and too generous costs an optimisation rather than a row.
    */
-  private static List<String> variableNamesIn(final String rendered) {
+  static List<String> variableNamesIn(final String rendered) {
     List<String> names = null;
 
     for (int i = 0; i < rendered.length(); ++i) {
