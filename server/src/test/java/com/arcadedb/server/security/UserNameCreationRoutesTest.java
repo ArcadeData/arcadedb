@@ -40,11 +40,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-class UserNameCreationRoutesTest extends BaseGraphServerTest {
+public class UserNameCreationRoutesTest extends BaseGraphServerTest {
 
   private static final String       PASSWORD       = "TestPass123!";
   private static final List<String> REFUSED_NAMES  = List.of("reader ", " reader", "reader\t", "re  ader", "reader\n", "re\u0000ader", "reader \t");
-  private static final List<String> ACCEPTED_NAMES = List.of("jane.doe@example.com", "Mary Ann", "Zo\u00eb", "o'brien");
+  /** Public: the names every creation route accepts are also the ones a peer request has to carry (issue #13941). */
+  public static final  List<String> ACCEPTED_NAMES = List.of("jane.doe@example.com", "Mary Ann", "Zo\u00eb", "o'brien");
 
   @AfterEach
   void dropTheNamesUsed() {

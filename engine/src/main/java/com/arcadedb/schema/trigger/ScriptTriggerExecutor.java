@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.QueryTerminatedException;
@@ -131,6 +132,15 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
 
   @Override
   public boolean execute(final Database database, final Record record, final Record oldRecord) {
+    final int outerNesting = UserCodeNesting.enter(database, "JavaScript trigger", triggerName);
+    try {
+      return executeNested(database, record, oldRecord);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
+
+  private boolean executeNested(final Database database, final Record record, final Record oldRecord) {
     try {
       // Context variables of this run only
       final Map<String, Object> bindings = oldRecord == null ?
@@ -145,10 +155,11 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       }
 
       return true;
-    } catch (final QueryTerminatedException e) {
-      // Stopped on request: not a fault of the trigger
+    } catch (final QueryTerminatedException | UserCodeNesting.UserCodeNestingException e) {
+      // Stopped on request, or nested too deep: not a fault of the trigger
       throw e;
     } catch (final PolyglotException e) {
+      rethrowNestingRefusal(e);
       LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
           GraalPolyglotEngine.endUserMessage(e, true));
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " +
@@ -161,20 +172,39 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
   }
 
   /**
+   * The refusal of a function or trigger nested too deep, raised by a statement the script ran, reaches here as the host exception
+   * of a {@link PolyglotException}. It is the caller's mistake, not a failure of this script: it goes on as itself.
+   */
+  private static void rethrowNestingRefusal(final PolyglotException e) {
+    if (e.isHostException() && e.asHostException() instanceof UserCodeNesting.UserCodeNestingException refusal)
+      throw refusal;
+  }
+
+  /**
    * A BEFORE READ trigger has no record to bind - see {@link TriggerExecutor#executeBeforeRead}. The identity is
    * bound instead, so the script can still address WHICH record is being read; {@code record}/{@code $record} are
    * deliberately not set, so a script that expects them fails visibly instead of silently seeing nothing.
    */
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
+    final int outerNesting = UserCodeNesting.enter(database, "JavaScript trigger", triggerName);
+    try {
+      return executeBeforeReadNested(database, rid);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
+
+  private boolean executeBeforeReadNested(final Database database, final RID rid) {
     try {
       final Value result = run(database, Map.of("rid", rid, "$rid", rid));
 
       return result == null || !result.isBoolean() || result.asBoolean();
-    } catch (final QueryTerminatedException e) {
-      // Stopped on request: not a fault of the trigger
+    } catch (final QueryTerminatedException | UserCodeNesting.UserCodeNestingException e) {
+      // Stopped on request, or nested too deep: not a fault of the trigger
       throw e;
     } catch (final PolyglotException e) {
+      rethrowNestingRefusal(e);
       LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
           GraalPolyglotEngine.endUserMessage(e, true));
       throw new TriggerExecutionException(

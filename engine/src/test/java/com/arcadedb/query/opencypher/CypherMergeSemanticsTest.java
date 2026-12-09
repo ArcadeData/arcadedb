@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.event.AfterRecordUpdateListener;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -43,6 +44,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -1508,14 +1510,14 @@ class CypherMergeSemanticsTest {
     }
 
     @Test
-    void aDynamicLabelThatIsNullContributesNothingAndLeavesTheNodeInTheNoLabelType() {
-      // the same contract as SET n:$(null): null adds no label, so with no static label the node lands in ~NO_LABEL~
-      database.transaction(() -> {
-        database.command("opencypher", "CREATE (n:$(null) {uuid: 'cn'})").close();
-        database.command("opencypher", "MERGE (n:$(null) {uuid: 'mn'})").close();
-      });
+    void aDynamicLabelThatIsNullIsATypeErrorAndCreatesNothing() {
+      // as SET n:$(null), MATCH n:$(null) and Neo4j do (issue #13983): it used to add no label and land the node in ~NO_LABEL~
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "CREATE (n:$(null) {uuid: 'cn'})").close()))
+          .hasMessageContaining("null");
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "MERGE (n:$(null) {uuid: 'mn'})").close()))
+          .hasMessageContaining("null");
 
-      assertThat(noLabelUuids()).containsExactlyInAnyOrder("cn", "mn");
+      assertThat(database.getSchema().existsType(Labels.NO_LABEL_TYPE)).as("no node was created").isFalse();
       assertThat(schemaTypeNames()).noneMatch(name -> name.contains("$("));
     }
 
@@ -1555,6 +1557,81 @@ class CypherMergeSemanticsTest {
 
     private List<String> schemaTypeNames() {
       return database.getSchema().getTypes().stream().map(t -> t.getName()).toList();
+    }
+  }
+
+  /**
+   * Issue #13844: a MERGE whose inline property is null is refused, as in Neo4j, but it was refused with an exception that Bolt
+   * reports as ArgumentError (a null that arrives at run time) or SyntaxError (a null literal), where Neo4j answers SemanticError
+   * for both. {@code CommandSemanticException} is the exception that Bolt reports as SemanticError.
+   */
+  @Nested
+  class Issue13844MergeNullSemanticError extends TestHelper {
+
+    @Test
+    void aNullParameterInANodeMergeIsASemanticError() {
+      assertThatThrownBy(() -> write("MERGE (n:Issue13844 {p: $v})", Collections.singletonMap("v", null)))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullVariableInANodeMergeIsASemanticError() {
+      assertThatThrownBy(() -> write("WITH null AS x MERGE (n:Issue13844 {p: x}) RETURN n", Map.of()))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullLiteralInANodeMergeIsASemanticErrorNotASyntaxError() {
+      assertThatThrownBy(() -> write("MERGE (n:Issue13844 {p: null})", Map.of()))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullPropertyOfAMergedRelationshipIsASemanticError() {
+      assertThatThrownBy(() -> write("MERGE (a:Issue13844 {p: 1})-[:R {w: $v}]->(b:Issue13844 {p: 2})", Collections.singletonMap("v", null)))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullPropertyInAMergeInsideASubqueryIsASemanticError() {
+      // the run-time refusal crosses the CALL / OPTIONAL CALL steps, which must rethrow it unchanged rather than swallow it
+      assertThatThrownBy(() -> write("UNWIND [1] AS i CALL { WITH i MERGE (n:Issue13844 {p: $v}) RETURN n } RETURN n",
+          Collections.singletonMap("v", null))).isInstanceOf(CommandSemanticException.class);
+      assertThatThrownBy(() -> write("UNWIND [1] AS i OPTIONAL CALL { WITH i MERGE (n:Issue13844 {p: $v}) RETURN n } RETURN n",
+          Collections.singletonMap("v", null))).isInstanceOf(CommandSemanticException.class);
+
+      assertThat(count("MATCH (n:Issue13844) RETURN count(n) AS c")).isZero();
+    }
+
+    @Test
+    void aRefusedMergeWritesNothing() {
+      assertThatThrownBy(() -> write("MERGE (n:Issue13844 {p: $v})", Collections.singletonMap("v", null))).isInstanceOf(CommandSemanticException.class);
+
+      assertThat(count("MATCH (n:Issue13844) RETURN count(n) AS c")).isZero();
+    }
+
+    @Test
+    void aMergeWithValuesKeepsWorking() {
+      write("MERGE (n:Issue13844 {p: $v})", Map.of("v", 1));
+      write("MERGE (n:Issue13844 {p: $v})", Map.of("v", 1));
+
+      assertThat(count("MATCH (n:Issue13844) RETURN count(n) AS c")).isEqualTo(1L);
+
+      // the whole pattern is merged, so its unbound ends are created with the relationship
+      write("MERGE (a:Issue13844 {p: 10})-[:R {w: $w}]->(b:Issue13844 {p: 20})", Map.of("w", 5));
+      write("MERGE (a:Issue13844 {p: 10})-[:R {w: $w}]->(b:Issue13844 {p: 20})", Map.of("w", 5));
+
+      assertThat(count("MATCH (:Issue13844)-[r:R]->(:Issue13844) RETURN count(r) AS c")).isEqualTo(1L);
+    }
+
+    private void write(final String query, final Map<String, Object> params) {
+      database.transaction(() -> database.command("opencypher", query, params).close());
+    }
+
+    private long count(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return ((Number) rs.next().getProperty("c")).longValue();
+      }
     }
   }
 }
