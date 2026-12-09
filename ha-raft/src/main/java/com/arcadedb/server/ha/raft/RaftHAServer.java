@@ -50,6 +50,7 @@ import org.apache.ratis.proto.RaftProtos;
 import org.apache.ratis.proto.RaftProtos.RequestVoteReplyProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
 import org.apache.ratis.protocol.ClientId;
+import org.apache.ratis.protocol.GroupInfoReply;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.RaftGroup;
@@ -276,6 +277,15 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   private          int                       leaderCommitProbeFailures;
   private          int                       leaderCommitProbeSkipTicks;
   private          RaftPeerId                leaderCommitProbeLastLeader;
+  // Issue #15393: whether the leader's last answer showed the commit infos of its Ratis cache ahead of what its log has
+  // committed. A cache that never decreases keeps such a figure until every node restarts together, and it also inflates
+  // the ReadIndex of that leader, which is only worth a second look while this holds (see boundReadIndex). Written by the
+  // health-monitor thread, and by a read that checked the leader itself.
+  private volatile boolean                   leaderCommitCacheAhead;
+  private volatile long                      leaderCommitCacheWarnedAtMs;
+  // Only the build or replacement of the probe client holds it, never the call made through it nor the closing of a
+  // retired client; stop() never takes it.
+  private final    Object                    leaderCommitProbeClientLock = new Object();
   // Issue #8342: this follower's own view of a zero-progress stall behind its leader, measured against
   // leaderReportedCommitIndex above. Written by the health-monitor thread (trackFollowerStall), read by
   // GET /api/v1/cluster. The clock is a field so a unit test can move time without sleeping.
@@ -3426,6 +3436,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       leaderCommitProbeLastLeader = leaderPeer.getId();
       leaderCommitProbeFailures = 0;
       leaderCommitProbeSkipTicks = 0;
+      leaderCommitCacheAhead = false;
     }
     if (leaderCommitProbeSkipTicks > 0) {
       leaderCommitProbeSkipTicks--;
@@ -3586,39 +3597,130 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /**
    * The production {@link LeaderCommitProber}: a Ratis group-info call to {@code leader}, whose reply carries the
-   * leader's commit index for itself among its commit infos. Bounded by {@link #LEADER_COMMIT_PROBE_TIMEOUT_MS}
+   * commit index its log has committed (issue #15393: not the figure of its commit infos, which come from a cache that
+   * never decreases, see {@link LeaderCommitIndex}). Bounded by {@link #LEADER_COMMIT_PROBE_TIMEOUT_MS}
    * with no retry, because it runs on the health-monitor thread and the next tick is the retry. Returns
    * {@code -1} on any failure, after dropping the client so the next tick dials a fresh channel.
    */
   private long queryLeaderCommitIndex(final RaftPeer leader) {
     if (leaderCommitProbeClosed)
       return -1L;
-    RaftClient client = leaderCommitProbeClient.get();
+    RaftClient client = null;
+    // Detached under the lock and closed after it (the finally): closing a Ratis client waits for its channels to terminate,
+    // and a read that needs the lock must not wait for that (review of PR #15394)
+    RaftClient retired = null;
+    RaftClient abandoned = null;
     try {
-      if (client == null || !leader.equals(leaderCommitProbeTarget)) {
-        closeProbeClient(leaderCommitProbeClient.getAndSet(null));
-        client = newLeaderCommitProbeClient(leader);
-        if (client == null)
-          return -1L;
-        leaderCommitProbeTarget = leader;
-        leaderCommitProbeClient.set(client);
-        if (leaderCommitProbeClosed) {
-          // stop() ran while this client was being built: it may have found the reference still empty.
-          closeProbeClient(leaderCommitProbeClient.getAndSet(null));
-          return -1L;
+      synchronized (leaderCommitProbeClientLock) {
+        client = leaderCommitProbeClient.get();
+        if (client == null || !leader.equals(leaderCommitProbeTarget)) {
+          retired = leaderCommitProbeClient.getAndSet(null);
+          client = newLeaderCommitProbeClient(leader);
+          if (client == null)
+            return -1L;
+          leaderCommitProbeTarget = leader;
+          leaderCommitProbeClient.set(client);
+          if (leaderCommitProbeClosed) {
+            // stop() ran while this client was being built: it may have found the reference still empty.
+            abandoned = leaderCommitProbeClient.getAndSet(null);
+            return -1L;
+          }
         }
       }
-      final var reply = client.getGroupManagementApi(leader.getId()).info(raftGroup.getGroupId());
+      final GroupInfoReply reply = client.getGroupManagementApi(leader.getId()).info(raftGroup.getGroupId());
       if (reply == null || !reply.isSuccess())
         return -1L;
-      final long reported = reportedCommitIndexOf(reply.getCommitInfos(), leader.getId());
-      return reported == NO_COMMIT_INFO ? -1L : reported;
+      final LeaderCommitIndex.Reading reading = LeaderCommitIndex.read(reply, leader.getId());
+      noteLeaderCommitCache(leader, reading);
+      return reading.isKnown() ? reading.committed() : -1L;
     } catch (final Exception e) {
       if (!leaderCommitProbeClosed)
         LogManager.instance().log(this, Level.FINE, "Cannot read the commit index of leader %s", e, leader.getId());
       if (client != null && leaderCommitProbeClient.compareAndSet(client, null))
         closeProbeClient(client);
       return -1L;
+    } finally {
+      closeProbeClient(retired);
+      closeProbeClient(abandoned);
+    }
+  }
+
+  /** How often the disagreement between a leader's commit infos and its log is logged while it lasts (issue #15393). */
+  static final long LEADER_COMMIT_CACHE_WARNING_INTERVAL_MS = 5L * 60L * 1_000L;
+
+  /**
+   * Remembers whether the commit infos of {@code leader} are ahead of its log, and says so (issue #15393) when they are,
+   * at WARNING when it starts and at most every {@link #LEADER_COMMIT_CACHE_WARNING_INTERVAL_MS} after that: the figure is
+   * not used, so nothing is wrong with the cluster, but only restarting every node at the same time clears it, and an
+   * operator comparing the Ratis metrics with {@code GET /api/v1/cluster} should know why the two disagree.
+   */
+  private void noteLeaderCommitCache(final RaftPeer leader, final LeaderCommitIndex.Reading reading) {
+    final boolean ahead = reading.cacheIsAhead();
+    final boolean wasAhead = leaderCommitCacheAhead;
+    leaderCommitCacheAhead = ahead;
+    if (!ahead) {
+      if (wasAhead)
+        LogManager.instance().log(this, Level.INFO, "The commit infos of leader %s agree with its log again (issue #15393)",
+            leader.getId());
+      return;
+    }
+    final long now = System.currentTimeMillis();
+    if (!wasAhead || now - leaderCommitCacheWarnedAtMs >= LEADER_COMMIT_CACHE_WARNING_INTERVAL_MS) {
+      leaderCommitCacheWarnedAtMs = now;
+      LogManager.instance().log(this, Level.WARNING,
+          "Leader %s reports commit index %d in the commit infos of its Ratis cache, but its log has committed only %d: "
+              + "the cache never decreases and the peers hand its figures to each other, so it holds a figure of an older "
+              + "history. The figure of the log is used, for the replication lag and for ReadIndex. Restarting every node "
+              + "at the same time clears the cache (issue #15393)", leader.getId(), reading.cached(), reading.committed());
+    }
+  }
+
+  /**
+   * The ReadIndex {@code readIndex} that {@code replier} answered, held to what its log has committed (issue #15393). A
+   * ReadIndex reply carries the commit index of the commit infos of the replier, which come from a cache that never
+   * decreases, so a figure of an older history there would make every LINEARIZABLE read wait for entries that never
+   * existed, and give up after the quorum timeout.
+   * <p>
+   * On the replier itself its log is read directly, which costs nothing: a log only moves forward, so what it has
+   * committed now is at least what it had when it answered, and a ReadIndex that is not stale is never past it. On
+   * another node the log has to be asked for, which costs a call to the leader, so it is made only while the last answer
+   * of the leader showed its cache ahead of its log ({@link #leaderCommitCacheAhead}): the health tick that learns it runs
+   * every {@code arcadedb.ha.healthCheckInterval}, and a read before it is no worse off than it was.
+   * Anything that cannot be checked leaves {@code readIndex} as it is: a read must never be served from less than the
+   * leader had committed.
+   * <p>
+   * That call is bounded by {@link #LEADER_COMMIT_PROBE_TIMEOUT_MS} and not by the budget of the caller (the client of a
+   * probe fixes its request timeout when it is built), so it is started only while the caller has budget left, and it can
+   * run past it by less than that timeout. A spent budget leaves the ReadIndex unchecked, which is what the read would have
+   * had without the check: the wait that follows then ends with the same refusal.
+   *
+   * @param remainingMs what is left of the budget of the caller, {@link Long#MAX_VALUE} when it has none
+   */
+  long boundReadIndex(final long readIndex, final RaftPeerId replier, final long remainingMs) {
+    if (replier == null)
+      return readIndex;
+    if (replier.equals(getLocalPeerId()))
+      return LeaderCommitIndex.boundReadIndex(readIndex, getCommitIndex());
+    if (!leaderCommitCacheAhead || remainingMs <= 0)
+      return readIndex;
+    final RaftPeer peer = peerOf(replier);
+    if (peer == null)
+      return readIndex;
+    return LeaderCommitIndex.boundReadIndex(readIndex, leaderCommitProber.commitIndexOf(peer));
+  }
+
+  /** The member of the current configuration whose id is {@code peerId}, or {@code null}, also when it cannot be read. */
+  private RaftPeer peerOf(final RaftPeerId peerId) {
+    final RaftServer server = raftServer;
+    if (server == null)
+      return null;
+    try {
+      final var conf = server.getDivision(raftGroup.getGroupId()).getRaftConf();
+      return conf == null ? null : findPeer(conf.getCurrentPeers(), peerId);
+    } catch (final Exception e) {
+      // Same Ratis IllegalStateException window as isReadyForTraffic() (issue #5271).
+      LogManager.instance().log(this, Level.FINE, "Cannot read the Raft configuration to find peer %s", e, peerId);
+      return null;
     }
   }
 
