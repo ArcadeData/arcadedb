@@ -126,6 +126,54 @@ class CypherMergeNodeMatchesLikeMergeIssue14797Test extends TestHelper {
     assertThat(database.countType("Q14798", true)).isEqualTo(2L);
   }
 
+  /** The node with exactly the requested labels and one carrying more both exist: one of them is returned, none is created. */
+  @Test
+  void aNodeIsFoundInEveryTypeCarryingTheLabels() {
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (:M14798:N14798 {k:1}), (:M14798:N14798:O14798 {k:2}), (:M14798:N14798:R14798 {k:3}), (:M14798 {k:4})").close());
+
+    assertThat(Labels.getLabels(merge("['M14798', 'N14798'], {k:1}"))).containsExactlyInAnyOrder("M14798", "N14798");
+    assertThat(Labels.getLabels(merge("['M14798', 'N14798'], {k:2}"))).containsExactlyInAnyOrder("M14798", "N14798", "O14798");
+    assertThat(Labels.getLabels(merge("['N14798', 'M14798'], {k:3}"))).containsExactlyInAnyOrder("M14798", "N14798", "R14798");
+    assertThat(database.countType("M14798", true)).isEqualTo(4L);
+
+    // k:4 is carried by a node with the first label only: not a match
+    assertThat(Labels.getLabels(merge("['M14798', 'N14798'], {k:4}"))).containsExactlyInAnyOrder("M14798", "N14798");
+    assertThat(database.countType("M14798", true)).isEqualTo(5L);
+  }
+
+  /** A type declared as extending the composite type is reached by the query of the composite, and read once. */
+  @Test
+  void aNodeOfATypeExtendingTheCompositeTypeIsAMatch() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:S14798:T14798 {k:0})").close());
+    database.command("sql", "CREATE VERTEX TYPE Sub14798 EXTENDS `S14798~T14798`").close();
+    database.transaction(() -> database.newVertex("Sub14798").set("k", 1).save());
+
+    final Vertex node = merge("['T14798', 'S14798'], {k:1}");
+
+    assertThat(node.getTypeName()).isEqualTo("Sub14798");
+    assertThat(database.countType("S14798", true)).isEqualTo(2L);
+  }
+
+  /** The index of the second label, and the one of a wider composite type, answer whatever the order of the labels. */
+  @Test
+  void anIndexOnAnyOfTheLabelsStillFindsTheNode() {
+    final VertexType second = database.getSchema().createVertexType("V14798");
+    second.createProperty("k", Type.INTEGER);
+    second.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "k");
+    database.getSchema().createVertexType("U14798");
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (:U14798:V14798 {k:1}), (:U14798:V14798:W14798 {k:2}), (:U14798 {k:2})").close());
+
+    assertThat(Labels.getLabels(merge("['U14798', 'V14798'], {k:1}"))).containsExactlyInAnyOrder("U14798", "V14798");
+    assertThat(Labels.getLabels(merge("['U14798', 'V14798'], {k:2}"))).containsExactlyInAnyOrder("U14798", "V14798", "W14798");
+    assertThat(Labels.getLabels(merge("['V14798', 'U14798'], {k:2}"))).containsExactlyInAnyOrder("U14798", "V14798", "W14798");
+    // a unique index on V14798.k: a duplicate would have been refused, a new key is created
+    assertThat(Labels.getLabels(merge("['U14798', 'V14798'], {k:3}"))).containsExactlyInAnyOrder("U14798", "V14798");
+    assertThat(database.countType("V14798", true)).isEqualTo(3L);
+    assertThat(database.countType("U14798", true)).isEqualTo(4L);
+  }
+
   private Vertex merge(final String arguments) {
     try (final ResultSet resultSet = database.command("opencypher", "CALL merge.node(" + arguments + ") YIELD node RETURN node")) {
       assertThat(resultSet.hasNext()).isTrue();
