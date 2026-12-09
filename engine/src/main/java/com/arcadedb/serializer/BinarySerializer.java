@@ -966,7 +966,7 @@ public class BinarySerializer {
         for (int i = 0; i < length; ++i) {
           final Object entryValue = Array.get(value, i);
           try {
-            byte entryType = BinaryTypes.getTypeFromValue(entryValue, null);
+            byte entryType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
             Object valueToWrite = entryValue;
             if (entryType == -1) {
               LogManager.instance()
@@ -1013,7 +1013,7 @@ public class BinarySerializer {
       for (final Map.Entry<Object, Object> entry : map.entrySet()) {
         try {
           Object entryKey = entry.getKey();
-          byte entryKeyType = BinaryTypes.getTypeFromValue(entryKey, null);
+          byte entryKeyType = BinaryTypes.getTypeFromValueOrUnknown(entryKey, null);
           if (entryKeyType == -1) {
             LogManager.instance()
                 .log(BinaryTypes.class, Level.WARNING,
@@ -1023,7 +1023,7 @@ public class BinarySerializer {
           }
 
           Object entryValue = entry.getValue();
-          byte entryValueType = BinaryTypes.getTypeFromValue(entryValue, null);
+          byte entryValueType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
           if (entryValueType == -1) {
             LogManager.instance()
                 .log(BinaryTypes.class, Level.WARNING,
@@ -1232,7 +1232,7 @@ public class BinarySerializer {
       final int expectedSize, final String kind, final boolean applyEncryption) {
     content.putUnsignedNumber(expectedSize);
     for (final Object entryValue : entries) {
-      byte entryType = BinaryTypes.getTypeFromValue(entryValue, null);
+      byte entryType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
       Object valueToWrite = entryValue;
       if (entryType == -1) {
         LogManager.instance()
