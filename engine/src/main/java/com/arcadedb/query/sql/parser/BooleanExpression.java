@@ -266,6 +266,16 @@ public abstract class BooleanExpression extends SimpleNode {
     return false;
   }
 
+  /**
+   * Whether this condition is cheap and safe to evaluate ahead of the conjuncts written before it in an {@link AndBlock} (issue
+   * #13962): it only reads properties of the record (no function, method, traversal, sub-query or context variable), it sets
+   * nothing and it cannot throw, so evaluating it earlier changes no answer, and a conjunct that was written as a guard for
+   * something else is never one of these. False unless a subclass proves it.
+   */
+  public boolean isCheapAndInfallible() {
+    return false;
+  }
+
   public List<AndBlock> flatten() {
     return List.of(encapsulateInAndBlock(this));
   }

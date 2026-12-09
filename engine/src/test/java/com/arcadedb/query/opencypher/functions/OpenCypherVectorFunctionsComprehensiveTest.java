@@ -123,7 +123,8 @@ class OpenCypherVectorFunctionsComprehensiveTest {
         "RETURN vector.similarity.cosine([1, 0, 0], [0, 1, 0]) AS result");
     Assertions.assertThat(result.hasNext() != false).isTrue();
     final Double similarity = (Double) result.next().getProperty("result");
-    assertThat(similarity).isCloseTo(0.0, within(0.0001));
+    // (1 + cos) / 2, as Neo4j answers (issue #14116)
+    assertThat(similarity).isCloseTo(0.5, within(0.0001));
   }
 
   @Test
@@ -170,6 +171,27 @@ class OpenCypherVectorFunctionsComprehensiveTest {
     Assertions.assertThat(similarity != null).isTrue();
     assertThat(similarity).isGreaterThan(0.0);
     assertThat(similarity).isLessThan(1.0);
+  }
+
+  @Test
+  void vectorSimilarityEuclideanIsOneOverOnePlusSquaredDistance() {
+    // Regression for #13450: Neo4j defines the score as 1 / (1 + d^2), so [0,0] vs [3,4] is 1/26, not 1/6
+    final ResultSet result = database.command("opencypher",
+        "RETURN vector.similarity.euclidean([0.0, 0.0], [3.0, 4.0]) AS result");
+    assertThat(result.hasNext()).isTrue();
+    final Double similarity = (Double) result.next().getProperty("result");
+    assertThat(similarity).isCloseTo(1.0 / 26.0, within(1e-9));
+  }
+
+  @Test
+  void vectorSimilarityEuclideanUsesTheExactSquaredDistance() {
+    // #13450: d^2 = 2 for [0,0] vs [1,1]. Squaring a float sqrt(2) gives 1.99999994, so the score is 1/(1+d^2) only when
+    // the squared distance is taken directly, not rebuilt from the rounded distance
+    final ResultSet result = database.command("opencypher",
+        "RETURN vector.similarity.euclidean([0.0, 0.0], [1.0, 1.0]) AS result");
+    assertThat(result.hasNext()).isTrue();
+    final Double similarity = (Double) result.next().getProperty("result");
+    assertThat(similarity).isEqualTo(1.0 / 3.0);
   }
 
   @Test

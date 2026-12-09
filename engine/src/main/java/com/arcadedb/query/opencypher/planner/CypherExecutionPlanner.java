@@ -144,35 +144,56 @@ public class CypherExecutionPlanner {
       return false;
 
     // Multiple MATCH clauses: supported when the patterns form a connected graph via shared variables,
-    // or when each MATCH has a single-node pattern (handled via CartesianProduct).
+    // or when the pattern that does not connect is a single node (handled via CartesianProduct).
+    // Connectivity is read over all the patterns of all the clauses, in any order: a clause may write several
+    // comma-separated patterns, and a pattern may reach the rest of the statement only through a later one -
+    // `MATCH (t:Tag {..}), (p:Person)<-[:HAS_CREATOR]-(m) MATCH (m)-[:HAS_TAG]->(t)` names t first and reaches p
+    // through the second clause, `MATCH (t), (p)<-[]-(m), (m)-[]->(t)` through the third pattern. The logical plan
+    // keeps every relationship's MATCH clause (LogicalRelationship#getClauseIndex), so relationship uniqueness stays
+    // scoped to each clause, as in a statement of one MATCH clause.
     if (statement.getMatchClauses().size() > 1) {
-      final Set<String> allVariables = new HashSet<>();
-      boolean allConnected = true;
+      final List<PathPattern> pending = new ArrayList<>();
       for (final MatchClause match : statement.getMatchClauses()) {
-        if (!match.hasPathPatterns() || match.getPathPatterns().size() != 1) {
-          allConnected = false;
-          break;
-        }
-        final PathPattern path = match.getPathPatterns().get(0);
-        // Collect all node variables from this path
-        final Set<String> pathVars = new HashSet<>();
-        for (final NodePattern node : path.getNodes())
-          if (node.getVariable() != null)
-            pathVars.add(node.getVariable());
-
-        // First clause always connects; subsequent clauses must share at least one variable
-        if (!allVariables.isEmpty() && Collections.disjoint(allVariables, pathVars)) {
-          // Disconnected pattern — only support if single-node (CartesianProduct)
-          if (!path.isSingleNode()) {
-            allConnected = false;
-            break;
-          }
-        }
-        allVariables.addAll(pathVars);
+        if (!match.hasPathPatterns())
+          return false;
+        pending.addAll(match.getPathPatterns());
       }
-      if (!allConnected)
-        return false;
+
+      // Each pattern's variables are collected once: the fixed point below may visit a pattern on every pass
+      final List<Set<String>> pendingVariables = new ArrayList<>(pending.size());
+      for (final PathPattern path : pending)
+        pendingVariables.add(pathVariables(path));
+
+      final Set<String> allVariables = new HashSet<>();
+      boolean progressed = true;
+      while (progressed && !pending.isEmpty()) {
+        progressed = false;
+        for (int i = 0; i < pending.size(); ) {
+          final Set<String> pathVars = pendingVariables.get(i);
+          // The first pattern of the statement always connects; every later one must share a variable with
+          // what is connected so far
+          if (allVariables.isEmpty() || !Collections.disjoint(allVariables, pathVars)) {
+            allVariables.addAll(pathVars);
+            pending.remove(i);
+            pendingVariables.remove(i);
+            progressed = true;
+          } else
+            ++i;
+        }
+      }
+      // Whatever is left shares no variable with the rest of the statement: only a single node is supported there
+      // (CartesianProduct)
+      for (final PathPattern path : pending)
+        if (!path.isSingleNode())
+          return false;
     }
+
+    // The optimizer pools the WHERE of every MATCH clause and pushes each conjunct onto the scan of the variables it names. A name
+    // the WHERE of a clause reads although only a LATER clause binds it is a name of its own there (declared by an EXISTS / COUNT /
+    // COLLECT body or a pattern comprehension), so pushing it onto the later scan decided the predicate on the wrong variable (issue
+    // #14180). The ordered pipeline evaluates each WHERE on the row as it is at its own clause
+    if (statement.getMatchClauses().size() > 1 && readsANameOnlyALaterClauseBinds(statement.getMatchClauses()))
+      return false;
 
     // For Phase 4: Start with simple queries only
     // Disable optimizer for queries with features not yet fully integrated:
@@ -190,6 +211,30 @@ public class CypherExecutionPlanner {
           for (final NodePattern node : path.getNodes())
             if (node.getVariable() != null && node.hasLabels())
               labeledVariables.add(node.getVariable());
+
+    // A clause that names one relationship variable in two of its patterns cannot match (issue #13867): the step path plans it to no
+    // row without building its scans (MatchStepBuilder), and is the only one that does. Checked for variable-length hops as well,
+    // which the rule below lets through: a fully labelled [r*1..2] repeated in one clause would otherwise reach the optimizer.
+    for (final MatchClause match : statement.getMatchClauses())
+      if (match.hasPathPatterns() && match.unsatisfiableRepeatedRelationshipVariable() != null)
+        return false;
+
+    // A relationship variable that two fixed-length hops name denotes one relationship: the second hop keeps only the rows whose
+    // relationship is the bound one, in the direction and with the endpoint labels it declares. The logical plan lowers every hop as an
+    // independent expansion and the ExpandInto of the second one sets the variable again, so rows came out twice and an edge of another
+    // identity or direction replaced the bound one (issue #14044). The step path compares the bound edge (MatchRelationshipStep).
+    // A variable-length hop is not concerned: the variable is a list there, and VarLengthExpand matches the list an earlier clause
+    // bound (issue #9828).
+    final Set<String> relationshipVariables = new HashSet<>();
+    for (final MatchClause match : statement.getMatchClauses())
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          for (int ri = 0; ri < path.getRelationshipCount(); ri++) {
+            final RelationshipPattern relationship = path.getRelationship(ri);
+            if (!relationship.isVariableLength() && relationship.getVariable() != null
+                && !relationshipVariables.add(relationship.getVariable()))
+              return false;
+          }
 
     // Check for OPTIONAL MATCH, unlabeled nodes, and disconnected patterns
     for (final MatchClause match : statement.getMatchClauses()) {
@@ -353,6 +398,57 @@ public class CypherExecutionPlanner {
     // both produce correct results regardless of edge type overlap.
 
     return true;
+  }
+
+  private static boolean readsANameOnlyALaterClauseBinds(final List<MatchClause> matches) {
+    final List<Set<String>> bound = new ArrayList<>(matches.size());
+    for (final MatchClause match : matches) {
+      final Set<String> variables = new HashSet<>();
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns()) {
+          if (path.hasPathVariable())
+            variables.add(path.getPathVariable());
+          for (final NodePattern node : path.getNodes())
+            if (node.getVariable() != null)
+              variables.add(node.getVariable());
+          for (final RelationshipPattern relationship : path.getRelationships())
+            if (relationship.getVariable() != null)
+              variables.add(relationship.getVariable());
+        }
+      bound.add(variables);
+    }
+
+    final Set<String> boundSoFar = new HashSet<>();
+    for (int i = 0; i < matches.size() - 1; i++) {
+      boundSoFar.addAll(bound.get(i));
+      final Set<String> boundLater = new HashSet<>();
+      for (int j = i + 1; j < matches.size(); j++)
+        boundLater.addAll(bound.get(j));
+      boundLater.removeAll(boundSoFar);
+      if (boundLater.isEmpty())
+        continue;
+
+      // referencesAny() answers yes when the reads cannot all be listed (a body with RETURN *, WITH * or CALL { })
+      final MatchClause match = matches.get(i);
+      final WhereClause where = match.getWhereClause();
+      if (where != null && where.getConditionExpression() != null
+          && CypherReferencedVariables.freeOf(where.getConditionExpression()).referencesAny(boundLater))
+        return true;
+      // the inline property maps of the patterns are predicates the optimizer pools with the WHERE ones
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          if (CypherReferencedVariables.of(path).referencesAny(boundLater))
+            return true;
+    }
+    return false;
+  }
+
+  private static Set<String> pathVariables(final PathPattern path) {
+    final Set<String> variables = new HashSet<>();
+    for (final NodePattern node : path.getNodes())
+      if (node.getVariable() != null)
+        variables.add(node.getVariable());
+    return variables;
   }
 
   private static boolean hasInlineRelationshipPredicates(final MatchClause match) {

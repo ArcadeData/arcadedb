@@ -22,10 +22,12 @@ import com.arcadedb.serializer.BinaryComparator;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.*;
 import java.util.concurrent.ConcurrentSkipListMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CollectionUtilsTest {
 
@@ -517,6 +519,37 @@ class CollectionUtilsTest {
     assertThat(CollectionUtils.getOrNullIfKeyRefused(new TreeMap<>(Map.of("city", "Rome")), "@type")).isNull();
     assertThat(CollectionUtils.getOrNullIfKeyRefused(new TreeMap<Character, Integer>(), "@type")).isNull();
     assertThat(CollectionUtils.getOrNullIfKeyRefused(new LinkedHashMap<>(Map.of('a', 1)), "@type")).isNull();
+  }
+
+  /**
+   * Issue #13425: the index key order of two lists whose elements compareTo refuses to order (a date against a string that is no
+   * date) is the class-name order, never 0 and antisymmetric, while the operators' order still refuses the pair.
+   */
+  @Test
+  void indexKeyOrderIsTotalOverElementsThatCannotBeOrdered() {
+    final List<Object> date = List.of(LocalDate.of(2020, 1, 1));
+    final List<Object> text = List.of("s");
+
+    final int forward = CollectionUtils.compareIndexKeys(date, text);
+    final int backward = CollectionUtils.compareIndexKeys(text, date);
+    assertThat(forward).isNotZero();
+    assertThat(Integer.signum(forward)).isEqualTo(-Integer.signum(backward));
+    // java.lang.String sorts before java.time.LocalDate
+    assertThat(forward).isPositive();
+
+    // the refusal of the operators' order is unchanged
+    assertThatThrownBy(() -> CollectionUtils.compare(date, text)).isInstanceOf(RuntimeException.class);
+  }
+
+  /** Issue #13425: where the elements can be ordered, the index key order is the operators' order, prefix and length included. */
+  @Test
+  void indexKeyOrderAgreesWithCompareWhereTheElementsCanBeOrdered() {
+    final List<List<Object>> lists = List.of(List.of(), List.of(1), List.of(1, 2), List.of(2), List.of("a"), List.of("a", "b"),
+        List.of(1L, 2.5d), List.of(new BigDecimal("1.0")));
+    for (final List<Object> a : lists)
+      for (final List<Object> b : lists)
+        assertThat(Integer.signum(CollectionUtils.compareIndexKeys(a, b))).as("%s vs %s", a, b)
+            .isEqualTo(Integer.signum(CollectionUtils.compare(a, b)));
   }
 
   /** Only a duplicate is not a first sighting - the property both CHECK DATABASE counters tick on. */
