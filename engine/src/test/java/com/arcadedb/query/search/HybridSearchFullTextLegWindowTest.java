@@ -63,12 +63,40 @@ class HybridSearchFullTextLegWindowTest extends TestHelper {
     assertThat(resultsOf(general)).isEqualTo(resultsOf(plain));
   }
 
+  /**
+   * The other shape the issue reports: a logical full-text index over several types answers each type's best {@code 4*k}, so the
+   * plain query, which is on the top-k path, reached fusion with twice the window.
+   */
+  @Test
+  void theLegOverALogicalIndexOfSeveralTypesIsCutToItsWindow() {
+    database.command("sql", "CREATE VERTEX TYPE Article");
+    database.command("sql", "CREATE VERTEX TYPE Post");
+    database.command("opencypher", "CREATE FULLTEXT INDEX docs FOR (n:Article|Post) ON EACH [n.t]");
+
+    database.transaction(() -> {
+      for (int i = 0; i < MATCHES / 2; i++) {
+        database.newVertex("Article").set("t", "apple" + " filler".repeat(i)).save();
+        database.newVertex("Post").set("t", "apple" + " filler".repeat(i)).save();
+      }
+    });
+
+    for (final String query : new String[] { "apple", "+apple -zzz" }) {
+      final JSONObject response = HybridSearch.search(database, args(query, "docs"));
+      assertThat(response.getJSONObject("legs").getJSONObject("fulltext").getInt("count")).as(query)
+          .isEqualTo(HybridSearch.legLimit(K));
+    }
+  }
+
   private static JSONObject args(final String fulltextQuery) {
+    return args(fulltextQuery, "Doc[t]");
+  }
+
+  private static JSONObject args(final String fulltextQuery, final String fulltextIndexName) {
     return new JSONObject()
         .put("vectorIndexName", "Doc[v]")
         .put("queryVector", new JSONArray().put(1f).put(0.2f))
         .put("k", K)
-        .put("fulltextIndexName", "Doc[t]")
+        .put("fulltextIndexName", fulltextIndexName)
         .put("fulltextQuery", fulltextQuery)
         .put("fusionStrategy", "RRF");
   }
