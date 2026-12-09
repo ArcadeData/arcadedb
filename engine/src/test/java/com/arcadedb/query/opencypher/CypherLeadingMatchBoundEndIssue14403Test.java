@@ -43,13 +43,16 @@ class CypherLeadingMatchBoundEndIssue14403Test extends TestHelper {
   private static final int PER_PERSON  = 8;
   private static final int MESSAGES    = PERSONS * PER_PERSON;
   private static final String OPTIONAL = " OPTIONAL MATCH (p)-[:LIKES]->(l)";
+  // Between the two plans, not a budget: walked from its first node a pattern processes a row per person and message
+  // (PERSONS * MESSAGES = 12,800) at least, and walked back from the bound end a few rows per message (under 1,000)
+  private static final long WRITTEN_WALK_TRIPWIRE = (long) PERSONS * MESSAGES / 4;
 
   @Override
   protected void beginTest() {
     database.transaction(() -> {
       database.command("opencypher", "UNWIND range(1, " + PERSONS + ") AS i CREATE (:P {id: i})");
       database.command("opencypher",
-          "UNWIND range(1, " + MESSAGES + ") AS j MATCH (p:P {id: j % " + PERSONS + " + 1}) CREATE (:M {len: j})-[:BY]->(p)");
+          "UNWIND range(1, " + MESSAGES + ") AS j MATCH (p:P {id: j % " + PERSONS + " + 1}) CREATE (:M {len: j})-[:BY {w: j}]->(p)");
       database.command("opencypher", "MATCH (m:M) CREATE (:C {len: m.len})-[:ON]->(m)");
     });
   }
@@ -63,7 +66,7 @@ class CypherLeadingMatchBoundEndIssue14403Test extends TestHelper {
 
     final long sameMatchWork = profileTotalRows(sameMatch);
     assertThat(sameMatchWork).as("rows processed by the same MATCH (%d) and by two MATCH clauses (%d)", sameMatchWork,
-        profileTotalRows(twoMatches)).isLessThan((long) PERSONS * MESSAGES / 4);
+        profileTotalRows(twoMatches)).isLessThan(WRITTEN_WALK_TRIPWIRE);
   }
 
   @Test
@@ -73,8 +76,8 @@ class CypherLeadingMatchBoundEndIssue14403Test extends TestHelper {
 
     assertThat(single(chain, "n")).isEqualTo((long) MESSAGES);
     assertThat(single(bare, "n")).isEqualTo((long) MESSAGES);
-    assertThat(profileTotalRows(chain)).isLessThan((long) PERSONS * MESSAGES / 4);
-    assertThat(profileTotalRows(bare)).isLessThan((long) PERSONS * MESSAGES / 4);
+    assertThat(profileTotalRows(chain)).isLessThan(WRITTEN_WALK_TRIPWIRE);
+    assertThat(profileTotalRows(bare)).isLessThan(WRITTEN_WALK_TRIPWIRE);
   }
 
   @Test
@@ -98,6 +101,40 @@ class CypherLeadingMatchBoundEndIssue14403Test extends TestHelper {
         .containsExactly("6>5");
     assertThat(rows("MATCH (p:P), (c:C)-[:ON]->(m:M WHERE m.len = 5)-[:BY]->(p)" + OPTIONAL + " RETURN p.id AS p, c.len AS m ORDER BY p"))
         .containsExactly("6>5");
+  }
+
+  @Test
+  void aTargetAnUnlabelledPatternBoundIsWalkedBackFromToo() {
+    final String sameMatch = "MATCH (p), (m:M)-[:BY]->(p)" + OPTIONAL + " RETURN sum(m.len) AS s";
+    assertThat(single(sameMatch, "s")).isEqualTo((long) MESSAGES * (MESSAGES + 1) / 2);
+    assertThat(profileTotalRows(sameMatch)).isLessThan(WRITTEN_WALK_TRIPWIRE);
+
+    final String chain = "MATCH (p), (c:C)-[:ON]->(m:M)-[:BY]->(p)" + OPTIONAL + " RETURN count(c) AS s";
+    assertThat(single(chain, "s")).isEqualTo((long) MESSAGES);
+    assertThat(profileTotalRows(chain)).isLessThan(WRITTEN_WALK_TRIPWIRE);
+  }
+
+  /**
+   * Walked back from its bound end, a single hop checks the map of that end, then the relationship, and binds its written first
+   * node last: a map or an inline WHERE that reads a variable the walk has not bound yet would be checked against a null and
+   * drop the row. Such a pattern keeps the written walk, in a later pattern of a MATCH and in a later MATCH alike.
+   */
+  @Test
+  void aPatternThatReadsWhatTheWalkBackWouldBindLastKeepsItsRows() {
+    for (final String next : new String[] { ", ", " MATCH " }) {
+      final String head = "MATCH (p:P)" + next;
+      final String tail = OPTIONAL + " RETURN p.id AS p, m.len AS m ORDER BY p";
+      // the map of the bound end reads the first node
+      assertThat(rows(head + "(m:M {len: 5})-[:BY]->(p {id: m.len + 1})" + tail)).as(next).containsExactly("6>5");
+      assertThat(rows(head + "(m:M)-[:BY]->(p {id: m.len + 1})" + tail)).as(next).hasSize(PERSONS - 1);
+      // the map and the inline WHERE of the relationship read the first node
+      assertThat(rows(head + "(m:M {len: 5})-[:BY {w: m.len}]->(p)" + tail)).as(next).containsExactly("6>5");
+      assertThat(rows(head + "(m:M {len: 5})-[r:BY WHERE r.w = m.len]->(p)" + tail)).as(next).containsExactly("6>5");
+      // what reads only the bound end, or the relationship itself, is still walked back
+      assertThat(rows(head + "(m:M)-[r:BY {w: p.id - 1}]->(p)" + tail)).as(next).hasSize(PERSONS - 1);
+      assertThat(rows(head + "(m:M)-[r:BY WHERE r.w = p.id - 1]->(p)" + tail)).as(next).hasSize(PERSONS - 1);
+      assertThat(profileTotalRows(head + "(m:M)-[r:BY WHERE r.w = p.id - 1]->(p)" + tail)).as(next).isLessThan(WRITTEN_WALK_TRIPWIRE);
+    }
   }
 
   @Test
