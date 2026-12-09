@@ -24,6 +24,7 @@ import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -63,10 +64,10 @@ class RetargetIndexedEdgeTest extends TestHelper {
   private long uniqueEntries(final RID out, final RID in) {
     long n = 0;
     final IndexCursor cursor = database.getSchema().getIndexByName("U[@out,@in]").get(new Object[] { out, in });
-    while (cursor.hasNext()) {
-      cursor.next();
-      ++n;
-    }
+    // ONLY A NON-NULL next() IS AN ENTRY: hasNext() IS OPTIMISTIC ON AN LSM CURSOR
+    while (cursor.hasNext())
+      if (cursor.next() != null)
+        ++n;
     return n;
   }
 
@@ -74,7 +75,32 @@ class RetargetIndexedEdgeTest extends TestHelper {
     try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
       final Result result = rs.next();
       assertThat(result.<Number>getProperty("totalErrors").intValue()).as("CHECK DATABASE: %s", result).isZero();
+      assertThat(result.<Number>getProperty("orphanedExternalRecords").longValue()).as("CHECK DATABASE: %s", result).isZero();
     }
+  }
+
+  /**
+   * An edge type {@code X} with a UNIQUE endpoint index and an EXTERNAL property, and three vertices of a one-bucket type whose
+   * positions take a different number of bytes in the edge's compressed endpoint prefix: {@code [near, far0, far]}, far0 at
+   * position 1 and far at position 299. The prefix is variable-length, so where the properties of the replacement start is not
+   * where they started in the record it replaced.
+   */
+  private RID[] createEdgeWithAnExternalProperty(final String blob) {
+    database.command("sql", "CREATE VERTEX TYPE N BUCKETS 1").close();
+    database.command("sql", "CREATE EDGE TYPE X UNIQUE").close();
+    database.getSchema().getType("X").createProperty("blob", Type.STRING).setExternal(true);
+
+    final RID[] rids = new RID[3];
+    database.transaction(() -> {
+      final RID[] all = new RID[300];
+      for (int i = 0; i < all.length; i++)
+        all[i] = database.newVertex("N").set("i", i).save().getIdentity();
+      rids[0] = all[0];
+      rids[1] = all[1];
+      rids[2] = all[all.length - 1];
+      all[0].asVertex().newEdge("X", all[1], "blob", blob);
+    });
+    return rids;
   }
 
   @Test
@@ -138,6 +164,79 @@ class RetargetIndexedEdgeTest extends TestHelper {
 
     assertThat(count("SELECT count(*) AS c FROM P WHERE w = 5 AND @in = " + z)).isEqualTo(1L);
     assertThat(count("SELECT count(*) AS c FROM P WHERE w = 1")).isZero();
+    assertDatabaseIsConsistent();
+  }
+
+  /**
+   * Both endpoints in one statement move the same instance twice: the second move cleans up the first replacement, from the image
+   * the instance was re-pointed at, so the UNIQUE key of the intermediate position is freed too.
+   */
+  @Test
+  void sqlUpdateOfBothEndpointsMovesTheEdgeTwice() {
+    database.transaction(() -> x.asVertex().newEdge("U", y, "w", 1));
+
+    database.transaction(() -> database.command("sql", "UPDATE U SET @in = " + z + ", @out = " + y + " WHERE @out = " + x).close());
+
+    assertThat(count("SELECT count(@rid) AS c FROM U")).isEqualTo(1L);
+    assertThat(count("SELECT count(@rid) AS c FROM U WHERE @out = " + y + " AND @in = " + z)).isEqualTo(1L);
+    assertThat(uniqueEntries(y, z)).isEqualTo(1L);
+    assertThat(uniqueEntries(x, z)).isZero();
+    assertThat(uniqueEntries(x, y)).isZero();
+    database.transaction(() -> x.asVertex().newEdge("U", z, "w", 2));
+    assertDatabaseIsConsistent();
+  }
+
+  /**
+   * The save that follows the move re-serializes the record, and the serializer reuses the EXTERNAL records of the image the
+   * instance holds. It finds them from where that image's properties start, which moved with the endpoint prefix.
+   */
+  @Test
+  void sqlUpdateOfAnEndpointOfAnEdgeWithAnExternalProperty() {
+    final String blob = "b".repeat(2048);
+    final RID[] rids = createEdgeWithAnExternalProperty(blob);
+
+    database.transaction(() -> database.command("sql", "UPDATE X SET @in = " + rids[2] + " WHERE @out = " + rids[0]).close());
+
+    try (final ResultSet rs = database.query("sql", "SELECT blob FROM X WHERE @out = " + rids[0] + " AND @in = " + rids[2])) {
+      assertThat(rs.next().<String>getProperty("blob")).isEqualTo(blob);
+      assertThat(rs.hasNext()).isFalse();
+    }
+    assertThat(count("SELECT count(@rid) AS c FROM X")).isEqualTo(1L);
+    assertDatabaseIsConsistent();
+  }
+
+  /** The same, with both endpoints moved in one statement: the second move cascades the EXTERNAL records of the first replacement. */
+  @Test
+  void sqlUpdateOfBothEndpointsOfAnEdgeWithAnExternalProperty() {
+    final String blob = "b".repeat(2048);
+    final RID[] rids = createEdgeWithAnExternalProperty(blob);
+
+    database.transaction(() -> database.command("sql",
+        "UPDATE X SET @in = " + rids[2] + ", @out = " + rids[1] + " WHERE @out = " + rids[0]).close());
+
+    try (final ResultSet rs = database.query("sql", "SELECT blob FROM X WHERE @out = " + rids[1] + " AND @in = " + rids[2])) {
+      assertThat(rs.next().<String>getProperty("blob")).isEqualTo(blob);
+      assertThat(rs.hasNext()).isFalse();
+    }
+    assertThat(count("SELECT count(@rid) AS c FROM X")).isEqualTo(1L);
+    assertDatabaseIsConsistent();
+  }
+
+  /** The Java API with an endpoint and the EXTERNAL property changed together, then saved. */
+  @Test
+  void javaSetOfTheEndpointAndAnExternalPropertyFollowedBySave() {
+    final RID[] rids = createEdgeWithAnExternalProperty("b".repeat(2048));
+    final String changed = "c".repeat(3000);
+
+    database.transaction(() -> {
+      final MutableEdge e = rids[0].asVertex().getEdges(Vertex.DIRECTION.OUT, "X").iterator().next().modify();
+      e.set("@in", rids[2]).set("blob", changed).save();
+    });
+
+    try (final ResultSet rs = database.query("sql", "SELECT blob FROM X WHERE @out = " + rids[0] + " AND @in = " + rids[2])) {
+      assertThat(rs.next().<String>getProperty("blob")).isEqualTo(changed);
+      assertThat(rs.hasNext()).isFalse();
+    }
     assertDatabaseIsConsistent();
   }
 }

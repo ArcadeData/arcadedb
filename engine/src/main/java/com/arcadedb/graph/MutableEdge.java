@@ -258,12 +258,20 @@ public class MutableEdge extends MutableDocument implements Edge {
    * Points this instance at the replacement record {@link GraphEngine#moveEdge} created, which carries the image the indexes were just
    * written from. That image stays this instance's buffer: a save after the move (the SQL {@code UPDATE ... SET @in} always saves the
    * record it updated) diffs the indexed properties against it, and with no buffer there is no original image to diff against.
+   * <p>
+   * The prefix of the image is parsed again: the endpoint RIDs are variable-length, so the replacement's properties do not start
+   * where the replaced record's did, and the serializer of that save, like the cleanup of a second move, finds the EXTERNAL records
+   * to reuse or delete from {@code propertiesStartingPosition}. The field is written directly rather than through
+   * {@link #setBuffer(Binary)}, which would clear the dirty and assignment flags the save that follows reads. The {@link Binary} is
+   * shared with the replacement instance, which is safe: every reader positions it before reading, and a save replaces a buffer
+   * rather than writing into it.
    */
   void updateIdentity(final RID newRid, final RID newOut, final RID newIn, final Binary replacementBuffer) {
     this.rid = newRid;
     this.out = newOut;
     this.in = newIn;
     this.buffer = replacementBuffer;
+    init();
   }
 
   /** Keeps an arbitrary caller value from flooding the exception message and the logs that carry it. */
