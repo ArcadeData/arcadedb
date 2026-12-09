@@ -123,7 +123,16 @@ public class MatchJoinRootStep extends AbstractExecutionStep {
         final ResultInternal result = new ResultInternal(context.getDatabase());
         for (final String prop : currentUpstream.getPropertyNames())
           result.setProperty(prop, currentUpstream.getProperty(prop));
+        MatchBindMatchedStep.copyScore(currentUpstream, result);
         result.setProperty(node.alias, candidate);
+        if (node.bindsScore) {
+          // A CORRELATED CANDIDATE WAS JUST EVALUATED, SO THE CONTEXT HOLDS ITS $score. A BUFFERED OR PREFETCHED ONE KEPT ITS OWN, BEING
+          // EVALUATED WITH EVERY OTHER CANDIDATE BEFORE THE FIRST ROW (ISSUE #14935)
+          if (correlatedCandidates != null)
+            MatchBindMatchedStep.keepScore(result, context);
+          else if (candidate instanceof Result row)
+            MatchBindMatchedStep.copyScore(row, result);
+        }
         nextResult = result;
         return;
       }
@@ -176,9 +185,17 @@ public class MatchJoinRootStep extends AbstractExecutionStep {
 
     if (buffered == null) {
       heapLimit = OperationHeapLimit.of(context, "MATCH root of " + node.alias + " joined to the rows matched before it");
-      buffered = heapLimit.materialize(new LocalResultSet(rootPlan));
+      final LocalResultSet rows = new LocalResultSet(rootPlan);
+      buffered = node.bindsScore ? heapLimit.materialize(rows, row -> keepScore(row, context)) : heapLimit.materialize(rows);
     }
     candidates = buffered.iterator();
+  }
+
+  /** Keeps in a buffered candidate the {@code $score} it was answered with: the buffer evaluates every candidate before the first row. */
+  private static Result keepScore(final Result row, final CommandContext context) {
+    if (row instanceof ResultInternal internal)
+      MatchBindMatchedStep.keepScore(internal, context);
+    return row;
   }
 
   private void closeCorrelated() {

@@ -58,9 +58,14 @@ public class MatchBindMatchedStep extends AbstractExecutionStep {
     this.scoreAlias = scoreAlias;
   }
 
-  /** Keeps in {@code row} the {@code $score} its scoring alias was just bound with, which {@code context} holds. */
+  /**
+   * Keeps in {@code row} the {@code $score} its scoring alias was just bound with, which {@code context} holds. Nothing is written
+   * when there is none: a metadata key is read before the context variable of the same name, so a null-valued one would shadow it.
+   */
   static void keepScore(final ResultInternal row, final CommandContext context) {
-    row.setMetadata(SCORE_VARIABLE, context.getVariable(SCORE_VARIABLE));
+    final Object score = context.getVariable(SCORE_VARIABLE);
+    if (score != null)
+      row.setMetadata(SCORE_VARIABLE, score);
   }
 
   /** Carries the {@code $score} kept in {@code from}, if any, to the row {@code to} that extends it. */

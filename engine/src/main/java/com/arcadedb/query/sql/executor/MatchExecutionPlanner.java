@@ -1281,8 +1281,10 @@ public class MatchExecutionPlanner {
   /**
    * The alias whose {@code where:} gives the rows their {@code $score} (issue #14935): of the aliases whose {@code where:} sets it,
    * the last one the pattern writes, as the last scoring operand of an AND gives it in SELECT. The rule follows the text, not the
-   * order the plan binds the aliases in, which depends on estimates. Its node is marked, so the step that binds it keeps the
-   * score in the row; null when no {@code where:} sets one.
+   * order the plan binds the aliases in, which depends on estimates. An alias written more than once (a closing hop back to it)
+   * takes its place from its FIRST appearance with a {@code where:}, the order {@code aliasFilters} keeps, where all of its
+   * {@code where:} conditions are joined. Its node is marked, so the step that binds it keeps the score in the row; null when no
+   * {@code where:} sets one.
    */
   private String scoreAlias(final CommandContext context) {
     String scoreAlias = null;
