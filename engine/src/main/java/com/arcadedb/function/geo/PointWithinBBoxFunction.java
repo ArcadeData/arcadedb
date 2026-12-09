@@ -25,8 +25,9 @@ import java.util.Map;
 
 /**
  * point.withinBBox(point, lowerLeft, upperRight) - checks if a point is within a bounding box.
- * All 3 arguments are maps with x/y or longitude/latitude; any other value gives {@code null}, as in Neo4j. When they carry a third coordinate (z or height) it is checked
- * against the box too; a 2D point against a 3D box, or the reverse, gives {@code null} (issue #12273).
+ * All 3 arguments are maps with x/y or longitude/latitude; any other value gives {@code null}, as in Neo4j (issue #13988).
+ * When they carry a third coordinate (z or height) it is checked against the box too; a 2D point against a 3D box, or the
+ * reverse, gives {@code null} (issue #12273).
  */
 public class PointWithinBBoxFunction implements StatelessFunction {
   @Override
