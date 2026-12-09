@@ -37,10 +37,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class Issue15025IsNullOnCollectionIndexTest extends TestHelper {
 
   @ParameterizedTest
-  @CsvSource(quoteCharacter = '"', delimiter = '|', value = { "ByItem|LIST OF STRING|BY ITEM|['a']",
-      "ByKey|MAP|BY KEY|{'k':'v'}", "ByValue|MAP|BY VALUE|{'k':'v'}" })
+  @CsvSource(quoteCharacter = '"', delimiter = '|', value = { "ByItem|LIST|BY ITEM|['a']|['b', null]",
+      "ByKey|MAP|BY KEY|{'k':'v'}|{'k2':null}", "ByValue|MAP|BY VALUE|{'k':'v'}|{'k2':null}" })
   void isNullThroughCollectionIndexAgreesWithScan(final String type, final String propertyType, final String modifier,
-      final String value) {
+      final String value, final String valueHoldingNull) {
     database.transaction(() -> {
       database.command("sql", "CREATE DOCUMENT TYPE " + type);
       database.command("sql", "CREATE PROPERTY " + type + ".p " + propertyType);
@@ -48,16 +48,23 @@ class Issue15025IsNullOnCollectionIndexTest extends TestHelper {
       database.command("sql", "INSERT INTO " + type + " SET id = 1, p = " + value);
       database.command("sql", "INSERT INTO " + type + " SET id = 2, p = null");
       database.command("sql", "INSERT INTO " + type + " SET id = 3");
+      // A collection that HOLDS a null is not a null collection: a null element must not be taken for one
+      database.command("sql", "INSERT INTO " + type + " SET id = 4, p = " + valueHoldingNull);
     });
 
     assertThat(ids("SELECT id FROM " + type + " WHERE p IS NULL ORDER BY id")).containsExactly(2, 3);
+    assertThat(ids("SELECT id FROM " + type + " WHERE NOT (p IS NOT NULL) ORDER BY id")).containsExactly(2, 3);
+    // The index cannot name the records whose collection is null: the condition is answered by a scan
+    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT id FROM " + type + " WHERE p IS NULL")) {
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).doesNotContain("FETCH FROM INDEX");
+    }
 
     database.transaction(() -> assertThat(count(
         database.command("sql", "UPDATE " + type + " SET touched = true WHERE p IS NULL"))).isEqualTo(2L));
     assertThat(ids("SELECT id FROM " + type + " WHERE touched = true ORDER BY id")).containsExactly(2, 3);
 
     database.transaction(() -> assertThat(count(database.command("sql", "DELETE FROM " + type + " WHERE p IS NULL"))).isEqualTo(2L));
-    assertThat(ids("SELECT id FROM " + type + " ORDER BY id")).containsExactly(1);
+    assertThat(ids("SELECT id FROM " + type + " ORDER BY id")).containsExactly(1, 4);
   }
 
   private List<Integer> ids(final String query) {
