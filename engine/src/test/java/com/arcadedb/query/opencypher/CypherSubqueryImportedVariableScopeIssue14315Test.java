@@ -129,6 +129,40 @@ class CypherSubqueryImportedVariableScopeIssue14315Test extends TestHelper {
   }
 
   @Test
+  void aWriteAfterTheWithDoesNotReachTheWholeGraph() {
+    // before the fix the WITH dropped `a` and the MATCH (a) after it bound every node: the DETACH DELETE removed all 5 nodes, the SET
+    // flagged all 5, the DELETE r removed both relationships
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (:A {id: 1})-[:R]->(:B {id: 2}), (:A {id: 3})-[:R]->(:B {id: 4}), (:A {id: 5})").close());
+
+    database.transaction(() -> database.command("opencypher",
+        "MATCH (a:A {id: 1}) CALL (a) { WITH 1 AS z MATCH (a) SET a.flag = true }").close());
+    assertThat(rows("MATCH (n) WHERE n.flag = true RETURN n.id AS i", "i")).containsExactly("1");
+
+    database.transaction(() -> database.command("opencypher",
+        "MATCH (a:A {id: 5}) CALL (a) { WITH 1 AS z MATCH (a)-[r]->() DELETE r }").close());
+    assertThat(rows("MATCH (:A)-[r:R]->(:B) RETURN count(r) AS c", "c")).containsExactly("2");
+
+    database.transaction(() -> database.command("opencypher",
+        "MATCH (a:A {id: 5}) CALL (a) { WITH 1 AS z MATCH (a) DETACH DELETE a }").close());
+    assertThat(rows("MATCH (n) WHERE n:A OR n:B RETURN n.id AS i ORDER BY i", "i")).containsExactly("1", "2", "3", "4");
+    assertThat(rows("MATCH (n:P) RETURN count(n) AS c", "c")).containsExactly("4");
+  }
+
+  @Test
+  void theOptionalMatchCountShortcutKeepsTheImport() {
+    // the single-hop and the chained OPTIONAL MATCH + count() shortcuts project the WITH themselves: they must give the import back
+    // as the WITH step does, or `g` silently reads null
+    assertThat(rows("MATCH (a:P {id: 1}) WITH a, 10 AS g CALL (a, g) { OPTIONAL MATCH (a)-[:R]->(q) WITH a, count(q) AS c "
+        + "RETURN c + g AS r } RETURN r", "r")).containsExactly("12");
+    assertThat(rows("MATCH (a:P {id: 1}) WITH a, 10 AS g CALL (a, g) { OPTIONAL MATCH (a)-[:R]->(m) OPTIONAL MATCH (t)-[:R]->(m) "
+        + "WITH a, count(t) AS c RETURN c + g AS r } RETURN r", "r")).containsExactly("12");
+    // and the name stays bound after it: the MATCH anchors at the outer `a`, not over every P
+    assertThat(rows("MATCH (a:P) WITH a, 10 AS g CALL (a, g) { OPTIONAL MATCH (a)-[:R]->(q) WITH a AS b, count(q) AS c "
+        + "MATCH (a)-[:R]->(n) RETURN g + c AS r, n.id AS nid } RETURN r, nid ORDER BY nid", "r", "nid")).containsExactly("12|2", "12|3");
+  }
+
+  @Test
   void aNameTheScopeClauseDoesNotImportStaysUndefined() {
     assertThatThrownBy(() -> rows("WITH 1 AS g, 2 AS h CALL (g) { UNWIND [1] AS y WITH y RETURN y + h AS r } RETURN r", "r"))
         .isInstanceOf(CommandSemanticException.class).hasMessageContaining("UndefinedVariable");

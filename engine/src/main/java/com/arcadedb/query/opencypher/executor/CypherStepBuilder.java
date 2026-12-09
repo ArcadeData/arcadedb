@@ -875,7 +875,8 @@ final class CypherStepBuilder {
           final AbstractExecutionStep chainedOptimized = aggregationShortcuts.tryOptimizeChainedOptionalMatchCount(
               matchClause, clausesInOrder, entryIndex, currentStep, context, boundVariables);
           if (chainedOptimized != null) {
-            currentStep = chainedOptimized;
+            // The count step projects the WITH it swallows: it gives the names global to the body back as the WITH does (issue #14315)
+            currentStep = withSeededBindings(chainedOptimized, context);
             // The optimization swallows the next OPTIONAL MATCH whole, so its patterns are read without ever
             // reaching this switch: fold them into the read footprint before skipping past them.
             if (clausesInOrder.get(entryIndex + 1).getType() == ClauseEntry.ClauseType.MATCH)
@@ -885,7 +886,7 @@ final class CypherStepBuilder {
             eagerness.observeClause(clausesInOrder.get(entryIndex), false, boundVariables);
             // Update boundVariables from the WITH clause
             final WithClause nextWith = ((ClauseEntry) clausesInOrder.get(entryIndex)).getTypedClause();
-            applyProjectionToScope(nextWith.getItems(), boundVariables);
+            applyWithToScope(nextWith, boundVariables);
             // the skipped WITH starts a new segment (issue #6631)
             relationshipsWalkedBefore =
                 EagerBarriers.relationshipsWalkedAfter(nextWith, currentSegmentMatchClauses, relationshipsWalkedBefore);
@@ -901,12 +902,13 @@ final class CypherStepBuilder {
           final AbstractExecutionStep optimized = aggregationShortcuts.tryOptimizeOptionalMatchCount(
               matchClause, clausesInOrder, entryIndex, currentStep, context, boundVariables);
           if (optimized != null) {
-            currentStep = optimized;
+            // The count step projects the WITH it swallows: it gives the names global to the body back as the WITH does (issue #14315)
+            currentStep = withSeededBindings(optimized, context);
             entryIndex++; // skip the WITH clause (already handled)
             eagerness.observeClause(clausesInOrder.get(entryIndex), false, boundVariables);
             // Update boundVariables from the WITH clause
             final WithClause nextWith = ((ClauseEntry) clausesInOrder.get(entryIndex)).getTypedClause();
-            applyProjectionToScope(nextWith.getItems(), boundVariables);
+            applyWithToScope(nextWith, boundVariables);
             // the skipped WITH starts a new segment (issue #6631)
             relationshipsWalkedBefore =
                 EagerBarriers.relationshipsWalkedAfter(nextWith, currentSegmentMatchClauses, relationshipsWalkedBefore);
@@ -929,9 +931,7 @@ final class CypherStepBuilder {
         // What the projection reads per row, before an aggregation drains it (issue #11005)
         eagerness.observeClause(entry, false, boundVariables);
         // An explicit WITH resets the scope to its own output variables; WITH * forwards the incoming one
-        applyProjectionToScope(withClause.getItems(), boundVariables);
-        // The names the body was seeded with are global to it: a WITH does not drop them (issue #14315)
-        boundVariables.addAll(bodySeedNames);
+        applyWithToScope(withClause, boundVariables);
         // A WITH boundary starts a new segment (issue #6631) - but a WITH that plainly forwards a
         // variable bound by a disconnected-pattern MATCH (e.g. WITH n, o) does not resolve the #6491
         // hazard for that variable, since rows still flow through it one at a time rather than being
@@ -1355,8 +1355,10 @@ final class CypherStepBuilder {
       }
       currentStep = withSeededBindings(withStep, context);
     }
-    // A sort re-projects what it sorts to the items of the WITH, so the names the WITH did not list are given back once more after it
-    return withSeededBindings(addWithOrderSkipLimit(withClause, currentStep, context, functionFactory), context);
+    final AbstractExecutionStep paged = addWithOrderSkipLimit(withClause, currentStep, context, functionFactory);
+    // A sort strips what it sorts back to the items of the WITH, so the names the WITH did not list are given back once more after
+    // it. Without a sort the steps after the projection only filter and page the rows that already have them
+    return withClause.getOrderByClause() != null ? withSeededBindings(paged, context) : paged;
   }
 
   /**
@@ -1526,6 +1528,16 @@ final class CypherStepBuilder {
     if (!forwardsAll)
       scope.clear();
     scope.addAll(projected);
+  }
+
+  /**
+   * {@link #applyProjectionToScope} for a WITH of the statement being built, the WITH an optional-match count shortcut swallows
+   * included: the names the body was seeded with stay bound when they are global to it, since a WITH does not drop them and the
+   * steps give them back to its rows (issue #14315). A MATCH of such a name after the WITH then starts at the outer row's value.
+   */
+  private void applyWithToScope(final WithClause withClause, final Set<String> boundVariables) {
+    applyProjectionToScope(withClause.getItems(), boundVariables);
+    boundVariables.addAll(bodySeedNames);
   }
 
   /**

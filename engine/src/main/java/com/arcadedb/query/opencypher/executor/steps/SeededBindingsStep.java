@@ -86,6 +86,11 @@ public class SeededBindingsStep extends AbstractExecutionStep {
     };
   }
 
+  /**
+   * The row with the seeded names it lacks. The steps this one follows (a WITH projection, an aggregation, a count shortcut, the
+   * strip after a sort) build a new map-backed row for every row they emit, so the names are set on it in place and no row is
+   * copied. Only a row of another shape (a record, a single value) is copied first.
+   */
   private Result withSeededNames(final Result row) {
     final Result outer = seed.get();
     if (outer == null)
@@ -94,14 +99,22 @@ public class SeededBindingsStep extends AbstractExecutionStep {
     for (final String name : names) {
       if (row.hasProperty(name) || !outer.hasProperty(name))
         continue;
-      if (filled == null) {
-        filled = new ResultInternal();
-        for (final String property : row.getPropertyNames())
-          filled.setProperty(property, row.getProperty(property));
-      }
+      if (filled == null)
+        filled = writable(row);
       filled.setProperty(name, outer.getProperty(name));
     }
     return filled != null ? filled : row;
+  }
+
+  private static ResultInternal writable(final Result row) {
+    // A plain map-backed row: neither a record nor a single value, both of which hold no map to write to
+    if (row instanceof ResultInternal internal && internal.getClass() == ResultInternal.class && !internal.isElement()
+        && internal.getValue() == null)
+      return internal;
+    final ResultInternal copy = new ResultInternal();
+    for (final String property : row.getPropertyNames())
+      copy.setProperty(property, row.getProperty(property));
+    return copy;
   }
 
   @Override
