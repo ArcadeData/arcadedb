@@ -124,6 +124,14 @@ public class WithStep extends AbstractExecutionStep {
           return false;
         }
 
+        // The input is asked from this frame, not from under fetchMore() and fillBuffer(): a chain of WITH clauses nests one pull
+        // per clause, so what is on that path is on the thread's stack once per clause. Without SKIP and LIMIT only, where
+        // fetchMore() asks the input before anything else; with them it may not ask it at all
+        if (withClause.getSkip() == null && withClause.getLimit() == null) {
+          openInput();
+          prevResults.hasNext();
+        }
+
         // Fetch more results
         fetchMore(nRecords);
         return bufferIndex < buffer.size();
@@ -137,11 +145,7 @@ public class WithStep extends AbstractExecutionStep {
         return buffer.get(bufferIndex++);
       }
 
-      private void fetchMore(final int n) {
-        buffer.clear();
-        bufferIndex = 0;
-
-        // Initialize prevResults on first call
+      private void openInput() {
         if (prevResults == null) {
           if (hasPrevious) {
             prevResults = prev.syncPull(context, nRecords);
@@ -170,6 +174,13 @@ public class WithStep extends AbstractExecutionStep {
             };
           }
         }
+      }
+
+      private void fetchMore(final int n) {
+        buffer.clear();
+        bufferIndex = 0;
+
+        openInput();
 
         // Evaluate SKIP/LIMIT expressions (only when not deferred to downstream)
         final Integer limit = !skipLimitDeferred && withClause.getLimit() != null

@@ -496,15 +496,132 @@ class CypherMergeDeleteVisibilityTest {
       assertThat(explain("UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH count(*) AS n MERGE (c:C {g: n % 4}) RETURN count(*) AS c"))
           .doesNotContain(EAGER);
     }
+  }
 
-    private static long expectedRows(final int rows) {
-      final long[] perGroup = new long[4];
-      for (int i = 1; i <= rows; i++)
-        perGroup[i % 4]++;
-      long expected = 0;
-      for (int i = 1; i <= rows; i++)
-        expected += perGroup[i % 4];
-      return expected;
+  /**
+   * Issue #15227: a MERGE that looks up a label a {@code CALL { CREATE }} (or {@code CALL { MERGE }}) before it creates matched only
+   * the nodes the subquery had created so far, so past 200 rows the answer depended on how many rows the statement carried. A
+   * subquery body always creates when it holds a CREATE, so the upsert exemption of two MERGE clauses never applies to it.
+   */
+  @Nested
+  class Issue15227MergeReadsWhatAnEarlierSubqueryCreated extends StatementRunner {
+    private static final String LOOKUP_OF_CREATED_LABEL =
+        "UNWIND range(1, %d) AS i CALL (i) { CREATE (:C {id: i, g: i %% 4}) } MERGE (c:C {g: i %% 4}) RETURN count(*) AS c";
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 12, 200, 201, 250, 1000 })
+    void theMergeMatchesEveryNodeTheSubqueryCreated(final int rows) {
+      assertThat(single(String.format(LOOKUP_OF_CREATED_LABEL, rows))).isEqualTo(expectedRows(rows));
+      assertThat(single("MATCH (c:C) RETURN count(c) AS c")).as("the MERGE created nothing").isEqualTo(rows);
     }
+
+    @Test
+    void theBarrierIsPlannedBetweenTheSubqueryAndTheMerge() {
+      assertThat(explain(String.format(LOOKUP_OF_CREATED_LABEL, 250))).contains(EAGER);
+    }
+
+    @Test
+    void aMergeByTheKeyTheSubqueryCreatedPlansTheBarrier() {
+      // a CREATE always creates: the MERGE of every row finds the node of every row with its key, 2 per key by the clause order
+      final String statement = "UNWIND range(1, 250) AS i CALL (i) { CREATE (:A {id: i % 125}) } MERGE (a:A {id: i % 125}) RETURN count(*) AS c";
+
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isEqualTo(500L);
+      assertThat(single("MATCH (a:A) RETURN count(a) AS c")).isEqualTo(250L);
+    }
+
+    @Test
+    void theMergeMatchesEveryNodeASubqueryMergeCreated() {
+      assertThat(single("UNWIND range(1, 250) AS i CALL (i) { MERGE (:C {id: i, g: i % 4}) } MERGE (c:C {g: i % 4}) RETURN count(*) AS c"))
+          .isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void theMergeMatchesEveryNodeANestedSubqueryCreated() {
+      assertThat(single("UNWIND range(1, 250) AS i CALL (i) { CALL (i) { CREATE (:C {id: i, g: i % 4}) } } "
+          + "MERGE (c:C {g: i % 4}) RETURN count(*) AS c")).isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void theMergeMatchesEveryNodeAUnionBranchCreated() {
+      assertThat(single("UNWIND range(1, 250) AS i CALL (i) { MATCH (z:Missing) RETURN z UNION CREATE (z:C {id: i, g: i % 4}) RETURN z } "
+          + "MERGE (c:C {g: i % 4}) RETURN count(*) AS c")).isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void theMergeMatchesEveryNodeAForeachOfTheSubqueryCreated() {
+      assertThat(single("UNWIND range(1, 250) AS i CALL (i) { FOREACH (x IN [1] | CREATE (:C {id: i, g: i % 4})) } "
+          + "MERGE (c:C {g: i % 4}) RETURN count(*) AS c")).isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void aLookupOfTheRelationshipsTheSubqueryCreatesMatchesAllOfThem() {
+      assertThat(single("UNWIND range(1, 250) AS i CALL (i) { CREATE (:X {id: i, g: i % 4})-[:R]->(:Y {id: i}) } "
+          + "MERGE (x:X {g: i % 4})-[r:R]->(y:Y) RETURN count(*) AS c")).isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void aLookupOfARelationshipTypeTheSubqueryCreatesPlansTheBarrier() {
+      // the relationship of the subquery joins nodes bound outside it, so only its type is created
+      drain("UNWIND range(1, 250) AS i CREATE (:X {id: i}), (:Y {id: i})");
+
+      assertThat(explain("MATCH (x:X) WITH x CALL (x) { MATCH (y:Y {id: x.id}) CREATE (x)-[:R]->(y) } "
+          + "MERGE (:Q {g: x.id % 4})-[:R]->(:W) RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    @Test
+    void theMergeMatchesEveryNodeAWriteProcedureOfTheSubqueryCreated() {
+      assertThat(single("UNWIND range(1, 250) AS i CALL (i) { CALL merge.node(['C'], {id: i, g: i % 4}) YIELD node RETURN node } "
+          + "MERGE (c:C {g: i % 4}) RETURN count(*) AS c")).isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void anUpsertByTheKeysOfASubqueryMergeKeepsStreaming() {
+      // a unique key finds the one node whichever MERGE created it, as for two MERGE clauses of the outer statement
+      final String statement = "UNWIND range(1, 250) AS i CALL (i) { MERGE (a:P {id: i}) } MERGE (b:P {id: i + 1}) RETURN count(*) AS c";
+
+      assertThat(explain(statement)).doesNotContain(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+      assertThat(single("MATCH (p:P) RETURN count(p) AS c")).isEqualTo(251L);
+    }
+
+    @Test
+    void aMergeOfAnotherLabelKeepsStreaming() {
+      final String statement = "UNWIND range(1, 250) AS i CALL (i) { CREATE (:C {id: i, g: i % 4}) } MERGE (d:D {g: i % 4}) RETURN count(*) AS c";
+
+      assertThat(explain(statement)).doesNotContain(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+      assertThat(single("MATCH (d:D) RETURN count(d) AS c")).isEqualTo(4L);
+    }
+
+    @Test
+    void aNodeTheSubqueryOnlyReferencesIsNotCreated() {
+      // (s) is the node the body matched: the body creates a B and an R, neither of which the MERGE of D looks up
+      drain("UNWIND range(1, 250) AS i CREATE (:Seed {i: i})");
+      final String statement = "UNWIND range(1, 250) AS i CALL (i) { MATCH (s:Seed {i: i}) CREATE (s)-[:R]->(:B) } "
+          + "MERGE (d:D {g: i % 4}) RETURN count(*) AS c";
+
+      assertThat(explain(statement)).doesNotContain(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+    }
+
+    @Test
+    void anImportedNodeIsNotCreated() {
+      drain("UNWIND range(1, 250) AS i CREATE (:Seed {i: i})");
+      final String statement = "MATCH (s:Seed) CALL (s) { CREATE (s)-[:R]->(:B) } MERGE (d:D {g: s.i % 4}) RETURN count(*) AS c";
+
+      assertThat(explain(statement)).doesNotContain(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+    }
+  }
+
+  private static long expectedRows(final int rows) {
+    final long[] perGroup = new long[4];
+    for (int i = 1; i <= rows; i++)
+      perGroup[i % 4]++;
+    long expected = 0;
+    for (int i = 1; i <= rows; i++)
+      expected += perGroup[i % 4];
+    return expected;
   }
 }

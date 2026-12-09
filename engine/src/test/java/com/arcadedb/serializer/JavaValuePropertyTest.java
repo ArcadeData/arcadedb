@@ -37,12 +37,14 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -388,7 +390,8 @@ class JavaValuePropertyTest extends TestHelper {
   /**
    * Census over {@code Type.TYPES_BY_USERTYPE}, the table {@code Type.validateValue} accepts a value by: every Java class it maps
    * to a type must be one the serializer can write, or a value the schema layer accepts is dropped at save. Character (#12021)
-   * and Enum (#12624) were both in the table and both dropped. A class added to the table needs a sample below.
+   * and Enum (#12624) were both in the table and both dropped. java.time.Duration and Period (#13935) were missing from the table
+   * while a declared DURATION property accepted them. A class added to the table needs a sample below.
    */
   @Test
   void everyClassTypeMapsIsWrittenByTheSerializer() throws Exception {
@@ -467,6 +470,8 @@ class JavaValuePropertyTest extends TestHelper {
     samples.put(OffsetTime.class, OffsetTime.now());
     samples.put(LocalTime.class, LocalTime.now());
     samples.put(CypherDuration.class, new CypherDuration(1, 2, 3, 4));
+    samples.put(Duration.class, Duration.ofSeconds(3, 4));
+    samples.put(Period.class, Period.of(1, 2, 3));
     return samples;
   }
 

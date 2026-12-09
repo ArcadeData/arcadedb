@@ -2049,7 +2049,7 @@ public class GraphEngine {
     ((RecordEventsRegistry) database.getEvents()).onAfterDelete(edge);
     ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
 
-    edge.updateIdentity(newEdge.getIdentity(), newOut, newIn);
+    edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
   }
 
   /**

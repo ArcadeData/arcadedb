@@ -1368,7 +1368,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
     final List<Identifiable> found = new ArrayList<>();
     IndexCursor rest = null;
     try {
-      final IndexCursor cursor = index.range(true, from, true, to, true);
+      // The guarded range: past the entries read whole below, the rest streams to a caller that has no scan to fall back on, and
+      // it must raise rather than end early when a concurrent DDL changes the index meanwhile (issue #14062)
+      final IndexCursor cursor = index.rangeForQuery(true, from, true, to, true);
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early
@@ -1875,19 +1877,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * (multiple labels, all required).
    */
   private List<String> resolveEffectiveLabels(final Result currentInputResult) {
-    final List<String> staticLabels = pattern.getLabels();
     if (!pattern.hasDynamicLabels())
-      return staticLabels;
-
-    final List<String> result = new ArrayList<>(staticLabels.size() + pattern.getDynamicLabels().size());
-    result.addAll(staticLabels);
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynExpr : pattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(result, evaluator.evaluate(dynExpr, currentInputResult, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && pattern.isLabelDisjunction() ? List.of() : result;
+      return pattern.getLabels();
+    return DynamicNodeLabels.resolveForMatch(pattern, currentInputResult, evaluator, context);
   }
 
   /**

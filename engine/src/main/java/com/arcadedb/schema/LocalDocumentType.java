@@ -1029,7 +1029,10 @@ public class LocalDocumentType implements DocumentType {
     // Best effort: leadership or the peer set can still change before the session opens. A refusal from the session is
     // then met by the rollback below; this check only keeps the common refusal from moving any file at all.
     database.checkFileRenamesCanBePublished();
+    database.runFileRenames(() -> moveFilesAndPublish(database, oldName, newName));
+  }
 
+  private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
     final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(database.getFileManager());
 
     // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
@@ -3981,6 +3984,24 @@ public class LocalDocumentType implements DocumentType {
       for (final String alias : aliases)
         if (type.equalsIgnoreCase(alias))
           return true;
+    return false;
+  }
+
+  /**
+   * Whether this type is {@code type} or one of its sub types, by identity: no name is read, so a concurrent
+   * {@code ALTER TYPE ... NAME}, which publishes the new name while the type still answers to the old one, cannot make the answer
+   * depend on which of the two names a comparison read (issue #12758).
+   */
+  public boolean inheritsFrom(final DocumentType type) {
+    if (type == this)
+      return true;
+    if (superTypes.isEmpty())
+      return false;
+    // each type above this one once, as isSubTypeOf walks it: a recursion over superTypes visits a shared ancestor once per path
+    final LocalDocumentType[] lineage = getLineage();
+    for (int i = 1; i < lineage.length; i++)
+      if (lineage[i] == type)
+        return true;
     return false;
   }
 
