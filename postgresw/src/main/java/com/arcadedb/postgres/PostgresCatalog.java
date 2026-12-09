@@ -3178,6 +3178,23 @@ public class PostgresCatalog {
   }
 
   /**
+   * The name of the relation row type {@code oid} is, as {@code format_type} prints it, among the relations the user bound to
+   * {@code database}'s context may read (issue #13978), or null for an OID that is none: what a refused Bind parameter is named by.
+   * Name order decides a collision, as in {@link Context#rowTypeNamed}. Walks the schema, so it is for an error path only.
+   */
+  static String rowTypeNameOf(final Database database, final long oid) {
+    if (database == null || oid < FIRST_USER_OID || oid >= FIRST_USER_OID + OID_SPACE)
+      return null;
+    String found = null;
+    for (final DocumentType type : readableTypes(database)) {
+      final String name = type.getName();
+      if (rowTypeOidOf(name) == oid && (found == null || name.compareTo(found) < 0))
+        found = name;
+    }
+    return found == null ? null : PostgresCatalogIndexes.quoteIdentifier(found);
+  }
+
+  /**
    * The OID of the {@code _RETURN} rule of a materialized view, its {@code pg_rewrite.oid} (issue #10976): stable for the same reason
    * {@link #oidOf} is, and drawn apart from the view's own OID and its row type's.
    */

@@ -21,8 +21,10 @@ package com.arcadedb;
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.TypeBuilder;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
@@ -262,8 +264,8 @@ public enum GlobalConfiguration {
       Boolean.class, true),
 
   TX_WAL_FILES("arcadedb.txWalFiles", SCOPE.DATABASE,
-      "Number of concurrent files to use for tx log. 0 or a negative value = available cores, which is also the default",
-      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1)),
+      "Number of concurrent files to use for tx log, at most 1024. 0 or a negative value = available cores, which is also the default",
+      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1), null, () -> TransactionManager.MAX_WAL_FILES),
 
   TX_WAL_IDLE_TIMEOUT("arcadedb.txWalIdleTimeout", SCOPE.DATABASE, """
       Milliseconds a WAL file of the pool can stay without writes before the WAL housekeeping closes and removes it, \
@@ -280,8 +282,9 @@ public enum GlobalConfiguration {
       "Run a SQL script whose statements are ALL schema definition DDL inside a single schema recording session, so the batch is persisted - and, under HA, replicated as one Raft entry - once instead of once per statement (issue #6990). The trade is that the database write lock, and the schema recording session with it, are held for the whole script instead of once per statement. Under HA an ordinary commit on the leader waits out an active recording session for at most arcadedb.ha.quorumTimeout before proceeding anyway, so a script whose execution outlasts that widens the window the #4083 guard covers - a window a long index build already opens today. Set to false to go back to one session per statement",
       Boolean.class, true),
 
-  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE, "Default number of buckets to create per type", Integer.class,
-      1),
+  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE,
+      "Default number of buckets to create per type, from 1 to 32 (the most a type can be created with)", Integer.class, 1, () -> 1,
+      () -> TypeBuilder.MAX_BUCKETS),
 
   BUCKET_DEFAULT_PAGE_SIZE("arcadedb.bucketDefaultPageSize", SCOPE.DATABASE,
       "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Default is 64KB",
@@ -986,8 +989,8 @@ public enum GlobalConfiguration {
       from a slow legitimate query. This is checked on the token stream before any parse is attempted, so a query \
       past the limit is rejected in O(n) time with a normal parse error. Real-world queries rarely nest more than a \
       handful of parentheses, so the default is deliberately generous. Raise it only if a legitimate, deeply-nested \
-      or generated query needs it.""",
-      Integer.class, 200),
+      or generated query needs it. Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   // OPENCYPHER
   OPENCYPHER_STATEMENT_CACHE("arcadedb.opencypher.statementCache", SCOPE.DATABASE,
@@ -1086,7 +1089,8 @@ public enum GlobalConfiguration {
       produces no row for minutes is bounded too, not only one that streams rows. Covers SQL and openCypher, \
       including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
-      time than this setting allows but not for more. Gremlin and the other polyglot scripting \
+      time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
+      whatever the loop does. The other polyglot scripting \
       engines are NOT covered - they have their own arcadedb.polyglotCommand.timeout - and neither is regular \
       expression backtracking, which arcadedb.command.regexTimeout bounds separately. On an HA follower a write \
       forwarded to the leader is waited for this long plus arcadedb.ha.quorumTimeout and \
@@ -1196,7 +1200,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers and the eager \
-      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1217,7 +1221,8 @@ public enum GlobalConfiguration {
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
       arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
-      for a large Bolt PULL, which takes a slot for each batch of rows it reads), and a query started from inside a \
+      for a result read over several messages: a large Bolt PULL and a gRPC stream take a slot for each batch of rows they \
+      read, and hold none while they wait for the client), and a query started from inside a \
       running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
@@ -1360,8 +1365,9 @@ public enum GlobalConfiguration {
       levels is enough to exhaust the default JVM thread stack with a payload of only a few KB; a query past this \
       limit is rejected as a normal parse error instead of crashing the worker thread with a StackOverflowError. Real-world queries rarely nest \
       more than a handful of levels, so the default is deliberately generous while staying far below the point \
-      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it.""",
-      Integer.class, 200),
+      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it. \
+      Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   CYPHER_MAX_CLAUSES("arcadedb.cypher.maxClauses", SCOPE.DATABASE,
       """
@@ -2597,9 +2603,11 @@ public enum GlobalConfiguration {
           + "legitimately import from internal hosts", Boolean.class, true),
 
   SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS("arcadedb.server.security.importAllowedLocalPaths", SCOPE.SERVER,
-      "Comma-separated list of directories the SQL `IMPORT DATABASE` command is allowed to read local files from (`file://` "
-          + "and plain paths). When empty (default) no restriction is applied. When set, any import from a path outside the "
-          + "listed directories is rejected, mitigating arbitrary local file read. `classpath://` resources are always allowed",
+      "Comma-separated list of directories the SQL `IMPORT DATABASE` command and the openCypher `LOAD CSV` clause are allowed to "
+          + "read local files from (`file://` and plain paths). When set, a path outside the listed directories is refused to "
+          + "every user. When empty (default), local paths are available to the server administrator (root) and refused to every "
+          + "other user; an embedded application with no user keeps them. To give the users of a server local files again, list "
+          + "the directories they may read. `classpath://` resources of `IMPORT DATABASE` are always allowed",
       String.class, ""),
 
   // HA
@@ -2826,8 +2834,10 @@ public enum GlobalConfiguration {
 
   HA_SNAPSHOT_THRESHOLD("arcadedb.ha.snapshotThreshold", SCOPE.SERVER,
       """
-      Number of Raft log entries after which the leader automatically takes a snapshot. \
-      Lower values cause more frequent snapshots and earlier log compaction.""",
+      Number of Raft log entries after which every node automatically takes a snapshot. \
+      Lower values cause more frequent snapshots and earlier log compaction. The snapshot is normally taken \
+      at three quarters of this count by the log compaction thread, which forces the data files ahead of it \
+      so the apply thread does not stall on them; the count itself is the backstop.""",
       Long.class, 100_000L),
 
   HA_SNAPSHOT_INTERVAL("arcadedb.ha.snapshotInterval", SCOPE.SERVER,
@@ -3637,7 +3647,8 @@ public enum GlobalConfiguration {
 
   BOLT_WEBSOCKET_MAX_FRAME_SIZE("arcadedb.bolt.websocket.maxFrameSize", SCOPE.SERVER,
       "Maximum payload size in bytes accepted for a single BOLT WebSocket frame. Frames declaring a larger size are rejected before allocation, "
-          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Default is 16MB",
+          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Until the connection "
+          + "has authenticated, frames above 2MB are rejected whatever this setting is. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   // The three *_SIZE/*_LENGTH settings below are defense in depth at different layers of the same BOLT ingest
@@ -3650,7 +3661,8 @@ public enum GlobalConfiguration {
       Maximum total size in bytes accepted for a single BOLT protocol message after chunk reassembly. BOLT frames \
       a message as a sequence of chunks terminated by a zero-length chunk; without a bound on the reassembled \
       total, a client that never sends the terminator grows the reassembly buffer unbounded, before the BOLT \
-      handshake or authentication. A larger message is refused and the connection is closed. Default is 16MB""",
+      handshake or authentication. A larger message is refused and the connection is closed. Until the connection \
+      has authenticated, messages above 2MB are refused whatever this setting is. Default is 16MB""",
       Integer.class, 16 * 1024 * 1024),
 
   BOLT_PACKSTREAM_MAX_VALUE_LENGTH("arcadedb.bolt.packstream.maxValueLength", SCOPE.SERVER, """
@@ -3715,6 +3727,19 @@ public enum GlobalConfiguration {
 
   GRPC_TLS_KEY("arcadedb.grpc.tls.key", SCOPE.SERVER,
       "Path of the PEM private key served by the gRPC endpoint when arcadedb.grpc.tls.enabled is true", String.class, null),
+
+  GRPC_TLS_CLIENT_AUTH("arcadedb.grpc.tls.clientAuth", SCOPE.SERVER, """
+      Whether the TLS gRPC endpoint asks connecting clients for a certificate (mutual TLS): 'NONE' never asks, 'OPTIONAL' \
+      asks and verifies a certificate the client presents but also accepts a client that presents none, 'REQUIRE' refuses \
+      the handshake of a client without a certificate chaining to arcadedb.grpc.tls.trustCertificate. Applies to the \
+      standard and the xDS server. Any value other than 'NONE' needs arcadedb.grpc.tls.enabled=true and \
+      arcadedb.grpc.tls.trustCertificate, otherwise the plugin refuses to start. The client certificate secures the \
+      transport only: the user name and password are still required. Default is 'NONE'""",
+      String.class, "NONE"),
+
+  GRPC_TLS_TRUST_CERTIFICATE("arcadedb.grpc.tls.trustCertificate", SCOPE.SERVER, """
+      Path of the PEM bundle of CA certificates a client certificate must chain to when arcadedb.grpc.tls.clientAuth is \
+      'OPTIONAL' or 'REQUIRE'""", String.class, null),
 
   GRPC_MAX_MESSAGE_SIZE("arcadedb.grpc.maxMessageSize", SCOPE.SERVER,
       "Maximum gRPC message size, in megabytes (minimum 1): the largest message the server accepts, and the largest result it "
@@ -3955,6 +3980,7 @@ public enum GlobalConfiguration {
    * it here would load that class while this enum is still initializing.
    */
   private final        IntSupplier              minimum;
+  private final        IntSupplier              maximum;
   public final static  String                   PREFIX = "arcadedb.";
   // Issue #7281: set for the duration of readConfiguration(), so DUMP_CONFIG_AT_STARTUP's callback can tell a
   // startup pass that has not finished applying the other settings from a later write it can dump straight away.
@@ -4046,6 +4072,12 @@ public enum GlobalConfiguration {
     this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum);
   }
 
+  /** A setting with a floor, a ceiling or both: {@code null} for the side that has none. */
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final IntSupplier minimum, final IntSupplier maximum) {
+    this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum, maximum);
+  }
+
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed) {
     this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, null);
@@ -4054,6 +4086,12 @@ public enum GlobalConfiguration {
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
                       final IntSupplier minimum) {
+    this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, minimum, null);
+  }
+
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
+                      final IntSupplier minimum, final IntSupplier maximum) {
     this.key = iKey;
     this.scope = scope;
     this.description = iDescription;
@@ -4065,6 +4103,7 @@ public enum GlobalConfiguration {
     this.callbackIfNoSet = callbackIfNoSet;
     this.allowed = allowed;
     this.minimum = minimum;
+    this.maximum = maximum;
   }
 
   /**
@@ -4782,11 +4821,22 @@ public enum GlobalConfiguration {
     if (minimum != null && coerced instanceof Number number && number.longValue() < minimum.getAsInt())
       throw new IllegalArgumentException(
           "Global setting '" + key + "=" + coerced + "' is not valid. Minimum is " + minimum.getAsInt());
+    // The ceiling of a setting whose value is a size or a count the engine allocates for or loops over: a value past it is not a
+    // choice, it is a database that cannot be opened (a stored arcadedb.txWalFiles of 2147483647 failed every later open with an
+    // OutOfMemoryError) or a type that cannot be created
+    if (maximum != null && coerced instanceof Number number && number.longValue() > maximum.getAsInt())
+      throw new IllegalArgumentException(
+          "Global setting '" + key + "=" + coerced + "' is not valid. Maximum is " + maximum.getAsInt());
   }
 
   /** The smallest value this setting accepts, or {@code null} when it has no floor. */
   public Integer getMinimum() {
     return minimum != null ? minimum.getAsInt() : null;
+  }
+
+  /** The largest value this setting accepts, or {@code null} when it has no ceiling. */
+  public Integer getMaximum() {
+    return maximum != null ? maximum.getAsInt() : null;
   }
 
   /**

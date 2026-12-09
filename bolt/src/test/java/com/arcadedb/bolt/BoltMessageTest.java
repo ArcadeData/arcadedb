@@ -25,6 +25,7 @@ import com.arcadedb.bolt.packstream.PackStreamWriter;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -471,6 +472,26 @@ class BoltMessageTest {
   }
 
   @Test
+  void parseRunKeepsAStatementThatIsMissingOrNotAStringForTheHandlerToRefuse() throws Exception {
+    // Issue #13826: the statement field was cast to String while parsing, so a non-string one threw a ClassCastException
+    final Object[][] cases = { { null, "NONE" }, { 42L, "INTEGER" }, { Map.of("a", 1L), "MAP" }, { List.of("x"), "LIST" },
+        { true, "BOOLEAN" }, { 1.5, "FLOAT" }, { "RETURN 1", "STRING" } };
+    for (final Object[] c : cases) {
+      final PackStreamWriter writer = new PackStreamWriter();
+      writer.writeStructureHeader(BoltMessage.RUN, 3);
+      writer.writeValue(c[0]);
+      writer.writeMap(Map.of());
+      writer.writeMap(Map.of());
+
+      final PackStreamReader reader = new PackStreamReader(writer.toByteArray());
+      final RunMessage msg = (RunMessage) BoltMessage.parse((PackStreamReader.StructureValue) reader.readValue());
+
+      assertThat(msg.getStatementType()).as("statement %s", c[0]).isEqualTo(c[1]);
+      assertThat(msg.getQuery()).as("statement %s", c[0]).isEqualTo(c[0] instanceof String ? c[0] : null);
+    }
+  }
+
+  @Test
   void parseRunMessageMinimalFields() throws Exception {
     final PackStreamWriter writer = new PackStreamWriter();
     writer.writeStructureHeader(BoltMessage.RUN, 1);
@@ -693,6 +714,81 @@ class BoltMessageTest {
 
     assertThat(msg).isInstanceOf(RouteMessage.class);
     assertThat(((RouteMessage) msg).getDatabase()).isEqualTo("neo4j");
+  }
+
+  // The user a request is to run as is exposed from the Bolt 4.4+ extra map, as the request carried it
+  @Test
+  void parseRouteMessageExposesTheUserToRunAs() throws Exception {
+    final PackStreamWriter writer = new PackStreamWriter();
+    writer.writeStructureHeader(BoltMessage.ROUTE, 3);
+    writer.writeMap(Map.of());
+    writer.writeList(List.of());
+    writer.writeMap(Map.of("db", "neo4j", "imp_user", "alice"));
+
+    final RouteMessage route = (RouteMessage) BoltMessage.parse((PackStreamReader.StructureValue) new PackStreamReader(writer.toByteArray()).readValue());
+
+    assertThat(route.getImpUser()).isEqualTo("alice");
+    assertThat(route.getDatabase()).isEqualTo("neo4j");
+  }
+
+  @Test
+  void parseRouteMessageKeepsAUserToRunAsThatIsNotAString() throws Exception {
+    final PackStreamWriter writer = new PackStreamWriter();
+    writer.writeStructureHeader(BoltMessage.ROUTE, 3);
+    writer.writeMap(Map.of());
+    writer.writeList(List.of());
+    writer.writeMap(Map.of("imp_user", 7L));
+
+    final RouteMessage route = (RouteMessage) BoltMessage.parse((PackStreamReader.StructureValue) new PackStreamReader(writer.toByteArray()).readValue());
+
+    assertThat(route.getImpUser()).isEqualTo(7L);
+  }
+
+  @Test
+  void parseRouteMessageWithNoUserToRunAs() throws Exception {
+    // a null value, an empty one, a key that is absent, an empty extra map and the pre-4.4 db::String shape
+    final Map<String, Object> nullUser = new HashMap<>();
+    nullUser.put("db", "neo4j");
+    nullUser.put("imp_user", null);
+
+    for (final Object third : new Object[] { nullUser, Map.of("imp_user", ""), Map.of("db", "neo4j"), Map.of(), "neo4j", null }) {
+      final PackStreamWriter writer = new PackStreamWriter();
+      writer.writeStructureHeader(BoltMessage.ROUTE, 3);
+      writer.writeMap(Map.of());
+      writer.writeList(List.of());
+      writer.writeValue(third);
+
+      final RouteMessage route = (RouteMessage) BoltMessage.parse(
+          (PackStreamReader.StructureValue) new PackStreamReader(writer.toByteArray()).readValue());
+
+      if (third instanceof Map<?, ?> map && "".equals(map.get("imp_user")))
+        assertThat(route.getImpUser()).as("third field %s", third).isEqualTo("");
+      else
+        assertThat(route.getImpUser()).as("third field %s", third).isNull();
+    }
+  }
+
+  @Test
+  void parseRunAndBeginExposeTheUserToRunAs() throws Exception {
+    final PackStreamWriter run = new PackStreamWriter();
+    run.writeStructureHeader(BoltMessage.RUN, 3);
+    run.writeString("RETURN 1");
+    run.writeMap(Map.of());
+    run.writeMap(Map.of("imp_user", "alice"));
+    assertThat(((RunMessage) BoltMessage.parse((PackStreamReader.StructureValue) new PackStreamReader(run.toByteArray()).readValue())).getImpUser())
+        .isEqualTo("alice");
+
+    final PackStreamWriter begin = new PackStreamWriter();
+    begin.writeStructureHeader(BoltMessage.BEGIN, 1);
+    begin.writeMap(Map.of("imp_user", "alice"));
+    assertThat(((BeginMessage) BoltMessage.parse((PackStreamReader.StructureValue) new PackStreamReader(begin.toByteArray()).readValue())).getImpUser())
+        .isEqualTo("alice");
+
+    final PackStreamWriter plain = new PackStreamWriter();
+    plain.writeStructureHeader(BoltMessage.BEGIN, 1);
+    plain.writeMap(Map.of());
+    assertThat(((BeginMessage) BoltMessage.parse((PackStreamReader.StructureValue) new PackStreamReader(plain.toByteArray()).readValue())).getImpUser())
+        .isNull();
   }
 
   @Test

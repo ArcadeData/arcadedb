@@ -183,6 +183,8 @@ public class CoreApiSpec implements OpenApiContributor {
       {"$rid": "#12:0"} for a link to a record rather than its text, \
       {"$decimal": "0.10"} for a DECIMAL with its scale kept rather than a double, \
       {"$datetime": 1700000000123} for a DATETIME from epoch milliseconds, \
+      {"$double": "NaN"}, {"$double": "PosInfinity"}, {"$double": "NegInfinity"} and the same under "$float" for the \
+      non-finite DOUBLE and FLOAT values JSON has no number for, \
       {"$localDateTime": "2024-02-29T13:14:15"}, {"$instant": "2023-11-14T22:13:20.123Z"} and \
       {"$zonedDateTime": "2024-01-01T10:00:00+01:00[Europe/Rome]"} for the date-time types, as ISO-8601 text. \
       A marker that does not decode, or a '$decimal' beyond the limits of a JSON number (1000 characters, an \
@@ -1353,7 +1355,8 @@ public class CoreApiSpec implements OpenApiContributor {
       entry.getValue().addHeaderObject(SESSION_PARTIAL_COMMIT_HEADER, SpecBuilders.stringHeader("""
           Present, with the value 'true', only when this request ran inside a transaction named by \
           'arcadedb-session-id' AND that transaction published a commit while the request was executing - \
-          which is what a statement carrying an explicit 'BATCH n' boundary does. It says part of the \
+          which is what a statement carrying an explicit 'BATCH n' boundary does - or the request changed \
+          the schema, which no rollback takes back. It says part of the \
           caller's transaction is already durable and cannot be rolled back, so a client that retries its \
           transaction block on a conflict must NOT replay it: the replay would apply the durable part a \
           second time. Absent on every other response, including one from a request that ran outside a \
@@ -1507,6 +1510,11 @@ public class CoreApiSpec implements OpenApiContributor {
         NOT nested under a 'properties' object. The '@' prefix is reserved: a key starting with '@' that is not one \
         of @type, @class, @id, @from or @to is refused with a 400 naming the line, and so is a 'properties' key \
         carrying an object, because both can only ever be a misread of this encoding.
+
+        JSON has no number for NaN and the infinities, and a bare NaN or Infinity token is read as the STRING of that \
+        name. A non-finite DOUBLE or FLOAT property is sent as {"$double": "NaN"}, {"$double": "PosInfinity"}, \
+        {"$double": "NegInfinity"} or the same under "$float", alone or as an item of a list or an object, the markers \
+        the command parameters take. A marker that does not decode is refused with a 400 naming the line.
 
         The control keys and the '@type' values are matched case-sensitively: '@Type' is not '@type' and is refused \
         as an unknown control key, and 'Vertex' is not 'vertex'. Only the CSV boolean literals 'true' and 'false' \

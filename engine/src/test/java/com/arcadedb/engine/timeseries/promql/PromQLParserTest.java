@@ -356,7 +356,7 @@ class PromQLParserTest {
     // The pre-existing guard must keep working unchanged for a range that does not overflow.
     assertThatThrownBy(() -> new PromQLEvaluator(null).evaluateRange(UP, 0L, 2_000_000_000L, 1_000L))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("maximum of 1000000");
+        .hasMessageContaining("maximum of 11000");
   }
 
   // #6807
