@@ -154,6 +154,31 @@ public class Issue15386InsertBidirectionalFailedChunkReplayIT extends BaseGrpcSe
     assertThat(storedRows(1, 2, 3)).as("n = 1, once").isEqualTo(1);
   }
 
+  /**
+   * A chunk can also come back normally with a failed row: the second {@code n = 1} collides at save, the chunk is applied with
+   * {@code failed = 1} and nothing is thrown. It was answered as failed in part all the same, so its replay is not a zero-count
+   * success either: the client is told to resend the rows its acknowledgement listed as failed under a new sequence.
+   */
+  @Test
+  void aReplayOfAChunkThatReturnedWithAFailedRowIsAnsweredAsFailedToo() throws Exception {
+    final BidiSession session = new BidiSession(InsertOptions.TransactionMode.PER_BATCH, 10);
+    final BatchAck partly = session.sendChunk(1, 1, 1);
+    assertThat(partly.getInserted()).as("the first n = 1 is stored").isEqualTo(1);
+    assertThat(partly.getFailed()).as("the second n = 1 collides at save, and the chunk is applied").isEqualTo(1);
+
+    final BatchAck replay = session.sendChunk(1, 1, 1);
+    assertThat(replay.getInserted()).isZero();
+    assertThat(replay.getFailed()).as("the 2 rows of the replay, none applied").isEqualTo(2);
+    assertThat(replay.getErrorsList()).hasSize(1);
+    assertThat(replay.getErrors(0).getCode()).isEqualTo(CHUNK_ALREADY_FAILED);
+
+    final InsertSummary summary = session.commit();
+    assertThat(summary.getReceived()).as("the replay does not count its rows a second time").isEqualTo(2);
+    assertThat(summary.getInserted()).isEqualTo(1);
+    assertThat(summary.getFailed()).isEqualTo(1);
+    assertThat(storedRows(1)).isEqualTo(1);
+  }
+
   /** What must stay as it was: the replay of a chunk that was applied is a zero-count replay, whether a failed chunk came after it or not. */
   @Test
   void aReplayOfAnAppliedChunkIsStillAZeroCountReplay() throws Exception {

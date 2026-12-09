@@ -5463,6 +5463,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                     insertRows(ctx, c.getRowsList().iterator(), perChunk);
                   ctx.totals.add(perChunk);
                   sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
+                  // Applied, but with rows that failed (a duplicate caught at save, a missing key): answered as failed in part, so
+                  // the replay is not a zero-count success either. A chunk whose rows all went in stays a plain replay
+                  if (perChunk.failed > 0)
+                    failedChunks.set(Math.toIntExact(c.getChunkSeq()));
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
