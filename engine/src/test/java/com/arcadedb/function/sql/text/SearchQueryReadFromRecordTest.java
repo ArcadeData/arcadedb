@@ -81,6 +81,13 @@ class SearchQueryReadFromRecordTest extends TestHelper {
       assertThat(names(sql, Map.of())).as(sql).containsExactly("a b", "x y");
       assertThat(plan(sql, Map.of())).as(sql).doesNotContain(INDEXED_FETCH);
     }
+
+    // a method on a null receiver answers its argument, read from each record
+    final Map<String, Object> nullReceiver = new HashMap<>();
+    nullReceiver.put("p", null);
+    final String sql = "SELECT name FROM P WHERE SEARCH_INDEX('P[name]', :p.ifnull(term)) = true ORDER BY name";
+    assertThat(names(sql, nullReceiver)).containsExactly("a b", "x y");
+    assertThat(plan(sql, nullReceiver)).doesNotContain(INDEXED_FETCH);
   }
 
   // Regression: #13423
@@ -162,7 +169,17 @@ class SearchQueryReadFromRecordTest extends TestHelper {
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
     context.setParent(parent);
-    context.setInputParameters(Map.of("q", "a"));
+    final Map<String, Object> params = new HashMap<>();
+    params.put("q", "a");
+    params.put("p", null);
+    params.put("r", new ResultInternal(Map.<String, Object>of("term", "left", "left", "a", "right", "y")));
+    context.setInputParameters(params);
+
+    // a method reads its arguments from the record, not from its receiver, and even when a null receiver ends the call
+    for (final String expression : new String[] { ":p.ifnull(term)", ":r.field(term)" })
+      assertThat(IndexableSQLFunction.readsTheRecord(parser.parseExpression(expression), context)).as(expression).isTrue();
+    for (final String expression : new String[] { ":p.ifnull('x')", ":r.field('right')" })
+      assertThat(IndexableSQLFunction.readsTheRecord(parser.parseExpression(expression), context)).as(expression).isFalse();
 
     for (final String expression : new String[] { "term", "ifnull(term, 'c')", "term + ''", "@type", "@type + '[name]'",
         "geo.geomFromText(area)", "[term]", "out('E')", "out('E')[0].@type", "ifnull(out('E')[0].name, 'x')" })
