@@ -125,11 +125,14 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   // The cached records the statement obtained clean: the ones that are dirty when it fails were changed by it and are reloaded
   private List<Record> obtained = new ArrayList<>();
   // The records an earlier statement queued for an update and this one read: the object IS the only copy of that update, so what the
-  // record held before the statement is kept, to be installed back in place if the statement fails
+  // record held before the statement is kept, to be installed back in place if the statement fails. Three kinds can be kept: a
+  // document whose type has no EXTERNAL property, an edge segment and the stripe directory of a super-node; reading a queued record of any other kind makes the statement
+  // unrestorable
   private       RidHashSet   snapshotted;
   private List<Record> pendingRecords   = new ArrayList<>();
   private List<Binary> pendingSnapshots = new ArrayList<>();
-  // The buffer each document held when its snapshot was taken (null for a segment): the image it was read with, given back as is
+  // The buffer each document held when its snapshot was taken (null for an edge segment or a stripe directory, whose content is given
+  // back as a copy of the snapshot): the image it was read with, given back as is
   // (issue #12747) even if the statement replaced it
   private List<Binary> pendingBuffers   = new ArrayList<>();
   private boolean[]    pendingDirty     = new boolean[8];
