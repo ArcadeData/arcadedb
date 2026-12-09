@@ -280,6 +280,29 @@ final class EagerBarriers {
   }
 
   /**
+   * True when the nodes the given MATCH clause(s) bind can be bound again by a row the DELETE has not read yet, so that deleting
+   * the node of the first row takes it away from the MATCH of the rows after it, which then answers fewer rows than Neo4j (issue
+   * #13673, the node form of #12521): {@code UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x}
+   * answered 100 rows, one pull batch, instead of 200. It holds when the MATCH runs again for each row of something ahead of it:
+   * an UNWIND, LOAD CSV, CALL or CALL subquery of the segment, rows of an earlier segment that may repeat
+   * ({@link #rowsMayRepeatAfter}), or an earlier MATCH clause of the segment.
+   * <p>
+   * A DELETE fed by such a MATCH deletes its nodes once its input is used up ({@code DeleteStep.delayDelete}), which holds one
+   * primitive entry per node rather than every row. A single MATCH fed by nothing but its own scan reaches each node once and
+   * stays on the plain streaming path.
+   *
+   * @param segmentMatchClauses the MATCH clause(s) of the segment feeding the DELETE (the ones since the last WITH)
+   * @param segmentRowSources   the UNWIND, LOAD CSV, CALL and CALL subquery clauses of that segment
+   * @param rowsMayRepeatBefore see {@link #rowsMayRepeatAfter}
+   */
+  static boolean nodesMayBeReadAgain(final DeleteClause deleteClause, final List<MatchClause> segmentMatchClauses,
+      final List<ClauseEntry> segmentRowSources, final boolean rowsMayRepeatBefore) {
+    if (deleteClause.isEmpty() || segmentMatchClauses.isEmpty())
+      return false;
+    return rowsMayRepeatBefore || !segmentRowSources.isEmpty() || segmentMatchClauses.size() > 1;
+  }
+
+  /**
    * Carries across a WITH that closes the segment {@code closingSegment} whether the rows it hands the next segment may repeat:
    * a segment that produced rows (a MATCH, an UNWIND, a LOAD CSV, a CALL, a CALL subquery) hands them one at a time, so a
    * relationship pattern behind the WITH expands for each of them, and the same node can be in more than one of them

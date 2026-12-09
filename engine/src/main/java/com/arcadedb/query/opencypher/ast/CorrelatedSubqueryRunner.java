@@ -128,7 +128,7 @@ public final class CorrelatedSubqueryRunner {
     // input the physical operators do not model. The outer variables are global to the body: a WITH of it that does not list them
     // leaves them readable (issue #14315)
     final CypherExecutionPlan plan = new CypherExecutionPlan(database, body, parameters != null ? parameters : Map.of(),
-        database.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator()).withSeedGlobalToBody(true);
+        context.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator()).withSeedGlobalToBody(true);
     if (subqueryPlans != null)
       subqueryPlans.put(body, plan);
     return plan;
