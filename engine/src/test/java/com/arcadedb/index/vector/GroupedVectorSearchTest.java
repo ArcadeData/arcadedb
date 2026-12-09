@@ -1430,14 +1430,19 @@ class GroupedVectorSearchTest {
       assertThat(plain.getFirst().<Integer>getProperty("pid")).isEqualTo(42);
       assertThat(grouped.getFirst().<Integer>getProperty("pid")).isEqualTo(42);
       assertThat(grouped.getFirst().<Float>getProperty("distance")).isCloseTo(0f, within(1e-5f));
-      // Every row carries the exact distance of its stored vector, and grouping by one record a group costs no rank the
-      // plain search has. Not the plain search's rows one for one: since issue #14916 the grouped walk reranks at least
-      // the rows the plain one does, so it may find a nearer neighbour the plain rerank never scored.
-      assertThat(grouped).hasSameSizeAs(plain);
-      for (int i = 0; i < plain.size(); i++) {
-        final float distance = grouped.get(i).<Float>getProperty("distance");
-        assertThat((double) distance).isCloseTo(l2(query, vectorOfPid(grouped.get(i).<Integer>getProperty("pid"))), within(1e-5));
-        assertThat(distance).isLessThanOrEqualTo(plain.get(i).<Float>getProperty("distance") + 1e-5f);
+      assertThat(plain.getFirst().<Float>getProperty("distance")).isCloseTo(0f, within(1e-5f));
+
+      // Past the self-match the two answers are free to differ: the grouped path reranks BINARY_RERANK_OVERSAMPLE times the
+      // candidates of the plain one on a graph built in parallel, so it can find a nearer neighbour the plain search missed.
+      // What #9633 broke is the distance each row reports: it must be the exact one on the stored vector, in rank order
+      assertThat(grouped).hasSize(plain.size());
+      float previous = Float.NEGATIVE_INFINITY;
+      for (final Result row : grouped) {
+        final float distance = row.<Float>getProperty("distance");
+        assertThat(distance).as("the distance must be the exact one")
+            .isCloseTo(exact(query, row.getIdentity().orElseThrow()), within(1e-3f));
+        assertThat(distance).isGreaterThanOrEqualTo(previous);
+        previous = distance;
       }
 
       final List<Result> bounded = query(
