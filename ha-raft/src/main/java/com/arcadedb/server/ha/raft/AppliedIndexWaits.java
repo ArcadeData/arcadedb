@@ -379,7 +379,8 @@ final class AppliedIndexWaits {
   private long extractLeaderCommitIndex(final RaftClientReply reply) {
     final long commitIndex = RaftHAServer.reportedCommitIndexOf(reply.getCommitInfos(), reply.getServerId());
     if (commitIndex != RaftHAServer.NO_COMMIT_INFO)
-      return commitIndex;
+      // The figure comes from a cache that never decreases: held to what the replier's log has committed (issue #15393)
+      return ha.boundReadIndex(commitIndex, reply.getServerId());
     // The read succeeded but the leader's commit index is missing from the reply. We cannot
     // prove linearizability, so fail loudly rather than serve a possibly-stale read.
     throw new ReplicationException(
