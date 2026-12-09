@@ -25,6 +25,7 @@ import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -187,8 +188,11 @@ class Issue14698CypherRefusedNodeTest extends TestHelper {
    * A row that is dropped is still work of the statement: the command deadline is checked for every row the clause attempts, and
    * not only for the rows it answers, which are the ones the statement-level check sees. The first refusal outlasts the deadline
    * here, so the statement stops at it instead of asking the listener for every other row and answering no row as a success.
+   * <p>
+   * Tagged slow: each of the nine statements waits 400 ms in its first refusal, so the method takes several seconds.
    */
   @Test
+  @Tag("slow")
   void theCommandDeadlineIsCheckedForTheRowsThatAreDropped() {
     final int rows = 200;
     final Object previousBatchSize = GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.getValue();
