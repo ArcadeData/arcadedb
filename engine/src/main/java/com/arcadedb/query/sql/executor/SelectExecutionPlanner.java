@@ -5696,6 +5696,10 @@ public class SelectExecutionPlanner {
    * Quoted runs - string literals and backtick-quoted identifiers - are skipped whole, so nothing inside one is
    * read as a reference. Erring here is one-directional by construction: a real {@code $name} always survives the
    * scan, so the answer can only ever be too generous, and too generous costs an optimisation rather than a row.
+   * <p>
+   * Package-private because {@link AbstractTraverseStep} asks it whether a TRAVERSE's WHILE reads a variable, which is what
+   * decides whether the walk depends on the depth a record is reached at (issue #15109). The same one-directional error holds
+   * there: too generous costs a re-walk, never a row.
    */
   static List<String> variableNamesIn(final String rendered) {
     List<String> names = null;

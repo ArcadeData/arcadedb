@@ -148,6 +148,22 @@ class TraverseLaterEntryPointsTest extends TestHelper {
     }
   }
 
+  /**
+   * The WHERE of a SELECT over the TRAVERSE is pushed into the walk as an emit filter: a record a later block walks again is filtered
+   * and emitted at most once, like any other.
+   */
+  @Test
+  void aFilteredBoundedTraversalEmitsEveryMatchingRecordOnce() {
+    createRowOfRoots();
+
+    for (final String strategy : new String[] { "DEPTH_FIRST", "BREADTH_FIRST" }) {
+      final String select = "SELECT FROM (TRAVERSE out('Next') FROM (SELECT FROM Node WHERE root IS NOT NULL ORDER BY root) MAXDEPTH 2 STRATEGY "
+          + strategy + ") WHERE root IS NOT NULL OR leafOfLeaf IS NOT NULL";
+      assertThat(database.query("sql", "EXPLAIN " + select).getExecutionPlan().get().prettyPrint(0, 2)).as(select).doesNotContain("FILTER ITEMS");
+      assertThat(traverse(select)).as(select).hasSize(2 * ROOTS);
+    }
+  }
+
   /** A WHILE that reads the path of a record decides on the depth too, so it walks an entry point of a later block from depth 0. */
   @Test
   void everyRecordWithinAWhilePathOfAnEntryPointIsReturned() {
