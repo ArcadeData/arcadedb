@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -47,6 +48,24 @@ public class AcyclicPathCheckStep extends AbstractExecutionStep {
   public AcyclicPathCheckStep(final String pathVariable, final CommandContext context) {
     super(context);
     this.pathVariable = pathVariable;
+  }
+
+  /**
+   * Chains the check after {@code current} when {@code pattern} needs it, the one place both match builders plan it. The parser
+   * names every such pattern ({@code CypherASTBuilder.visitPattern}), so a missing path variable is a planner defect, refused
+   * here rather than letting every row through.
+   *
+   * @return the step to continue the chain from: the check, or {@code current} when the pattern needs none
+   */
+  public static AbstractExecutionStep appendIfNeeded(final PathPattern pattern, final String pathVariable,
+      final AbstractExecutionStep current, final CommandContext context) {
+    if (current == null || !pattern.needsAcyclicPathCheck())
+      return current;
+    if (pathVariable == null)
+      throw new IllegalStateException("ACYCLIC pattern planned without a path variable: " + pattern);
+    final AcyclicPathCheckStep check = new AcyclicPathCheckStep(pathVariable, context);
+    check.setPrevious(current);
+    return check;
   }
 
   /** Whether {@code path} visits a vertex twice. */
@@ -86,7 +105,10 @@ public class AcyclicPathCheckStep extends AbstractExecutionStep {
           try {
             if (context.isProfiling())
               rowCount++;
-            if (!(candidate.getProperty(pathVariable) instanceof TraversalPath path) || !repeatsAVertex(path))
+            // Every hop step of the pattern binds the path, so a row without one would pass unchecked: refuse it instead
+            if (!(candidate.getProperty(pathVariable) instanceof TraversalPath path))
+              throw new IllegalStateException("ACYCLIC path check found no path bound to '" + pathVariable.trim() + "'");
+            if (!repeatsAVertex(path))
               nextResult = candidate;
           } finally {
             if (context.isProfiling())

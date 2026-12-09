@@ -112,6 +112,59 @@ class Issue14826AcyclicWholePathTest extends TestHelper {
   }
 
   @Test
+  void endpointBoundByAnEarlierClause() {
+    assertThat(paths("MATCH (a:N {id:0}) MATCH p = ACYCLIC (a)-[:A]->(c)-[:A]->(b)" + IDS)).containsExactly(List.of(0, 1, 2));
+    assertThat(paths("MATCH (a:N {id:0}), (b:N {id:0}) MATCH p = ACYCLIC (a)-[:A]->(c)-[:A]->(b)" + IDS)).isEmpty();
+    assertThat(paths("MATCH (a:N {id:0}), (b:N {id:0}) MATCH p = (a)-[:A]->(c)-[:A]->(b)" + IDS)).containsExactly(List.of(0, 1, 0));
+  }
+
+  @Test
+  void eachPatternOfTheClauseIsCheckedOnItsOwn() {
+    // q revisits c of p (0->1->2 then 2->1): a vertex of the other path, not a repeated vertex of either one
+    assertThat(longOf("""
+        MATCH p = ACYCLIC (a:N {id:0})-[:A]->(c)-[:A]->(b), q = ACYCLIC (b)-[:A]->(d)
+        RETURN count(*) AS n""")).isEqualTo(1L);
+    // but each of them is still checked: q = 1->0->1 and 1->2->1 both repeat a vertex
+    assertThat(longOf("""
+        MATCH p = ACYCLIC (a:N {id:0})-[:A]->(c), q = ACYCLIC (c)-[:A]->(d)-[:A]->(e)
+        RETURN count(*) AS n""")).isEqualTo(0L);
+  }
+
+  @Test
+  void existsSubquery() {
+    assertThat(longOf("""
+        MATCH (a:N) WHERE EXISTS { MATCH ACYCLIC (a)-[:A]->(c)-[:A]->(b) }
+        RETURN count(*) AS n""")).isEqualTo(2L);
+    assertThat(longOf("""
+        MATCH (a:N) WHERE EXISTS { MATCH ACYCLIC (a)-[:A]->(c)-[:A]->(a) }
+        RETURN count(*) AS n""")).isEqualTo(0L);
+    assertThat(longOf("""
+        MATCH (a:N) WHERE EXISTS { MATCH ACYCLIC (a)-[:L]->(b) }
+        RETURN count(*) AS n""")).isEqualTo(0L);
+  }
+
+  @Test
+  void countSubquery() {
+    assertThat(longOf("""
+        MATCH (a:N {id:1}) RETURN COUNT { MATCH ACYCLIC (a)-[:A]->(c)-[:A]->(b) } AS n""")).isEqualTo(0L);
+    assertThat(longOf("""
+        MATCH (a:N {id:0}) RETURN COUNT { MATCH ACYCLIC (a)-[:A]->(c)-[:A]->(b) } AS n""")).isEqualTo(1L);
+    assertThat(longOf("""
+        MATCH (a:N {id:0}) RETURN COUNT { MATCH (a)-[:A]->(c)-[:A]->(b) } AS n""")).isEqualTo(2L);
+  }
+
+  @Test
+  void callSubquery() {
+    assertThat(paths("""
+        MATCH (a:N {id:0})
+        CALL (a) { MATCH p = ACYCLIC (a) ((x)-[:A]->(y)){2} (b) RETURN p }""" + IDS)).containsExactly(List.of(0, 1, 2));
+    assertThat(longOf("""
+        MATCH (a:N {id:0})
+        CALL (a) { MATCH ACYCLIC (a)-[:A]->(c)-[:A]->(b) RETURN b }
+        RETURN count(*) AS n""")).isEqualTo(1L);
+  }
+
+  @Test
   void otherModesAreUnchanged() {
     assertThat(paths("MATCH p = TRAIL (a:N {id:0})-[r:A]->(c)-[s:A]->(b)" + IDS))
         .containsExactlyInAnyOrder(List.of(0, 1, 0), List.of(0, 1, 2));

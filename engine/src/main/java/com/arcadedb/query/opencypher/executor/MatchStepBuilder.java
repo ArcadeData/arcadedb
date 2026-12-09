@@ -658,11 +658,7 @@ final class MatchStepBuilder {
         }
 
         // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
-        if (pathPattern.needsAcyclicPathCheck() && currentStep != null) {
-          final AcyclicPathCheckStep acyclic = new AcyclicPathCheckStep(pathVariable, context);
-          acyclic.setPrevious(currentStep);
-          currentStep = acyclic;
-        }
+        currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
       }
     }
 
