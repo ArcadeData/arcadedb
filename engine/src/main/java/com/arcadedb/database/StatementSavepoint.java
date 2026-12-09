@@ -126,8 +126,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private List<Record> obtained = new ArrayList<>();
   // The records an earlier statement queued for an update and this one read: the object IS the only copy of that update, so what the
   // record held before the statement is kept, to be installed back in place if the statement fails. Three kinds can be kept: a
-  // document whose type has no EXTERNAL property, an edge segment and the stripe directory of a super-node; reading a queued record of any other kind makes the statement
-  // unrestorable
+  // document whose type has no EXTERNAL property, an edge segment and the stripe directory of a super-node; reading a queued record
+  // of any other kind makes the statement unrestorable
   private       RidHashSet   snapshotted;
   private List<Record> pendingRecords   = new ArrayList<>();
   private List<Binary> pendingSnapshots = new ArrayList<>();

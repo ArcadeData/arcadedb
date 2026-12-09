@@ -319,6 +319,7 @@ public class StripeDirectory extends BaseRecord implements RecordInternal {
   /** A copy of what this directory holds, to give back with {@link #restoreContent} when a statement that wrote it is taken back. */
   public synchronized Binary snapshotContent() {
     checkForLoading();
+    // Exactly the bytes of the record, the ones getContent() serves to the page, whatever size the buffer was left with
     buffer.size(bufferSize);
     return buffer.copyOfContent();
   }
