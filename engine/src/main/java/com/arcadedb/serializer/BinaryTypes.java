@@ -176,7 +176,36 @@ public class BinaryTypes {
     return DateUtils.getBestBinaryTypeForPrecision(precision);
   }
 
+  /**
+   * Returns the binary type the serializer stores {@code value} as, or -1 when it cannot store it, after logging a warning.
+   */
   public static byte getTypeFromValue(final Object value, final Property propertyType) {
+    final byte type = getTypeFromValueOrUnknown(value, propertyType);
+    if (type == -1)
+      LogManager.instance()
+          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
+              value.getClass());
+    return type;
+  }
+
+  /**
+   * Tells whether the record serializer can store {@code value} as a property, a list element or a map key or value. A value it
+   * cannot store is written as null (list element, map value) or dropped (property, map key), so anything that must agree with
+   * the stored record, an index over a collection for instance (issue #14855), asks this. Logs nothing, and answers a number
+   * without parsing its text.
+   */
+  public static boolean isStorable(final Object value) {
+    // ORDERED BY THE MOST COMMON FIRST. EVERY NUMBER IS STORED (THE GENERIC BRANCH PICKS INT, LONG OR DOUBLE FROM ITS TEXT)
+    if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
+      return true;
+    return getTypeFromValueOrUnknown(value, null) != -1;
+  }
+
+  /**
+   * Same as {@link #getTypeFromValue(Object, Property)} without the warning: -1 for a value the serializer cannot store, for a
+   * caller that logs the case with its own context (a list element, a map key or value) or only needs the answer.
+   */
+  public static byte getTypeFromValueOrUnknown(final Object value, final Property propertyType) {
     final byte type;
 
     // ORDERED BY THE MOST COMMON FIRST
@@ -319,12 +348,8 @@ public class BinaryTypes {
       // FROM Type.convert) AND READ BACK AS A String: THEY USED TO FALL TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF
       // THE RECORD AND A LIST OR MAP ELEMENT BECAME null (ISSUES #12021, #12624)
       type = TYPE_STRING;
-    else {
-      LogManager.instance()
-          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
-              value.getClass());
+    else
       type = -1; // UNKNOWN TYPE
-    }
 
     return type;
   }

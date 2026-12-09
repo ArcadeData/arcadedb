@@ -286,14 +286,14 @@ public class DocumentIndexer {
       throw new IndexException("Property '" + propertyName + "' is indexed with BY "
           + (expansion == KeyExpansion.MAP_KEY ? "KEY" : "VALUE") + " but is not a MAP type");
 
-    final Collection<?> source = expansion == KeyExpansion.MAP_KEY ? map.keySet() : map.values();
-    final LinkedHashSet<Object> elements = new LinkedHashSet<>(source.size());
+    final LinkedHashSet<Object> elements = new LinkedHashSet<>(map.size());
     for (final Map.Entry<?, ?> entry : map.entrySet()) {
       // THE SERIALIZER DROPS AN ENTRY WHOSE KEY IT CANNOT STORE AND STORES NULL FOR A VALUE IT CANNOT STORE: THE INDEX MUST NOT
-      // KEEP WHAT THE RECORD DOES NOT
-      if (storable(entry.getKey()) == null)
+      // KEEP WHAT THE RECORD DOES NOT (ISSUE #14855)
+      final Object key = entry.getKey();
+      if (!BinaryTypes.isStorable(key))
         continue;
-      final Object element = storable(expansion == KeyExpansion.MAP_KEY ? entry.getKey() : entry.getValue());
+      final Object element = storable(expansion == KeyExpansion.MAP_KEY ? key : entry.getValue());
       if (element != null)
         elements.add(element);
     }
@@ -301,11 +301,11 @@ public class DocumentIndexer {
   }
 
   /**
-   * Returns the value as the record serializer stores it: {@code null} for a value of a class it cannot store (it logs a warning
-   * and writes a null, or drops the entry), so the key an index holds is the one a reload of the record yields.
+   * Returns the value as the record serializer stores it: {@code null} for a value of a class it cannot store (it writes a null,
+   * or drops the entry), so the key an index holds is the one a reload of the record yields (issue #14855).
    */
   private static Object storable(final Object value) {
-    return value != null && BinaryTypes.getTypeFromValue(value, null) == -1 ? null : value;
+    return BinaryTypes.isStorable(value) ? value : null;
   }
 
   private static boolean isFullText(final Index entry) {
