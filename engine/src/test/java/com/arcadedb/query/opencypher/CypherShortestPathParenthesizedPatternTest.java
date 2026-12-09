@@ -29,16 +29,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * {@code shortestPath(((a)-[:K*]-(b)))} as an expression: the pattern element is a parenthesised path with no node pattern of its own, and
  * the first node was read from an empty list (an IndexOutOfBoundsException reported as "Failed to parse Cypher query"). Neo4j refuses it
- * with a message that says what shortestPath() takes.
+ * with a message that says what shortestPath() takes (issue #14832). The refusal is the one of every parenthesized path inside
+ * shortestPath()/allShortestPaths() (issue #14037): these are the shapes where the element holds nothing else.
  */
 class CypherShortestPathParenthesizedPatternTest extends TestHelper {
-
-  @Test
-  void aParenthesizedPathInTheExpressionIsRefusedWithAMessage() {
+  @Override
+  protected void beginTest() {
     database.getSchema().createVertexType("P");
     database.getSchema().createEdgeType("K");
     database.transaction(() -> database.command("opencypher", "CREATE (:P {n: 1})-[:K]->(:P {n: 2})").close());
+  }
 
+  @Test
+  void aParenthesizedPathInTheExpressionIsRefusedWithAMessage() {
     for (final String fn : new String[] { "shortestPath", "allShortestPaths" })
       assertThatThrownBy(() -> database.query("opencypher", "MATCH (a:P {n: 1}), (b:P {n: 2}) RETURN " + fn + "(((a)-[:K*]-(b))) AS p").close())
           .as(fn).isInstanceOf(CommandParsingException.class).hasMessageContaining("single relationship");
@@ -48,10 +51,6 @@ class CypherShortestPathParenthesizedPatternTest extends TestHelper {
 
   @Test
   void theUnparenthesizedExpressionStillWorks() {
-    database.getSchema().createVertexType("P");
-    database.getSchema().createEdgeType("K");
-    database.transaction(() -> database.command("opencypher", "CREATE (:P {n: 1})-[:K]->(:P {n: 2})").close());
-
     try (final ResultSet rs = database.query("opencypher", "MATCH (a:P {n: 1}), (b:P {n: 2}) RETURN length(shortestPath((a)-[:K*]-(b))) AS l")) {
       assertThat(rs.next().<Number>getProperty("l").intValue()).isEqualTo(1);
     }
