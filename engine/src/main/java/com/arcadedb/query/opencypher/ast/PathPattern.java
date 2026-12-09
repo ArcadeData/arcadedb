@@ -137,6 +137,14 @@ public class PathPattern {
   }
 
   /**
+   * A copy of this pattern over other node and relationship patterns, keeping the path variable and the path mode. Unlike
+   * {@link #withNodes} it does not keep a subclass: the caller answers for the kind of pattern it rewrites.
+   */
+  public PathPattern withElements(final List<NodePattern> newNodes, final List<RelationshipPattern> newRelationships) {
+    return new PathPattern(newNodes, newRelationships, pathVariable, pathMode);
+  }
+
+  /**
    * Returns the effective path mode: the explicit mode if set, otherwise TRAIL (the GQL default).
    */
   public PathMode getEffectivePathMode() {

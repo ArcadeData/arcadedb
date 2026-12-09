@@ -32,9 +32,13 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Refuses to declare a constraint over records that already violate it (#8943, #9112). A record written before the
@@ -172,9 +176,10 @@ public final class ExistingRecordsCheck {
    * at the first record violating any of {@code properties} and names it, as the other checks of this class do: the scan runs under the
    * write lock of the schema change, so it must not pay for every offender of a type whose records all violate.
    * <p>
-   * A record whose own type already sees a property is governed by that declaration, not by the inherited one, and is passed over for
-   * it. "Sees" is what the write path validates, the polymorphic properties of the record's type, a set that holds one entry for the
-   * properties that are equal (same name, declared type and element type) and both of two that differ in the declared type.
+   * A record is passed over for a declaration its type already sees (the very declaration, compared by identity: an equal one inherited
+   * from another super type is a constraint of its own, #14766), and for one whose name a type between it and {@code type} redeclares
+   * on every path up, whose declaration keeps governing it. That is what the write path will validate once the link holds, see
+   * {@link DocumentType#getPolymorphicProperties()}.
    *
    * @param superTypeName the super type about to be linked, for the message
    * @param properties    the properties of the super type the type does not see yet
@@ -207,9 +212,10 @@ public final class ExistingRecordsCheck {
 
       final DocumentType recordType = document.getType();
       if (recordType != seenBy) {
-        final Collection<? extends Property> visible = recordType.getPolymorphicProperties();
+        final Set<Property> visible = Collections.newSetFromMap(new IdentityHashMap<>());
+        visible.addAll(recordType.getPolymorphicProperties());
         for (int i = 0; i < count; i++)
-          seen[i] = visible.contains(checked[i]);
+          seen[i] = visible.contains(checked[i]) || redeclaredOnEveryPath(recordType, type, checked[i].getName());
         seenBy = recordType;
       }
 
@@ -229,6 +235,89 @@ public final class ExistingRecordsCheck {
         }
       }
     }
+  }
+
+  /** The text of the refusal of a change, from the first stored record that violates a declaration it would be held to afterwards. */
+  @FunctionalInterface
+  public interface RefusalMessage {
+    /**
+     * @param document the first violating record
+     * @param violated the declaration it violates
+     * @param reason   what it violates, as the write path says it
+     */
+    String of(Document document, Property violated, String reason);
+  }
+
+  /**
+   * The declarations the records of {@code type} would start being held to if a schema change were made, held against its stored
+   * records (issue #13177): the declaration a property of the type shadowed, once the property is dropped or renamed, or the link that
+   * makes it shadow is severed. A write to a record that violates a declaration it is held to fails whatever it touches, so the change
+   * is refused instead, as the change that declares the same constraint over those records is (#8943, #9112, #12030).
+   * <p>
+   * Only the records of {@code type} itself, not of its sub types: the caller asks each type below it for the declarations of its own,
+   * which differ with what the sub type declares itself. Stops at the first record violating any of {@code properties}.
+   *
+   * @param properties the declarations the records of {@code type} are not held to now
+   * @param message    builds the refusal for the first violating record
+   *
+   * @throws ValidationException naming the first violating record
+   */
+  public static void requireDeclarationsHeld(final Database db, final DocumentType type, final Collection<Property> properties,
+      final RefusalMessage message) {
+    final Property[] checked = new Property[properties.size()];
+    final DocumentValidator.StoredValueConstraints[] constraints = new DocumentValidator.StoredValueConstraints[checked.length];
+    int count = 0;
+    for (final Property property : properties) {
+      final DocumentValidator.StoredValueConstraints c = DocumentValidator.StoredValueConstraints.of(db, property);
+      // Nothing a stored record holds can violate this declaration (e.g. a plain LINK with no flags)
+      if (!property.isMandatory() && !property.isNotNull() && !c.canBeViolatedOn(property))
+        continue;
+      checked[count] = property;
+      constraints[count++] = c;
+    }
+    if (count == 0)
+      return;
+
+    final Iterator<Record> records = db.iterateType(type.getName(), false);
+    while (records.hasNext()) {
+      if (!(records.next() instanceof Document document))
+        continue;
+
+      for (int i = 0; i < count; i++) {
+        final Property property = checked[i];
+        final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, property);
+        if (unmet != null)
+          throw new ValidationException(kindOf(unmet),
+              message.of(document, property, DocumentValidator.describeUnmetExistenceConstraint(document, property)));
+        try {
+          DocumentValidator.validateStoredValue(document, property, constraints[i]);
+        } catch (final ValidationException e) {
+          throw new ValidationException(e.getKind(), message.of(document, property, e.getMessage()), e);
+        }
+      }
+    }
+  }
+
+  /**
+   * Whether every path up from {@code from} to {@code to} meets a type that declares {@code propertyName} before reaching {@code to}
+   * ({@code from} included): such a declaration shadows the ones {@code to} brings for the records of {@code from}.
+   */
+  private static boolean redeclaredOnEveryPath(final DocumentType from, final DocumentType to, final String propertyName) {
+    final Set<DocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final ArrayDeque<DocumentType> pending = new ArrayDeque<>();
+    pending.push(from);
+    visited.add(from);
+    while (!pending.isEmpty()) {
+      final DocumentType type = pending.pop();
+      if (type == to)
+        return false;
+      if (type.getPropertyIfExists(propertyName) != null)
+        continue;
+      for (final DocumentType superType : type.getSuperTypes())
+        if (visited.add(superType))
+          pending.push(superType);
+    }
+    return true;
   }
 
   /**
