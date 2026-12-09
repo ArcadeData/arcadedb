@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.MutableVertex;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression tests for #14861 and #14862, the items of a nested path {@code .( ... )} and the field hop of SQL MATCH. Every
@@ -36,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   <li>#14862: a nested path or a field hop has no backwards walk, yet the planner walked it from its target when the target
  *   was the cheaper root, and the forward-only traverser then started from an unbound source: 0 rows.</li>
  * </ul>
- * Graph: the chain P(0) -K-> P(1) -K-> P(2); 20 X(n = 0..19) and one Y, with X(0..2) -K-> Y and X(0..1).l = Y.
+ * Graph: the chain P(0) -K-> P(1) -K-> P(2); 20 X(n = 0..19) and one Y, with X(0..2) -K-> Y and X(0..1).l = Y; Y -J-> Z(7).
  */
 class Issue14861MatchNestedPathTest extends TestHelper {
 
@@ -46,7 +48,9 @@ class Issue14861MatchNestedPathTest extends TestHelper {
     database.getSchema().createVertexType("Q");
     database.getSchema().createVertexType("X");
     database.getSchema().createVertexType("Y");
+    database.getSchema().createVertexType("Z");
     database.getSchema().createEdgeType("K");
+    database.getSchema().createEdgeType("J");
     database.transaction(() -> {
       final MutableVertex[] p = new MutableVertex[3];
       for (int i = 0; i < 3; i++)
@@ -55,6 +59,7 @@ class Issue14861MatchNestedPathTest extends TestHelper {
       p[1].newEdge("K", p[2]).save();
 
       final MutableVertex y = database.newVertex("Y").set("n", 100).save();
+      y.newEdge("J", database.newVertex("Z").set("n", 7).save()).save();
       for (int i = 0; i < 20; i++) {
         final MutableVertex x = database.newVertex("X").set("n", i);
         if (i < 2)
@@ -144,6 +149,38 @@ class Issue14861MatchNestedPathTest extends TestHelper {
     assertSame("MATCH {type: X, as: x}.l{as: y} RETURN x.n AS x, y.n AS y", field);
     assertSame(field, "MATCH {as: x}.l{type: Y, as: y} RETURN x.n AS x, y.n AS y");
     assertSame(field, "MATCH {type: Y, as: y}, {type: X, as: x}.l{as: y} RETURN x.n AS x, y.n AS y");
+  }
+
+  /**
+   * A nested path or a field hop followed by another hop whose node is cheaper still: the source is joined to the rows matched
+   * from the cheaper node (#15140) and the hop is walked forward into the bound target. Both answered 0 rows on main.
+   */
+  @Test
+  void aNestedPathOrFieldHopBeforeACheaperHopIsWalkedForward() {
+    final String flat = "MATCH {type: X, as: x}.out('K'){type: Y, as: y}.out('J'){type: Z, as: z} RETURN x.n AS x, z.n AS z";
+    assertThat(rows(flat)).containsExactly("0,7", "1,7", "2,7");
+    assertSame(flat, "MATCH {type: X, as: x}.(out('K')){type: Y, as: y}.out('J'){type: Z, as: z} RETURN x.n AS x, z.n AS z");
+    assertThat(rows("MATCH {type: X, as: x}.l{type: Y, as: y}.out('J'){type: Z, as: z} RETURN x.n AS x, z.n AS z"))
+        .containsExactly("0,7", "1,7");
+  }
+
+  /** The source of a nested path reads its target through {@code $matched}: bound by a root of its own, then walked forward (#13415). */
+  @Test
+  void aNestedPathWhoseSourceReadsTheTargetIsWalkedForward() {
+    assertSame("MATCH {type: X, as: x, where: ($matched.y.n = 100)}.out('K'){type: Y, as: y} RETURN x.n AS x, y.n AS y",
+        "MATCH {type: X, as: x, where: ($matched.y.n = 100)}.(out('K')){type: Y, as: y} RETURN x.n AS x, y.n AS y");
+  }
+
+  /**
+   * An optional source can only be reached from the target, and a nested path or a field hop has no walk from its target: the
+   * planner refuses the query instead of answering 0 rows, as it did on main.
+   */
+  @Test
+  void anOptionalSourceOfANestedPathOrFieldHopIsRefusedNotAnsweredEmpty() {
+    assertThatThrownBy(() -> rows("MATCH {type: Y, as: y}, {type: X, as: x, optional: true}.(out('K')){as: y} RETURN x.n AS x, y.n AS y"))
+        .isInstanceOf(CommandExecutionException.class);
+    assertThatThrownBy(() -> rows("MATCH {type: Y, as: y}, {type: X, as: x, optional: true}.l{as: y} RETURN x.n AS x, y.n AS y"))
+        .isInstanceOf(CommandExecutionException.class);
   }
 
   private void assertSame(final String expected, final String actual) {
