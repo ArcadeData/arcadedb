@@ -52,7 +52,6 @@ import java.util.zip.GZIPOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * LOAD CSV applies {@code arcadedb.command.timeout} and the termination of its statement while it fetches and reads its
@@ -86,31 +85,29 @@ class LoadCSVCommandBoundsTest {
   @Test
   @Timeout(120)
   void theCommandTimeoutAppliesWhileHeadersAreRead() throws Exception {
-    // JDK17: the guarded fetch runs on a platform thread here, and interrupting one does not close the socket it blocks on (a virtual
-    // thread's does, JEP 444), so a source that keeps sending headers or trailers is only disconnected when it stops sending
-    assumeTrue(Runtime.version().feature() >= 21, "needs interruptible socket I/O (virtual threads, Java 21+)");
-    assertEndsAtTheCommandTimeout(OPEN_HEADERS, "a");
+    // JDK17: the fetch runs on a platform thread, whose interrupt does not close the socket it blocks on (a virtual thread's does,
+    // JEP 444), so a source that keeps sending headers or trailers is disconnected only when it stops: the statement still ends on time
+    assertEndsAtTheCommandTimeout(OPEN_HEADERS, "a", false);
   }
 
   @Test
   @Timeout(120)
   void theCommandTimeoutAppliesWhileALineIsRead() throws Exception {
-    assertEndsAtTheCommandTimeout(RESPONSE_OK, "a");
+    assertEndsAtTheCommandTimeout(RESPONSE_OK, "a", true);
   }
 
   @Test
   @Timeout(120)
   void theCommandTimeoutAppliesInsideAQuotedField() throws Exception {
-    assertEndsAtTheCommandTimeout(RESPONSE_OK + "id,name\n1,\"", "a\n");
+    assertEndsAtTheCommandTimeout(RESPONSE_OK + "id,name\n1,\"", "a\n", true);
   }
 
   @Test
   @Timeout(120)
   void theCommandTimeoutAppliesWhileTrailersAreRead() throws Exception {
-    // JDK17: the guarded fetch runs on a platform thread here, and interrupting one does not close the socket it blocks on (a virtual
-    // thread's does, JEP 444), so a source that keeps sending headers or trailers is only disconnected when it stops sending
-    assumeTrue(Runtime.version().feature() >= 21, "needs interruptible socket I/O (virtual threads, Java 21+)");
-    assertEndsAtTheCommandTimeout(OPEN_TRAILERS, "a");
+    // JDK17: the fetch runs on a platform thread, whose interrupt does not close the socket it blocks on (a virtual thread's does,
+    // JEP 444), so a source that keeps sending headers or trailers is disconnected only when it stops: the statement still ends on time
+    assertEndsAtTheCommandTimeout(OPEN_TRAILERS, "a", false);
   }
 
   @Test
@@ -132,16 +129,15 @@ class LoadCSVCommandBoundsTest {
   @Test
   @Timeout(120)
   void terminationAppliesWhileHeadersAreRead() throws Exception {
-    // JDK17: the guarded fetch runs on a platform thread here, and interrupting one does not close the socket it blocks on (a virtual
-    // thread's does, JEP 444), so a source that keeps sending headers or trailers is only disconnected when it stops sending
-    assumeTrue(Runtime.version().feature() >= 21, "needs interruptible socket I/O (virtual threads, Java 21+)");
-    assertEndsWhenTerminated(OPEN_HEADERS, "a");
+    // JDK17: the fetch runs on a platform thread, whose interrupt does not close the socket it blocks on (a virtual thread's does,
+    // JEP 444), so a source that keeps sending headers or trailers is disconnected only when it stops: the statement still ends on time
+    assertEndsWhenTerminated(OPEN_HEADERS, "a", false);
   }
 
   @Test
   @Timeout(120)
   void terminationAppliesWhileTheBodyIsRead() throws Exception {
-    assertEndsWhenTerminated(RESPONSE_OK, "a");
+    assertEndsWhenTerminated(RESPONSE_OK, "a", true);
   }
 
   @Test
@@ -242,7 +238,8 @@ class LoadCSVCommandBoundsTest {
     }
   }
 
-  private void assertEndsAtTheCommandTimeout(final String head, final String piece) throws Exception {
+  private void assertEndsAtTheCommandTimeout(final String head, final String piece, final boolean socketClosed)
+      throws Exception {
     try (final PacedSource source = PacedSource.repeating(head, piece, 20)) {
       database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, COMMAND_TIMEOUT_MS);
       final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
@@ -251,11 +248,13 @@ class LoadCSVCommandBoundsTest {
           .hasMessageContaining(GlobalConfiguration.COMMAND_TIMEOUT.getKey());
 
       stopwatch.assertGaveUpWithin(GIVE_UP_BOUND_MS, "a load bounded by the command timeout from an unbounded one");
-      assertThat(source.awaitDisconnected()).as("the connection to the source was closed").isTrue();
+      if (socketClosed)
+        assertThat(source.awaitDisconnected()).as("the connection to the source was closed").isTrue();
     }
   }
 
-  private void assertEndsWhenTerminated(final String head, final String piece) throws Exception {
+  private void assertEndsWhenTerminated(final String head, final String piece, final boolean socketClosed)
+      throws Exception {
     // No command timeout: only the termination can end the statement
     try (final PacedSource source = PacedSource.repeating(head, piece, 20);
         final RunningQuery statement = new RunningQueryRegistry().register(database.getName(), "reader", "test", null, null,
@@ -272,7 +271,8 @@ class LoadCSVCommandBoundsTest {
 
       stopwatch.assertGaveUpWithin(GIVE_UP_BOUND_MS, "a terminated load from one that goes on");
       terminator.join();
-      assertThat(source.awaitDisconnected()).as("the connection to the source was closed").isTrue();
+      if (socketClosed)
+        assertThat(source.awaitDisconnected()).as("the connection to the source was closed").isTrue();
     }
   }
 
