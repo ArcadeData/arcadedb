@@ -1196,7 +1196,7 @@ class MoveVertexStatementExecutionTest extends TestHelper {
 
     try (final ResultSet rs = database.query("sql", "SELECT FROM " + edge)) {
       final Result read = rs.next();
-      assertThat(read.<String>getProperty("@type")).isEqualTo(edgeType);
+      assertThat(read.getElement().get().getTypeName()).isEqualTo(edgeType);
       assertThat(read.<Integer>getProperty("w")).as("the edge kept its w").isEqualTo(1);
     }
     try (final ResultSet rs = database.query("sql", "SELECT FROM " + document)) {
@@ -1238,5 +1238,41 @@ class MoveVertexStatementExecutionTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", "SELECT FROM " + v1)) {
       assertThat(rs.next().hasProperty("moved")).isFalse();
     }
+  }
+
+  /**
+   * Issue #14810: the refusal comes before the statement's operations run, so none of them reaches the record. A MERGE whose
+   * payload is not a map would raise its own error if it ran first; inside a transaction the caller opened, the document is
+   * read back unchanged in that same transaction, before any rollback could hide a write.
+   */
+  @Test
+  void moveVertexRefusesANonVertexBeforeAnyOperationRuns() {
+    final String targetType = "testMoveBeforeOpsW";
+    final String documentType = "testMoveBeforeOpsD";
+    database.getSchema().createVertexType(targetType);
+    database.getSchema().createDocumentType(documentType);
+    database.setAutoTransaction(true);
+
+    final String document = database.command("sql", "INSERT INTO " + documentType + " SET k = 3").next().getIdentity().get()
+        .toString();
+
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO TYPE:" + targetType + " MERGE :payload",
+        Map.of("payload", "x")).close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining(document)
+        .hasMessageContaining("is not a vertex");
+
+    database.begin();
+    try {
+      assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO TYPE:" + targetType + " CONTENT {\"gone\": true}")
+          .close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining("is not a vertex");
+      try (final ResultSet rs = database.query("sql", "SELECT FROM " + document)) {
+        final Result read = rs.next();
+        assertThat(read.<Integer>getProperty("k")).as("the document kept its k in the caller's transaction").isEqualTo(3);
+        assertThat(read.hasProperty("gone")).isFalse();
+      }
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(countRecords(targetType)).isEqualTo(0);
   }
 }

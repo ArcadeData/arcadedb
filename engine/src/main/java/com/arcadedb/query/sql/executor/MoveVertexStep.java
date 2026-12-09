@@ -62,12 +62,13 @@ public class MoveVertexStep extends AbstractExecutionStep {
     final InternalResultSet result = new InternalResultSet();
     while (prevResult.hasNext()) {
       final Result item = prevResult.next();
-      if (item instanceof MovingVertexResult moving) {
-        final RID newIdentity = database.getGraphEngine().moveTo(moving.source(), moving.replacement(), targetBucket);
-        final Vertex moved = database.lookupByRID(newIdentity, true).asVertex();
-        result.add(new UpdatableResult(moved.modify()));
-      } else
-        result.add(item);
+      // MoveVertexReplacementStep refuses every row that is not a vertex before the update steps write to it (#14810), so every
+      // row that reaches this step is a vertex being moved
+      if (!(item instanceof MovingVertexResult moving))
+        throw new IllegalStateException("MOVE VERTEX expected a vertex being moved, found " + item);
+      final RID newIdentity = database.getGraphEngine().moveTo(moving.source(), moving.replacement(), targetBucket);
+      final Vertex moved = database.lookupByRID(newIdentity, true).asVertex();
+      result.add(new UpdatableResult(moved.modify()));
     }
     return result;
   }
