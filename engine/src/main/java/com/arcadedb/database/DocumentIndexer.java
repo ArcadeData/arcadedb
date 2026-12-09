@@ -26,9 +26,12 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexKeyEquality;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.serializer.BinaryComparator;
 
 import java.lang.reflect.Array;
 import java.util.ArrayList;
@@ -463,31 +466,107 @@ public class DocumentIndexer {
 
   /**
    * Removes the tuples no longer produced by the record and adds the ones that are new, leaving unchanged tuples untouched.
+   * <p>
+   * The diff compares the tuples as the index stores them, not as the record holds them: on a property whose items keep their
+   * own types, {@code 1.0}, {@code 1}, {@code 1L} and {@code '1'} are one key of the index, and {@code ['A', 'a']} are one key of a
+   * {@code COLLATE ci} index. Compared as the record holds them, an update from {@code [1.0, 1]} to {@code [2, 1]} removed the
+   * "gone" {@code 1.0}, which is the entry the surviving {@code 1} shares, and did not add the "new" {@code 1}: the record left
+   * the index under that key, and a UNIQUE index accepted a second record with it. The index is still given the tuples as the
+   * record holds them, since its removal also looks for the spellings older builds wrote.
    *
    * @return {@code true} if at least one index entry was removed or added.
    */
   private static boolean applyTupleDelta(final Index index, final RID rid, final List<Object[]> oldTuples,
       final List<Object[]> newTuples) {
+    // the common update leaves the collection as it was: nothing to convert
+    if (sameTuplesInOrder(oldTuples, newTuples))
+      return false;
+
+    final List<Object[]> oldKeys = storedKeys(index, oldTuples);
+    final List<Object[]> newKeys = storedKeys(index, newTuples);
+
     // a linear probe is cheapest for the usual handful of entries; a cross product of collections (issue #12444) or a long list
     // would make it quadratic, so past that the membership test is hashed with the same equality
-    final boolean hashed = (long) oldTuples.size() * newTuples.size() > LINEAR_TUPLE_PROBE_LIMIT;
-    final Set<TupleKey> oldKeys = hashed ? tupleKeys(oldTuples) : null;
-    final Set<TupleKey> newKeys = hashed ? tupleKeys(newTuples) : null;
+    final boolean hashed = (long) oldKeys.size() * newKeys.size() > LINEAR_TUPLE_PROBE_LIMIT;
+    final Set<TupleKey> oldSet = hashed ? tupleKeys(oldKeys) : null;
+    final Set<TupleKey> newSet = hashed ? tupleKeys(newKeys) : null;
+
+    // an index written before 26.9.1 may still key a surviving item by its old text ("1.0"), which a seek of the item in another
+    // class (1) does not look under: an item whose spelling changed moves its entry to the canonical key, as the raw diff did
+    final boolean migrateLegacy = mayHoldLegacyKeys(index);
+    final Set<TupleKey> newRawSet = migrateLegacy && hashed ? tupleKeys(newTuples) : null;
+    Set<TupleKey> migrated = null;
 
     boolean changed = false;
-    for (final Object[] oldTuple : oldTuples) {
-      if (hashed ? !newKeys.contains(new TupleKey(oldTuple)) : !containsTuple(newTuples, oldTuple)) {
-        index.remove(oldTuple, rid);
+    for (int i = 0; i < oldKeys.size(); ++i) {
+      final Object[] oldKey = oldKeys.get(i);
+      if (hashed ? !newSet.contains(new TupleKey(oldKey)) : !containsTuple(newKeys, oldKey)) {
+        index.remove(oldTuples.get(i), rid);
+        changed = true;
+      } else if (migrateLegacy && (hashed ?
+          !newRawSet.contains(new TupleKey(oldTuples.get(i))) :
+          !containsTuple(newTuples, oldTuples.get(i)))) {
+        // removed with its old text, and put back below under the canonical key
+        index.remove(oldTuples.get(i), rid);
+        if (migrated == null)
+          migrated = new HashSet<>();
+        migrated.add(new TupleKey(oldKey));
         changed = true;
       }
     }
-    for (final Object[] newTuple : newTuples) {
-      if (hashed ? !oldKeys.contains(new TupleKey(newTuple)) : !containsTuple(oldTuples, newTuple)) {
-        index.put(newTuple, new RID[] { rid });
+    for (int i = 0; i < newKeys.size(); ++i) {
+      final Object[] newKey = newKeys.get(i);
+      if ((hashed ? !oldSet.contains(new TupleKey(newKey)) : !containsTuple(oldKeys, newKey)) || (migrated != null
+          && migrated.remove(new TupleKey(newKey)))) {
+        index.put(newTuples.get(i), new RID[] { rid });
         changed = true;
       }
     }
     return changed;
+  }
+
+  /**
+   * Whether the index may hold entries an older build wrote under the old text of a number or a list
+   * ({@link LSMTreeIndex#mayHoldLegacyKeys()}): an index this build created or rebuilt holds canonical keys only.
+   */
+  private static boolean mayHoldLegacyKeys(final Index index) {
+    if (index instanceof LSMTreeIndex lsm)
+      return lsm.mayHoldLegacyKeys();
+    if (index instanceof TypeIndex typeIndex)
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+        if (bucketIndex instanceof LSMTreeIndex lsm && lsm.mayHoldLegacyKeys())
+          return true;
+    return false;
+  }
+
+  private static boolean sameTuplesInOrder(final List<Object[]> a, final List<Object[]> b) {
+    if (a.size() != b.size())
+      return false;
+    for (int i = 0; i < a.size(); ++i)
+      if (!sameKeyTuple(a.get(i), b.get(i)))
+        return false;
+    return true;
+  }
+
+  /**
+   * The tuples as the index stores them: converted to its key types and folded where it folds ({@link IndexInternal#convertLookupKeys}),
+   * with a DECIMAL in one scale ({@link BinaryComparator#canonicalizeForByteEquality(Object[])}), so two tuples the index reads as one
+   * key compare equal. A tuple the index cannot convert is kept as it is: its put is refused as before.
+   */
+  private static List<Object[]> storedKeys(final Index index, final List<Object[]> tuples) {
+    if (!(index instanceof IndexInternal internal))
+      return tuples;
+    final List<Object[]> keys = new ArrayList<>(tuples.size());
+    for (final Object[] tuple : tuples) {
+      Object[] key;
+      try {
+        key = BinaryComparator.canonicalizeForByteEquality(internal.convertLookupKeys(tuple));
+      } catch (final IllegalArgumentException e) {
+        key = tuple;
+      }
+      keys.add(key);
+    }
+    return keys;
   }
 
   /** A key tuple as a hash-set member, with the {@link IndexKeyEquality} equality every diff of this class uses. */

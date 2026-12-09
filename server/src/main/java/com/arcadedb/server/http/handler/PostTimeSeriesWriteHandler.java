@@ -167,7 +167,9 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
         throw new IllegalArgumentException("Failed to decompress gzip body: " + ex.getMessage(), ex);
       }
     }
-    return new String(rawBytes, DatabaseFactory.getDefaultCharset());
+    // Strictly: a body that is not valid text is refused, not stored with U+FFFD where the tag and field values were
+    // (issue #14602). The gzip arm above decodes through the same helper.
+    return decodeRequestBody(rawBytes);
   }
 
   @Override
