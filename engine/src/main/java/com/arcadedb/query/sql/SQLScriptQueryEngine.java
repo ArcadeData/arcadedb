@@ -69,7 +69,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkParametersBound(statements, parameters);
 
-    final BasicCommandContext context = new BasicCommandContext();
+    final BasicCommandContext context = new BasicCommandContext().setReadOnly(true);
     context.setDatabase(database.getWrappedDatabaseInstance());
     context.setInputParameters(parameters);
     return executeInternal(statements, context, rowCap);
@@ -85,7 +85,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkPositionalParameterCount(statements, parameters == null ? 0 : parameters.length);
 
-    final BasicCommandContext context = new BasicCommandContext();
+    final BasicCommandContext context = new BasicCommandContext().setReadOnly(true);
     context.setDatabase(database.getWrappedDatabaseInstance());
     context.setInputParameters(parameters);
     return executeInternal(statements, context, rowCap);
@@ -308,7 +308,10 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
       }
 
       if (stm instanceof LetStatement letStatement) {
-        scriptContext.declareScriptVariable(letStatement.getVariableName().getStringValue());
+        // every variable a LET assigns is declared, not only the first one: `LET $a = 1, $b = 2` declares both
+        // (issue #14045)
+        for (final String varName : letStatement.getVariableNames())
+          scriptContext.declareScriptVariable(varName);
       }
     }
 

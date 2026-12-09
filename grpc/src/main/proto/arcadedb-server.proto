@@ -245,10 +245,11 @@ service ArcadeDbService {
   // Insert APIs (unary, client-streaming, and bidi)
   rpc BulkInsert          (BulkInsertRequest)       returns (InsertSummary);
   rpc InsertStream        (stream InsertChunk)      returns (InsertSummary);
-  // InsertBidirectional: Start, then the Chunks (numbered 1, 2, 3, ...), then Commit. A chunk_seq below 1 ends the call with
-  // INVALID_ARGUMENT. A half-close without Commit ends the call with FAILED_PRECONDITION when a session was open (what it had
-  // not committed yet is rolled back; a client transaction the stream wrote into is neither committed nor rolled back by the
-  // half-close, its owner ends it) and with OK when none was
+  // InsertBidirectional: Start, then the Chunks (numbered 1, 2, 3, ...), then Commit. A chunk_seq below 1, or one that skips
+  // ahead of the next due (the one after the last chunk answered, applied or failed), ends the call with INVALID_ARGUMENT.
+  // A half-close without Commit ends the call with FAILED_PRECONDITION when a session was open (what it had not committed
+  // yet is rolled back; a client transaction the stream wrote into is neither committed nor rolled back by the half-close,
+  // its owner ends it) and with OK when none was
   rpc InsertBidirectional (stream InsertRequest)    returns (stream InsertResponse);
 
   // Transaction operations
@@ -564,7 +565,7 @@ message ExecuteCommandResponse {
   bool  success = 1;
   string message = 2;
 
-  int64 affected_records = 3; // server-computed (elements + numeric scalars)
+  int64 affected_records = 3; // server-computed: one per row, or N for the single {count: N} row of an UPDATE or DELETE
   int64 execution_time_ms = 4;
 
   repeated GrpcRecord records = 5; // optional row payload if return_rows=true
@@ -687,6 +688,10 @@ message InsertSummary {
   int64 updated  = 3;
   int64 ignored  = 4;
   int64 failed   = 5;
+  // The first failed rows only: at most 1000 row errors and 1 MB of them, each message cut to about 6 KB, so the summary
+  // of a load with many bad rows stays readable by a client with the default 4 MB limit. `failed` counts every failed
+  // row, so `failed` greater than the number of row errors listed means the list was cut. A transaction-level error
+  // (row_index -1) is always listed
   repeated InsertError errors = 6;
   int64 execution_time_ms = 7;
   google.protobuf.Timestamp started_at = 8;
@@ -764,7 +769,7 @@ message InsertChunk {
 
   // Streaming envelope
   string session_id = 5; // client-generated stable ID
-  int64  chunk_seq  = 6; // 1,2,3,... (InsertBidirectional refuses a value below 1, InsertStream does not check it)
+  int64  chunk_seq  = 6; // 1,2,3,... (InsertBidirectional refuses a value below 1 or one that skips ahead, InsertStream does not check it)
 
   // Payload
   repeated GrpcRecord rows = 7;
@@ -822,7 +827,9 @@ message BatchAck {
   int64 ignored  = 5;
   int64 failed   = 6;
 
-  repeated InsertError errors = 7; // batch-scoped
+  // batch-scoped, and bounded like InsertSummary.errors: `failed` greater than the number of row errors listed means
+  // the list was cut
+  repeated InsertError errors = 7;
 }
 
 message Committed {
