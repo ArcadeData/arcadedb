@@ -70,6 +70,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.UnaryOperator;
 
@@ -110,6 +111,8 @@ public class SubqueryStep extends AbstractExecutionStep {
   private final ExpressionEvaluator expressionEvaluator;
   private final Set<String> importedVariables;
   private final boolean importAllVariables;
+  // What each branch of an implicit-scope UNION body imports, when the branches differ (null entry = all); else null
+  private final List<Set<String>> branchImports;
   private final boolean innerMayWrite;
   // The predicates in force at the CALL (issue #12593)
   private final SelectionPredicates enclosing;
@@ -143,6 +146,7 @@ public class SubqueryStep extends AbstractExecutionStep {
     this.expressionEvaluator = expressionEvaluator;
     this.importedVariables = computeImportedVariables(subqueryClause);
     this.importAllVariables = importedVariables == null;
+    this.branchImports = computeBranchImports(subqueryClause);
     // isReadOnly() is exact for every CREATE/SET/MERGE/DELETE/REMOVE/FOREACH shape and for a CALL to a registered
     // CypherProcedure (SimpleCypherStatement.anyWriteProcedureCall), which is every write path Cypher itself
     // exposes. It is NOT exact for a call - anywhere in the statement, CALL or expression position - into a
@@ -180,6 +184,25 @@ public class SubqueryStep extends AbstractExecutionStep {
     }
     // Implicit scope: look for an importing WITH as the first clause of each branch.
     return collectImportingWithVariables(clause.getInnerStatement());
+  }
+
+  /**
+   * The imports of each branch of an implicit-scope UNION body, in branch order: a branch sees only the outer variables its
+   * own importing WITH names, none without one (issue #14991). Null when every branch imports the same, so the one seed row
+   * serves them all, and for an explicit scope, which imports into every branch.
+   */
+  private static List<Set<String>> computeBranchImports(final SubqueryClause clause) {
+    if (clause.getScopeVariables() != null || !(clause.getInnerStatement() instanceof UnionStatement union))
+      return null;
+    final List<Set<String>> imports = new ArrayList<>();
+    boolean differ = false;
+    for (final CypherStatement branch : union.getQueries()) {
+      final Set<String> branchImport = collectImportingWithVariables(branch);
+      if (!imports.isEmpty() && !Objects.equals(imports.getFirst(), branchImport))
+        differ = true;
+      imports.add(branchImport);
+    }
+    return differ ? imports : null;
   }
 
   /**
@@ -965,11 +988,25 @@ public class SubqueryStep extends AbstractExecutionStep {
       // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator);
-      // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports
-      if (innerMayWrite)
+      // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
+      // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)
+      if (innerMayWrite) {
         innerPlan.setEnclosingSelection(enclosing.inBody(importAllVariables ? null : importedVariables, null));
+        if (branchImports != null) {
+          final SelectionPredicates[] perBranch = new SelectionPredicates[branchImports.size()];
+          for (int i = 0; i < perBranch.length; i++)
+            perBranch[i] = enclosing.inBody(branchImports.get(i), null);
+          innerPlan.setBranchEnclosingSelections(perBranch);
+        }
+      }
     }
-    return innerPlan.executeWithSeedRow(filterSeedRow(outerRow), context, batchSize);
+    if (branchImports != null) {
+      final Result[] seedRows = new Result[branchImports.size()];
+      for (int i = 0; i < seedRows.length; i++)
+        seedRows[i] = filterSeedRow(outerRow, branchImports.get(i));
+      return innerPlan.executeWithBranchSeedRows(seedRows, context, batchSize);
+    }
+    return innerPlan.executeWithSeedRow(filterSeedRow(outerRow, importAllVariables ? null : importedVariables), context, batchSize);
   }
 
   private void closeStreamedBody() {
@@ -1146,9 +1183,11 @@ public class SubqueryStep extends AbstractExecutionStep {
    * implicit imports only the declared variables are retained; otherwise an empty row is
    * returned so inner MATCH variables sharing a name with an outer variable are not
    * silently bound to the outer value (issue #3959).
+   *
+   * @param imports the variables to keep, or null for all of them
    */
-  private Result filterSeedRow(final Result outerRow) {
-    if (importAllVariables) {
+  private static Result filterSeedRow(final Result outerRow, final Set<String> imports) {
+    if (imports == null) {
       // The outer clauses' generated bindings (  nd0, ...) are not query variables. The inner plan numbers its own
       // anonymous elements from zero, so a leaked one would pre-bind an inner anonymous pattern to the outer value
       // (issue #9205: an OPTIONAL MATCH that matched nothing turned the inner MATCH () into a bound null).
@@ -1166,11 +1205,11 @@ public class SubqueryStep extends AbstractExecutionStep {
           filtered.setProperty(name, outerRow.getProperty(name));
       return filtered;
     }
-    if (importedVariables.isEmpty())
+    if (imports.isEmpty())
       return new ResultInternal();
 
     final ResultInternal filtered = new ResultInternal();
-    for (final String name : importedVariables) {
+    for (final String name : imports) {
       if (outerRow.hasProperty(name))
         filtered.setProperty(name, outerRow.getProperty(name));
     }

@@ -37,7 +37,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
-import java.util.function.Function;
+import java.util.function.IntFunction;
 
 /**
  * Execution step for UNION and UNION ALL queries.
@@ -58,8 +58,8 @@ import java.util.function.Function;
 public class UnionStep extends AbstractExecutionStep {
   private final List<CypherExecutionPlan> queryPlans;
   private final boolean removeDuplicates;
-  // RUNS ONE BRANCH: NULL FOR A STATEMENT-LEVEL UNION, WHICH RUNS IT ON THIS STEP'S CONTEXT
-  private final Function<CypherExecutionPlan, ResultSet> branchRunner;
+  // RUNS THE BRANCH OF THE GIVEN INDEX: NULL FOR A STATEMENT-LEVEL UNION, WHICH RUNS IT ON THIS STEP'S CONTEXT
+  private final IntFunction<ResultSet> branchRunner;
   private final QueryStatistics aggregatedStatistics = new QueryStatistics();
 
   // THE KEYS A DISTINCT REMEMBERS, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585,
@@ -83,10 +83,10 @@ public class UnionStep extends AbstractExecutionStep {
    * expression runs each branch seeded with the outer row. The branches still run one after the other and only as far as
    * the consumer pulls, so a {@code LIMIT} after the subquery stops before a later branch starts (issue #11082).
    *
-   * @param branchRunner runs one branch, or null to run it on this step's context
+   * @param branchRunner runs the branch of the given index in {@code queryPlans}, or null to run it on this step's context
    */
   public UnionStep(final List<CypherExecutionPlan> queryPlans, final boolean removeDuplicates,
-                   final Function<CypherExecutionPlan, ResultSet> branchRunner, final CommandContext context) {
+                   final IntFunction<ResultSet> branchRunner, final CommandContext context) {
     super(context);
     this.queryPlans = queryPlans;
     this.removeDuplicates = removeDuplicates;
@@ -160,7 +160,7 @@ public class UnionStep extends AbstractExecutionStep {
             // instead of freezing one of its own (issue #7052).
             final CypherExecutionPlan branch = queryPlans.get(currentQueryIndex);
             lining = liningOf(branch);
-            currentResultSet = branchRunner != null ? branchRunner.apply(branch) : branch.execute(context);
+            currentResultSet = branchRunner != null ? branchRunner.apply(currentQueryIndex) : branch.execute(context);
             currentQueryIndex++;
           }
 
