@@ -39,6 +39,12 @@ public class MatchEdgeTraverser {
   protected final Result        sourceRecord;
   protected       EdgeTraversal edge;
   protected final MatchPathItem item;
+  /**
+   * Whether the rows of a {@code while:}/{@code maxDepth:} walk carry their {@code $matchPath}, the vertices crossed to reach
+   * them. Building it costs the length of the path for every row, so a walk down a chain of n vertices allocates n squared
+   * slots: it is built only when someone reads it, the {@code pathAlias:} of the item (issue #14294).
+   */
+  private final boolean        collectsPath;
 
   Iterator<ResultInternal> downstream;
 
@@ -46,11 +52,26 @@ public class MatchEdgeTraverser {
     this.sourceRecord = lastUpstreamRecord;
     this.edge = edge;
     this.item = edge.edge.item;
+    this.collectsPath = declaresPathAlias(item);
   }
 
   public MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item) {
+    this(lastUpstreamRecord, item, true);
+  }
+
+  /**
+   * The walk of one sub-item of a multi-hop item, whose rows are read by {@link MatchMultiEdgeTraverser}: {@code collectsPath}
+   * says whether their {@code $matchPath} reaches the {@code pathAlias:} of the multi-hop item, which only holds for its last
+   * sub-item.
+   */
+  MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item, final boolean collectsPath) {
     this.sourceRecord = lastUpstreamRecord;
     this.item = item;
+    this.collectsPath = collectsPath;
+  }
+
+  static boolean declaresPathAlias(final MatchPathItem item) {
+    return item != null && item.getFilter() != null && item.getFilter().getPathAlias() != null;
   }
 
   public boolean hasNext(final CommandContext context) {
@@ -319,7 +340,7 @@ public class MatchEdgeTraverser {
       final Integer theClusterId = clusterId;
       final Rid theTargetRid = targetRid;
       result = () -> new DepthFirstPaths(iCommandContext, startingPoint, depth, pathToHere, theFilter, theWhileCondition,
-          theMaxDepth, theClassName, theClusterId, theTargetRid);
+          theMaxDepth, theClassName, theClusterId, theTargetRid, collectsPath);
     }
     return result;
   }
@@ -353,6 +374,7 @@ public class MatchEdgeTraverser {
     private final Integer              clusterId;
     private final Rid                  targetRid;
     private final boolean              againstThePattern;
+    private final boolean              collectsPath;
     private final WorkGuard            guard;
     private       OperationHeapLimit   heapLimit;
     /** The vertex of each frame: frame {@code i} is at depth {@code startDepth + i}. */
@@ -367,7 +389,7 @@ public class MatchEdgeTraverser {
 
     private DepthFirstPaths(final CommandContext context, final Identifiable start, final int startDepth,
         final List<Identifiable> pathToHere, final WhereClause filter, final WhereClause whileCondition, final Integer maxDepth,
-        final String className, final Integer clusterId, final Rid targetRid) {
+        final String className, final Integer clusterId, final Rid targetRid, final boolean collectsPath) {
       this.context = context;
       this.start = start;
       this.startDepth = startDepth;
@@ -378,6 +400,7 @@ public class MatchEdgeTraverser {
       this.className = className;
       this.clusterId = clusterId;
       this.targetRid = targetRid;
+      this.collectsPath = collectsPath;
       this.againstThePattern = walksAgainstThePattern();
       this.guard = WorkGuard.forCommandDeadline(context);
     }
@@ -446,7 +469,8 @@ public class MatchEdgeTraverser {
             && matchesRid(context, targetRid, vertex)) {
           path = new ResultInternal(vertex.getRecord());
           path.setMetadata("$depth", depth);
-          path.setMetadata("$matchPath", pathTo(vertex));
+          if (collectsPath)
+            path.setMetadata("$matchPath", pathTo(vertex));
         }
 
         Iterator<ResultInternal> pending = null;

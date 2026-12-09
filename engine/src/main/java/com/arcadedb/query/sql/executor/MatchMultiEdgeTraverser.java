@@ -61,7 +61,12 @@ public class MatchMultiEdgeTraverser extends MatchEdgeTraverser {
 
     OperationHeapLimit pathsLimit = null;
     final Object oldCurrent = iCommandContext.getVariable("current");
-    for (final MatchPathItem sub : item.getItems()) {
+    final List<MatchPathItem> subItems = item.getItems();
+    // ONLY THE ROWS OF THE LAST SUB-ITEM REACH next(), WHICH READS THEIR $matchPath FOR THE pathAlias OF THE MULTI-HOP ITEM
+    final boolean pathAliasDeclared = declaresPathAlias(item);
+    for (int s = 0; s < subItems.size(); s++) {
+      final MatchPathItem sub = subItems.get(s);
+      final boolean collectsPath = pathAliasDeclared && s == subItems.size() - 1;
       final List<ResultInternal> rightSide = new ArrayList<>();
       for (final Object o : nextStep) {
         final WhereClause whileCond = sub.getFilter() == null ? null : sub.getFilter().getWhileCondition();
@@ -76,7 +81,7 @@ public class MatchMultiEdgeTraverser extends MatchEdgeTraverser {
           if (current instanceof Result result1) {
             current = result1.getElement().orElse(null);
           }
-          final MatchEdgeTraverser subtraverser = new MatchEdgeTraverser(null, sub);
+          final MatchEdgeTraverser subtraverser = new MatchEdgeTraverser(null, sub, collectsPath);
           // THE NEXT SUB-ITEM STARTS FROM EVERY PATH, SO THEY ARE COLLECTED: A WHILE WALK CAN MEET EXPONENTIALLY MANY, SO
           // THE LIST IS HELD UNDER THE ELEMENT CAP RATHER THAN UNTIL THE HEAP IS GONE (ISSUE #11501). ITS BYTES ARE NOT CHARGED
           // TO THE QUERY BUDGET: THE LIST IS HANDED TO THE CALLER AS THIS HOP'S RESULT, WHICH HAS NO POINT AT WHICH TO RELEASE THEM
