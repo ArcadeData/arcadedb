@@ -6340,8 +6340,7 @@ public class SelectExecutionPlanner {
 
     final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
     for (final DocumentType subType : subTypes) {
-      final List<ExecutionStepInternal> subSteps = handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info,
-          context);
+      final List<ExecutionStepInternal> subSteps = subTypeIndexSteps(subType, subTypes.size(), filterBuckets, info, context);
       if (subSteps == null || subSteps.isEmpty())
         return false;
 
@@ -6395,8 +6394,7 @@ public class SelectExecutionPlanner {
 
       final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
       for (final DocumentType subType : subTypes) {
-        final List<ExecutionStepInternal> subSteps = handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info,
-            context);
+        final List<ExecutionStepInternal> subSteps = subTypeIndexSteps(subType, subTypes.size(), filterBuckets, info, context);
         if (subSteps == null || subSteps.isEmpty()) {
           return null;
         }
@@ -6410,6 +6408,21 @@ public class SelectExecutionPlanner {
       }
     }
     return result.isEmpty() ? null : result;
+  }
+
+  /**
+   * The index plan of one of {@code siblings} sub types. The rows of several sub types are concatenated one sub type after the
+   * other, so none of their index searches may claim the ORDER BY: each is in order, their concatenation is not (issue #14910).
+   */
+  private List<ExecutionStepInternal> subTypeIndexSteps(final DocumentType subType, final int siblings,
+      final Set<String> filterBuckets, final QueryPlanningInfo info, final CommandContext context) {
+    final boolean concatenated = info.subTypesConcatenated;
+    info.subTypesConcatenated = concatenated || siblings > 1;
+    try {
+      return handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info, context);
+    } finally {
+      info.subTypesConcatenated = concatenated;
+    }
   }
 
   /**
@@ -6826,17 +6839,14 @@ public class SelectExecutionPlanner {
       } else {
         filterClusterIds = clazz.getBucketIds(true);
       }
-      final boolean indexOrderApplied =
-          orderAsc != null && info.orderBy != null && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+      final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
           indexOrderApplied ? null : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
       }
-
-      if (indexOrderApplied)
-        info.orderApplied = true;
 
       if (needsFilterStep(desc.getRemainingCondition(), context)) {
         if (refersToPerRecordLet(info, desc.getRemainingCondition())) {
@@ -6854,6 +6864,9 @@ public class SelectExecutionPlanner {
         } else
           result.add(new FilterStep(createWhereFrom(desc.getRemainingCondition()), context));
       }
+      // Claimed only once the plan is kept: the return above gives it up for a scan, which has to sort (issue #14910)
+      if (indexOrderApplied)
+        info.orderApplied = true;
     } else {
       // Defensive, and not reachable through a SELECT today: handleTypeAsTargetWithIndexedFunction() runs first at
       // both call sites and claims every multi-block WHERE whose branches all have an index or call an indexed function (an OR with a
