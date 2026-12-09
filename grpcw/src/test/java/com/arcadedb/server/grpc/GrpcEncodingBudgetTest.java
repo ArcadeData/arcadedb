@@ -24,6 +24,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -62,6 +63,15 @@ class GrpcEncodingBudgetTest {
     return map;
   }
 
+  /** The elements of a primitive array, boxed in a list: what an array was encoded as before the primitive arms. */
+  private static List<Object> boxedList(final Object primitiveArray) {
+    final int length = Array.getLength(primitiveArray);
+    final List<Object> list = new ArrayList<>(length);
+    for (int i = 0; i < length; i++)
+      list.add(Array.get(primitiveArray, i));
+    return list;
+  }
+
   private static StatusRuntimeException refusal(final Runnable encoding) {
     final StatusRuntimeException refusal = catchThrowableOfType(StatusRuntimeException.class, encoding::run);
     assertThat(refusal).as("the encoding must be refused").isNotNull();
@@ -94,6 +104,76 @@ class GrpcEncodingBudgetTest {
 
     assertThat(refusal(() -> GrpcTypeConverter.toGrpcValue(array, budget)).getStatus().getCode())
         .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+  }
+
+  // Regression: #13257. The primitive numeric arrays are encoded without going through the element callback, which is where
+  // the budget is charged: each of their elements still costs one value, or a result made of vectors is never refused
+  @Test
+  void aPrimitiveNumericArrayLargerThanTheCeilingIsRefused() {
+    final int elements = (int) (ONE_MEGABYTE / GrpcEncodingBudget.VALUE_COST) + 1;
+    final Object[] arrays = { new float[elements], new double[elements], new int[elements], new long[elements] };
+
+    for (final Object array : arrays) {
+      final GrpcEncodingBudget budget = new GrpcEncodingBudget(ONE_MEGABYTE);
+
+      final StatusRuntimeException refusal = refusal(() -> GrpcTypeConverter.toGrpcValue(array, budget));
+
+      assertThat(refusal.getStatus().getCode()).as(array.getClass().getSimpleName()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    }
+  }
+
+  @Test
+  void aPrimitiveNumericArrayIsChargedAsItsBoxedElementsAre() {
+    final int elements = 100;
+    final Object[] arrays = { new float[elements], new double[elements], new int[elements], new long[elements] };
+    final Object[] lists = { boxedList(new float[elements]), boxedList(new double[elements]), boxedList(new int[elements]),
+        boxedList(new long[elements]) };
+    // the array itself is one value, and each of its elements is one more
+    final long exactly = (elements + 1L) * GrpcEncodingBudget.VALUE_COST;
+
+    for (int i = 0; i < arrays.length; i++) {
+      final String kind = arrays[i].getClass().getSimpleName();
+      final Object array = arrays[i];
+      final Object list = lists[i];
+
+      // the ceiling the boxed list just fits is the one the array just fits, and a byte below it refuses both
+      assertThat(GrpcTypeConverter.toGrpcValue(list, new GrpcEncodingBudget(exactly)).getListValue().getValuesCount()).as(kind)
+          .isEqualTo(elements);
+      assertThat(GrpcTypeConverter.toGrpcValue(array, new GrpcEncodingBudget(exactly)).getListValue().getValuesCount()).as(kind)
+          .isEqualTo(elements);
+      assertThat(refusal(() -> GrpcTypeConverter.toGrpcValue(list, new GrpcEncodingBudget(exactly - 1))).getStatus().getCode())
+          .as(kind).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      assertThat(refusal(() -> GrpcTypeConverter.toGrpcValue(array, new GrpcEncodingBudget(exactly - 1))).getStatus().getCode())
+          .as(kind).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    }
+  }
+
+  @Test
+  void aPrimitiveNumericArrayBelowTheCeilingStillEncodes() {
+    final float[] vector = new float[1024];
+    for (int i = 0; i < vector.length; i++)
+      vector[i] = i * 0.5F;
+
+    final GrpcValue encoded = GrpcTypeConverter.toGrpcValue(vector, new GrpcEncodingBudget(ONE_MEGABYTE));
+
+    assertThat(encoded.getListValue().getValuesCount()).isEqualTo(1024);
+    assertThat(encoded.getListValue().getValues(1023).getFloatValue()).isEqualTo(511.5F);
+  }
+
+  @Test
+  void theVectorsOfRowsThatShareABudgetAreChargedTogether() {
+    final ArcadeDbGrpcService service = new ArcadeDbGrpcService("/tmp/notused", null, 0L, 0L, 0L);
+    final ResultInternal row = new ResultInternal(Map.of("embedding", new float[1024]));
+    // one vector costs about 1024 * VALUE_COST = 8 KB: it fits the ceiling, two hundred of them in one message do not
+    final GrpcEncodingBudget budget = new GrpcEncodingBudget(ONE_MEGABYTE);
+
+    service.convertResultToGrpcRecord(row, null, null, budget);
+
+    final StatusRuntimeException refusal = refusal(() -> {
+      for (int i = 0; i < 200; i++)
+        service.convertResultToGrpcRecord(row, null, null, budget);
+    });
+    assertThat(refusal.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
   }
 
   @Test
