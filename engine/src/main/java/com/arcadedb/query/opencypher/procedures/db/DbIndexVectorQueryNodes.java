@@ -140,7 +140,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
     return search(args[0].toString(), args[1], args[2], args.length > 3 ? args[3] : null, null, context,
-        "db.index.vector.queryNodes()").stream();
+        "db.index.vector.queryNodes()", false).stream();
   }
 
   /**
@@ -158,7 +158,18 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    */
   public static List<Result> search(final String indexSpec, final Object kArg, final Object vectorArg,
       final Predicate<Document> filter, final CommandContext context, final String caller) {
-    return search(indexSpec, kArg, vectorArg, null, filter, context, caller);
+    return search(indexSpec, kArg, vectorArg, null, filter, context, caller, false);
+  }
+
+  /**
+   * The search of the {@code SEARCH} clause, where a query vector that evaluates to null matches nothing, as in Neo4j: no
+   * rows for that input row rather than a failed statement (issue #14793). Everything else the search checks is checked
+   * first, so a null vector answers no rows only where another vector would have been searched: {@code k}, the index and the
+   * read permission of its buckets are refused as they are for any vector.
+   */
+  static List<Result> searchOfClause(final String indexSpec, final Object kArg, final Object vectorArg,
+      final Predicate<Document> filter, final CommandContext context, final String caller) {
+    return search(indexSpec, kArg, vectorArg, null, filter, context, caller, true);
   }
 
   /**
@@ -166,13 +177,16 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * (issue #10782). Each becomes the allow-list the indexes test every candidate against; given together, a candidate must
    * satisfy both.
    *
-   * @param options the {@code {where, filter, efSearch, rerank}} map of the procedure's fourth argument, {@code null} for none
+   * @param options               the {@code {where, filter, efSearch, rerank}} map of the procedure's fourth argument,
+   *                              {@code null} for none
+   * @param nullVectorMatchesNone whether a null query vector answers no rows (the {@code SEARCH} clause, issue #14793)
+   *                              instead of being refused (the procedures)
    */
   static List<Result> search(final String indexSpec, final Object kArg, Object vectorArg, final Object options,
-      final Predicate<Document> filter, final CommandContext context, final String caller) {
+      final Predicate<Document> filter, final CommandContext context, final String caller, final boolean nullVectorMatchesNone) {
     final int limit = extractLimit(kArg, caller);
 
-    if (vectorArg == null)
+    if (vectorArg == null && !nullVectorMatchesNone)
       throw new CommandSQLParsingException("Vector parameter is null");
     if (vectorArg instanceof List<?> list)
       vectorArg = list.toArray();
@@ -182,6 +196,11 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
 
     // The read permission of every bucket searched, asked before any of them is
     SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), vectorIndexes);
+
+    // Only now, so that a null vector answers no rows exactly where another vector would have been searched: a bad k, a wrong
+    // index and a bucket the user may not read stay the errors they are for any vector (issue #14793)
+    if (vectorArg == null)
+      return List.of();
 
     // Resolved after the index, so a bad index spec stays loud. A filter that matched nothing is not "no filter": no record can
     // satisfy it (issue #8959)

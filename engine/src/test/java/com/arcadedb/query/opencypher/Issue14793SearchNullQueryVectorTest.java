@@ -81,6 +81,36 @@ class Issue14793SearchNullQueryVectorTest extends TestHelper {
   }
 
   @Test
+  void aLimitThatIsNotACountIsStillRefusedWhenTheVectorIsNull() {
+    // The null vector answers no rows only where another vector would have been searched
+    final Map<String, Object> params = new HashMap<>();
+    params.put("q", null);
+    for (final Object k : new Object[] { -1, "x", null }) {
+      params.put("k", k);
+      assertThatThrownBy(() -> database.query("opencypher",
+          "MATCH (n:D) SEARCH n IN (VECTOR INDEX `D[v]` FOR $q LIMIT $k) RETURN n.name AS name", params).stream().toList())
+          .as(String.valueOf(k)).isInstanceOf(CommandParsingException.class).hasMessageContaining("k must");
+    }
+  }
+
+  @Test
+  void aNullVectorOnARelationshipBindingAnswersNoRows() {
+    database.command("sql", "CREATE EDGE TYPE R");
+    database.command("sql", "CREATE PROPERTY R.v ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON R (v) LSM_VECTOR METADATA {dimensions: 2, similarity: 'EUCLIDEAN'}");
+    database.command("opencypher", "MATCH (a:D {name: 'a'}), (b:D {name: 'b'}) CREATE (a)-[:R {v: [1.0, 0.0]}]->(b)");
+
+    try (final ResultSet rs = database.query("opencypher",
+        "MATCH ()-[r:R]->() SEARCH r IN (VECTOR INDEX `R[v]` FOR null LIMIT 1) RETURN r")) {
+      assertThat(rs.hasNext()).isFalse();
+    }
+    // The node index is refused for a relationship whatever the vector
+    assertThatThrownBy(() -> database.query("opencypher",
+        "MATCH ()-[r:R]->() SEARCH r IN (VECTOR INDEX `D[v]` FOR null LIMIT 1) RETURN r").stream().toList())
+        .hasMessageContaining("is a relationship");
+  }
+
+  @Test
   void queryNodesStillRefusesANullVector() {
     final Map<String, Object> params = new HashMap<>();
     params.put("q", null);
