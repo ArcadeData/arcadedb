@@ -1982,9 +1982,12 @@ public class SelectExecutionPlanner {
     for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet()) {
       final Identifier alias = entry.getKey();
       final Statement query = entry.getValue();
-      if (query.refersToParent() || readsAPerRecordLet(query, info))
+      if (query.refersToParent())
         addRecordLevelLet(info, alias, query, -1);
-      else
+      else if (readsAPerRecordLet(query, info)) {
+        SubQueryCollector.computedPerRecord(alias);
+        addRecordLevelLet(info, alias, query, -1);
+      } else
         addGlobalLet(info, alias, query, -1);
     }
   }
