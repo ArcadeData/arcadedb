@@ -496,17 +496,19 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
    * read then loads the inserted record (issue #14881). The row keeps the ids of the vectors the index held for the RID when it was
    * made ({@link LSMVectorIndex#liveVectorIdsOf}) and compares them once after its first read: a record that took the RID has ids of
    * its own, and the row answers no property, as for a delete, rather than the properties of another record next to the distance
-   * of the one ranked. A compaction in between renumbers every id, and the row then answers what it read.
+   * of the one ranked. A compaction in between renumbers every id, and the row then answers what it read
+   * ({@link LSMVectorIndex#vectorIdNumbering}). The window between the search scoring a vector and the row being made is not covered:
+   * the search hands on the RID, not the id of the vector it scored.
    * <p>
    * The record is read as before where reading it does more than load it: a read listener or trigger on the database or on the
    * type sees (and can veto) every record the search hands out, and an index the calling transaction wrote to answers its own
    * rows from the transaction, not from the committed locations. The permission to read the buckets is asked before they are
-   * searched ({@link SecurityHelper#checkReadOnIndexedBuckets}), and again by {@link #neighbourRecord} for each row it makes,
+   * searched ({@link SecurityHelper#checkReadOnIndexedBuckets}), and again by {@link #neighbourRow} for each row it makes,
    * as the read did, since no read will ask it for a row that is never loaded.
    * <p>
    * A commit puts its vectors in the index before it publishes its record pages, so a vector the search answers can be of a record
    * that cannot be read yet (issue #13323), and a row made without the read would answer it with no properties. The record of such a
-   * row is read when the row is made, see {@link #neighbourRecord}: only the rows of a commit in flight, every other row is still
+   * row is read when the row is made, see {@link #neighbourRow}: only the rows of a commit in flight, every other row is still
    * handed on unread.
    * <p>
    * The record is read as well for an index that a replicated entry is being applied to ({@link LSMVectorIndex#hasReplicatedApplyInFlight},
@@ -559,9 +561,9 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       // row of the answer (it costs a candidate, as a committed delete does). Asked first: once the commit concludes the mark goes, after
       // the pages are published or the vector is taken back, so the vector of an unmarked record is live only when the record is there
       if (deferredBy.isPutByCommitInFlight(rid))
-        return new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance, deferredBy, null, -1);
-      // before the ids, see ScoredRecordRow.isTheRankedRecord
-      final int fileId = deferredBy.getFileId();
+        return new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance, deferredBy, null, null);
+      // before the ids, see LSMVectorIndex.vectorIdNumbering
+      final Object numbering = deferredBy.vectorIdNumbering();
       final int[] vectorIds = deferredBy.liveVectorIdsOf(rid);
       if (vectorIds.length == 0)
         return null;
@@ -569,7 +571,7 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       // now has nothing to compare later (issue #14881)
       final Document record = (Document) db.lookupByRID(rid, false);
       return new ScoredRecordRow(record, DISTANCE, distance, deferredBy, ((BaseRecord) record).getBuffer() == null ? vectorIds : null,
-          fileId);
+          numbering);
     } catch (final RecordNotFoundException e) {
       return null;
     }

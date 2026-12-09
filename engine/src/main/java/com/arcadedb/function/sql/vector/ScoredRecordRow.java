@@ -59,7 +59,9 @@ import java.util.Set;
  * found gone by that read (removed from its bucket behind the index's back) answers no property, rather than failing the
  * query that asked, and is reported by {@link StaleVectorEntryReporter} (issue #11202). A record that took the RID of the one ranked
  * since the search (a delete freed it, an insert took it) is the record of another vector: found so by the first read, it answers no
- * property, as a deleted one does, and the {@code record} key answers null (issue #14881).
+ * property, as a deleted one does, and the {@code record} key answers null (issue #14881), in the eager copy too, where it is then an
+ * entry, so a copy of the row carries the verdict to whoever reads it (the vector search service). An update that gave the record
+ * another vector since the search is answered the same way: the distance is no longer that of the record's vector.
  */
 final class ScoredRecordRow extends AbstractMap<String, Object> {
   static final         String RECORD = "record";
@@ -78,12 +80,13 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   // the ids of the vectors the index held for the RID when the row was made, compared once after the first read; null when the
   // record was read when the row was made, or once compared (issue #14881)
   private       int[]                         rankedVectorIds;
-  // the data file of deferredBy when the row was made: a compaction writes a new one, and renumbers every id (issue #5870)
-  private final int                           rankedFileId;
+  // the numbering rankedVectorIds are in (LSMVectorIndex.vectorIdNumbering): a compaction renumbers every id (issue #5870). Dropped
+  // with the ids once compared, so a row holds no location index past its first read. Plain fields: a row is read by one thread
+  private       Object                        rankedNumbering;
   private       boolean                       recordReplaced;
 
   ScoredRecordRow(final Document record, final String scoreKey, final float score) {
-    this(record, scoreKey, score, null, null, -1);
+    this(record, scoreKey, score, null, null, null);
   }
 
   /**
@@ -91,16 +94,16 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
    *                        holds the vector when the record turns out to be gone; null for a row whose record was read when it was made
    * @param rankedVectorIds the ids {@code deferredBy} held for the RID when the row was made ({@link LSMVectorIndex#liveVectorIdsOf}),
    *                        compared after the first read of a record that is not read yet; null when there is nothing to compare
-   * @param rankedFileId    the file id of {@code deferredBy}, taken before {@code rankedVectorIds}
+   * @param rankedNumbering the numbering of {@code rankedVectorIds} ({@link LSMVectorIndex#vectorIdNumbering}), taken before them
    */
   ScoredRecordRow(final Document record, final String scoreKey, final float score, final LSMVectorIndex deferredBy,
-      final int[] rankedVectorIds, final int rankedFileId) {
+      final int[] rankedVectorIds, final Object rankedNumbering) {
     this.record = record;
     this.scoreKey = scoreKey;
     this.score = score;
     this.deferredBy = deferredBy;
     this.rankedVectorIds = deferredBy != null ? rankedVectorIds : null;
-    this.rankedFileId = rankedFileId;
+    this.rankedNumbering = this.rankedVectorIds != null ? rankedNumbering : null;
   }
 
   /**
@@ -114,7 +117,7 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   public Object get(final Object key) {
     if (materialized != null) {
       final Object value = materialized.get(key);
-      return value != null || materialized.containsKey(key) || !isRecordKey(key) ? value : record;
+      return value != null || materialized.containsKey(key) || !isRecordKey(key) ? value : rankedRecordOrNull();
     }
     if (!(key instanceof String name))
       return null;
@@ -179,7 +182,7 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     // whether the key held a real entry or only answered the record, it answers nothing once removed
     final boolean answeredTheRecord = isRecordKey(key) && !copy.containsKey(RECORD);
     recordKeyRemoved = true;
-    return answeredTheRecord ? record : copy.remove(key);
+    return answeredTheRecord ? rankedRecordOrNull() : copy.remove(key);
   }
 
   @Override
@@ -233,16 +236,19 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   /**
    * Whether the record just read is the one the search ranked (issue #14881). Asked once, after the first read: the read pins the
    * content, and a delete takes the ids of its record out of the index in its own commit, so ids still live after the read prove the
-   * read found the record ranked. A record that took the RID since has ids of its own. A compaction since the row was made renumbered
-   * every id, so they tell nothing: the row keeps what it read, as before the check. The ids are read before the file id, the
-   * compaction swaps the file before it publishes the new ids.
+   * read found the record ranked. A record that took the RID since has ids of its own. A publication of the locations since the row
+   * was made (a compaction renumbers every id) leaves ids of two numberings, which tell nothing: the row keeps what it read, as before
+   * the check. The numbering is read after the ids compared, see {@link LSMVectorIndex#vectorIdNumbering}.
    */
   private boolean isTheRankedRecord() {
     final int[] ranked = rankedVectorIds;
     if (ranked == null)
       return true;
+    final Object numbering = rankedNumbering;
     rankedVectorIds = null;
-    if (Arrays.equals(deferredBy.liveVectorIdsOf(record.getIdentity()), ranked) || deferredBy.getFileId() != rankedFileId)
+    rankedNumbering = null;
+    final int[] live = deferredBy.liveVectorIdsOf(record.getIdentity());
+    if (deferredBy.vectorIdNumbering() != numbering || Arrays.equals(live, ranked))
       return true;
     recordGone = true;
     recordReplaced = true;
@@ -288,6 +294,9 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
       copy.put(RID, record.getIdentity());
       copy.put(TYPE, record.getTypeName());
       copy.put(scoreKey, score);
+      if (recordReplaced)
+        // an entry, unlike the record of a row read as ranked: a copy of the row keeps answering null for it (issue #14881)
+        copy.put(RECORD, null);
       materialized = copy;
     }
     return materialized;

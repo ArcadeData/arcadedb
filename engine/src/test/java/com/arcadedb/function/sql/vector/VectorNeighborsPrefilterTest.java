@@ -49,6 +49,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -1439,8 +1440,77 @@ class VectorNeighborsPrefilterTest {
       database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
       assertThat(taken[0]).isEqualTo(ranked);
 
-      assertThat(first.keySet()).containsExactlyInAnyOrder("@rid", "@type", "distance");
+      // the record key is an entry of the copy for a replaced record, so a copy of the row keeps answering null for it
+      assertThat(first.keySet()).containsExactlyInAnyOrder("@rid", "@type", "distance", ScoredRecordRow.RECORD);
       assertThat(first.get("pid")).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+      assertThat(new LinkedHashMap<>(first)).containsEntry(ScoredRecordRow.RECORD, null);
+    }
+
+    /**
+     * Issue #14881: a row whose eager copy was built once the replacement was found (here by {@code size()}) answered the record key
+     * with the record that took the RID, and handed it on again through {@code remove}.
+     */
+    @Test
+    void theRecordKeyOfAReplacedRowAnswersNullOnceTheRowIsCopied() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      // the first read is the eager copy
+      assertThat(first.size()).isEqualTo(4);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+      assertThat(first.containsKey(ScoredRecordRow.RECORD)).isTrue();
+      assertThat(first.remove(ScoredRecordRow.RECORD)).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+    }
+
+    /**
+     * Issue #14881: an update that gave the ranked record another vector since the search makes the distance of the row that of no
+     * vector the record has: the row answers no property, as for a record that took the RID.
+     */
+    @Test
+    void aRowWhoseRecordAnUpdateGaveAnotherVectorAnswersNoProperty() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+      final int[] idsBefore = indexOf().liveVectorIdsOf(ranked);
+
+      database.transaction(() -> ranked.asDocument().modify().set("vector", vectorOfPid(0)).save());
+      // self-check: the update gave the record a vector of another id
+      assertThat(indexOf().liveVectorIdsOf(ranked)).isNotEmpty().isNotEqualTo(idsBefore);
+
+      assertThat(first.get("pid")).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+    }
+
+    /**
+     * The check of issue #14881 compares ids of one numbering only: a rebuild that published the locations anew between the row and
+     * its read leaves the row answering its record.
+     */
+    @Test
+    void aRowReadsItsRecordAfterARebuildPublishedTheLocationsAnew() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      assertThat(isUnread(first)).isTrue();
+      final Object numbering = indexOf().vectorIdNumbering();
+
+      indexOf().buildVectorGraphNow();
+      // self-check: the rebuild published a new location index
+      assertThat(indexOf().vectorIdNumbering()).isNotSameAs(numbering);
+
+      assertThat(first.get("pid")).isEqualTo(29);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNotNull();
     }
 
     /**

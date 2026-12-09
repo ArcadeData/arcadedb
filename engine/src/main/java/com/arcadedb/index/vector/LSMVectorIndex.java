@@ -12221,11 +12221,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * An opaque token naming the numbering the ids {@link #liveVectorIdsOf} answers are in: the location index they are read from.
+   * Every publication of the locations (a compaction, which renumbers every id, issue #5870, or a rebuild) puts in a new one, so
+   * two id sets are comparable only under the same token (issue #14881). A caller that keeps ids reads the token BEFORE them, and
+   * one that compares reads it AFTER the ids it compares: the field only moves forward, so an unchanged token proves both sets
+   * came from the same location index. The data file id does not: a compaction swaps the file before it publishes the new ids.
+   */
+  public Object vectorIdNumbering() {
+    return vectorIndex();
+  }
+
+  /**
    * The ids of the live vectors of {@code rid} in the committed index, empty when it holds none, under the same rules as
    * {@link #hasLiveVector(RID)}. They tell a record from one that took its RID later (issue #14881): a delete takes the ids of its
    * record out of the index in the commit that deletes it, and an insert is given ids of its own, so a caller that hands a search
    * result on without reading its record keeps them, reads the record, and compares them again. A compaction renumbers every id
-   * (issue #5870) and writes a new data file, so the caller keeps {@link #getFileId()} as well, taken before the ids.
+   * (issue #5870), so the caller keeps {@link #vectorIdNumbering()} as well and compares only ids of one numbering.
    */
   public int[] liveVectorIdsOf(final RID rid) {
     final int[] ids = vectorIndex().getVectorIdsForRid(rid);
