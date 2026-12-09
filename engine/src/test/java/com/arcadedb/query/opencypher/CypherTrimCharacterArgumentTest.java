@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -28,19 +29,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The trim character of {@code trim(BOTH c FROM s)} is one character, and the characters of {@code ltrim / rtrim / btrim(s, chars)} are
- * a set, which can be empty and then strips nothing. Every value below was answered by Neo4j 5.26.33. An absent trim character
- * ({@code trim(BOTH FROM s)}) strips whitespace.
+ * Issue #14491: the trim character of {@code trim(BOTH|LEADING|TRAILING c FROM s)} is ONE character, a code point, while the
+ * characters of {@code ltrim / rtrim / btrim(s, chars)} are a set. A {@code c} of more than one code point used to be taken as a
+ * set too; Neo4j 5.26 refuses it, as it refuses an empty one (the empty case and the absent character are covered by
+ * {@link CypherTrimEmptyCharacterSetIssue13949Test}).
+ *
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherTrimCharacterArgumentTest extends TestHelper {
-  @Test
-  void anEmptySetOfCharactersStripsNothing() {
-    assertThat(single("RETURN ltrim(' x ', '') AS v")).isEqualTo(" x ");
-    assertThat(single("RETURN rtrim(' x ', '') AS v")).isEqualTo(" x ");
-    assertThat(single("RETURN btrim(' x ', '') AS v")).isEqualTo(" x ");
-    assertThat(single("RETURN btrim('  ', '') AS v")).isEqualTo("  ");
-    assertThat(single("RETURN btrim('', '') AS v")).isEqualTo("");
-  }
+  private static final String MESSAGE = "The argument `trimCharacterString` in the `trim()` function must be of length 1";
 
   @Test
   void aSetOfSeveralCharactersStripsEachOfThem() {
@@ -51,31 +48,33 @@ class CypherTrimCharacterArgumentTest extends TestHelper {
 
   @Test
   void theCharacterOfTheSqlFormIsOneCodePoint() {
-    assertThat(single("RETURN trim(BOTH 'x' FROM 'xxaxx') AS v")).isEqualTo("a");
     assertThat(single("RETURN trim(LEADING 'x' FROM 'xxaxx') AS v")).isEqualTo("axx");
     assertThat(single("RETURN trim(TRAILING 'x' FROM 'xxaxx') AS v")).isEqualTo("xxa");
-    assertThat(single("RETURN trim(BOTH '\u00e9' FROM '\u00e9x\u00e9') AS v")).isEqualTo("x");
-    assertThat(single("RETURN trim(BOTH '\ud83d\ude00' FROM '\ud83d\ude00x\ud83d\ude00') AS v")).isEqualTo("x");
+    // a precomposed letter and a character outside the basic plane (two chars in Java) are one code point each
+    assertThat(single("RETURN trim(BOTH 'é' FROM 'éxé') AS v")).isEqualTo("x");
+    assertThat(single("RETURN trim(BOTH '😀' FROM '😀x😀') AS v")).isEqualTo("x");
+    assertThat(single("RETURN trim(LEADING $c FROM $s) AS v", Map.of("c", "😀", "s", "😀x"))).isEqualTo("x");
     assertThat(single("RETURN trim(BOTH ' ' FROM '  x  ') AS v")).isEqualTo("x");
   }
 
   @Test
   void aCharacterThatIsEmptyOrLongerThanOneIsRefused() {
-    for (final String character : new String[] { "", "ab", "e\u0301" })
+    // "ab" is two characters, "e" + U+0301 (combining acute accent) is two code points and so is the emoji followed by "x"
+    for (final String character : new String[] { "", "ab", "é", "😀x" })
       for (final String mode : new String[] { "BOTH", "LEADING", "TRAILING" })
-        assertThatThrownBy(() -> single("RETURN trim(" + mode + " $c FROM $s) AS v", Map.of("c", character, "s", " x ")))
-            .as("%s '%s'", mode, character).hasMessageContaining("must be of length 1");
+        assertThatThrownBy(() -> single("RETURN trim(" + mode + " $c FROM $s) AS v", Map.of("c", character, "s", "abxba")))
+            .as("%s '%s'", mode, character)
+            .isInstanceOf(CommandSemanticException.class)
+            .hasMessageContaining(MESSAGE);
   }
 
   @Test
-  void anAbsentCharacterStripsWhitespaceAndANullOneAnswersNull() {
-    assertThat(single("RETURN trim(BOTH FROM '  x  ') AS v")).isEqualTo("x");
-    assertThat(single("RETURN trim(LEADING FROM '  x  ') AS v")).isEqualTo("x  ");
-    assertThat(single("RETURN trim(TRAILING FROM '  x  ') AS v")).isEqualTo("  x");
-    assertThat(single("RETURN trim('  x  ') AS v")).isEqualTo("x");
-    assertThat(single("RETURN trim(BOTH null FROM ' x ') AS v")).isNull();
-    assertThat(single("RETURN trim(BOTH 'a' FROM null) AS v")).isNull();
-    assertThat(single("RETURN btrim(' x ', null) AS v")).isNull();
+  void aLiteralCharacterLongerThanOneIsRefused() {
+    assertThatThrownBy(() -> single("RETURN trim(BOTH 'ab' FROM 'abxba') AS v")).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining(MESSAGE);
+    // the function-call spelling of the same form, as written by hand
+    assertThatThrownBy(() -> single("RETURN trim('BOTH', 'ab', 'abxba') AS v")).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining(MESSAGE);
   }
 
   private Object single(final String query) {
@@ -83,7 +82,7 @@ class CypherTrimCharacterArgumentTest extends TestHelper {
   }
 
   private Object single(final String query, final Map<String, Object> parameters) {
-    try (final ResultSet rs = database.command("opencypher", query, parameters)) {
+    try (final ResultSet rs = database.query("opencypher", query, parameters)) {
       return rs.next().getProperty("v");
     }
   }
