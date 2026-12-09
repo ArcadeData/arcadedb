@@ -303,7 +303,7 @@ class SchemaTargetReadGrantTest {
   }
 
   private String firstBucketOf(final String typeName) {
-    return database.getSchema().getType(typeName).getBuckets(false).getFirst().getName();
+    return database.getSchema().getType(typeName).getBuckets(false).get(0).getName();
   }
 
   private Result single(final String statement) {

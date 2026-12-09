@@ -150,7 +150,7 @@ class Issue13087MongoResultSetLimitTest {
     final List<Document> grouped = firstBatch(aggregate(new Document("$match", gtZero()),
         new Document("$group", new Document("_id", null).append("n", new Document("$sum", 1)))));
     assertThat(grouped).hasSize(1);
-    assertThat(((Number) grouped.getFirst().get("n")).intValue()).isEqualTo(RECORDS);
+    assertThat(((Number) grouped.get(0).get("n")).intValue()).isEqualTo(RECORDS);
 
     assertThat(firstBatch(aggregate(new Document("$match", gtZero())))).hasSize(QUOTA);
     assertThat(ksOf(firstBatch(aggregate(new Document("$sort", new Document("k", -1)))))).containsExactly(40, 39);

@@ -65,12 +65,13 @@ class FacetRetypedColumnTest extends TestHelper {
   private static final LocalDate FIRST = LocalDate.of(2020, 1, 1);
 
   private static LocalDate asDay(final Object value) {
-    return switch (value) {
-      case LocalDate date -> date;
-      case LocalDateTime dateTime -> dateTime.toLocalDate();
-      case Date date -> Instant.ofEpochMilli(date.getTime()).atZone(ZoneOffset.UTC).toLocalDate();
-      default -> throw new AssertionError("Not a date: " + value + " (" + value.getClass().getName() + ")");
-    };
+    if (value instanceof LocalDate date)
+      return date;
+    else if (value instanceof LocalDateTime dateTime)
+      return dateTime.toLocalDate();
+    else if (value instanceof Date date)
+      return Instant.ofEpochMilli(date.getTime()).atZone(ZoneOffset.UTC).toLocalDate();
+    throw new AssertionError("Not a date: " + value + " (" + value.getClass().getName() + ")");
   }
 
   private void load() {
@@ -109,7 +110,7 @@ class FacetRetypedColumnTest extends TestHelper {
 
     retypeToDateTime();
     FacetOracle.awaitCaughtUp(database);
-    final ColumnarSnapshot published = manager().projection(database.getSchema().getType(TYPE).getBuckets(true).getFirst().getFileId())
+    final ColumnarSnapshot published = manager().projection(database.getSchema().getType(TYPE).getBuckets(true).get(0).getFileId())
         .acquire();
     try {
       assertThat(published.publishedColumn("day")).as("the DATETIME column is published").isNotNull();
@@ -174,7 +175,7 @@ class FacetRetypedColumnTest extends TestHelper {
   @Timeout(120)
   void aPatchedRecordIsExtractedWithTheColumnTheFacetWasPlannedWith() {
     load();
-    final int bucketId = database.getSchema().getType(TYPE).getBuckets(true).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType(TYPE).getBuckets(true).get(0).getFileId();
     final ColumnDefinition planned = FacetFallbackScanner.column(database.getSchema().getType(TYPE), "day");
     assertThat(planned.propertyType()).isEqualTo(Type.DATE);
     final RID first;
@@ -206,7 +207,7 @@ class FacetRetypedColumnTest extends TestHelper {
     load();
 
     final List<Bucket> buckets = database.getSchema().getType(TYPE).getBuckets(true);
-    final int[] bucketIds = { buckets.getFirst().getFileId() };
+    final int[] bucketIds = { buckets.get(0).getFileId() };
     // the snapshot is taken here, with the DATE column (epoch days)
     try (final MatchSet matches = MatchSet.fromProjection((DatabaseInternal) database, bucketIds, 0)) {
       matches.setFacetFilterIndex(new int[] { -1 });

@@ -146,23 +146,23 @@ final class SQLTriggerBodyTypes {
 
   /** Collects, in the order of the text, the identifiers that name a type. */
   private static void collect(final ParseTree node, final List<SQLParser.IdentifierContext> references) {
-    switch (node) {
-    case SQLParser.FromIdentifierContext from -> add(from.identifier(0), references);
-    case SQLParser.InsertStatementContext insert -> {
+    if (node instanceof SQLParser.FromIdentifierContext from)
+      add(from.identifier(0), references);
+    else if (node instanceof SQLParser.InsertStatementContext insert) {
       if (!insert.identifier().isEmpty())
         add(insert.identifier(0), references);
-    }
-    case SQLParser.CreateVertexBodyContext vertex -> addLeading(vertex, references);
-    case SQLParser.CreateEdgeBodyContext edge -> addLeading(edge, references);
-    case SQLParser.TruncateTypeBodyContext truncate -> add(truncate.identifier(), references);
-    case SQLParser.MoveVertexStatementContext move -> addMoveTarget(move, references);
-    case SQLParser.MatchFilterItemContext item -> {
+    } else if (node instanceof SQLParser.CreateVertexBodyContext vertex)
+      addLeading(vertex, references);
+    else if (node instanceof SQLParser.CreateEdgeBodyContext edge)
+      addLeading(edge, references);
+    else if (node instanceof SQLParser.TruncateTypeBodyContext truncate)
+      add(truncate.identifier(), references);
+    else if (node instanceof SQLParser.MoveVertexStatementContext move)
+      addMoveTarget(move, references);
+    else if (node instanceof SQLParser.MatchFilterItemContext item) {
       final SQLParser.MatchFilterItemKeyContext key = item.matchFilterItemKey();
       if (key != null && (key.TYPE() != null || key.TYPES() != null))
         collectBareIdentifiers(item.expression(), references);
-    }
-    default -> {
-    }
     }
 
     for (int i = 0; i < node.getChildCount(); i++)

@@ -358,7 +358,7 @@ class PaginatedComponentFileSyncStateTest {
 
       assertThat(fileManager.syncFile(FILE_ID)).isTrue();
       assertThat(owedAtEachDirectoryForce).as("directory forces of the first sync").hasSize(1);
-      final long coveredByTheFirst = owedAtEachDirectoryForce.getFirst();
+      final long coveredByTheFirst = owedAtEachDirectoryForce.get(0);
       assertThat(coveredByTheFirst).isPositive();
       assertThat(file.directorySyncOwed()).as("the rename forced after the first sync read its generation is still owed")
           .isGreaterThan(coveredByTheFirst);

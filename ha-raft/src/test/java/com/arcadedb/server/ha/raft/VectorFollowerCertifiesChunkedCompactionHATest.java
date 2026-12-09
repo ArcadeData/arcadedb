@@ -115,7 +115,7 @@ class VectorFollowerCertifiesChunkedCompactionHATest extends BaseRaftHATest {
       final List<Pair<RID, Float>> neighbours = piece.findNeighborsFromVector(query, 10);
       assertThat(piece.getStats().get("graphRebuildCount") - before)
           .as("graph rebuilds of the piece compacted in several entries on follower %d", serverIndex).isZero();
-      assertThat(neighbours.getFirst().getFirst()).as("nearest neighbour of a stored vector on follower %d", serverIndex)
+      assertThat(neighbours.get(0).getFirst()).as("nearest neighbour of a stored vector on follower %d", serverIndex)
           .isEqualTo(probe.getIdentity());
     });
   }

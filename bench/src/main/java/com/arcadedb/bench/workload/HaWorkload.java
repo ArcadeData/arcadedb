@@ -471,7 +471,7 @@ public class HaWorkload implements Workload {
       final long end = start + length.toNanos();
       for (int i = 0; i < writers; i++) {
         final WriterLoop loop = loops[i];
-        threads[i] = Thread.ofPlatform().name("ha-writer-" + i).daemon(true).start(() -> {
+        threads[i] = daemonThread("ha-writer-" + i, () -> {
           while (System.nanoTime() < end && !Thread.currentThread().isInterrupted()) {
             final long ack = loop.write(nextId.getAndIncrement());
             if (ack != LagMatcher.NOT_ACKED && ack - end <= 0)
@@ -525,7 +525,7 @@ public class HaWorkload implements Workload {
       final AtomicLong lastAcked = new AtomicLong(-1);
       final WriterLoop writer = loop;
       final long start = System.nanoTime();
-      threads[0] = Thread.ofPlatform().name("ha-lag-writer").daemon(true).start(() -> {
+      threads[0] = daemonThread("ha-lag-writer", () -> {
         try {
           for (int i = 0; i < arrivals && !Thread.currentThread().isInterrupted(); i++) {
             final long at = start + i * periodNanos;
@@ -544,8 +544,7 @@ public class HaWorkload implements Workload {
       for (int f = 0; f < pollers.length; f++) {
         final Poller poller = pollers[f];
         final LagMatcher matcher = matchers[f];
-        threads[f + 1] = Thread.ofPlatform().name("ha-lag-poller-" + f).daemon(true)
-            .start(() -> poll(poller, matcher, base, writing, lastAcked, lagDrain, System::nanoTime));
+        threads[f + 1] = daemonThread("ha-lag-poller-" + f, () -> poll(poller, matcher, base, writing, lastAcked, lagDrain, System::nanoTime));
       }
       joinAll(threads);
       final LatencyRecorder lags = new LatencyRecorder(arrivals * matchers.length);
@@ -591,6 +590,13 @@ public class HaWorkload implements Workload {
       }
       LockSupport.parkNanos(POLL_PAUSE_NANOS);
     }
+  }
+
+  private static Thread daemonThread(final String name, final Runnable body) {
+    final Thread thread = new Thread(body, name);
+    thread.setDaemon(true);
+    thread.start();
+    return thread;
   }
 
   private static void joinAll(final Thread[] threads) throws InterruptedException {
@@ -774,7 +780,7 @@ public class HaWorkload implements Workload {
 
     @Override
     public JSONObject imageInfo() {
-      return members.getFirst().imageInfo();
+      return members.get(0).imageInfo();
     }
 
     @Override
@@ -954,7 +960,7 @@ public class HaWorkload implements Workload {
       if (page.size() < pageSize)
         done = true;
       else {
-        final String rid = page.getLast().getString("@rid", null);
+        final String rid = page.get(page.size() - 1).getString("@rid", null);
         if (rid == null)
           throw new IllegalStateException(
               "a full page of " + type + " ends with a record without @rid: the digest cannot go on from it and would cover the first page only");

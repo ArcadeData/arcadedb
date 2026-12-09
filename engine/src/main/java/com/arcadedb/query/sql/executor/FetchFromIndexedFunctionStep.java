@@ -208,9 +208,9 @@ public class FetchFromIndexedFunctionStep extends AbstractExecutionStep implemen
     BooleanExpression expression = where.getBaseExpression();
     while (true) {
       if (expression instanceof AndBlock and && and.getSubBlocks().size() == 1)
-        expression = and.getSubBlocks().getFirst();
+        expression = and.getSubBlocks().get(0);
       else if (expression instanceof OrBlock or && or.getSubBlocks().size() == 1)
-        expression = or.getSubBlocks().getFirst();
+        expression = or.getSubBlocks().get(0);
       else
         break;
     }

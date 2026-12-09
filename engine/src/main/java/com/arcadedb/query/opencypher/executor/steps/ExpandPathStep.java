@@ -180,7 +180,7 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
     final boolean countableByView = targetNodePattern == null || (!targetNodePattern.hasProperties()
         && !targetNodePattern.hasDynamicLabels() && targetNodePattern.getLabels().size() <= 1);
     final String viewLabel = countableByView && targetNodePattern != null && targetNodePattern.hasLabels() ?
-        targetNodePattern.getLabels().getFirst() : null;
+        targetNodePattern.getLabels().get(0) : null;
     final DistinctVertexCounter counted = new DistinctVertexCounter(viewTraverser);
 
     final ResultSet input = prev.syncPull(context, 100);

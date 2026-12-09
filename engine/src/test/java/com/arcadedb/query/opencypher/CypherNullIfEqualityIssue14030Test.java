@@ -47,7 +47,7 @@ class CypherNullIfEqualityIssue14030Test extends TestHelper {
   void aNaNInsideAListIsNotEqualToItself() {
     final Object kept = value("RETURN nullIf([0.0/0.0], [0.0/0.0]) AS x");
     assertThat(kept).isInstanceOf(List.class);
-    assertThat((Double) ((List<?>) kept).getFirst()).isNaN();
+    assertThat((Double) ((List<?>) kept).get(0)).isNaN();
   }
 
   @Test

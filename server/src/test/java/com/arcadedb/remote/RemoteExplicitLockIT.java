@@ -66,7 +66,7 @@ class RemoteExplicitLockIT extends BaseGraphServerTest {
   @Test
   void aBucketWhoseNameIsNoBareWordIsLocked() {
     // THE BUCKET OF THE TYPE `my type`: THE ENGINE NAMES IT `my+type_0`, WHICH IS NO BARE WORD EITHER
-    final String bucketName = holder.getSchema().getType("my type").getBuckets(false).getFirst().getName();
+    final String bucketName = holder.getSchema().getType("my type").getBuckets(false).get(0).getName();
     assertThat(bucketName).doesNotMatch("[A-Za-z_][A-Za-z0-9_]*");
 
     holder.begin();
@@ -111,7 +111,7 @@ class RemoteExplicitLockIT extends BaseGraphServerTest {
 
   @Test
   void aTypeAndABucketTogetherAreRefusedByTheClient() {
-    final String bucketName = holder.getSchema().getType("select").getBuckets(false).getFirst().getName();
+    final String bucketName = holder.getSchema().getType("select").getBuckets(false).get(0).getName();
 
     holder.begin();
     // The server's LOCK statement takes either types or buckets: the statement naming both was a syntax error from the server

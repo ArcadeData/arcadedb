@@ -97,8 +97,8 @@ public class Issue12519GrpcProjectionTypeColumnIT extends BaseGrpcClientServerTe
         assertThat(row.getPropertyNames()).containsExactly("@type", "name");
         assertThat(row.<String>getProperty("@type")).isEqualTo("P12519");
       }
-      assertThat(rows.getFirst().<String>getProperty("name")).isEqualTo("a");
-      assertThat(rows.getLast().<String>getProperty("name")).isEqualTo("b");
+      assertThat(rows.get(0).<String>getProperty("name")).isEqualTo("a");
+      assertThat(rows.get(rows.size() - 1).<String>getProperty("name")).isEqualTo("b");
     }
   }
 

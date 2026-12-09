@@ -104,7 +104,7 @@ class CypherIndexOrderingTest {
         if (page.isEmpty())
           break;
         all.addAll(page);
-        cursor = (String) page.getLast();
+        cursor = (String) page.get(page.size() - 1);
       }
       assertThat(all).containsExactlyElementsOf(ids(0, VERTICES));
       assertThat(profile(query, Map.of("cursor", ""))).doesNotContain("+ ORDER BY ");
@@ -1298,7 +1298,7 @@ class CypherIndexOrderingTest {
         if (page.isEmpty())
           break;
         all.addAll(page);
-        after = (String) page.getLast();
+        after = (String) page.get(page.size() - 1);
       }
       assertThat(all).containsExactlyElementsOf(keys(0, VERTICES));
     }

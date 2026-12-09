@@ -131,7 +131,7 @@ class Issue12722ImportReadonlyForwardLinkTest {
     try {
       final Document holder = db.iterateType("Holder", false).next().asDocument();
       final Object value = holder.get("p");
-      final Object link = value instanceof List<?> list ? list.getFirst() : value instanceof Map<?, ?> map ? map.get("k") : value;
+      final Object link = value instanceof List<?> list ? list.get(0) : value instanceof Map<?, ?> map ? map.get("k") : value;
       return ((Identifiable) link).asDocument().getLong("id");
     } finally {
       db.rollback();

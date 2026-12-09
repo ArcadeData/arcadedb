@@ -91,8 +91,8 @@ class CypherVectorQueryRelationshipsTest extends TestHelper {
             + "RETURN r.uuid AS uuid, score AS score", Map.of("v", vector(3)));
 
     assertThat(rows).hasSize(5);
-    assertThat(rows.getFirst().<String>getProperty("uuid")).isEqualTo("e3");
-    assertThat(rows.getFirst().<Number>getProperty("score").doubleValue()).isEqualTo(1.0, Offset.offset(1e-5));
+    assertThat(rows.get(0).<String>getProperty("uuid")).isEqualTo("e3");
+    assertThat(rows.get(0).<Number>getProperty("score").doubleValue()).isEqualTo(1.0, Offset.offset(1e-5));
     assertThat(new LinkedHashSet<>(uuids(rows))).as("rows %s must be distinct relationships", uuids(rows)).hasSize(5);
     for (int i = 1; i < rows.size(); i++)
       assertThat(rows.get(i).<Number>getProperty("score").doubleValue())
@@ -107,8 +107,8 @@ class CypherVectorQueryRelationshipsTest extends TestHelper {
             + "RETURN startNode(r).id AS source, endNode(r).id AS target", Map.of("v", vector(3)));
 
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<String>getProperty("source")).isEqualTo("a");
-    assertThat(rows.getFirst().<String>getProperty("target")).isEqualTo("b");
+    assertThat(rows.get(0).<String>getProperty("source")).isEqualTo("a");
+    assertThat(rows.get(0).<String>getProperty("target")).isEqualTo("b");
   }
 
   /**
@@ -175,8 +175,8 @@ class CypherVectorQueryRelationshipsTest extends TestHelper {
         Map.of("idx", "RELATES_TO[fact_embedding]", "v", vector(3)));
 
     assertThat(rows).hasSize(5);
-    assertThat(rows.getFirst().<String>getProperty("uuid")).isEqualTo("e3");
-    assertThat(rows.getFirst().<Number>getProperty("score").doubleValue()).isEqualTo(1.0, Offset.offset(1e-5));
+    assertThat(rows.get(0).<String>getProperty("uuid")).isEqualTo("e3");
+    assertThat(rows.get(0).<Number>getProperty("score").doubleValue()).isEqualTo(1.0, Offset.offset(1e-5));
     assertThat(rows).allSatisfy(row -> {
       assertThat(row.<String>getProperty("source")).isEqualTo("a");
       assertThat(row.<String>getProperty("target")).isEqualTo("b");

@@ -205,7 +205,7 @@ class DictionaryPrefixSearchTest {
         paged.addAll(page);
         if (page.size() < 7)
           break;
-        after = (String) page.getLast();
+        after = (String) page.get(page.size() - 1);
       }
       final List<String> expected = new ArrayList<>();
       for (final String value : reference)

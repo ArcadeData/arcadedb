@@ -76,8 +76,8 @@ class Slf4jBindingTest {
 
       assertThat(records).as("the SLF4J warning never reached java.util.logging: SLF4J is bound to %s",
           LoggerFactory.getILoggerFactory().getClass().getName()).hasSize(1);
-      assertThat(records.getFirst().getLevel()).isEqualTo(Level.WARNING);
-      assertThat(records.getFirst().getMessage()).isEqualTo("bench warning for #13662");
+      assertThat(records.get(0).getLevel()).isEqualTo(Level.WARNING);
+      assertThat(records.get(0).getMessage()).isEqualTo("bench warning for #13662");
     } finally {
       julLogger.removeHandler(handler);
     }

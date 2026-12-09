@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The flat search cache of issue #11003: vectors stored by id in primitive chunks and scored where they lie.
@@ -53,6 +54,9 @@ class FlatVectorCacheTest {
    */
   @Test
   void scoresAResidentVectorWithTheSimilarityCompareGives() {
+    // JDK17: jvector's Panama provider needs Java 20+, so on 17 compare() runs its scalar loop while the cache keeps the Vector API
+    // kernels: the two sum in another order and drift past the 1e-6 this check allows on a wide dot product
+    assumeTrue(Runtime.version().feature() >= 20, "jvector scores through its scalar provider before Java 20");
     final int dimensions = 37; // not a multiple of any SIMD width, so the kernels' tails are exercised too
     final Random random = new Random(11003);
     final FlatVectorCache cache = new FlatVectorCache(dimensions, 64);
@@ -245,6 +249,7 @@ class FlatVectorCacheTest {
       }));
     }
     final long[] hits = new long[2];
+    final AtomicBoolean hit = new AtomicBoolean();
     for (int r = 0; r < 2; r++) {
       final int reader = r;
       threads.add(new Thread(() -> {
@@ -253,12 +258,14 @@ class FlatVectorCacheTest {
           final float scoreA = cache.similarity(a, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN);
           if (!Float.isNaN(scoreA)) {
             ++hits[reader];
+            hit.lazySet(true);
             if (scoreA != expectedA)
               failure.compareAndSet(null, "id " + a + " scored " + scoreA + ", expected " + expectedA);
           }
           final float scoreB = cache.similarity(b, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN);
           if (!Float.isNaN(scoreB)) {
             ++hits[reader];
+            hit.lazySet(true);
             if (scoreB != expectedB)
               failure.compareAndSet(null, "id " + b + " scored " + scoreB + ", expected " + expectedB);
           }
@@ -268,8 +275,12 @@ class FlatVectorCacheTest {
     for (final Thread t : threads)
       t.start();
     started.await();
-    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-    while (System.nanoTime() < deadline && failure.get() == null)
+    // JDK17: one second, and on until a reader has found the slot holding its id (at most 30 s). On Java 17 a run
+    // under load was seen with no consistent read in the first second, which made the "not vacuous" check below flake
+    final long start = System.nanoTime();
+    final long deadline = start + TimeUnit.SECONDS.toNanos(1);
+    final long lastDeadline = start + TimeUnit.SECONDS.toNanos(30);
+    while (failure.get() == null && (System.nanoTime() < deadline || !hit.get() && System.nanoTime() < lastDeadline))
       Thread.onSpinWait();
     stop.set(true);
     for (final Thread t : threads)

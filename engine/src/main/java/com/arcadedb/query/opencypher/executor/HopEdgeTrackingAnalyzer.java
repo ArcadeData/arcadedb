@@ -380,8 +380,8 @@ final class HopEdgeTrackingAnalyzer {
       List<Expression> list = in.getList();
       if (list == null || list.isEmpty())
         continue;
-      final boolean constantList = list.size() == 1 && InExpression.isConstantList(list.getFirst());
-      if (list.size() == 1 && list.getFirst() instanceof ListExpression literal)
+      final boolean constantList = list.size() == 1 && InExpression.isConstantList(list.get(0));
+      if (list.size() == 1 && list.get(0) instanceof ListExpression literal)
         list = literal.getElements();
       if (list.isEmpty())
         continue;

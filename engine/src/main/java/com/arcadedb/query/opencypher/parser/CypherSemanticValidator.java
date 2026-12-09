@@ -396,7 +396,7 @@ public class CypherSemanticValidator {
     // collect() answers a list, which is no graph element whatever it holds (issue #14193). Unless it collects values known not to
     // be relationships, it may still be the list a variable-length relationship matches
     if (expr instanceof FunctionCallExpression function && "collect".equalsIgnoreCase(function.getFunctionName())) {
-      final VarType element = function.getArguments().size() == 1 ? projectedVarType(function.getArguments().getFirst(), scope) : null;
+      final VarType element = function.getArguments().size() == 1 ? projectedVarType(function.getArguments().get(0), scope) : null;
       return element == null || element == VarType.RELATIONSHIP ? VarType.LIST : VarType.SCALAR;
     }
     // A list holding node variables, [n], is itself not a node.
@@ -579,7 +579,7 @@ public class CypherSemanticValidator {
     if (clauses == null || clauses.isEmpty())
       return;
 
-    final ClauseEntry last = clauses.getLast();
+    final ClauseEntry last = clauses.get(clauses.size() - 1);
     final String concluding = switch (last.getType()) {
       case MATCH -> last.getClause() instanceof MatchClause match && match.isOptional() ? "OPTIONAL MATCH" : "MATCH";
       case UNWIND -> "UNWIND";

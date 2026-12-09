@@ -167,6 +167,6 @@ class RemoteTransactionExplicitLockTest {
 
   private String commandSent() {
     assertThat(database.commands).hasSize(1);
-    return database.commands.getFirst();
+    return database.commands.get(0);
   }
 }

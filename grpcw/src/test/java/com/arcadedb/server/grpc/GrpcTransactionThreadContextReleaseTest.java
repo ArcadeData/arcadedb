@@ -113,6 +113,6 @@ class GrpcTransactionThreadContextReleaseTest {
     // asked rather than the registry behind it, so that the shape of the registry stays free to change
     final Method registered = DatabaseContext.class.getDeclaredMethod("isThreadRegistered", long.class);
     registered.setAccessible(true);
-    return (boolean) registered.invoke(null, thread.threadId());
+    return (boolean) registered.invoke(null, thread.getId());
   }
 }

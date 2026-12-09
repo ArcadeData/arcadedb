@@ -66,7 +66,7 @@ abstract class ColumnarHATestSupport extends BaseRaftHATest {
 
   /** The file id of the single bucket of {@link ColumnarTestData#TYPE} on the node. */
   int assetBucketId(final int serverIndex) {
-    return database(serverIndex).getSchema().getType(ColumnarTestData.TYPE).getBuckets(false).getFirst().getFileId();
+    return database(serverIndex).getSchema().getType(ColumnarTestData.TYPE).getBuckets(false).get(0).getFileId();
   }
 
   /** The node's rebuild counts of {@link ColumnarTestData#TYPE} by reason, for assertion messages. */

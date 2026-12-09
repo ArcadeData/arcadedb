@@ -81,8 +81,8 @@ class ColumnarIndexOptOutTest extends TestHelper {
   void typeIndexIsNotReadyForQueries() {
     final List<TypeIndex> indexes = database.getSchema().getType("Asset").getIndexesByProperties("brand");
     assertThat(indexes).hasSize(1);
-    assertThat(indexes.getFirst().getType()).isEqualTo(Schema.INDEX_TYPE.COLUMNAR);
-    assertThat(indexes.getFirst().isReadyForQueries()).isFalse();
+    assertThat(indexes.get(0).getType()).isEqualTo(Schema.INDEX_TYPE.COLUMNAR);
+    assertThat(indexes.get(0).isReadyForQueries()).isFalse();
 
     assertThatThrownBy(() -> database.lookupByKey("Asset", new String[] { "brand" }, new Object[] { "x" }))
         .isInstanceOf(IllegalArgumentException.class);
@@ -110,7 +110,7 @@ class ColumnarIndexOptOutTest extends TestHelper {
     });
 
     final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Asset[brand]_columnar");
-    assertThat(index.getSubIndexes().getFirst().countEntries()).isZero();
+    assertThat(index.getSubIndexes().get(0).countEntries()).isZero();
     assertThat(ColumnarTestHooks.INDEX_WRITES.get()).as("no write reached the COLUMNAR index").isZero();
 
     // control: the same writes against a key index stage entries, so the zero above is not a blind spot of the measure

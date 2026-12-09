@@ -102,7 +102,7 @@ public class Issue11543BoltZeroRowStarAndCallColumnsIT extends BaseBoltServerTes
       assertThat(rows.keys()).containsExactly("b", "r", "z");
       final List<Record> records = rows.list();
       assertThat(records).hasSize(1);
-      assertThat(records.getFirst().keys()).containsExactly("b", "r", "z");
+      assertThat(records.get(0).keys()).containsExactly("b", "r", "z");
 
       final Result empty = session.run("MATCH (b:S {i: 2}) MATCH (z:S)-[r:T]->(b) WHERE z.i > 100 RETURN *");
       assertThat(empty.keys()).containsExactly("b", "r", "z");

@@ -220,7 +220,7 @@ class DropDatabaseApplyTest {
       final ArcadeStateMachine sm = startWithBackupWaitOf(LONG_WAIT_MS);
       final RaftLogEntryCodec.DecodedEntry firstChunk = RaftLogEntryCodec.decode(
           RaftTransactionBroker.splitSchemaEntry(DB_NAME, "{}", Map.of(41, "graph"), Map.of(), List.of(new byte[2_048], new byte[2_048]),
-              List.of(Map.of(), Map.of()), List.of(), 3_000, Integer.MAX_VALUE).getFirst());
+              List.of(Map.of(), Map.of()), List.of(), 3_000, Integer.MAX_VALUE).get(0));
       assertThat(firstChunk.moreChunksFollow()).as("precondition: a delivery-only chunk").isTrue();
       sm.schemaEntries.filesCreatedByTheChange(firstChunk, true);
 

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.server.ArcadeDBServer;
@@ -50,6 +51,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The {@code HttpClient}s the follower-to-leader forwarders own: the HTTP version they speak, and their release when the HTTP
@@ -72,6 +74,7 @@ class ForwarderClientLifecycleTest {
 
     @Test
     void stoppingTheServerReleasesTheForwardersHttpClient() throws Exception {
+      assumeTrue(HttpClientLifecycle.isSupported());
       FileUtils.deleteRecursively(new File(DATABASE_DIRECTORY));
 
       final ContextConfiguration config = new ContextConfiguration();
@@ -92,14 +95,14 @@ class ForwarderClientLifecycleTest {
         assertThat(forwarder.transport().client().connectTimeout())
             .as("the forwarder dials the leader with a bounded client")
             .isPresent();
-        assertThat(forwarder.transport().client().isTerminated())
+        assertThat(HttpClientLifecycle.isTerminated(forwarder.transport().client()))
             .as("the client is live while the server is up")
             .isFalse();
       } finally {
         server.stop();
       }
 
-      assertThat(forwarder.transport().client().isTerminated())
+      assertThat(HttpClientLifecycle.isTerminated(forwarder.transport().client()))
           .as("stopping the server releases the forwarder's HTTP client")
           .isTrue();
 
@@ -147,6 +150,7 @@ class ForwarderClientLifecycleTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS)
     void closingTheTransportLeavesItsClientTerminatedEveryTime() throws Exception {
+      assumeTrue(HttpClientLifecycle.isSupported());
       try (final SilentPeer peer = SilentPeer.start()) {
         int stillRunning = 0;
 
@@ -157,7 +161,7 @@ class ForwarderClientLifecycleTest {
 
           transport.close();
 
-          if (!transport.client().isTerminated())
+          if (!HttpClientLifecycle.isTerminated(transport.client()))
             stillRunning++;
 
           parked.forEach(f -> f.cancel(true));
@@ -173,6 +177,7 @@ class ForwarderClientLifecycleTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS)
     void closingTheTransportIsBoundedByTheGraceNotByTheForwardsOwnDeadline() throws Exception {
+      assumeTrue(HttpClientLifecycle.isSupported());
       try (final SilentPeer peer = SilentPeer.start()) {
         final LeaderCommandForwarder.Transport transport =
             new LeaderCommandForwarder.Transport(new ContextConfiguration());
@@ -195,6 +200,7 @@ class ForwarderClientLifecycleTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS)
     void releasingAnIdleClientDoesNotPayTheGrace() {
+      assumeTrue(HttpClientLifecycle.isSupported());
       final HttpClient client = LeaderDial.newConnectTimeoutBoundedClient(new ContextConfiguration());
 
       final StallAwareStopwatch watch = StallAwareStopwatch.start();
@@ -204,7 +210,7 @@ class ForwarderClientLifecycleTest {
       watch.assertGaveUpWithin(LeaderDial.CLIENT_RELEASE_GRACE_MS,
           "a release that returns as soon as the client is terminated from one that always waits out the grace");
 
-      assertThat(client.isTerminated()).as("released").isTrue();
+      assertThat(HttpClientLifecycle.isTerminated(client)).as("released").isTrue();
     }
 
     /** A {@code null} client is a caller whose client was never built; releasing it is a no-op, not an NPE. */
@@ -275,6 +281,7 @@ class ForwarderClientLifecycleTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS)
     void aThrowFromAnEarlierStepStillReleasesTheForwardersHttpClient() throws Exception {
+      assumeTrue(HttpClientLifecycle.isSupported());
       FileUtils.deleteRecursively(new File(DATABASE_DIRECTORY));
 
       final ContextConfiguration config = new ContextConfiguration();
@@ -293,7 +300,7 @@ class ForwarderClientLifecycleTest {
 
         final HttpServer httpServer = server.getHttpServer();
         forwarder = httpServer.getLeaderCommandForwarder();
-        assertThat(forwarder.transport().client().isTerminated())
+        assertThat(HttpClientLifecycle.isTerminated(forwarder.transport().client()))
             .as("the client is live while the server is up")
             .isFalse();
 
@@ -304,7 +311,7 @@ class ForwarderClientLifecycleTest {
         server.stop();
       }
 
-      assertThat(forwarder.transport().client().isTerminated())
+      assertThat(HttpClientLifecycle.isTerminated(forwarder.transport().client()))
           .as("a failing step earlier in stopService() must not skip the release of the forwarder's HTTP client")
           .isTrue();
 
@@ -336,29 +343,31 @@ class ForwarderClientLifecycleTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS)
     void stoppingTheServerReleasesTheBatchHandlersHttpClient() throws Exception {
+      assumeTrue(HttpClientLifecycle.isSupported());
       final ArcadeDBServer server = getServer(0);
       final HttpClient client = batchClientOf(server.getHttpServer());
-      assertThat(client.isTerminated()).as("the batch forward client is live while the server is up").isFalse();
+      assertThat(HttpClientLifecycle.isTerminated(client)).as("the batch forward client is live while the server is up").isFalse();
 
       server.stop();
 
-      assertThat(client.isTerminated()).as("stopping the server releases the batch handler's HTTP client").isTrue();
+      assertThat(HttpClientLifecycle.isTerminated(client)).as("stopping the server releases the batch handler's HTTP client").isTrue();
 
       // A restart builds a fresh HttpServer and a fresh handler: the route must not be left dialing on the client
       // the previous stop released.
       server.start();
       final HttpClient restarted = batchClientOf(server.getHttpServer());
       assertThat(restarted).isNotSameAs(client);
-      assertThat(restarted.isTerminated()).as("the restarted server's batch forward client is live").isFalse();
+      assertThat(HttpClientLifecycle.isTerminated(restarted)).as("the restarted server's batch forward client is live").isFalse();
     }
 
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS)
     void aThrowFromAnEarlierStepStillReleasesTheBatchHandlersHttpClient() throws Exception {
+      assumeTrue(HttpClientLifecycle.isSupported());
       final ArcadeDBServer server = getServer(0);
       final HttpServer httpServer = server.getHttpServer();
       final HttpClient client = batchClientOf(httpServer);
-      assertThat(client.isTerminated()).isFalse();
+      assertThat(HttpClientLifecycle.isTerminated(client)).isFalse();
 
       final Field bus = HttpServer.class.getDeclaredField("webSocketEventBus");
       bus.setAccessible(true);
@@ -367,7 +376,7 @@ class ForwarderClientLifecycleTest {
       // stopInternal() swallows whatever stopService() throws, so this returns either way.
       server.stop();
 
-      assertThat(client.isTerminated())
+      assertThat(HttpClientLifecycle.isTerminated(client))
           .as("a failing step earlier in stopService() must not skip the release of the batch handler's HTTP client")
           .isTrue();
       // No restart here: BaseGraphServerTest.endTest() restarts any server that is down before its teardown checks,

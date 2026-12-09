@@ -235,10 +235,10 @@ class SparseNeighbourhoodAlgorithmsTest {
       final List<Result> rows = drain(new AlgoCommonNeighbors().execute(new Object[] { v[0].asVertex(), "U", "BOTH" }, null,
           newContext()));
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<RID>getProperty("node2")).isEqualTo(v[2]);
+      assertThat(rows.get(0).<RID>getProperty("node2")).isEqualTo(v[2]);
       final List<Result> walk = drain(new AlgoRandomWalk().execute(new Object[] { v[1].asVertex(), 1, "U", "IN", 9L }, null,
           newContext()));
-      assertThat(walk.getFirst().<Number>getProperty("steps").intValue()).isEqualTo(1);
+      assertThat(walk.get(0).<Number>getProperty("steps").intValue()).isEqualTo(1);
     }
 
     private void assertScoresMatchOracle(final BasicCommandContext context, final RID[] v, final int source,
@@ -264,7 +264,7 @@ class SparseNeighbourhoodAlgorithmsTest {
       final RID other = v[(source + 37) % v.length];
       final List<Result> total = drain(new AlgoTotalNeighbors().execute(new Object[] { src, other.asVertex(), "R", d }, null,
           context));
-      assertThat(total.getFirst().<Number>getProperty("coefficient").longValue())
+      assertThat(total.get(0).<Number>getProperty("coefficient").longValue())
           .as("totalNeighbors of %s and %s over %s", v[source], other, dir).isEqualTo(oracleTotalNeighbours(v[source], other, dir));
     }
 
@@ -279,7 +279,7 @@ class SparseNeighbourhoodAlgorithmsTest {
       context.setDatabase(database);
       final List<Result> rows = drain(new AlgoRandomWalk().execute(new Object[] { start.asVertex(), steps, "R", dir.name(), seed },
           null, context));
-      final TraversalPath path = rows.getFirst().getProperty("path");
+      final TraversalPath path = rows.get(0).getProperty("path");
       final List<RID> rids = new ArrayList<>();
       for (final Vertex vertex : path.getVertices())
         rids.add(vertex.getIdentity());

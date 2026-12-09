@@ -172,7 +172,7 @@ class PartitionedSubTypeScanTest extends TestHelper {
   void aSubTypeWithoutBucketsDoesNotFailTheParent() {
     createParent();
     database.command("sql", "CREATE VERTEX TYPE NoBuckets EXTENDS Parent BUCKETS 1");
-    final String onlyBucket = database.getSchema().getType("NoBuckets").getBuckets(false).getFirst().getName();
+    final String onlyBucket = database.getSchema().getType("NoBuckets").getBuckets(false).get(0).getName();
     database.command("sql", "ALTER TYPE NoBuckets BUCKET -" + onlyBucket);
     assertThat(database.getSchema().getType("NoBuckets").getBuckets(false)).isEmpty();
     insertAll("Parent");
@@ -214,7 +214,7 @@ class PartitionedSubTypeScanTest extends TestHelper {
     final int index = type.getBucketIndexByKeys(List.of("k"), new Object[] { key }, false);
     if (index < 0)
       // the type does not prune: any of its buckets stands for it, the plan must hold them all
-      return type.getBuckets(false).getFirst().getFileId();
+      return type.getBuckets(false).get(0).getFileId();
     return type.getBuckets(false).get(index).getFileId();
   }
 

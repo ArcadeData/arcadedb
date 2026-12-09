@@ -141,7 +141,7 @@ class FailPointCommitTest extends TestHelper {
   @Test
   void aBulkWriteReachesTheCreatePointOncePerRecord() {
     createAccounts();
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Transfer").getBuckets(false).getFirst();
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Transfer").getBuckets(false).get(0);
     final int records = 500;
     final AtomicInteger creates = new AtomicInteger();
     FailPoints.arm(FailPoints.BUCKET_CREATE_RECORD, point -> creates.incrementAndGet());

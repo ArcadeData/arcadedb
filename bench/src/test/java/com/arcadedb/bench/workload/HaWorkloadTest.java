@@ -232,7 +232,7 @@ class HaWorkloadTest {
     assertThat(spec.repLength(Scale.S)).isEqualTo(Duration.ofSeconds(15));
     assertThat(spec.repLength(Scale.M)).isEqualTo(Duration.ofSeconds(45));
     assertThat(spec.repLength(Scale.L)).isEqualTo(Duration.ofSeconds(45));
-    assertThat(WorkloadRegistry.all().getLast()).isInstanceOf(HaWorkload.class);
+    assertThat(WorkloadRegistry.all().get(WorkloadRegistry.all().size() - 1)).isInstanceOf(HaWorkload.class);
 
     for (final String caseName : List.of("write-throughput-1w", "write-throughput-8w")) {
       final FakeCluster cluster = new FakeCluster();

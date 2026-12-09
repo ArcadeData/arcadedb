@@ -52,12 +52,12 @@ public final class PromQLFunctions {
 
   /** {@code rate()}/{@code increase()}: at least two samples, the first and the last at different times. */
   private static boolean hasSampledInterval(final List<double[]> values) {
-    return values.size() >= 2 && values.getLast()[0] > values.getFirst()[0];
+    return values.size() >= 2 && values.get(values.size() - 1)[0] > values.get(0)[0];
   }
 
   /** {@code irate()}: at least two samples, the last two at different times. */
   private static boolean hasInstantInterval(final List<double[]> values) {
-    return values.size() >= 2 && values.getLast()[0] > values.get(values.size() - 2)[0];
+    return values.size() >= 2 && values.get(values.size() - 1)[0] > values.get(values.size() - 2)[0];
   }
 
   /**

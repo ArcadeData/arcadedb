@@ -1202,46 +1202,53 @@ public class DocumentValidator {
    * reaches: arrays, lists, maps and embedded documents are copied, recursively. Everything else is kept as it is.
    */
   static Object readonlySnapshot(final Object value) {
-    return switch (value) {
-      case null -> null;
-      case Object[] array -> {
-        final Object[] copy = array.clone();
-        for (int i = 0; i < copy.length; i++)
-          copy[i] = readonlySnapshot(copy[i]);
-        yield copy;
-      }
-      case byte[] array -> array.clone();
-      case short[] array -> array.clone();
-      case int[] array -> array.clone();
-      case long[] array -> array.clone();
-      case float[] array -> array.clone();
-      case double[] array -> array.clone();
-      case boolean[] array -> array.clone();
-      case char[] array -> array.clone();
-      case List<?> list -> {
-        final List<Object> copy = new ArrayList<>(list.size());
-        for (final Object item : list)
-          copy.add(readonlySnapshot(item));
-        yield copy;
-      }
-      case Map<?, ?> map -> {
-        final Map<Object, Object> copy = new LinkedHashMap<>(map.size());
-        for (final Map.Entry<?, ?> entry : map.entrySet())
-          copy.put(entry.getKey(), readonlySnapshot(entry.getValue()));
-        yield copy;
-      }
-      case EmbeddedDocument embedded -> {
-        // a document of its own, holding no buffer and bound to no record: only compared, never saved
-        final MutableEmbeddedDocument copy = new MutableEmbeddedDocument(embedded.getDatabase(), embedded.getType(), null);
-        final Map<String, Object> properties = embedded.toMap(false);
-        final Map<String, Object> copied = new LinkedHashMap<>(properties.size());
-        for (final Map.Entry<String, Object> entry : properties.entrySet())
-          copied.put(entry.getKey(), readonlySnapshot(entry.getValue()));
-        copy.map = copied;
-        yield copy;
-      }
-      default -> value;
-    };
+    if (value == null)
+      return null;
+    if (value instanceof Object[] array) {
+      final Object[] copy = array.clone();
+      for (int i = 0; i < copy.length; i++)
+        copy[i] = readonlySnapshot(copy[i]);
+      return copy;
+    }
+    if (value instanceof byte[] array)
+      return array.clone();
+    if (value instanceof short[] array)
+      return array.clone();
+    if (value instanceof int[] array)
+      return array.clone();
+    if (value instanceof long[] array)
+      return array.clone();
+    if (value instanceof float[] array)
+      return array.clone();
+    if (value instanceof double[] array)
+      return array.clone();
+    if (value instanceof boolean[] array)
+      return array.clone();
+    if (value instanceof char[] array)
+      return array.clone();
+    if (value instanceof List<?> list) {
+      final List<Object> copy = new ArrayList<>(list.size());
+      for (final Object item : list)
+        copy.add(readonlySnapshot(item));
+      return copy;
+    }
+    if (value instanceof Map<?, ?> map) {
+      final Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        copy.put(entry.getKey(), readonlySnapshot(entry.getValue()));
+      return copy;
+    }
+    if (value instanceof EmbeddedDocument embedded) {
+      // a document of its own, holding no buffer and bound to no record: only compared, never saved
+      final MutableEmbeddedDocument copy = new MutableEmbeddedDocument(embedded.getDatabase(), embedded.getType(), null);
+      final Map<String, Object> properties = embedded.toMap(false);
+      final Map<String, Object> copied = new LinkedHashMap<>(properties.size());
+      for (final Map.Entry<String, Object> entry : properties.entrySet())
+        copied.put(entry.getKey(), readonlySnapshot(entry.getValue()));
+      copy.map = copied;
+      return copy;
+    }
+    return value;
   }
 
   /**

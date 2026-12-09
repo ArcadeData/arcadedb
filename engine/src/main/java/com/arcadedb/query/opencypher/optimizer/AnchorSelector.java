@@ -313,7 +313,7 @@ public class AnchorSelector {
         final double selectivity = seekSelectivity(indexStats, 1, typeCount);
         final long estimatedRows = resolvesOneRow(indexStats, 1) ? 1 : Math.max(1L, (long) (typeCount * selectivity));
         // The index is named by its own first property ("aliases by item"), which is what the cost model finds it under
-        final double cost = costModel.estimateIndexSeekCost(label, indexStats.getPropertyNames().getFirst(), selectivity);
+        final double cost = costModel.estimateIndexSeekCost(label, indexStats.getPropertyNames().get(0), selectivity);
 
         best = cheaper(best, new AnchorSelection(variable, node, true, indexStats, propertyName, value,
             Collections.singletonList(value), cost, estimatedRows));
@@ -373,7 +373,7 @@ public class AnchorSelector {
       final InListValues ids = IdSeekValues.find(whereClause.getConditionExpression(), node.getVariable());
       if (ids != null) {
         // A list parameter is costed as a handful of ids: still far below any seek of an index
-        final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+        final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().get(0)) ? 10 : ids.getValues().size();
         return new AnchorSelection(node.getVariable(), node, ids, rows * CostModel.INDEX_LOOKUP_COST_PER_ROW, rows);
       }
     }
@@ -454,7 +454,7 @@ public class AnchorSelector {
       final AnchorSelection.TextSearch search) {
     IndexStatistics indexStats = null;
     for (final IndexStatistics candidate : statisticsProvider.getTextIndexesForType(label))
-      if (candidate.getPropertyNames().size() == 1 && candidate.getPropertyNames().getFirst().equals(propertyName)) {
+      if (candidate.getPropertyNames().size() == 1 && candidate.getPropertyNames().get(0).equals(propertyName)) {
         indexStats = candidate;
         break;
       }
@@ -718,7 +718,7 @@ public class AnchorSelector {
   private static IndexStatistics findIsNotNullIndex(final List<IndexStatistics> indexes, final String propertyName) {
     if (indexes != null)
       for (final IndexStatistics index : indexes)
-        if (index.answersIsNotNull() && index.getPropertyNames().size() == 1 && index.getPropertyNames().getFirst().equals(propertyName))
+        if (index.answersIsNotNull() && index.getPropertyNames().size() == 1 && index.getPropertyNames().get(0).equals(propertyName))
           return index;
     return null;
   }
@@ -949,7 +949,7 @@ public class AnchorSelector {
       return null;
     final String byItem = propertyName + ColumnarIndex.BY_ITEM_SUFFIX;
     for (final IndexStatistics index : indexes)
-      if (index.getPropertyNames().size() == 1 && index.getPropertyNames().getFirst().equals(byItem))
+      if (index.getPropertyNames().size() == 1 && index.getPropertyNames().get(0).equals(byItem))
         return index;
     return null;
   }
@@ -979,7 +979,7 @@ public class AnchorSelector {
       }
     } else if (expression instanceof InExpression in) {
       // x IN var.list: the right side is the property itself, one expression (a list literal or a parameter there is the IN-list seek)
-      if (in.getList() != null && in.getList().size() == 1 && in.getList().getFirst() instanceof PropertyAccessExpression list
+      if (in.getList() != null && in.getList().size() == 1 && in.getList().get(0) instanceof PropertyAccessExpression list
           && list.getVariableName().equals(variable))
         putSeekValue(predicates, list.getPropertyName(), in.getExpression());
     } else if (expression instanceof BooleanCoercionExpression coercion
@@ -998,11 +998,13 @@ public class AnchorSelector {
   }
 
   private static ComparisonExpression equalityOf(final Expression expression) {
-    final ComparisonExpression comparison = switch (expression) {
-      case ComparisonExpressionWrapper wrapper -> wrapper.getComparison();
-      case BooleanWrapperExpression wrapper when wrapper.getBooleanExpression() instanceof ComparisonExpression inner -> inner;
-      case null, default -> null;
-    };
+    final ComparisonExpression comparison;
+    if (expression instanceof ComparisonExpressionWrapper wrapper)
+      comparison = wrapper.getComparison();
+    else if (expression instanceof BooleanWrapperExpression wrapper && wrapper.getBooleanExpression() instanceof ComparisonExpression inner)
+      comparison = inner;
+    else
+      comparison = null;
     return comparison != null && comparison.getOperator() == ComparisonExpression.Operator.EQUALS ? comparison : null;
   }
 

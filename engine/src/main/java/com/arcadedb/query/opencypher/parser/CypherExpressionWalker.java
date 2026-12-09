@@ -249,7 +249,7 @@ public final class CypherExpressionWalker {
     // The ordered clause list is the whole clause tree, WITH included: StatementBuilder.addWith is the one place a
     // WITH is registered and it puts the same object on both getWithClauses() and this list, so walking the second
     // collection as well would walk every WITH twice rather than reach one this misses. That invariant is what makes
-    // once-only structural here instead of guarded, and CypherSubqueryParseTimeValidationIssue5626Test pins it -
+    // once-only structural here instead of guarded, and CypherParseTimeValidationTest.SubqueryParseTimeValidation pins it -
     // a builder path that ever registers a WITH on the statement alone has to add it here too, or the walk, and every
     // check running through it, will not see it.
     //
@@ -471,14 +471,14 @@ public final class CypherExpressionWalker {
 
     visitor.visit(expr);
 
-    if (expr instanceof FunctionCallExpression func) {
+    if (expr instanceof FunctionCallExpression func)
       walkAll(func.getArguments(), visitor);
-    } else if (expr instanceof ArithmeticExpression arithmetic) {
+    else if (expr instanceof ArithmeticExpression arithmetic) {
       walk(arithmetic.getLeft(), visitor);
       walk(arithmetic.getRight(), visitor);
-    } else if (expr instanceof ListExpression list) {
+    } else if (expr instanceof ListExpression list)
       walkAll(list.getElements(), visitor);
-    } else if (expr instanceof CaseExpression caseExpr) {
+    else if (expr instanceof CaseExpression caseExpr) {
       walk(caseExpr.getCaseExpression(), visitor);
       for (final CaseAlternative alternative : caseExpr.getAlternatives()) {
         walk(alternative.getWhenExpression(), visitor);
@@ -506,9 +506,9 @@ public final class CypherExpressionWalker {
     } else if (expr instanceof ListPredicateExpression predicate) {
       walk(predicate.getListExpression(), visitor);
       walk(predicate.getWhereExpression(), visitor.forLocalBindings(predicate.getVariable()));
-    }
-    case ChainedPropertyAccessExpression chained -> walk(chained.getBaseExpression(), visitor);
-    case ReduceExpression reduce -> {
+    } else if (expr instanceof ChainedPropertyAccessExpression chained)
+      walk(chained.getBaseExpression(), visitor);
+    else if (expr instanceof ReduceExpression reduce) {
       walk(reduce.getInitialValue(), visitor);
       walk(reduce.getListExpression(), visitor);
       walk(reduce.getReduceExpression(),
@@ -522,25 +522,23 @@ public final class CypherExpressionWalker {
     } else if (expr instanceof TernaryLogicalExpression ternary) {
       walk(ternary.getLeft(), visitor);
       walk(ternary.getRight(), visitor);
-    } else if (expr instanceof BooleanWrapperExpression wrapper) {
+    } else if (expr instanceof BooleanWrapperExpression wrapper)
       walk(wrapper.getBooleanExpression(), visitor);
-    } else if (expr instanceof ComparisonExpressionWrapper wrapper) {
+    else if (expr instanceof ComparisonExpressionWrapper wrapper)
       walk(wrapper.getComparison(), visitor);
-    } else if (expr instanceof PatternComprehensionExpression comprehension) {
+    else if (expr instanceof PatternComprehensionExpression comprehension) {
       walk(comprehension.getPathPattern(), visitor);
       walk(comprehension.getWhereExpression(), visitor);
       walk(comprehension.getMapExpression(), visitor);
-    } else if (expr instanceof ShortestPathExpression shortestPath) {
+    } else if (expr instanceof ShortestPathExpression shortestPath)
       walk(shortestPath.getPathPattern(), visitor);
-    } else if (expr instanceof ExistsExpression exists) {
+    else if (expr instanceof ExistsExpression exists)
       walkNested(exists.getParsedSubquery(), visitor);
-    } else if (expr instanceof CountExpression count) {
+    else if (expr instanceof CountExpression count)
       walkNested(count.getParsedSubquery(), visitor);
-    } else if (expr instanceof CollectExpression collect) {
+    else if (expr instanceof CollectExpression collect)
       walkNested(collect.getParsedSubquery(), visitor);
-    } else {
-      // A leaf: literal, variable, parameter or property access.
-    }
+    // Otherwise a leaf: literal, variable, parameter or property access.
   }
 
   /**
@@ -561,26 +559,26 @@ public final class CypherExpressionWalker {
     } else if (expr instanceof InExpression in) {
       walk(in.getExpression(), visitor);
       walkAll(in.getList(), visitor);
-    } else if (expr instanceof IsNullExpression isNull) {
+    } else if (expr instanceof IsNullExpression isNull)
       walk(isNull.getExpression(), visitor);
-    } else if (expr instanceof RegexExpression regex) {
+    else if (expr instanceof RegexExpression regex) {
       walk(regex.getExpression(), visitor);
       walk(regex.getPattern(), visitor);
     } else if (expr instanceof StringMatchExpression match) {
       walk(match.getExpression(), visitor);
       walk(match.getPattern(), visitor);
-    }
-    case LabelCheckExpression labelCheck -> {
+    } else if (expr instanceof LabelCheckExpression labelCheck) {
       walk(labelCheck.getVariableExpression(), visitor);
       walkAll(labelCheck.getDynamicLabels(), visitor);
-    }
-    case IsTypedExpression typed -> walk(typed.getValueExpression(), visitor);
-    case IsNormalizedExpression normalized -> walk(normalized.getValueExpression(), visitor);
-    case BooleanCoercionExpression coercion -> walk(coercion.getExpression(), visitor);
-    case PatternPredicateExpression pattern -> walk(pattern.getPathPattern(), visitor);
-    default -> {
-      // A predicate with no nested expression to reach.
-    }
+    } else if (expr instanceof IsTypedExpression typed)
+      walk(typed.getValueExpression(), visitor);
+    else if (expr instanceof IsNormalizedExpression normalized)
+      walk(normalized.getValueExpression(), visitor);
+    else if (expr instanceof BooleanCoercionExpression coercion)
+      walk(coercion.getExpression(), visitor);
+    else if (expr instanceof PatternPredicateExpression pattern)
+      walk(pattern.getPathPattern(), visitor);
+    // Otherwise a predicate with no nested expression to reach.
   }
 
   /**

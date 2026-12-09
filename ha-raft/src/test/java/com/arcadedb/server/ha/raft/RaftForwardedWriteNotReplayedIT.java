@@ -27,6 +27,7 @@ import com.arcadedb.exception.TransactionException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.network.HttpClientLifecycle;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
@@ -147,7 +148,7 @@ class RaftForwardedWriteNotReplayedIT extends BaseRaftHATest {
     } finally {
       release.countDown();
       gateHolder.join(TimeUnit.SECONDS.toMillis(30));
-      client.close();
+      HttpClientLifecycle.close(client);
     }
   }
 

@@ -76,8 +76,8 @@ class CypherSharedListHeapBudgetTest extends TestHelper {
     }
 
     assertThat(ordered).hasSize(300);
-    assertThat(ordered.getFirst()).isEqualTo(300L);
-    assertThat(ordered.getLast()).isEqualTo(1L);
+    assertThat(ordered.get(0)).isEqualTo(300L);
+    assertThat(ordered.get(ordered.size() - 1)).isEqualTo(1L);
     // The sort let go of what it held, the list it remembered included: nothing stays reserved once the query is closed
     assertThat(QueryHeapBudget.getReservedBytes()).as("the query gave its heap back").isZero();
   }

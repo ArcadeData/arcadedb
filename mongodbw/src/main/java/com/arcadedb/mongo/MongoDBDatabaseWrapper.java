@@ -474,8 +474,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // A value a constraint the schema declares refuses (issue #11314): what MongoDB answers a document its collection's validator
     // refuses, where the category alone says BadValue
     final ErrorCategory category = ErrorCategory.of(e);
-    if (category == ErrorCategory.VALIDATION && CauseChain.find(e, ValidationException.class) instanceof ValidationException refused
-        && refused.getKind() != null && refused.getKind().isDeclaredConstraint())
+    final ValidationException refused = category == ErrorCategory.VALIDATION ? CauseChain.find(e, ValidationException.class) : null;
+    if (refused != null && refused.getKind() != null && refused.getKind().isDeclaredConstraint())
       return new MongoServerError(DOCUMENT_VALIDATION_FAILURE, "DocumentValidationFailure", message, e);
 
     return switch (category) {
@@ -1666,7 +1666,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       message = own.getMessageWithoutErrorCode();
     else {
       // the engine's text can carry the stored value it refused: concealed in production mode
-      final Throwable refusal = CauseChain.find(e, ValidationException.class) instanceof ValidationException validation ? validation : e;
+      final ValidationException validation = CauseChain.find(e, ValidationException.class);
+      final Throwable refusal = validation != null ? validation : e;
       final String text = ErrorConcealment.clientMessage(plugin != null && plugin.isProductionMode(), this, "MongoDB", refusal.getMessage(), e);
       message = coded.getCode() == DOCUMENT_VALIDATION_FAILURE ? "Document failed validation: " + text : text;
     }
@@ -1765,18 +1766,25 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
   /** The BSON type name of a value, for an error message. */
   private static String typeName(final Object value) {
-    return switch (value) {
-      case null -> "null";
-      case String ignored -> "string";
-      case Boolean ignored -> "bool";
-      case Number ignored -> "number";
-      case List<?> ignored -> "array";
-      case Map<?, ?> ignored -> "object";
-      case com.arcadedb.database.Document ignored -> "object";
-      case Date ignored -> "date";
-      case Temporal ignored -> "date";
-      default -> value.getClass().getSimpleName();
-    };
+    if (value == null)
+      return "null";
+    if (value instanceof String)
+      return "string";
+    if (value instanceof Boolean)
+      return "bool";
+    if (value instanceof Number)
+      return "number";
+    if (value instanceof List<?>)
+      return "array";
+    if (value instanceof Map<?, ?>)
+      return "object";
+    if (value instanceof com.arcadedb.database.Document)
+      return "object";
+    if (value instanceof Date)
+      return "date";
+    if (value instanceof Temporal)
+      return "date";
+    return value.getClass().getSimpleName();
   }
 
   /**
@@ -1984,7 +1992,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    */
   private static void moveIdFirst(final MutableDocument record) {
     final List<String> names = new ArrayList<>(record.getPropertyNames());
-    if (names.isEmpty() || "_id".equals(names.getFirst()))
+    if (names.isEmpty() || "_id".equals(names.get(0)))
       return;
     final Object[] values = new Object[names.size()];
     for (int i = 0; i < values.length; i++)
@@ -2052,7 +2060,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       case "$eq" -> equality = addEquality(path, equality, operand, true);
       case "$in" -> {
         if (operand instanceof List<?> in && in.size() == 1)
-          equality = addEquality(path, equality, in.getFirst(), false);
+          equality = addEquality(path, equality, in.get(0), false);
       }
       case "$all" -> {
         if (operand instanceof List<?> all)
@@ -2405,7 +2413,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * in wire order.
    */
   private static Map<String, Object> documentToMap(final Document doc) {
-    final Map<String, Object> map = LinkedHashMap.newLinkedHashMap(doc.size());
+    final Map<String, Object> map = new LinkedHashMap<>((int) (doc.size() / 0.75f) + 1);
     for (final Map.Entry<String, Object> entry : doc.entrySet())
       map.put(entry.getKey(), toMapValue(entry.getValue()));
     return map;

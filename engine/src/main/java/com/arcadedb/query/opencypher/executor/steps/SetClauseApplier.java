@@ -337,7 +337,8 @@ public final class SetClauseApplier {
         final Map<String, Object> map = asPropertyMap(values[i]);
         if (map == null || !map.containsValue(null))
           break;
-        if (resolveLatestDoc(item.getVariable(), result, writtenDocs) instanceof Document doc)
+        final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
+        if (doc != null)
           requireNullsAllowed(doc.getType(), map, doc);
         break;
       }

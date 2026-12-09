@@ -285,7 +285,7 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
 
     final List<RunningQuery> running = getServer(0).getRunningQueries().getRunning();
     assertThat(running).as("the stream is still running when it is terminated").hasSize(1);
-    assertThat(running.getFirst().terminate("client (call cancelled)")).as("the stream had not been terminated before").isTrue();
+    assertThat(running.get(0).terminate("client (call cancelled)")).as("the stream had not been terminated before").isTrue();
 
     // The stream waits for its client, where it sees a cancel: by then it is a statement somebody else has terminated
     client.cancel();
@@ -494,7 +494,7 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     await().atMost(Duration.ofSeconds(10)).untilAsserted(
         () -> assertThat(gate.getRunning()).as("the stream waits for its client, holding no slot").isEqualTo(baseline));
 
-    assertThat(running.getFirst().terminate("root")).as("the stream had not been terminated before").isTrue();
+    assertThat(running.get(0).terminate("root")).as("the stream had not been terminated before").isTrue();
 
     // Still without reading on: the server stops the stream on the terminate alone
     awaitNothingRunning(baseline, Duration.ofSeconds(10));

@@ -451,7 +451,7 @@ public final class TimeSeriesGateway {
           // storage layer would otherwise cast it in the middle of the append and fail the whole request (issue #9809). The
           // conversion is the one the Prometheus remote write shares (issue #10030), and so is the check of the column constraints
           // (issue #10238)
-          final TimeSeriesStorableRows rows = TimeSeriesStorableRows.convert(database, group.getFirst().getMeasurement(),
+          final TimeSeriesStorableRows rows = TimeSeriesStorableRows.convert(database, group.get(0).getMeasurement(),
               batch.type(), timestamps, count, false, (row, valueColumn, col) -> col.getRole() == ColumnDefinition.ColumnRole.TAG ?
                   group.get(row).getTags().get(col.getName()) :
                   group.get(row).getFields().get(col.getName()), unreadableValues);

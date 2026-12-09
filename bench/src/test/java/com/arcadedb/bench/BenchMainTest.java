@@ -86,7 +86,7 @@ class BenchMainTest {
     try (final Stream<Path> files = Files.list(tmp)) {
       final List<Path> json = files.filter(p -> p.toString().endsWith(".json")).toList();
       assertThat(json).hasSize(1);
-      final RunResult result = RunResult.read(json.getFirst());
+      final RunResult result = RunResult.read(json.get(0));
       assertThat(result.info().arcadedb().getString("variant")).isEqualTo("jvm");
       assertThat(result.info().source()).isEqualTo("bench");
       assertThat(result.results()).hasSize(3);
@@ -131,7 +131,7 @@ class BenchMainTest {
         "--out", tmp.toString() }, registry, (image, cpuset, mem, heap, settings) -> null, new PrintStream(buf, true, StandardCharsets.UTF_8));
     assertThat(code).isZero();
     try (final Stream<Path> files = Files.list(tmp)) {
-      final String json = Files.readString(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final String json = Files.readString(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(json).contains("alpha").doesNotContain("gamma").doesNotContain("x1");
     }
   }
@@ -170,7 +170,7 @@ class BenchMainTest {
       public Measurement measure(final WorkloadContext ctx, final String caseName) throws Exception {
         if (caseName.equals("s2"))
           try (final Stream<Path> files = Files.list(tmp)) {
-            seen.add(RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst()));
+            seen.add(RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0)));
           }
         return new Measurement(List.of());
       }
@@ -181,15 +181,15 @@ class BenchMainTest {
         "abc1234567", "--out", tmp.toString() }, List.of(spy), (image, cpuset, mem, heap, settings) -> null, new PrintStream(buf, true, StandardCharsets.UTF_8));
     assertThat(code).isZero();
     assertThat(seen).hasSize(1);
-    assertThat(seen.getFirst().complete()).isFalse();
-    assertThat(seen.getFirst().results()).hasSize(1);
+    assertThat(seen.get(0).complete()).isFalse();
+    assertThat(seen.get(0).results()).hasSize(1);
     try (final Stream<Path> files = Files.list(tmp)) {
       final List<Path> json = files.toList();
       assertThat(json).hasSize(1);
-      final RunResult last = RunResult.read(json.getFirst());
+      final RunResult last = RunResult.read(json.get(0));
       assertThat(last.complete()).isTrue();
       assertThat(last.results()).hasSize(2);
-      assertThat(last.info().runId()).isEqualTo(seen.getFirst().info().runId());
+      assertThat(last.info().runId()).isEqualTo(seen.get(0).info().runId());
     }
   }
 
@@ -217,7 +217,7 @@ class BenchMainTest {
     try (final Stream<Path> files = Files.list(tmp)) {
       final List<Path> json = files.toList();
       assertThat(json).hasSize(1);
-      final RunResult last = RunResult.read(json.getFirst());
+      final RunResult last = RunResult.read(json.get(0));
       assertThat(last.info().runId()).contains("0123456789").doesNotContain("unknown");
       assertThat(last.complete()).isTrue();
       assertThat(last.results()).hasSize(2);
@@ -232,7 +232,7 @@ class BenchMainTest {
         tmp.toString());
     assertThat(code).isZero();
     try (final Stream<Path> files = Files.list(tmp)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().config().getString("benchCommit")).isEqualTo("feedface");
     }
   }
@@ -245,7 +245,7 @@ class BenchMainTest {
         tmp.toString());
     assertThat(code).isZero();
     try (final Stream<Path> files = Files.list(tmp)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().arcadedb().getString("tag")).isEqualTo("26.12.1");
     }
   }
@@ -258,7 +258,7 @@ class BenchMainTest {
         "2026-10-28T14:05:09+02:00", "--out", tmp.toString());
     assertThat(code).isZero();
     try (final Stream<Path> files = Files.list(tmp)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().arcadedb().getString("commitDate")).isEqualTo("2026-10-28T12:05:09Z");
     }
   }
@@ -269,7 +269,7 @@ class BenchMainTest {
     assertThat(run(buf, "run", "--workload", "all", "--scale", "XS", "--image", "img:1", "--variant", "jvm", "--reps", "1",
         "--warmup", "0", "--skip-idle-check", "--server-cpus", "none", "--client-cpus", "none", "--out", tmp.toString())).isZero();
     try (final Stream<Path> files = Files.list(tmp)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().arcadedb().has("commitDate")).isFalse();
     }
   }
@@ -296,7 +296,7 @@ class BenchMainTest {
     assertThat(run(buf, "ldbc-convert", "--summary", summary.toString(), "--dataset", "d", "--commit", "abc", "--commit-date",
         "2026-10-28T12:05:09Z", "--out", out.toString())).isZero();
     try (final Stream<Path> files = Files.list(out)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().arcadedb().getString("commitDate")).isEqualTo("2026-10-28T12:05:09Z");
     }
   }
@@ -326,7 +326,7 @@ class BenchMainTest {
     try (final Stream<Path> files = Files.list(out)) {
       final List<Path> json = files.filter(p -> p.toString().endsWith(".json")).toList();
       assertThat(json).hasSize(1);
-      final RunResult result = RunResult.read(json.getFirst());
+      final RunResult result = RunResult.read(json.get(0));
       assertThat(result.info().source()).isEqualTo("ldbc");
       assertThat(result.info().runId()).endsWith("-0123456789-jvm-ldbc");
       assertThat(result.info().arcadedb().getString("tag")).isEqualTo("26.12.1");
@@ -347,7 +347,7 @@ class BenchMainTest {
     assertThat(run(buf, "ldbc-convert", "--summary", summary.toString(), "--dataset", "d", "--commit", "abc", "--bench-commit",
         "feedface", "--out", out.toString())).isZero();
     try (final Stream<Path> files = Files.list(out)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().config().getString("benchCommit")).isEqualTo("feedface");
     }
   }
@@ -388,7 +388,7 @@ class BenchMainTest {
         "--prepare-timeout-min", "45", "--case-timeout-min", "0", "--out", tmp.toString());
     assertThat(code).isZero();
     try (final Stream<Path> files = Files.list(tmp)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().config().getInt("timeoutMin")).isEqualTo(20);
       assertThat(result.info().config().getInt("prepareTimeoutMin")).isEqualTo(45);
       assertThat(result.info().config().getInt("caseTimeoutMin")).isZero();
@@ -403,7 +403,7 @@ class BenchMainTest {
         tmp.toString());
     assertThat(code).isZero();
     try (final Stream<Path> files = Files.list(tmp)) {
-      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().getFirst());
+      final RunResult result = RunResult.read(files.filter(p -> p.toString().endsWith(".json")).toList().get(0));
       assertThat(result.info().config().getInt("prepareTimeoutMin")).isEqualTo(25);
       assertThat(result.info().config().getInt("caseTimeoutMin")).isEqualTo(120);
     }

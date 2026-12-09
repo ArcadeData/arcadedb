@@ -235,7 +235,7 @@ class GremlinLoopTerminationTest {
     assertThat(loops).hasSize(2);
     for (final RepeatStep<?> loop : loops) {
       final List<Step> body = loop.getRepeatTraversal().getSteps();
-      assertThat(body.getLast()).isInstanceOf(RepeatStep.RepeatEndStep.class);
+      assertThat(body.get(body.size() - 1)).isInstanceOf(RepeatStep.RepeatEndStep.class);
       assertThat(body.get(body.size() - 2)).isInstanceOf(ArcadeLoopGuardStep.class);
       assertThat(body.stream().filter(step -> step instanceof ArcadeLoopGuardStep).count()).isEqualTo(1);
     }

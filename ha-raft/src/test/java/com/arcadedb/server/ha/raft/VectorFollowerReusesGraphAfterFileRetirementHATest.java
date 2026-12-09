@@ -126,7 +126,7 @@ class VectorFollowerReusesGraphAfterFileRetirementHATest extends BaseRaftHATest 
         final List<Pair<RID, Float>> neighbours = piece.findNeighborsFromVector(query, 10);
         followerRebuildsPerRound[r] += piece.getStats().get("graphRebuildCount") - before;
         assertThat(neighbours).as("neighbours on follower %d", serverIndex).isNotEmpty();
-        assertThat(neighbours.getFirst().getFirst()).as("nearest neighbour of a stored vector on follower %d", serverIndex)
+        assertThat(neighbours.get(0).getFirst()).as("nearest neighbour of a stored vector on follower %d", serverIndex)
             .isEqualTo(probe.getIdentity());
       });
     }
@@ -176,7 +176,7 @@ class VectorFollowerReusesGraphAfterFileRetirementHATest extends BaseRaftHATest 
         final long before = piece.getStats().get("graphRebuildCount");
         final List<Pair<RID, Float>> neighbours = piece.findNeighborsFromVector(query, 10);
         followerRebuildsPerRound[r] += piece.getStats().get("graphRebuildCount") - before;
-        assertThat(neighbours.getFirst().getFirst()).as("nearest neighbour of a stored vector on follower %d", serverIndex)
+        assertThat(neighbours.get(0).getFirst()).as("nearest neighbour of a stored vector on follower %d", serverIndex)
             .isEqualTo(probe.getIdentity());
       });
     }

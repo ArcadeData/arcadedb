@@ -53,7 +53,7 @@ class CypherDistinctNumericBeyond2Pow53Issue13840Test extends TestHelper {
 
     final List<Result> groups = rows("UNWIND [1e18, " + BILLION_BILLION + "] AS x RETURN x, count(*) AS c");
     assertThat(groups).hasSize(1);
-    assertThat((Object) groups.getFirst().getProperty("c")).isEqualTo(2L);
+    assertThat((Object) groups.get(0).getProperty("c")).isEqualTo(2L);
 
     assertThat(rows("RETURN 1e18 AS x UNION RETURN " + BILLION_BILLION + " AS x")).hasSize(1);
     assertThat(rows("RETURN 1e18 AS x UNION ALL RETURN " + BILLION_BILLION + " AS x")).hasSize(2);

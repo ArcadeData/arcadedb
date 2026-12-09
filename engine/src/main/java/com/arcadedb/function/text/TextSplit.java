@@ -20,6 +20,7 @@ package com.arcadedb.function.text;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.utility.NumberUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -63,8 +64,7 @@ public class TextSplit extends AbstractTextFunction {
 
     // APOC truncates the INTEGER limit to an int, so 4294967298 is 2; a limit past the int range is read as the nearest int instead
     final int limit = args.length > 2 ?
-        Math.clamp(CypherFunctionHelper.requireWholeNumberOrTextArgument(args[2], getName(), "limit"), Integer.MIN_VALUE,
-            Integer.MAX_VALUE) :
+        NumberUtils.saturateToInt(CypherFunctionHelper.requireWholeNumberOrTextArgument(args[2], getName(), "limit")) :
         0;
     return applyRegex(regex, str, context, (pattern, input) -> split(pattern.matcher(input), str, limit));
   }

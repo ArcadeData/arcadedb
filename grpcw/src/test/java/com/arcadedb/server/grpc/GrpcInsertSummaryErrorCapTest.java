@@ -50,7 +50,7 @@ class GrpcInsertSummaryErrorCapTest {
 
     assertThat(counts.failed).isEqualTo(Counts.MAX_REPORTED_ERRORS + 501);
     assertThat(counts.errors).hasSize(Counts.MAX_REPORTED_ERRORS + 1);
-    assertThat(counts.errors.getLast().getCode()).isEqualTo("COMMIT_FAILED");
+    assertThat(counts.errors.get(counts.errors.size() - 1).getCode()).isEqualTo("COMMIT_FAILED");
   }
 
   @Test
@@ -71,7 +71,7 @@ class GrpcInsertSummaryErrorCapTest {
     }
 
     counts.err(-1, "COMMIT_FAILED", "the commit failed", "");
-    assertThat(counts.errors.getLast().getRowIndex()).as("a transaction-level error is listed past the byte bound").isEqualTo(-1);
+    assertThat(counts.errors.get(counts.errors.size() - 1).getRowIndex()).as("a transaction-level error is listed past the byte bound").isEqualTo(-1);
   }
 
   @Test

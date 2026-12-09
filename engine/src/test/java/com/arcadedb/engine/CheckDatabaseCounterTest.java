@@ -267,7 +267,7 @@ class CheckDatabaseCounterTest extends TestHelper {
   }
 
   private LocalBucket bucket() {
-    return (LocalBucket) database.getSchema().getType(TYPE).getBuckets(false).getFirst();
+    return (LocalBucket) database.getSchema().getType(TYPE).getBuckets(false).get(0);
   }
 
   private static final String RECOUNT_TYPE = "Issue10712Recount";
@@ -280,7 +280,7 @@ class CheckDatabaseCounterTest extends TestHelper {
       for (int i = 0; i < 100; i++)
         database.newDocument(RECOUNT_TYPE).set("id", i).save();
     });
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getType(RECOUNT_TYPE).getBuckets(false).getFirst();
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType(RECOUNT_TYPE).getBuckets(false).get(0);
     final TransactionManager txManager = ((LocalDatabase) ((DatabaseInternal) database).getEmbedded()).getTransactionManager();
 
     database.getConfiguration().setValue(GlobalConfiguration.COMMIT_LOCK_TIMEOUT, 100L);
@@ -333,7 +333,7 @@ class CheckDatabaseCounterTest extends TestHelper {
           for (int i = 0; i < 10; i++)
             db.newDocument("Counted").set("name", "record-" + i).save();
         });
-        final LocalBucket bucket = (LocalBucket) db.getSchema().getType("Counted").getBuckets(false).getFirst();
+        final LocalBucket bucket = (LocalBucket) db.getSchema().getType("Counted").getBuckets(false).get(0);
 
         // What an unlocked replicated apply does to a recompute that overlapped it (#8640/#8649): the stamp the scan
         // read at its start is no longer current, so the publish is refused
@@ -380,7 +380,7 @@ class CheckDatabaseCounterTest extends TestHelper {
         db.newDocument("Counted").set("name", "record-" + i).save();
     });
 
-    final LocalBucket bucket = (LocalBucket) db.getSchema().getType("Counted").getBuckets(false).getFirst();
+    final LocalBucket bucket = (LocalBucket) db.getSchema().getType("Counted").getBuckets(false).get(0);
     // Materialize the cached counter: the fold is a no-op while it is still -1, which is what makes an
     // UNCLEAN restart safe and a CLEAN one not (issue #7126).
     final long baseline = bucket.count();

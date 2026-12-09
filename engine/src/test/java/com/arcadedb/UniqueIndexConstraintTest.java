@@ -185,7 +185,7 @@ class UniqueIndexConstraintTest {
       database.commit();
 
       // Inject a dangling index entry into a bucket sub-index: key "88888888" -> RID located in a bucket that does not exist.
-      final IndexInternal bucketIndex = index.getSubIndexes().getFirst();
+      final IndexInternal bucketIndex = index.getSubIndexes().get(0);
       database.begin();
       bucketIndex.put(new Object[] { "88888888" }, new RID[] { DANGLING_RID });
       database.commit();
@@ -262,7 +262,7 @@ class UniqueIndexConstraintTest {
 
     // Injects a dangling entry into a bucket sub-index: key -> RID located in a bucket that does not exist.
     private void injectDanglingEntry(final TypeIndex index, final String key) {
-      final IndexInternal bucketIndex = index.getSubIndexes().getFirst();
+      final IndexInternal bucketIndex = index.getSubIndexes().get(0);
       database.begin();
       bucketIndex.put(new Object[] { key }, new RID[] { DANGLING_RID });
       database.commit();

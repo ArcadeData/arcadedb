@@ -124,7 +124,7 @@ class GraphQLResultBudgetTest extends AbstractGraphQLTest {
             final List<Result> friends = current.getProperty(alias);
             assertThat(friends).hasSize(1);
           }
-          current = current.<List<Result>>getProperty("a").getFirst();
+          current = current.<List<Result>>getProperty("a").get(0);
         }
         assertThat(current.<String>getProperty("name")).isNotNull();
         assertThat(current.getPropertyNames()).doesNotContain("a", "b");

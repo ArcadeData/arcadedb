@@ -326,7 +326,7 @@ class TimeSeriesInsertTest extends TestHelper {
     database.command("sql", "INSERT INTO Parity SET ts = " + BASE_TS + ", l = 7, i = 7, s = 7, b = 7, f = 7.5, d = 7.5");
 
     final LocalTimeSeriesType type = (LocalTimeSeriesType) database.getSchema().getType("Parity");
-    final Object[] row = rows("Parity").getFirst();
+    final Object[] row = rows("Parity").get(0);
     int idx = 1;
     for (final ColumnDefinition col : type.getTsColumns()) {
       if (col.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
@@ -538,8 +538,8 @@ class TimeSeriesInsertTest extends TestHelper {
      * statement and the contract the bare reason.
      */
     private static boolean sameOutcome(final Object sql, final Object gateway) {
-      if (sql instanceof Refused(final String sqlReason) && gateway instanceof Refused(final String gatewayReason))
-        return gatewayReason.equals(sqlReason) || gatewayReason.endsWith(": " + sqlReason);
+      if (sql instanceof Refused sqlRefused && gateway instanceof Refused gatewayRefused)
+        return gatewayRefused.reason().equals(sqlRefused.reason()) || gatewayRefused.reason().endsWith(": " + sqlRefused.reason());
       if (sql instanceof Refused || gateway instanceof Refused)
         return false;
       if (sql instanceof Number x && gateway instanceof Number y)

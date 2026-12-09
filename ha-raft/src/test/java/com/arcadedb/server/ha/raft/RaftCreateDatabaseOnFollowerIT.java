@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.network.HttpClientLifecycle;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -73,7 +74,7 @@ class RaftCreateDatabaseOnFollowerIT extends BaseRaftHATest {
           if (getServer(leaderIndex).isDatabaseOfServer(database))
             send(leaderIndex, "/server", new JSONObject().put("command", "drop database " + database)).get(30, TimeUnit.SECONDS);
     } finally {
-      httpClient.close();
+      HttpClientLifecycle.close(httpClient);
     }
   }
 

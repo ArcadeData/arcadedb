@@ -270,7 +270,7 @@ class ColumnarMetricsIT extends BaseGraphServerTest {
     });
 
     // one of the two indexes of the type: its property series go, the type keeps its own
-    db.command("sql", "DROP INDEX `" + db.getSchema().getType("Gadget").getIndexesByProperties("color").getFirst().getName() + "`");
+    db.command("sql", "DROP INDEX `" + db.getSchema().getType("Gadget").getIndexesByProperties("color").get(0).getName() + "`");
     eventually(() -> {
       assertThat(meter("arcadedb.columnar.dictionary.size", "type", "Gadget", "property", "color")).isNull();
       assertThat(meter("arcadedb.columnar.conversion.failures", "type", "Gadget", "property", "color")).isNull();
@@ -279,7 +279,7 @@ class ColumnarMetricsIT extends BaseGraphServerTest {
     assertThat(meter("arcadedb.columnar.apply.pages", "type", "Gadget")).isNotNull();
 
     // the last index of the type: every series tagged with the type goes, the other type's stay
-    db.command("sql", "DROP INDEX `" + db.getSchema().getType("Gadget").getIndexesByProperties("model").getFirst().getName() + "`");
+    db.command("sql", "DROP INDEX `" + db.getSchema().getType("Gadget").getIndexesByProperties("model").get(0).getName() + "`");
     eventually(() -> assertThat(metersOfDatabase().stream().filter(m -> "Gadget".equals(m.getId().getTag("type")))).isEmpty());
     assertThat(meter("arcadedb.columnar.apply.pages", "type", "Asset")).isNotNull();
     assertThat(meter("arcadedb.columnar.dictionary.size", "type", "Asset", "property", "brand")).isNotNull();

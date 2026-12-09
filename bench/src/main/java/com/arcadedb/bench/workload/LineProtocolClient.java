@@ -18,6 +18,7 @@
  */
 package com.arcadedb.bench.workload;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.test.support.ServerWrapper;
 
@@ -59,7 +60,7 @@ public final class LineProtocolClient implements AutoCloseable {
   /** Releases the connections of the HTTP client. */
   @Override
   public void close() {
-    client.close();
+    HttpClientLifecycle.close(client);
   }
 
   /**

@@ -281,21 +281,21 @@ public class DateUtils {
       return null;
     if (value instanceof LocalDate localDate)
       return localDate.toEpochDay();
-    if (value instanceof LocalDateTime localDateTime)
+    else if (value instanceof LocalDateTime localDateTime)
       return localDateTime.toLocalDate().toEpochDay();
       // floorDiv, NOT '/': integer division truncates TOWARDS ZERO, so any pre-epoch instant that is not exactly
       // midnight lands on the day AFTER the one it belongs to - 1969-12-31T12:00Z became day 0, 1970-01-01. Every
       // other arm here floors (LocalDate.toEpochDay and friends), and so does the DATE branch of BinarySerializer
       // since #7638, so these two were the ones left disagreeing with the rest (found in review).
-    if (value instanceof Date date)
+    else if (value instanceof Date date)
       return Math.floorDiv(date.getTime(), MS_IN_A_DAY);
-    if (value instanceof Calendar calendar)
+    else if (value instanceof Calendar calendar)
       return Math.floorDiv(calendar.getTimeInMillis(), MS_IN_A_DAY);
-    if (value instanceof Instant instant)
+    else if (value instanceof Instant instant)
       return instant.atZone(UTC_ZONE_ID).toLocalDate().toEpochDay();
-    if (value instanceof ZonedDateTime zonedDateTime)
+    else if (value instanceof ZonedDateTime zonedDateTime)
       return zonedDateTime.toLocalDate().toEpochDay();
-    if (value instanceof Number number)
+    else if (value instanceof Number number)
       return numberToEpochUnits(number);
     throw new IllegalArgumentException("Cannot convert value of type '" + value.getClass() + "' to epoch days for a DATE value");
   }
@@ -325,22 +325,21 @@ public class DateUtils {
     // INTEGRAL: longValue() IS EXACT
     if (number instanceof Long l)
       return l;
-    if (number instanceof Integer i)
+    else if (number instanceof Integer i)
       return i;
-    if (number instanceof Short s)
+    else if (number instanceof Short s)
       return s;
-    if (number instanceof Byte b)
+    else if (number instanceof Byte b)
       return b;
-    if (number instanceof AtomicLong a)
+    else if (number instanceof AtomicLong a)
       return a.get();
-    if (number instanceof AtomicInteger a)
+    else if (number instanceof AtomicInteger a)
       return a.get();
-    if (number instanceof BigInteger bigInteger) {
+    else if (number instanceof BigInteger bigInteger) {
       if (bigInteger.bitLength() > 63)
         throw new IllegalArgumentException("Timestamp value " + bigInteger + " is outside the supported range");
       return bigInteger.longValue();
-    }
-    if (number instanceof BigDecimal bigDecimal) {
+    } else if (number instanceof BigDecimal bigDecimal) {
       try {
         return floorOrBeyondLong(bigDecimal).longValueExact();
       } catch (final ArithmeticException e) {
@@ -488,20 +487,30 @@ public class DateUtils {
     if (unitsPerSecond == 0L)
       return dateTimeToTimestamp(database, value, precisionToUse);
     try {
-      return switch (value) {
-        case null -> null;
-        // millisecond types: narrowed by flooring as convertTimestamp narrows them, widened exactly
-        case Date date -> millisToUnit(date.getTime(), unitsPerSecond);
-        case Calendar calendar -> millisToUnit(calendar.getTimeInMillis(), unitsPerSecond);
-        case LocalDateTime localDateTime -> secondsToUnit(localDateTime.toEpochSecond(ZoneOffset.UTC), localDateTime.getNano(), unitsPerSecond);
-        case LocalDate localDate -> Math.multiplyExact(Math.multiplyExact(localDate.toEpochDay(), 86_400L), unitsPerSecond);
-        case ZonedDateTime zonedDateTime -> secondsToUnit(zonedDateTime.toEpochSecond(), zonedDateTime.getNano(), unitsPerSecond);
-        case OffsetDateTime offsetDateTime -> secondsToUnit(offsetDateTime.toEpochSecond(), offsetDateTime.getNano(), unitsPerSecond);
-        case Instant instant -> secondsToUnit(instant.getEpochSecond(), instant.getNano(), unitsPerSecond);
-        // already a count in the target unit, as dateTimeToTimestamp reads it
-        case Number number -> numberToEpochUnits(number);
-        case String string -> FileUtils.isLong(string) ? Long.parseLong(string) :
+      if (value == null)
+        return null;
+      // millisecond types: narrowed by flooring as convertTimestamp narrows them, widened exactly
+      else if (value instanceof Date date)
+        return millisToUnit(date.getTime(), unitsPerSecond);
+      else if (value instanceof Calendar calendar)
+        return millisToUnit(calendar.getTimeInMillis(), unitsPerSecond);
+      else if (value instanceof LocalDateTime localDateTime)
+        return secondsToUnit(localDateTime.toEpochSecond(ZoneOffset.UTC), localDateTime.getNano(), unitsPerSecond);
+      else if (value instanceof LocalDate localDate)
+        return Math.multiplyExact(Math.multiplyExact(localDate.toEpochDay(), 86_400L), unitsPerSecond);
+      else if (value instanceof ZonedDateTime zonedDateTime)
+        return secondsToUnit(zonedDateTime.toEpochSecond(), zonedDateTime.getNano(), unitsPerSecond);
+      else if (value instanceof OffsetDateTime offsetDateTime)
+        return secondsToUnit(offsetDateTime.toEpochSecond(), offsetDateTime.getNano(), unitsPerSecond);
+      else if (value instanceof Instant instant)
+        return secondsToUnit(instant.getEpochSecond(), instant.getNano(), unitsPerSecond);
+      // already a count in the target unit, as dateTimeToTimestamp reads it
+      else if (value instanceof Number number)
+        return numberToEpochUnits(number);
+      else if (value instanceof String string)
+        return FileUtils.isLong(string) ? Long.parseLong(string) :
             dateTimeToTimestampExact(database, parseDateTime(database, string), precisionToUse);
+
       // one level of recursion at most: the unwrapped value is a java.time type a case above answers (issue #10441)
       final Object unwrapped = unwrapCypherTemporal(value);
       return unwrapped != null ? dateTimeToTimestampExact(database, unwrapped, precisionToUse) : null;
@@ -521,9 +530,9 @@ public class DateUtils {
   private static Object unwrapCypherTemporal(final Object value) {
     if (value instanceof CypherDateTime dateTime)
       return dateTime.getValue();
-    if (value instanceof CypherLocalDateTime localDateTime)
+    else if (value instanceof CypherLocalDateTime localDateTime)
       return localDateTime.getValue();
-    if (value instanceof CypherDate date)
+    else if (value instanceof CypherDate date)
       return date.getValue();
     return null;
   }
@@ -1017,20 +1026,15 @@ public class DateUtils {
   }
 
   public static byte getBestBinaryTypeForPrecision(final ChronoUnit precision) {
-    if (precision != null)
-      switch (precision) {
-      case SECONDS:
-        return BinaryTypes.TYPE_DATETIME_SECOND;
-      case MILLIS:
-        return BinaryTypes.TYPE_DATETIME;
-      case MICROS:
-        return BinaryTypes.TYPE_DATETIME_MICROS;
-      case NANOS:
-        return BinaryTypes.TYPE_DATETIME_NANOS;
-      default:
-        break;
-      }
-    throw new IllegalArgumentException("Not supported precision '" + precision + "'");
+    if (precision == null)
+      throw new IllegalArgumentException("Not supported precision '" + precision + "'");
+    return switch (precision) {
+      case SECONDS -> BinaryTypes.TYPE_DATETIME_SECOND;
+      case MILLIS -> BinaryTypes.TYPE_DATETIME;
+      case MICROS -> BinaryTypes.TYPE_DATETIME_MICROS;
+      case NANOS -> BinaryTypes.TYPE_DATETIME_NANOS;
+      default -> throw new IllegalArgumentException("Not supported precision '" + precision + "'");
+    };
   }
 
   public static final ChronoUnit getPrecisionFromType(final Type type) {
@@ -1056,13 +1060,13 @@ public class DateUtils {
   public static int getNanos(final Object obj) {
     if (obj == null)
       throw new IllegalArgumentException("Object is null");
-    if (obj instanceof LocalDateTime time)
+    else if (obj instanceof LocalDateTime time)
       return time.getNano();
-    if (obj instanceof ZonedDateTime time)
+    else if (obj instanceof ZonedDateTime time)
       return time.getNano();
-    if (obj instanceof OffsetDateTime time)
+    else if (obj instanceof OffsetDateTime time)
       return time.getNano();
-    if (obj instanceof Instant instant)
+    else if (obj instanceof Instant instant)
       return instant.getNano();
     throw new IllegalArgumentException("Object of class '" + obj.getClass() + "' is not supported");
   }
@@ -1100,17 +1104,17 @@ public class DateUtils {
   public static Instant toInstant(final Object value) {
     if (value instanceof Date date)
       return date.toInstant();
-    if (value instanceof Calendar calendar)
+    else if (value instanceof Calendar calendar)
       return calendar.toInstant();
-    if (value instanceof LocalDateTime localDateTime)
+    else if (value instanceof LocalDateTime localDateTime)
       return localDateTime.toInstant(ZoneOffset.UTC);
-    if (value instanceof LocalDate localDate)
+    else if (value instanceof LocalDate localDate)
       return localDate.atStartOfDay(ZoneOffset.UTC).toInstant();
-    if (value instanceof ZonedDateTime zonedDateTime)
+    else if (value instanceof ZonedDateTime zonedDateTime)
       return zonedDateTime.toInstant();
-    if (value instanceof OffsetDateTime offsetDateTime)
+    else if (value instanceof OffsetDateTime offsetDateTime)
       return offsetDateTime.toInstant();
-    if (value instanceof Instant instant)
+    else if (value instanceof Instant instant)
       return instant;
     return null;
   }

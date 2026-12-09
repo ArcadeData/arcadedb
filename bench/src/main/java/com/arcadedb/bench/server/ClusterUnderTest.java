@@ -18,6 +18,7 @@
  */
 package com.arcadedb.bench.server;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.slf4j.Logger;
@@ -255,7 +256,8 @@ public final class ClusterUnderTest implements AutoCloseable {
   }
 
   private static String clusterAnswerOf(final ServerUnderTest server) {
-    try (final HttpClient client = HttpClient.newBuilder().connectTimeout(ANSWER_TIMEOUT).build()) {
+    final HttpClient client = HttpClient.newBuilder().connectTimeout(ANSWER_TIMEOUT).build();
+    try {
       final String auth = Base64.getEncoder().encodeToString(("root:" + ServerUnderTest.PASSWORD).getBytes(StandardCharsets.UTF_8));
       final HttpRequest request = HttpRequest.newBuilder(URI.create(server.httpUrl() + "/api/v1/cluster"))
           .timeout(ANSWER_TIMEOUT)
@@ -269,6 +271,8 @@ public final class ClusterUnderTest implements AutoCloseable {
       return null;
     } catch (final IOException | RuntimeException e) {
       return null;
+    } finally {
+      HttpClientLifecycle.close(client);
     }
   }
 

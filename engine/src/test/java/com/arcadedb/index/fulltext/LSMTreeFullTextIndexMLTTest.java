@@ -251,7 +251,7 @@ class LSMTreeFullTextIndexMLTTest {
     final LSMTreeFullTextIndex index = (LSMTreeFullTextIndex) tied.getAllIndexes(false).iterator().next().getIndexesOnBuckets()[0];
     final MoreLikeThisConfig config = new MoreLikeThisConfig().setMinTermFreq(1).setMinDocFreq(1).setMaxQueryTerms(10);
 
-    final IndexCursor cursor = index.searchMoreLikeThis(Set.of(rids.getFirst()), config);
+    final IndexCursor cursor = index.searchMoreLikeThis(Set.of(rids.get(0)), config);
     final List<RID> results = new ArrayList<>();
     final Set<Integer> scores = new HashSet<>();
     while (cursor.hasNext()) {

@@ -257,8 +257,8 @@ class BinaryQuantizedSearchTest {
 
       for (int q = 0; q < 20; q++) {
         final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(corpus.vectors.get(q * 50), 10, 100);
-        assertThat(hits.getFirst().getFirst()).isEqualTo(corpus.rids.get(q * 50));
-        assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+        assertThat(hits.get(0).getFirst()).isEqualTo(corpus.rids.get(q * 50));
+        assertThat(hits.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
       }
 
       assertThat(index.getSearchBinaryCodes().size()).isGreaterThan(0);
@@ -307,8 +307,8 @@ class BinaryQuantizedSearchTest {
 
       assertThat(twenty).isGreaterThan(one + 0.1);
       final List<Pair<RID, Float>> self = sqlNeighbors(corpus.vectors.get(5), 20);
-      assertThat(self.getFirst().getFirst()).isEqualTo(corpus.rids.get(5));
-      assertThat(self.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+      assertThat(self.get(0).getFirst()).isEqualTo(corpus.rids.get(5));
+      assertThat(self.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
     }
 
     private List<Pair<RID, Float>> sqlNeighbors(final float[] query, final int rerank) {
@@ -331,7 +331,7 @@ class BinaryQuantizedSearchTest {
     void deltaRowsAreFoundAtTheirExactDistance() {
       final Corpus corpus = createCorpus("Delta", 64, 1500, 19);
       final LSMVectorIndex index = index("Delta");
-      index.findNeighborsFromVector(corpus.vectors.getFirst(), 10, 50); // builds the graph
+      index.findNeighborsFromVector(corpus.vectors.get(0), 10, 50); // builds the graph
 
       final Random random = new Random(23);
       final float[] committed = randomVector(random, 64, -1.0f);
@@ -339,16 +339,16 @@ class BinaryQuantizedSearchTest {
       database.transaction(() -> committedRid[0] = database.newDocument("Delta").set("vector", committed).save().getIdentity());
 
       List<Pair<RID, Float>> hits = index.findNeighborsFromVector(committed, 5, 50);
-      assertThat(hits.getFirst().getFirst()).isEqualTo(committedRid[0]);
-      assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+      assertThat(hits.get(0).getFirst()).isEqualTo(committedRid[0]);
+      assertThat(hits.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
 
       final float[] pending = randomVector(random, 64, -1.0f);
       database.begin();
       try {
         final RID pendingRid = database.newDocument("Delta").set("vector", pending).save().getIdentity();
         hits = index.findNeighborsFromVector(pending, 5, 50);
-        assertThat(hits.getFirst().getFirst()).isEqualTo(pendingRid);
-        assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+        assertThat(hits.get(0).getFirst()).isEqualTo(pendingRid);
+        assertThat(hits.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
       } finally {
         database.rollback();
       }
@@ -360,7 +360,7 @@ class BinaryQuantizedSearchTest {
       final Corpus corpus = createCorpus("Deleted", 64, 1500, 29);
       final LSMVectorIndex index = index("Deleted");
       final float[] query = corpus.vectors.get(100);
-      assertThat(index.findNeighborsFromVector(query, 5, 50).getFirst().getFirst()).isEqualTo(corpus.rids.get(100));
+      assertThat(index.findNeighborsFromVector(query, 5, 50).get(0).getFirst()).isEqualTo(corpus.rids.get(100));
 
       database.transaction(() -> corpus.rids.get(100).asDocument().delete());
 
@@ -514,7 +514,7 @@ class BinaryQuantizedSearchTest {
       final float[] query = corpus.vectors.get(42);
       final List<Pair<RID, Float>> hits = index.findNeighborsFromVectorGrouped(query, 5, 1, 50, null, rid -> rid.getPosition() % 10);
       assertThat(hits).isNotEmpty();
-      assertThat(hits.getFirst().getFirst()).isEqualTo(corpus.rids.get(42));
+      assertThat(hits.get(0).getFirst()).isEqualTo(corpus.rids.get(42));
       for (final Pair<RID, Float> hit : hits)
         assertThat(hit.getSecond()).isCloseTo(exactDistance(query, corpus.vectorOf(hit.getFirst())), within(1e-6f));
     }
@@ -524,7 +524,7 @@ class BinaryQuantizedSearchTest {
     void pendingWriteOfTheTransactionIsReranked() {
       final Corpus corpus = createCorpus("Pending", "DOCUMENT", 1500, 11);
       final LSMVectorIndex index = index(corpus.type);
-      index.findNeighborsFromVector(corpus.vectors.getFirst(), 10, 50); // builds the graph
+      index.findNeighborsFromVector(corpus.vectors.get(0), 10, 50); // builds the graph
 
       final RID target = corpus.rids.get(7);
       final float[] old = corpus.vectors.get(7);
@@ -535,8 +535,8 @@ class BinaryQuantizedSearchTest {
 
         final long readsBefore = recordReads();
         final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(rewritten, 5, 50);
-        assertThat(hits.getFirst().getFirst()).isEqualTo(target);
-        assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+        assertThat(hits.get(0).getFirst()).isEqualTo(target);
+        assertThat(hits.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
         assertThat(recordReads() - readsBefore).as("the record the transaction wrote is read through the database")
             .isGreaterThanOrEqualTo(1);
 
@@ -554,7 +554,7 @@ class BinaryQuantizedSearchTest {
     void readListenerStillSeesTheCandidates() {
       final Corpus corpus = createCorpus("Listened", "DOCUMENT", 1500, 17);
       final LSMVectorIndex index = index(corpus.type);
-      index.findNeighborsFromVector(corpus.vectors.getFirst(), 10, 50); // builds the graph
+      index.findNeighborsFromVector(corpus.vectors.get(0), 10, 50); // builds the graph
 
       final AtomicInteger reads = new AtomicInteger();
       final AfterRecordReadListener listener = record -> {
@@ -566,7 +566,7 @@ class BinaryQuantizedSearchTest {
       try {
         final float[] query = corpus.vectors.get(21);
         final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(query, 10, 50);
-        assertThat(hits.getFirst().getFirst()).isEqualTo(corpus.rids.get(21));
+        assertThat(hits.get(0).getFirst()).isEqualTo(corpus.rids.get(21));
         assertThat(reads.get()).as("the listener runs for the reranked candidates").isGreaterThanOrEqualTo(hits.size());
         for (final Pair<RID, Float> hit : hits)
           assertThat(hit.getSecond()).isCloseTo(exactDistance(query, corpus.vectorOf(hit.getFirst())), within(1e-6f));
@@ -603,7 +603,7 @@ class BinaryQuantizedSearchTest {
     void recordLargerThanItsPageIsReranked() {
       final Corpus corpus = createCorpus("Chunked", "DOCUMENT", 1500, 19);
       final LSMVectorIndex index = index(corpus.type);
-      index.findNeighborsFromVector(corpus.vectors.getFirst(), 10, 50); // builds the graph
+      index.findNeighborsFromVector(corpus.vectors.get(0), 10, 50); // builds the graph
 
       final float[] vector = randomVector(new Random(23));
       final RID[] big = new RID[1];
@@ -612,8 +612,8 @@ class BinaryQuantizedSearchTest {
 
       final long readsBefore = recordReads();
       final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(vector, 5, 50);
-      assertThat(hits.getFirst().getFirst()).isEqualTo(big[0]);
-      assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+      assertThat(hits.get(0).getFirst()).isEqualTo(big[0]);
+      assertThat(hits.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
       assertThat(recordReads() - readsBefore).as("the chunked record is read through the database").isGreaterThanOrEqualTo(1);
     }
 
@@ -642,14 +642,14 @@ class BinaryQuantizedSearchTest {
       reopenDatabase();
       ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEARCH_CACHE_SIZE, -1);
       final LSMVectorIndex index = index("Plain");
-      index.findNeighborsFromVector(vectors.getFirst(), 10, 50); // builds the graph
+      index.findNeighborsFromVector(vectors.get(0), 10, 50); // builds the graph
 
       final long readsBefore = recordReads();
       final long fetchesBefore = index.getStats().getOrDefault("vectorFetchFromDocuments", 0L);
       for (int q = 0; q < 10; q++) {
         final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(vectors.get(q * 97), 10, 50);
-        assertThat(hits.getFirst().getFirst()).isEqualTo(rids.get(q * 97));
-        assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+        assertThat(hits.get(0).getFirst()).isEqualTo(rids.get(q * 97));
+        assertThat(hits.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
       }
       assertThat(index.getStats().getOrDefault("vectorFetchFromDocuments", 0L) - fetchesBefore)
           .as("the walk fetched the vectors it scored from the documents").isPositive();
@@ -714,7 +714,7 @@ class BinaryQuantizedSearchTest {
 
     private void assertRerankIsExactAndInPlace(final Corpus corpus) {
       final LSMVectorIndex index = index(corpus.type);
-      index.findNeighborsFromVector(corpus.vectors.getFirst(), 10, 50); // builds the graph
+      index.findNeighborsFromVector(corpus.vectors.get(0), 10, 50); // builds the graph
 
       final long readsBefore = recordReads();
       for (int q = 0; q < 20; q++) {
@@ -723,8 +723,8 @@ class BinaryQuantizedSearchTest {
         final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(query, 10, 50);
 
         assertThat(hits).hasSize(10);
-        assertThat(hits.getFirst().getFirst()).isEqualTo(corpus.rids.get(row));
-        assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+        assertThat(hits.get(0).getFirst()).isEqualTo(corpus.rids.get(row));
+        assertThat(hits.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
         float previous = -Float.MAX_VALUE;
         for (final Pair<RID, Float> hit : hits) {
           // The distance of the stored vector, computed here with nothing of the index's read path

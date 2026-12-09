@@ -97,9 +97,9 @@ class RecoveryDictionaryPagesNotFlushedTest {
           rs.forEachRemaining(rows::add);
         }
         assertThat(rows).as("the committed row the WAL holds").hasSize(1);
-        assertThat(rows.getFirst().<String>getProperty("name")).isEqualTo("Crash");
-        assertThat(rows.getFirst().<String>getProperty("surname")).isEqualTo("Test");
-        assertThat(rows.getFirst().<Integer>getProperty("id")).isZero();
+        assertThat(rows.get(0).<String>getProperty("name")).isEqualTo("Crash");
+        assertThat(rows.get(0).<String>getProperty("surname")).isEqualTo("Test");
+        assertThat(rows.get(0).<Integer>getProperty("id")).isZero();
       } finally {
         reopened.close();
       }
@@ -139,7 +139,7 @@ class RecoveryDictionaryPagesNotFlushedTest {
           while (rs.hasNext()) {
             final Result row = rs.next();
             ids.add(row.<Number>getProperty("id").longValue());
-            assertThat(row.<String>getProperty("name")).isEqualTo("row-" + ids.getLast());
+            assertThat(row.<String>getProperty("name")).isEqualTo("row-" + ids.get(ids.size() - 1));
           }
         }
         assertThat(ids).as("the committed rows the WAL holds").containsExactly(1L, 2L, 3L);

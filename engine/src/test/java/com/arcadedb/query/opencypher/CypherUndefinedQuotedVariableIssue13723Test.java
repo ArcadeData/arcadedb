@@ -253,14 +253,14 @@ class CypherUndefinedQuotedVariableIssue13723Test extends TestHelper {
   void aQuotedYieldAliasNamesTheColumnWithoutItsBackticks() {
     final List<Result> aliased = rows("CALL db.labels() YIELD label AS `l m` RETURN `l m` ORDER BY `l m`");
     assertThat(aliased).isNotEmpty();
-    assertThat(aliased.getFirst().getPropertyNames()).containsExactly("l m");
+    assertThat(aliased.get(0).getPropertyNames()).containsExactly("l m");
     assertThat(aliased).extracting(r -> r.<String>getProperty("l m")).contains("T");
 
     final List<Result> standalone = rows("CALL db.labels() YIELD label AS `l m`");
-    assertThat(standalone.getFirst().getPropertyNames()).containsExactly("l m");
+    assertThat(standalone.get(0).getPropertyNames()).containsExactly("l m");
 
     final List<Result> quotedField = rows("CALL db.labels() YIELD `label` RETURN label ORDER BY label");
-    assertThat(quotedField.getFirst().getPropertyNames()).containsExactly("label");
+    assertThat(quotedField.get(0).getPropertyNames()).containsExactly("label");
     assertThat(quotedField).extracting(r -> r.<String>getProperty("label")).contains("T");
   }
 

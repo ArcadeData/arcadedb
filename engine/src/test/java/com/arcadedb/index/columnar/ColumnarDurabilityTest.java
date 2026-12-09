@@ -528,7 +528,7 @@ class ColumnarDurabilityTest extends TestHelper {
     database.command("sql", "CREATE DOCUMENT TYPE Item BUCKETS 1");
     database.command("sql", "CREATE PROPERTY Item.brand STRING");
     insertItems(0, 300);
-    final int bucketId = database.getSchema().getType("Item").getBuckets(false).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType("Item").getBuckets(false).get(0).getFileId();
     final Path dir = ColumnarStore.bucketDir(Path.of(database.getDatabasePath()), bucketId);
 
     holdRebuildPermits();
@@ -747,7 +747,7 @@ class ColumnarDurabilityTest extends TestHelper {
     insertItems(0, 300);
     FacetOracle.awaitCaughtUp(database);
     manager().flushNow();
-    final int bucketId = database.getSchema().getType("Item").getBuckets(false).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType("Item").getBuckets(false).get(0).getFileId();
     final String indexName = database.getSchema().getType("Item").getAllIndexes(false).stream()
         .filter(i -> i.getType() == Schema.INDEX_TYPE.COLUMNAR).findFirst().orElseThrow().getName();
 

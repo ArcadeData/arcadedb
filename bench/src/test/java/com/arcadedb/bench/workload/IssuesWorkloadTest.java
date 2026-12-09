@@ -119,9 +119,9 @@ class IssuesWorkloadTest {
     assertThat(e).isNotNull();
     assertThat(e.getMessage()).isEqualTo(failed.reason());
     assertThat(e.metrics()).extracting(Metric::name).containsExactly("factor", "slow_ms", "reference_ms", "rep_s");
-    assertThat(e.metrics().getFirst().unit()).isEqualTo("factor");
-    assertThat(e.metrics().getFirst().better()).isEqualTo(Metric.Better.LOWER);
-    assertThat(e.metrics().getFirst().median()).isEqualTo(30.0);
+    assertThat(e.metrics().get(0).unit()).isEqualTo("factor");
+    assertThat(e.metrics().get(0).better()).isEqualTo(Metric.Better.LOWER);
+    assertThat(e.metrics().get(0).median()).isEqualTo(30.0);
     assertThat(e.metrics().get(1).unit()).isEqualTo("ms");
 
     final IssueJudge.Verdict failedExponent = IssueJudge.exponent(new double[] { 1, 2, 4 }, new double[] { 10, 40, 160 }, 1.3);
@@ -131,19 +131,19 @@ class IssuesWorkloadTest {
         .containsExactly("exponent", "size_1_ms", "size_2_ms", "size_3_ms", "rep_s");
     assertThat(ex.metrics().get(1).median()).isEqualTo(10.0);
     assertThat(ex.metrics().get(3).median()).isEqualTo(160.0);
-    assertThat(ex.metrics().getFirst().unit()).isEqualTo("exponent");
-    assertThat(ex.metrics().getFirst().better()).isEqualTo(Metric.Better.LOWER);
-    assertThat(ex.metrics().getFirst().median()).isCloseTo(2.0, offset(0.01));
+    assertThat(ex.metrics().get(0).unit()).isEqualTo("exponent");
+    assertThat(ex.metrics().get(0).better()).isEqualTo(Metric.Better.LOWER);
+    assertThat(ex.metrics().get(0).median()).isCloseTo(2.0, offset(0.01));
   }
 
   @Test
   void aPassingVerdictReturnsItsMetrics() throws Exception {
     final Measurement m = RatioScenario.publish(IssueJudge.ratio(6.0, 4.0, 3.0), 6.0, 4.0, 5.5);
     assertThat(m.perRep()).extracting(Metric::name).containsExactly("factor", "slow_ms", "reference_ms", "rep_s");
-    assertThat(m.perRep().getFirst().median()).isEqualTo(1.5);
+    assertThat(m.perRep().get(0).median()).isEqualTo(1.5);
     // not judged: a slow form under 5 ms passes whatever the ratio
     final Measurement fast = RatioScenario.publish(IssueJudge.ratio(1.0, 0.01, 3.0), 1.0, 0.01, 5.5);
-    assertThat(fast.perRep().getFirst().median()).isEqualTo(100.0);
+    assertThat(fast.perRep().get(0).median()).isEqualTo(100.0);
   }
 
   @Test
@@ -215,7 +215,7 @@ class IssuesWorkloadTest {
     assertThat(e).isNotNull();
     assertThat(e.getMessage()).startsWith("failed twice: ").contains("limit 3.0");
     assertThat(e.metrics()).extracting(Metric::name).containsExactly("factor", "slow_ms", "reference_ms", "rep_s");
-    assertThat(e.metrics().getFirst().median()).isCloseTo(30.0, offset(1e-6));
+    assertThat(e.metrics().get(0).median()).isCloseTo(30.0, offset(1e-6));
     assertThat(e.metrics().get(3).median()).isGreaterThanOrEqualTo(5.0);
   }
 
@@ -240,7 +240,7 @@ class IssuesWorkloadTest {
         () -> scenario.measure(null, new IssueSampler(clock::get), Scale.S));
     assertThat(e).isNotNull();
     assertThat(e.getMessage()).startsWith("failed twice: ");
-    assertThat(e.metrics().getFirst().median()).isCloseTo(2.0, offset(1e-6));
+    assertThat(e.metrics().get(0).median()).isCloseTo(2.0, offset(1e-6));
   }
 
   @Test

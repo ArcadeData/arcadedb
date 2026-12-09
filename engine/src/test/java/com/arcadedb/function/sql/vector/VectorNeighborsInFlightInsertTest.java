@@ -102,9 +102,9 @@ class VectorNeighborsInFlightInsertTest {
       // Once published the record is the nearest neighbour of its own vector, with its properties, and handed on unread again
       final List<Result> after = rows(db, vector);
       assertThat(after).hasSize(BASE + 1);
-      assertThat(after.getFirst().<String>getProperty("eid")).isEqualTo("in-flight");
+      assertThat(after.get(0).<String>getProperty("eid")).isEqualTo("in-flight");
       assertThat(after).allSatisfy(r -> assertThat(r.<String>getProperty("eid")).isNotNull());
-      final ScoredRecordRow first = neighbours(db, vector).getFirst();
+      final ScoredRecordRow first = neighbours(db, vector).get(0);
       assertThat(first.getRecord().getIdentity()).isEqualTo(inserted[0]);
       assertThat(isUnread(first)).isTrue();
     });
@@ -127,20 +127,20 @@ class VectorNeighborsInFlightInsertTest {
 
         final List<Result> during = rows(db, vector);
         assertThat(during).hasSize(BASE + 1).allSatisfy(r -> assertThat(r.<String>getProperty("eid")).isNotNull());
-        assertThat(during.getFirst().<RID>getProperty("r")).isEqualTo(updated);
-        assertThat(during.getFirst().<String>getProperty("eid")).isEqualTo("before");
+        assertThat(during.get(0).<RID>getProperty("r")).isEqualTo(updated);
+        assertThat(during.get(0).<String>getProperty("eid")).isEqualTo("before");
 
         final List<ScoredRecordRow> rows = neighbours(db, vector);
         assertThat(rows).hasSize(BASE + 1);
-        assertThat(rows.getFirst().getRecord().getIdentity()).isEqualTo(updated);
-        assertThat(isUnread(rows.getFirst())).as("the row of the commit in flight is read").isFalse();
+        assertThat(rows.get(0).getRecord().getIdentity()).isEqualTo(updated);
+        assertThat(isUnread(rows.get(0))).as("the row of the commit in flight is read").isFalse();
         assertThat(rows.subList(1, rows.size())).allSatisfy(row -> assertThat(isUnread(row)).isTrue());
       });
       assertThat(index.isPutByCommitInFlight(updated)).isFalse();
 
       final List<Result> after = rows(db, vector);
-      assertThat(after.getFirst().<RID>getProperty("r")).isEqualTo(updated);
-      assertThat(after.getFirst().<String>getProperty("eid")).isEqualTo("after");
+      assertThat(after.get(0).<RID>getProperty("r")).isEqualTo(updated);
+      assertThat(after.get(0).<String>getProperty("eid")).isEqualTo("after");
     });
   }
 
@@ -153,7 +153,7 @@ class VectorNeighborsInFlightInsertTest {
   void aBulkCommitInFlightHasEveryRowRead() throws Exception {
     withIndex((db, index) -> {
       final float[] vector = vector();
-      final RID committed = neighbours(db, vector).getFirst().getRecord().getIdentity();
+      final RID committed = neighbours(db, vector).get(0).getRecord().getIdentity();
       final RID[] first = new RID[1];
       duringCommitInFlight(db, () -> {
         first[0] = db.newVertex("Chunk").set("external_id", "bulk-0").set("embedding", vector).save().getIdentity();
@@ -171,7 +171,7 @@ class VectorNeighborsInFlightInsertTest {
       assertThat(index.isPutByCommitInFlight(committed)).isFalse();
 
       final List<Result> after = rows(db, vector);
-      assertThat(after.getFirst().<String>getProperty("eid")).isEqualTo("bulk-0");
+      assertThat(after.get(0).<String>getProperty("eid")).isEqualTo("bulk-0");
       assertThat(neighbours(db, vector)).allSatisfy(row -> assertThat(isUnread(row)).isTrue());
     });
   }

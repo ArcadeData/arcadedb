@@ -102,7 +102,7 @@ class CypherQuantifiedRelationshipInlineWhereIssue14345Test extends TestHelper {
   private long count(final String query) {
     final List<Object> values = column(query);
     assertThat(values).as(query).hasSize(1);
-    return ((Number) values.getFirst()).longValue();
+    return ((Number) values.get(0)).longValue();
   }
 
   private List<Object> column(final String query) {

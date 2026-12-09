@@ -62,42 +62,36 @@ public class BooleanWrapperExpression implements Expression {
    * an aggregate under IN, IS NULL, STARTS WITH, =~ or a label check is seen by both (issue #11597).
    */
   public static void forEachOperand(final BooleanExpression expr, final Consumer<Expression> action) {
-    switch (expr) {
-    case null -> {
-    }
-    case ComparisonExpression comparison -> {
+    if (expr == null)
+      return;
+    if (expr instanceof ComparisonExpression comparison) {
       accept(comparison.getLeft(), action);
       accept(comparison.getRight(), action);
-    }
-    case LogicalExpression logical -> {
+    } else if (expr instanceof LogicalExpression logical) {
       forEachOperand(logical.getLeft(), action);
       forEachOperand(logical.getRight(), action);
-    }
-    case InExpression in -> {
+    } else if (expr instanceof InExpression in) {
       accept(in.getExpression(), action);
       for (final Expression element : in.getList())
         accept(element, action);
-    }
-    case IsNullExpression isNull -> accept(isNull.getExpression(), action);
-    case StringMatchExpression match -> {
+    } else if (expr instanceof IsNullExpression isNull)
+      accept(isNull.getExpression(), action);
+    else if (expr instanceof StringMatchExpression match) {
       accept(match.getExpression(), action);
       accept(match.getPattern(), action);
-    }
-    case RegexExpression regex -> {
+    } else if (expr instanceof RegexExpression regex) {
       accept(regex.getExpression(), action);
       accept(regex.getPattern(), action);
-    }
-    case LabelCheckExpression label -> {
+    } else if (expr instanceof LabelCheckExpression label) {
       accept(label.getVariableExpression(), action);
       for (final Expression dynamicLabel : label.getDynamicLabels())
         accept(dynamicLabel, action);
-    }
-    case BooleanCoercionExpression coercion -> accept(coercion.getExpression(), action);
-    case IsTypedExpression typed -> accept(typed.getValueExpression(), action);
-    case IsNormalizedExpression normalized -> accept(normalized.getValueExpression(), action);
-    default -> {
-    }
-    }
+    } else if (expr instanceof BooleanCoercionExpression coercion)
+      accept(coercion.getExpression(), action);
+    else if (expr instanceof IsTypedExpression typed)
+      accept(typed.getValueExpression(), action);
+    else if (expr instanceof IsNormalizedExpression normalized)
+      accept(normalized.getValueExpression(), action);
   }
 
   private static void accept(final Expression operand, final Consumer<Expression> action) {

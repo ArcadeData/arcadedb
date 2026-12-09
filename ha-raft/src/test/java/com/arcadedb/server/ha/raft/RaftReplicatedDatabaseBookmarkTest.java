@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.network.HttpClientLifecycle;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -66,7 +67,7 @@ class RaftReplicatedDatabaseBookmarkTest {
   @AfterEach
   void tearDown() {
     database.clearReadConsistencyContext();
-    httpClient.close();
+    HttpClientLifecycle.close(httpClient);
     if (proxied.isOpen())
       proxied.drop();
   }

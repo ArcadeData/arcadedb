@@ -259,8 +259,8 @@ class ColumnarCountBenchmark extends TestHelper {
         for (int i = 0; i < batch; i++) {
           final int index = random.nextInt(rids.size());
           final RID rid = rids.get(index);
-          rids.set(index, rids.getLast());
-          rids.removeLast();
+          rids.set(index, rids.get(rids.size() - 1));
+          rids.remove(rids.size() - 1);
           database.deleteRecord(database.lookupByRID(rid, false));
         }
       });
@@ -273,7 +273,7 @@ class ColumnarCountBenchmark extends TestHelper {
   }
 
   private ColumnarProjection projection() {
-    return manager().projection(database.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId());
+    return manager().projection(database.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId());
   }
 
   private ColumnarIndexManager manager() {

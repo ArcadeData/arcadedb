@@ -2378,12 +2378,13 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // NOT WRAPPED: A FAILED SCHEMA READ KEEPS ITS OWN TYPE (A SchemaException, A MAPPED REMOTE FAILURE), AS EVERY OTHER CALL
     // OF THIS DRIVER DOES (ISSUE #11393)
     final Object type = getSchema().getType(typeName);
-    return switch (type) {
-      case VertexType v -> "v";
-      case EdgeType e -> "e";
-      case DocumentType d -> "d";
-      default -> null;
-    };
+    if (type instanceof VertexType)
+      return "v";
+    if (type instanceof EdgeType)
+      return "e";
+    if (type instanceof DocumentType)
+      return "d";
+    return null;
   }
 
   private Map<String, GrpcValue> convertParamsToGrpcValue(final Map<String, Object> params) {
@@ -2463,17 +2464,16 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   // --- Debug helpers (client) ---
   private static String summarize(final Object o) {
     try {
-      if (o == null) {
+      if (o == null)
         return "null";
-      } else if (o instanceof CharSequence s) {
+      if (o instanceof CharSequence s)
         return "String(" + s.length() + ")";
-      } else if (o instanceof byte[] b) {
+      if (o instanceof byte[] b)
         return "bytes[" + b.length + "]";
-      } else if (o instanceof Collection<?> c) {
+      if (o instanceof Collection<?> c)
         return o.getClass().getSimpleName() + "[size=" + c.size() + "]";
-      } else if (o instanceof Map<?, ?> m) {
+      if (o instanceof Map<?, ?> m)
         return o.getClass().getSimpleName() + "[size=" + m.size() + "]";
-      }
       return o.getClass().getSimpleName();
     } catch (Exception e) {
       return o.getClass().getSimpleName();
@@ -2517,7 +2517,7 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
   // one place to handle JDK 17/21 differences
   private static String tidName(Thread t) {
     try {
-      // Java 19+: getId()
+      // Java 19+: threadId()
       long tid = (long) Thread.class.getMethod("threadId").invoke(t);
       return tid + ":" + t.getName();
     } catch (ReflectiveOperationException ignore) {

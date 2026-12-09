@@ -93,7 +93,7 @@ class CypherMatchDuringConcurrentDetachDeleteTest extends TestHelper {
       thread.join();
 
     if (!failures.isEmpty())
-      throw new AssertionError(failures.size() + " non-retryable failure(s), first: " + failures.getFirst(), failures.getFirst());
+      throw new AssertionError(failures.size() + " non-retryable failure(s), first: " + failures.get(0), failures.get(0));
     assertThat(reads.get()).as("the readers must have run").isGreaterThan(0);
   }
 

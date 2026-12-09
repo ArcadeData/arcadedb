@@ -122,8 +122,8 @@ class GremlinServerWorkQueueTest extends AbstractGremlinServerIT {
       assertThatThrownBy(() -> heldResult.get(30, TimeUnit.SECONDS)).hasStackTraceContaining("terminated");
       for (final CompletableFuture<List<Result>> request : extra)
         if (!request.isCompletedExceptionally())
-          assertThat(request.get(30, TimeUnit.SECONDS).getFirst().getLong()).isEqualTo(VERTICES);
-      assertThat(client.submit(COUNT).all().get(30, TimeUnit.SECONDS).getFirst().getLong()).isEqualTo(VERTICES);
+          assertThat(request.get(30, TimeUnit.SECONDS).get(0).getLong()).isEqualTo(VERTICES);
+      assertThat(client.submit(COUNT).all().get(30, TimeUnit.SECONDS).get(0).getLong()).isEqualTo(VERTICES);
     } finally {
       if (held != null) {
         held.terminate("root");

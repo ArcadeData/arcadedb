@@ -214,7 +214,7 @@ class MCPRefusalTextByServerModeTest extends BaseGraphServerTest {
   }
 
   private int closedBucketId() {
-    return getServerDatabase(0, getDatabaseName()).getSchema().getType(CLOSED_TYPE).getBucketIds(false).getFirst();
+    return getServerDatabase(0, getDatabaseName()).getSchema().getType(CLOSED_TYPE).getBucketIds(false).get(0);
   }
 
   private JSONObject queryArguments(final String query) {

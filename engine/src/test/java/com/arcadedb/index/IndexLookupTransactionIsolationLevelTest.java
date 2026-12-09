@@ -88,7 +88,7 @@ class IndexLookupTransactionIsolationLevelTest extends TestHelper {
       final List<IndexCursorEntry> entries = ConsistentKeyLookup.lookup((DatabaseInternal) database, index(),
           List.<Object[]>of(new Object[] { NEW_KEY }));
       assertThat(entries).hasSize(1);
-      assertThat(entries.getFirst().record.asDocument().getInteger("k")).isEqualTo(NEW_KEY);
+      assertThat(entries.get(0).record.asDocument().getInteger("k")).isEqualTo(NEW_KEY);
     } finally {
       database.rollback();
     }

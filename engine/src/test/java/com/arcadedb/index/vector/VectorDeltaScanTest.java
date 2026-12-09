@@ -474,7 +474,7 @@ class VectorDeltaScanTest {
       assertThat(before).isNotEmpty();
 
       // Put the nearest row into the delta buffer as well, without removing its graph node.
-      final RID duplicated = before.getFirst().getFirst();
+      final RID duplicated = before.get(0).getFirst();
       assertThat(index.requeueIntoDeltaBufferForTest(duplicated))
           .as("the row must still carry a live graph node").isNotEqualTo(-1);
 
@@ -648,7 +648,7 @@ class VectorDeltaScanTest {
             assertThat(hits)
                 .as("a search for the exact vector of record %d must find it", probe)
                 .isNotEmpty();
-            assertThat(idOf(db, hits.getFirst().getFirst()))
+            assertThat(idOf(db, hits.get(0).getFirst()))
                 .as("record %d is the nearest neighbour of its own vector, payload on the heap or not", probe)
                 .isEqualTo(probe);
           }
@@ -1161,7 +1161,7 @@ class VectorDeltaScanTest {
           hits.addAll(index.findNeighborsFromVector(query, 1));
       });
       assertThat(hits).as("precondition: the search found something").isNotEmpty();
-      Pair<RID, Float> best = hits.getFirst();
+      Pair<RID, Float> best = hits.get(0);
       for (final Pair<RID, Float> hit : hits)
         if (hit.getSecond() < best.getSecond())
           best = hit;

@@ -65,7 +65,7 @@ class RampWorkloadTest {
   void registryListsSoakBeforeHa() {
     final List<String> names = WorkloadRegistry.all().stream().map(Workload::name).toList();
     assertThat(names).contains("soak");
-    assertThat(names.getLast()).isEqualTo("ha");
+    assertThat(names.get(names.size() - 1)).isEqualTo("ha");
     assertThat(names.indexOf("soak")).isEqualTo(names.size() - 2);
   }
 

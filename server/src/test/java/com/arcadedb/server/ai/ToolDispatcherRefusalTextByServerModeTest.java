@@ -118,7 +118,7 @@ class ToolDispatcherRefusalTextByServerModeTest extends BaseGraphServerTest {
   }
 
   private int closedBucketId() {
-    return getServerDatabase(0, getDatabaseName()).getSchema().getType(CLOSED_TYPE).getBucketIds(false).getFirst();
+    return getServerDatabase(0, getDatabaseName()).getSchema().getType(CLOSED_TYPE).getBucketIds(false).get(0);
   }
 
   private <T> T withMode(final String mode, final Callable<T> work) throws Exception {

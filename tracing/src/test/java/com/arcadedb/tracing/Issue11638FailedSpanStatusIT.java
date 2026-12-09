@@ -105,7 +105,7 @@ class Issue11638FailedSpanStatusIT extends BaseGraphServerTest {
         .isEqualTo(StatusCode.ERROR);
     final List<EventData> events = exceptionEvents(spans[0]);
     assertThat(events).isNotEmpty();
-    assertThat(events.getFirst().getAttributes().get(AttributeKey.stringKey("exception.type"))).contains("Parsing");
+    assertThat(events.get(0).getAttributes().get(AttributeKey.stringKey("exception.type"))).contains("Parsing");
     assertThat(spans[1].getStatus().getStatusCode()).as("the HTTP span of a 4xx answer, the client's mistake")
         .isNotEqualTo(StatusCode.ERROR);
     assertThat(exceptionEvents(spans[1])).isEmpty();

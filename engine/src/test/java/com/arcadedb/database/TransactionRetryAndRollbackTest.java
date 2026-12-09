@@ -355,7 +355,7 @@ public class TransactionRetryAndRollbackTest {
 
     @Test
     void executeLockingFilesUsesTheTransactionRequester() throws Exception {
-      final int fileId = database.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId();
+      final int fileId = database.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId();
 
       final TransactionManager transactionManager = ((DatabaseInternal) database).getTransactionManager();
       final Object session = new Object();
@@ -1439,7 +1439,7 @@ public class TransactionRetryAndRollbackTest {
       });
 
       final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(
-          database.getSchema().getType("Diag").getBuckets(false).getFirst().getFileId());
+          database.getSchema().getType("Diag").getBuckets(false).get(0).getFileId());
 
       database.begin();
       try {

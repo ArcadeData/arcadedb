@@ -397,7 +397,7 @@ class SchemaDetailQueryTest extends TestHelper {
       assertThat(rows.stream().map(r -> r.<String>getProperty("name")).toList())
           .containsExactly("auditOnUpdate", "bumpOnCreate");
 
-      final Result audit = rows.getFirst();
+      final Result audit = rows.get(0);
       assertThat(audit.<String>getProperty("typeName")).isEqualTo(TRIGGER_CATALOG_TYPE);
       assertThat(audit.<String>getProperty("timing")).isEqualTo("AFTER");
       assertThat(audit.<String>getProperty("event")).isEqualTo("UPDATE");

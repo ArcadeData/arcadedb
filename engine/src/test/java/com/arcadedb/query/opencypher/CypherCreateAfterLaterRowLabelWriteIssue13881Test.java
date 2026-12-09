@@ -109,7 +109,7 @@ class CypherCreateAfterLaterRowLabelWriteIssue13881Test extends TestHelper {
           counts.add(((Number) rs.next().getProperty("c")).longValue());
       }
     });
-    return counts.isEmpty() ? 0 : counts.getFirst();
+    return counts.isEmpty() ? 0 : counts.get(0);
   }
 
   private List<String> labelsOf(final String query) {

@@ -175,7 +175,7 @@ class RecordSerializationTest {
 
       final List<?> values = sink[0].asDocument().getList("values");
       assertThat(values).hasSize(1);
-      assertReadsBack(kind, values.getFirst());
+      assertReadsBack(kind, values.get(0));
     }
 
     @ParameterizedTest
@@ -205,9 +205,9 @@ class RecordSerializationTest {
           final List<?> sub = rs.next().getProperty("sub");
           assertThat(sub).hasSize(expectedEntries);
           if (kind == Kind.ROW)
-            assertThat(((Map<?, ?>) sub.getFirst()).get("c")).isEqualTo(1L);
+            assertThat(((Map<?, ?>) sub.get(0)).get("c")).isEqualTo(1L);
           else if (kind == Kind.RECORD)
-            assertThat(((Identifiable) sub.getFirst()).getIdentity()).isEqualTo(savedRid);
+            assertThat(((Identifiable) sub.get(0)).getIdentity()).isEqualTo(savedRid);
           else
             assertThat(sub).allSatisfy(e -> assertThat(e).isInstanceOf(Document.class));
           ++rows;
@@ -392,7 +392,7 @@ class RecordSerializationTest {
           database.newDocument("Doc").set("id", i).set("embedding", unitVector(random, DIM)).save();
       });
 
-      final LocalBucket bucket = (LocalBucket) type.getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) type.getBuckets(false).get(0);
       assertThat(bucket.getPageSize()).isEqualTo(65536);
       assertThat(bucket.getTotalPages()).as("%d rows at 9 per page", rows).isLessThanOrEqualTo(rows / 9 + 1);
     }
@@ -1807,13 +1807,13 @@ class RecordSerializationTest {
       assertThat(json.getJSONObject("byName").getJSONObject("morning").getString("@type")).isEqualTo("Slot");
 
       final List<?> slots = reloaded.getList("slots");
-      assertThat(((Document) slots.getFirst()).get("at")).isEqualTo(LocalTime.of(10, 15, 30));
+      assertThat(((Document) slots.get(0)).get("at")).isEqualTo(LocalTime.of(10, 15, 30));
       final Map<String, ?> byName = reloaded.getMap("byName");
       assertThat(((Document) byName.get("morning")).get("at")).isEqualTo(LocalTime.of(11, 0));
 
       final Result r = first("SELECT slots, byName, title FROM Planner");
       assertThat(r.<Object>getProperty("title")).isEqualTo("10:15:30");
-      assertThat(((Document) r.<List<?>>getProperty("slots").getFirst()).get("at")).isEqualTo(LocalTime.of(10, 15, 30));
+      assertThat(((Document) r.<List<?>>getProperty("slots").get(0)).get("at")).isEqualTo(LocalTime.of(10, 15, 30));
       assertThat(((Document) r.<Map<String, ?>>getProperty("byName").get("morning")).get("at")).isEqualTo(LocalTime.of(11, 0));
     }
 

@@ -117,8 +117,8 @@ class ReplicatedApplyVectorVisibilityTest {
         final int bucketFileId = follower.getSchema().getBucketById(inserted.getBucketId()).getFileId();
         final List<WALFile.WALPage> pages = new ArrayList<>(List.of(entry.pages));
         pages.sort((a, b) -> Boolean.compare(a.fileId == bucketFileId, b.fileId == bucketFileId));
-        assertThat(pages.getLast().fileId).isEqualTo(bucketFileId);
-        assertThat(pages.getFirst().fileId).as("the entry writes the vector index as well").isNotEqualTo(bucketFileId);
+        assertThat(pages.get(pages.size() - 1).fileId).isEqualTo(bucketFileId);
+        assertThat(pages.get(0).fileId).as("the entry writes the vector index as well").isNotEqualTo(bucketFileId);
         entry.pages = pages.toArray(new WALFile.WALPage[0]);
 
         // A search after every page of the entry the follower applies
@@ -139,8 +139,8 @@ class ReplicatedApplyVectorVisibilityTest {
         // Applied whole, the follower answers the record, with its properties
         final List<Result> after = rows(follower, vector);
         assertThat(after).hasSize(BASE + 1);
-        assertThat(after.getFirst().<RID>getProperty("r")).isEqualTo(inserted);
-        assertThat(after.getFirst().<String>getProperty("eid")).isEqualTo("replicated");
+        assertThat(after.get(0).<RID>getProperty("r")).isEqualTo(inserted);
+        assertThat(after.get(0).<String>getProperty("eid")).isEqualTo("replicated");
       } finally {
         leader.drop();
         follower.drop();

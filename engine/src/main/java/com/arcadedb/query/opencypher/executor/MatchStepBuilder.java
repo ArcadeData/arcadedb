@@ -1080,10 +1080,10 @@ final class MatchStepBuilder {
     if (node.getPropertiesParameterName() != null || node.hasDynamicLabels() || !node.hasLabels() || node.getLabels().size() != 1)
       return false;
     final Schema schema = database.getSchema();
-    if (!schema.existsType(node.getLabels().getFirst()))
+    if (!schema.existsType(node.getLabels().get(0)))
       return false;
     final Set<String> inline = node.hasProperties() ? node.getProperties().keySet() : Set.of();
-    for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
+    for (final TypeIndex index : schema.getType(node.getLabels().get(0)).getAllIndexes(true)) {
       final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
       if (keys == null)
         continue;
@@ -1112,9 +1112,9 @@ final class MatchStepBuilder {
         || node.getLabels().size() != 1)
       return null;
     final Schema schema = database.getSchema();
-    if (!schema.existsType(node.getLabels().getFirst()))
+    if (!schema.existsType(node.getLabels().get(0)))
       return null;
-    for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
+    for (final TypeIndex index : schema.getType(node.getLabels().get(0)).getAllIndexes(true)) {
       final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
       if (keys != null && node.getProperties().keySet().containsAll(keys))
         return index;
@@ -1133,7 +1133,7 @@ final class MatchStepBuilder {
   UniqueKeyAnchor uniqueKeyAnchorOf(final NodePattern node, final NodePattern written, final CommandContext context) {
     final TypeIndex index = uniqueKeyIndexOf(node);
     // a document or an edge type holding the key is no vertex: the label walk matches nothing there, as a node pattern must
-    if (index != null && !(database.getSchema().getType(node.getLabels().getFirst()) instanceof VertexType))
+    if (index != null && !(database.getSchema().getType(node.getLabels().get(0)) instanceof VertexType))
       return null;
     final List<String> keys = index != null ? index.getPropertyNamesIfExactKeyLookup() : null;
     if (keys == null)
@@ -1311,7 +1311,7 @@ final class MatchStepBuilder {
     if (last.hasDynamicLabels() || last.hasWhereExpression() || last.getPropertiesParameterName() != null || !last.hasLabels()
         || last.getLabels().size() != 1 || last.isLabelDisjunction())
       return false;
-    final String lastLabel = last.getLabels().getFirst();
+    final String lastLabel = last.getLabels().get(0);
     if (!(database.getSchema().getTypeOrNull(lastLabel) instanceof VertexType lastType))
       return false;
     if (!readsOnlyEarlierClauses(last.getProperties(), boundVariables))
@@ -1408,12 +1408,12 @@ final class MatchStepBuilder {
   private boolean isUniquelyKeyedByWhere(final NodePattern node, final String variable, final BooleanExpression where,
       final Set<String> boundVariables) {
     if (where == null || !node.hasLabels() || node.getLabels().size() != 1
-        || !database.getSchema().existsType(node.getLabels().getFirst()))
+        || !database.getSchema().existsType(node.getLabels().get(0)))
       return false;
     final Set<String> pinned = wherePinnedProperties(variable, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables));
     if (pinned.isEmpty())
       return false;
-    for (final TypeIndex index : database.getSchema().getType(node.getLabels().getFirst()).getAllIndexes(true)) {
+    for (final TypeIndex index : database.getSchema().getType(node.getLabels().get(0)).getAllIndexes(true)) {
       final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
       if (keys != null && pinned.containsAll(keys))
         return true;
@@ -1510,7 +1510,7 @@ final class MatchStepBuilder {
       final String indexedType = physicalPlan.getAnchor().getIndex().getTypeName();
       if (indexedTarget.hasProperties() || indexedTarget.hasDynamicLabels()
           || indexedTarget.getLabels().size() != 1 || indexedType == null
-          || !indexedType.equals(indexedTarget.getLabels().getFirst()))
+          || !indexedType.equals(indexedTarget.getLabels().get(0)))
         return false;
     }
 

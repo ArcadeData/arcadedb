@@ -1104,7 +1104,7 @@ public class SelectExecutionPlanner {
       if (!"max".equals(functionName) && !"min".equals(functionName))
         return null;
       // a plain property and nothing else: no modifier, no arithmetic, no record attribute
-      if (!(functionCall.getParams().getFirst().getMathExpression() instanceof BaseExpression argument)
+      if (!(functionCall.getParams().get(0).getMathExpression() instanceof BaseExpression argument)
           || !argument.isBaseIdentifier())
         return null;
       aggregates.add(new IndexAggregate(alias, argument.getIdentifier().getSuffix().identifier.getStringValue(),
@@ -6234,15 +6234,18 @@ public class SelectExecutionPlanner {
 
   /** The operator of {@code NOT (a op b)} written without the NOT, when it is one an index answers, else null. */
   private static BinaryCompareOperator complementOf(final BinaryCompareOperator operator) {
-    return switch (operator) {
-      case NeOperator ignored -> new EqualsCompareOperator();
-      case NeqOperator ignored -> new EqualsCompareOperator();
-      case LtOperator ignored -> new GeOperator();
-      case GeOperator ignored -> new LtOperator();
-      case GtOperator ignored -> new LeOperator();
-      case LeOperator ignored -> new GtOperator();
-      default -> null;
-    };
+    Objects.requireNonNull(operator);
+    if (operator instanceof NeOperator || operator instanceof NeqOperator)
+      return new EqualsCompareOperator();
+    if (operator instanceof LtOperator)
+      return new GeOperator();
+    if (operator instanceof GeOperator)
+      return new LtOperator();
+    if (operator instanceof GtOperator)
+      return new LeOperator();
+    if (operator instanceof LeOperator)
+      return new GtOperator();
+    return null;
   }
 
   /**
@@ -6439,8 +6442,8 @@ public class SelectExecutionPlanner {
 
     // A keyset page (WHERE e = ? AND k > :after ORDER BY k LIMIT n) can cost less walking k's index in order (issue #11700)
     if (allowDeferredLetFilter && indexSearchDescriptors.size() == 1) {
-      final IndexSearchDescriptor orderedWalk = cheaperOrderedWalk(indexSearchDescriptors.getFirst(), indexes,
-          info.flattenedWhereClause.getFirst(), typez, info, context);
+      final IndexSearchDescriptor orderedWalk = cheaperOrderedWalk(indexSearchDescriptors.get(0), indexes,
+          info.flattenedWhereClause.get(0), typez, info, context);
       if (orderedWalk == WALK_WHOLE_ORDER_INDEX)
         // No condition on the sort key reaches its index: handleClassWithIndexForSortOnly() walks the whole index in order and
         // handleWhere() filters what it returns
@@ -6510,7 +6513,7 @@ public class SelectExecutionPlanner {
         if (!index.supportsOrderedIterations() || keysOrderOtherThanValues(index))
           continue;
         final List<String> properties = index.getPropertyNames();
-        if (!sortKey.equals(properties.getFirst()))
+        if (!sortKey.equals(properties.get(0)))
           continue;
         // A BY ITEM/KEY/VALUE property holds one entry per element and none for an empty collection: walked, the index repeats
         // records and misses others. The whole-index walk could pick it, so its presence keeps the current plan there too
@@ -6538,7 +6541,7 @@ public class SelectExecutionPlanner {
     // descending, those records come last (handleClassWithIndexForSortOnly): the scan runs only once the walk has run out, and the
     // walk that stops at the LIMIT never reaches it (issue #12283)
     if (walk == null && (!leadingIndexFound || expandedLeadingIndex
-        || !(nullsIndexed || cannotHoldNull(type, sortKey, info) || OrderByItem.DESC.equals(info.orderBy.getItems().getFirst().getType()))))
+        || !(nullsIndexed || cannotHoldNull(type, sortKey, info) || OrderByItem.DESC.equals(info.orderBy.getItems().get(0).getType()))))
       return null;
 
     // The choice reads the size of the data and the values bound to the statement: like rewriteDistinctAsGroupBy(), the plan is
@@ -6572,7 +6575,7 @@ public class SelectExecutionPlanner {
       return null;
     if (info.aggregateProjection != null || info.groupBy != null || info.distinct || info.expand || info.unwind != null)
       return null;
-    return resolveOrderByProperty(info.orderBy.getItems().getFirst(), info);
+    return resolveOrderByProperty(info.orderBy.getItems().get(0), info);
   }
 
   /** The rows the statement reads before its LIMIT stops it (SKIP included), or -1 when that is not known at planning time. */
@@ -6618,10 +6621,10 @@ public class SelectExecutionPlanner {
         return -1;
 
       // p IS NOT NULL reads the whole index (issue #12285)
-      if (blocks.size() == 1 && blocks.getFirst() instanceof IsNotNullCondition)
+      if (blocks.size() == 1 && blocks.get(0) instanceof IsNotNullCondition)
         return countAllEntries(index, cap);
 
-      if (blocks.size() == 1 && properties.size() == 1 && blocks.getFirst() instanceof InCondition in) {
+      if (blocks.size() == 1 && properties.size() == 1 && blocks.get(0) instanceof InCondition in) {
         if (in.getRightParam() == null && (in.getRightMathExpression() == null || !in.getRightMathExpression().isLiteral(true)))
           return -1;
         if (!(in.evaluateRight((Result) null, context) instanceof Collection<?> values))
@@ -6694,8 +6697,8 @@ public class SelectExecutionPlanner {
   /** Whether {@code search} reads a range of one property: a comparison or a BETWEEN, with the other bound when there is one. */
   private static boolean isRangeSearch(final IndexSearchDescriptor search) {
     final List<BooleanExpression> blocks = search.getSubBlocks();
-    return blocks.size() == 1 && (blocks.getFirst() instanceof BetweenCondition
-        || blocks.getFirst() instanceof BinaryCondition condition && condition.getOperator().isRangeOperator());
+    return blocks.size() == 1 && (blocks.get(0) instanceof BetweenCondition
+        || blocks.get(0) instanceof BinaryCondition condition && condition.getOperator().isRangeOperator());
   }
 
   /**
@@ -6709,7 +6712,7 @@ public class SelectExecutionPlanner {
       return -1;
 
     final List<BooleanExpression> conditions = new ArrayList<>(2);
-    conditions.add(search.getSubBlocks().getFirst());
+    conditions.add(search.getSubBlocks().get(0));
     if (search.additionalRangeCondition != null)
       conditions.add(search.additionalRangeCondition);
 
@@ -6726,33 +6729,27 @@ public class SelectExecutionPlanner {
         lowerInclusive = upperInclusive = true;
       } else if (condition instanceof BinaryCondition comparison) {
         final Object value = rangeBoundValue(comparison.getRight(), context);
-        switch (comparison.getOperator()) {
-          case GtOperator ignored -> {
-            if (lower != null)
-              return -1;
-            lower = value;
-          }
-          case GeOperator ignored -> {
-            if (lower != null)
-              return -1;
-            lower = value;
-            lowerInclusive = true;
-          }
-          case LtOperator ignored -> {
-            if (upper != null)
-              return -1;
-            upper = value;
-          }
-          case LeOperator ignored -> {
-            if (upper != null)
-              return -1;
-            upper = value;
-            upperInclusive = true;
-          }
-          default -> {
+        final BinaryCompareOperator operator = Objects.requireNonNull(comparison.getOperator());
+        if (operator instanceof GtOperator) {
+          if (lower != null)
             return -1;
-          }
-        }
+          lower = value;
+        } else if (operator instanceof GeOperator) {
+          if (lower != null)
+            return -1;
+          lower = value;
+          lowerInclusive = true;
+        } else if (operator instanceof LtOperator) {
+          if (upper != null)
+            return -1;
+          upper = value;
+        } else if (operator instanceof LeOperator) {
+          if (upper != null)
+            return -1;
+          upper = value;
+          upperInclusive = true;
+        } else
+          return -1;
       } else
         return -1;
       if (lower == NO_BOUND || upper == NO_BOUND)
@@ -6907,7 +6904,7 @@ public class SelectExecutionPlanner {
     // any of them holds, which the indexes of one cannot decide
     BooleanExpression residual = desc.getRemainingCondition();
     if (residual instanceof OrBlock or && or.getSubBlocks().size() == 1)
-      residual = or.getSubBlocks().getFirst();
+      residual = or.getSubBlocks().get(0);
     if (!(residual instanceof AndBlock remaining))
       return null;
 
@@ -7352,7 +7349,7 @@ public class SelectExecutionPlanner {
     final List<String> properties = index.getPropertyNames();
     if (properties.size() != 1 || hasExpandedProperty(properties))
       return null;
-    final String propertyName = properties.getFirst();
+    final String propertyName = properties.get(0);
 
     final Property property = type.getPolymorphicPropertyIfExists(propertyName);
     if (property == null)
@@ -7860,7 +7857,8 @@ public class SelectExecutionPlanner {
         }
         if (indexAware && !hasLossyDecimalLiteralBound(singleExp, clazz, baseFieldName, context)) {
           indexFieldFound = true;
-          indexKeyValue.getSubBlocks().add(singleExp.copy());
+          final BooleanExpression keyExp = singleExp.copy();
+          indexKeyValue.getSubBlocks().add(keyExp);
           blockIterator.remove();
           // A BY ITEM index over a LIST that can hold nested lists or maps keys them by their text, under the key of the string
           // that spells them: CONTAINS also looks up a one-item operand as that nested list, and is checked on what comes back
@@ -8109,8 +8107,10 @@ public class SelectExecutionPlanner {
       subject = condition.getLeft();
     else if (expression instanceof BetweenCondition condition)
       subject = condition.getFirst();
-    else
+    else {
+      Objects.requireNonNull(expression);
       subject = null;
+    }
     return BinaryCondition.isFieldWithLowerCaseMethod(subject, info.getField());
   }
 

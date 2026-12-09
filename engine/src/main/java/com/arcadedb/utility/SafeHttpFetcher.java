@@ -275,7 +275,7 @@ public class SafeHttpFetcher {
       final Consumer<T> discard) throws IOException {
     guard.check();
 
-    final Thread worker = Thread.ofVirtual().name("ArcadeDB-RemoteFetch").start(() -> {
+    final Thread worker = new Thread(() -> {
       T result = null;
       Throwable failure = null;
       try {
@@ -285,7 +285,9 @@ public class SafeHttpFetcher {
       }
       if (!(failure == null ? answer.complete(result) : answer.completeExceptionally(failure)))
         discard.accept(result);
-    });
+    }, "ArcadeDB-RemoteFetch");
+    worker.setDaemon(true);
+    worker.start();
 
     boolean received = false;
     // An interrupt of this thread does not stop a statement, as it does not stop a blocking read: the flag is given back

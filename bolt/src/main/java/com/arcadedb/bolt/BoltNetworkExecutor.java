@@ -725,7 +725,7 @@ public class BoltNetworkExecutor extends Thread {
   private Map<String, Object> buildHelloSuccessMetadata() {
     final Map<String, Object> metadata = new LinkedHashMap<>();
     metadata.put("server", "Neo4j/" + DbmsComponents.NEO4J_COMPATIBLE_VERSION + " compatible (ArcadeDB " + Constants.getRawVersion() + ")");
-    metadata.put("connection_id", "bolt-" + Thread.currentThread().threadId());
+    metadata.put("connection_id", "bolt-" + Thread.currentThread().getId());
     return metadata;
   }
 
@@ -2126,7 +2126,7 @@ public class BoltNetworkExecutor extends Thread {
     final String named = ShowCommandTail.namedDatabase(database, query, params);
     // The name is compared as spelled, the way the server looks a database up by name. The rows are the mutable list the listing built
     if (named != null)
-      stream.syntheticResults.removeIf(row -> !named.equals(row.getFirst()));
+      stream.syntheticResults.removeIf(row -> !named.equals(row.get(0)));
   }
 
   /**
@@ -2759,7 +2759,7 @@ public class BoltNetworkExecutor extends Thread {
       final boolean relationship = schema.existsType(typeName) && schema.getType(typeName) instanceof EdgeType;
 
       final RID holder = duplicate.getCurrentIndexedRID();
-      final Document holding = holder != null && holder.asDocument(true) instanceof Document document ? document : null;
+      final Document holding = holder != null ? holder.asDocument(true) : null;
       if (holding == null)
         return null;
 
@@ -2901,8 +2901,8 @@ public class BoltNetworkExecutor extends Thread {
 
     // A value a constraint the schema declares refuses - NOT NULL, a MIN, a REGEXP, a property type: what Neo4j answers for a
     // violated property existence or type constraint, where the category alone says ArgumentError (issue #11314)
-    if (category == ErrorCategory.VALIDATION && CauseChain.find(error, ValidationException.class) instanceof ValidationException refused
-        && refused.getKind() != null && refused.getKind().isDeclaredConstraint())
+    final ValidationException refused = category == ErrorCategory.VALIDATION ? CauseChain.find(error, ValidationException.class) : null;
+    if (refused != null && refused.getKind() != null && refused.getKind().isDeclaredConstraint())
       return BoltErrorCodes.CONSTRAINT_VIOLATION_ERROR;
 
     // A delete refused for what the database holds - a node that still has relationships (openCypher's DeleteConnectedNode): Neo4j's

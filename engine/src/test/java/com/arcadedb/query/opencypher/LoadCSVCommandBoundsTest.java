@@ -52,6 +52,7 @@ import java.util.zip.GZIPOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * LOAD CSV applies {@code arcadedb.command.timeout} and the termination of its statement while it fetches and reads its
@@ -85,6 +86,9 @@ class LoadCSVCommandBoundsTest {
   @Test
   @Timeout(120)
   void theCommandTimeoutAppliesWhileHeadersAreRead() throws Exception {
+    // JDK17: the guarded fetch runs on a platform thread here, and interrupting one does not close the socket it blocks on (a virtual
+    // thread's does, JEP 444), so a source that keeps sending headers or trailers is only disconnected when it stops sending
+    assumeTrue(Runtime.version().feature() >= 21, "needs interruptible socket I/O (virtual threads, Java 21+)");
     assertEndsAtTheCommandTimeout(OPEN_HEADERS, "a");
   }
 
@@ -103,6 +107,9 @@ class LoadCSVCommandBoundsTest {
   @Test
   @Timeout(120)
   void theCommandTimeoutAppliesWhileTrailersAreRead() throws Exception {
+    // JDK17: the guarded fetch runs on a platform thread here, and interrupting one does not close the socket it blocks on (a virtual
+    // thread's does, JEP 444), so a source that keeps sending headers or trailers is only disconnected when it stops sending
+    assumeTrue(Runtime.version().feature() >= 21, "needs interruptible socket I/O (virtual threads, Java 21+)");
     assertEndsAtTheCommandTimeout(OPEN_TRAILERS, "a");
   }
 
@@ -125,6 +132,9 @@ class LoadCSVCommandBoundsTest {
   @Test
   @Timeout(120)
   void terminationAppliesWhileHeadersAreRead() throws Exception {
+    // JDK17: the guarded fetch runs on a platform thread here, and interrupting one does not close the socket it blocks on (a virtual
+    // thread's does, JEP 444), so a source that keeps sending headers or trailers is only disconnected when it stops sending
+    assumeTrue(Runtime.version().feature() >= 21, "needs interruptible socket I/O (virtual threads, Java 21+)");
     assertEndsWhenTerminated(OPEN_HEADERS, "a");
   }
 

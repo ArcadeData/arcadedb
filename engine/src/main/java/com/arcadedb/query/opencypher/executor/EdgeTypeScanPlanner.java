@@ -115,7 +115,7 @@ public final class EdgeTypeScanPlanner {
   public static boolean onlyAggregatesAPropertyOf(final String relationshipVariable, final CypherStatement statement) {
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (relationshipVariable == null || clauses == null || clauses.isEmpty()
-        || clauses.getLast().getType() != ClauseEntry.ClauseType.RETURN)
+        || clauses.get(clauses.size() - 1).getType() != ClauseEntry.ClauseType.RETURN)
       return false;
     for (int i = 0; i < clauses.size() - 1; i++)
       if (clauses.get(i).getType() != ClauseEntry.ClauseType.MATCH)
@@ -126,7 +126,7 @@ public final class EdgeTypeScanPlanner {
       return false;
     for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
       if (item.isStar() || !(item.getExpression() instanceof FunctionCallExpression call) || !skipsANull(call.getFunctionName())
-          || call.getArguments().size() != 1 || !readsAProperty(call.getArguments().getFirst(), relationshipVariable))
+          || call.getArguments().size() != 1 || !readsAProperty(call.getArguments().get(0), relationshipVariable))
         return false;
     return true;
   }
@@ -161,22 +161,30 @@ public final class EdgeTypeScanPlanner {
   }
 
   private static boolean requiresAProperty(final Object expression, final String variable) {
-    return switch (expression) {
-      case ComparisonExpression c -> readsAProperty(c.getLeft(), variable) || readsAProperty(c.getRight(), variable);
-      case ComparisonExpressionWrapper w -> requiresAProperty(w.getComparison(), variable);
-      case BooleanWrapperExpression w -> requiresAProperty(w.getBooleanExpression(), variable);
-      case BooleanCoercionExpression c -> readsAProperty(c.getExpression(), variable) || requiresAProperty(c.getExpression(), variable);
-      case InExpression in -> readsAProperty(in.getExpression(), variable)
-          || in.getList() != null && in.getList().size() == 1 && readsAProperty(in.getList().getFirst(), variable);
-      case IsNullExpression n -> n.isNot() && readsAProperty(n.getExpression(), variable);
-      case StringMatchExpression s -> readsAProperty(s.getExpression(), variable) || readsAProperty(s.getPattern(), variable);
-      case RegexExpression r -> readsAProperty(r.getExpression(), variable) || readsAProperty(r.getPattern(), variable);
-      case LogicalExpression l when l.getOperator() == LogicalExpression.Operator.AND ->
-          requiresAProperty(l.getLeft(), variable) || requiresAProperty(l.getRight(), variable);
-      case LogicalExpression l when l.getOperator() == LogicalExpression.Operator.OR ->
-          requiresAProperty(l.getLeft(), variable) && requiresAProperty(l.getRight(), variable);
-      case null, default -> false;
-    };
+    if (expression instanceof ComparisonExpression c)
+      return readsAProperty(c.getLeft(), variable) || readsAProperty(c.getRight(), variable);
+    if (expression instanceof ComparisonExpressionWrapper w)
+      return requiresAProperty(w.getComparison(), variable);
+    if (expression instanceof BooleanWrapperExpression w)
+      return requiresAProperty(w.getBooleanExpression(), variable);
+    if (expression instanceof BooleanCoercionExpression c)
+      return readsAProperty(c.getExpression(), variable) || requiresAProperty(c.getExpression(), variable);
+    if (expression instanceof InExpression in)
+      return readsAProperty(in.getExpression(), variable)
+          || in.getList() != null && in.getList().size() == 1 && readsAProperty(in.getList().get(0), variable);
+    if (expression instanceof IsNullExpression n)
+      return n.isNot() && readsAProperty(n.getExpression(), variable);
+    if (expression instanceof StringMatchExpression s)
+      return readsAProperty(s.getExpression(), variable) || readsAProperty(s.getPattern(), variable);
+    if (expression instanceof RegexExpression r)
+      return readsAProperty(r.getExpression(), variable) || readsAProperty(r.getPattern(), variable);
+    if (expression instanceof LogicalExpression l) {
+      if (l.getOperator() == LogicalExpression.Operator.AND)
+        return requiresAProperty(l.getLeft(), variable) || requiresAProperty(l.getRight(), variable);
+      if (l.getOperator() == LogicalExpression.Operator.OR)
+        return requiresAProperty(l.getLeft(), variable) && requiresAProperty(l.getRight(), variable);
+    }
+    return false;
   }
 
   /**

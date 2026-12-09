@@ -104,7 +104,7 @@ class Issue14045MultiItemLetTest extends TestHelper {
     final SQLAntlrParser parser = new SQLAntlrParser(database);
     for (final String text : new String[] { "LET $a = 1, $b = 2", "LET $a = 1, $b = 2, $c = $a + $b", "LET $a = 1, $b = (SELECT n FROM T)",
         "LET $a = (SELECT n FROM T), $b = 2" }) {
-      final LetStatement let = (LetStatement) parser.parseScript(text).getFirst();
+      final LetStatement let = (LetStatement) parser.parseScript(text).get(0);
       assertThat(let.toString()).isEqualTo(text);
 
       final LetStatement copy = let.copy();
@@ -113,12 +113,12 @@ class Issue14045MultiItemLetTest extends TestHelper {
       assertThat(copy.toString()).isEqualTo(text);
 
       // what it prints parses back into the same statement
-      assertThat(parser.parseScript(let.toString()).getFirst()).isEqualTo(let);
+      assertThat(parser.parseScript(let.toString()).get(0)).isEqualTo(let);
     }
 
-    final Statement two = parser.parseScript("LET $a = 1, $b = 2").getFirst();
-    assertThat(two).isNotEqualTo(parser.parseScript("LET $a = 1").getFirst());
-    assertThat(two).isNotEqualTo(parser.parseScript("LET $a = 1, $b = 3").getFirst());
+    final Statement two = parser.parseScript("LET $a = 1, $b = 2").get(0);
+    assertThat(two).isNotEqualTo(parser.parseScript("LET $a = 1").get(0));
+    assertThat(two).isNotEqualTo(parser.parseScript("LET $a = 1, $b = 3").get(0));
     assertThat(((LetStatement) two).getVariableNames()).containsExactly("$a", "$b");
   }
 
@@ -137,7 +137,7 @@ class Issue14045MultiItemLetTest extends TestHelper {
     item.setExpression(parser.parseExpression("2"));
     followed.additionalItems.add(item);
     assertThat(followed.toString()).isEqualTo("LET $a = (SELECT n FROM T), $b = 2");
-    assertThat(((LetStatement) parser.parseScript(followed.toString()).getFirst()).getVariableNames()).containsExactly("$a", "$b");
+    assertThat(((LetStatement) parser.parseScript(followed.toString()).get(0)).getVariableNames()).containsExactly("$a", "$b");
   }
 
   private long countOfT() {

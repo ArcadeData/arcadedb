@@ -273,7 +273,7 @@ class VectorSearchReadPermissionTest {
 
   /** A RID of the first bucket of the type that holds no record. */
   private RID missingRecord(final String type) {
-    return new RID(database.getSchema().getType(type).getBucketIds(false).getFirst(), 1_000_000L);
+    return new RID(database.getSchema().getType(type).getBucketIds(false).get(0), 1_000_000L);
   }
 
   private List<Map<String, Object>> denseOptions(final String type) {

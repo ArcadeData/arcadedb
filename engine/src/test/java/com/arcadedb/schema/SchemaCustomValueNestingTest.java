@@ -224,7 +224,7 @@ class SchemaCustomValueNestingTest extends TestHelper {
       if (current instanceof Map<?, ?> map)
         current = map.get(key);
       else if (current instanceof List<?> list && !list.isEmpty())
-        current = list.getFirst();
+        current = list.get(0);
       else
         return depth;
       ++depth;

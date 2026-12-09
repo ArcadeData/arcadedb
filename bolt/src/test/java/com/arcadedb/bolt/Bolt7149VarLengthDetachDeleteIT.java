@@ -42,8 +42,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The wire is the point of this test: the engine-level exception that produced the report is a
  * {@code ConcurrentModificationException}, and only the Bolt classifier turns that into a transient status. The
  * defects behind it are pinned in the engine module -
- * {@link com.arcadedb.query.opencypher.CypherVarLengthDetachDeleteIssue7149Test} and
- * {@link com.arcadedb.database.Issue7149UpdateAfterDeleteInSameTxTest}.
+ * {@link com.arcadedb.query.opencypher.CypherDetachDeleteRegressionTest.VarLengthDetachDelete} and
+ * {@link com.arcadedb.database.TransactionRetryAndRollbackTest.UpdateAfterDeleteInSameTx}.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -102,7 +102,7 @@ public class Bolt7149VarLengthDetachDeleteIT extends BaseBoltServerTest {
             RETURN null AS alias0""").list();
 
         // 222, not the 256 the reporter measured: that count walked each self-loop twice, once from each of its
-        // node's lists, where an undirected pattern takes it once (issue #8537, see CypherVarLengthDetachDeleteIssue7149Test)
+        // node's lists, where an undirected pattern takes it once (issue #8537, see CypherDetachDeleteRegressionTest.VarLengthDetachDelete)
         assertThat(rows).as("the issue's control case returns the 2-hop paths").hasSize(222);
       }
     }

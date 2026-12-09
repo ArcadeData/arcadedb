@@ -118,7 +118,7 @@ class InConditionRightHandSideWalkTest extends TestHelper {
   private InCondition inCondition(final String condition, final CountingRightHandSide right) {
     final InCondition in = findInCondition(new SQLAntlrParser(database).parseCondition(condition).getBaseExpression());
     assertThat(in).as("the IN condition of %s", condition).isNotNull();
-    if (right.childExpressions.getFirst() == null)
+    if (right.childExpressions.get(0) == null)
       right.childExpressions.set(0, in.getRightMathExpression());
     in.setRightMathExpression(right);
     return in;

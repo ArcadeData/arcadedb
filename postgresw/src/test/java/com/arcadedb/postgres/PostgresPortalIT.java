@@ -1180,13 +1180,13 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendSync(out);
       final List<WireMessage> named = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(named)).as("ErrorResponse, then the Execute discarded").containsExactly('E', 'Z');
-      assertError(named.getFirst(), "26000", "prepared statement \"missing8211\" does not exist");
+      assertError(named.get(0), "26000", "prepared statement \"missing8211\" does not exist");
 
       sendBind(out, "", "");
       sendSync(out);
       final List<WireMessage> unnamed = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(unnamed)).containsExactly('E', 'Z');
-      assertError(unnamed.getFirst(), "26000", "unnamed prepared statement does not exist");
+      assertError(unnamed.get(0), "26000", "unnamed prepared statement does not exist");
     });
   }
 
@@ -1199,19 +1199,19 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendSync(out);
       final List<WireMessage> execute = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(execute)).as("never NoData: that is a Describe-only reply").containsExactly('E', 'Z');
-      assertError(execute.getFirst(), "34000", "portal \"missing8211\" does not exist");
+      assertError(execute.get(0), "34000", "portal \"missing8211\" does not exist");
 
       sendDescribe(out, 'P', "missing8211");
       sendSync(out);
       final List<WireMessage> describePortal = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(describePortal)).containsExactly('E', 'Z');
-      assertError(describePortal.getFirst(), "34000", "portal \"missing8211\" does not exist");
+      assertError(describePortal.get(0), "34000", "portal \"missing8211\" does not exist");
 
       sendDescribe(out, 'S', "missing8211");
       sendSync(out);
       final List<WireMessage> describeStatement = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(describeStatement)).containsExactly('E', 'Z');
-      assertError(describeStatement.getFirst(), "26000", "prepared statement \"missing8211\" does not exist");
+      assertError(describeStatement.get(0), "26000", "prepared statement \"missing8211\" does not exist");
 
       // The connection is healthy afterwards
       sendParse(out, "", "SELECT id FROM " + LIFECYCLE_TYPE);
@@ -1246,7 +1246,7 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendSync(out);
       final List<WireMessage> stale = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(stale)).as("A's portal must not answer again").containsExactly('E', 'Z');
-      assertError(stale.getFirst(), "34000", "portal \"\" does not exist");
+      assertError(stale.get(0), "34000", "portal \"\" does not exist");
     });
   }
 
@@ -1265,7 +1265,7 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendSync(out);
       final List<WireMessage> resumed = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(resumed)).containsExactly('E', 'Z');
-      assertError(resumed.getFirst(), "34000", "portal \"p1\" does not exist");
+      assertError(resumed.get(0), "34000", "portal \"p1\" does not exist");
 
       // The prepared statement is session-scoped and survives: a new Bind from it works.
       sendBind(out, "p1", "s1");
@@ -1307,7 +1307,7 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendSync(out);
       final List<WireMessage> afterCommit = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(afterCommit)).as("the portal ended with the block it was bound in").containsExactly('E', 'Z');
-      assertError(afterCommit.getFirst(), "34000", "portal \"p2\" does not exist");
+      assertError(afterCommit.get(0), "34000", "portal \"p2\" does not exist");
     });
   }
 
@@ -1746,14 +1746,14 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendSync(out);
       final List<WireMessage> tooFew = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(tooFew)).as("refused, and the Execute behind it discarded").containsExactly('E', 'Z');
-      assertError(tooFew.getFirst(), "08P01", "bind message supplies 0 parameters, but prepared statement \"s1\" requires 1");
+      assertError(tooFew.get(0), "08P01", "bind message supplies 0 parameters, but prepared statement \"s1\" requires 1");
 
       sendBind(out, "", "s1", "1", "2", "3");
       sendExecute(out, "");
       sendSync(out);
       final List<WireMessage> tooMany = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(tooMany)).containsExactly('E', 'Z');
-      assertError(tooMany.getFirst(), "08P01", "bind message supplies 3 parameters, but prepared statement \"s1\" requires 1");
+      assertError(tooMany.get(0), "08P01", "bind message supplies 3 parameters, but prepared statement \"s1\" requires 1");
 
       // The exact count still answers
       sendBind(out, "", "s1", "1");
@@ -1802,7 +1802,7 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendBind(out, "", "s2", "1");
       sendSync(out);
       final List<WireMessage> refused = readUntilReadyForQuery(in);
-      assertError(refused.getFirst(), "08P01", "bind message supplies 1 parameters, but prepared statement \"s2\" requires 2");
+      assertError(refused.get(0), "08P01", "bind message supplies 1 parameters, but prepared statement \"s2\" requires 2");
 
       sendBind(out, "", "s2", "1", "2");
       sendExecute(out, "");
@@ -1913,7 +1913,7 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
       sendSync(out);
       final List<WireMessage> refused = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(refused)).containsExactly('E', 'Z');
-      assertError(refused.getFirst(), "42P05", "prepared statement \"rp1\" already exists");
+      assertError(refused.get(0), "42P05", "prepared statement \"rp1\" already exists");
 
       sendBind(out, "", "rp1");
       sendExecute(out, "");

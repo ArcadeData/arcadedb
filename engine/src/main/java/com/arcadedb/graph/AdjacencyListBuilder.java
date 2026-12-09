@@ -203,7 +203,7 @@ final class AdjacencyListBuilder implements EdgeListScanner.EntryVisitor {
         rowOfTarget[mapping.getGlobalId(rid.getBucketId(), rid.getPosition())] = entry.getValue();
     }
 
-    final DatabaseInternal database = (DatabaseInternal) vertices.getFirst().getDatabase();
+    final DatabaseInternal database = (DatabaseInternal) vertices.get(0).getDatabase();
     return build(new AdjacencyListBuilder(database, mapping, rowOfTarget, new ListRows(vertices), null), database, dir, relTypes,
         entryCount);
   }

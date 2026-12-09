@@ -146,7 +146,7 @@ class ReplicatedApplyVectorRecordVisibilityTest {
     assertThat(during.get()).as("every row of the answer has its properties").allSatisfy(r -> assertThat(r.<String>getProperty("eid")).isNotNull());
     final List<Result> after = rows(query);
     assertThat(after).hasSize(BASE + BATCH);
-    assertThat(after.getFirst().<String>getProperty("eid")).isEqualTo("new-0");
+    assertThat(after.get(0).<String>getProperty("eid")).isEqualTo("new-0");
     assertThat(after).allSatisfy(r -> assertThat(r.<String>getProperty("eid")).isNotNull());
   }
 
@@ -237,7 +237,7 @@ class ReplicatedApplyVectorRecordVisibilityTest {
         }
       }
       assertThat(written).as("the commit of the leader wrote one transaction to its WAL").hasSize(1);
-      return written.getFirst();
+      return written.get(0);
     } finally {
       FileUtils.deleteRecursively(copies);
     }

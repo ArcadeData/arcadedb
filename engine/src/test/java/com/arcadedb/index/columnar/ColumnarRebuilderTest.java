@@ -131,7 +131,7 @@ class ColumnarRebuilderTest extends TestHelper {
     createAssetType();
     insertAssets(2_000, 0);
     database.transaction(() -> database.command("sql", "DELETE FROM Asset"));
-    assertThat(((LocalBucket) database.getSchema().getType("Asset").getBuckets(false).getFirst()).getCommittedPageCount()).isPositive();
+    assertThat(((LocalBucket) database.getSchema().getType("Asset").getBuckets(false).get(0)).getCommittedPageCount()).isPositive();
     for (final String property : PROPERTIES)
       database.command("sql", "CREATE INDEX ON Asset (" + property + ") COLUMNAR");
     awaitCaughtUp();
@@ -146,7 +146,7 @@ class ColumnarRebuilderTest extends TestHelper {
   @Test
   void aCreateWithEveryColumnPublishedDoesNotRunUnlessItAbsorbedAnotherReason() throws InterruptedException {
     createIndexedAssets(2_000);
-    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).getFirst()
+    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).get(0)
         .getFileId());
     assertThat(stats().rebuilds("Asset", ColumnarRebuilder.CREATE)).isEqualTo(1);
 
@@ -176,7 +176,7 @@ class ColumnarRebuilderTest extends TestHelper {
   @Test
   void anIndexCreatedWhileARebuildFinishesIsBuilt() throws Exception {
     createIndexedAssets(2_000);
-    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).getFirst()
+    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).get(0)
         .getFileId());
     final CountDownLatch finishing = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
@@ -204,7 +204,7 @@ class ColumnarRebuilderTest extends TestHelper {
   @Test
   void aColumnReconciledWhileARebuildFinishesIsBuilt() throws Exception {
     createIndexedAssets(2_000);
-    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).getFirst()
+    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).get(0)
         .getFileId());
     final int brandFileId = columnarIndex("brand").getFileId();
     final int colorFileId = 999_995;
@@ -235,7 +235,7 @@ class ColumnarRebuilderTest extends TestHelper {
   @Test
   void aCreateThatKeepsFailingIsNotRescheduledByItsOwnFinish() throws Exception {
     createIndexedAssets(2_000);
-    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).getFirst()
+    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).get(0)
         .getFileId());
     final long rebuildsBefore = stats().rebuildsTotal();
     // the clock of the retry backoff stands still: only the finish could schedule another run here
@@ -273,7 +273,7 @@ class ColumnarRebuilderTest extends TestHelper {
   void aFailedRebuildIsRetriedWithBackoffUntilTheFailureClears() throws Exception {
     // final review (Task 16 M1, Task 23): a failure that clears is built without an outside trigger, one attempt per backoff
     createIndexedAssets(2_000);
-    final int bucketId = database.getSchema().getType("Asset").getBuckets(false).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType("Asset").getBuckets(false).get(0).getFileId();
     final ColumnarProjection projection = manager().projection(bucketId);
     final long[] now = { 1_000_000L };
     manager().setClockForTesting(() -> now[0]);
@@ -316,7 +316,7 @@ class ColumnarRebuilderTest extends TestHelper {
     // the race behind the flaky test above: the first reconcile of the DDL ran after the create it scheduled had failed, saw the column
     // neither published nor rebuilding, and scheduled a second create at once, before the backoff the failure had just set
     createIndexedAssets(2_000);
-    final int bucketId = database.getSchema().getType("Asset").getBuckets(false).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType("Asset").getBuckets(false).get(0).getFileId();
     final ColumnarProjection projection = manager().projection(bucketId);
     final long[] now = { 1_000_000L };
     manager().setClockForTesting(() -> now[0]);
@@ -367,7 +367,7 @@ class ColumnarRebuilderTest extends TestHelper {
   void aFailedRebuildOfAnUncheckedProjectionWithoutCheckMarkerMovesTheObligationToTheRebuildMarker() throws Exception {
     // batch 2 N3: an unclean check whose CHECK marker cannot be written, and whose rebuild fails, must not keep the WAL for the session
     createIndexedAssets(500);
-    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).getFirst()
+    final ColumnarProjection projection = manager().projection(database.getSchema().getType("Asset").getBuckets(false).get(0)
         .getFileId());
     manager().setClockForTesting(() -> 1_000_000L);
     final Path bucketDir = projection.bucketDir();
@@ -516,7 +516,7 @@ class ColumnarRebuilderTest extends TestHelper {
     createIndexedAssets(3_000);
     manager().flushNow();
     final int bucketId = bucketIds()[0];
-    final ColumnarManifest.DictionaryEntry entry = manager().projection(bucketId).manifest().dictionaries().getFirst();
+    final ColumnarManifest.DictionaryEntry entry = manager().projection(bucketId).manifest().dictionaries().get(0);
     assertThat(entry.bytes()).isGreaterThan(8);
 
     database.close();
@@ -787,7 +787,7 @@ class ColumnarRebuilderTest extends TestHelper {
   }
 
   private ColumnarIndex subIndex(final String name) {
-    return (ColumnarIndex) ((TypeIndex) database.getSchema().getIndexByName(name)).getSubIndexes().getFirst();
+    return (ColumnarIndex) ((TypeIndex) database.getSchema().getIndexByName(name)).getSubIndexes().get(0);
   }
 
   /** The value the segments of the current state hold for the position, null when no live row holds it. */
@@ -838,7 +838,7 @@ class ColumnarRebuilderTest extends TestHelper {
 
     final ColumnarManifest manifest = manager().projection(bucketId).manifest();
     assertThat(manifest.dictionaries()).hasSize(1);
-    final ColumnarManifest.DictionaryEntry entry = manifest.dictionaries().getFirst();
+    final ColumnarManifest.DictionaryEntry entry = manifest.dictionaries().get(0);
     assertThat(entry.indexFileId()).isEqualTo(indexFileId);
     assertThat(entry.file()).isEqualTo(SegmentFormat.dictionaryFileName(indexFileId, entry.generation()));
     assertThat(entry.entries()).isEqualTo(13);

@@ -331,7 +331,7 @@ public class RemoteVertex {
      * already read moves nothing but the twins, which are the same edge by definition.
      */
     private void advanceCursor(final Vertex.DIRECTION pageDirection, final List<Edge> edges) {
-      final Edge lastRead = edges.getLast();
+      final Edge lastRead = edges.get(edges.size() - 1);
       final RID last = lastRead.getIdentity();
       if (last.getPosition() >= 0) {
         lastEdge = last;

@@ -60,7 +60,7 @@ public class OrderBy extends SimpleNode {
    */
   public Object extractKeys(final Result row, final CommandContext context) {
     if (items.size() == 1)
-      return items.getFirst().extractKey(row, context);
+      return items.get(0).extractKey(row, context);
     final Object[] keys = new Object[items.size()];
     for (int i = 0; i < keys.length; i++)
       keys[i] = items.get(i).extractKey(row, context);

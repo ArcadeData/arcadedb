@@ -96,8 +96,8 @@ class PlanCacheAggregateTest extends TestHelper {
           assertThat(result.<Object>getProperty("a")).as("avg g=%d", g).isNull();
         } else {
           assertThat(result.<Number>getProperty("s").longValue()).as("sum g=%d", g).isEqualTo(own.stream().mapToLong(Integer::longValue).sum());
-          assertThat(result.<Number>getProperty("lo").intValue()).as("min g=%d", g).isEqualTo(own.getFirst());
-          assertThat(result.<Number>getProperty("hi").intValue()).as("max g=%d", g).isEqualTo(own.getLast());
+          assertThat(result.<Number>getProperty("lo").intValue()).as("min g=%d", g).isEqualTo(own.get(0));
+          assertThat(result.<Number>getProperty("hi").intValue()).as("max g=%d", g).isEqualTo(own.get(own.size() - 1));
           assertThat(result.<Number>getProperty("a").doubleValue()).as("avg g=%d", g)
               .isEqualTo(own.stream().mapToLong(Integer::longValue).sum() / (double) own.size());
         }

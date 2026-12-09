@@ -101,17 +101,23 @@ public class RunMessage extends BoltMessage {
 
   /** The PackStream type name of a decoded value, as Neo4j names it in an "Expected STRING but got ..." refusal. */
   private static String typeNameOf(final Object value) {
-    return switch (value) {
-      case null -> "NONE";
-      case String ignored -> "STRING";
-      case Boolean ignored -> "BOOLEAN";
-      case Long ignored -> "INTEGER";
-      case Double ignored -> "FLOAT";
-      case byte[] ignored -> "BYTES";
-      case List<?> ignored -> "LIST";
-      case Map<?, ?> ignored -> "MAP";
-      default -> "STRUCTURE";
-    };
+    if (value == null)
+      return "NONE";
+    if (value instanceof String)
+      return "STRING";
+    if (value instanceof Boolean)
+      return "BOOLEAN";
+    if (value instanceof Long)
+      return "INTEGER";
+    if (value instanceof Double)
+      return "FLOAT";
+    if (value instanceof byte[])
+      return "BYTES";
+    if (value instanceof List<?>)
+      return "LIST";
+    if (value instanceof Map<?, ?>)
+      return "MAP";
+    return "STRUCTURE";
   }
 
   @Override

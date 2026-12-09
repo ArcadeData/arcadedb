@@ -65,7 +65,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
@@ -384,27 +383,23 @@ public class PromQLEvaluator {
     if (depth > MAX_RECURSION_DEPTH)
       throw new IllegalArgumentException("PromQL expression exceeds maximum nesting depth of " + MAX_RECURSION_DEPTH);
     final int next = depth + 1;
-    PromQLResult result;
-    if (Objects.requireNonNull(expr) instanceof NumberLiteral nl) {
-      result = new ScalarResult(nl.value(), evalTimeMs);
-    } else if (expr instanceof StringLiteral) {
-      result = new ScalarResult(Double.NaN, evalTimeMs);
-    } else if (expr instanceof VectorSelector vs) {
-      result = evaluateVectorSelector(vs, evalTimeMs);
-    } else if (expr instanceof MatrixSelector ms) {
-      result = evaluateMatrixSelector(ms, evalTimeMs);
-    } else if (expr instanceof AggregationExpr agg) {
-      result = evaluateAggregation(agg, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
-    } else if (expr instanceof FunctionCallExpr fn) {
-      result = evaluateFunction(fn, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
-    } else if (expr instanceof BinaryExpr bin) {
-      result = evaluateBinary(bin, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
-    } else if (expr instanceof UnaryExpr un) {
-      result = evaluateUnary(un, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
-    } else {
-      throw new IllegalArgumentException();
-    }
-    return result;
+    if (expr instanceof NumberLiteral nl)
+      return new ScalarResult(nl.value(), evalTimeMs);
+    if (expr instanceof StringLiteral)
+      return new ScalarResult(Double.NaN, evalTimeMs);
+    if (expr instanceof VectorSelector vs)
+      return evaluateVectorSelector(vs, evalTimeMs);
+    if (expr instanceof MatrixSelector ms)
+      return evaluateMatrixSelector(ms, evalTimeMs);
+    if (expr instanceof AggregationExpr agg)
+      return evaluateAggregation(agg, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
+    if (expr instanceof FunctionCallExpr fn)
+      return evaluateFunction(fn, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
+    if (expr instanceof BinaryExpr bin)
+      return evaluateBinary(bin, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
+    if (expr instanceof UnaryExpr un)
+      return evaluateUnary(un, evalTimeMs, queryStartMs, queryEndMs, stepMs, next);
+    throw new IllegalStateException("Unsupported PromQL expression: " + expr);
   }
 
   private PromQLResult evaluateVectorSelector(final VectorSelector vs, final long evalTimeMs) {
@@ -683,7 +678,7 @@ public class PromQLEvaluator {
       checkArgumentCount(name, fn.args().size(), 1, 1);
       final long heldBefore = stepElements;
       final long heldBytesBefore = stepHeap == null ? 0L : stepHeap.getChargedBytes();
-      final PromQLResult argResult = evaluate(fn.args().getFirst(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
+      final PromQLResult argResult = evaluate(fn.args().get(0), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
       if (!(argResult instanceof RangeVector rv))
         throw new IllegalArgumentException("expected type range vector in call to function \"" + name + "\", got "
             + valueTypeName(fn.args().get(0), argResult));
@@ -775,7 +770,7 @@ public class PromQLEvaluator {
   private static String valueTypeName(final PromQLExpr expr, final PromQLResult result) {
     if (expr instanceof StringLiteral)
       return "string";
-    if (Objects.requireNonNull(result) instanceof ScalarResult)
+    if (result instanceof ScalarResult)
       return "scalar";
     if (result instanceof InstantVector)
       return "instant vector";
@@ -784,7 +779,7 @@ public class PromQLEvaluator {
     // only evaluateRange() builds one, from the results of evaluate(), so no argument evaluates to it
     if (result instanceof MatrixResult)
       return "matrix";
-    throw new IllegalStateException("Unexpected PromQL result type: " + result.getClass().getName());
+    throw new IllegalStateException("Unsupported PromQL result: " + result);
   }
 
   /**

@@ -204,20 +204,24 @@ public final class PostgresProtocolClient implements ProtocolClient {
       final Object value = params.get(name);
       checkBindable(name, value);
       final int index = i + 1;
-      switch (value) {
-        case null -> st.setNull(index, Types.NULL);
-        case String s -> st.setString(index, s);
-        case Boolean b -> st.setBoolean(index, b);
-        case Double d -> st.setDouble(index, d);
-        case Float f -> st.setDouble(index, f);
-        case Number n -> st.setLong(index, n.longValue());
-        default -> {
-          // a Collection or an array, checked above: json, which the server reads back into lists, maps and numbers
-          final PGobject json = new PGobject();
-          json.setType("json");
-          json.setValue(new JSONArray((Collection<?>) Parity.normalise(value)).toString());
-          st.setObject(index, json);
-        }
+      if (value == null)
+        st.setNull(index, Types.NULL);
+      else if (value instanceof String s)
+        st.setString(index, s);
+      else if (value instanceof Boolean b)
+        st.setBoolean(index, b);
+      else if (value instanceof Double d)
+        st.setDouble(index, d);
+      else if (value instanceof Float f)
+        st.setDouble(index, f);
+      else if (value instanceof Number n)
+        st.setLong(index, n.longValue());
+      else {
+        // a Collection or an array, checked above: json, which the server reads back into lists, maps and numbers
+        final PGobject json = new PGobject();
+        json.setType("json");
+        json.setValue(new JSONArray((Collection<?>) Parity.normalise(value)).toString());
+        st.setObject(index, json);
       }
     }
   }
@@ -257,7 +261,7 @@ public final class PostgresProtocolClient implements ProtocolClient {
         return new JSONArray(text).toList();
       if (text.startsWith("{"))
         return new JSONObject(text).toMap();
-      return new JSONArray("[" + text + "]").toList().getFirst();
+      return new JSONArray("[" + text + "]").toList().get(0);
     }
     return value;
   }

@@ -104,10 +104,10 @@ class SelectTargetPlanningTest extends TestHelper {
     database.transaction(() -> {
       final List<RID> seeds = createChain();
 
-      final ResultSet result = database.query("sql", "SELECT FROM :seeds", Map.of("seeds", List.of(seeds.getFirst())));
+      final ResultSet result = database.query("sql", "SELECT FROM :seeds", Map.of("seeds", List.of(seeds.get(0))));
 
       final Set<RID> returned = collectRids(result);
-      assertThat(returned).containsExactly(seeds.getFirst());
+      assertThat(returned).containsExactly(seeds.get(0));
     });
   }
 
@@ -147,7 +147,7 @@ class SelectTargetPlanningTest extends TestHelper {
       final List<RID> seeds = createChain();
 
       assertThatThrownBy(() -> database.query("sql", "SELECT FROM :seeds",
-          Map.of("seeds", List.of(seeds.getFirst().toString(), VERTEX))).stream().count())
+          Map.of("seeds", List.of(seeds.get(0).toString(), VERTEX))).stream().count())
           .isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot use collection as target");
     });
   }
@@ -160,7 +160,7 @@ class SelectTargetPlanningTest extends TestHelper {
   void aBoundCollectionWithAMalformedRidStringIsRefused() {
     database.transaction(() -> {
       final List<RID> seeds = createChain();
-      final Map<String, Object> params = Map.of("seeds", List.of(seeds.getFirst().toString(), "#1:2-3"));
+      final Map<String, Object> params = Map.of("seeds", List.of(seeds.get(0).toString(), "#1:2-3"));
 
       assertThatThrownBy(() -> database.query("sql", "SELECT FROM :seeds", params).stream().count())
           .isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot use collection as target");
@@ -672,7 +672,7 @@ class SelectTargetPlanningTest extends TestHelper {
    * by name. When a concurrent {@code DROP INDEX} took the index away in between, both reads of the name raised the
    * {@code SchemaException} "Index with name ... was not found", which the re-planning of the statement
    * ({@code Statement.openResultSetPlanningAgainOnStaleIndex}) does not catch, so a read-only SELECT failed instead of being
-   * planned again (seen once in ~600k statements of {@code Issue9331Issue9332IndexDdlDuringReadsTest}).
+   * planned again (seen once in ~600k statements of {@code SelectStaleIndexTest.IndexDdlDuringReads}).
    */
   /** Regression test for issue #9331. */
   @Test

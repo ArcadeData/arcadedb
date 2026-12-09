@@ -156,7 +156,7 @@ public final class SnapshotInstaller {
    * The directories the snapshot install keeps in a database directory: the staging, the retained backup and the
    * orphans. With {@link #SNAPSHOT_MACHINERY_FILES} this is every entry the swap leaves in place (issue #9446), so a new
    * {@code SNAPSHOT_*_DIR} must be listed here: an entry missing from both sets is treated as database data, backed up
-   * by the swap and cleared by a rollback. {@code Issue9446SnapshotPrefixedBucketTest} fails when one is not.
+   * by the swap and cleared by a rollback. {@code SnapshotSwapCrashRecoveryTest} fails when one is not.
    */
   private static final Set<String> SNAPSHOT_MACHINERY_DIRS = Set.of(SNAPSHOT_NEW_DIR, SNAPSHOT_BACKUP_DIR, SNAPSHOT_ORPHANS_DIR);
 
@@ -902,7 +902,7 @@ public final class SnapshotInstaller {
     if (mismatches == 0)
       return null;
     if (mismatches == 1)
-      return described.getFirst();
+      return described.get(0);
     return mismatches + " of " + expected.size() + " files do not match: " + String.join(", ", described)
         + (mismatches > described.size() ? ", and " + (mismatches - described.size()) + " more" : "");
   }
@@ -3353,7 +3353,7 @@ public final class SnapshotInstaller {
         return total;
       if (pass > MAX_DRAIN_PASSES)
         throw new IOException("Cannot drain " + dir + ": " + entries.size() + " entries still listed after " + MAX_DRAIN_PASSES
-            + " passes (first: '" + entries.getFirst().getFileName() + "')");
+            + " passes (first: '" + entries.get(0).getFileName() + "')");
 
       int acted = 0;
       for (final Path entry : entries) {
@@ -3371,7 +3371,7 @@ public final class SnapshotInstaller {
         idlePasses = 0;
       else if (++idlePasses >= MAX_IDLE_DRAIN_PASSES)
         throw new IOException("Cannot drain " + dir + ": " + entries.size() + " listed entries no longer exist after "
-            + idlePasses + " fresh listings (first: '" + entries.getFirst().getFileName() + "')");
+            + idlePasses + " fresh listings (first: '" + entries.get(0).getFileName() + "')");
       if (pass > 1 || entries.size() != acted)
         LogManager.instance().log(SnapshotInstaller.class, Level.INFO,
             "Pass %d over %s acted on %d of %d listed entries; listing it again until none is left", null, pass, dir, acted,
@@ -3395,7 +3395,7 @@ public final class SnapshotInstaller {
     } catch (final DirectoryNotEmptyException e) {
       final List<Path> left = listEntries(dir, entry -> true);
       throw new IOException("Refusing to delete " + dir + ": it still holds " + left.size() + " entries after it was drained "
-          + "(first: " + (left.isEmpty() ? "none listed" : "'" + left.getFirst().getFileName() + "'")
+          + "(first: " + (left.isEmpty() ? "none listed" : "'" + left.get(0).getFileName() + "'")
           + "); keeping it and the swap state for the next recovery", e);
     }
   }

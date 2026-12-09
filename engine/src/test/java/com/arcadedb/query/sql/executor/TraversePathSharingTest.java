@@ -88,7 +88,7 @@ class TraversePathSharingTest extends TestHelper {
     createChain("Hop", length);
 
     for (final String strategy : STRATEGIES) {
-      final String sql = "SELECT $path AS p, $stack AS s, $depth AS d FROM (TRAVERSE out('HopNext') FROM " + chain.getFirst()
+      final String sql = "SELECT $path AS p, $stack AS s, $depth AS d FROM (TRAVERSE out('HopNext') FROM " + chain.get(0)
           + " STRATEGY " + strategy + ")";
       int rows = 0;
       try (final ResultSet rs = database.query("sql", sql)) {
@@ -116,7 +116,7 @@ class TraversePathSharingTest extends TestHelper {
     createChain("Kept", 30);
 
     final List<Result> kept = new ArrayList<>();
-    try (final ResultSet rs = database.query("sql", "TRAVERSE out('KeptNext') FROM " + chain.getFirst())) {
+    try (final ResultSet rs = database.query("sql", "TRAVERSE out('KeptNext') FROM " + chain.get(0))) {
       while (rs.hasNext())
         kept.add(rs.next());
     }
@@ -124,8 +124,8 @@ class TraversePathSharingTest extends TestHelper {
     for (int depth = 0; depth < kept.size(); depth++) {
       final List<?> path = (List<?>) kept.get(depth).getMetadata("$path");
       assertThat(path).hasSize(depth + 1);
-      assertThat(path.getFirst()).isEqualTo(chain.getFirst());
-      assertThat(path.getLast()).isEqualTo(chain.get(depth));
+      assertThat(path.get(0)).isEqualTo(chain.get(0));
+      assertThat(path.get(path.size() - 1)).isEqualTo(chain.get(depth));
       assertThat(kept.get(depth).<Number>getProperty("$depth")).isEqualTo(depth);
     }
   }
@@ -138,7 +138,7 @@ class TraversePathSharingTest extends TestHelper {
   }
 
   private static long allocated(final ThreadMXBean threads, final Runnable work) {
-    final long id = Thread.currentThread().threadId();
+    final long id = Thread.currentThread().getId();
     final long before = threads.getThreadAllocatedBytes(id);
     work.run();
     return threads.getThreadAllocatedBytes(id) - before;

@@ -700,7 +700,7 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
         sendSync(out);
         final List<WireMessage> replay = readUntilReadyForQuery(in);
         assertThat(messageTypesOf(replay)).containsExactly('E', 'Z');
-        assertThat(errorFields(replay.getFirst()).get('C')).as("portal does not exist").isEqualTo("34000");
+        assertThat(errorFields(replay.get(0)).get('C')).as("portal does not exist").isEqualTo("34000");
         assertThat(readyForQueryStatusOf(replay)).as("the refusal aborts the second block").isEqualTo('E');
 
         sendSimpleQuery(out, "ROLLBACK");
@@ -924,7 +924,7 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
         for (final String statement : new String[] { "bg", "sel" }) {
           final List<WireMessage> refused = bindExecuteSync(out, in, statement);
           assertThat(messageTypesOf(refused)).as(statement + " is refused").containsExactly('E', 'Z');
-          assertThat(errorFields(refused.getFirst()).get('C')).isEqualTo("25P02");
+          assertThat(errorFields(refused.get(0)).get('C')).isEqualTo("25P02");
           assertThat(readyForQueryStatusOf(refused)).as(statement + " leaves the block aborted").isEqualTo('E');
 
           sendDescribe(out, 'S', statement);
@@ -1203,7 +1203,7 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
         sendSync(out);
         final List<WireMessage> replay = readUntilReadyForQuery(in);
         assertThat(messageTypesOf(replay)).containsExactly('E', 'Z');
-        assertThat(errorFields(replay.getFirst()).get('C')).as("portal does not exist").isEqualTo("34000");
+        assertThat(errorFields(replay.get(0)).get('C')).as("portal does not exist").isEqualTo("34000");
         assertThat(readyForQueryStatusOf(replay)).isEqualTo('E');
 
         final List<WireMessage> commit = runAndRead(out, in, "c2", "COMMIT");

@@ -110,7 +110,7 @@ final class PatternStartSeek {
       if (where != null)
         pinned = and(pinned, pins(where, variable, bound));
     }
-    return pinned.isEmpty() ? null : new PatternStartSeek(labels.getFirst(), pinned);
+    return pinned.isEmpty() ? null : new PatternStartSeek(labels.get(0), pinned);
   }
 
   /**
@@ -237,7 +237,7 @@ final class PatternStartSeek {
   private static TypeIndex singlePropertyIndex(final List<TypeIndex> indexes, final String propertyName) {
     for (final TypeIndex index : indexes) {
       final List<String> indexProperties = index.getPropertyNamesIfExactKeyLookup();
-      if (indexProperties != null && indexProperties.size() == 1 && indexProperties.getFirst().equals(propertyName))
+      if (indexProperties != null && indexProperties.size() == 1 && indexProperties.get(0).equals(propertyName))
         return index;
     }
     return null;

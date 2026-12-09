@@ -226,14 +226,14 @@ public class FacetAdvancedHttpIT extends BaseGraphServerTest {
     final List<Object> ordered = new ArrayList<>();
     final JSONArray values = post("SELECT publishDate AS v FROM " + TYPE + " ORDER BY v", null, false).getJSONArray("result");
     for (int i = 0; i < values.length(); i++)
-      if (ordered.isEmpty() || !ordered.getLast().equals(values.getJSONObject(i).get("v")))
+      if (ordered.isEmpty() || !ordered.get(ordered.size() - 1).equals(values.getJSONObject(i).get("v")))
         ordered.add(values.getJSONObject(i).get("v"));
     assertThat(ordered.size()).isGreaterThan(6);
 
     final JSONObject stats = facets.getJSONObject("p");
     assertThat(stats.get("min")).isInstanceOf(String.class);
-    assertThat(stats.get("min")).isEqualTo(ordered.getFirst());
-    assertThat(stats.get("max")).isEqualTo(ordered.getLast());
+    assertThat(stats.get("min")).isEqualTo(ordered.get(0));
+    assertThat(stats.get("max")).isEqualTo(ordered.get(ordered.size() - 1));
     assertThat(stats.isNull("sum")).isTrue();
     assertThat(stats.isNull("avg")).isTrue();
     // with type hints the client is told the values are DATETIME, as a row's column is

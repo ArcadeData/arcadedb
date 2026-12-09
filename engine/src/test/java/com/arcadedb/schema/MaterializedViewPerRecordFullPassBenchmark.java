@@ -120,7 +120,7 @@ class MaterializedViewPerRecordFullPassBenchmark extends TestHelper {
 
   private void measure(final String label, final Runnable pass) {
     final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-    final long threadId = Thread.currentThread().threadId();
+    final long threadId = Thread.currentThread().getId();
     final PageManager pages = ((DatabaseInternal) database).getPageManager();
 
     final PageManager.PPageManagerStats before = pages.getStats();

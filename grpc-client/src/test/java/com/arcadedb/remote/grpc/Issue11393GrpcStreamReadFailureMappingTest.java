@@ -105,7 +105,7 @@ class Issue11393GrpcStreamReadFailureMappingTest extends BaseGrpcClientServerTes
 
   @Test
   void aDeadlineOnALaterBatchOfABucketIsATimeoutException() throws Exception {
-    final String bucket = getServerDatabase(0, getDatabaseName()).getSchema().getType(TYPE).getBuckets(false).getFirst()
+    final String bucket = getServerDatabase(0, getDatabaseName()).getSchema().getType(TYPE).getBuckets(false).get(0)
         .getName();
     grpc.setTimeout(2_000);
     final Iterator<Record> iterator = grpc.iterateBucket(bucket);

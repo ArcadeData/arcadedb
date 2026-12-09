@@ -84,7 +84,7 @@ public class NumberFormat extends AbstractNumberFunction {
     else if (!ISO_LANGUAGES.contains(code))
       return null;
     else
-      format = localized(Locale.of(code), pattern);
+      format = localized(new Locale(code), pattern);
     // Exact types are handed to DecimalFormat as they are instead of being rounded to the nearest double. Anything else
     // (Float, Double and any other Number subclass, which DecimalFormat.format(Object) would refuse) goes through double.
     if (number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte)

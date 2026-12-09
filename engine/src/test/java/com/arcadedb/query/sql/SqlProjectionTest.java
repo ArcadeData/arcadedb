@@ -19,22 +19,29 @@
 package com.arcadedb.query.sql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.CountingImmutableDocument;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.DeleteStatement;
+import com.arcadedb.query.sql.parser.GeneratedAlias;
 import com.arcadedb.query.sql.parser.OrderByItem;
+import com.arcadedb.query.sql.parser.Projection;
+import com.arcadedb.query.sql.parser.ProjectionItem;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.schema.MaterializedViewQueryClassifier;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -42,7 +49,11 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -384,8 +395,8 @@ class SqlProjectionTest {
       database.transaction(() -> {
         final List<Result> rows = rows(database.command("sql", "INSERT INTO Ret SET a = 1, b = 'x' RETURNING *"));
         assertThat(rows).hasSize(1);
-        assertThat(rows.getFirst().<Integer>getProperty("a")).isEqualTo(1);
-        assertThat(rows.getFirst().<String>getProperty("b")).isEqualTo("x");
+        assertThat(rows.get(0).<Integer>getProperty("a")).isEqualTo(1);
+        assertThat(rows.get(0).<String>getProperty("b")).isEqualTo("x");
       });
     }
 
@@ -404,7 +415,7 @@ class SqlProjectionTest {
         database.command("sql", "INSERT INTO Ret (a, b) VALUES (1, 'x'), (2, 'y')").close();
         final List<Result> rows = rows(database.command("sql", "UPDATE Ret SET b = 'z' WHERE a = 1 RETURNING a, b"));
         assertThat(rows).hasSize(1);
-        assertThat(rows.getFirst().<String>getProperty("b")).isEqualTo("z");
+        assertThat(rows.get(0).<String>getProperty("b")).isEqualTo("z");
       });
     }
 
@@ -415,8 +426,8 @@ class SqlProjectionTest {
       database.transaction(() -> {
         final List<Result> rows = rows(database.command("sql", "DELETE FROM Ret WHERE a = 2 RETURNING a, b"));
         assertThat(rows).hasSize(1);
-        assertThat(rows.getFirst().<Integer>getProperty("a")).isEqualTo(2);
-        assertThat(rows.getFirst().<String>getProperty("b")).isEqualTo("y");
+        assertThat(rows.get(0).<Integer>getProperty("a")).isEqualTo(2);
+        assertThat(rows.get(0).<String>getProperty("b")).isEqualTo("y");
       });
 
       assertThat(database.countType("Ret", false)).isEqualTo(1);
@@ -433,7 +444,7 @@ class SqlProjectionTest {
       database.transaction(() -> {
         final List<Result> rows = rows(database.command("sql", "DELETE FROM Ret WHERE a = 9 RETURNING a, blob"));
         assertThat(rows).hasSize(1);
-        assertThat(rows.getFirst().<String>getProperty("blob")).isEqualTo("payload");
+        assertThat(rows.get(0).<String>getProperty("blob")).isEqualTo("payload");
       });
       assertThat(database.countType("Ret", false)).isZero();
     }
@@ -449,8 +460,8 @@ class SqlProjectionTest {
         database.transaction(() -> {
           final List<Result> rows = rows(database.command("sql", sql));
           assertThat(rows).as(sql).hasSize(1);
-          assertThat(rows.getFirst().<String>getProperty("blob")).as(sql).isIn("one", "two");
-          assertThat(rows.getFirst().getIdentity()).as(sql).isPresent();
+          assertThat(rows.get(0).<String>getProperty("blob")).as(sql).isIn("one", "two");
+          assertThat(rows.get(0).getIdentity()).as(sql).isPresent();
         });
       assertThat(database.countType("Ret", false)).isZero();
     }
@@ -689,6 +700,271 @@ class SqlProjectionTest {
       final ResultSet rs = database.command("sqlscript", script);
       final Result r = rs.next();
       assertThat(r.<String>getProperty("value")).isEqualTo("b");
+    }
+  }
+
+  /**
+   * Regression test for issue #12453: when the ORDER BY key is not a projected alias the planner projects it under a
+   * generated alias and re-projects the row after sorting. That second projection must keep {@code !name} an exclusion
+   * (not turn it into a null {@code name} column) and must drop the generated ORDER BY alias that {@code *} copies.
+   */
+  @Nested
+  class ExcludedColumnOrderBy extends TestHelper {
+
+    @BeforeEach
+    void createData() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE DOCUMENT TYPE P");
+        for (int i = 2; i >= 0; i--)
+          database.command("sql", "INSERT INTO P SET name = ?, secret = ?, seq = ?", "n" + i, "s" + i, i);
+      });
+    }
+
+    private List<Result> rows(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", query)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+
+    private void eachRow(final String query, final Consumer<Result> check) {
+      final List<Result> rows = rows(query);
+      assertThat(rows).hasSize(3);
+      for (int i = 0; i < rows.size(); i++) {
+        // the ORDER BY is still applied
+        assertThat(rows.get(i).<Integer>getProperty("seq")).isEqualTo(i);
+        check.accept(rows.get(i));
+      }
+    }
+
+    private static void noGeneratedColumn(final Result row) {
+      assertThat(row.getPropertyNames()).noneMatch(GeneratedAlias::is);
+      assertThat(row.toJSON().keySet()).noneMatch(GeneratedAlias::is);
+    }
+
+    // Regression: #12453
+    @Test
+    void excludedPropertyStaysExcludedUnderOrderBy() {
+      eachRow("SELECT *, !secret FROM P ORDER BY seq", row -> {
+        assertThat(row.getPropertyNames()).doesNotContain("secret").contains("name", "seq");
+        assertThat(row.hasProperty("secret")).isFalse();
+        final JSONObject json = row.toJSON();
+        assertThat(json.has("secret")).isFalse();
+        assertThat(json.getString("name")).startsWith("n");
+        noGeneratedColumn(row);
+      });
+    }
+
+    // Regression: #12453
+    @Test
+    void excludedRecordAttributeStaysExcludedUnderOrderBy() {
+      eachRow("SELECT *, !@rid FROM P ORDER BY seq", row -> {
+        assertThat(row.getPropertyNames()).doesNotContain("@rid");
+        assertThat(row.hasProperty("@rid")).isFalse();
+        assertThat(row.toJSON().has("@rid")).isFalse();
+        assertThat(row.getPropertyNames()).contains("secret", "name");
+        noGeneratedColumn(row);
+      });
+    }
+
+    // Regression: #12453
+    @Test
+    void starWithOrderByDropsTheGeneratedAlias() {
+      final List<Result> rows = rows("SELECT *, name AS n FROM P ORDER BY seq DESC");
+      assertThat(rows).extracting(r -> r.<Integer>getProperty("seq")).containsExactly(2, 1, 0);
+      for (final Result row : rows) {
+        assertThat(row.<String>getProperty("n")).isEqualTo(row.getProperty("name"));
+        noGeneratedColumn(row);
+      }
+    }
+
+    // Regression: #12453
+    @Test
+    void excludedPropertyUnderOrderByOnAnExpression() {
+      final List<Result> rows = rows("SELECT *, !secret FROM P ORDER BY seq * -1");
+      assertThat(rows).extracting(r -> r.<Integer>getProperty("seq")).containsExactly(2, 1, 0);
+      for (final Result row : rows) {
+        assertThat(row.hasProperty("secret")).isFalse();
+        noGeneratedColumn(row);
+      }
+    }
+
+    // Regression: #12453
+    @Test
+    void orderByTheExcludedPropertyStillSorts() {
+      // records are inserted as seq 2, 1, 0 with secret s2, s1, s0: sorting on secret must reorder them
+      eachRow("SELECT *, !secret FROM P ORDER BY secret", row -> {
+        assertThat(row.hasProperty("secret")).isFalse();
+        assertThat(row.toJSON().has("secret")).isFalse();
+        noGeneratedColumn(row);
+      });
+    }
+
+    // Regression: #12453
+    @Test
+    void orderByTheExcludedRecordAttributeStillSorts() {
+      // records are inserted as seq 2, 1, 0, so their @rid ascends with insertion: descending @rid gives seq 0, 1, 2
+      eachRow("SELECT *, !@rid FROM P ORDER BY @rid DESC", row -> {
+        assertThat(row.hasProperty("@rid")).isFalse();
+        assertThat(row.toJSON().has("@rid")).isFalse();
+        noGeneratedColumn(row);
+      });
+    }
+
+    // Regression: #12453
+    @Test
+    void explicitProjectionWithoutStarIsUnchanged() {
+      eachRow("SELECT name, seq FROM P ORDER BY seq", row -> {
+        assertThat(row.getPropertyNames()).containsExactlyInAnyOrder("name", "seq");
+      });
+      final List<Result> rows = rows("SELECT name FROM P ORDER BY seq");
+      assertThat(rows).extracting(r -> r.<String>getProperty("name")).containsExactly("n0", "n1", "n2");
+      for (final Result row : rows)
+        assertThat(row.getPropertyNames()).containsExactly("name");
+    }
+  }
+
+  /**
+   * A {@code SELECT *} reads the record behind the row once, not once per property (issue #12558).
+   * <p>
+   * The projection copied every property of the row into the projected row, and asked the row for each
+   * one by name: for a row backed by a stored record that is a walk of the record header per property,
+   * since {@code ImmutableDocument.get(name)} walks the header from its first byte until it meets the
+   * name. A record of P properties cost P walks, and the time per row grew with P squared.
+   * <p>
+   * The counting document makes the walks visible: it counts every read that walks the record header.
+   */
+  @Nested
+  class OnePassOverTheRecord extends TestHelper {
+
+    private static final int PROPERTIES = 40;
+
+    private RID rid;
+
+    @BeforeEach
+    void createRecord() {
+      database.transaction(() -> {
+        database.getSchema().createDocumentType("Wide");
+        final MutableDocument doc = database.newDocument("Wide");
+        doc.set("nothing", null);
+        for (int i = 0; i < PROPERTIES; i++)
+          doc.set("p" + i, "value-" + i);
+        rid = doc.save().getIdentity();
+      });
+    }
+
+    // Regression: #12558
+    @Test
+    void theProjectionOfAWholeRowReadsTheRecordOnce() {
+      database.transaction(() -> {
+        final CountingImmutableDocument document =
+            new CountingImmutableDocument(database, database.getSchema().getType("Wide"), rid);
+        final Result row = new ResultInternal(document);
+
+        final ProjectionItem star = new ProjectionItem();
+        star.setAll(true);
+        final Projection projection = new Projection(List.of(star), false);
+        final Result projected = projection.calculateSingle(new BasicCommandContext(), row);
+
+        // the projected row carries every property of the record, and the metadata columns the projection adds
+        assertThat(projected.getPropertyNames()).contains("nothing").hasSize(PROPERTIES + 3);
+        for (int i = 0; i < PROPERTIES; i++)
+          assertThat(projected.<Object>getProperty("p" + i)).as("property p%d", i).isEqualTo("value-" + i);
+        assertThat(projected.<Object>getProperty("nothing")).isNull();
+
+        assertThat(document.propertyReads()).as("reads by name, each a walk over the record header").isZero();
+        // a fixed number of passes, not one per property: the count does not grow with the property count
+        assertThat(document.headerWalks()).as("passes over the record header").isLessThan(PROPERTIES);
+      });
+    }
+
+    // Regression: #12558
+    @Test
+    void thePropertiesOfARecordRowAreReadOnceNotOncePerProperty() {
+      database.transaction(() -> {
+        final CountingImmutableDocument document =
+            new CountingImmutableDocument(database, database.getSchema().getType("Wide"), rid);
+        final Result row = new ResultInternal(document);
+
+        // what the projection of `*` does: the row's properties, read once
+        final Map<String, Object> properties = ResultInternal.propertiesOf(row);
+
+        assertThat(properties).hasSize(PROPERTIES + 1);
+        assertThat(properties.keySet()).contains("nothing");
+        for (int i = 0; i < PROPERTIES; i++)
+          assertThat(properties).as("property p%d", i).containsEntry("p" + i, "value-" + i);
+        assertThat(document.propertyReads()).as("reads by name, each a walk over the record header").isZero();
+        assertThat(document.headerWalks()).as("passes over the record header").isLessThan(PROPERTIES);
+      });
+    }
+
+    // Regression: #12558
+    @Test
+    void anExcludedPropertyIsNotReadFromTheRecord() {
+      database.transaction(() -> {
+        final CountingImmutableDocument document =
+            new CountingImmutableDocument(database, database.getSchema().getType("Wide"), rid);
+        final Result row = new ResultInternal(document);
+
+        final Projection projection = ((SelectStatement) new SQLAntlrParser(database).parse("SELECT *, !p0 FROM Wide")).getProjection();
+        final Result projected = projection.calculateSingle(new BasicCommandContext(), row);
+
+        assertThat(projected.getPropertyNames()).doesNotContain("p0").contains("nothing").hasSize(PROPERTIES + 2);
+        for (int i = 1; i < PROPERTIES; i++)
+          assertThat(projected.<Object>getProperty("p" + i)).as("property p%d", i).isEqualTo("value-" + i);
+
+        // the record is read once, for the names the projection keeps: the excluded value is never decoded
+        assertThat(document.propertyReads()).as("reads by name, each a walk over the record header").isZero();
+        assertThat(document.wholeReads()).as("reads decoding every value, the excluded one included").isZero();
+        assertThat(document.selectiveReads()).as("reads restricted to the kept names").isEqualTo(1);
+        assertThat(document.lastSelectedNames()).doesNotContain("p0").hasSize(PROPERTIES);
+      });
+    }
+
+    // Regression: #12558
+    /**
+     * A filter of more than 8 names is sorted and binary-searched by the serializer instead of scanned. The names come in
+     * any order and may include one the dictionary does not know: the answer is exactly the stored names asked for.
+     */
+    @Test
+    void aWideNameFilterWithAnUnknownNameReadsExactlyTheKnownNamesAskedFor() {
+      database.transaction(() -> {
+        final CountingImmutableDocument document =
+            new CountingImmutableDocument(database, database.getSchema().getType("Wide"), rid);
+
+        final String[] wide = { "p31", "neverStored", "p2", "p17", "nothing", "p39", "p0", "p8", "p25", "p11" };
+        final Map<String, Object> wideRead = document.propertiesAsMap(wide);
+        assertThat(wideRead).containsOnlyKeys("p31", "p2", "p17", "nothing", "p39", "p0", "p8", "p25", "p11");
+        for (final String name : wideRead.keySet())
+          if (!name.equals("nothing"))
+            assertThat(wideRead).containsEntry(name, "value-" + name.substring(1));
+        assertThat(wideRead.get("nothing")).isNull();
+        // the caller's array is not reordered by the sort the serializer applies to its own ids
+        assertThat(wide).containsExactly("p31", "neverStored", "p2", "p17", "nothing", "p39", "p0", "p8", "p25", "p11");
+
+        // the same names through the scanned branch (8 names or fewer) answer the same
+        final Map<String, Object> narrowRead = document.propertiesAsMap("p31", "neverStored", "p2", "p17");
+        assertThat(narrowRead).containsOnlyKeys("p31", "p2", "p17");
+      });
+    }
+
+    // Regression: #12558
+    @Test
+    void aRowWithEveryPropertyExcludedDoesNotReadTheRecord() {
+      database.transaction(() -> {
+        final CountingImmutableDocument document =
+            new CountingImmutableDocument(database, database.getSchema().getType("Wide"), rid);
+        final ResultInternal row = new ResultInternal(document);
+        final Set<String> every = new HashSet<>(document.getPropertyNames());
+        document.resetCounters();
+
+        assertThat(ResultInternal.propertiesOf(row, every)).isEmpty();
+        assertThat(document.wholeReads()).isZero();
+        assertThat(document.selectiveReads()).isZero();
+        assertThat(document.propertyReads()).isZero();
+      });
     }
   }
 }

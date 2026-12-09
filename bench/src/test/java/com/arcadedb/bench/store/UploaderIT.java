@@ -100,9 +100,9 @@ class UploaderIT {
 
   private static RunResult withMedian(final RunResult run, final double median) {
     final List<CaseResult> cases = new ArrayList<>(run.results());
-    final CaseResult first = cases.getFirst();
+    final CaseResult first = cases.get(0);
     final List<Metric> metrics = new ArrayList<>(first.metrics());
-    final Metric m = metrics.getFirst();
+    final Metric m = metrics.get(0);
     metrics.set(0, new Metric(m.name(), m.unit(), m.better(), median, m.values()));
     cases.set(0, new CaseResult(first.workload(), first.caseName(), first.scale(), first.params(), first.reps(), first.warmup(),
         metrics, first.status(), first.error()));
@@ -164,7 +164,7 @@ class UploaderIT {
     // the last case has no workload name: Measurement.workload is mandatory and not null, so the insert of its row fails
     // after the delete and the earlier inserts of the same transaction
     final List<CaseResult> cases = new ArrayList<>(withMedian(run, 999.0).results());
-    final CaseResult last = cases.getLast();
+    final CaseResult last = cases.get(cases.size() - 1);
     cases.set(cases.size() - 1, new CaseResult(null, last.caseName(), last.scale(), last.params(), last.reps(), last.warmup(),
         last.metrics(), last.status(), last.error()));
     final RunResult broken = new RunResult(run.info(), cases);
@@ -371,7 +371,7 @@ class UploaderIT {
     // the last case has no workload name: its insert fails after the replaced run was deleted in the same transaction
     final RunResult fresh = release("new-m-jvm", "jvm", "M");
     final List<CaseResult> cases = new ArrayList<>(fresh.results());
-    final CaseResult last = cases.getLast();
+    final CaseResult last = cases.get(cases.size() - 1);
     cases.set(cases.size() - 1, new CaseResult(null, last.caseName(), last.scale(), last.params(), last.reps(), last.warmup(),
         last.metrics(), last.status(), last.error()));
 

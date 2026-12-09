@@ -71,7 +71,7 @@ class ColumnarProjectionTest extends TestHelper {
     final DocumentType type = database.getSchema().existsType(name) ?
         database.getSchema().getType(name) :
         database.getSchema().createDocumentType(name, 1);
-    bucket = (LocalBucket) type.getBuckets(false).getFirst();
+    bucket = (LocalBucket) type.getBuckets(false).get(0);
     assertThat(bucket.getMaxRecordsInPage()).isEqualTo(MAX);
     bucketDir = ColumnarStore.bucketDir(Path.of(database.getDatabasePath()), bucket.getFileId());
   }
@@ -218,7 +218,7 @@ class ColumnarProjectionTest extends TestHelper {
     assertThat(projection.manifest()).isSameAs(next);
     assertThat(bucketDir.resolve(first.file())).exists();
     assertThat(snapshot.segments()).hasSize(3);
-    assertThat(snapshot.segments().getFirst().live().get(2)).isTrue();
+    assertThat(snapshot.segments().get(0).live().get(2)).isTrue();
 
     snapshot.close();
     snapshot.close(); // a second close does nothing
@@ -372,10 +372,10 @@ class ColumnarProjectionTest extends TestHelper {
       projection.applyDeadPositions(dead);
       dead.set(1); // the caller's bitmap is not kept
 
-      assertThat(before.segments().getFirst().live().get(2)).isTrue();
-      assertThat(before.segments().getFirst().live().cardinality()).isEqualTo(3);
+      assertThat(before.segments().get(0).live().get(2)).isTrue();
+      assertThat(before.segments().get(0).live().cardinality()).isEqualTo(3);
       try (final ColumnarSnapshot after = projection.acquire()) {
-        final PositionBitmap live = after.segments().getFirst().live();
+        final PositionBitmap live = after.segments().get(0).live();
         assertThat(live.get(2)).isFalse();
         assertThat(live.get(1)).isTrue();
         assertThat(live.cardinality()).isEqualTo(2);
@@ -482,7 +482,7 @@ class ColumnarProjectionTest extends TestHelper {
     manifest(1, List.of(), writeSegment(1, 1));
     final ColumnarProjection projection = open();
     final ColumnarSnapshot snapshot = projection.acquire();
-    final SegmentReader reader = (SegmentReader) snapshot.segments().getFirst();
+    final SegmentReader reader = (SegmentReader) snapshot.segments().get(0);
     reader.column("brand").isPresent(1);
     final long cacheFileId = reader.file().cacheFileId();
     assertThat(BlockCache.instance().entriesForTesting(cacheFileId)).isPositive();
@@ -515,7 +515,7 @@ class ColumnarProjectionTest extends TestHelper {
     final ColumnarProjection projection = open();
 
     final ColumnarSnapshot snapshot = projection.acquire();
-    final SegmentReader held = (SegmentReader) snapshot.segments().getFirst();
+    final SegmentReader held = (SegmentReader) snapshot.segments().get(0);
     held.column("brand").isPresent(1);
     final long cacheFileId = held.file().cacheFileId();
     assertThat(BlockCache.instance().entriesForTesting(cacheFileId)).isPositive();
@@ -676,7 +676,7 @@ class ColumnarProjectionTest extends TestHelper {
     final ColumnarManifest next = manifest(2, List.of(), first);
     final SegmentReader kept;
     try (final ColumnarSnapshot snapshot = projection.acquire()) {
-      kept = (SegmentReader) snapshot.segments().getFirst();
+      kept = (SegmentReader) snapshot.segments().get(0);
     }
     projection.publishLock().lock();
     try {

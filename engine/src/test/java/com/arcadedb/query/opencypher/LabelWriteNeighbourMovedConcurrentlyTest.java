@@ -76,7 +76,7 @@ class LabelWriteNeighbourMovedConcurrentlyTest extends TestHelper {
       thread.join();
 
     if (!failures.isEmpty())
-      throw new AssertionError(failures.size() + " non-retryable failure(s), first: " + failures.getFirst(), failures.getFirst());
+      throw new AssertionError(failures.size() + " non-retryable failure(s), first: " + failures.get(0), failures.get(0));
     assertThat(done.get()).as("some writes must have committed").isGreaterThan(0);
     try (final ResultSet rs = database.query("opencypher", "MATCH (n:V) RETURN count(n) AS c")) {
       assertThat(rs.next().<Long>getProperty("c")).isEqualTo((long) VERTICES);

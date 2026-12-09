@@ -481,7 +481,7 @@ class CypherReturnStarTest {
       defineTwice();
       final List<Result> rows = commandRows("MATCH (z:A {i: 1}) CALL math.twice(z.i) YIELD * RETURN *, z.i AS i, z.i + 1 AS n");
       assertThat(rows).hasSize(1);
-      final Result row = rows.getFirst();
+      final Result row = rows.get(0);
       assertThat(row.getPropertyNames()).containsExactlyInAnyOrder("z", "value", "i", "n");
       assertThat(row.<Number>getProperty("value").longValue()).isEqualTo(2L);
       assertThat(row.<Integer>getProperty("i")).isEqualTo(1);
@@ -494,7 +494,7 @@ class CypherReturnStarTest {
       defineTwice();
       final List<Result> rows = commandRows("MATCH (z:A) CALL math.twice(z.i) YIELD * RETURN DISTINCT *, z.i AS i ORDER BY i");
       assertThat(rows).hasSize(3);
-      assertThat(rows.getFirst().getPropertyNames()).containsExactlyInAnyOrder("z", "value", "i");
+      assertThat(rows.get(0).getPropertyNames()).containsExactlyInAnyOrder("z", "value", "i");
     }
 
     /** Grouping by keys only known at run time is refused, rather than answered without its grouping keys. */
@@ -564,13 +564,13 @@ class CypherReturnStarTest {
       final List<Result> rows = rows(query);
       assertThat(rows).as("the control statement answers a row: %s", query).isNotEmpty();
       assertThat(OpenCypherQueryEngine.declaredColumns((DatabaseInternal) database, query)).as(query)
-          .isEqualTo(new ArrayList<>(rows.getFirst().getPropertyNames()));
+          .isEqualTo(new ArrayList<>(rows.get(0).getPropertyNames()));
     }
 
     private Result single(final String query) {
       final List<Result> rows = rows(query);
       assertThat(rows).as(query).hasSize(1);
-      return rows.getFirst();
+      return rows.get(0);
     }
 
     /** A call that may reach a DEFINE FUNCTION body is not idempotent, so it runs as a command. */
@@ -1008,7 +1008,7 @@ class CypherReturnStarTest {
     private Result single(final String query) {
       final List<Result> rows = rows(query);
       assertThat(rows).as(query).hasSize(1);
-      return rows.getFirst();
+      return rows.get(0);
     }
 
     private Result commandSingle(final String query) {
@@ -1080,8 +1080,8 @@ class CypherReturnStarTest {
     void twoBoundVariablesAreTwoGroupingKeys() {
       final List<Result> rows = rows("MATCH (a:WithStar), (b:WithStar) WITH *, count(*) AS c RETURN a.k AS a, b.k AS b, c ORDER BY a, b");
       assertThat(rows).hasSize(9);
-      assertThat(rows.getFirst().<Number>getProperty("a").longValue()).isEqualTo(1L);
-      assertThat(rows.getFirst().<Number>getProperty("b").longValue()).isEqualTo(1L);
+      assertThat(rows.get(0).<Number>getProperty("a").longValue()).isEqualTo(1L);
+      assertThat(rows.get(0).<Number>getProperty("b").longValue()).isEqualTo(1L);
       assertThat(rows).allSatisfy(row -> assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(1L));
     }
 

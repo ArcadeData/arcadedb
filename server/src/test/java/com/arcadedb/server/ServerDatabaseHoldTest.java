@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
@@ -348,8 +349,11 @@ class ServerDatabaseHoldTest {
           .header("Content-Type", "application/json")
           .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", "sql").put("command", query).toString()))
           .build();
-      try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpClient client = HttpClient.newHttpClient();
+      try {
         return client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      } finally {
+        HttpClientLifecycle.close(client);
       }
     }
   }
@@ -709,8 +713,11 @@ class ServerDatabaseHoldTest {
       final HttpRequest request = builder.header("Authorization",
               "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
           .header("Content-Type", "application/json").build();
-      try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpClient client = HttpClient.newHttpClient();
+      try {
         return client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      } finally {
+        HttpClientLifecycle.close(client);
       }
     }
   }

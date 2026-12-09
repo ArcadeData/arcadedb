@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
@@ -84,10 +85,13 @@ class HaForwardedLongCommandTlsIT extends BaseRaftHASslTest {
     assertThat(leader).as("precondition: a leader is elected").isGreaterThanOrEqualTo(0);
     final int follower = leader == 0 ? 1 : 0;
 
-    try (final HttpClient plain = HttpClient.newHttpClient()) {
+    final HttpClient plain = HttpClient.newHttpClient();
+    try {
       final LeaderDial dial = LeaderDial.resolve(getServer(follower).getHA(), plain);
       assertThat(dial.refused()).as("the forward must not be refused: %s", dial.refusal()).isFalse();
       assertThat(dial.https()).as("precondition: the follower forwards to the leader's HTTPS endpoint").isTrue();
+    } finally {
+      HttpClientLifecycle.close(plain);
     }
 
     // Twice: the first forward opens the follower's connection to the leader, the second one runs on the connection a

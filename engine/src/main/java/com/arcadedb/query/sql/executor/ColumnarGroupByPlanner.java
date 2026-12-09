@@ -121,7 +121,7 @@ final class ColumnarGroupByPlanner {
 
     if (info.writtenGroupBy.getItems() == null || info.writtenGroupBy.getItems().size() != 1)
       return null;
-    final String groupProperty = propertyName(info.writtenGroupBy.getItems().getFirst());
+    final String groupProperty = propertyName(info.writtenGroupBy.getItems().get(0));
     if (groupProperty == null)
       return null;
 
@@ -212,7 +212,7 @@ final class ColumnarGroupByPlanner {
     if ("count".equals(name) && call.isStar())
       return call.isDistinct() ? null : new AggregateSpec(AggregateSpec.Kind.COUNT_STAR, null, null, null);
 
-    final String property = propertyName(call.getParams().getFirst());
+    final String property = propertyName(call.getParams().get(0));
     if (property == null)
       return null;
     final AggregateSpec.Kind kind = switch (name) {

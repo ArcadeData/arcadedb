@@ -413,7 +413,7 @@ class SQLFacetsIntegrationTest extends TestHelper {
     final String sql = "SELECT FROM " + TYPE + " FACETS s: fileSize RANGES ([:lo, *))";
     for (final long lo : new long[] { 0, 1_048_576 }) {
       try (final ResultSet rs = database.query("sql", sql, Map.of("lo", lo))) {
-        assertThat(rs.getFacets().get("s").buckets().getFirst().count()).as("from " + lo).isEqualTo(count("fileSize >= " + lo));
+        assertThat(rs.getFacets().get("s").buckets().get(0).count()).as("from " + lo).isEqualTo(count("fileSize >= " + lo));
       }
       // R15: a plan whose facets read an input parameter is not cached
       assertThat(cached(sql)).as("cached after lo = " + lo).isFalse();
@@ -424,7 +424,7 @@ class SQLFacetsIntegrationTest extends TestHelper {
     final String literal = "SELECT FROM " + TYPE + " FACETS s: fileSize RANGES ([1048576, *))";
     facets(literal);
     assertThat(cached(literal)).isTrue();
-    assertThat(facets(literal).get("s").buckets().getFirst().count()).isEqualTo(count("fileSize >= 1048576"));
+    assertThat(facets(literal).get("s").buckets().get(0).count()).isEqualTo(count("fileSize >= 1048576"));
   }
 
   /** A LIMIT reached computes the facets and releases everything, as an ordinary plan does: closing is not needed for that. */
@@ -681,7 +681,7 @@ class SQLFacetsIntegrationTest extends TestHelper {
       final List<Result> rows = new ArrayList<>();
       rs.forEachRemaining(rows::add);
       assertThat(rows).hasSize(4);
-      assertThat(rows.getFirst().getPropertyNames()).containsExactly("size");
+      assertThat(rows.get(0).getPropertyNames()).containsExactly("size");
       assertThat(counts(rs.getFacets().get("brand"))).isEqualTo(FacetOracle.expectedCounts(database, TYPE, "brand", "fileSize < 1048576"));
     }
   }
@@ -693,7 +693,7 @@ class SQLFacetsIntegrationTest extends TestHelper {
     final ColumnarTestData data = data();
     data.buckets = 2;
     load(data, 2_000);
-    final String bucket = database.getSchema().getType(TYPE).getBuckets(false).getFirst().getName();
+    final String bucket = database.getSchema().getType(TYPE).getBuckets(false).get(0).getName();
     final Map<Object, Long> expected;
     try (final ResultSet rs = database.query("sql", "SELECT FROM bucket:" + bucket + " FACETS brand TERMS TOP 1000")) {
       expected = counts(rs.getFacets().get("brand"));

@@ -338,7 +338,7 @@ class CheckpointTest {
     facets.script.put(0, new ArrayDeque<>(List.of(FakeFacetReader.sample(true, 0, "index", facetCounts(4)))));
     final List<Violation> violations = checkpoint(identicalNodes(), facetCheck(facets)).run().violations();
     assertThat(violations).extracting(Violation::invariant).containsExactly("FACET_DRIFT");
-    assertThat(violations.getFirst().kind()).isEqualTo(ResultKind.SAFETY);
+    assertThat(violations.get(0).kind()).isEqualTo(ResultKind.SAFETY);
   }
 
   @Test
@@ -392,6 +392,6 @@ class CheckpointTest {
     final Checkpoint.Result result = checkpoint(identicalNodes(), facetCheck(facets)).run();
     assertThat(result.violations()).isEmpty();
     assertThat(result.warnings()).hasSize(1);
-    assertThat(result.warnings().getFirst()).contains("FACET_META").contains("node 1");
+    assertThat(result.warnings().get(0)).contains("FACET_META").contains("node 1");
   }
 }

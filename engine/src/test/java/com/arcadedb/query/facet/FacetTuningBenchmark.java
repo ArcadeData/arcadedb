@@ -428,7 +428,7 @@ class FacetTuningBenchmark extends TestHelper {
   }
 
   private GlobalDictionary dictionary(final String type) {
-    return manager().projection(database.getSchema().getType(type).getBuckets(false).getFirst().getFileId()).dictionary("v");
+    return manager().projection(database.getSchema().getType(type).getBuckets(false).get(0).getFileId()).dictionary("v");
   }
 
   private static void checkRankView(final GlobalDictionary dictionary, final int ranked, final int size) {

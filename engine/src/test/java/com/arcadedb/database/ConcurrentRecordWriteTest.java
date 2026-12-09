@@ -165,7 +165,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(committed.get()).isEqualTo(concurrentIntent);
 
@@ -224,7 +224,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       // Before the fix this was ~1750 of 2000. The tolerance covers only the unavoidable residue: the transaction
       // that happens to be re-placing its record exactly when a page fills up can still lose the race and retry.
@@ -302,7 +302,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       final int cases = threadCount * casesPerThread - conflicts.get();
       database.transaction(() -> {
@@ -488,7 +488,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(committed.get()).isEqualTo(concurrentIntent);
 
@@ -544,7 +544,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       database.transaction(() -> {
         for (int i = 0; i < concurrentIntent; i++)
@@ -606,7 +606,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(conflicts.get()).as("updates of records owned by different threads must not conflict").isZero();
 
@@ -683,7 +683,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       // The tolerance covers only the unavoidable residue: a record whose page has just filled up has to spill into a
       // placeholder, which no merge can replay.
@@ -757,7 +757,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(conflicts.get()).as("growing a record inside its own page must commute with writes to other slots").isZero();
 
@@ -827,7 +827,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       // The premise of the test: the records really did outgrow their page. Without this the run above would be the
       // in-page case again, and the retry budget would be excusing a contention regime that never happened.
@@ -1060,7 +1060,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(committed.get()).isEqualTo(pairs * 2);
       // The merge is what made it possible: without it every commit but the first would have thrown.
@@ -1112,7 +1112,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(committed.get()).isEqualTo(records);
 
@@ -1189,7 +1189,7 @@ public class ConcurrentRecordWriteTest {
       updater.join();
 
       if (!unexpected.isEmpty())
-        throw new AssertionError("unexpected failure: " + unexpected.getFirst(), unexpected.getFirst());
+        throw new AssertionError("unexpected failure: " + unexpected.get(0), unexpected.get(0));
 
       assertThat(conflicts.get()).as("two writes to the SAME record must conflict").isEqualTo(1);
       assertThat(deleteWon[0] ^ updateWon[0]).as("exactly one of the two must win").isTrue();
@@ -1263,7 +1263,7 @@ public class ConcurrentRecordWriteTest {
       updater.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(committed.get()).isEqualTo(2);
       // The created-then-deleted record must have landed on the very page the updater was writing to, otherwise the
@@ -1347,7 +1347,7 @@ public class ConcurrentRecordWriteTest {
       other.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(committed.get()).isEqualTo(2);
 
@@ -1405,7 +1405,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " transaction(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(committed.get()).isEqualTo(pairs * 2);
 
@@ -1480,7 +1480,7 @@ public class ConcurrentRecordWriteTest {
       updater.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       database.transaction(() -> {
         assertThat(small[0].asDocument(true).getString("tag")).isEqualTo("v" + lastCommitted[0]);
@@ -1546,7 +1546,7 @@ public class ConcurrentRecordWriteTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       database.transaction(() -> {
         assertThat(database.countType("Churn", false)).isEqualTo(survivors.size());
@@ -1587,7 +1587,7 @@ public class ConcurrentRecordWriteTest {
     }
 
     private int pageOf(final String typeName, final RID rid) {
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getType(typeName).getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType(typeName).getBuckets(false).get(0);
       return (int) (rid.getPosition() / bucket.getMaxRecordsInPage());
     }
 
@@ -2050,7 +2050,7 @@ public class ConcurrentRecordWriteTest {
     @Test
     void aFileLockHeldByAnEnclosingFrameOfTheSameThreadSurvivesTheCommit() throws Exception {
       database.getSchema().createDocumentType("Plain", 1);
-      final int fileId = database.getSchema().getType("Plain").getBuckets(false).getFirst().getFileId();
+      final int fileId = database.getSchema().getType("Plain").getBuckets(false).get(0).getFileId();
       final TransactionManager manager = ((DatabaseInternal) database).getTransactionManager();
 
       assertThat(manager.tryLockFile(fileId, 5_000, Thread.currentThread())).isEqualTo(LockManager.LOCK_STATUS.YES);

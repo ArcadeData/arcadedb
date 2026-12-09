@@ -215,7 +215,7 @@ class VectorConcurrentCommitTest {
       db.transaction(() -> {
         final List<Pair<RID, Float>> found = index.findNeighborsFromVector(query, 1);
         assertThat(found).hasSize(1);
-        assertThat(found.getFirst().getFirst()).as("the record holding the query vector is the nearest").isEqualTo(expected);
+        assertThat(found.get(0).getFirst()).as("the record holding the query vector is the nearest").isEqualTo(expected);
       });
     }
 
@@ -871,8 +871,8 @@ class VectorConcurrentCommitTest {
         // Committed and searched for by its own vector: the record is at distance zero, not at the distance of its old vector
         final List<Pair<RID, Float>> found = index.findNeighborsFromVector(newVector, 1);
         assertThat(found).hasSize(1);
-        assertThat(found.getFirst().getFirst()).isEqualTo(reEmbedded);
-        assertThat(found.getFirst().getSecond()).as("the distance of the record to its current vector").isCloseTo(0f,
+        assertThat(found.get(0).getFirst()).isEqualTo(reEmbedded);
+        assertThat(found.get(0).getSecond()).as("the distance of the record to its current vector").isCloseTo(0f,
             offset(1e-5f));
       });
     }

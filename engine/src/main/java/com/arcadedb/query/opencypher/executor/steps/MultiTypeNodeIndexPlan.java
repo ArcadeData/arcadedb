@@ -305,7 +305,7 @@ final class MultiTypeNodeIndexPlan {
       final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
       // not a key index (a FULL_TEXT index answers by token, issue #8439), dropped meanwhile, or a key that is more than the
       // property: a list is no equality on the whole key of an index on more columns
-      if (properties == null || properties.size() != 1 || !properties.getFirst().equals(property))
+      if (properties == null || properties.size() != 1 || !properties.get(0).equals(property))
         return null;
       final Type[] keyTypes = index.getKeyTypes();
       if (keyTypes == null || keyTypes.length < 1)

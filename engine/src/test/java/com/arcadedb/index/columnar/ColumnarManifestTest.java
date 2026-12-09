@@ -219,8 +219,8 @@ class ColumnarManifestTest {
   @Test
   void outOfRangeValuesAreCorruption() {
     final ColumnarManifest valid = ColumnarManifest.fromJSON(new JSONObject(manifest("", SEGMENT, DICTIONARY)));
-    assertThat(valid.segments().getFirst().deadFile()).isEqualTo(SegmentFormat.deadFileName(1, 1));
-    assertThat(valid.dictionaries().getFirst().bytes()).isEqualTo(64);
+    assertThat(valid.segments().get(0).deadFile()).isEqualTo(SegmentFormat.deadFileName(1, 1));
+    assertThat(valid.dictionaries().get(0).bytes()).isEqualTo(64);
 
     // maxRecordsInPage: positive multiple of 64 up to 65536, 0 only without segments
     for (final String bad : new String[] { "0", "-64", "100", "131072", "64.5" })

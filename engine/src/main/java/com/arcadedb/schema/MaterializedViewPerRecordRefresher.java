@@ -91,7 +91,7 @@ final class MaterializedViewPerRecordRefresher {
     final SelectStatement derived = select.copy();
     final SelectStatement sourceRidProjection = (SelectStatement) ((DatabaseInternal) database).getStatementCache()
         .get("SELECT @rid AS " + SOURCE_RID);
-    final ProjectionItem sourceRid = sourceRidProjection.getProjection().getItems().getFirst().copy();
+    final ProjectionItem sourceRid = sourceRidProjection.getProjection().getItems().get(0).copy();
 
     final Projection projection = derived.getProjection();
     final List<ProjectionItem> items = new ArrayList<>();

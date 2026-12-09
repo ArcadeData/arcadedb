@@ -61,10 +61,10 @@ class Issue13541BoltShowRoutinesTest {
 
     final List<List<Object>> merged = BoltSystemProcedures.withBoltProcedures(fields, engineRows);
 
-    assertThat(merged.stream().map(r -> (String) r.getFirst()).toList()).containsExactly("algo.bfs", "db.labels",
+    assertThat(merged.stream().map(r -> (String) r.get(0)).toList()).containsExactly("algo.bfs", "db.labels",
         "dbms.licenseAgreementDetails", "dbms.listDatabases", "dbms.showCurrentUser", "dbms.showDatabase", "dbms.zeta", "merge.node");
     for (final List<Object> row : merged)
-      assertThat(row).as((String) row.getFirst()).hasSize(fields.size());
+      assertThat(row).as((String) row.get(0)).hasSize(fields.size());
     // dbms.components, dbms.info, db.ping and dbms.clientConfig are registry procedures (#13719): the engine lists them, this layer does not
     final List<Object> licence = merged.get(2);
     assertThat(licence.get(1)).isInstanceOf(String.class);

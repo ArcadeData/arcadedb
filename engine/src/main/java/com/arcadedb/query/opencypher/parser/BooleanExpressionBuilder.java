@@ -269,13 +269,15 @@ final class BooleanExpressionBuilder {
    * operator is a boolean position, wherever the result of the operator goes.
    */
   private static boolean isBooleanOperator(final ParserRuleContext parent) {
-    return switch (parent) {
-      case Cypher25Parser.ExpressionContext or -> or.expression11().size() > 1;
-      case Cypher25Parser.Expression11Context xor -> xor.expression10().size() > 1;
-      case Cypher25Parser.Expression10Context and -> and.expression9().size() > 1;
-      case Cypher25Parser.Expression9Context not -> !not.NOT().isEmpty();
-      case null, default -> false;
-    };
+    if (parent instanceof Cypher25Parser.ExpressionContext or)
+      return or.expression11().size() > 1;
+    if (parent instanceof Cypher25Parser.Expression11Context xor)
+      return xor.expression10().size() > 1;
+    if (parent instanceof Cypher25Parser.Expression10Context and)
+      return and.expression9().size() > 1;
+    if (parent instanceof Cypher25Parser.Expression9Context not)
+      return !not.NOT().isEmpty();
+    return false;
   }
 
   /**
@@ -283,22 +285,24 @@ final class BooleanExpressionBuilder {
    * that holds a single operand and no operator.
    */
   private static boolean isBooleanPassThrough(final ParserRuleContext parent) {
-    return switch (parent) {
-      case Cypher25Parser.ExpressionContext ignored -> true;
-      case Cypher25Parser.Expression11Context ignored -> true;
-      case Cypher25Parser.Expression10Context ignored -> true;
-      case Cypher25Parser.Expression9Context ignored -> true;
-      case Cypher25Parser.Expression8Context e8 -> e8.expression7().size() == 1;
-      case Cypher25Parser.Expression7Context e7 -> e7.comparisonExpression6() == null;
-      case Cypher25Parser.Expression6Context e6 -> e6.expression5().size() == 1;
-      case Cypher25Parser.Expression5Context e5 -> e5.expression4().size() == 1;
-      case Cypher25Parser.Expression4Context e4 -> e4.expression3().size() == 1;
-      case Cypher25Parser.Expression3Context e3 -> e3.PLUS() == null && e3.MINUS() == null;
-      case Cypher25Parser.Expression2Context e2 -> e2.postFix().isEmpty();
-      case Cypher25Parser.Expression1Context ignored -> true;
-      case Cypher25Parser.ParenthesizedExpressionContext ignored -> true;
-      case null, default -> false;
-    };
+    if (parent instanceof Cypher25Parser.ExpressionContext || parent instanceof Cypher25Parser.Expression11Context
+        || parent instanceof Cypher25Parser.Expression10Context || parent instanceof Cypher25Parser.Expression9Context)
+      return true;
+    if (parent instanceof Cypher25Parser.Expression8Context e8)
+      return e8.expression7().size() == 1;
+    if (parent instanceof Cypher25Parser.Expression7Context e7)
+      return e7.comparisonExpression6() == null;
+    if (parent instanceof Cypher25Parser.Expression6Context e6)
+      return e6.expression5().size() == 1;
+    if (parent instanceof Cypher25Parser.Expression5Context e5)
+      return e5.expression4().size() == 1;
+    if (parent instanceof Cypher25Parser.Expression4Context e4)
+      return e4.expression3().size() == 1;
+    if (parent instanceof Cypher25Parser.Expression3Context e3)
+      return e3.PLUS() == null && e3.MINUS() == null;
+    if (parent instanceof Cypher25Parser.Expression2Context e2)
+      return e2.postFix().isEmpty();
+    return parent instanceof Cypher25Parser.Expression1Context || parent instanceof Cypher25Parser.ParenthesizedExpressionContext;
   }
 
   /**
@@ -307,25 +311,25 @@ final class BooleanExpressionBuilder {
    * or the single argument of {@code exists()}.
    */
   private static boolean isBooleanSlot(final ParserRuleContext parent, final Cypher25Parser.ExpressionContext expression) {
-    return switch (parent) {
-      case Cypher25Parser.WhereClauseContext ignored -> true;
-      case Cypher25Parser.FilterClauseContext ignored -> true;
-      // the only expression a node, relationship or parenthesized path pattern holds directly is its inline WHERE
-      case Cypher25Parser.NodePatternContext ignored -> true;
-      case Cypher25Parser.RelationshipPatternContext ignored -> true;
-      case Cypher25Parser.ParenthesizedPathContext ignored -> true;
-      case Cypher25Parser.WhenBranchContext ignored -> true;
-      case Cypher25Parser.CaseAlternativeContext alternative -> alternative.expression(0) == expression;
-      case Cypher25Parser.ListComprehensionContext comprehension -> comprehension.whereExp == expression;
-      case Cypher25Parser.PatternComprehensionContext comprehension -> comprehension.whereExp == expression;
-      case Cypher25Parser.ListItemsPredicateContext predicate -> predicate.whereExp == expression;
-      case Cypher25Parser.FunctionArgumentContext argument -> {
-        final Cypher25Parser.FunctionInvocationContext function = functionOf(argument);
-        yield function != null && function.DISTINCT() == null && function.functionArgument().size() == 1 && "exists".equalsIgnoreCase(
-            functionName(function));
-      }
-      case null, default -> false;
-    };
+    // the only expression a node, relationship or parenthesized path pattern holds directly is its inline WHERE
+    if (parent instanceof Cypher25Parser.WhereClauseContext || parent instanceof Cypher25Parser.FilterClauseContext
+        || parent instanceof Cypher25Parser.NodePatternContext || parent instanceof Cypher25Parser.RelationshipPatternContext
+        || parent instanceof Cypher25Parser.ParenthesizedPathContext || parent instanceof Cypher25Parser.WhenBranchContext)
+      return true;
+    if (parent instanceof Cypher25Parser.CaseAlternativeContext alternative)
+      return alternative.expression(0) == expression;
+    if (parent instanceof Cypher25Parser.ListComprehensionContext comprehension)
+      return comprehension.whereExp == expression;
+    if (parent instanceof Cypher25Parser.PatternComprehensionContext comprehension)
+      return comprehension.whereExp == expression;
+    if (parent instanceof Cypher25Parser.ListItemsPredicateContext predicate)
+      return predicate.whereExp == expression;
+    if (parent instanceof Cypher25Parser.FunctionArgumentContext argument) {
+      final Cypher25Parser.FunctionInvocationContext function = functionOf(argument);
+      return function != null && function.DISTINCT() == null && function.functionArgument().size() == 1 && "exists".equalsIgnoreCase(
+          functionName(function));
+    }
+    return false;
   }
 
   /** The call an argument belongs to: the grammar has {@code functionArgument} under {@code functionInvocation} only. */

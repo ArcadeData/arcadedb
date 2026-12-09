@@ -244,7 +244,7 @@ class ParallelScanExecutionTest extends TestHelper {
       final List<String> rows = new ArrayList<>();
       final String plan = rowsAndPlan(query, rows);
       assertThat(plan).doesNotContain("(parallel");
-      assertThat(rows.getFirst()).contains("1000");
+      assertThat(rows.get(0)).contains("1000");
       database.rollback();
     });
   }
@@ -855,7 +855,7 @@ class ParallelScanExecutionTest extends TestHelper {
     // EVERY OTHER UNIT STARTS PAST THEM. NOT A POSITION HALF WAY THROUGH THE BUCKET: A UNIT OF TWO FULL PAGES IS EXACTLY WHAT
     // ITS CHANNEL HOLDS, SO EACH PRODUCER PARKS ON THE FIRST UNIT IT TAKES, AND ON A POOL OF 4 THREADS (A 4-CORE BOX) NONE
     // EVER REACHED THE MIDDLE UNIT: THE STALL WAS LEFT TO THE LEFTOVER PRODUCERS OF A SCAN THAT FOUND THAT POSITION FIRST
-    final long firstPagesEnd = 2L * ((LocalBucket) database.getSchema().getType(CANCEL_TYPE).getBuckets(false).getFirst()).getMaxRecordsInPage();
+    final long firstPagesEnd = 2L * ((LocalBucket) database.getSchema().getType(CANCEL_TYPE).getBuckets(false).get(0)).getMaxRecordsInPage();
 
     final CountDownLatch stalled = new CountDownLatch(1);
     final CountDownLatch thrown = new CountDownLatch(1);
@@ -1466,7 +1466,7 @@ class ParallelScanExecutionTest extends TestHelper {
       final String[] plan = new String[1];
       final List<String> rows = topKRun("SELECT id, x FROM OneBucket ORDER BY x DESC LIMIT 1", true, plan);
       assertThat(plan[0]).doesNotContain("parallel: ");
-      assertThat(rows.getFirst()).contains("x=1000");
+      assertThat(rows.get(0)).contains("x=1000");
     } finally {
       database.rollback();
     }

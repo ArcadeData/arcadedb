@@ -141,7 +141,7 @@ class IndexStatementTypeHierarchyGrantTest {
       assertThatThrownBy(() -> rows(query)).as(query).isInstanceOf(SecurityException.class);
 
     // The same index answers for a type whose entries the user may read
-    assertThat(rows("SELECT min(code) AS code FROM Sibling").getFirst().<String>getProperty("code")).isEqualTo("sibling");
+    assertThat(rows("SELECT min(code) AS code FROM Sibling").get(0).<String>getProperty("code")).isEqualTo("sibling");
   }
 
   /** Several aggregates in one row are each read from the index: every one of them asks the grants (issue #12284). */
@@ -160,7 +160,7 @@ class IndexStatementTypeHierarchyGrantTest {
       assertThatThrownBy(() -> rows(query)).as(query).isInstanceOf(SecurityException.class);
 
     // The same index answers for a type whose entries the user may read
-    final Result sibling = rows("SELECT min(code) AS lo, max(code) AS hi, count(*) AS n FROM Sibling").getFirst();
+    final Result sibling = rows("SELECT min(code) AS lo, max(code) AS hi, count(*) AS n FROM Sibling").get(0);
     assertThat(sibling.<String>getProperty("lo")).isEqualTo("sibling");
     assertThat(sibling.<String>getProperty("hi")).isEqualTo("sibling");
     assertThat(sibling.<Long>getProperty("n")).isEqualTo(1L);
@@ -217,9 +217,9 @@ class IndexStatementTypeHierarchyGrantTest {
     bindUserWithout("Child");
 
     assertThat(rows("SELECT FROM " + INDEX)).hasSize(3);
-    assertThat(rows("SELECT count(*) AS entries FROM " + INDEX).getFirst().<Long>getProperty("entries")).isEqualTo(3L);
-    assertThat(rows("SELECT min(code) AS code FROM Parent").getFirst().<String>getProperty("code")).isEqualTo("child");
-    assertThat(rows("SELECT max(code) AS code FROM Parent").getFirst().<String>getProperty("code")).isEqualTo("sibling");
+    assertThat(rows("SELECT count(*) AS entries FROM " + INDEX).get(0).<Long>getProperty("entries")).isEqualTo(3L);
+    assertThat(rows("SELECT min(code) AS code FROM Parent").get(0).<String>getProperty("code")).isEqualTo("child");
+    assertThat(rows("SELECT max(code) AS code FROM Parent").get(0).<String>getProperty("code")).isEqualTo("sibling");
 
     database.transaction(() -> database.command("sql", "DELETE FROM " + INDEX + " WHERE key = 'child'"));
     assertThat(rows("SELECT FROM " + INDEX)).hasSize(2);

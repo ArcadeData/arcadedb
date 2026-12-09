@@ -159,7 +159,7 @@ class RecordWriteGrantOrderTest {
 
   @Test
   void aRefusedCreateInANamedBucketAnswersTheGrantFirst() {
-    final String gatedBucket = gated.getBuckets(false).getFirst().getName();
+    final String gatedBucket = gated.getBuckets(false).get(0).getName();
     refuse(gated, SecurityDatabaseUser.ACCESS.CREATE_RECORD, SecurityDatabaseUser.ACCESS.READ_RECORD);
 
     // a record of the type itself, with a value its constraints refuse

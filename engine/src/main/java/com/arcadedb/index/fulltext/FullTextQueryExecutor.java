@@ -258,7 +258,6 @@ public class FullTextQueryExecutor {
    *
    * @param queryString the query string in Lucene syntax
    * @param limit       maximum number of results to return (-1 for unlimited)
-   *
    * @return cursor with matching documents, sorted by score descending
    */
   public IndexCursor search(final String queryString, final int limit) {
@@ -354,10 +353,10 @@ public class FullTextQueryExecutor {
       final List<RecordMatcher> shoulds = new ArrayList<>();
       for (final BooleanClause clause : bq.clauses()) {
         // collectMatches ignores a FILTER clause: no parser of ours writes one, so it is left to the index
-        final RecordMatcher matcher = clause.occur() == BooleanClause.Occur.FILTER ? null : recordMatcher(clause.query());
+        final RecordMatcher matcher = clause.getOccur() == BooleanClause.Occur.FILTER ? null : recordMatcher(clause.getQuery());
         if (matcher == null)
           return null;
-        switch (clause.occur()) {
+        switch (clause.getOccur()) {
           case MUST_NOT -> exclusions.add(matcher);
           case MUST -> musts.add(matcher);
           default -> shoulds.add(matcher);
@@ -441,9 +440,9 @@ public class FullTextQueryExecutor {
     final List<Query> requiredTerms = new ArrayList<>();
     Query disjunction = null;
     for (final BooleanClause clause : bq.clauses()) {
-      if (clause.occur() != BooleanClause.Occur.MUST)
+      if (clause.getOccur() != BooleanClause.Occur.MUST)
         return null;
-      final Query inner = unwrapSingleClause(clause.query());
+      final Query inner = unwrapSingleClause(clause.getQuery());
       if (isSingleTerm(inner))
         requiredTerms.add(inner);
       else if (disjunction == null && isTermDisjunction(inner))
@@ -484,8 +483,8 @@ public class FullTextQueryExecutor {
   /** A group of one clause that is no negation is its clause: {@code (a)} parses to a group around {@code a}. */
   private static Query unwrapSingleClause(Query query) {
     while (query instanceof final BooleanQuery bq && bq.clauses().size() == 1 && bq.getMinimumNumberShouldMatch() == 0
-        && bq.clauses().getFirst().occur() != BooleanClause.Occur.MUST_NOT)
-      query = bq.clauses().getFirst().query();
+        && bq.clauses().get(0).getOccur() != BooleanClause.Occur.MUST_NOT)
+      query = bq.clauses().get(0).getQuery();
     return query;
   }
 
@@ -502,7 +501,7 @@ public class FullTextQueryExecutor {
       if (bq.clauses().isEmpty() || bq.getMinimumNumberShouldMatch() > 0)
         return false;
       for (final BooleanClause clause : bq.clauses())
-        if (clause.occur() != BooleanClause.Occur.SHOULD || !isTermDisjunction(clause.query()))
+        if (clause.getOccur() != BooleanClause.Occur.SHOULD || !isTermDisjunction(clause.getQuery()))
           return false;
       return true;
     }
@@ -595,8 +594,8 @@ public class FullTextQueryExecutor {
       if (tokensOnly) {
         // Only the positive clauses contribute scoring tokens; recurse to capture them and skip all set intersection/merge work.
         for (final BooleanClause clause : bq.clauses())
-          if (clause.occur() != BooleanClause.Occur.MUST_NOT)
-            collectMatches(clause.query(), scoreMap);
+          if (clause.getOccur() != BooleanClause.Occur.MUST_NOT)
+            collectMatches(clause.getQuery(), scoreMap);
         return;
       }
 
@@ -611,10 +610,10 @@ public class FullTextQueryExecutor {
       boolean hasMustNotClauses = false;
 
       for (final BooleanClause clause : bq.clauses()) {
-        switch (clause.occur()) {
+        switch (clause.getOccur()) {
           case MUST -> {
             final Map<RID, AtomicInteger> termResults = new HashMap<>();
-            collectMatches(clause.query(), termResults);
+            collectMatches(clause.getQuery(), termResults);
 
             if (mustResults == null) {
               mustResults = termResults;
@@ -630,7 +629,7 @@ public class FullTextQueryExecutor {
           }
           case SHOULD -> {
             hasShouldClauses = true;
-            collectMatches(clause.query(), shouldResults);
+            collectMatches(clause.getQuery(), shouldResults);
           }
           case MUST_NOT -> hasMustNotClauses = true;
           // no parser of ours writes a FILTER clause
@@ -674,8 +673,8 @@ public class FullTextQueryExecutor {
         for (final BooleanClause clause : bq.clauses()) {
           if (groupResults.isEmpty())
             break;
-          if (clause.occur() == BooleanClause.Occur.MUST_NOT)
-            removeMatches(clause.query(), groupResults);
+          if (clause.getOccur() == BooleanClause.Occur.MUST_NOT)
+            removeMatches(clause.getQuery(), groupResults);
         }
 
       if (!writtenInPlace) {
@@ -735,11 +734,11 @@ public class FullTextQueryExecutor {
    */
   private void collectProhibitedClauses(final BooleanQuery group, final Map<RID, AtomicInteger> prohibited) {
     for (final BooleanClause clause : group.clauses())
-      if (clause.occur() == BooleanClause.Occur.MUST_NOT && isGroup(clause.query()))
-        collectExclusion(clause.query(), prohibited);
+      if (clause.getOccur() == BooleanClause.Occur.MUST_NOT && isGroup(clause.getQuery()))
+        collectExclusion(clause.getQuery(), prohibited);
     for (final BooleanClause clause : group.clauses())
-      if (clause.occur() == BooleanClause.Occur.MUST_NOT && !isGroup(clause.query()))
-        collectExclusion(clause.query(), prohibited);
+      if (clause.getOccur() == BooleanClause.Occur.MUST_NOT && !isGroup(clause.getQuery()))
+        collectExclusion(clause.getQuery(), prohibited);
   }
 
   /** Adds to {@code prohibited} the records {@code query} matches, as a MUST_NOT clause does: its tokens are negative. */
@@ -1450,7 +1449,7 @@ public class FullTextQueryExecutor {
   private static void collectFuzzyQueries(final Query query, final List<FuzzyQuery> fuzzyQueries) {
     if (query instanceof final BooleanQuery bq) {
       for (final BooleanClause clause : bq.clauses())
-        collectFuzzyQueries(clause.query(), fuzzyQueries);
+        collectFuzzyQueries(clause.getQuery(), fuzzyQueries);
     } else if (query instanceof final BoostQuery bq)
       collectFuzzyQueries(bq.getQuery(), fuzzyQueries);
     else if (query instanceof final FuzzyQuery fq)

@@ -43,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Unit coverage for the shape comparison behind the eager read/write barrier of issue #7171.
  * <p>
- * {@code CypherEagerWriteBarrierIssue7171Test} pins the observable behaviour through whole queries; this
+ * {@code CypherEagerWriteRegressionTest.EagerWriteBarrier} pins the observable behaviour through whole queries; this
  * pins the decision itself, so a change to one rule (label matching, an untyped relationship pattern,
  * skipping an already-bound variable, the aggregation and barrier resets) says which rule it broke.
  *

@@ -392,19 +392,19 @@ public class SuffixIdentifier extends SimpleNode {
   public Object execute(final Object currentValue, final CommandContext context) {
     if (currentValue == null)
       return execute((Result) null, context);
-    else if (currentValue instanceof Result result)
+    if (currentValue instanceof Result result)
       return execute(result, context);
-    else if (currentValue instanceof Identifiable identifiable)
+    if (currentValue instanceof Identifiable identifiable)
       return execute(identifiable, context);
-    else if (currentValue instanceof JSONObject json)
+    if (currentValue instanceof JSONObject json)
       return execute(json.toMap(), context);
-    else if (currentValue instanceof Map map)
+    if (currentValue instanceof Map map)
       return execute(map, context);
-    else if (currentValue instanceof CommandContext commandContext)
+    if (currentValue instanceof CommandContext commandContext)
       return execute(commandContext);
-    else if (currentValue instanceof Iterable iterable)
+    if (currentValue instanceof Iterable iterable)
       return execute(iterable, context);
-    else if (currentValue instanceof Iterator iterator)
+    if (currentValue instanceof Iterator iterator)
       return execute(iterator, context);
     return null; // TODO other cases?
   }
@@ -493,17 +493,19 @@ public class SuffixIdentifier extends SimpleNode {
       throw new CommandSemanticException("Cannot set the property '" + propertyName()
           + "': the property it belongs to has no value. Set it to a MAP first");
 
-    switch (target) {
-    case Result result -> setValueAsResult(result, value, context);
-    case Identifiable identifiable -> setValueAsIdentifiable(identifiable, value, context);
+    if (target instanceof Result result)
+      setValueAsResult(result, value, context);
+    else if (target instanceof Identifiable identifiable)
+      setValueAsIdentifiable(identifiable, value, context);
     // No JSONObject arm: it implements Map<String, Object>, so the Map one takes it, and takes the object ITSELF.
     // That is the fix - the arm that used to sit here passed json.toMap(), a fresh LinkedHashMap built out of the
     // element tree, so the write landed in a copy nothing ever read back: the same lost write as #8027, one level
     // down (PR #8093 review).
-    case Map map -> setValueAsMap(map, value, context);
-    default -> throw new CommandSemanticException("Cannot set the property '" + propertyName()
-        + "': the value it belongs to is of type " + target.getClass().getSimpleName() + ", and only a MAP or a document can be written into");
-    }
+    else if (target instanceof Map map)
+      setValueAsMap(map, value, context);
+    else
+      throw new CommandSemanticException("Cannot set the property '" + propertyName()
+          + "': the value it belongs to is of type " + target.getClass().getSimpleName() + ", and only a MAP or a document can be written into");
   }
 
   /** The name of the property this suffix addresses, for the messages that refuse a write that cannot land. */

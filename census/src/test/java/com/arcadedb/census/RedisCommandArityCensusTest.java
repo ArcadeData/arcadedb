@@ -164,7 +164,7 @@ class RedisCommandArityCensusTest {
     if ("ALPHA".equals(command))
       return 0;
     // COMPARED WITH THE VALUE A CALL RETURNED, WITH A WORD HELD IN A LOCAL FIRST, AND IGNORING THE CASE
-    if ("ZETA".equalsIgnoreCase((String) arguments.getFirst()))
+    if ("ZETA".equalsIgnoreCase((String) arguments.get(0)))
       return 4;
     final String held = "ETA";
     if (command.equals(held))

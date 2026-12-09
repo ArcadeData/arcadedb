@@ -83,7 +83,7 @@ class PromQLEvaluationLimitsTest extends TestHelper {
     // 5 series at each of 10 steps fit
     final MatrixResult result = (MatrixResult) evaluator.evaluateRange(expr, 1_000L, 10_000L, 1_000L);
     assertThat(result.series()).hasSize(5);
-    assertThat(result.series().getFirst().values()).hasSize(10);
+    assertThat(result.series().get(0).values()).hasSize(10);
   }
 
   @Test
@@ -109,7 +109,7 @@ class PromQLEvaluationLimitsTest extends TestHelper {
 
     final MatrixResult result = (MatrixResult) evaluator.evaluateRange(expr, 31_000L, 60_000L, 1_000L);
     assertThat(result.series()).hasSize(1);
-    assertThat(result.series().getFirst().values()).hasSize(30);
+    assertThat(result.series().get(0).values()).hasSize(30);
   }
 
   @Test
@@ -124,7 +124,7 @@ class PromQLEvaluationLimitsTest extends TestHelper {
     final InstantVector sum = (InstantVector) evaluator.evaluateInstant(
         new PromQLParser("sum_over_time(limits_left[1m]) + sum_over_time(limits_right[1m])").parse(), 60_000L);
     assertThat(sum.samples()).hasSize(1);
-    assertThat(sum.samples().getFirst().value()).isEqualTo(2 * 1830.0);
+    assertThat(sum.samples().get(0).value()).isEqualTo(2 * 1830.0);
 
     // and a window alone is still refused past the cap
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 40L);
@@ -153,7 +153,7 @@ class PromQLEvaluationLimitsTest extends TestHelper {
     final InstantVector fits = (InstantVector) evaluator.evaluateInstant(
         new PromQLParser("count_over_time(limits_window[10s])").parse(), 300_000L);
     assertThat(fits.samples()).hasSize(1);
-    assertThat(fits.samples().getFirst().value()).isEqualTo(10.0);
+    assertThat(fits.samples().get(0).value()).isEqualTo(10.0);
   }
 
   @Test
@@ -211,7 +211,7 @@ class PromQLEvaluationLimitsTest extends TestHelper {
 
     final InstantVector answer = (InstantVector) evaluator.evaluateInstant(
         new PromQLParser("count_over_time(limits_released[1d])").parse(), 12_000_000L);
-    assertThat(answer.samples().getFirst().value()).isEqualTo(12_000.0);
+    assertThat(answer.samples().get(0).value()).isEqualTo(12_000.0);
     assertThat(context.getQueryHeapTracker().getUsedBytes()).isZero();
     assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
 

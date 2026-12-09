@@ -440,7 +440,7 @@ class GrpcNestingDepthTest extends BaseGraphServerTest {
       assertThat(error).as("the call must be answered").isNull();
       assertThat(messages).hasSize(1);
       assertThat(completed).isTrue();
-      return messages.getFirst();
+      return messages.get(0);
     }
 
     void assertRefusedAsTooDeep() {

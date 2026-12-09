@@ -89,7 +89,7 @@ class MultiPageRecordSpaceReuseTest extends TestHelper {
     }
 
     private LocalBucket bucket() {
-      return (LocalBucket) database.getSchema().getType(type).getBuckets(false).getFirst();
+      return (LocalBucket) database.getSchema().getType(type).getBuckets(false).get(0);
     }
 
     /** Deletes the records of {@code slots} and inserts, for each, a new one in the same transaction. */
@@ -218,7 +218,7 @@ class MultiPageRecordSpaceReuseTest extends TestHelper {
     database.getSchema().buildDocumentType().withName(TYPE).withTotalBuckets(1).create();
     final RID[] rid = new RID[1];
     database.transaction(() -> rid[0] = database.newDocument(TYPE).set("b", content(1, RECORD_LEN)).save().getIdentity());
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getType(TYPE).getBuckets(false).getFirst();
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType(TYPE).getBuckets(false).get(0);
     final int pages = bucket.getTotalPages();
     database.transaction(() -> database.deleteRecord(rid[0].asDocument()));
 
@@ -236,7 +236,7 @@ class MultiPageRecordSpaceReuseTest extends TestHelper {
     final int length = 200_000;
     final RID[] rid = new RID[1];
     database.transaction(() -> rid[0] = database.newDocument(TYPE).set("b", content(1, length)).save().getIdentity());
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getType(TYPE).getBuckets(false).getFirst();
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType(TYPE).getBuckets(false).get(0);
     final int pages = bucket.getTotalPages();
     assertThat(pages).as("the record is a chain of several pages").isGreaterThanOrEqualTo(4);
 
@@ -280,7 +280,7 @@ class MultiPageRecordSpaceReuseTest extends TestHelper {
   @Test
   void recordsAroundTheCapacityOfAPageReuseTheFreedPages() {
     database.getSchema().buildDocumentType().withName("Probe").withTotalBuckets(1).create();
-    final LocalBucket probe = (LocalBucket) database.getSchema().getType("Probe").getBuckets(false).getFirst();
+    final LocalBucket probe = (LocalBucket) database.getSchema().getType("Probe").getBuckets(false).get(0);
     // what an empty page of the bucket offers a record: the room behind its header and its record table
     final int room = probe.getPageSize() - BasePage.PAGE_HEADER_SIZE - LocalBucket.PAGE_RECORD_TABLE_OFFSET
         - probe.getMaxRecordsInPage() * Binary.INT_SERIALIZED_SIZE;

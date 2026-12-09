@@ -110,10 +110,10 @@ class AdvancedFacetParserTest extends TestHelper {
 
   @Test
   void afterTakesAParameter() {
-    assertThat(((TermsFacetSpec) facetsOf("SELECT FROM Asset FACETS brand TERMS AFTER :c", Map.of("c", "Nike")).getFirst()).after())
+    assertThat(((TermsFacetSpec) facetsOf("SELECT FROM Asset FACETS brand TERMS AFTER :c", Map.of("c", "Nike")).get(0)).after())
         .isEqualTo("Nike");
-    assertThat(((TermsFacetSpec) facetsOf("SELECT FROM Asset FACETS fileSize TERMS AFTER 7").getFirst()).after()).isEqualTo(7);
-    assertThat(((TermsFacetSpec) facetsOf("SELECT FROM Asset FACETS fileSize TERMS AFTER -7 ORDER BY VALUE ASC").getFirst()).after())
+    assertThat(((TermsFacetSpec) facetsOf("SELECT FROM Asset FACETS fileSize TERMS AFTER 7").get(0)).after()).isEqualTo(7);
+    assertThat(((TermsFacetSpec) facetsOf("SELECT FROM Asset FACETS fileSize TERMS AFTER -7 ORDER BY VALUE ASC").get(0)).after())
         .isEqualTo(-7);
   }
 
@@ -239,7 +239,7 @@ class AdvancedFacetParserTest extends TestHelper {
 
   @Test
   void bucketAndSubqueryTargetsPlanWithoutTheSchemaChecks() {
-    final String bucket = database.getSchema().getType("Asset").getBuckets(false).getFirst().getName();
+    final String bucket = database.getSchema().getType("Asset").getBuckets(false).get(0).getName();
     // brand is a STRING: against the Asset type STATS is refused, a bucket or subquery has no type to refuse it with at planning
     assertThat(database.query("sql", "EXPLAIN SELECT FROM bucket:" + bucket + " FACETS brand STATS").hasNext()).isTrue();
     assertThat(database.query("sql", "EXPLAIN SELECT FROM (SELECT FROM Asset) FACETS price HIERARCHY").hasNext()).isTrue();

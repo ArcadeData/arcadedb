@@ -79,16 +79,20 @@ final class SchemaValueNesting {
 
   /** The values {@code value} holds, or {@code null} when it holds none: a scalar, which is not nested. */
   private static Iterable<?> membersOf(final Object value) {
-    return switch (value) {
-      case Map<?, ?> map -> map.values();
-      // written as the JSON of its properties, so the levels of those count
-      case Document document -> document.toMap(false).values();
-      case Iterable<?> iterable -> iterable;
-      case JsonObject json -> json.asMap().values();
-      case Object[] array -> Arrays.asList(array);
-      // written as a JSON array too: a level that holds no more
-      case Object array when array.getClass().isArray() -> Collections.emptyList();
-      case null, default -> null;
-    };
+    if (value instanceof Map<?, ?> map)
+      return map.values();
+    // written as the JSON of its properties, so the levels of those count
+    if (value instanceof Document document)
+      return document.toMap(false).values();
+    if (value instanceof Iterable<?> iterable)
+      return iterable;
+    if (value instanceof JsonObject json)
+      return json.asMap().values();
+    if (value instanceof Object[] array)
+      return Arrays.asList(array);
+    // written as a JSON array too: a level that holds no more
+    if (value != null && value.getClass().isArray())
+      return Collections.emptyList();
+    return null;
   }
 }

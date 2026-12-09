@@ -246,7 +246,7 @@ public final class CypherSchemaCommands {
       final CypherConstraintRegistry.Entry entry) {
     if (entry.propertyType() != null)
       return entry.propertyType();
-    final Property property = entry.properties().isEmpty() ? null : type.getPropertyIfExists(entry.properties().getFirst());
+    final Property property = entry.properties().isEmpty() ? null : type.getPropertyIfExists(entry.properties().get(0));
     return property != null ? cypherTypeOf(property.getType(), SecurityHelper.readableOfType(database, property)) : null;
   }
 
@@ -434,10 +434,10 @@ public final class CypherSchemaCommands {
     }
     for (final MultiTypeIndexes.Entry entry : logicalEntries) {
       final List<TypeIndex> members = MultiTypeIndexes.resolve(database.getSchema(), entry.name());
-      final String neoType = indexType(members.getFirst());
+      final String neoType = indexType(members.get(0));
       if (statement.getIndexType() != null && !statement.getIndexType().equals(neoType))
         continue;
-      found.add(new Object[] { members.getFirst(), neoType, entry.relationship(), entry.labels(), null, entry.name(), null });
+      found.add(new Object[] { members.get(0), neoType, entry.relationship(), entry.labels(), null, entry.name(), null });
     }
     found.sort(Comparator.comparing(o -> (String) o[5]));
 
@@ -512,7 +512,7 @@ public final class CypherSchemaCommands {
   private static String indexCreateStatement(final TypeIndex index, final String name, final String neoType, final boolean edge,
       final List<String> labels, final Map<String, Object> indexConfig) {
     if (index.getType() == Schema.INDEX_TYPE.COLUMNAR)
-      return columnarCreateStatement(index, labels.getFirst());
+      return columnarCreateStatement(index, labels.get(0));
     final String variable = edge ? "r" : "n";
     final StringJoiner props = new StringJoiner(", ");
     for (final String property : index.getPropertyNames())

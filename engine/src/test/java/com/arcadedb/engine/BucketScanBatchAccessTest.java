@@ -72,7 +72,7 @@ class BucketScanBatchAccessTest {
     database = factory.create();
 
     final DocumentType type = database.getSchema().buildDocumentType().withName(TYPE).withTotalBuckets(1).create();
-    bucket = (LocalBucket) type.getBuckets(false).getFirst();
+    bucket = (LocalBucket) type.getBuckets(false).get(0);
 
     database.transaction(() -> {
       for (int i = 0; i < RECORDS; i++)

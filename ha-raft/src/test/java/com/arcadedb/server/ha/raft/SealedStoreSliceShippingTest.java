@@ -140,7 +140,7 @@ class SealedStoreSliceShippingTest {
 
       assertThat(slices).hasSize(3);
       assertThat(slices).allSatisfy(slice -> assertThat(slice.bytes()).isNotEmpty());
-      assertThat(slices.getLast().last()).isTrue();
+      assertThat(slices.get(slices.size() - 1).last()).isTrue();
     }
 
     // ---- the wire format -------------------------------------------------------------------------------------
@@ -166,7 +166,7 @@ class SealedStoreSliceShippingTest {
       assertThat(decoded.sealedFileBlobs()).isEmpty();
       assertThat(decoded.sealedFileChunks()).hasSize(1);
 
-      final TsSealedChunk back = decoded.sealedFileChunks().getFirst();
+      final TsSealedChunk back = decoded.sealedFileChunks().get(0);
       assertThat(back.typeName()).isEqualTo(TYPE);
       assertThat(back.shardIndex()).isEqualTo(2);
       assertThat(back.fileName()).isEqualTo(FILE);
@@ -193,7 +193,7 @@ class SealedStoreSliceShippingTest {
 
       assertThat(decoded.moreChunksFollow()).isTrue();
       assertThat(decoded.sealedFileChunks()).hasSize(1);
-      assertThat(decoded.sealedFileChunks().getFirst().last()).isFalse();
+      assertThat(decoded.sealedFileChunks().get(0).last()).isFalse();
       assertThat(decoded.schemaJson()).isEmpty();
       assertThat(decoded.walEntries()).isEmpty();
     }
@@ -411,7 +411,7 @@ class SealedStoreSliceShippingTest {
       assertThat(slices).as("every byte must still ship - a short list here is silent follower divergence")
           .hasSize(overTheBound);
       assertThat(slices.stream().filter(TsSealedChunk::last).count()).as("exactly one slice publishes").isEqualTo(1);
-      assertThat(slices.getLast().last()).isTrue();
+      assertThat(slices.get(slices.size() - 1).last()).isTrue();
 
       final ByteArrayOutputStream reassembled = new ByteArrayOutputStream();
       long nextOffset = 0;
@@ -494,7 +494,7 @@ class SealedStoreSliceShippingTest {
     void threeFullBudgetFinalSlicesCannotShareOnePublishingEntry() {
       final List<TsSealedChunk> finalSlices = new ArrayList<>();
       for (int shard = 0; shard < 3; shard++)
-        finalSlices.add(RaftReplicatedDatabase.sliceSealedBlob(storeOf(shard, 3), SEALED_BUDGET, DB).getLast());
+        finalSlices.add(RaftReplicatedDatabase.sliceSealedBlob(storeOf(shard, 3), SEALED_BUDGET, DB).get(RaftReplicatedDatabase.sliceSealedBlob(storeOf(shard, 3), SEALED_BUDGET, DB).size() - 1));
 
       assertThatThrownBy(() -> RaftTransactionBroker.splitSchemaEntry(DB, SCHEMA_JSON, Collections.emptyMap(),
           Collections.emptyMap(), List.of(new byte[512]), List.of(Map.of()), Collections.emptyList(), finalSlices,
@@ -543,8 +543,8 @@ class SealedStoreSliceShippingTest {
       final List<RaftReplicatedDatabase.SealedSlicePlan> plans = RaftReplicatedDatabase.planSealedShipping(
           List.of(small, big), SEALED_BUDGET, publishingCapacity(), DB);
 
-      assertThat(plans.getFirst().sliced()).as("a 600-byte store needs no slicing").isFalse();
-      assertThat(plans.getLast().sliced()).isTrue();
+      assertThat(plans.get(0).sliced()).as("a 600-byte store needs no slicing").isFalse();
+      assertThat(plans.get(plans.size() - 1).sliced()).isTrue();
       assertThat(encodedPublishingEntrySize(List.of(small, big))).isLessThanOrEqualTo(ENTRY_CAP);
     }
 

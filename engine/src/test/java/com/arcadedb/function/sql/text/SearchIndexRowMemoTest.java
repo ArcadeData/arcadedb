@@ -145,7 +145,7 @@ class SearchIndexRowMemoTest extends TestHelper {
     target.addAll(all.subList(10, 20));
     target.add(deleted);
     target.add(foreign[0]);
-    target.add(new RID(all.getFirst().getBucketId(), 999_999L));
+    target.add(new RID(all.get(0).getBucketId(), 999_999L));
 
     final Map<String, Object> params = Map.of("q", "alpha");
     final String condition = "(SEARCH_INDEX('Doc[title]', :q) = true OR SEARCH_INDEX('Doc[body]', :q) = true)";
@@ -297,8 +297,8 @@ class SearchIndexRowMemoTest extends TestHelper {
     // a wildcard is answered by the complete search, cached for the statement after the first row: what is left per row is the
     // evaluation itself, which is what is counted
     final Object[] arguments = { "Doc[title]", "alph*" };
-    final Document record = all.getFirst().asDocument();
-    final long threadId = Thread.currentThread().threadId();
+    final Document record = all.get(0).asDocument();
+    final long threadId = Thread.currentThread().getId();
 
     for (int i = 0; i < 5_000; i++)
       function.execute(null, record, null, arguments, context);

@@ -127,7 +127,7 @@ final class MongoKeys {
     for (final TypeIndex index : type.getAllIndexes(false)) {
       if (!index.isUnique() || index.getPropertyNames().size() != 1)
         continue;
-      final String property = index.getPropertyNames().getFirst();
+      final String property = index.getPropertyNames().get(0);
       if (isKeyProperty(property) && !ID_KEY.equals(property)) {
         if (result == null)
           result = new ArrayList<>();
@@ -159,7 +159,7 @@ final class MongoKeys {
 
   static TypeIndex findIdKeyIndex(final DocumentType type) {
     for (final TypeIndex index : type.getAllIndexes(false))
-      if (index.isUnique() && index.getPropertyNames().size() == 1 && ID_KEY.equals(index.getPropertyNames().getFirst()))
+      if (index.isUnique() && index.getPropertyNames().size() == 1 && ID_KEY.equals(index.getPropertyNames().get(0)))
         return index;
     return null;
   }

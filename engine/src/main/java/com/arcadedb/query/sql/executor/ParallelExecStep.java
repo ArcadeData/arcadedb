@@ -141,8 +141,8 @@ public class ParallelExecStep extends AbstractExecutionStep {
       final List<ExecutionStep> steps = subExecutionPlans.get(current).getSteps();
       // The exact class, on purpose: a subclass or another step that reads the entries may serve its rows another way than the plain
       // index read the hand-off knows, and then the rows are read and discarded below
-      if (!steps.isEmpty() && steps.getLast().getClass() == GetValueFromIndexEntryStep.class) {
-        final GetValueFromIndexEntryStep values = (GetValueFromIndexEntryStep) steps.getLast();
+      if (!steps.isEmpty() && steps.get(steps.size() - 1).getClass() == GetValueFromIndexEntryStep.class) {
+        final GetValueFromIndexEntryStep values = (GetValueFromIndexEntryStep) steps.get(steps.size() - 1);
         skipped += values.skipUnloaded(context, n - skipped, typeFilter);
         if (!values.skipRanOut())
           break;

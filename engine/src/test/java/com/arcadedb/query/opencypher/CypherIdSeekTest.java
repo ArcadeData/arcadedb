@@ -66,7 +66,7 @@ class CypherIdSeekTest {
     });
     nodeIds = column("SELECT @rid AS id FROM N ORDER BY i");
     edgeIds = column("SELECT @rid AS id FROM R ORDER BY j");
-    otherId = column("SELECT @rid AS id FROM Other").getFirst();
+    otherId = column("SELECT @rid AS id FROM Other").get(0);
   }
 
   @AfterEach

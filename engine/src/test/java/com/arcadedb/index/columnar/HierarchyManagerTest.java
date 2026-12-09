@@ -184,7 +184,7 @@ class HierarchyManagerTest extends TestHelper {
       } finally {
         ColumnarIndexManager.onMarkForTesting = null;
       }
-      final int tagBucket = database.getSchema().getType(ColumnarTestData.TAG_TYPE).getBucketIds(false).getFirst();
+      final int tagBucket = database.getSchema().getType(ColumnarTestData.TAG_TYPE).getBucketIds(false).get(0);
       final int inEdges = database.getSchema()
           .getBucketByName(((DatabaseInternal) database).getGraphEngine().getEdgesBucketName(tagBucket, Vertex.DIRECTION.IN)).getFileId();
       // only edge-list pages changed: the bump comes from watching them
@@ -417,7 +417,7 @@ class HierarchyManagerTest extends TestHelper {
           views.add(future.get(HANG_MS, TimeUnit.MILLISECONDS));
         assertThat(manager.rebuildCount()).isEqualTo(before + 1);
         for (final HierarchyView view : views) {
-          assertThat(view).isSameAs(views.getFirst());
+          assertThat(view).isSameAs(views.get(0));
           assertThat(parentValues(view, "a/d")).containsExactly("x");
         }
       } finally {
@@ -454,7 +454,7 @@ class HierarchyManagerTest extends TestHelper {
   void tagTypeWithItsOwnColumnarIndexStillBumps() throws Exception {
     database.command("sql", "CREATE INDEX ON Tag (path) COLUMNAR");
     assertThat(columnar().awaitCaughtUp(HANG_MS)).isTrue();
-    final int tagBucket = database.getSchema().getType(ColumnarTestData.TAG_TYPE).getBucketIds(false).getFirst();
+    final int tagBucket = database.getSchema().getType(ColumnarTestData.TAG_TYPE).getBucketIds(false).get(0);
     assertThat(columnar().isProjected(tagBucket)).isTrue();
 
     // a key update writes the Tag bucket only: a projected file, whose marks must reach its watchers too
@@ -967,7 +967,7 @@ class HierarchyManagerTest extends TestHelper {
       HierarchyView view = capturingWarnings(warnings, () -> manager.view());
       assertThat(view.cycleNodes()).isEqualTo(3);
       assertThat(cycleWarnings(warnings)).hasSize(1);
-      assertThat(cycleWarnings(warnings).getFirst()).contains("'" + INDEX_NAME + "'");
+      assertThat(cycleWarnings(warnings).get(0)).contains("'" + INDEX_NAME + "'");
 
       // a rebuild with the same cycle: no new WARNING
       warnings.clear();

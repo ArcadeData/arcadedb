@@ -131,7 +131,7 @@ final class TypePredicateBuilder {
       throw new CommandParsingException("UnsupportedFeature: a list of lists is not supported in " + where);
     if (type.isVector())
       throw new CommandParsingException("UnsupportedFeature: a list of vectors is not supported in " + where);
-    return new CypherTypeName(CypherTypeName.LIST, type.name(), isNonNull(suffixes.getFirst().typeNullability()), type.nonNull());
+    return new CypherTypeName(CypherTypeName.LIST, type.name(), isNonNull(suffixes.get(0).typeNullability()), type.nonNull());
   }
 
   /**

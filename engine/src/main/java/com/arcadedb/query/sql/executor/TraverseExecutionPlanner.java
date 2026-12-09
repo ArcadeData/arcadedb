@@ -261,7 +261,7 @@ public class TraverseExecutionPlanner {
 
   private void handleClustersAsTarget(final SelectExecutionPlan plan, final List<Bucket> clusters, final CommandContext context) {
     if (clusters.size() == 1) {
-      final FetchFromClusterExecutionStep step = new FetchFromClusterExecutionStep(bucketIdOf(clusters.getFirst(), context), context);
+      final FetchFromClusterExecutionStep step = new FetchFromClusterExecutionStep(bucketIdOf(clusters.get(0), context), context);
       plan.chain(step);
     } else {
       final int[] bucketIds = new int[clusters.size()];

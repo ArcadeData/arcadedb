@@ -268,7 +268,7 @@ class RedisDeclaredLengthTest extends BaseRedisServerTest {
   }
 
   private static long allocatedBytes(final Thread thread) {
-    return ((ThreadMXBean) ManagementFactory.getThreadMXBean()).getThreadAllocatedBytes(thread.threadId());
+    return ((ThreadMXBean) ManagementFactory.getThreadMXBean()).getThreadAllocatedBytes(thread.getId());
   }
 
   @Override

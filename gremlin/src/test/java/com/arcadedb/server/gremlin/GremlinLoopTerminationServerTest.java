@@ -84,7 +84,7 @@ class GremlinLoopTerminationServerTest extends AbstractGremlinServerIT {
       assertThat(entry.getOutcome()).isEqualTo(RunningQuery.Outcome.TERMINATED);
 
       // The worker serves the next request
-      assertThat(client.submit("g.inject(1).count()").all().get().getFirst().getLong()).isEqualTo(1L);
+      assertThat(client.submit("g.inject(1).count()").all().get().get(0).getLong()).isEqualTo(1L);
     } finally {
       cluster.close();
     }

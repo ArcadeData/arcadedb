@@ -416,7 +416,7 @@ class CypherBoundVariableMatchRegressionTest {
     private long count(final String query) {
       final List<Result> rows = rows(query);
       assertThat(rows).hasSize(1);
-      return ((Number) rows.getFirst().getProperty("c")).longValue();
+      return ((Number) rows.get(0).getProperty("c")).longValue();
     }
 
     // Regression: #12621
@@ -444,9 +444,9 @@ class CypherBoundVariableMatchRegressionTest {
     void nullBoundRelationshipInAnOptionalMatchKeepsTheRowWithNulls() {
       final List<Result> rows = rows(NULL_R + "OPTIONAL MATCH (x)-[r]->(y) RETURN x.n AS x, y.n AS y, r");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<Object>getProperty("x")).isNull();
-      assertThat(rows.getFirst().<Object>getProperty("y")).isNull();
-      assertThat(rows.getFirst().<Object>getProperty("r")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("x")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("y")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("r")).isNull();
     }
 
     // Regression: #12621
@@ -481,7 +481,7 @@ class CypherBoundVariableMatchRegressionTest {
     void nonNullBoundRelationshipStillConstrainsTheHop() {
       final List<Result> rows = rows("MATCH (a:P {n: 'A'})-[r:K]->(b) WITH r MATCH (c)-[r]->(d) RETURN c.n + '->' + d.n AS e");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<String>getProperty("e")).isEqualTo("A->B");
+      assertThat(rows.get(0).<String>getProperty("e")).isEqualTo("A->B");
       assertThat(count("MATCH (a:P {n: 'A'})-[r:K]->(b) WITH r MATCH ()-[r]->() RETURN count(*) AS c")).isEqualTo(1L);
       assertThat(count("MATCH ()-[r:K]->() WITH r MATCH ()-[r]->() RETURN count(*) AS c")).isEqualTo(2L);
     }
@@ -560,14 +560,14 @@ class CypherBoundVariableMatchRegressionTest {
     void optionalHopToNullTargetKeepsTheRowWithNull() {
       final List<Result> rows = rows(NULL_X + "OPTIONAL MATCH (a)-[:S]->(x) RETURN a.id AS a, x.id AS x");
       assertThat(rows).hasSize(1);
-      assertThat(((Number) rows.getFirst().getProperty("a")).intValue()).isZero();
-      assertThat((Object) rows.getFirst().getProperty("x")).isNull();
+      assertThat(((Number) rows.get(0).getProperty("a")).intValue()).isZero();
+      assertThat((Object) rows.get(0).getProperty("x")).isNull();
 
       assertThat(rows(NULL_X + "OPTIONAL MATCH (a)-[:S*1..2]->(x) RETURN a.id AS a, x.id AS x")).hasSize(1)
           .allSatisfy(r -> assertThat((Object) r.getProperty("x")).isNull());
 
       final List<Result> counts = rows(NULL_X + "OPTIONAL MATCH (a)-[:S]->(x) RETURN count(x) AS c");
-      assertThat(((Number) counts.getFirst().getProperty("c")).longValue()).isZero();
+      assertThat(((Number) counts.get(0).getProperty("c")).longValue()).isZero();
     }
 
     // Regression: #12728
@@ -589,8 +589,8 @@ class CypherBoundVariableMatchRegressionTest {
       assertThat(rows(NULL_X + "MATCH (y)-[:S]->(x) RETURN y.id AS y, x.id AS x")).isEmpty();
       final List<Result> rows = rows(NULL_X + "OPTIONAL MATCH (y)-[:S]->(x) RETURN y.id AS y, x.id AS x");
       assertThat(rows).hasSize(1);
-      assertThat((Object) rows.getFirst().getProperty("y")).isNull();
-      assertThat((Object) rows.getFirst().getProperty("x")).isNull();
+      assertThat((Object) rows.get(0).getProperty("y")).isNull();
+      assertThat((Object) rows.get(0).getProperty("x")).isNull();
     }
 
     // Regression: #12728
@@ -601,7 +601,7 @@ class CypherBoundVariableMatchRegressionTest {
 
       final List<Result> rows = rows(NULL_X + "OPTIONAL MATCH (a) ((p)-[:S]->(q)){1,2} (x) RETURN a.id AS a, x.id AS x");
       assertThat(rows).hasSize(1);
-      assertThat((Object) rows.getFirst().getProperty("x")).isNull();
+      assertThat((Object) rows.get(0).getProperty("x")).isNull();
     }
 
     // Regression: #12728
@@ -640,7 +640,7 @@ class CypherBoundVariableMatchRegressionTest {
     private Object single(final String query) {
       final List<Result> rows = rows(query);
       assertThat(rows).hasSize(1);
-      return rows.getFirst().getProperty("v");
+      return rows.get(0).getProperty("v");
     }
   }
 
@@ -756,8 +756,8 @@ class CypherBoundVariableMatchRegressionTest {
       // the optional form keeps the row and the link as it was
       final List<Result> optional = rows(linkToBo + "OPTIONAL MATCH (c)-[:knows]->(m) RETURN c.name AS c, m AS m");
       assertThat(optional).hasSize(1);
-      assertThat((Object) optional.getFirst().getProperty("c")).isEqualTo("Cy");
-      assertThat((Object) optional.getFirst().getProperty("m")).isEqualTo(bo);
+      assertThat((Object) optional.get(0).getProperty("c")).isEqualTo("Cy");
+      assertThat((Object) optional.get(0).getProperty("m")).isEqualTo(bo);
     }
 
     // Regression: #13534
@@ -765,22 +765,22 @@ class CypherBoundVariableMatchRegressionTest {
     void optionalHopToALinkKeepsTheRowAndTheBinding() {
       final List<Result> rows = rows(LINK_M + "OPTIONAL MATCH (c)-[:knows]->(m) RETURN c.name AS c, m AS m");
       assertThat(rows).hasSize(1);
-      assertThat((Object) rows.getFirst().getProperty("c")).isEqualTo("Cy");
-      assertThat((Object) rows.getFirst().getProperty("m")).isEqualTo(ada);
+      assertThat((Object) rows.get(0).getProperty("c")).isEqualTo("Cy");
+      assertThat((Object) rows.get(0).getProperty("m")).isEqualTo(ada);
 
       final List<Result> withRel = rows(LINK_M + "OPTIONAL MATCH (c)-[r:knows]->(m) RETURN m AS m, r AS r");
       assertThat(withRel).hasSize(1);
-      assertThat((Object) withRel.getFirst().getProperty("m")).isEqualTo(ada);
-      assertThat((Object) withRel.getFirst().getProperty("r")).isNull();
+      assertThat((Object) withRel.get(0).getProperty("m")).isEqualTo(ada);
+      assertThat((Object) withRel.get(0).getProperty("r")).isNull();
 
       final List<Result> varLength = rows(LINK_M + "OPTIONAL MATCH (c)-[:knows*1..2]->(m) RETURN m AS m");
       assertThat(varLength).hasSize(1);
-      assertThat((Object) varLength.getFirst().getProperty("m")).isEqualTo(ada);
+      assertThat((Object) varLength.get(0).getProperty("m")).isEqualTo(ada);
 
       final List<Result> reversed = rows(LINK_M + "OPTIONAL MATCH (y)-[:knows]->(m) RETURN y AS y, m AS m");
       assertThat(reversed).hasSize(1);
-      assertThat((Object) reversed.getFirst().getProperty("y")).isNull();
-      assertThat((Object) reversed.getFirst().getProperty("m")).isEqualTo(ada);
+      assertThat((Object) reversed.get(0).getProperty("y")).isNull();
+      assertThat((Object) reversed.get(0).getProperty("m")).isEqualTo(ada);
     }
 
     // Regression: #13534
@@ -802,7 +802,7 @@ class CypherBoundVariableMatchRegressionTest {
       assertThat(rows(LINK_M + "MATCH (c) ((p)-[:knows]->(q))+ (m) RETURN m.name AS name")).isEmpty();
       final List<Result> rows = rows(LINK_M + "OPTIONAL MATCH (c) ((p)-[:knows]->(q)){1,2} (m) RETURN m AS m");
       assertThat(rows).hasSize(1);
-      assertThat((Object) rows.getFirst().getProperty("m")).isEqualTo(ada);
+      assertThat((Object) rows.get(0).getProperty("m")).isEqualTo(ada);
     }
 
     // Regression: #13534
@@ -898,7 +898,7 @@ class CypherBoundVariableMatchRegressionTest {
     private Object single(final String query) {
       final List<Result> rows = rows(query);
       assertThat(rows).hasSize(1);
-      return rows.getFirst().getProperty("v");
+      return rows.get(0).getProperty("v");
     }
   }
 
@@ -938,7 +938,7 @@ class CypherBoundVariableMatchRegressionTest {
     private long count(final String query) {
       final List<Result> rows = rows(query);
       assertThat(rows).hasSize(1);
-      return ((Number) rows.getFirst().getProperty("rows")).longValue();
+      return ((Number) rows.get(0).getProperty("rows")).longValue();
     }
 
     // Regression: #11761
@@ -954,8 +954,8 @@ class CypherBoundVariableMatchRegressionTest {
           OPTIONAL MATCH (n), (d:Node)
           RETURN n, d""");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<Object>getProperty("n")).isNull();
-      assertThat(rows.getFirst().<Object>getProperty("d")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("n")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("d")).isNull();
     }
 
     // Regression: #11761
@@ -977,9 +977,9 @@ class CypherBoundVariableMatchRegressionTest {
           RETURN a.id AS aid, b.id AS bid, c.id AS cid
           ORDER BY cid""");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<Object>getProperty("aid")).isEqualTo(3);
-      assertThat(rows.getFirst().<Object>getProperty("bid")).isNull();
-      assertThat(rows.getFirst().<Object>getProperty("cid")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("aid")).isEqualTo(3);
+      assertThat(rows.get(0).<Object>getProperty("bid")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("cid")).isNull();
 
       assertThat(count("""
           MATCH (a:Node {id: 3})
@@ -1071,8 +1071,8 @@ class CypherBoundVariableMatchRegressionTest {
           OPTIONAL MATCH p = (n), (d:Node)
           RETURN p, d""");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<Object>getProperty("p")).isNull();
-      assertThat(rows.getFirst().<Object>getProperty("d")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("p")).isNull();
+      assertThat(rows.get(0).<Object>getProperty("d")).isNull();
 
       assertThat(count("""
           MATCH (a:Node {id: 1})

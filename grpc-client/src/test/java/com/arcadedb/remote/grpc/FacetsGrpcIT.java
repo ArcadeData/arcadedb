@@ -229,7 +229,7 @@ class FacetsGrpcIT extends BaseGrpcClientServerTest {
     }
     assertThat(remoteRows).hasSize(6);
     assertThat(remoteRows).isEqualTo(embeddedRows);
-    assertThat(remoteRows.getFirst().get("count")).isInstanceOf(Long.class);
+    assertThat(remoteRows.get(0).get("count")).isInstanceOf(Long.class);
   }
 
   private static Set<Object> termValues(final FacetResult result) {
@@ -311,11 +311,11 @@ class FacetsGrpcIT extends BaseGrpcClientServerTest {
 
     final List<QueryResult> messages = rawStream(EMPTY_QUERY, StreamQueryRequest.RetrievalMode.CURSOR);
     assertThat(messages).hasSize(1);
-    assertThat(messages.getFirst().getRecordsCount()).isZero();
-    assertThat(messages.getFirst().getIsLastBatch()).isTrue();
-    assertThat(messages.getFirst().hasFacets()).isTrue();
+    assertThat(messages.get(0).getRecordsCount()).isZero();
+    assertThat(messages.get(0).getIsLastBatch()).isTrue();
+    assertThat(messages.get(0).hasFacets()).isTrue();
 
-    final FacetResults facets = FacetProtocol.fromProto(messages.getFirst().getFacets(), ProtoUtils::fromGrpcValue);
+    final FacetResults facets = FacetProtocol.fromProto(messages.get(0).getFacets(), ProtoUtils::fromGrpcValue);
     assertThat(facets.exact()).isTrue();
     for (final String alias : facets.aliases()) {
       final FacetResult result = facets.get(alias);
@@ -337,8 +337,8 @@ class FacetsGrpcIT extends BaseGrpcClientServerTest {
 
     final List<QueryResult> empty = rawStream(EMPTY_QUERY, StreamQueryRequest.RetrievalMode.MATERIALIZE_ALL);
     assertThat(empty).hasSize(1);
-    assertThat(empty.getFirst().getIsLastBatch()).isTrue();
-    assertThat(empty.getFirst().hasFacets()).isTrue();
+    assertThat(empty.get(0).getIsLastBatch()).isTrue();
+    assertThat(empty.get(0).hasFacets()).isTrue();
 
     try (final ResultSet rs = database.queryStream("sql", QUERY, getDefaultConfig(), BATCH, StreamQueryRequest.RetrievalMode.MATERIALIZE_ALL)) {
       assertThat(rs.stream().count()).isEqualTo(rows);
@@ -364,8 +364,8 @@ class FacetsGrpcIT extends BaseGrpcClientServerTest {
           assertThat(batch.facets()).as("batch %d of %d", i, batches.size()).isNull();
       }
       assertThat(rows).isEqualTo(embeddedRowCount(query));
-      assertThat(batches.getLast().isLastBatch()).isTrue();
-      assertSameFacets(batches.getLast().facets(), query);
+      assertThat(batches.get(batches.size() - 1).isLastBatch()).isTrue();
+      assertSameFacets(batches.get(batches.size() - 1).facets(), query);
     }
   }
 

@@ -97,8 +97,8 @@ class Issue12132LightEdgeElementIdTest {
         final BoltPath path = BoltStructureMapper.toPath(rs.next().getProperty("p"));
         assertThat(path.getNodes()).hasSize(2);
         assertThat(path.getRelationships()).hasSize(1);
-        assertThat(path.getRelationships().getFirst().getId()).isNegative();
-        elementIds.add(path.getRelationships().getFirst().getElementId());
+        assertThat(path.getRelationships().get(0).getId()).isNegative();
+        elementIds.add(path.getRelationships().get(0).getElementId());
       }
       assertThat(elementIds).hasSize(2).doesNotHaveDuplicates();
     }

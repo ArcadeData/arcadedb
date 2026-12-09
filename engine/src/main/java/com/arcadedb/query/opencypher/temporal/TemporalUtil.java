@@ -605,17 +605,18 @@ public final class TemporalUtil {
    * HTTP JSON serialization and the SQL conversions use, is unchanged.
    */
   public static String toCypherString(final CypherTemporalValue value) {
-    return switch (value) {
-      case CypherLocalTime t -> formatTime(t.getValue());
-      case CypherTime t -> formatTime(t.getValue().toLocalTime()) + t.getValue().getOffset();
-      case CypherLocalDateTime t -> t.getValue().toLocalDate() + "T" + formatTime(t.getValue().toLocalTime());
-      case CypherDateTime t -> {
-        final ZonedDateTime zoned = t.getValue();
-        final String base = zoned.toLocalDate() + "T" + formatTime(zoned.toLocalTime()) + zoned.getOffset();
-        yield zoned.getZone() instanceof ZoneOffset ? base : base + "[" + zoned.getZone().getId() + "]";
-      }
-      default -> value.toString();
-    };
+    if (value instanceof CypherLocalTime t)
+      return formatTime(t.getValue());
+    if (value instanceof CypherTime t)
+      return formatTime(t.getValue().toLocalTime()) + t.getValue().getOffset();
+    if (value instanceof CypherLocalDateTime t)
+      return t.getValue().toLocalDate() + "T" + formatTime(t.getValue().toLocalTime());
+    if (value instanceof CypherDateTime t) {
+      final ZonedDateTime zoned = t.getValue();
+      final String base = zoned.toLocalDate() + "T" + formatTime(zoned.toLocalTime()) + zoned.getOffset();
+      return zoned.getZone() instanceof ZoneOffset ? base : base + "[" + zoned.getZone().getId() + "]";
+    }
+    return value.toString();
   }
 
   /** {@code HH:mm:ss}, then the fraction of a second without trailing zeros, if any (up to 9 digits). */
@@ -632,7 +633,10 @@ public final class TemporalUtil {
         digits--;
       }
       final String fraction = Integer.toString(nano);
-      text.append('.').repeat('0', digits - fraction.length()).append(fraction);
+      text.append('.');
+      for (int pad = digits - fraction.length(); pad > 0; pad--)
+        text.append('0');
+      text.append(fraction);
     }
     return text.toString();
   }

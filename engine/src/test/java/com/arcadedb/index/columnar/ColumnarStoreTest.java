@@ -108,8 +108,8 @@ class ColumnarStoreTest {
     try {
       final DocumentType type = database.getSchema().buildDocumentType().withName("Asset").withTotalBuckets(1).create();
       type.createProperty("brand", Type.STRING);
-      final int bucketFileId = type.getBuckets(false).getFirst().getFileId();
-      final String bucketName = type.getBuckets(false).getFirst().getName();
+      final int bucketFileId = type.getBuckets(false).get(0).getFileId();
+      final String bucketName = type.getBuckets(false).get(0).getName();
       final Path root = Path.of(database.getDatabasePath());
       final Path bucketDir = ColumnarStore.createBucketDir(root, bucketFileId);
       final ColumnarManifest manifest = new ColumnarManifest(1, bucketFileId, bucketName, MAX_RECORDS_IN_PAGE, new ColumnDefinition[0],
@@ -206,7 +206,7 @@ class ColumnarStoreTest {
         DeadSetFile.read(dir.resolve(reloaded.segments().get(1).deadFile()), MAX_RECORDS_IN_PAGE))) {
       assertThat(reader.live().cardinality()).isEqualTo(0);
     }
-    final ColumnarManifest.DictionaryEntry dictionaryEntry = reloaded.dictionaries().getFirst();
+    final ColumnarManifest.DictionaryEntry dictionaryEntry = reloaded.dictionaries().get(0);
     assertThat(dictionaryEntry.file()).isEqualTo("dict-11.1.dic");
     final GlobalDictionary reopened = GlobalDictionary.open(dir.resolve(dictionaryEntry.file()), dictionaryEntry.bytes(),
         dictionaryEntry.entries());

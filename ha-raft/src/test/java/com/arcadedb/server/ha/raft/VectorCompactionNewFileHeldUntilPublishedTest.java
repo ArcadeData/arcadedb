@@ -146,7 +146,7 @@ class VectorCompactionNewFileHeldUntilPublishedTest {
     final AtomicLong lastIndex = new AtomicLong();
     final CountDownLatch compactionEntryAppended = new CountDownLatch(1);
     final ArcadeStateMachine[] leaderStateMachine = new ArcadeStateMachine[1];
-    final int bucketFileId = leaderDb.getSchema().getType("Work").getBuckets(false).getFirst().getFileId();
+    final int bucketFileId = leaderDb.getSchema().getType("Work").getBuckets(false).get(0).getFileId();
     final Object blocker = new Object();
     final Set<Integer> createdByCompaction = ConcurrentHashMap.newKeySet();
 

@@ -181,7 +181,7 @@ class Issue13087GremlinResultSetLimitTest {
     bindUser(quota(QUOTA));
     final List<Object> rows = values("g.V().hasLabel('Item').values('k').toList()");
     assertThat(rows).hasSize(1);
-    assertThat((Collection<?>) rows.getFirst()).hasSize(QUOTA);
+    assertThat((Collection<?>) rows.get(0)).hasSize(QUOTA);
   }
 
   /** The fluent API and a bytecode request build the same traversal a script does, and no source instruction lifts the quota. */

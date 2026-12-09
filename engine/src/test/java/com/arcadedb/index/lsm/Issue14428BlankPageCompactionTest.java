@@ -217,12 +217,12 @@ class Issue14428BlankPageCompactionTest extends TestHelper {
     try {
       assertThat(index.scheduleCompaction()).isTrue();
       assertThatThrownBy(index::compact).isInstanceOf(IndexException.class).hasRootCauseInstanceOf(PageCorruptionException.class)
-          .hasRootCauseMessage(severe.getFirst());
+          .hasRootCauseMessage(severe.get(0));
     } finally {
       LogManager.instance().setLogger(previous);
     }
 
-    assertThat(severe.getFirst()).contains("page " + blankPage).contains("fileId=" + compactedFileId);
+    assertThat(severe.get(0)).contains("page " + blankPage).contains("fileId=" + compactedFileId);
     assertOldFilesAreKept(index, mutable, fileId, filesBefore);
     assertThat(mutable.getSubIndex()).isSameAs(compacted);
     assertThat(compacted.getFileId()).isEqualTo(compactedFileId);

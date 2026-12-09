@@ -352,7 +352,7 @@ class Issue14462CompactionDurableBeforeDropTest extends TestHelper {
   }
 
   private TypeIndex typeIndex() {
-    return database.getSchema().getType(TYPE_NAME).getIndexesByProperties("eid").getFirst();
+    return database.getSchema().getType(TYPE_NAME).getIndexesByProperties("eid").get(0);
   }
 
   private LSMTreeIndex bucketIndex() {

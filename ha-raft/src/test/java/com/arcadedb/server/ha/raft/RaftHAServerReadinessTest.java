@@ -35,12 +35,18 @@ import org.apache.ratis.server.RaftConfiguration;
 import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.util.LifeCycle;
+import org.apache.ratis.util.ProtoUtils;
 import org.junit.jupiter.api.Test;
 
+import static com.arcadedb.server.ha.raft.RaftHAServer.reportedCommitIndexOf;
+import static com.arcadedb.server.ha.raft.TrafficReadiness.isBehindLeaderCommit;
 import static com.arcadedb.server.ha.raft.TrafficReadiness.isDivisionLifecycleHealthy;
 import static com.arcadedb.server.ha.raft.TrafficReadiness.isEmptyLogInMultiPeerCluster;
 import static com.arcadedb.server.ha.raft.TrafficReadiness.isReadyForTrafficState;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Unit tests for the {@link TrafficReadiness#isReadyForTrafficState} predicate behind the issue #4834 fix.

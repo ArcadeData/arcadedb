@@ -75,7 +75,7 @@ class CoarseClockTest {
     ticker.start();
 
     ticker.interrupt();
-    ticker.join(Duration.ofSeconds(30));
+    ticker.join(Duration.ofSeconds(30).toMillis());
 
     assertThat(ticker.isAlive()).as("the isolate tear-down waits for the ticker: it must exit on the interrupt").isFalse();
   }
@@ -87,7 +87,7 @@ class CoarseClockTest {
     ticker.start();
 
     ticker.interrupt();
-    ticker.join(Duration.ofMillis(CoarseClock.RESOLUTION_MS * 20));
+    ticker.join(CoarseClock.RESOLUTION_MS * 20);
 
     assertThat(ticker.isAlive()).as("on the JVM nothing owns the ticker: an interrupt must not kill it").isTrue();
   }

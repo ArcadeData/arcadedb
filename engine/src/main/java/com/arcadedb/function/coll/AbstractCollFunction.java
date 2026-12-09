@@ -23,6 +23,7 @@ import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.utility.LongRangeList;
+import com.arcadedb.utility.NumberUtils;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -99,12 +100,11 @@ public abstract class AbstractCollFunction implements StatelessFunction {
     return result;
   }
 
-  /** Clamps a whole number to the int range (Math.clamp(long, int, int) is Java 21). */
+  /**
+   * JDK17: clamps a whole number to the int range, as upstream's {@code Math.clamp(long, int, int)} (Java 21). Delegates to
+   * {@link NumberUtils#saturateToInt}, the reviewed authority of the narrowing census (WholeNumberArgumentsTest).
+   */
   protected static int clampToInt(final long value) {
-    if (value > Integer.MAX_VALUE)
-      return Integer.MAX_VALUE;
-    if (value < Integer.MIN_VALUE)
-      return Integer.MIN_VALUE;
-    return Math.toIntExact(value);
+    return NumberUtils.saturateToInt(value);
   }
 }

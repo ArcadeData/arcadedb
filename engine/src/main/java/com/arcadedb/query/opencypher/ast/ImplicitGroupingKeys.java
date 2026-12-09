@@ -58,8 +58,7 @@ public final class ImplicitGroupingKeys {
   }
 
   private static List<String> collect(final Expression expression, List<String> variables) {
-    switch (expression) {
-    case MapProjectionExpression projection -> {
+    if (expression instanceof MapProjectionExpression projection) {
       if (projection.containsAggregation()) {
         if (variables == null)
           variables = new ArrayList<>(2);
@@ -69,55 +68,45 @@ public final class ImplicitGroupingKeys {
       for (final MapProjectionExpression.ProjectionElement element : projection.getElements())
         if (element.isKeyExpression())
           variables = collect(element.getExpression(), variables);
-    }
-    case FunctionCallExpression function -> {
+    } else if (expression instanceof FunctionCallExpression function) {
       if (!function.isAggregation())
         for (final Expression argument : function.getArguments())
           variables = collect(argument, variables);
-    }
-    case MapExpression map -> {
+    } else if (expression instanceof MapExpression map) {
       for (final Expression entry : map.getEntries().values())
         variables = collect(entry, variables);
-    }
-    case ListExpression list -> {
+    } else if (expression instanceof ListExpression list) {
       for (final Expression element : list.getElements())
         variables = collect(element, variables);
-    }
-    case ArithmeticExpression arithmetic -> {
+    } else if (expression instanceof ArithmeticExpression arithmetic) {
       variables = collect(arithmetic.getLeft(), variables);
       variables = collect(arithmetic.getRight(), variables);
-    }
-    case ListIndexExpression index -> {
+    } else if (expression instanceof ListIndexExpression index) {
       variables = collect(index.getListExpression(), variables);
       variables = collect(index.getIndexExpression(), variables);
-    }
-    case ListSliceExpression slice -> {
+    } else if (expression instanceof ListSliceExpression slice) {
       variables = collect(slice.getListExpression(), variables);
       variables = collect(slice.getFromExpression(), variables);
       variables = collect(slice.getToExpression(), variables);
-    }
-    case ChainedPropertyAccessExpression chained -> variables = collect(chained.getBaseExpression(), variables);
-    case BooleanWrapperExpression wrapper -> {
+    } else if (expression instanceof ChainedPropertyAccessExpression chained)
+      variables = collect(chained.getBaseExpression(), variables);
+    else if (expression instanceof BooleanWrapperExpression wrapper) {
       // Planning-time only: the operands are gathered first, since the walk takes a callback and the list is rebuilt
       final List<Expression> operands = new ArrayList<>(2);
       BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(), operands::add);
       for (final Expression operand : operands)
         variables = collect(operand, variables);
-    }
-    case ComparisonExpressionWrapper wrapper -> {
+    } else if (expression instanceof ComparisonExpressionWrapper wrapper) {
       variables = collect(wrapper.getComparison().getLeft(), variables);
       variables = collect(wrapper.getComparison().getRight(), variables);
-    }
-    case TernaryLogicalExpression logical -> {
+    } else if (expression instanceof TernaryLogicalExpression logical) {
       variables = collect(logical.getLeft(), variables);
       variables = collect(logical.getRight(), variables);
-    }
-    // The initial value and the list run once per group; the body runs per element, over names reduce() binds
-    case ReduceExpression reduce -> {
+    } else if (expression instanceof ReduceExpression reduce) {
+      // The initial value and the list run once per group; the body runs per element, over names reduce() binds
       variables = collect(reduce.getInitialValue(), variables);
       variables = collect(reduce.getListExpression(), variables);
-    }
-    case CaseExpression caseExpression -> {
+    } else if (expression instanceof CaseExpression caseExpression) {
       if (caseExpression.getCaseExpression() != null)
         variables = collect(caseExpression.getCaseExpression(), variables);
       for (final CaseAlternative alternative : caseExpression.getAlternatives()) {
@@ -127,10 +116,7 @@ public final class ImplicitGroupingKeys {
       if (caseExpression.getElseExpression() != null)
         variables = collect(caseExpression.getElseExpression(), variables);
     }
-    case null, default -> {
-      // A leaf, or a shape that does not keep its operands once per group
-    }
-    }
+    // Otherwise a leaf, or a shape that does not keep its operands once per group
     return variables;
   }
 }

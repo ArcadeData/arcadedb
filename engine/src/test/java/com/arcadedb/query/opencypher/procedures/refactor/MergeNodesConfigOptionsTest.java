@@ -59,7 +59,7 @@ class MergeNodesConfigOptionsTest extends TestHelper {
   private Object value(final String cypher, final String column) {
     final List<Result> rows = rows(cypher);
     assertThat(rows).hasSize(1);
-    return rows.getFirst().getProperty(column);
+    return rows.get(0).getProperty(column);
   }
 
   /** A number, a string or a list of numbers. The stored integers come back as Integer or Long depending on the path that wrote them: compared as longs. */

@@ -279,7 +279,7 @@ class FacetFallbackTest extends TestHelper {
 
     // upper case as well: its values differ from the raw property, so a facet that read the property instead would fail
     final List<FacetSpec> facets = compile("x: brand.toLowerCase() TERMS TOP 1000, y: brand.toUpperCase() TERMS TOP 1000");
-    assertThat(facets.getFirst().property()).isNull();
+    assertThat(facets.get(0).property()).isNull();
     for (final String where : WHERES) {
       final FacetResults results = execute(TYPE, where, facets);
       assertThat(results.get("x").source()).isEqualTo("scan");

@@ -347,7 +347,7 @@ class GroupedVectorSearchTest {
 
         assertThat(clusters).as("a query at the centre of cluster %d must answer the %d groups nearest to it, got %s",
             cluster, LIMIT, clusters).containsExactlyInAnyOrderElementsOf(expected);
-        assertThat(clusters.getFirst()).as("and the nearest row must belong to cluster %d itself", cluster)
+        assertThat(clusters.get(0)).as("and the nearest row must belong to cluster %d itself", cluster)
             .isEqualTo(cluster);
       }
     }
@@ -799,8 +799,8 @@ class GroupedVectorSearchTest {
       final List<Pair<RID, Float>> grouped = grouped(3, 1);
       assertThat(ridsOf(grouped)).as("the same index, vector and instant must not answer a groupBy query from a stale corpus")
           .containsExactlyInAnyOrderElementsOf(fresh);
-      assertThat(grouped.getFirst().getSecond()).as("and the nearest row must be the nearest row")
-          .isEqualTo(ungrouped.getFirst().getSecond());
+      assertThat(grouped.get(0).getSecond()).as("and the nearest row must be the nearest row")
+          .isEqualTo(ungrouped.get(0).getSecond());
       assertWellFormed(grouped);
 
       assertThat(stat("groupedSearchesMergingDelta"))
@@ -943,7 +943,7 @@ class GroupedVectorSearchTest {
       createSchema();
       insertBaseVertices();
 
-      final RID shared = vectorIndex().findNeighborsFromVector(query(), 1).getFirst().getFirst();
+      final RID shared = vectorIndex().findNeighborsFromVector(query(), 1).get(0).getFirst();
       assertThat(vectorIndex().requeueIntoDeltaBufferForTest(shared))
           .as("the nearest record has to be in the graph for this to be an overlap at all").isNotNegative();
       assertThat(deltaCount()).as("and in the delta buffer as well, which is the whole point").isPositive();
@@ -1427,10 +1427,10 @@ class GroupedVectorSearchTest {
       final List<Result> grouped = query(
           "SELECT expand(`vector.neighbors`('P[embedding]', ?, 3, { groupBy: 'grp', groupSize: 1 }))", query);
 
-      assertThat(plain.getFirst().<Integer>getProperty("pid")).isEqualTo(42);
-      assertThat(grouped.getFirst().<Integer>getProperty("pid")).isEqualTo(42);
-      assertThat(grouped.getFirst().<Float>getProperty("distance")).isCloseTo(0f, within(1e-5f));
-      assertThat(plain.getFirst().<Float>getProperty("distance")).isCloseTo(0f, within(1e-5f));
+      assertThat(plain.get(0).<Integer>getProperty("pid")).isEqualTo(42);
+      assertThat(grouped.get(0).<Integer>getProperty("pid")).isEqualTo(42);
+      assertThat(grouped.get(0).<Float>getProperty("distance")).isCloseTo(0f, within(1e-5f));
+      assertThat(plain.get(0).<Float>getProperty("distance")).isCloseTo(0f, within(1e-5f));
 
       // Past the self-match the two answers are free to differ: the grouped path reranks BINARY_RERANK_OVERSAMPLE times the
       // candidates of the plain one on a graph built in parallel, so it can find a nearer neighbour the plain search missed.
@@ -1449,7 +1449,7 @@ class GroupedVectorSearchTest {
           "SELECT expand(`vector.neighbors`('P[embedding]', ?, 3, { groupBy: 'grp', groupSize: 1, maxDistance: 0.01 }))",
           query);
       assertThat(bounded).hasSize(1);
-      assertThat(bounded.getFirst().<Integer>getProperty("pid")).isEqualTo(42);
+      assertThat(bounded.get(0).<Integer>getProperty("pid")).isEqualTo(42);
     }
 
     /**
@@ -1526,8 +1526,8 @@ class GroupedVectorSearchTest {
       final List<Pair<RID, Float>> restricted = index.findNeighborsFromVectorForGroups(self, Set.of(group), 2, 128, null, groupOf,
           0.01f);
       assertThat(restricted).hasSize(1);
-      assertThat(restricted.getFirst().getFirst()).isEqualTo(ridOfPid(7));
-      assertThat(restricted.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
+      assertThat(restricted.get(0).getFirst()).isEqualTo(ridOfPid(7));
+      assertThat(restricted.get(0).getSecond()).isCloseTo(0f, within(1e-5f));
     }
 
     /**

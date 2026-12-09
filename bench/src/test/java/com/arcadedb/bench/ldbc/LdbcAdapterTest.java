@@ -60,12 +60,12 @@ class LdbcAdapterTest {
     assertThat(bfs.warmup()).isZero();
     assertThat(bfs.status()).isEqualTo(CaseResult.Status.OK);
     assertThat(bfs.metrics()).hasSize(1);
-    assertThat(bfs.metrics().getFirst().name()).isEqualTo("processing_s");
-    assertThat(bfs.metrics().getFirst().unit()).isEqualTo("s");
-    assertThat(bfs.metrics().getFirst().better()).isEqualTo(Metric.Better.LOWER);
-    assertThat(bfs.metrics().getFirst().median()).isEqualTo(1.84);
-    assertThat(bfs.metrics().getFirst().values()).containsExactly(1.84);
-    assertThat(find(r, "oltp-sssp").metrics().getFirst().median()).isEqualTo(11.3);
+    assertThat(bfs.metrics().get(0).name()).isEqualTo("processing_s");
+    assertThat(bfs.metrics().get(0).unit()).isEqualTo("s");
+    assertThat(bfs.metrics().get(0).better()).isEqualTo(Metric.Better.LOWER);
+    assertThat(bfs.metrics().get(0).median()).isEqualTo(1.84);
+    assertThat(bfs.metrics().get(0).values()).containsExactly(1.84);
+    assertThat(find(r, "oltp-sssp").metrics().get(0).median()).isEqualTo(11.3);
   }
 
   @Test

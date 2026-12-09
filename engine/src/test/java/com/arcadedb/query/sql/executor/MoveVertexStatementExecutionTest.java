@@ -702,7 +702,7 @@ class MoveVertexStatementExecutionTest extends TestHelper {
   @Test
   void aSetCanSatisfyAMandatoryPropertyWhenMovingToABucket() {
     createIssue14552Types();
-    final String bucket = database.getSchema().getType("Issue14552Target").getBuckets(false).getFirst().getName();
+    final String bucket = database.getSchema().getType("Issue14552Target").getBuckets(false).get(0).getName();
 
     try (final ResultSet rs = database.command("sql",
         "MOVE VERTEX (SELECT FROM Issue14552Source WHERE k = 1) TO BUCKET:" + bucket + " SET m = 'x'")) {
@@ -786,7 +786,7 @@ class MoveVertexStatementExecutionTest extends TestHelper {
         assertThat(rs.next().<String>getProperty("x")).as(tail).isEqualTo("abc");
       }
 
-    final String bucket = database.getSchema().getType("Issue14552ConvTarget").getBuckets(false).getFirst().getName();
+    final String bucket = database.getSchema().getType("Issue14552ConvTarget").getBuckets(false).get(0).getName();
     try (final ResultSet rs = database.command("sql",
         "MOVE VERTEX (SELECT FROM Issue14552ConvSource LIMIT 1) TO BUCKET:" + bucket + " SET x = 'abc'")) {
       final Result moved = rs.next();

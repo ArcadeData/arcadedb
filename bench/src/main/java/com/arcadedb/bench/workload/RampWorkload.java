@@ -38,6 +38,8 @@ import java.util.Map;
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.DoubleFunction;
 
@@ -167,7 +169,16 @@ public class RampWorkload implements Workload {
     userIds = graph.userIds();
     if (userIds == null || userIds.length == 0)
       throw new IllegalStateException("the graph has no user to look up");
-    executor = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("ramp-request-", 0).factory());
+    executor = Executors.newCachedThreadPool(new ThreadFactory() {
+      private final AtomicInteger counter = new AtomicInteger();
+
+      @Override
+      public Thread newThread(final Runnable r) {
+        final Thread t = new Thread(r, "ramp-request-" + counter.getAndIncrement());
+        t.setDaemon(true);
+        return t;
+      }
+    });
     clients = new RemoteDatabase[CLIENTS];
     for (int c = 0; c < CLIENTS; c++) {
       clients[c] = RemoteClients.open(ctx.server(), GraphOltpWorkload.GRAPH_DATABASE);

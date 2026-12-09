@@ -130,7 +130,8 @@ public class DeleteStep extends AbstractExecutionStep {
             // the statement below at the first row naming that identity, so no later row is ever skipped for it
             if (deletedByAnEarlierRow(identifiable))
               return null;
-            if (identifiable.getRecord() instanceof Record record) {
+            final Record record = identifiable.getRecord();
+            if (record != null) {
               // The WHERE read the projection's columns, and the record is loaded only now: a concurrent commit since the projection
               // read it may have left a record the statement no longer selects, which is then not deleted, as UPDATE skips it
               // (issue #12593). A delete never builds on what it read, so an element row needs no such check (issue #12472)
@@ -196,9 +197,11 @@ public class DeleteStep extends AbstractExecutionStep {
         context.setVariable("current", oldCurrent);
       }
     }
-    if (answer.isElement() && answer.getElement().get() instanceof Document document
-        && document.getType() instanceof LocalDocumentType type && type.hasExternalProperties())
-      return new ResultInternal(document.detach());
+    if (answer.isElement()) {
+      final Document document = answer.getElement().get();
+      if (document.getType() instanceof LocalDocumentType type && type.hasExternalProperties())
+        return new ResultInternal(document.detach());
+    }
     return answer;
   }
 

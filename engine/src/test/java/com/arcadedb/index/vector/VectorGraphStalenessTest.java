@@ -287,7 +287,7 @@ class VectorGraphStalenessTest {
         assertThat(rs.hasNext()).isTrue();
         final List<Map<String, Object>> neighbors = rs.next().getProperty("neighbors");
         assertThat(neighbors).as("neighbors must not be empty").isNotEmpty();
-        holder[0] = (String) neighbors.getFirst().get("id");
+        holder[0] = (String) neighbors.get(0).get("id");
       });
       return holder[0];
     }
@@ -626,7 +626,7 @@ class VectorGraphStalenessTest {
           (Object) query);
       assertThat(rs.hasNext()).isTrue();
       final List<Map<String, Object>> neighbors = rs.next().getProperty("neighbors");
-      return neighbors != null && !neighbors.isEmpty() && ("doc" + doc).equals(neighbors.getFirst().get("id"));
+      return neighbors != null && !neighbors.isEmpty() && ("doc" + doc).equals(neighbors.get(0).get("id"));
     }
 
     /**
@@ -791,7 +791,7 @@ class VectorGraphStalenessTest {
               (Object) embedding(doc));
           assertThat(rs.hasNext()).isTrue();
           final List<Map<String, Object>> neighbors = rs.next().getProperty("neighbors");
-          if (neighbors != null && !neighbors.isEmpty() && id.equals(neighbors.getFirst().get("id")))
+          if (neighbors != null && !neighbors.isEmpty() && id.equals(neighbors.get(0).get("id")))
             found[0]++;
         }
       });
@@ -1090,7 +1090,7 @@ class VectorGraphStalenessTest {
         assertThat(rs.hasNext()).isTrue();
         final List<Map<String, Object>> neighbors = rs.next().getProperty("neighbors");
         assertThat(neighbors).as("neighbors of doc%d", vertex).isNotEmpty();
-        assertThat(neighbors.getFirst().get("id")).as("closest vector to doc%d", vertex).isEqualTo("doc" + vertex);
+        assertThat(neighbors.get(0).get("id")).as("closest vector to doc%d", vertex).isEqualTo("doc" + vertex);
       });
     }
   }

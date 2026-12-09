@@ -64,7 +64,7 @@ class ParseResultSetFromJsonFacetsTest {
     final ResultSet rs = RaftReplicatedDatabase.parseResultSetFromJson(body);
     final Result row = rs.next();
     for (final String alias : List.of("d", "p", "n", "s")) {
-      final Object facetValue = rs.getFacets().get(alias).buckets().getFirst().value();
+      final Object facetValue = rs.getFacets().get(alias).buckets().get(0).value();
       assertThat(facetValue).as(alias).isEqualTo(row.getProperty(alias));
       assertThat(facetValue.getClass()).as(alias).isEqualTo(row.getProperty(alias).getClass());
     }

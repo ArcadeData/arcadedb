@@ -47,40 +47,41 @@ public final class Parity {
    * are left as they are.
    */
   public static Object normalise(final Object value) {
-    return switch (value) {
-      case null -> null;
-      case String s -> s;
-      case Long l -> l;
-      case Integer i -> i.longValue();
-      case Short s -> s.longValue();
-      case Byte b -> b.longValue();
-      case Double d -> (double) (float) d.doubleValue() == d ? shortestFloat(d.floatValue()) : d;
-      case Float f -> shortestFloat(f);
-      case BigDecimal d -> d.doubleValue();
-      case BigInteger i -> i.bitLength() < 64 ? (Object) i.longValue() : i;
-      case Number n -> n.longValue(); // AtomicInteger, AtomicLong, LongAdder: the other JDK numbers are integral
-      case Map<?, ?> map -> {
-        final TreeMap<String, Object> sorted = new TreeMap<>();
-        for (final Map.Entry<?, ?> e : map.entrySet())
-          sorted.put(String.valueOf(e.getKey()), normalise(e.getValue()));
-        yield sorted;
-      }
-      case Collection<?> collection -> {
-        final List<Object> list = new ArrayList<>(collection.size());
-        for (final Object element : collection)
-          list.add(normalise(element));
-        yield list;
-      }
-      default -> {
-        if (!value.getClass().isArray())
-          yield value;
-        final int length = Array.getLength(value);
-        final List<Object> list = new ArrayList<>(length);
-        for (int i = 0; i < length; i++)
-          list.add(normalise(Array.get(value, i)));
-        yield list;
-      }
-    };
+    if (value == null)
+      return null;
+    if (value instanceof String || value instanceof Long)
+      return value;
+    if (value instanceof Integer || value instanceof Short || value instanceof Byte)
+      return ((Number) value).longValue();
+    if (value instanceof Double d)
+      return (double) (float) d.doubleValue() == d ? shortestFloat(d.floatValue()) : d;
+    if (value instanceof Float f)
+      return shortestFloat(f);
+    if (value instanceof BigDecimal d)
+      return d.doubleValue();
+    if (value instanceof BigInteger i)
+      return i.bitLength() < 64 ? (Object) i.longValue() : i;
+    if (value instanceof Number n)
+      return n.longValue(); // AtomicInteger, AtomicLong, LongAdder: the other JDK numbers are integral
+    if (value instanceof Map<?, ?> map) {
+      final TreeMap<String, Object> sorted = new TreeMap<>();
+      for (final Map.Entry<?, ?> e : map.entrySet())
+        sorted.put(String.valueOf(e.getKey()), normalise(e.getValue()));
+      return sorted;
+    }
+    if (value instanceof Collection<?> collection) {
+      final List<Object> list = new ArrayList<>(collection.size());
+      for (final Object element : collection)
+        list.add(normalise(element));
+      return list;
+    }
+    if (!value.getClass().isArray())
+      return value;
+    final int length = Array.getLength(value);
+    final List<Object> list = new ArrayList<>(length);
+    for (int i = 0; i < length; i++)
+      list.add(normalise(Array.get(value, i)));
+    return list;
   }
 
   private static Double shortestFloat(final float f) {
@@ -136,22 +137,21 @@ public final class Parity {
 
   /** The text a row is sorted by: its values with their types, so 1 and "1" do not sort as equals by accident. */
   private static String canonical(final Object value) {
-    return switch (value) {
-      case null -> "null";
-      case Map<?, ?> map -> {
-        final StringBuilder b = new StringBuilder("{");
-        for (final Map.Entry<?, ?> e : map.entrySet())
-          b.append(e.getKey()).append('=').append(canonical(e.getValue())).append(',');
-        yield b.append('}').toString();
-      }
-      case List<?> list -> {
-        final StringBuilder b = new StringBuilder("[");
-        for (final Object e : list)
-          b.append(canonical(e)).append(',');
-        yield b.append(']').toString();
-      }
-      default -> value.getClass().getSimpleName() + ':' + value;
-    };
+    if (value == null)
+      return "null";
+    if (value instanceof Map<?, ?> map) {
+      final StringBuilder b = new StringBuilder("{");
+      for (final Map.Entry<?, ?> e : map.entrySet())
+        b.append(e.getKey()).append('=').append(canonical(e.getValue())).append(',');
+      return b.append('}').toString();
+    }
+    if (value instanceof List<?> list) {
+      final StringBuilder b = new StringBuilder("[");
+      for (final Object e : list)
+        b.append(canonical(e)).append(',');
+      return b.append(']').toString();
+    }
+    return value.getClass().getSimpleName() + ':' + value;
   }
 
   private static String describe(final Object value) {

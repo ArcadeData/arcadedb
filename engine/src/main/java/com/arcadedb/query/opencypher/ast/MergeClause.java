@@ -58,7 +58,7 @@ public class MergeClause {
     if (actions.isEmpty())
       return null;
     if (actions.size() == 1)
-      return actions.getFirst();
+      return actions.get(0);
     final List<SetClause.SetItem> items = new ArrayList<>();
     for (final SetClause action : actions)
       items.addAll(action.getItems());

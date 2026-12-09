@@ -221,7 +221,7 @@ class GrpcTypeConverterArrayEncoderTest {
     final float[] vector = new float[dims];
     for (int i = 0; i < dims; i++)
       vector[i] = i * 0.001F;
-    final long thread = Thread.currentThread().threadId();
+    final long thread = Thread.currentThread().getId();
 
     int sink = 0;
     for (int i = 0; i < 3_000; i++)

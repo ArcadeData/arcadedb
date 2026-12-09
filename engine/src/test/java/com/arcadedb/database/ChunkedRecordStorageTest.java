@@ -541,7 +541,7 @@ public class ChunkedRecordStorageTest {
     @Test
     void aSlotThatChangesShapeInOneTransactionIsExcludedFromTheMerge() {
       database.transaction(() -> database.getSchema().createDocumentType("Shapes", 1).createProperty("v", Type.STRING));
-      final int fileId = database.getSchema().getType("Shapes").getBuckets(false).getFirst().getFileId();
+      final int fileId = database.getSchema().getType("Shapes").getBuckets(false).get(0).getFileId();
 
       final byte[] base = "base".getBytes();
       final byte[] image = "image".getBytes();
@@ -665,7 +665,7 @@ public class ChunkedRecordStorageTest {
         thread.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       final PageManager.PPageManagerStats after = pageManager.getStats();
       return new ConcurrentUpdateOutcome(conflicts,
@@ -1346,7 +1346,7 @@ public class ChunkedRecordStorageTest {
       }
 
       if (!errors.isEmpty())
-        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError(errors.size() + " thread(s) failed, first: " + errors.get(0), errors.get(0));
 
       assertThat(readFailures)
           .as("a record nobody writes must never fail a read, whatever its neighbours do (%d reads)", reads.get())
@@ -3252,7 +3252,7 @@ public class ChunkedRecordStorageTest {
       database.transaction(() -> {
         for (final RID filler : fillers)
           emptied(filler);
-        empties.getFirst().asDocument(true).modify().set("v", BIG).save();
+        empties.get(0).asDocument(true).modify().set("v", BIG).save();
       });
 
       assertThat((Long) bucketStats("Holes10700").get("totalPlaceholderRecords"))
@@ -3264,7 +3264,7 @@ public class ChunkedRecordStorageTest {
       checkDatabase();
 
       database.transaction(() -> {
-        assertThat(empties.getFirst().asDocument(true).getString("v")).isEqualTo(BIG);
+        assertThat(empties.get(0).asDocument(true).getString("v")).isEqualTo(BIG);
         for (int i = 1; i < empties.size(); i++)
           assertThat(empties.get(i).asDocument(true).has("v")).isFalse();
         for (final RID filler : fillers)
@@ -3274,7 +3274,7 @@ public class ChunkedRecordStorageTest {
 
       reopenDatabase();
       database.transaction(
-          () -> assertThat(database.lookupByRID(empties.getFirst(), true).asDocument().getString("v")).isEqualTo(BIG));
+          () -> assertThat(database.lookupByRID(empties.get(0), true).asDocument().getString("v")).isEqualTo(BIG));
       checkDatabase();
     }
 
@@ -3298,7 +3298,7 @@ public class ChunkedRecordStorageTest {
 
       // One transaction applies its updates in the iteration order of a map keyed by RID, and only the order "hole first" is
       // the scenario under test: empty a filler the commit applies before the growth
-      final RID grown = empties.getFirst();
+      final RID grown = empties.get(0);
       final RID hole = fillers.stream().filter(filler -> appliedFirstAtCommit(filler, grown).equals(filler)).findFirst().orElse(null);
       assertThat(hole).as("the premise: the commit applies some filler's update before the growth").isNotNull();
 
@@ -3343,14 +3343,14 @@ public class ChunkedRecordStorageTest {
         for (final RID filler : fillers)
           database.deleteRecord(filler.asDocument(true));
         // Grows past every hole: it has to spill, and the chunks it creates go through the allocator
-        empties.getFirst().asDocument(true).modify().set("v", "x".repeat(200 * 1024)).save();
+        empties.get(0).asDocument(true).modify().set("v", "x".repeat(200 * 1024)).save();
       });
 
       assertThat(countRecordsFromCounter("Deleted10700")).isEqualTo(countBefore - fillers.size());
       assertThat(countRecords("Deleted10700")).isEqualTo(countBefore - fillers.size());
       checkDatabase();
       database.transaction(() -> {
-        assertThat(empties.getFirst().asDocument(true).getString("v")).isEqualTo("x".repeat(200 * 1024));
+        assertThat(empties.get(0).asDocument(true).getString("v")).isEqualTo("x".repeat(200 * 1024));
         for (final RID filler : fillers)
           assertThat(database.existsRecord(filler)).as("deleted " + filler).isFalse();
         assertThat(sealer.asDocument(true).getString("v")).isEqualTo(SEAL);
@@ -3369,7 +3369,7 @@ public class ChunkedRecordStorageTest {
           empties.add(database.newDocument(typeName).save().getIdentity());
       });
       final RID sealer = sealFirstPage(typeName);
-      return new Layout(empties, sealer, fillersOfPageZero(empties.getLast(), sealer));
+      return new Layout(empties, sealer, fillersOfPageZero(empties.get(empties.size() - 1), sealer));
     }
 
     /** Shrinks {@code rid} to an empty document in the caller's transaction, leaving a hole where its content was. */
@@ -3438,7 +3438,7 @@ public class ChunkedRecordStorageTest {
       assertRefused(() -> database.transaction(() -> {
         other[0].asDocument(true).modify().set("v", "after").save();
         database.newDocument("Rollback10859").set("v", "inserted").save();
-        grow(page.small.getFirst());
+        grow(page.small.get(0));
       }));
 
       assertIntact("Rollback10859", countBefore);
@@ -3446,7 +3446,7 @@ public class ChunkedRecordStorageTest {
       database.transaction(() -> {
         assertThat(other[0].asDocument(true).getString("v")).as("the other update must have been rolled back")
             .isEqualTo("before");
-        assertThat(page.small.getFirst().asDocument(true).getPropertyNames()).isEmpty();
+        assertThat(page.small.get(0).asDocument(true).getPropertyNames()).isEmpty();
       });
     }
 
@@ -3460,19 +3460,19 @@ public class ChunkedRecordStorageTest {
       final long countBefore = countRecordsFromCounter("Several10859");
       assertThat((Long) bucketStats("Several10859").get("totalPlaceholderRecords")).as("the premise: no pointer yet").isZero();
 
-      database.transaction(() -> grow(page.small.getFirst()));
+      database.transaction(() -> grow(page.small.get(0)));
 
       assertThat((Long) bucketStats("Several10859").get("totalPlaceholderRecords"))
           .as("the grown record and both donors live behind a pointer now").isEqualTo(3L);
       assertIntact("Several10859", countBefore);
       database.transaction(() -> {
-        assertThat(page.small.getFirst().asDocument(true).getString("v")).isEqualTo(BIG);
+        assertThat(page.small.get(0).asDocument(true).getString("v")).isEqualTo(BIG);
         for (final RID donor : page.donors)
           assertThat(donor.asDocument(true).getPropertyNames()).isEmpty();
       });
 
       reopenDatabase();
-      database.transaction(() -> assertThat(database.lookupByRID(page.small.getFirst(), true).asDocument().getString("v"))
+      database.transaction(() -> assertThat(database.lookupByRID(page.small.get(0), true).asDocument().getString("v"))
           .isEqualTo(BIG));
       checkDatabase();
     }
@@ -3487,13 +3487,13 @@ public class ChunkedRecordStorageTest {
       final FabricatedPage page = fabricate("Content10859", 1, new int[0], true);
       final long countBefore = countRecordsFromCounter("Content10859");
 
-      database.transaction(() -> grow(page.small.getFirst()));
+      database.transaction(() -> grow(page.small.get(0)));
 
       assertThat(markerOf(page.content)).as("the content record is now the head of a chunk chain")
           .isEqualTo(-4L);
       assertIntact("Content10859", countBefore);
       database.transaction(() -> {
-        assertThat(page.small.getFirst().asDocument(true).getString("v")).isEqualTo(BIG);
+        assertThat(page.small.get(0).asDocument(true).getString("v")).isEqualTo(BIG);
         assertThat(page.placeholder.asDocument(true).getString("v")).isEqualTo(QUOTED);
       });
 
@@ -3507,7 +3507,7 @@ public class ChunkedRecordStorageTest {
 
       database.transaction(() -> database.deleteRecord(database.lookupByRID(page.placeholder, true)));
       assertIntact("Content10859", countBefore - 1);
-      database.transaction(() -> assertThat(database.lookupByRID(page.small.getFirst(), true).asDocument().getString("v"))
+      database.transaction(() -> assertThat(database.lookupByRID(page.small.get(0), true).asDocument().getString("v"))
           .isEqualTo(BIG));
     }
 
@@ -3520,19 +3520,19 @@ public class ChunkedRecordStorageTest {
     void aPlaceholderWhoseContentGivesTheBytesIsUpdatedInTheSameTransaction() {
       final FabricatedPage page = fabricate("SameTx10859", 1, new int[0], true);
       final String rewritten = "r".repeat(60);
-      assertThat(appliedFirstAtCommit(page.small.getFirst(), page.placeholder))
+      assertThat(appliedFirstAtCommit(page.small.get(0), page.placeholder))
           .as("the premise: this test pins the commit applying the placeholder's update first (its content moves off the page "
               + "before the small slot grows); the head-chunk test below pins the other order")
           .isEqualTo(page.placeholder);
 
       database.transaction(() -> {
         page.placeholder.asDocument(true).modify().set("v", rewritten).save();
-        grow(page.small.getFirst());
+        grow(page.small.get(0));
       });
 
       assertIntact("SameTx10859", 2 + page.fillers);
       database.transaction(() -> {
-        assertThat(page.small.getFirst().asDocument(true).getString("v")).isEqualTo(BIG);
+        assertThat(page.small.get(0).asDocument(true).getString("v")).isEqualTo(BIG);
         assertThat(page.placeholder.asDocument(true).getString("v")).isEqualTo(rewritten);
       });
     }
@@ -3546,7 +3546,7 @@ public class ChunkedRecordStorageTest {
     @Test
     void aPlaceholderWhoseContentHeadChunkGivesTheBytesIsUpdatedInTheSameTransaction() {
       final FabricatedPage page = fabricate("Head10859", 2, new int[0], true);
-      database.transaction(() -> grow(page.small.getFirst()));
+      database.transaction(() -> grow(page.small.get(0)));
       assertThat(markerOf(page.content)).as("the premise: the placeholder's content is a chunk chain").isEqualTo(-4L);
 
       final String rewritten = "r".repeat(70);

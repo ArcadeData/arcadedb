@@ -269,7 +269,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
 
       if (nestedTxLevel <= 0) {
         final InternalExecutionPlan sub = stm.createExecutionPlan(scriptContext);
-        if (rowCap > 0 && stm == statements.getLast() && (stm instanceof SelectStatement || stm instanceof MatchStatement))
+        if (rowCap > 0 && stm == statements.get(statements.size() - 1) && (stm instanceof SelectStatement || stm instanceof MatchStatement))
           sub.applyRowCap(rowCap);
         plan.chain(sub);
       } else

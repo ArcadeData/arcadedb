@@ -527,7 +527,7 @@ public class RedisQueryEngine implements QueryEngine {
       throw new CommandParsingException("Empty Redis command");
     }
 
-    final String cmd = parts.getFirst().toUpperCase(Locale.ENGLISH);
+    final String cmd = parts.get(0).toUpperCase(Locale.ENGLISH);
     // the table the RESP wire path uses (#9161): a surplus argument is no longer an amount, a missing one no longer defaults, and
     // a hash command takes the count of the form it is written in (#11783)
     try {

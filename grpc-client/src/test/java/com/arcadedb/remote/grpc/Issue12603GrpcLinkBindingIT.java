@@ -104,7 +104,7 @@ class Issue12603GrpcLinkBindingIT extends BaseGrpcClientServerTest {
 
     final Result row = grpc.query("sql", "SELECT friend, friends, byName FROM " + me).next();
     assertResolves(row.getProperty("friend"));
-    assertResolves(row.<List<Object>>getProperty("friends").getFirst());
+    assertResolves(row.<List<Object>>getProperty("friends").get(0));
     assertResolves(row.<Map<String, Object>>getProperty("byName").get("x"));
   }
 
@@ -129,7 +129,7 @@ class Issue12603GrpcLinkBindingIT extends BaseGrpcClientServerTest {
 
   private void assertLinksResolve(final Document doc) throws Exception {
     assertResolves(doc.get("friend"));
-    assertResolves(doc.getList("friends").getFirst());
+    assertResolves(doc.getList("friends").get(0));
     assertResolves(doc.getMap("byName").get("x"));
   }
 

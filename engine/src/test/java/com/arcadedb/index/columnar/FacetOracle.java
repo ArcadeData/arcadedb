@@ -589,16 +589,23 @@ public final class FacetOracle {
 
   /** The instant of a date value counted in {@code unit} since the epoch, floored; null for a value that is not a date. */
   private static Long epochIn(final Object raw, final ChronoUnit unit) {
-    final Instant instant = switch (raw) {
-      case Date date -> date.toInstant();
-      case Calendar calendar -> calendar.toInstant();
-      case Instant i -> i;
-      case LocalDateTime dateTime -> dateTime.toInstant(ZoneOffset.UTC);
-      case LocalDate date -> date.atStartOfDay(ZoneOffset.UTC).toInstant();
-      case ZonedDateTime dateTime -> dateTime.toInstant();
-      case OffsetDateTime dateTime -> dateTime.toInstant();
-      default -> null;
-    };
+    final Instant instant;
+    if (raw instanceof Date date)
+      instant = date.toInstant();
+    else if (raw instanceof Calendar calendar)
+      instant = calendar.toInstant();
+    else if (raw instanceof Instant i)
+      instant = i;
+    else if (raw instanceof LocalDateTime dateTime)
+      instant = dateTime.toInstant(ZoneOffset.UTC);
+    else if (raw instanceof LocalDate date)
+      instant = date.atStartOfDay(ZoneOffset.UTC).toInstant();
+    else if (raw instanceof ZonedDateTime dateTime)
+      instant = dateTime.toInstant();
+    else if (raw instanceof OffsetDateTime dateTime)
+      instant = dateTime.toInstant();
+    else
+      instant = null;
     if (instant == null)
       return null;
     final long seconds = instant.getEpochSecond();

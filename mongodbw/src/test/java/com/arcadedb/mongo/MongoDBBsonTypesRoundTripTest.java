@@ -380,10 +380,10 @@ public class MongoDBBsonTypesRoundTripTest extends BaseMongoServerTest {
     collection.insertOne(new Document("_id", 69).append("ref", oid));
     final List<Document> equal = collection.find(new Document("ref", new Document("$eq", oid))).into(new ArrayList<>());
     assertThat(equal).hasSize(1);
-    assertThat(equal.getFirst().get("_id")).isEqualTo(69);
+    assertThat(equal.get(0).get("_id")).isEqualTo(69);
     final List<Document> notEqual = collection.find(new Document("ref", new Document("$ne", oid))).into(new ArrayList<>());
     assertThat(notEqual).hasSize(1);
-    assertThat(notEqual.getFirst().get("_id")).isEqualTo(68);
+    assertThat(notEqual.get(0).get("_id")).isEqualTo(68);
   }
 
   @Test

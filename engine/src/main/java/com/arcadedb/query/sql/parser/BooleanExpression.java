@@ -230,9 +230,9 @@ public abstract class BooleanExpression extends SimpleNode {
       if (shape instanceof NotBlock not && !not.negate && not.sub != null)
         shape = not.sub;
       else if (shape instanceof AndBlock and && and.subBlocks.size() == 1)
-        shape = and.subBlocks.getFirst();
+        shape = and.subBlocks.get(0);
       else if (shape instanceof OrBlock or && or.subBlocks != null && or.subBlocks.size() == 1)
-        shape = or.subBlocks.getFirst();
+        shape = or.subBlocks.get(0);
       else
         break;
     }

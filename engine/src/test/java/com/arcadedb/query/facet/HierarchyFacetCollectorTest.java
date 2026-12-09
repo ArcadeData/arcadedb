@@ -677,8 +677,8 @@ class HierarchyFacetCollectorTest extends TestHelper {
   @Timeout(300)
   void compactedBucketStillMapsByValue() throws Exception {
     load(1, 300);
-    final String bucketName = database.getSchema().getType(TYPE).getBuckets(false).getFirst().getName();
-    final int bucketId = database.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId();
+    final String bucketName = database.getSchema().getType(TYPE).getBuckets(false).get(0).getName();
+    final int bucketId = database.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId();
     // enough distinct values for a compaction, then most of them dead
     database.transaction(() -> {
       for (int i = 0; i < 1_500; i++)

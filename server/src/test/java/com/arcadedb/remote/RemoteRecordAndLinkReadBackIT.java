@@ -170,7 +170,7 @@ class RemoteRecordAndLinkReadBackIT {
         assertThat(m.get("n")).isEqualTo("alice");
 
         final List<?> nested = row.getProperty("nested");
-        assertThat(((List<?>) nested.getFirst()).getFirst()).isInstanceOf(Vertex.class);
+        assertThat(((List<?>) nested.get(0)).get(0)).isInstanceOf(Vertex.class);
       }
     }
 
@@ -181,11 +181,11 @@ class RemoteRecordAndLinkReadBackIT {
         final Map<?, ?> path = rs.next().getProperty("path");
         final List<?> nodes = (List<?>) path.get("nodes");
         assertThat(nodes).hasSize(2).allSatisfy(n -> assertThat(n).isInstanceOf(Vertex.class));
-        assertThat(((Vertex) nodes.getFirst()).getString("name")).isEqualTo("alice");
+        assertThat(((Vertex) nodes.get(0)).getString("name")).isEqualTo("alice");
         final List<?> relationships = (List<?>) path.get("relationships");
         assertThat(relationships).hasSize(1);
-        assertThat(relationships.getFirst()).isInstanceOf(Edge.class);
-        assertThat(((Edge) relationships.getFirst()).getInteger("since")).isEqualTo(2020);
+        assertThat(relationships.get(0)).isInstanceOf(Edge.class);
+        assertThat(((Edge) relationships.get(0)).getInteger("since")).isEqualTo(2020);
       }
     }
 
@@ -549,7 +549,7 @@ class RemoteRecordAndLinkReadBackIT {
 
       final Result row = db.query("sql", "SELECT friend, friends, byName, dlink, @rid FROM " + me).next();
       assertResolves(row.getProperty("friend"));
-      assertResolves(row.<List<Object>>getProperty("friends").getFirst());
+      assertResolves(row.<List<Object>>getProperty("friends").get(0));
       assertResolves(row.<Map<String, Object>>getProperty("byName").get("x"));
       assertResolves(row.getProperty("dlink"));
       assertThat(onFreshThread(() -> row.getIdentity().get().asDocument().getString("name"))).isEqualTo("me");
@@ -576,11 +576,11 @@ class RemoteRecordAndLinkReadBackIT {
     private void assertLinksResolve(final Document doc) throws Exception {
       // undeclared: a link, a list of links and a map of links, read through the @props hint
       assertResolves(doc.get("friend"));
-      assertResolves(doc.getList("friends").getFirst());
+      assertResolves(doc.getList("friends").get(0));
       assertResolves(doc.getMap("byName").get("x"));
       // declared in the schema: LINK, LIST OF LINK, MAP OF LINK
       assertResolves(doc.get("dlink"));
-      assertResolves(doc.getList("dlinks").getFirst());
+      assertResolves(doc.getList("dlinks").get(0));
       assertResolves(doc.getMap("dmapl").get("x"));
     }
 

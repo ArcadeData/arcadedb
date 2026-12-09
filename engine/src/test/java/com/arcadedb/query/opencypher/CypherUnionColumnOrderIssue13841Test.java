@@ -51,7 +51,7 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
     final List<Result> rows = rows("RETURN 1 AS x, 2 AS y UNION RETURN 2 AS y, 1 AS x");
 
     assertThat(rows).hasSize(1);
-    assertThat(pair(rows.getFirst())).containsExactly(1L, 2L);
+    assertThat(pair(rows.get(0))).containsExactly(1L, 2L);
   }
 
   @Test
@@ -69,9 +69,9 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
     final List<Result> rows = rows("RETURN 1 AS a, 2 AS b, 3 AS c UNION RETURN 3 AS c, 1 AS a, 2 AS b UNION RETURN 2 AS b, 3 AS c, 1 AS a");
 
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<Long>getProperty("a")).isEqualTo(1L);
-    assertThat(rows.getFirst().<Long>getProperty("b")).isEqualTo(2L);
-    assertThat(rows.getFirst().<Long>getProperty("c")).isEqualTo(3L);
+    assertThat(rows.get(0).<Long>getProperty("a")).isEqualTo(1L);
+    assertThat(rows.get(0).<Long>getProperty("b")).isEqualTo(2L);
+    assertThat(rows.get(0).<Long>getProperty("c")).isEqualTo(3L);
   }
 
   @Test
@@ -102,7 +102,7 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
         "RETURN 20 AS y, 10 AS x UNION ALL RETURN 1 AS x, 2 AS y UNION ALL RETURN 3 AS y, 4 AS x" }) {
       final List<Result> rows = rows(query);
       assertThat(rows).as(query).hasSizeGreaterThan(1);
-      final List<String> first = names(rows.getFirst());
+      final List<String> first = names(rows.get(0));
       for (final Result row : rows)
         assertThat(names(row)).as(query).isEqualTo(first);
     }
@@ -176,7 +176,7 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
   void aStandaloneCallFirstBranchNamesTheColumnOrder() {
     final List<Result> rows = rows("CALL apoc.meta.stats() YIELD relCount, nodeCount UNION ALL RETURN 20 AS nodeCount, 10 AS relCount");
     assertThat(rows).hasSize(2);
-    final List<String> first = names(rows.getFirst());
+    final List<String> first = names(rows.get(0));
     assertThat(first).containsExactlyInAnyOrder("nodeCount", "relCount");
     for (final Result row : rows)
       assertThat(names(row)).isEqualTo(first);
@@ -193,9 +193,9 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
     final List<Result> rows = rows(
         "CALL apoc.meta.relTypeProperties() YIELD relType, propertyName UNION ALL RETURN 'b' AS propertyName, 'a' AS relType");
     assertThat(rows).hasSize(1);
-    assertThat(names(rows.getFirst())).containsExactly("relType", "propertyName");
-    assertThat(rows.getFirst().<String>getProperty("relType")).isEqualTo("a");
-    assertThat(rows.getFirst().<String>getProperty("propertyName")).isEqualTo("b");
+    assertThat(names(rows.get(0))).containsExactly("relType", "propertyName");
+    assertThat(rows.get(0).<String>getProperty("relType")).isEqualTo("a");
+    assertThat(rows.get(0).<String>getProperty("propertyName")).isEqualTo("b");
   }
 
   /** A UNION of whole nodes has one column per row, so there is no order to keep. */

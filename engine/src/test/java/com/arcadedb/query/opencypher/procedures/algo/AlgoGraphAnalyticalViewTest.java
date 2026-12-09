@@ -329,7 +329,7 @@ class AlgoGraphAnalyticalViewTest {
     private double maxFlowValue(final CommandContext context) {
       final List<Result> rows = drain(new AlgoMaxFlow().execute(new Object[] { named("S"), named("T"), null, "w" }, null, context));
       assertThat(rows).hasSize(1);
-      return rows.getFirst().<Number>getProperty("maxFlow").doubleValue();
+      return rows.get(0).<Number>getProperty("maxFlow").doubleValue();
     }
 
     // ── algo.kShortestPaths ──────────────────────────────────────────────────
@@ -554,7 +554,7 @@ class AlgoGraphAnalyticalViewTest {
             .isNotEqualTo(true);
         assertThat(rows).hasSize(1);
         // The cheapest surviving edge (1.0) must win, not a plausible wrong weight from the ambiguous merge.
-        assertThat(((Number) rows.getFirst().getProperty("cost")).doubleValue()).isEqualTo(1.0);
+        assertThat(((Number) rows.get(0).getProperty("cost")).doubleValue()).isEqualTo(1.0);
       } finally {
         view.drop();
       }
@@ -1003,7 +1003,7 @@ class AlgoGraphAnalyticalViewTest {
         withoutView.add(scores(run("algo.pagerank", false, config)));
 
       // the reporter's numbers: one iteration, three nodes tied for last
-      final Map<Integer, Double> oneIteration = withoutView.getFirst();
+      final Map<Integer, Double> oneIteration = withoutView.get(0);
       assertThat(oneIteration.get(0)).isCloseTo(0.08516, within(1e-5));
       assertThat(oneIteration.get(4)).isCloseTo(0.08516, within(1e-5));
       assertThat(oneIteration.get(3)).isCloseTo(0.19141, within(1e-5));

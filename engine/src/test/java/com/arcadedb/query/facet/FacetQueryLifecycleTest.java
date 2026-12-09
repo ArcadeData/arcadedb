@@ -101,7 +101,7 @@ class FacetQueryLifecycleTest extends TestHelper {
   void writesWhileIteratingAProjectionSourceAreCountedWhenTheFacetsAreComputed() {
     load();
     final long fullBudget = FacetMemoryBudget.instance().available();
-    final int bucketId = database.getSchema().getType(TYPE).getBuckets(true).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType(TYPE).getBuckets(true).get(0).getFileId();
     final int references = ColumnarTestAccess.stateReferences(manager(), bucketId);
     database.begin();
     try {

@@ -118,20 +118,20 @@ public final class RelationshipPattern {
   }
 
   private static String text(final String functionName, final Object pattern) {
-    return switch (pattern) {
-      case null -> null;
-      case String s -> s;
-      case Collection<?> collection -> {
-        final StringJoiner joined = new StringJoiner("|");
-        for (final Object item : collection)
-          if (item != null)
-            joined.add(item.toString());
-        yield joined.toString();
-      }
-      case Map<?, ?> ignored ->
-          throw new IllegalArgumentException(functionName + "(): the relationship types must be a string or a list of strings, got a map");
-      default -> pattern.toString();
-    };
+    if (pattern == null)
+      return null;
+    if (pattern instanceof String s)
+      return s;
+    if (pattern instanceof Collection<?> collection) {
+      final StringJoiner joined = new StringJoiner("|");
+      for (final Object item : collection)
+        if (item != null)
+          joined.add(item.toString());
+      return joined.toString();
+    }
+    if (pattern instanceof Map<?, ?>)
+      throw new IllegalArgumentException(functionName + "(): the relationship types must be a string or a list of strings, got a map");
+    return pattern.toString();
   }
 
   /** The alternatives in the order written, a repeated one included. */

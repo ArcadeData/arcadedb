@@ -44,6 +44,8 @@ import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.facet.AdvancedFacetsFixture;
 import com.arcadedb.query.facet.CrossBucketOrdinalMap;
 import com.arcadedb.query.facet.FacetMemoryBudget;
+import com.arcadedb.query.facet.FacetResult;
+import com.arcadedb.query.facet.FacetStats;
 import com.arcadedb.query.sql.executor.ColumnarGroupByAggregator.Decline;
 import com.arcadedb.query.sql.executor.ColumnarGroupByPlanner.AggregateSpec;
 import com.arcadedb.query.sql.executor.ColumnarGroupByPlanner.ColumnarGroupByPlan;
@@ -61,6 +63,7 @@ import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -93,7 +96,7 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
       "SELECT author, count(*), min(fileSize), max(fileSize), min(`count`) FROM Asset GROUP BY author",
       "SELECT count(*) AS c FROM Asset GROUP BY brand");
 
-  private static final String Q1 = QUERIES.getFirst();
+  private static final String Q1 = QUERIES.get(0);
 
   /** Ruling C1/I1: statements with a WHERE (an index answers the last one) keep the normal plan. */
   static final List<String> WHERE_QUERIES = List.of(//
@@ -280,7 +283,7 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
       database.command("sql", "CREATE INDEX ON Clip (brand) COLUMNAR");
       database.command("sql", "CREATE INDEX ON Clip (size) COLUMNAR");
       assertThat(reached.await(HANG_MS, TimeUnit.MILLISECONDS)).as("the create rebuild reached the end of its scan").isTrue();
-      final String bucket = database.getSchema().getType("Clip").getBuckets(false).getFirst().getName();
+      final String bucket = database.getSchema().getType("Clip").getBuckets(false).get(0).getName();
       assertThat(lastPath(sql)).isEqualTo("normal: projection of bucket " + bucket + " is not usable");
       assertThat(rows(sql)).containsExactlyInAnyOrderElementsOf(normal);
     } finally {
@@ -355,7 +358,7 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
   @Timeout(300)
   void permissionDeniedLikeNormalPlan() {
     load(1L, 1, 500);
-    assertRestrictedUserGetsTheNormalAnswer(Set.of(database.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId()), Q1);
+    assertRestrictedUserGetsTheNormalAnswer(Set.of(database.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId()), Q1);
   }
 
   /** A user without READ on a subtype's bucket: never the remaining buckets counted from the projection. */
@@ -521,7 +524,7 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
       final List<Map<String, Object>> rows = rows(sql);
       assertThat(rows).as(sql).isNotEmpty().containsExactlyInAnyOrderElementsOf(normalRows(sql));
     }
-    final String indexed = WHERE_QUERIES.getLast();
+    final String indexed = WHERE_QUERIES.get(WHERE_QUERIES.size() - 1);
     try (final ResultSet rs = database.query("sql", "EXPLAIN " + indexed)) {
       assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("FETCH FROM INDEX").doesNotContain("COLUMNAR PROJECTION");
     }
@@ -715,7 +718,7 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
   }
 
   private String clipBucket() {
-    return database.getSchema().getType("Clip").getBuckets(false).getFirst().getName();
+    return database.getSchema().getType("Clip").getBuckets(false).get(0).getName();
   }
 
   private void reopen() {
@@ -767,7 +770,7 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
   void manifestWithoutConversionCountsDeclinesUntilRebuild() throws Exception {
     createClip(false, false);
     assertIdentical(CLIP_SUM);
-    final int bucketId = database.getSchema().getType("Clip").getBuckets(false).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType("Clip").getBuckets(false).get(0).getFileId();
     final Path manifest = ColumnarStore.bucketDir(Path.of(database.getDatabasePath()), bucketId).resolve(ColumnarManifest.FILE_NAME);
     database.close();
     final JSONObject json = new JSONObject(Files.readString(manifest));
@@ -795,7 +798,7 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
   @Timeout(300)
   void applyPassCountsCoercedValuesItStages() {
     createClip(true, false);
-    final int bucketId = database.getSchema().getType("Clip").getBuckets(false).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType("Clip").getBuckets(false).get(0).getFileId();
     final ColumnarProjection projection = manager().projection(bucketId);
     final long[] before;
     final int sizeId;
@@ -1030,5 +1033,223 @@ class ColumnarGroupByAccelerationTest extends TestHelper {
     while (cause != null && !(cause instanceof QueryTerminatedException))
       cause = cause.getCause();
     assertThat(cause).as("caused by the termination: " + failure).isInstanceOf(QueryTerminatedException.class);
+  }
+
+  /*
+   * Tests issue #11572: MIN and MAX of a DOUBLE or FLOAT column answered from the COLUMNAR projection, and the STATS facet, keep the sign of
+   * a negative zero (-0.0) instead of answering 0.0.
+   */
+  // Regression: #11572
+  @Test
+  void doubleColumnarMinMaxPreservesNegativeZero() {
+    loadZeros("DoubleItem", "DOUBLE", -0.0d, 0.0d);
+    assertMinMax("DoubleItem");
+  }
+
+  // Regression: #11572
+  @Test
+  void floatColumnarMinMaxPreservesNegativeZero() {
+    loadZeros("FloatItem", "FLOAT", -0.0f, 0.0f);
+    assertMinMax("FloatItem");
+  }
+
+  /**
+   * Groups A {-0.0}, B {-0.0, 0.0}, C {0.0} and D {0.0, -0.0} (the zeros of B and D inserted in opposite orders).
+   */
+  private void loadZeros(final String type, final String propertyType, final Number negativeZero, final Number positiveZero) {
+    database.command("sql", "CREATE DOCUMENT TYPE " + type);
+    database.command("sql", "CREATE PROPERTY " + type + ".grp STRING");
+    database.command("sql", "CREATE PROPERTY " + type + ".val " + propertyType);
+    database.command("sql", "CREATE INDEX ON " + type + " (grp) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON " + type + " (val) COLUMNAR");
+    FacetOracle.awaitCaughtUp(database);
+
+    database.transaction(() -> {
+      database.newDocument(type).set("grp", "A").set("val", negativeZero).save();
+      database.newDocument(type).set("grp", "B").set("val", negativeZero).save();
+      database.newDocument(type).set("grp", "B").set("val", positiveZero).save();
+      database.newDocument(type).set("grp", "C").set("val", positiveZero).save();
+      database.newDocument(type).set("grp", "D").set("val", positiveZero).save();
+      database.newDocument(type).set("grp", "D").set("val", negativeZero).save();
+    });
+    FacetOracle.awaitCaughtUp(database);
+  }
+
+  /**
+   * The projection orders the zeros as {@code Double.compare} (-0.0 below 0.0) whatever the row order. The normal plan compares with
+   * {@code BinaryComparator}, where the zeros are equal, so on a group holding both it keeps the zero it met first: the two plans agree on
+   * the value of every extreme and differ only on the sign of a zero extreme of a group holding both zeros.
+   */
+  private void assertMinMax(final String type) {
+    final String sql = "SELECT grp, min(val) AS mn, max(val) AS mx FROM " + type + " GROUP BY grp";
+
+    final Map<String, double[]> accelerated = minMax(sql);
+    assertThat(columnarPath(sql)).as("the accelerated run of " + sql + " is answered from the projection").isEqualTo("columnar");
+    assertThat(accelerated).containsOnlyKeys("A", "B", "C", "D");
+    assertSigned(accelerated, "A", -0.0d, -0.0d);
+    assertSigned(accelerated, "B", -0.0d, 0.0d);
+    assertSigned(accelerated, "C", 0.0d, 0.0d);
+    assertSigned(accelerated, "D", -0.0d, 0.0d);
+
+    database.getConfiguration().setValue(GlobalConfiguration.COLUMNAR_GROUP_BY_ACCELERATION, false);
+    try {
+      final Map<String, double[]> normal = minMax(sql);
+      assertThat(columnarPath(sql)).as("the normal run of " + sql + " is not answered from the projection").startsWith("normal");
+      assertThat(normal).containsOnlyKeys("A", "B", "C", "D");
+      // one sign of zero in the group: both plans answer it with its sign
+      assertSigned(normal, "A", -0.0d, -0.0d);
+      assertSigned(normal, "C", 0.0d, 0.0d);
+      // both zeros in the group: the normal plan keeps the zero it meets first, so only the value is fixed
+      for (final String group : new String[] { "B", "D" })
+        for (final double extreme : normal.get(group))
+          assertThat(Math.abs(extreme)).as("normal plan, group " + group).isEqualTo(0.0d);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.COLUMNAR_GROUP_BY_ACCELERATION, true);
+    }
+  }
+
+  private static void assertSigned(final Map<String, double[]> rows, final String group, final double min, final double max) {
+    assertThat(Double.doubleToRawLongBits(rows.get(group)[0])).as("min of group " + group).isEqualTo(Double.doubleToRawLongBits(min));
+    assertThat(Double.doubleToRawLongBits(rows.get(group)[1])).as("max of group " + group).isEqualTo(Double.doubleToRawLongBits(max));
+  }
+
+  /** min and max of each group, widened to double as a Float keeps its sign. */
+  private Map<String, double[]> minMax(final String sql) {
+    final Map<String, double[]> rows = new HashMap<>();
+    try (final ResultSet rs = database.query("sql", sql)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.put(row.getProperty("grp"),
+            new double[] { ((Number) row.getProperty("mn")).doubleValue(), ((Number) row.getProperty("mx")).doubleValue() });
+      }
+    }
+    return rows;
+  }
+
+  /** The path the {@link ColumnarGroupByStep} of a PROFILE of the statement took, null when its plan has no such step. */
+  private String columnarPath(final String sql) {
+    try (final ResultSet rs = database.query("sql", "PROFILE " + sql)) {
+      while (rs.hasNext())
+        rs.next();
+      for (final ExecutionStep step : rs.getExecutionPlan().get().getSteps())
+        if (step instanceof ColumnarGroupByStep columnar)
+          return columnar.lastPath();
+    }
+    return null;
+  }
+
+  // Regression: #11572
+  @Test
+  void doubleStatsFacetPreservesNegativeZero() {
+    database.command("sql", "CREATE DOCUMENT TYPE StatItem");
+    database.command("sql", "CREATE PROPERTY StatItem.val DOUBLE");
+    database.command("sql", "CREATE INDEX ON StatItem (val) COLUMNAR");
+    FacetOracle.awaitCaughtUp(database);
+
+    database.transaction(() -> {
+      database.newDocument("StatItem").set("val", -0.0d).save();
+      database.newDocument("StatItem").set("val", 0.0d).save();
+    });
+    FacetOracle.awaitCaughtUp(database);
+
+    try (final ResultSet rs = database.query("sql", "SELECT FROM StatItem FACETS s: val STATS")) {
+      final FacetStats stats = rs.getFacets().get("s").stats();
+      final double min = ((Number) stats.min()).doubleValue();
+      final double max = ((Number) stats.max()).doubleValue();
+
+      assertThat(Double.doubleToRawLongBits(min)).isEqualTo(Double.doubleToRawLongBits(-0.0d));
+      assertThat(Double.doubleToRawLongBits(max)).isEqualTo(Double.doubleToRawLongBits(0.0d));
+    }
+
+    // Also verify stats over only -0.0d has max = -0.0d
+    database.command("sql", "CREATE DOCUMENT TYPE StatItemNegOnly");
+    database.command("sql", "CREATE PROPERTY StatItemNegOnly.val DOUBLE");
+    database.command("sql", "CREATE INDEX ON StatItemNegOnly (val) COLUMNAR");
+    FacetOracle.awaitCaughtUp(database);
+
+    database.transaction(() -> database.newDocument("StatItemNegOnly").set("val", -0.0d).save());
+    FacetOracle.awaitCaughtUp(database);
+
+    try (final ResultSet rs = database.query("sql", "SELECT FROM StatItemNegOnly FACETS s: val STATS")) {
+      final FacetStats stats = rs.getFacets().get("s").stats();
+      final double min = ((Number) stats.min()).doubleValue();
+      final double max = ((Number) stats.max()).doubleValue();
+
+      assertThat(Double.doubleToRawLongBits(min)).isEqualTo(Double.doubleToRawLongBits(-0.0d));
+      assertThat(Double.doubleToRawLongBits(max)).isEqualTo(Double.doubleToRawLongBits(-0.0d));
+    }
+  }
+
+  // Regression: #11572
+  @Test
+  void negativeBoundsAndZeroPreservationInColumnar() {
+    database.command("sql", "CREATE DOCUMENT TYPE BoundItem");
+    database.command("sql", "CREATE PROPERTY BoundItem.val DOUBLE");
+    database.command("sql", "CREATE INDEX ON BoundItem (val) COLUMNAR");
+    FacetOracle.awaitCaughtUp(database);
+
+    database.transaction(() -> {
+      database.newDocument("BoundItem").set("val", -10.0d).save();
+      database.newDocument("BoundItem").set("val", -1.0d).save();
+      database.newDocument("BoundItem").set("val", 5.0d).save();
+    });
+    FacetOracle.awaitCaughtUp(database);
+
+    for (final boolean accelerated : new boolean[] { false, true }) {
+      database.getConfiguration().setValue(GlobalConfiguration.COLUMNAR_GROUP_BY_ACCELERATION, accelerated);
+
+      try (final ResultSet rs = database.query("sql", "SELECT min(val) AS mn, max(val) AS mx FROM BoundItem")) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result res = rs.next();
+        final double min = res.getProperty("mn");
+        final double max = res.getProperty("mx");
+        assertThat(min).isEqualTo(-10.0d);
+        assertThat(max).isEqualTo(5.0d);
+      }
+    }
+  }
+
+  // Regression: #11572
+  @Test
+  void groupByAndFacetsCollapseNegativeAndPositiveZeroIntoSingleKey() {
+    assertZerosAreOneKey("ZeroDoubleItem", "DOUBLE", -0.0d, 0.0d);
+    assertZerosAreOneKey("ZeroFloatItem", "FLOAT", -0.0f, 0.0f);
+  }
+
+  /** The column now holds -0.0 as it is: GROUP BY, TERMS and DISTINCT must still see one value for both zeros. */
+  private void assertZerosAreOneKey(final String type, final String propertyType, final Number negativeZero, final Number positiveZero) {
+    database.command("sql", "CREATE DOCUMENT TYPE " + type);
+    database.command("sql", "CREATE PROPERTY " + type + ".val " + propertyType);
+    database.command("sql", "CREATE INDEX ON " + type + " (val) COLUMNAR");
+    FacetOracle.awaitCaughtUp(database);
+
+    database.transaction(() -> {
+      database.newDocument(type).set("val", negativeZero).save();
+      database.newDocument(type).set("val", positiveZero).save();
+      database.newDocument(type).set("val", negativeZero).save();
+    });
+    FacetOracle.awaitCaughtUp(database);
+
+    for (final boolean accelerated : new boolean[] { false, true }) {
+      database.getConfiguration().setValue(GlobalConfiguration.COLUMNAR_GROUP_BY_ACCELERATION, accelerated);
+      try (final ResultSet rs = database.query("sql", "SELECT val, count(*) AS cnt FROM " + type + " GROUP BY val")) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result res = rs.next();
+        assertThat(((Number) res.getProperty("cnt")).longValue()).as(type + " GROUP BY accelerated=" + accelerated).isEqualTo(3L);
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+    database.getConfiguration().setValue(GlobalConfiguration.COLUMNAR_GROUP_BY_ACCELERATION, true);
+
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + type + " FACETS t: val TERMS")) {
+      final FacetResult facet = rs.getFacets().get("t");
+      assertThat(facet.buckets()).as(type + " TERMS").hasSize(1);
+      assertThat(facet.buckets().get(0).count()).isEqualTo(3L);
+    }
+
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + type + " FACETS d: val DISTINCT")) {
+      final FacetResult facet = rs.getFacets().get("d");
+      assertThat(facet.distinct().value()).as(type + " DISTINCT").isEqualTo(1L);
+    }
   }
 }

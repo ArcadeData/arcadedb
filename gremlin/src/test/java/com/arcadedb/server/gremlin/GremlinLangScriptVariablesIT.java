@@ -124,12 +124,12 @@ class GremlinLangScriptVariablesIT extends AbstractGremlinServerIT {
       final List<Result> results = client.submit("g.V().has('name', x).count()",
           RequestOptions.build().language("gremlin-lang").addParameter("x", "probe").create()).all().get();
       assertThat(results).hasSize(1);
-      assertThat(results.getFirst().getLong()).isEqualTo(1L);
+      assertThat(results.get(0).getLong()).isEqualTo(1L);
 
       // A PARAMETER MAY CARRY THE NAME OF A DATABASE: THE VALUE THE REQUEST SENT IS WHAT THE SCRIPT READS
       final List<Result> named = client.submit(hasName(OTHER_DB) + ".count()",
           RequestOptions.build().language("gremlin-lang").addParameter(OTHER_DB, "probe").create()).all().get();
-      assertThat(named.getFirst().getLong()).isEqualTo(1L);
+      assertThat(named.get(0).getLong()).isEqualTo(1L);
     } finally {
       cluster.close();
     }
@@ -142,7 +142,7 @@ class GremlinLangScriptVariablesIT extends AbstractGremlinServerIT {
     final Cluster cluster = createCluster(USER, PASSWORD);
     try {
       final Client client = cluster.connect();
-      assertThat(client.submit("g.V().has('name', 'probe').count()", gremlinLang()).all().get().getFirst().getLong()).isEqualTo(1L);
+      assertThat(client.submit("g.V().has('name', 'probe').count()", gremlinLang()).all().get().get(0).getLong()).isEqualTo(1L);
     } finally {
       cluster.close();
     }

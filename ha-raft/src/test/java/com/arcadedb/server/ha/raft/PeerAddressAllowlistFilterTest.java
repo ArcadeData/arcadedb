@@ -47,6 +47,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
 import static org.awaitility.Awaitility.await;
 
+
 /**
  * Unit tests for {@link PeerAddressAllowlistFilter} focusing on host extraction parsing
  * and loopback detection that does not require network I/O.

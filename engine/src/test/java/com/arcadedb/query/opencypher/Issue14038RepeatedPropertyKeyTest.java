@@ -120,7 +120,7 @@ class Issue14038RepeatedPropertyKeyTest extends TestHelper {
       }
     }
     assertThat(found).hasSize(1);
-    assertThat(found.getFirst()).isNull();
+    assertThat(found.get(0)).isNull();
   }
 
   @Test

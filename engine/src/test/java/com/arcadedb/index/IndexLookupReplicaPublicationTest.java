@@ -128,7 +128,7 @@ class IndexLookupReplicaPublicationTest extends TestHelper {
     try {
       final List<IndexCursorEntry> entries = ConsistentKeyLookup.lookup(internal(), index(), List.<Object[]>of(new Object[] { 7 }));
       assertThat(entries).hasSize(1);
-      assertThat(entries.getFirst().record.asDocument().getInteger("k")).isEqualTo(7);
+      assertThat(entries.get(0).record.asDocument().getInteger("k")).isEqualTo(7);
     } finally {
       ender.join(30_000);
     }
@@ -166,7 +166,7 @@ class IndexLookupReplicaPublicationTest extends TestHelper {
       ender.join(30_000);
     }
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<Integer>getProperty("k")).isEqualTo(7);
+    assertThat(rows.get(0).<Integer>getProperty("k")).isEqualTo(7);
   }
 
   // ---- GetValueFromIndexEntryStep: reconcile of a range-scan entry without a record ----

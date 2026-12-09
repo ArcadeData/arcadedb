@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.network.HttpClientLifecycle;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
@@ -83,7 +84,7 @@ class RaftAddBucketIndexIT extends BaseRaftHATest {
         }
       }
     } finally {
-      client.close();
+      HttpClientLifecycle.close(client);
     }
     waitForAllServers();
 

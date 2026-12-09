@@ -155,7 +155,7 @@ class ColumnarStatsTest {
     final ColumnarStats stats = new ColumnarStats();
     final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
     assumeThat(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled()).isTrue();
-    final long threadId = Thread.currentThread().threadId();
+    final long threadId = Thread.currentThread().getId();
 
     // first use creates the cells, and warms the JIT so the measured window holds no compilation garbage
     for (int i = 0; i < 20_000; i++)

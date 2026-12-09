@@ -80,10 +80,10 @@ class Issue14709SparseIdfTransactionDfTest extends TestHelper {
 
     // N = 1, df = 1: the search answers instead of refusing a negative weight
     assertThat(inTx).hasSize(1);
-    assertThat((String) inTx.getFirst().getProperty("name")).isEqualTo("r0");
-    assertThat(score(inTx.getFirst())).isCloseTo(idf(1, 1), within(1e-5));
+    assertThat((String) inTx.get(0).getProperty("name")).isEqualTo("r0");
+    assertThat(score(inTx.get(0))).isCloseTo(idf(1, 1), within(1e-5));
     assertThat(afterCommit).hasSize(1);
-    assertThat(score(inTx.getFirst())).isCloseTo(score(afterCommit.getFirst()), within(1e-5));
+    assertThat(score(inTx.get(0))).isCloseTo(score(afterCommit.get(0)), within(1e-5));
   }
 
   @Test
@@ -109,7 +109,7 @@ class Issue14709SparseIdfTransactionDfTest extends TestHelper {
 
     // N = 4, df = 2 (r0 and r1, r1 rewritten with the same dim)
     assertThat(inTx).hasSize(2);
-    assertThat(inTx.getFirst()).isCloseTo(2 * idf(4, 2), within(1e-5));
+    assertThat(inTx.get(0)).isCloseTo(2 * idf(4, 2), within(1e-5));
     assertThat(afterCommit).hasSize(2);
     for (int i = 0; i < inTx.size(); i++)
       assertThat(inTx.get(i)).isCloseTo(afterCommit.get(i), within(1e-5));
@@ -129,9 +129,9 @@ class Issue14709SparseIdfTransactionDfTest extends TestHelper {
     database.begin();
     for (int i = 0; i < 4; i++)
       database.command("sql", "INSERT INTO S SET name = 'new', t = [1], w = [0.01]");
-    final Result inTx = rows(top1).getFirst();
+    final Result inTx = rows(top1).get(0);
     database.commit();
-    final Result afterCommit = rows(top1).getFirst();
+    final Result afterCommit = rows(top1).get(0);
 
     assertThat((String) afterCommit.getProperty("name")).isEqualTo("B");
     assertThat((String) inTx.getProperty("name")).isEqualTo("B");

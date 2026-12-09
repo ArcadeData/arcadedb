@@ -75,9 +75,9 @@ class FacetCheckTest {
     script(reader, 1, FakeFacetReader.sample(true, 0, "index", counts(4)));
     final List<Violation> v = check(reader, GENEROUS);
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_DRIFT");
-    assertThat(v.getFirst().kind()).isEqualTo(ResultKind.SAFETY);
-    assertThat(v.getFirst().message()).contains("node 1").contains("where=''");
-    assertThat(v.getFirst().details()).containsExactly("brand=Nike expected=5 actual=4");
+    assertThat(v.get(0).kind()).isEqualTo(ResultKind.SAFETY);
+    assertThat(v.get(0).message()).contains("node 1").contains("where=''");
+    assertThat(v.get(0).details()).containsExactly("brand=Nike expected=5 actual=4");
   }
 
   @Test
@@ -86,7 +86,7 @@ class FacetCheckTest {
     script(reader, 0, FakeFacetReader.sample(true, 7, 40, "index", counts(4)), FakeFacetReader.sample(true, 0, "index", counts(5)));
     final List<Violation> v = check(reader, GENEROUS);
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_DRIFT");
-    assertThat(v.getFirst().message()).contains("patched=7").contains("lagMs=40");
+    assertThat(v.get(0).message()).contains("patched=7").contains("lagMs=40");
   }
 
   @Test
@@ -95,7 +95,7 @@ class FacetCheckTest {
     script(reader, 2, FakeFacetReader.sample(true, 7, 40, "index", counts(5)), FakeFacetReader.sample(true, 0, "index", counts(4)));
     final List<Violation> v = check(reader, GENEROUS);
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_DRIFT");
-    assertThat(v.getFirst().message()).contains("at lag 0").contains("node 2");
+    assertThat(v.get(0).message()).contains("at lag 0").contains("node 2");
   }
 
   @Test
@@ -120,7 +120,7 @@ class FacetCheckTest {
     script(reader, 1, FakeFacetReader.sample(true, 0, "scan", counts(4)));
     final List<Violation> v = check(reader, GENEROUS);
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_DRIFT");
-    assertThat(v.getFirst().details()).containsExactly("brand=Nike expected=5 actual=4");
+    assertThat(v.get(0).details()).containsExactly("brand=Nike expected=5 actual=4");
   }
 
   @Test
@@ -150,7 +150,7 @@ class FacetCheckTest {
     final FacetCheck check = new FacetCheck(reader, NODES, GENEROUS, Duration.ofMillis(5));
     assertThat(check.run()).isEmpty();
     assertThat(check.warnings()).hasSize(1);
-    assertThat(check.warnings().getFirst()).contains("FACET_META").contains("node 1").contains("exact=false").contains("lagMs=0");
+    assertThat(check.warnings().get(0)).contains("FACET_META").contains("node 1").contains("exact=false").contains("lagMs=0");
   }
 
   @Test
@@ -199,7 +199,7 @@ class FacetCheckTest {
     final FacetCheck check = new FacetCheck(reader, NODES, GENEROUS, Duration.ofMillis(5));
     final List<Violation> v = check.run();
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_ERROR");
-    assertThat(v.getFirst().kind()).isEqualTo(ResultKind.SAFETY);
+    assertThat(v.get(0).kind()).isEqualTo(ResultKind.SAFETY);
     // a 500 is not retried: node 0 answered once, node 1 failed on its first read
     assertThat(reader.facetCalls).isEqualTo(2);
     assertThat(check.warnings()).isEmpty();
@@ -223,8 +223,8 @@ class FacetCheckTest {
     final FacetCheck check = new FacetCheck(reader, NODES, Duration.ofMillis(300), Duration.ofMillis(5));
     final List<Violation> v = check.run();
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_ERROR");
-    assertThat(v.getFirst().kind()).isEqualTo(ResultKind.SAFETY);
-    assertThat(v.getFirst().message()).contains("HTTP 503");
+    assertThat(v.get(0).kind()).isEqualTo(ResultKind.SAFETY);
+    assertThat(v.get(0).message()).contains("HTTP 503");
     assertThat(reader.facetCalls).isGreaterThan(2);
     assertThat(check.warnings()).anySatisfy(w -> assertThat(w).contains("FACET_RETRY"));
   }
@@ -246,7 +246,7 @@ class FacetCheckTest {
     reader.serverError.add(2);
     final List<Violation> v = check(reader, Duration.ofMillis(300));
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_ERROR");
-    assertThat(v.getFirst().kind()).isEqualTo(ResultKind.SAFETY);
+    assertThat(v.get(0).kind()).isEqualTo(ResultKind.SAFETY);
   }
 
   @Test
@@ -283,7 +283,7 @@ class FacetCheckTest {
     locked.clientError.add(1);
     final List<Violation> v = check(locked, Duration.ofMillis(300));
     assertThat(v).extracting(Violation::kind).containsExactly(ResultKind.HARNESS);
-    assertThat(v.getFirst().message()).contains("HTTP 403");
+    assertThat(v.get(0).message()).contains("HTTP 403");
   }
 
   @Test
@@ -292,7 +292,7 @@ class FacetCheckTest {
     reader.facetsUnreadable.add(1);
     final List<Violation> v = check(reader, Duration.ofMillis(300));
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_SCAN");
-    assertThat(v.getFirst().message()).contains("facets");
+    assertThat(v.get(0).message()).contains("facets");
   }
 
   @Test
@@ -320,8 +320,8 @@ class FacetCheckTest {
     reader.data.put(2, counts(4));
     final List<Violation> v = check(reader, Duration.ofMillis(300));
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_DIVERGENCE");
-    assertThat(v.getFirst().kind()).isEqualTo(ResultKind.SAFETY);
-    assertThat(v.getFirst().details()).containsExactly("node 2: brand=Nike expected=5 actual=4");
+    assertThat(v.get(0).kind()).isEqualTo(ResultKind.SAFETY);
+    assertThat(v.get(0).details()).containsExactly("node 2: brand=Nike expected=5 actual=4");
   }
 
   @Test
@@ -340,7 +340,7 @@ class FacetCheckTest {
     reader.serverError.add(1);
     final List<Violation> v = check(reader, GENEROUS);
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_ERROR");
-    assertThat(v.getFirst().kind()).isEqualTo(ResultKind.SAFETY);
+    assertThat(v.get(0).kind()).isEqualTo(ResultKind.SAFETY);
   }
 
   @Test
@@ -349,7 +349,7 @@ class FacetCheckTest {
     reader.unreadable.add(2);
     final List<Violation> v = check(reader, Duration.ofMillis(300));
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_SCAN");
-    assertThat(v.getFirst().kind()).isEqualTo(ResultKind.AVAILABILITY);
+    assertThat(v.get(0).kind()).isEqualTo(ResultKind.AVAILABILITY);
   }
 
   @Test
@@ -358,6 +358,6 @@ class FacetCheckTest {
     reader.filteredFacets.put(1, counts(4));
     final List<Violation> v = check(reader, GENEROUS);
     assertThat(v).extracting(Violation::invariant).containsExactly("FACET_DRIFT");
-    assertThat(v.getFirst().message()).contains("fileSize >= 1024");
+    assertThat(v.get(0).message()).contains("fileSize >= 1024");
   }
 }

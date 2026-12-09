@@ -79,7 +79,7 @@ class VectorWhereReadOnlyTest extends TestHelper {
   @Test
   void aConditionIsRefusedBesideAnEmptyFilter() {
     assertThatThrownBy(() -> search("`vector.sparseNeighbors`('Product[tokens,weights]', [1], [1.0], 3, {'filter': [], 'where': \""
-        + WRITING.getFirst() + "\"})")).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'where'");
+        + WRITING.get(0) + "\"})")).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'where'");
     assertUnchanged();
   }
 

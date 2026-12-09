@@ -208,7 +208,7 @@ class SharedPageViewTest {
           database.newDocument(TYPE_NAME).set("email", key(i)).save();
       });
 
-      final TypeIndex typeIndex = database.getSchema().getType(TYPE_NAME).getIndexesByProperties("email").getFirst();
+      final TypeIndex typeIndex = database.getSchema().getType(TYPE_NAME).getIndexesByProperties("email").get(0);
       assertThat(((IndexInternal) typeIndex).scheduleCompaction()).isTrue();
       assertThat(((IndexInternal) typeIndex).compact()).isTrue();
 
@@ -376,7 +376,7 @@ class SharedPageViewTest {
       // the unique checks of the build already looked keys up: start from pages nothing has read yet
       database.async().waitCompletion();
       reopenDatabase();
-      final TypeIndex typeIndex = database.getSchema().getType(TYPE_NAME).getIndexesByProperties("email").getFirst();
+      final TypeIndex typeIndex = database.getSchema().getType(TYPE_NAME).getIndexesByProperties("email").get(0);
       final LSMTreeIndexMutable mutable = mutableOf(typeIndex);
       final int compactedFileId = mutable.getSubIndex().getFileId();
 
@@ -410,7 +410,7 @@ class SharedPageViewTest {
       // the results are kept, so the JIT cannot drop the allocations it is asked to measure
       final BasePage[] kept = new BasePage[64];
       final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-      final long threadId = Thread.currentThread().threadId();
+      final long threadId = Thread.currentThread().getId();
       final int calls = 20_000;
 
       for (int round = 0; round < 3; round++) {
@@ -489,7 +489,7 @@ class SharedPageViewTest {
       final Map<RID, Integer> idOf = createDocuments("Doc", DOCS);
       reopenDatabase();
 
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Doc").getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Doc").getBuckets(false).get(0);
       final RID middle = idOf.keySet().stream().sorted().skip(DOCS / 2).findFirst().orElseThrow();
       final CachedPage recordPage = cachedPage(bucket, (int) (middle.getPosition() / bucket.getMaxRecordsInPage()));
       assertThat(recordPage.peekSharedImmutableView()).as("before the read").isNull();
@@ -522,7 +522,7 @@ class SharedPageViewTest {
       database.transaction(() -> rid[0] = database.newDocument("Big").set("text", content).save().getIdentity());
       reopenDatabase();
 
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Big").getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Big").getBuckets(false).get(0);
       assertThat(bucket.getTotalPages()).as("the record spans several pages").isGreaterThan(1);
       final int headPage = (int) (rid[0].getPosition() / bucket.getMaxRecordsInPage());
 
@@ -539,7 +539,7 @@ class SharedPageViewTest {
       final Map<RID, Integer> idOf = createDocuments("Doc", 100);
       reopenDatabase();
       final RID first = idOf.keySet().iterator().next();
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Doc").getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Doc").getBuckets(false).get(0);
       final PageId pageId = new PageId((DatabaseInternal) database, bucket.getFileId(),
           (int) (first.getPosition() / bucket.getMaxRecordsInPage()));
 
@@ -575,8 +575,8 @@ class SharedPageViewTest {
       });
       reopenDatabase();
 
-      final TypeIndex unique = database.getSchema().getType("Hashed").getIndexesByProperties("id").getFirst();
-      final TypeIndex grouped = database.getSchema().getType("Hashed").getIndexesByProperties("group").getFirst();
+      final TypeIndex unique = database.getSchema().getType("Hashed").getIndexesByProperties("id").get(0);
+      final TypeIndex grouped = database.getSchema().getType("Hashed").getIndexesByProperties("group").get(0);
       final IndexInternal uniqueOnBucket = (IndexInternal) unique.getIndexesOnBuckets()[0];
       final CachedPage metaBefore = cachedPage(uniqueOnBucket.getFileId(), uniqueOnBucket.getPageSize(), 0);
       assertThat(metaBefore.peekSharedImmutableView()).as("metadata page before the lookups").isNull();
@@ -622,7 +622,7 @@ class SharedPageViewTest {
       database.getSchema().buildTypeIndex("Ranged", new String[] { "id" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).create();
       reopenDatabase();
 
-      final TypeIndex index = database.getSchema().getType("Ranged").getIndexesByProperties("id").getFirst();
+      final TypeIndex index = database.getSchema().getType("Ranged").getIndexesByProperties("id").get(0);
       final IndexInternal onBucket = (IndexInternal) index.getIndexesOnBuckets()[0];
       final PaginatedComponent file = (PaginatedComponent) database.getSchema().getFileById(onBucket.getFileId());
       for (int p = 0; p < file.getTotalPages(); p++)
@@ -674,7 +674,7 @@ class SharedPageViewTest {
       }
 
       final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-      final long threadId = Thread.currentThread().threadId();
+      final long threadId = Thread.currentThread().getId();
       final int calls = 50_000;
       long allocated = 0;
       for (int round = 0; round < 3; round++) {
@@ -943,7 +943,7 @@ class SharedPageViewTest {
 
       final int rounds = 100_000;
       long checksum = readAll(page, end, 20_000); // WARM UP: LET THE JIT COMPILE THE LOOP BEFORE MEASURING
-      final long threadId = Thread.currentThread().threadId();
+      final long threadId = Thread.currentThread().getId();
       final long before = threads.getThreadAllocatedBytes(threadId);
       checksum += readAll(page, end, rounds);
       final long allocated = threads.getThreadAllocatedBytes(threadId) - before;
@@ -962,7 +962,7 @@ class SharedPageViewTest {
     void bucketReadPathsStillAnswerEveryRecordShape() {
       final DocumentType type = database.getSchema().createDocumentType("VarIntRead", 1);
       final List<RID> rids = new ArrayList<>();
-      final int pageSize = ((LocalBucket) type.getBuckets(false).getFirst()).getPageSize();
+      final int pageSize = ((LocalBucket) type.getBuckets(false).get(0)).getPageSize();
 
       database.transaction(() -> {
         for (int i = 0; i < 50; i++) {
@@ -986,7 +986,7 @@ class SharedPageViewTest {
       database.transaction(() -> {
         assertThat(database.countType("VarIntRead", false)).isEqualTo(50);
 
-        final LocalBucket bucket = (LocalBucket) type.getBuckets(false).getFirst();
+        final LocalBucket bucket = (LocalBucket) type.getBuckets(false).get(0);
         assertThat(bucket.count()).isEqualTo(50);
 
         final boolean[] seenByIterator = new boolean[50];
@@ -1020,7 +1020,7 @@ class SharedPageViewTest {
     void writePathsStillMeasureEveryRecordShape() {
       final DocumentType type = database.getSchema().createDocumentType("VarIntWrite", 1);
       final List<RID> rids = new ArrayList<>();
-      final LocalBucket bucket = (LocalBucket) type.getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) type.getBuckets(false).get(0);
       final int pageSize = bucket.getPageSize();
 
       database.transaction(() -> {
@@ -1040,7 +1040,7 @@ class SharedPageViewTest {
           assertThat(bucket.isRecordStoredInSinglePage(rids.get(i))).as("record %d in one page", i).isEqualTo(i % 10 != 0);
         }
         // A SLOT NEVER WRITTEN, ON A PAGE THAT DOES NOT EXIST
-        final RID missing = new RID(rids.getFirst().getBucketId(), 1_000_000_000L);
+        final RID missing = new RID(rids.get(0).getBucketId(), 1_000_000_000L);
         assertThat(bucket.isRecordPresent(missing)).isFalse();
         assertThat(bucket.isRecordStoredInSinglePage(missing)).isFalse();
       });

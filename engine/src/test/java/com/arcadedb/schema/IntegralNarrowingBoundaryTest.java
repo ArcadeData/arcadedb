@@ -69,13 +69,15 @@ class IntegralNarrowingBoundaryTest extends TestHelper {
   }
 
   private static BigInteger truncation(final Number value) {
-    return switch (value) {
-      case Double d -> new BigDecimal(d).setScale(0, RoundingMode.DOWN).toBigInteger();
-      case Float f -> new BigDecimal(f.doubleValue()).setScale(0, RoundingMode.DOWN).toBigInteger();
-      case BigDecimal b -> b.setScale(0, RoundingMode.DOWN).toBigInteger();
-      case BigInteger b -> b;
-      default -> BigInteger.valueOf(value.longValue());
-    };
+    if (value instanceof Double d)
+      return new BigDecimal(d).setScale(0, RoundingMode.DOWN).toBigInteger();
+    if (value instanceof Float f)
+      return new BigDecimal(f.doubleValue()).setScale(0, RoundingMode.DOWN).toBigInteger();
+    if (value instanceof BigDecimal b)
+      return b.setScale(0, RoundingMode.DOWN).toBigInteger();
+    if (value instanceof BigInteger b)
+      return b;
+    return BigInteger.valueOf(value.longValue());
   }
 
   @Test

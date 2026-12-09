@@ -19,6 +19,8 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TypeMismatchException;
@@ -29,7 +31,8 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
-
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -43,7 +46,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Path values and path functions: nodes(), relationships(), length(), path combination and path procedures.
+ * Path values and path functions: nodes(), relationships(), length(), path combination, path procedures and path direction after WITH.
  * <p>
  * Each nested class holds the regression tests of the GitHub issue its name carries.
  */
@@ -341,7 +344,7 @@ class CypherPathValueTest {
       assertThat(tree).isNotEmpty();
       for (final Result r : tree)
         assertThat(r.<Long>getProperty("n")).isEqualTo(r.<Long>getProperty("len") + 1);
-      assertThat(tree.getLast().<Long>getProperty("len")).isEqualTo(2L);
+      assertThat(tree.get(tree.size() - 1).<Long>getProperty("len")).isEqualTo(2L);
     }
 
     @Test
@@ -389,7 +392,7 @@ class CypherPathValueTest {
 
       final List<Result> all = all("MATCH path = allShortestPaths((a:City {name: 'A'})-[:ROAD*]->(c:City {name: 'C'}))" + PROJECT);
       assertThat(all).hasSize(1);
-      assertRoute(all.getFirst());
+      assertRoute(all.get(0));
 
       final Result expression = single(ENDS + "WITH shortestPath((a)-[:ROAD*]->(c)) AS path" + PROJECT);
       assertRoute(expression);
@@ -567,7 +570,7 @@ class CypherPathValueTest {
     private Result single(final String query) {
       final List<Result> rows = all(query);
       assertThat(rows).as(query).hasSize(1);
-      return rows.getFirst();
+      return rows.get(0);
     }
 
     private List<Result> all(final String query) {
@@ -748,6 +751,121 @@ class CypherPathValueTest {
       try (final ResultSet rs = database.query("opencypher", query)) {
         return rs.next();
       }
+    }
+  }
+
+  /**
+   * Issue #7290: a semantically neutral {@code WITH} between the CREATE and the MATCH reversed the node order
+   * reported by {@code nodes(p)}.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class PathDirectionAfterWith {
+    private Database database;
+
+    @BeforeEach
+    void setup() {
+      database = new DatabaseFactory("./target/databases/testopencypher-7290-path-direction").create();
+    }
+
+    @AfterEach
+    void cleanup() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #7290
+    @Test
+    void pathNodeOrderWithoutWith() {
+      assertPathOrder("""
+          CREATE (n0 {id: 128, k3: false}) <-[:rt7 {id: 420}]- (:V {id: 129, k2: 'k', k3: true})
+          MATCH p0 = (s0 {k3: true, k2: 'k'}) -[r0:rt7 {id: 420}]-> (n0)
+          RETURN s0.id AS sourceId, n0.id AS targetId, r0.id AS relationshipId,
+                 [x IN nodes(p0) | x.id] AS pathNodeIds,
+                 [x IN relationships(p0) | x.id] AS pathRelationshipIds""");
+    }
+
+    // Regression: #7290
+    @Test
+    void pathNodeOrderWithNeutralWith() {
+      assertPathOrder("""
+          CREATE (n0 {id: 128, k3: false}) <-[:rt7 {id: 420}]- (:V {id: 129, k2: 'k', k3: true})
+          WITH n0
+          MATCH p0 = (s0 {k3: true, k2: 'k'}) -[r0:rt7 {id: 420}]-> (n0)
+          RETURN s0.id AS sourceId, n0.id AS targetId, r0.id AS relationshipId,
+                 [x IN nodes(p0) | x.id] AS pathNodeIds,
+                 [x IN relationships(p0) | x.id] AS pathRelationshipIds""");
+    }
+
+    // Regression: #7290
+    /**
+     * The same shape reached from the other side: the bound variable is the pattern's LEFT end rather than its
+     * right one, so a rule that simply starts from whatever the previous clause bound would get this one right and
+     * the two above wrong.
+     */
+    @Test
+    void pathNodeOrderWithBoundStartNode() {
+      database.command("opencypher",
+          "CREATE (n0 {id: 128, k3: false}) <-[:rt7 {id: 420}]- (:V {id: 129, k2: 'k', k3: true})");
+
+      final ResultSet rs = database.query("opencypher", """
+          MATCH (s0 {id: 129})
+          WITH s0
+          MATCH p0 = (s0) -[r0:rt7]-> (n0)
+          RETURN [x IN nodes(p0) | x.id] AS pathNodeIds""");
+
+      assertThat(rs.hasNext()).isTrue();
+      assertThat((List<Object>) rs.next().getProperty("pathNodeIds")).containsExactly(129, 128);
+    }
+
+    // Regression: #7290
+    /**
+     * The other route into a reversed traversal: an IN hop on a UNIDIRECTIONAL edge type, which stores no
+     * incoming links, so the plan scans the written source type and walks OUT to the bound node instead. Same
+     * swap of the two ends, so the same path-order rule has to hold, over two hops as well as one.
+     */
+    @Test
+    void pathNodeOrderOnReversedUnidirectionalHops() {
+      database.command("sql", "CREATE VERTEX TYPE N");
+      database.command("sql", "CREATE EDGE TYPE U UNIDIRECTIONAL");
+      database.command("opencypher", "CREATE (:N {id: 1}) <-[:U]- (:N {id: 2})");
+
+      final ResultSet single = database.query("opencypher", """
+          MATCH (a:N {id: 1})
+          WITH a
+          MATCH p = (a) <-[:U]- (b)
+          RETURN [x IN nodes(p) | x.id] AS pathNodeIds""");
+      assertThat(single.hasNext()).isTrue();
+      assertThat(single.next().<List<Object>>getProperty("pathNodeIds")).containsExactly(1, 2);
+
+      database.command("opencypher", "MATCH (b:N {id: 2}) CREATE (b) <-[:U]- (:N {id: 3})");
+
+      final ResultSet twoHops = database.query("opencypher", """
+          MATCH (a:N {id: 1})
+          WITH a
+          MATCH p = (a) <-[:U]- (b) <-[:U]- (c)
+          RETURN [x IN nodes(p) | x.id] AS pathNodeIds""");
+      assertThat(twoHops.hasNext()).isTrue();
+      assertThat(twoHops.next().<List<Object>>getProperty("pathNodeIds")).containsExactly(1, 2, 3);
+    }
+
+    private void assertPathOrder(final String query) {
+      final ResultSet rs = database.command("opencypher", query);
+
+      assertThat(rs.hasNext()).isTrue();
+      final Result row = rs.next();
+
+      assertThat(((Number) row.getProperty("sourceId")).intValue()).isEqualTo(129);
+      assertThat(((Number) row.getProperty("targetId")).intValue()).isEqualTo(128);
+      assertThat(((Number) row.getProperty("relationshipId")).intValue()).isEqualTo(420);
+      // Cypher requires nodes(p) in traversal order, from the start of the pattern to its end. The pattern is
+      // directed s0 -> n0, so 129 comes first however the executor chose to reach it.
+      assertThat((List<Object>) row.<List<Object>>getProperty("pathNodeIds")).containsExactly(129, 128);
+      assertThat((List<Object>) row.<List<Object>>getProperty("pathRelationshipIds")).containsExactly(420);
+      assertThat(rs.hasNext()).isFalse();
     }
   }
 }

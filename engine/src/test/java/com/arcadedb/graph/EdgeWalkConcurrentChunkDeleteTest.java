@@ -90,7 +90,7 @@ class EdgeWalkConcurrentChunkDeleteTest extends TestHelper {
       final Iterator<Vertex> walk = hub.asVertex(true).getVertices(Vertex.DIRECTION.IN, "TRANSFERS").iterator();
       final Set<RID> seen = new HashSet<>();
       // THE WALK STOPS ON THE LAST ENTRY OF THE HEAD CHUNK, WHOSE IMAGE IT HOLDS
-      for (int i = 0; i < chunks.getFirst().size(); i++)
+      for (int i = 0; i < chunks.get(0).size(); i++)
         seen.add(walk.next().getIdentity());
 
       deleteInAnotherTransaction(deleted);
@@ -143,7 +143,7 @@ class EdgeWalkConcurrentChunkDeleteTest extends TestHelper {
     assertThat(chunks.size()).as("the hub's list must span at least three chunks").isGreaterThanOrEqualTo(3);
 
     final List<RID> deleted = chunks.get(1);
-    final RID behindTheDeletedChunk = chunks.get(2).getFirst();
+    final RID behindTheDeletedChunk = chunks.get(2).get(0);
     final int left = SOURCES - deleted.size();
 
     database.begin();
@@ -159,7 +159,7 @@ class EdgeWalkConcurrentChunkDeleteTest extends TestHelper {
       list.countInto(new EdgeBucketMask[] { null }, new EdgeBucketMask[] { null }, null, counts);
       assertThat(counts[0]).isEqualTo(left);
       assertThat(list.containsVertex(behindTheDeletedChunk, null)).isTrue();
-      assertThat(list.containsVertex(deleted.getFirst(), null)).isFalse();
+      assertThat(list.containsVertex(deleted.get(0), null)).isFalse();
       assertThat(list.getFirstEdgeConnectedToVertex(behindTheDeletedChunk, null)).isNotNull();
       final RID edge = list.getFirstEdgeConnectedToVertex(behindTheDeletedChunk, null);
       assertThat(list.containsEdge(edge)).isTrue();

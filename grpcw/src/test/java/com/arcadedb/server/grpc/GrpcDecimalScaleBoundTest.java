@@ -154,7 +154,7 @@ class GrpcDecimalScaleBoundTest extends BaseGraphServerTest {
     final Outcome<ExecuteQueryResponse> outcome = run("select d from " + TYPE, null);
     assertThat(outcome.error).isNull();
     assertThat(outcome.values).hasSize(1);
-    final GrpcDecimal d = outcome.values.getFirst().getResults(0).getRecords(0).getPropertiesOrThrow("d").getDecimalValue();
+    final GrpcDecimal d = outcome.values.get(0).getResults(0).getRecords(0).getPropertiesOrThrow("d").getDecimalValue();
     assertThat(GrpcTypeConverter.toUnboundedBigDecimal(d)).isEqualTo(wide);
   }
 
@@ -191,7 +191,7 @@ class GrpcDecimalScaleBoundTest extends BaseGraphServerTest {
   private static BigDecimal answer(final Outcome<ExecuteQueryResponse> outcome, final String what) {
     assertThat(outcome.error).as("%s is accepted", what).isNull();
     assertThat(outcome.values).as("%s is answered", what).hasSize(1);
-    final QueryResult result = outcome.values.getFirst().getResults(0);
+    final QueryResult result = outcome.values.get(0).getResults(0);
     assertThat(result.getRecordsCount()).as("%s answers one row", what).isEqualTo(1);
     final GrpcValue y = result.getRecords(0).getPropertiesOrThrow("y");
     assertThat(y.hasDecimalValue()).as("%s answers a decimal", what).isTrue();

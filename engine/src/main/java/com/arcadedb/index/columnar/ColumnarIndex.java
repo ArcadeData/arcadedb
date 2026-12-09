@@ -80,7 +80,7 @@ public final class ColumnarIndex implements IndexInternal {
   public ColumnDefinition columnDefinition() {
     ColumnDefinition current = column;
     if (current == null) {
-      final String indexProperty = getPropertyNames().getFirst();
+      final String indexProperty = getPropertyNames().get(0);
       final boolean byItem = indexProperty.endsWith(BY_ITEM_SUFFIX);
       final String property = byItem ? indexProperty.substring(0, indexProperty.length() - BY_ITEM_SUFFIX.length()) : indexProperty;
       current = defineColumn(getFileId(), property, byItem ? Type.LIST : shell.getKeyTypes()[0], byItem);

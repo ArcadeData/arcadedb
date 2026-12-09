@@ -19,24 +19,38 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
-
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 /**
- * point(): SRID, CRS names and coordinates read from properties.
+ * point(): SRID, CRS names and coordinates read from properties, construction from x/y/z or longitude/latitude/height maps,
+ * 3D distance and bounding boxes, and the order of points among themselves and among the other kinds of values (ORDER BY,
+ * min(), max()).
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or its Javadoc carries.
  */
 class CypherPointTest {
   /**

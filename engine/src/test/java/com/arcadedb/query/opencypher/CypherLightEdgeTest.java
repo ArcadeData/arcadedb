@@ -1007,16 +1007,16 @@ class CypherLightEdgeTest {
 
     @Test
     void theElementIdDoesNotDependOnTheSideTheEdgeWasReadFrom() {
-      final String fromOut = elementIds("MATCH (:A)-[r:L]->(:B {k:'b2'}) RETURN elementId(r) AS e").getFirst();
-      final String fromIn = elementIds("MATCH (:B {k:'b2'})<-[r:L]-(:A) RETURN elementId(r) AS e").getFirst();
-      final String undirected = elementIds("MATCH (:B {k:'b2'})-[r:L]-() RETURN elementId(r) AS e").getFirst();
+      final String fromOut = elementIds("MATCH (:A)-[r:L]->(:B {k:'b2'}) RETURN elementId(r) AS e").get(0);
+      final String fromIn = elementIds("MATCH (:B {k:'b2'})<-[r:L]-(:A) RETURN elementId(r) AS e").get(0);
+      final String undirected = elementIds("MATCH (:B {k:'b2'})-[r:L]-() RETURN elementId(r) AS e").get(0);
       assertThat(fromIn).isEqualTo(fromOut);
       assertThat(undirected).isEqualTo(fromOut);
     }
 
     @Test
     void deletingByTheElementIdOfOneEdgeDeletesThatEdgeOnly() {
-      final String id = elementIds("MATCH (:A)-[r:L]->(:B {k:'b1'}) RETURN elementId(r) AS e").getFirst();
+      final String id = elementIds("MATCH (:A)-[r:L]->(:B {k:'b1'}) RETURN elementId(r) AS e").get(0);
 
       database.transaction(
           () -> database.command("opencypher", "MATCH ()-[r:L]->() WHERE elementId(r) = $id DELETE r", Map.of("id", id)).close());
@@ -1051,7 +1051,7 @@ class CypherLightEdgeTest {
       assertThat(elementIds("MATCH (:B {k:'b1'})<-[r:L]-(:A) RETURN elementId(r) AS e")).containsExactlyInAnyOrderElementsOf(ids);
 
       database.transaction(() -> database.command("opencypher", "MATCH ()-[r:L]->() WHERE elementId(r) = $id DELETE r",
-          Map.of("id", deleteTheFirst ? ids.getFirst() : ids.getLast())).close());
+          Map.of("id", deleteTheFirst ? ids.get(0) : ids.get(ids.size() - 1))).close());
 
       assertThat(single("MATCH (:A)-[r:L]->(:B {k:'b1'}) RETURN count(r) AS n")).isEqualTo(1L);
       assertThat(single("MATCH (:A)-[r:L]->(:B) RETURN count(r) AS n")).isEqualTo(3L);

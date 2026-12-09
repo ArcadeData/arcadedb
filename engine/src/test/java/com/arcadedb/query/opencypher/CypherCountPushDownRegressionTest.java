@@ -1083,7 +1083,7 @@ class CypherCountPushDownRegressionTest {
     void listKeyStoredAsArrayAndAsListIsOneGroup() {
       final List<Result> rows = run("MATCH (n:Grp)-[r]-(m:Tgt) RETURN n.l AS g, count(*) AS c");
       assertThat(rows).hasSize(1);
-      assertThat(((Number) rows.getFirst().getProperty("c")).longValue()).isEqualTo(5L);
+      assertThat(((Number) rows.get(0).getProperty("c")).longValue()).isEqualTo(5L);
     }
 
     // Regression: #12705
@@ -1091,8 +1091,8 @@ class CypherCountPushDownRegressionTest {
     void integerAndDoubleKeyIsOneGroupReportingTheFirstSeenKey() {
       final List<Result> rows = run("MATCH (n:Grp)-[r]-(m:Tgt) RETURN n.k AS g, count(*) AS c");
       assertThat(rows).hasSize(1);
-      assertThat(((Number) rows.getFirst().getProperty("c")).longValue()).isEqualTo(5L);
-      assertThat((Object) rows.getFirst().getProperty("g")).isEqualTo(1);
+      assertThat(((Number) rows.get(0).getProperty("c")).longValue()).isEqualTo(5L);
+      assertThat((Object) rows.get(0).getProperty("g")).isEqualTo(1);
     }
 
     // Regression: #12705
@@ -1100,8 +1100,8 @@ class CypherCountPushDownRegressionTest {
     void missingKeyIsOneNullGroup() {
       final List<Result> rows = run("MATCH (n:Grp)-[r]-(m:Tgt) RETURN n.missing AS g, count(*) AS c");
       assertThat(rows).hasSize(1);
-      assertThat((Object) rows.getFirst().getProperty("g")).isNull();
-      assertThat(((Number) rows.getFirst().getProperty("c")).longValue()).isEqualTo(5L);
+      assertThat((Object) rows.get(0).getProperty("g")).isNull();
+      assertThat(((Number) rows.get(0).getProperty("c")).longValue()).isEqualTo(5L);
     }
 
     // Regression: #12705
@@ -1109,7 +1109,7 @@ class CypherCountPushDownRegressionTest {
     void twoKeysAreOneGroup() {
       final List<Result> rows = run("MATCH (n:Grp)-[r]-(m:Tgt) RETURN n.l AS g, n.k AS g2, count(*) AS c");
       assertThat(rows).hasSize(1);
-      assertThat(((Number) rows.getFirst().getProperty("c")).longValue()).isEqualTo(5L);
+      assertThat(((Number) rows.get(0).getProperty("c")).longValue()).isEqualTo(5L);
     }
   }
 
@@ -1152,7 +1152,7 @@ class CypherCountPushDownRegressionTest {
         while (rs.hasNext())
           rows.add(rs.next());
       }
-      return ((Number) rows.getFirst().getProperty("c")).longValue();
+      return ((Number) rows.get(0).getProperty("c")).longValue();
     }
 
     private void assertEveryNodeCountedOnce(final List<Result> rows, final long expected) {
@@ -1230,7 +1230,7 @@ class CypherCountPushDownRegressionTest {
 
       final List<Result> rows = rows("MATCH (h:H)-[:HAS]->(l) DETACH DELETE l RETURN h.id AS i, count(*) AS c");
       assertThat(rows).hasSize(1);
-      assertThat(((Number) rows.getFirst().getProperty("c")).longValue()).isEqualTo(3L);
+      assertThat(((Number) rows.get(0).getProperty("c")).longValue()).isEqualTo(3L);
       assertThat(count("MATCH (l:L) RETURN count(l) AS c")).isEqualTo(0L);
     }
 

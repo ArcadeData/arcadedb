@@ -39,13 +39,14 @@ record CompressionConfig(Algorithm algorithm, Charset charset) {
   static final String KEY_CHARSET     = "charset";
 
   static CompressionConfig of(final Object config) {
-    return switch (config) {
-      case null -> new CompressionConfig(Algorithm.GZIP, StandardCharsets.UTF_8);
-      case Map<?, ?> map -> new CompressionConfig(algorithmOf(map.get(KEY_COMPRESSION)), charsetOf(map.get(KEY_CHARSET)));
-      case String name -> new CompressionConfig(algorithmOf(name), StandardCharsets.UTF_8);
-      default -> throw new IllegalArgumentException(
-          "Compression config must be a map like {compression: 'GZIP', charset: 'UTF-8'}, got: " + config);
-    };
+    if (config == null)
+      return new CompressionConfig(Algorithm.GZIP, StandardCharsets.UTF_8);
+    if (config instanceof Map<?, ?> map)
+      return new CompressionConfig(algorithmOf(map.get(KEY_COMPRESSION)), charsetOf(map.get(KEY_CHARSET)));
+    if (config instanceof String name)
+      return new CompressionConfig(algorithmOf(name), StandardCharsets.UTF_8);
+    throw new IllegalArgumentException(
+        "Compression config must be a map like {compression: 'GZIP', charset: 'UTF-8'}, got: " + config);
   }
 
   private static Algorithm algorithmOf(final Object name) {

@@ -128,7 +128,7 @@ class FacetOracleSelfTest extends TestHelper {
     FacetOracle.assertEquivalent(database, "Asset", "brand", null);
 
     // a row the projection holds live for a slot with no record (a delete it never applied): no value differs for any record
-    final RID last = rids.getLast();
+    final RID last = rids.get(rids.size() - 1);
     final long stale = last.getPosition() + 1;
     assertThat(database.existsRecord(new RID(last.getBucketId(), stale))).isFalse();
     try (final AutoCloseable hold = manager().suspendApply()) {
@@ -147,7 +147,7 @@ class FacetOracleSelfTest extends TestHelper {
     data.buckets = 2;
     data.createSchema(database);
     data.insertAssets(database, 200);
-    final Bucket emptied = database.getSchema().getType("Asset").getBuckets(false).getLast();
+    final Bucket emptied = database.getSchema().getType("Asset").getBuckets(false).get(database.getSchema().getType("Asset").getBuckets(false).size() - 1);
     database.transaction(() -> database.command("sql", "DELETE FROM bucket:" + emptied.getName()));
     FacetOracle.assertEquivalent(database, "Asset", "brand", null);
     assertThat(count("SELECT count(@rid) AS c FROM bucket:" + emptied.getName())).isZero();
@@ -421,7 +421,7 @@ class FacetOracleSelfTest extends TestHelper {
   }
 
   private int bucketId() {
-    return database.getSchema().getType("Asset").getBuckets(false).getFirst().getFileId();
+    return database.getSchema().getType("Asset").getBuckets(false).get(0).getFileId();
   }
 
   private Set<Document> allAssets() {

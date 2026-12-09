@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
@@ -135,8 +136,11 @@ class RaftReadYourWritesQuietClusterIT extends BaseRaftHATest {
         .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", "sql").put("command", sql).toString()));
     if (readAfter != null)
       request.header("X-ArcadeDB-Read-Consistency", "read_your_writes").header("X-ArcadeDB-Read-After", readAfter);
-    try (final HttpClient client = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build()) {
+    final HttpClient client = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build();
+    try {
       return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    } finally {
+      HttpClientLifecycle.close(client);
     }
   }
 }

@@ -491,7 +491,7 @@ class FacetExecutorTermsTest extends TestHelper {
         alone += included;
       }
       merged[l] = alone;
-      assertThat(mediaFacet(include(literals[l])).buckets().getFirst().count()).as("merged matches of " + literals[l]).isEqualTo(alone);
+      assertThat(mediaFacet(include(literals[l])).buckets().get(0).count()).as("merged matches of " + literals[l]).isEqualTo(alone);
     }
     assertThat(merged[0]).as("the date string matches the DATE day and the DATETIME midnight").isEqualTo(2 + 3);
     assertThat(merged[2]).as("42 matches the LONG value only").isEqualTo(1);
@@ -531,7 +531,7 @@ class FacetExecutorTermsTest extends TestHelper {
 
     // a date string on a DATE column, and a number given as a string on a LONG column
     final TermsFacetSpec byDay = new TermsFacetSpec("day", "day", null, null, 10, 1, FacetOrder.COUNT_DESC, List.of(day), false, null);
-    assertThat(execute(null, byDay).get("day").buckets().getFirst().count()).isEqualTo(matching);
+    assertThat(execute(null, byDay).get("day").buckets().get(0).count()).isEqualTo(matching);
 
     final long size;
     try (final ResultSet rs = database.query("sql", "SELECT fileSize FROM " + TYPE + " WHERE fileSize IS NOT NULL LIMIT 1")) {
@@ -544,7 +544,7 @@ class FacetExecutorTermsTest extends TestHelper {
     assertThat(sizeMatching).isPositive();
     final TermsFacetSpec bySize = new TermsFacetSpec("fileSize", "fileSize", null, null, 10, 1, FacetOrder.COUNT_DESC, List.of(String.valueOf(size)),
         false, null);
-    assertThat(execute(null, bySize).get("fileSize").buckets().getFirst().count()).isEqualTo(sizeMatching);
+    assertThat(execute(null, bySize).get("fileSize").buckets().get(0).count()).isEqualTo(sizeMatching);
   }
 
   private static TermsFacetSpec include(final Object literal) {
@@ -559,7 +559,7 @@ class FacetExecutorTermsTest extends TestHelper {
         builder.add(rs.next().<Identifiable>getProperty("rid").getIdentity(), 0);
       try (final MatchSet matches = builder.build()) {
         matches.setFacetFilterIndex(new int[] { -1 });
-        return executeOn(matches, include(literal)).get("ts").buckets().getFirst().count();
+        return executeOn(matches, include(literal)).get("ts").buckets().get(0).count();
       }
     }
   }
@@ -579,7 +579,7 @@ class FacetExecutorTermsTest extends TestHelper {
     final FacetResult score = execute(null, terms("score", ALL)).get("score");
     assertThat(counts(score)).isEqualTo(FacetOracle.expectedCounts(database, TYPE, "score", null));
     assertThat(score.buckets()).hasSize(2);
-    assertThat(score.buckets().getFirst().count()).isEqualTo(4);
+    assertThat(score.buckets().get(0).count()).isEqualTo(4);
     long groups = 0;
     try (final ResultSet rs = database.query("sql", "SELECT score, count(*) AS c FROM " + TYPE + " GROUP BY score")) {
       while (rs.hasNext()) {

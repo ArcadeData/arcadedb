@@ -224,7 +224,7 @@ public final class ColumnarMetrics implements AutoCloseable {
       for (final String kind : TYPE_KINDS)
         bind(database, b, justified, kind, type, null, null);
       // final review C-I1: the column's property, the key of every reader ("tags" for "tags by item")
-      final String property = Index.basePropertyName(index.getPropertyNames().getFirst());
+      final String property = Index.basePropertyName(index.getPropertyNames().get(0));
       for (final String kind : PROPERTY_KINDS)
         bind(database, b, justified, kind, type, property, null);
       for (final String reason : REBUILD_REASONS)

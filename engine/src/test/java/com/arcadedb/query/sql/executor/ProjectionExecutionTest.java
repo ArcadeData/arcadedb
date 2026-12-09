@@ -679,7 +679,7 @@ class ProjectionExecutionTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", "select $r:{s*} as p let $r = (select n, secret, m from D1)")) {
       final List<Result> rows = rs.next().getProperty("p");
       assertThat(rows).hasSize(1);
-      final Result p = rows.getFirst();
+      final Result p = rows.get(0);
       assertThat(p.isElement()).isFalse();
       assertThat(p.getPropertyNames()).containsExactly("secret");
       assertThat(p.<String>getProperty("secret")).isEqualTo("s");
@@ -1059,7 +1059,7 @@ class ProjectionExecutionTest extends TestHelper {
         assertThat(row.<Number>getProperty("id").intValue()).isEqualTo(rows++);
         final List<Object> oc = row.getProperty("oc");
         assertThat(oc).hasSize(1);
-        assertThat(((Map<String, Object>) oc.getFirst()).get("count(*)")).isEqualTo(2L);
+        assertThat(((Map<String, Object>) oc.get(0)).get("count(*)")).isEqualTo(2L);
       }
     }
     assertThat(rows).isEqualTo(3);

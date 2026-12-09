@@ -87,7 +87,7 @@ class TypeRenameMovesVectorIndexTest extends TestHelper {
 
   /** The name of the vector index sub-index on the first bucket of {@code type}. */
   private String bucketIndexName(final String type) {
-    final int bucketId = database.getSchema().getType(type).getBucketIds(false).getFirst();
+    final int bucketId = database.getSchema().getType(type).getBucketIds(false).get(0);
     for (final Index index : database.getSchema().getIndexes())
       if (index instanceof TypeIndex typeIndex)
         for (final Index onBucket : typeIndex.getIndexesOnBuckets())

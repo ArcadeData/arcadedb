@@ -719,7 +719,7 @@ final class AggregationShortcutPlanner {
         || statement.getWhereClause() != null || statement.getClausesInOrder() == null
         || statement.getClausesInOrder().size() != 2)
       return null;
-    final String counted = countedDistinctVariable(items.getFirst());
+    final String counted = countedDistinctVariable(items.get(0));
     if (counted == null)
       return null;
 
@@ -740,7 +740,7 @@ final class AggregationShortcutPlanner {
     final boolean countSources = expand.getSourceVariable().equals(counted);
     if (!countSources && !expand.getTargetVariable().equals(counted))
       return null;
-    return new DistinctEndpointCountStep(expand, excludeSource, countSources, items.getFirst().getOutputName(), context);
+    return new DistinctEndpointCountStep(expand, excludeSource, countSources, items.get(0).getOutputName(), context);
   }
 
   private static boolean isPairOfEnds(final DistinctEndpointCountStep.Walk expand, final String left, final String right) {
@@ -766,11 +766,11 @@ final class AggregationShortcutPlanner {
   AbstractExecutionStep tryCountDistinctEndpointsOfSteps(final List<ClauseEntry> clausesInOrder,
       final List<ReturnClause.ReturnItem> items, final AbstractExecutionStep currentStep, final CommandContext context) {
     if (items.size() != 1 || clausesInOrder == null || clausesInOrder.size() != 2
-        || clausesInOrder.getFirst().getType() != ClauseEntry.ClauseType.MATCH
+        || clausesInOrder.get(0).getType() != ClauseEntry.ClauseType.MATCH
         || clausesInOrder.get(1).getType() != ClauseEntry.ClauseType.RETURN
-        || ((MatchClause) clausesInOrder.getFirst().getTypedClause()).isOptional())
+        || ((MatchClause) clausesInOrder.get(0).getTypedClause()).isOptional())
       return null;
-    final String counted = countedDistinctVariable(items.getFirst());
+    final String counted = countedDistinctVariable(items.get(0));
     if (counted == null)
       return null;
 
@@ -796,7 +796,7 @@ final class AggregationShortcutPlanner {
     if (!countSources && !expand.getTargetVariable().equals(counted))
       return null;
     final DistinctEndpointCountStep step = new DistinctEndpointCountStep(expand, !filters.isEmpty(), countSources,
-        items.getFirst().getOutputName(), context);
+        items.get(0).getOutputName(), context);
     // For the plan and the close only: the rows are pulled by the expansion, from that same step
     step.setPrevious(expand.getPrev());
     return step;
@@ -806,7 +806,7 @@ final class AggregationShortcutPlanner {
   private static String countedDistinctVariable(final ReturnClause.ReturnItem item) {
     if (!(item.getExpression() instanceof FunctionCallExpression count) || !"count".equalsIgnoreCase(count.getFunctionName())
         || !count.isDistinct() || count.getArguments().size() != 1
-        || !(count.getArguments().getFirst() instanceof VariableExpression counted))
+        || !(count.getArguments().get(0) instanceof VariableExpression counted))
       return null;
     return counted.getVariableName();
   }
@@ -847,7 +847,7 @@ final class AggregationShortcutPlanner {
         || matchClause.getPathPatterns().size() != 1)
       return null;
 
-    final PathPattern path = matchClause.getPathPatterns().getFirst();
+    final PathPattern path = matchClause.getPathPatterns().get(0);
     if (path instanceof ShortestPathPattern || path.hasPathVariable() || path.getRelationshipCount() != 1)
       return null;
 
@@ -965,7 +965,7 @@ final class AggregationShortcutPlanner {
     pending.add(type);
     final Set<String> visited = new HashSet<>();
     while (!pending.isEmpty()) {
-      final DocumentType current = pending.removeLast();
+      final DocumentType current = pending.remove(pending.size() - 1);
       if (!visited.add(current.getName()))
         continue;
       if (!provider.coversVertexType(current.getName()))
@@ -1439,13 +1439,13 @@ final class AggregationShortcutPlanner {
   AbstractExecutionStep tryCreateIndexMinMaxOptimization(final CommandContext context) {
     if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
       return null;
-    final MatchClause matchClause = statement.getMatchClauses().getFirst();
+    final MatchClause matchClause = statement.getMatchClauses().get(0);
     // A WHERE is taken only as a range of the aggregated property (issue #8812), checked below once the property is known
     if (matchClause.isOptional() || (matchClause.hasWhereClause() && statement.getWhereClause() != null)
         || !matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
       return null;
     final WhereClause whereClause = matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause();
-    final PathPattern pathPattern = matchClause.getPathPatterns().getFirst();
+    final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
     if (!pathPattern.isSingleNode())
       return null;
     final NodePattern nodePattern = pathPattern.getFirstNode();
@@ -1461,7 +1461,7 @@ final class AggregationShortcutPlanner {
     if (returnClause == null || returnClause.isDistinct() || returnClause.getReturnItems().isEmpty())
       return null;
 
-    final String typeName = nodePattern.getLabels().getFirst();
+    final String typeName = nodePattern.getLabels().get(0);
     final Schema schema = context.getDatabase().getSchema();
     if (!schema.existsType(typeName) || !(schema.getType(typeName) instanceof VertexType type))
       return null;
@@ -1486,7 +1486,7 @@ final class AggregationShortcutPlanner {
       return new IndexMinMaxStep(typeName, propertyNames, maxes, aliases, context);
     }
 
-    final ReturnClause.ReturnItem returnItem = returnClause.getReturnItems().getFirst();
+    final ReturnClause.ReturnItem returnItem = returnClause.getReturnItems().get(0);
     final PropertyAccessExpression access = indexedMinMaxArgument(returnItem, nodePattern, type);
     if (access == null)
       return null;
@@ -1512,7 +1512,7 @@ final class AggregationShortcutPlanner {
   private static PropertyAccessExpression indexedMinMaxArgument(final ReturnClause.ReturnItem item, final NodePattern nodePattern,
       final VertexType type) {
     if (!(item.getExpression() instanceof FunctionCallExpression function) || function.getArguments().size() != 1
-        || !(function.getArguments().getFirst() instanceof PropertyAccessExpression access)
+        || !(function.getArguments().get(0) instanceof PropertyAccessExpression access)
         || !nodePattern.getVariable().equals(access.getVariableName()))
       return null;
     if (!"max".equalsIgnoreCase(function.getFunctionName()) && !"min".equalsIgnoreCase(function.getFunctionName()))

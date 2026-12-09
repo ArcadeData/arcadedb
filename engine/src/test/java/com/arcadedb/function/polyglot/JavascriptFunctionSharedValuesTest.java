@@ -211,7 +211,7 @@ class JavascriptFunctionSharedValuesTest extends TestHelper {
     assertThat(result).isInstanceOf(List.class);
     final List<?> list = (List<?>) result;
     assertThat(list).hasSize(2);
-    assertThat(list.getFirst()).isEqualTo(List.of(1, 2));
+    assertThat(list.get(0)).isEqualTo(List.of(1, 2));
     assertThat(list.get(1)).isEqualTo(Map.of("a", List.of("x")));
   }
 

@@ -160,21 +160,32 @@ public class JSONObject implements Map<String, Object> {
     if (name == null)
       throw new IllegalArgumentException("Property name is null");
 
-    switch (value) {
-    case null -> object.add(name, NULL);
-    case JsonNull jsonNull -> object.add(name, NULL);
-    case JsonElement jsonElement -> object.add(name, jsonElement);
-    case String string -> put(name, string);
-    case Number number -> put(name, number); // HANDLE CONVERSION OF NaN/INF
-    case Boolean bool -> put(name, bool);
-    case Character character -> put(name, character);
-    case JSONObject nObject -> object.add(name, nObject.getInternal());
-    case JSONArray array -> put(name, array.getInternal());
+    if (value == null)
+      object.add(name, NULL);
+    else if (value instanceof JsonNull)
+      object.add(name, NULL);
+    else if (value instanceof JsonElement jsonElement)
+      object.add(name, jsonElement);
+    else if (value instanceof String string)
+      put(name, string);
+    else if (value instanceof Number number)
+      put(name, number); // HANDLE CONVERSION OF NaN/INF
+    else if (value instanceof Boolean bool)
+      put(name, bool);
+    else if (value instanceof Character character)
+      put(name, character);
+    else if (value instanceof JSONObject nObject)
+      object.add(name, nObject.getInternal());
+    else if (value instanceof JSONArray array)
+      put(name, array.getInternal());
     // through the same guard as a nested value, so a record held inside its own JSON is written as its RID (issue #11850)
-    case Document doc -> object.add(name, objectToElement(doc));
-    case String[] string1s -> object.add(name, new JSONArray(string1s).getInternal());
-    case Object[] objects -> object.add(name, new JSONArray(objects).getInternal());
-    case Iterable<?> iterable -> {
+    else if (value instanceof Document doc)
+      object.add(name, objectToElement(doc));
+    else if (value instanceof String[] string1s)
+      object.add(name, new JSONArray(string1s).getInternal());
+    else if (value instanceof Object[] objects)
+      object.add(name, new JSONArray(objects).getInternal());
+    else if (value instanceof Iterable<?> iterable) {
       // RETRY UP TO 10 TIMES IN CASE OF CONCURRENT UPDATE
       for (int i = 0; i < 10; i++) {
         final JSONArray array = new JSONArray();
@@ -227,9 +238,12 @@ public class JSONObject implements Map<String, Object> {
         object.addProperty(name, dateTimeFormat.format(temporalAccessor));
     }
     // exact seconds to the nanosecond: a double lost the sub-microsecond digits of a duration longer than about 100 days (issue #12295)
-    case Duration duration -> object.addProperty(name, DurationArithmetic.toSeconds(duration));
-    case Identifiable identifiable -> object.addProperty(name, identifiable.getIdentity().toString());
-    case Map map -> object.add(name, new JSONObject(map).getInternal());
+    else if (value instanceof Duration duration)
+      object.addProperty(name, DurationArithmetic.toSeconds(duration));
+    else if (value instanceof Identifiable identifiable)
+      object.addProperty(name, identifiable.getIdentity().toString());
+    else if (value instanceof Map map)
+      object.add(name, new JSONObject(map).getInternal());
     // a Cypher path as its {_type, nodes, relationships, length} map rather than its toString() (issue #9913)
     else if (value instanceof TraversalPath path)
       object.add(name, new JSONObject(path.toMap()).getInternal());
@@ -910,35 +924,53 @@ public class JSONObject implements Map<String, Object> {
   }
 
   protected static JsonElement objectToElement(final Object object) {
-    return switch (object) {
-      case null -> JsonNull.INSTANCE;
-      case JsonElement jsonElement -> jsonElement;
-      case String string -> new JsonPrimitive(string);
-      case Number number -> isNonFinite(number) ? JsonNull.INSTANCE : new JsonPrimitive(number);
-      case Boolean boolean1 -> new JsonPrimitive(boolean1);
-      case Character character -> new JsonPrimitive(character);
-      case JSONObject nObject -> nObject.getInternal();
-      case JSONArray array -> array.getInternal();
-      case Collection collection -> new JSONArray(collection).getInternal();
-      case Object[] objects -> new JSONArray(objects).getInternal();
-      case Map map -> new JSONObject(map).getInternal();
-      case TraversalPath path -> new JSONObject(path.toMap()).getInternal();
-      // a record holding itself is written as its RID inside its own JSON (issue #11850)
-      case Document document -> objectToElement(JsonSerializer.nestedDocumentToJSON(document, false));
-      case Identifiable identifiable -> new JsonPrimitive(identifiable.getIdentity().toString());
-      case Enum<?> enumValue -> new JsonPrimitive(enumValue.name());
-      case Object o when o.getClass().isArray() -> primitiveArrayToElement(o);
-      case Date date -> new JsonPrimitive(date.getTime());
-      case Calendar calendar -> new JsonPrimitive(calendar.getTimeInMillis());
-      case LocalDate localDate -> localDateToElement(localDate);
-      case TemporalAccessor temporalAccessor -> {
-        final Long timestamp = DateUtils.dateTimeToTimestamp(temporalAccessor, ChronoUnit.MILLIS);
-        yield timestamp != null ? new JsonPrimitive(timestamp) : new JsonPrimitive(temporalAccessor.toString());
-      }
-      case Duration duration -> new JsonPrimitive(DurationArithmetic.toSeconds(duration));
-      case Class<?> clazz -> new JsonPrimitive(clazz.getName());
-      default -> new JsonPrimitive(object.toString());
-    };
+    if (object == null)
+      return JsonNull.INSTANCE;
+    else if (object instanceof JsonElement jsonElement)
+      return jsonElement;
+    else if (object instanceof String string)
+      return new JsonPrimitive(string);
+    else if (object instanceof Number number)
+      return isNonFinite(number) ? JsonNull.INSTANCE : new JsonPrimitive(number);
+    else if (object instanceof Boolean boolean1)
+      return new JsonPrimitive(boolean1);
+    else if (object instanceof Character character)
+      return new JsonPrimitive(character);
+    else if (object instanceof JSONObject nObject)
+      return nObject.getInternal();
+    else if (object instanceof JSONArray array)
+      return array.getInternal();
+    else if (object instanceof Collection collection)
+      return new JSONArray(collection).getInternal();
+    else if (object instanceof Object[] objects)
+      return new JSONArray(objects).getInternal();
+    else if (object instanceof Map map)
+      return new JSONObject(map).getInternal();
+    else if (object instanceof TraversalPath path)
+      return new JSONObject(path.toMap()).getInternal();
+    // a record holding itself is written as its RID inside its own JSON (issue #11850)
+    else if (object instanceof Document document)
+      return objectToElement(JsonSerializer.nestedDocumentToJSON(document, false));
+    else if (object instanceof Identifiable identifiable)
+      return new JsonPrimitive(identifiable.getIdentity().toString());
+    else if (object instanceof Enum<?> enumValue)
+      return new JsonPrimitive(enumValue.name());
+    else if (object.getClass().isArray())
+      return primitiveArrayToElement(object);
+    else if (object instanceof Date date)
+      return new JsonPrimitive(date.getTime());
+    else if (object instanceof Calendar calendar)
+      return new JsonPrimitive(calendar.getTimeInMillis());
+    else if (object instanceof LocalDate localDate)
+      return localDateToElement(localDate);
+    else if (object instanceof TemporalAccessor temporalAccessor) {
+      final Long timestamp = DateUtils.dateTimeToTimestamp(temporalAccessor, ChronoUnit.MILLIS);
+      return timestamp != null ? new JsonPrimitive(timestamp) : new JsonPrimitive(temporalAccessor.toString());
+    } else if (object instanceof Duration duration)
+      return new JsonPrimitive(DurationArithmetic.toSeconds(duration));
+    else if (object instanceof Class<?> clazz)
+      return new JsonPrimitive(clazz.getName());
+    return new JsonPrimitive(object.toString());
   }
 
   /**

@@ -349,62 +349,51 @@ final class AggregationValidator {
    * an aggregating one recursively, any other one as a non-aggregated part ({@link #checkOperand}).
    */
   private static void checkMixedAggregation(final Expression expr, final GroupingScope scope) {
-    switch (expr) {
-    case null -> {
-    }
-    case FunctionCallExpression function -> {
+    if (expr instanceof FunctionCallExpression function) {
       // Stop at an aggregation boundary; a scalar function's arguments are operands, coalesce(p.age, count(f)) included
       if (!function.isAggregation())
         for (final Expression arg : function.getArguments())
           checkOperand(arg, scope);
-    }
-    case ArithmeticExpression arithmetic -> {
+    } else if (expr instanceof ArithmeticExpression arithmetic) {
       checkOperand(arithmetic.getLeft(), scope);
       checkOperand(arithmetic.getRight(), scope);
-    }
-    case BooleanWrapperExpression wrapper ->
-        BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(), operand -> checkOperand(operand, scope));
-    case ComparisonExpressionWrapper wrapper -> {
+    } else if (expr instanceof BooleanWrapperExpression wrapper) {
+      BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(), operand -> checkOperand(operand, scope));
+    } else if (expr instanceof ComparisonExpressionWrapper wrapper) {
       checkOperand(wrapper.getComparison().getLeft(), scope);
       checkOperand(wrapper.getComparison().getRight(), scope);
     }
     // AND, OR, XOR and NOT over values: {v: p.v AND count(*) > 0, ...}
-    case TernaryLogicalExpression logical -> {
+    else if (expr instanceof TernaryLogicalExpression logical) {
       checkOperand(logical.getLeft(), scope);
       checkOperand(logical.getRight(), scope);
-    }
-    case MapProjectionExpression projection -> {
+    } else if (expr instanceof MapProjectionExpression projection) {
       // An aggregating projection groups by its own variable (in the scope already, see collectGroupingScope), so every
       // part of it may read that variable (issue #12316)
       for (final MapProjectionExpression.ProjectionElement element : projection.getElements())
         if (element.isKeyExpression())
           checkOperand(element.getExpression(), scope);
-    }
-    case MapExpression map -> {
+    } else if (expr instanceof MapExpression map) {
       // A map literal has no variable of its own: {name: p.name, n: count(f)} reads p, which must be a grouping key
       for (final Expression entry : map.getEntries().values())
         checkOperand(entry, scope);
-    }
-    case ListExpression list -> {
+    } else if (expr instanceof ListExpression list) {
       for (final Expression element : list.getElements())
         checkOperand(element, scope);
-    }
-    case ListIndexExpression index -> {
+    } else if (expr instanceof ListIndexExpression index) {
       checkOperand(index.getListExpression(), scope);
       checkOperand(index.getIndexExpression(), scope);
-    }
-    case ListSliceExpression slice -> {
+    } else if (expr instanceof ListSliceExpression slice) {
       checkOperand(slice.getListExpression(), scope);
       checkOperand(slice.getFromExpression(), scope);
       checkOperand(slice.getToExpression(), scope);
-    }
-    case ChainedPropertyAccessExpression chained -> checkOperand(chained.getBaseExpression(), scope);
-    case ReduceExpression reduce -> {
+    } else if (expr instanceof ChainedPropertyAccessExpression chained)
+      checkOperand(chained.getBaseExpression(), scope);
+    else if (expr instanceof ReduceExpression reduce) {
       checkOperand(reduce.getInitialValue(), scope);
       checkOperand(reduce.getListExpression(), scope);
       checkOperand(reduce.getReduceExpression(), scope.with(reduce.getAccumulatorVariable(), reduce.getIteratorVariable()));
-    }
-    case CaseExpression caseExpr -> {
+    } else if (expr instanceof CaseExpression caseExpr) {
       checkOperand(caseExpr.getCaseExpression(), scope);
       for (final CaseAlternative alt : caseExpr.getAlternatives()) {
         checkOperand(alt.getWhenExpression(), scope);
@@ -412,10 +401,7 @@ final class AggregationValidator {
       }
       checkOperand(caseExpr.getElseExpression(), scope);
     }
-    default -> {
-      // A shape whose aggregate the other checks refuse (a comprehension) or that is not modelled
-    }
-    }
+    // Otherwise a shape whose aggregate the other checks refuse (a comprehension) or that is not modelled
   }
 
   /** One operand of a composite aggregating expression: aggregating itself, or a non-aggregated part to validate. */
@@ -456,66 +442,56 @@ final class AggregationValidator {
    */
   private static void collectFreeVariables(final Expression expr, final Set<String> locals, final Set<String> keyed,
       final Set<String> out) {
-    switch (expr) {
-    case VariableExpression variable -> addFree(variable.getVariableName(), locals, out);
-    case PropertyAccessExpression property -> {
+    if (expr instanceof VariableExpression variable)
+      addFree(variable.getVariableName(), locals, out);
+    else if (expr instanceof PropertyAccessExpression property) {
       if (!keyed.contains(property.getText()))
         addFree(property.getVariableName(), locals, out);
-    }
-    case FunctionCallExpression function -> {
+    } else if (expr instanceof FunctionCallExpression function) {
       if (!function.isAggregation())
         for (final Expression arg : function.getArguments())
           collectFreeVariables(arg, locals, keyed, out);
-    }
-    case ArithmeticExpression arithmetic -> {
+    } else if (expr instanceof ArithmeticExpression arithmetic) {
       collectFreeVariables(arithmetic.getLeft(), locals, keyed, out);
       collectFreeVariables(arithmetic.getRight(), locals, keyed, out);
-    }
-    case MapProjectionExpression projection -> {
+    } else if (expr instanceof MapProjectionExpression projection) {
       addFree(projection.getVariableName(), locals, out);
       for (final MapProjectionExpression.ProjectionElement element : projection.getElements())
         if (element.isKeyExpression())
           collectFreeVariables(element.getExpression(), locals, keyed, out);
-    }
-    case MapExpression map -> {
+    } else if (expr instanceof MapExpression map) {
       for (final Expression entry : map.getEntries().values())
         collectFreeVariables(entry, locals, keyed, out);
-    }
-    case ListExpression list -> {
+    } else if (expr instanceof ListExpression list) {
       for (final Expression element : list.getElements())
         collectFreeVariables(element, locals, keyed, out);
-    }
-    case ListIndexExpression index -> {
+    } else if (expr instanceof ListIndexExpression index) {
       collectFreeVariables(index.getListExpression(), locals, keyed, out);
       collectFreeVariables(index.getIndexExpression(), locals, keyed, out);
-    }
-    case ListSliceExpression slice -> {
+    } else if (expr instanceof ListSliceExpression slice) {
       collectFreeVariables(slice.getListExpression(), locals, keyed, out);
       collectFreeVariables(slice.getFromExpression(), locals, keyed, out);
       collectFreeVariables(slice.getToExpression(), locals, keyed, out);
-    }
-    case ChainedPropertyAccessExpression chained -> collectFreeVariables(chained.getBaseExpression(), locals, keyed, out);
-    case CaseExpression caseExpr -> {
+    } else if (expr instanceof ChainedPropertyAccessExpression chained)
+      collectFreeVariables(chained.getBaseExpression(), locals, keyed, out);
+    else if (expr instanceof CaseExpression caseExpr) {
       collectFreeVariables(caseExpr.getCaseExpression(), locals, keyed, out);
       for (final CaseAlternative alt : caseExpr.getAlternatives()) {
         collectFreeVariables(alt.getWhenExpression(), locals, keyed, out);
         collectFreeVariables(alt.getThenExpression(), locals, keyed, out);
       }
       collectFreeVariables(caseExpr.getElseExpression(), locals, keyed, out);
-    }
-    case ListComprehensionExpression comprehension -> {
+    } else if (expr instanceof ListComprehensionExpression comprehension) {
       collectFreeVariables(comprehension.getListExpression(), locals, keyed, out);
       final Set<String> inner = withLocals(locals, comprehension.getVariable());
       collectFreeVariables(comprehension.getWhereExpression(), inner, keyed, out);
       collectFreeVariables(comprehension.getMapExpression(), inner, keyed, out);
-    }
-    case ReduceExpression reduce -> {
+    } else if (expr instanceof ReduceExpression reduce) {
       collectFreeVariables(reduce.getInitialValue(), locals, keyed, out);
       collectFreeVariables(reduce.getListExpression(), locals, keyed, out);
       collectFreeVariables(reduce.getReduceExpression(),
           withLocals(locals, reduce.getAccumulatorVariable(), reduce.getIteratorVariable()), keyed, out);
-    }
-    case PatternComprehensionExpression comprehension -> {
+    } else if (expr instanceof PatternComprehensionExpression comprehension) {
       final Set<String> inner = withLocals(locals, comprehension.getPathVariable());
       final PathPattern pattern = comprehension.getPathPattern();
       if (pattern != null) {
@@ -532,20 +508,17 @@ final class AggregationValidator {
       collectFreeVariables(comprehension.getMapExpression(), inner, keyed, out);
     }
     // Every operand of IN, IS NULL, STARTS WITH, =~, a label check..., through the walk the aggregation steps use too
-    case BooleanWrapperExpression wrapper -> BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(),
-        operand -> collectFreeVariables(operand, locals, keyed, out));
-    case ComparisonExpressionWrapper wrapper -> {
+    else if (expr instanceof BooleanWrapperExpression wrapper) {
+      BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(),
+      operand -> collectFreeVariables(operand, locals, keyed, out));
+    } else if (expr instanceof ComparisonExpressionWrapper wrapper) {
       collectFreeVariables(wrapper.getComparison().getLeft(), locals, keyed, out);
       collectFreeVariables(wrapper.getComparison().getRight(), locals, keyed, out);
-    }
-    case TernaryLogicalExpression logical -> {
+    } else if (expr instanceof TernaryLogicalExpression logical) {
       collectFreeVariables(logical.getLeft(), locals, keyed, out);
       collectFreeVariables(logical.getRight(), locals, keyed, out);
     }
-    case null, default -> {
-      // A literal, a parameter, or a shape not modelled
-    }
-    }
+    // Otherwise a literal, a parameter, or a shape not modelled
   }
 
   private static void addFree(final String variable, final Set<String> locals, final Set<String> out) {

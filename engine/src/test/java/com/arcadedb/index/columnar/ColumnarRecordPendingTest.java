@@ -156,7 +156,7 @@ class ColumnarRecordPendingTest extends BucketPageLayoutTestSupport {
     final int bucketId = bucketId("Stamped");
     final ColumnarProjection projection = manager().projection(bucketId);
     FacetOracle.awaitCaughtUp(database);
-    final int page = page(rids.getFirst());
+    final int page = page(rids.get(0));
 
     try (final AutoCloseable hold = manager().suspendApply()) {
       // control: no mark to come, the block stands for the version read

@@ -153,7 +153,7 @@ public final class InListMembership {
    * scan reads exactly
    */
   public static InListMembership buildFromRows(final List<?> rows, final boolean convertOperand) {
-    final KeyCollector collector = new KeyCollector(HashSet.newHashSet(rows.size()));
+    final KeyCollector collector = new KeyCollector(new HashSet<>(rows.size() * 4 / 3 + 1));
     for (final Object item : rows) {
       if (!(item instanceof Result row))
         return null;

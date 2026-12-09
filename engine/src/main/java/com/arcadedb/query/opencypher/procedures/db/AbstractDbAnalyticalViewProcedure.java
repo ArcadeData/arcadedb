@@ -43,22 +43,22 @@ abstract class AbstractDbAnalyticalViewProcedure implements CypherProcedure {
    * {@code properties} reads as "copy no property".
    */
   protected String[] extractNames(final Object arg, final String paramName) {
-    return switch (arg) {
-      case null -> null;
-      case String s -> new String[] { s };
-      case Collection<?> coll -> {
-        final String[] names = new String[coll.size()];
-        int i = 0;
-        for (final Object o : coll) {
-          if (!(o instanceof String s) || s.isBlank())
-            throw new IllegalArgumentException(getName() + "(): " + paramName + " must hold non-blank strings, got " + describe(o));
-          names[i++] = s;
-        }
-        yield names;
+    if (arg == null)
+      return null;
+    if (arg instanceof String s)
+      return new String[] { s };
+    if (arg instanceof Collection<?> coll) {
+      final String[] names = new String[coll.size()];
+      int i = 0;
+      for (final Object o : coll) {
+        if (!(o instanceof String s) || s.isBlank())
+          throw new IllegalArgumentException(getName() + "(): " + paramName + " must hold non-blank strings, got " + describe(o));
+        names[i++] = s;
       }
-      default -> throw new IllegalArgumentException(
-          getName() + "(): " + paramName + " must be a string or a list of strings, got " + describe(arg));
-    };
+      return names;
+    }
+    throw new IllegalArgumentException(
+        getName() + "(): " + paramName + " must be a string or a list of strings, got " + describe(arg));
   }
 
   /**

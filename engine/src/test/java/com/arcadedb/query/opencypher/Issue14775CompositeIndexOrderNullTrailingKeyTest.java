@@ -101,7 +101,7 @@ class Issue14775CompositeIndexOrderNullTrailingKeyTest extends TestHelper {
     // the two rows (1, 'x') tie on the ORDER BY: either may come second
     final List<String> found = rows(query.formatted("T"));
     assertThat(found).hasSize(2);
-    assertThat(found.getFirst()).isEqualTo("2|y|2");
+    assertThat(found.get(0)).isEqualTo("2|y|2");
     assertThat(found.get(1)).startsWith("1|x|");
   }
 

@@ -487,7 +487,7 @@ class CypherListRegressionTest {
       final List<Result> extended = rows(
           "MATCH (n:Node) RETURN n.id AS id, CASE n.l WHEN [1, 2] THEN 1 ELSE 0 END AS r ORDER BY id");
       assertThat(extended).hasSize(3);
-      assertThat(extended.getFirst().<Number>getProperty("r").longValue()).isEqualTo(1L);
+      assertThat(extended.get(0).<Number>getProperty("r").longValue()).isEqualTo(1L);
       assertThat(extended.get(1).<Number>getProperty("r").longValue()).isEqualTo(0L);
       assertThat(extended.get(2).<Number>getProperty("r").longValue()).isEqualTo(0L);
     }
@@ -583,7 +583,7 @@ class CypherListRegressionTest {
     private Result single(final String query) {
       final List<Result> rows = rows(query);
       assertThat(rows).hasSize(1);
-      return rows.getFirst();
+      return rows.get(0);
     }
 
     private List<Result> rows(final String query) {

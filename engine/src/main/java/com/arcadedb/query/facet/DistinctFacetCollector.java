@@ -529,13 +529,15 @@ public final class DistinctFacetCollector implements FacetCollector, OrdinalCons
   }
 
   private static Instant toInstant(final Object value) {
-    return switch (value) {
-      case LocalDateTime local -> local.toInstant(ZoneOffset.UTC);
-      case Date date -> Instant.ofEpochMilli(date.getTime());
-      case Calendar calendar -> Instant.ofEpochMilli(calendar.getTimeInMillis());
-      case ZonedDateTime zoned -> zoned.toInstant();
-      default -> (Instant) value;
-    };
+    if (value instanceof LocalDateTime local)
+      return local.toInstant(ZoneOffset.UTC);
+    if (value instanceof Date date)
+      return Instant.ofEpochMilli(date.getTime());
+    if (value instanceof Calendar calendar)
+      return Instant.ofEpochMilli(calendar.getTimeInMillis());
+    if (value instanceof ZonedDateTime zoned)
+      return zoned.toInstant();
+    return (Instant) value;
   }
 
   /** @throws ArithmeticException beyond the range of a long in {@code unit}, or when the instant is not a whole count of it */

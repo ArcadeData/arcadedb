@@ -164,8 +164,8 @@ public class InsertStreamMissingKeyIT extends BaseGrpcServerTest {
           row("x", int64(1)), row("external_id", string("e1"), "x", int64(i)));
       assertThat(summary.getFailed()).isEqualTo(1);
       assertThat(summary.getInserted() + summary.getUpdated()).isEqualTo(1);
-      assertThat(summary.getErrorsList().getFirst().getRowIndex()).isZero();
-      assertThat(summary.getErrorsList().getFirst().getCode()).isEqualTo("MISSING_KEY");
+      assertThat(summary.getErrorsList().get(0).getRowIndex()).isZero();
+      assertThat(summary.getErrorsList().get(0).getCode()).isEqualTo("MISSING_KEY");
     }
 
     assertThat(count("Mixed", null)).isEqualTo(1);
@@ -186,7 +186,7 @@ public class InsertStreamMissingKeyIT extends BaseGrpcServerTest {
     assertThat(summary.getUpdated()).as("%s", summary).isZero();
     assertThat(summary.getFailed()).as("%s", summary).isEqualTo(1);
     assertThat(summary.getErrorsList()).hasSize(1);
-    final InsertError error = summary.getErrorsList().getFirst();
+    final InsertError error = summary.getErrorsList().get(0);
     assertThat(error.getRowIndex()).isZero();
     assertThat(error.getCode()).isEqualTo("MISSING_KEY");
     assertThat(error.getField()).isEqualTo(column);

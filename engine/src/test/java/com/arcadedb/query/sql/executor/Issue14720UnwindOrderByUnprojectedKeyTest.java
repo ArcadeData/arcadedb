@@ -110,7 +110,7 @@ class Issue14720UnwindOrderByUnprojectedKeyTest extends TestHelper {
     final List<Object> plain = column("SELECT k FROM P ORDER BY v", "k");
     final List<Object> unwound = new ArrayList<>();
     for (final Object k : column("SELECT k, l FROM P ORDER BY v UNWIND l", "k"))
-      if (unwound.isEmpty() || !unwound.getLast().equals(k))
+      if (unwound.isEmpty() || !unwound.get(unwound.size() - 1).equals(k))
         unwound.add(k);
     assertThat(unwound).isEqualTo(plain);
   }

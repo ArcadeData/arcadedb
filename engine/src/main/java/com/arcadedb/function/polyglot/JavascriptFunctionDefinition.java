@@ -286,26 +286,21 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
   }
 
   private static Object jsAnyToJava(final Object value, final ResultCopy copy) {
-    switch (value) {
-    case null -> {
+    if (value == null)
       return null;
-    }
-    case ProxyObject proxyObject -> {
+    if (value instanceof ProxyObject proxyObject)
       return jsObjectToJava(proxyObject, copy);
-    }
-    case ProxyArray proxyArray -> {
+    if (value instanceof ProxyArray proxyArray)
       return jsArrayToJava(proxyArray, copy);
-    }
-    case Value result -> {
+    if (value instanceof Value result)
       return jsValueToJava(result, copy);
-    }
-    case Function<?, ?> fx -> {
+    if (value instanceof Function<?, ?>) {
       // NOT SUPPORTED
       LogManager.instance().log(JavascriptFunctionDefinition.class, Level.WARNING,
           "Conversion of a js function '%s' is not supported, it will be ignored", value);
       return null;
     }
-    case List list -> {
+    if (value instanceof List list) {
       copy.add(list.size());
       final List newList = new ArrayList<>();
 
@@ -321,7 +316,7 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
       }
       return newList;
     }
-    case Map<?, ?> map -> {
+    if (value instanceof Map<?, ?> map) {
       copy.add(map.size());
       final Map<String, Object> newMap = new HashMap<>();
       for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -465,7 +460,7 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
       }
 
       if (value instanceof Map<?, ?> map) {
-        final Map<String, Object> copy = LinkedHashMap.newLinkedHashMap(map.size());
+        final Map<String, Object> copy = new LinkedHashMap<>(map.size());
         final ProxyObject proxy = ProxyObject.fromMap(copy);
         // REGISTERED BEFORE ITS VALUES ARE COPIED: A VALUE THAT LEADS BACK TO THIS MAP FINDS IT
         proxies.put(value, proxy);

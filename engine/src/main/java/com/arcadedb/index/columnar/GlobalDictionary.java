@@ -587,13 +587,15 @@ public final class GlobalDictionary {
   }
 
   private static long estimateHeap(final Object value) {
-    return switch (value) {
-      case String string -> 40L + string.length();
-      case BigDecimal decimal -> 80L + decimal.unscaledValue().bitLength() / 8;
-      case RID ignored -> 24L;
-      case Boolean ignored -> 0L;
-      default -> 16L;
-    };
+    if (value instanceof String string)
+      return 40L + string.length();
+    if (value instanceof BigDecimal decimal)
+      return 80L + decimal.unscaledValue().bitLength() / 8;
+    if (value instanceof RID)
+      return 24L;
+    if (value instanceof Boolean)
+      return 0L;
+    return 16L;
   }
 
   /** Writes the record at the current append position and returns the position after it; the position is not advanced here. */

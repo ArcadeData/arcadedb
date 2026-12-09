@@ -64,10 +64,10 @@ class Issue11451ValueGrammarTest {
   @Test
   void nullIsADefaultValue() throws Exception {
     final Document document = GraphQLParser.parse("query q($n: String = null, $l: [String] = [null]) { f(n: $n) }");
-    final OperationDefinition operation = (OperationDefinition) document.getDefinitions().getFirst();
+    final OperationDefinition operation = (OperationDefinition) document.getDefinitions().get(0);
     final List<VariableDefinition> definitions = operation.getVariableDefinitions().getVariableDefinitions();
     assertThat(definitions.get(0).getDefaultValue().getValue().getValue()).isInstanceOf(NullValue.class);
-    assertThat(definitions.get(1).getDefaultValue().getValue().getListValue().getValues().getFirst().getValue()).isInstanceOf(
+    assertThat(definitions.get(1).getDefaultValue().getValue().getListValue().getValues().get(0).getValue()).isInstanceOf(
         NullValue.class);
 
     // and in a schema
@@ -139,9 +139,9 @@ class Issue11451ValueGrammarTest {
   }
 
   private static Map<String, AbstractValue> arguments(final String document) throws Exception {
-    final OperationDefinition operation = (OperationDefinition) GraphQLParser.parse(document).getDefinitions().getFirst();
+    final OperationDefinition operation = (OperationDefinition) GraphQLParser.parse(document).getDefinitions().get(0);
     final Map<String, AbstractValue> values = new LinkedHashMap<>();
-    for (final Argument argument : operation.getSelectionSet().getSelections().getFirst().getArguments().getList())
+    for (final Argument argument : operation.getSelectionSet().getSelections().get(0).getArguments().getList())
       values.put(argument.getName(), argument.getValueWithVariable().getValue());
     return values;
   }

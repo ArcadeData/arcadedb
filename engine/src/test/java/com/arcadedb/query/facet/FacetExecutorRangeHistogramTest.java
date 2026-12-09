@@ -206,8 +206,8 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
       for (final String key : List.of("small", "medium", "large"))
         assertThat(counts.get(key)).as(key + " WHERE " + where).isEqualTo(expected.getOrDefault(key, 0L));
       assertThat(size.missing()).isEqualTo(count(TYPE, and(where, "fileSize IS NULL")));
-      assertThat(size.buckets().getFirst().from()).isNull();
-      assertThat(size.buckets().getFirst().to()).isEqualTo(MIB);
+      assertThat(size.buckets().get(0).from()).isNull();
+      assertThat(size.buckets().get(0).to()).isEqualTo(MIB);
     }
   }
 
@@ -258,7 +258,7 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
     final FacetExecutionStats skipped = one.executionStats().get("size");
     assertThat(skipped.segmentsSkipped()).isPositive();
     assertThat(skipped.segmentsScanned()).isZero();
-    assertThat(one.get("size").buckets().getFirst().count()).isEqualTo(present);
+    assertThat(one.get("size").buckets().get(0).count()).isEqualTo(present);
 
     // a bound inside the values: the same views are decoded, the overlapping range counts the same
     final FacetResults split = execute(null,
@@ -284,7 +284,7 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
       value = rs.next().<Number>getProperty("fileSize").longValue();
     }
     final FacetResult result = execute(null, ranges("size", "fileSize", null, new RangeBound(value - 0.5d, value + 0.5d, "v"))).get("size");
-    assertThat(result.buckets().getFirst().count()).isEqualTo(count(TYPE, "fileSize = " + value)).isPositive();
+    assertThat(result.buckets().get(0).count()).isEqualTo(count(TYPE, "fileSize = " + value)).isPositive();
   }
 
   @Test
@@ -351,7 +351,7 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
     assertThat(counted).as("a DATE and a DATETIME of one day share its bucket").isEqualTo(perDay);
     final long fromSecondDay = perDay.tailMap(LocalDate.of(2020, 1, 2).toEpochDay() * 86_400_000L).values().stream().mapToLong(Long::longValue)
         .sum();
-    assertThat(results.get("from2").buckets().getFirst().count()).isEqualTo(fromSecondDay).isPositive();
+    assertThat(results.get("from2").buckets().get(0).count()).isEqualTo(fromSecondDay).isPositive();
   }
 
   // --------------------------------------------------------------------------------------------------------------- histograms
@@ -410,11 +410,11 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
     final FacetResult filled = execute(where, histogram("pub", "publishDate", true, "1M", null, 0, "2019-07-01", "2025-06-30")).get("pub");
     // the extended bounds give every month from 2019-07 to 2025-06, the empty ones at count 0
     assertThat(filled.buckets()).hasSize(72);
-    assertThat(filled.buckets().getFirst().key()).isEqualTo("2019-07-01T00:00Z");
-    assertThat(filled.buckets().getLast().key()).isEqualTo("2025-06-01T00:00Z");
+    assertThat(filled.buckets().get(0).key()).isEqualTo("2019-07-01T00:00Z");
+    assertThat(filled.buckets().get(filled.buckets().size() - 1).key()).isEqualTo("2025-06-01T00:00Z");
     for (int i = 1; i < filled.buckets().size(); i++)
       assertThat(filled.buckets().get(i).from()).as("contiguous").isEqualTo(filled.buckets().get(i - 1).to());
-    assertThat(filled.buckets().getFirst().count()).isZero();
+    assertThat(filled.buckets().get(0).count()).isZero();
     final long total = filled.buckets().stream().mapToLong(FacetBucket::count).sum();
     assertThat(total).isEqualTo(count(TYPE, and(where, "publishDate IS NOT NULL")));
 
@@ -450,7 +450,7 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
     }
     // a day histogram in +08:00 starts at the local midnight, as ts.timeBucket('1d', ..., {timezone}) does
     final FacetResult days = execute(null, histogram("d", "publishDate", false, "1d", "+08:00", 1, null, null)).get("d");
-    assertThat(Instant.ofEpochMilli((Long) days.buckets().getFirst().from()).atOffset(plus8).toLocalTime().toSecondOfDay()).isZero();
+    assertThat(Instant.ofEpochMilli((Long) days.buckets().get(0).from()).atOffset(plus8).toLocalTime().toSecondOfDay()).isZero();
   }
 
   @Test
@@ -671,8 +671,8 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
   private static void assertTwelveEmptyMonths(final FacetResult result) {
     assertThat(result.source()).isEqualTo("index");
     assertThat(result.buckets()).hasSize(12);
-    assertThat(result.buckets().getFirst().key()).isEqualTo("2020-01-01T00:00Z");
-    assertThat(result.buckets().getLast().key()).isEqualTo("2020-12-01T00:00Z");
+    assertThat(result.buckets().get(0).key()).isEqualTo("2020-01-01T00:00Z");
+    assertThat(result.buckets().get(result.buckets().size() - 1).key()).isEqualTo("2020-12-01T00:00Z");
     assertThat(result.buckets()).allSatisfy(bucket -> assertThat(bucket.count()).isZero());
     assertThat(result.missing()).isZero();
   }
@@ -743,7 +743,7 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
       assertThat(bucket.key()).isEqualTo(Double.toString((Double) bucket.from()));
       assertThat((Double) bucket.to() - (Double) bucket.from()).isEqualTo(12.5);
     }
-    assertThat(result.buckets().getFirst().key()).isEqualTo("-2.5");
+    assertThat(result.buckets().get(0).key()).isEqualTo("-2.5");
     assertThat(result.missing()).as("a NaN is missing, as a record without a score").isEqualTo(nan + count(TYPE, "score IS NULL"));
     final long total = result.buckets().stream().mapToLong(FacetBucket::count).sum() + result.missing();
     assertThat(total).as("buckets + missing = matched rows").isEqualTo(count(TYPE, null));
@@ -762,6 +762,104 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
     groupBy("ts.timeBucket('1d', publishDate, :options)", TYPE, "publishDate IS NOT NULL", Map.of("options", Map.of("offset", "6h")))
         .forEach((bucket, count) -> expected.put(((LocalDateTime) bucket).toInstant(ZoneOffset.UTC).toEpochMilli(), count));
     assertThat(byFrom(days)).isEqualTo(expected);
-    assertThat(days.buckets().getFirst().key()).endsWith("T06:00Z");
+    assertThat(days.buckets().get(0).key()).endsWith("T06:00Z");
+  }
+
+  /*
+   * A FACETS histogram or range on a property it cannot bucket, and a histogram above the bucket cap, are the caller's mistake: they are
+   * refused as a bad query (HTTP 400), as STATS on a non-numeric property is, never as an execution failure (HTTP 500).
+   */
+  private void createClientErrorSchema() {
+    database.command("sql", "CREATE DOCUMENT TYPE T");
+    database.command("sql", "CREATE PROPERTY T.s STRING");
+    database.command("sql", "CREATE PROPERTY T.dt DATETIME");
+    database.command("sql", "CREATE PROPERTY T.i LONG");
+    database.command("sql", "CREATE INDEX ON T (s) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON T (dt) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON T (i) COLUMNAR");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO T SET s = 'a', dt = sysdate(), i = 0");
+      database.command("sql", "INSERT INTO T SET s = 'b', dt = sysdate(), i = 5");
+      database.command("sql", "INSERT INTO T SET s = 'c', dt = sysdate(), i = " + Long.MAX_VALUE);
+    });
+    FacetOracle.awaitCaughtUp(database);
+  }
+
+  private void facets(final String facets) {
+    try (final ResultSet rs = database.query("sql", "SELECT FROM T FACETS " + facets)) {
+      rs.getFacets();
+    }
+  }
+
+  // Regression: #12760
+  @Test
+  void histogramOnStringIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("s HISTOGRAM FIXED 10")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("HISTOGRAM needs a number or date property");
+  }
+
+  // Regression: #12760
+  @Test
+  void rangesOnStringIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("s RANGES ([1, 2) AS 'x')")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("RANGES needs a number or date property");
+  }
+
+  // Regression: #12760
+  @Test
+  void fixedNumberOnDateTimeIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("dt HISTOGRAM FIXED 1")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("needs a number property");
+  }
+
+  // Regression: #12760
+  @Test
+  void tooManyBucketsFromTheDataIsRefusedAsBadQuery() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 0.000001")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("FACETS i: the histogram would have more than 100000 buckets").hasMessageNotContaining("BOUNDS");
+  }
+
+  // Regression: #12760
+  @Test
+  void boundsDoNotLimitTheBucketsOfValuesOutsideThem() {
+    createClientErrorSchema();
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 1 BOUNDS [0, 10]")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("FACETS i: the histogram would have more than 100000 buckets").hasMessageNotContaining("BOUNDS");
+  }
+
+  // Regression: #12760
+  @Test
+  void bucketCapFromBoundsAndFromTheDataSayTheSame() {
+    createClientErrorSchema();
+    // the same refusal whether the compiler sees it in BOUNDS or the collector in the values
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 1 BOUNDS [0, 1000000]")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessage("FACETS i: the histogram would have more than 100000 buckets");
+    assertThatThrownBy(() -> facets("i HISTOGRAM FIXED 1")).isInstanceOf(CommandSQLParsingException.class)
+        .hasMessage("FACETS i: the histogram would have more than 100000 buckets");
+  }
+
+  // Regression: #12760
+  @Test
+  void bucketsBeyondTheRepresentableRangeAreRefusedAsBadQuery() {
+    createClientErrorSchema();
+    database.command("sql", "CREATE DOCUMENT TYPE U");
+    database.command("sql", "CREATE PROPERTY U.v LONG");
+    database.command("sql", "CREATE INDEX ON U (v) COLUMNAR");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO U SET v = " + (Long.MAX_VALUE - 5));
+      database.command("sql", "INSERT INTO U SET v = " + Long.MAX_VALUE);
+    });
+    FacetOracle.awaitCaughtUp(database);
+
+    // the end of the last bucket does not fit a long: BOUNDS cannot help, they only widen the span
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM U FACETS v HISTOGRAM FIXED 10")) {
+        rs.getFacets();
+      }
+    }).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("FACETS v:").hasMessageNotContaining("BOUNDS");
   }
 }

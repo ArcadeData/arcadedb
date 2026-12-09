@@ -74,23 +74,34 @@ public class ConvertToJson extends AbstractConvertFunction {
   }
 
   private static void write(final Object value, final StringBuilder json) {
-    switch (value) {
-    case null -> json.append("null");
-    case String string -> writeString(string, json);
-    case Boolean bool -> json.append(bool);
+    if (value == null)
+      json.append("null");
+    else if (value instanceof String string)
+      writeString(string, json);
+    else if (value instanceof Boolean bool)
+      json.append(bool);
     // JSON has no literal for NaN and the infinities: APOC writes them as strings
-    case Double d when !Double.isFinite(d) -> writeString(d.toString(), json);
-    case Float f when !Float.isFinite(f) -> writeString(f.toString(), json);
-    case Number number -> json.append(number);
-    case Vertex vertex -> writeNode(vertex, false, json);
-    case Edge edge -> writeRelationship(edge, false, json);
-    case TraversalPath path -> writePath(path, json);
-    case Map<?, ?> map -> writeMap(map, json);
+    else if (value instanceof Double d && !Double.isFinite(d))
+      writeString(d.toString(), json);
+    else if (value instanceof Float f && !Float.isFinite(f))
+      writeString(f.toString(), json);
+    else if (value instanceof Number number)
+      json.append(number);
+    else if (value instanceof Vertex vertex)
+      writeNode(vertex, false, json);
+    else if (value instanceof Edge edge)
+      writeRelationship(edge, false, json);
+    else if (value instanceof TraversalPath path)
+      writePath(path, json);
+    else if (value instanceof Map<?, ?> map)
+      writeMap(map, json);
     // A document that is not a graph element (an embedded document, a record of a document type) is its properties
-    case Document document -> writeProperties(document, json);
-    case Identifiable identifiable -> writeString(identifiable.getIdentity().toString(), json);
+    else if (value instanceof Document document)
+      writeProperties(document, json);
+    else if (value instanceof Identifiable identifiable)
+      writeString(identifiable.getIdentity().toString(), json);
     // A BINARY value (what util.compress answers) is the array of its signed bytes, as in APOC
-    case byte[] bytes -> {
+    else if (value instanceof byte[] bytes) {
       json.append('[');
       for (int i = 0; i < bytes.length; i++) {
         if (i > 0)
@@ -98,14 +109,15 @@ public class ConvertToJson extends AbstractConvertFunction {
         json.append(bytes[i]);
       }
       json.append(']');
-    }
-    case Iterable<?> iterable -> writeArray(iterable, json);
+    } else if (value instanceof Iterable<?> iterable)
+      writeArray(iterable, json);
     // A list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES is a primitive array: serialized as the JSON array it is, not as the
     // Java identity string "[J@..." (issue #11582)
-    case Object array when MultiValue.isSequenceArray(array) -> writeArray(MultiValue.getMultiValueAsList(array), json);
+    else if (MultiValue.isSequenceArray(value))
+      writeArray(MultiValue.getMultiValueAsList(value), json);
     // Temporals (a native java.time / java.util.Date value is read as its Cypher type first) and anything else: quoted text
-    default -> writeString(TemporalUtil.convertFromStorage(value).toString(), json);
-    }
+    else
+      writeString(TemporalUtil.convertFromStorage(value).toString(), json);
   }
 
   private static void writeArray(final Iterable<?> values, final StringBuilder json) {

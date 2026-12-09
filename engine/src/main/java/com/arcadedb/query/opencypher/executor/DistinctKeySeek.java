@@ -90,7 +90,7 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
       // through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error
       // otherwise (issue #14062)
       final IndexCursor consistent = ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, keys);
-      first = consistent != null ? consistent : index.getForQuery(keys.getFirst());
+      first = consistent != null ? consistent : index.getForQuery(keys.get(0));
       nextKey = consistent != null ? keys.size() : 1;
       if (!index.isUnchangedSince(subIndexes)) {
         first.close();

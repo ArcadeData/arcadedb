@@ -44,6 +44,7 @@ import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.NumberUtils;
+import com.arcadedb.utility.ShortestDecimal;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -976,8 +977,7 @@ public enum Type {
         if (value instanceof ZonedDateTime zoned)
           return new CypherDateTime(zoned).toString();
         return value.toString();
-      }
-      else if (value instanceof Binary binary && targetClass.isAssignableFrom(byte[].class))
+      } else if (value instanceof Binary binary && targetClass.isAssignableFrom(byte[].class))
         return binary.toByteArray();
       else if (byte[].class.isAssignableFrom(valueClass)) {
         // with a declared property the value must be one it can hold: a byte[] left in an INTEGER or BOOLEAN property
@@ -1254,78 +1254,48 @@ public enum Type {
         // datetime keeps its time of day, as a DATE keeps the date of one. Anything else is refused below, never kept as it came
         // (issue #12296)
         final Object temporal = TemporalUtil.toCoreJavaType(value);
-        switch (temporal) {
-        case OffsetTime time -> {
+        if (temporal instanceof OffsetTime time)
           return time;
-        }
-        case String text -> {
+        else if (temporal instanceof String text)
           return CypherTime.parse(text).getValue();
-        }
-        case LocalTime time -> {
+        else if (temporal instanceof LocalTime time)
           return time.atOffset(ZoneOffset.UTC);
-        }
-        case OffsetDateTime offset -> {
+        else if (temporal instanceof OffsetDateTime offset)
           return offset.toOffsetTime();
-        }
-        case ZonedDateTime zoned -> {
+        else if (temporal instanceof ZonedDateTime zoned)
           return zoned.toOffsetDateTime().toOffsetTime();
-        }
-        case LocalDateTime local -> {
+        else if (temporal instanceof LocalDateTime local)
           return local.toLocalTime().atOffset(ZoneOffset.UTC);
-        }
-        case Instant instant -> {
+        else if (temporal instanceof Instant instant)
           return instant.atOffset(ZoneOffset.UTC).toOffsetTime();
-        }
-        default -> {
-        }
-        }
       } else if (targetClass.equals(LocalTime.class)) {
         // The UTC wall clock of a value that carries an offset, as a DATETIME reads one (issue #10489); a datetime keeps its time
         // of day. Anything else is refused below, never kept as it came (issue #12296)
         final Object temporal = TemporalUtil.toCoreJavaType(value);
-        switch (temporal) {
-        case LocalTime time -> {
+        if (temporal instanceof LocalTime time)
           return time;
-        }
-        case String text -> {
+        else if (temporal instanceof String text)
           return utcWallClock(CypherTime.parse(text).getValue());
-        }
-        case OffsetTime time -> {
+        else if (temporal instanceof OffsetTime time)
           return utcWallClock(time);
-        }
-        case LocalDateTime local -> {
+        else if (temporal instanceof LocalDateTime local)
           return local.toLocalTime();
-        }
-        case OffsetDateTime offset -> {
+        else if (temporal instanceof OffsetDateTime offset)
           return offset.atZoneSameInstant(ZoneOffset.UTC).toLocalTime();
-        }
-        case ZonedDateTime zoned -> {
+        else if (temporal instanceof ZonedDateTime zoned)
           return zoned.withZoneSameInstant(ZoneOffset.UTC).toLocalTime();
-        }
-        case Instant instant -> {
+        else if (temporal instanceof Instant instant)
           return instant.atOffset(ZoneOffset.UTC).toLocalTime();
-        }
-        default -> {
-        }
-        }
       } else if (targetClass.equals(CypherDuration.class)) {
         // Only an amount of time is a duration: a point in time or a time of day is refused below (issue #12296)
-        switch (value) {
-        case CypherDuration duration -> {
+        if (value instanceof CypherDuration duration)
           return duration;
-        }
-        case String text -> {
+        else if (value instanceof String text)
           return CypherDuration.parse(text);
-        }
-        case Duration duration -> {
+        else if (value instanceof Duration duration)
           return new CypherDuration(0, 0, duration.getSeconds(), duration.getNano());
-        }
-        case Period period -> {
+        else if (value instanceof Period period)
           return new CypherDuration(period.toTotalMonths(), period.getDays(), 0, 0);
-        }
-        default -> {
-        }
-        }
       } else if (targetClass.equals(Date.class)) {
         return convertToDate(database, value, property);
       } else if (targetClass.equals(Calendar.class)) {
@@ -1467,24 +1437,24 @@ public enum Type {
         if (value instanceof Instant instant) {
           if (property != null)
             return truncateToPropertyPrecision(instant, property);
-        } else if (value instanceof Number number) {
+        } else if (value instanceof Number number)
           return DateUtils.dateTime(database, DateUtils.numberToEpochUnits(number), ChronoUnit.MILLIS, Instant.class,
               property != null ? DateUtils.getPrecisionFromType(property.getType()) : ChronoUnit.MILLIS);
-        } else if (value instanceof Date date) {
+        else if (value instanceof Date date)
           return DateUtils.dateTime(database, date.getTime(), ChronoUnit.MILLIS, Instant.class,
               property != null ? DateUtils.getPrecisionFromType(property.getType()) : ChronoUnit.MILLIS);
-        } else if (value instanceof Calendar calendar) {
+        else if (value instanceof Calendar calendar)
           return DateUtils.dateTime(database, calendar.getTimeInMillis(), ChronoUnit.MILLIS, Instant.class,
               property != null ? DateUtils.getPrecisionFromType(property.getType()) : ChronoUnit.MILLIS);
-        } else if (value instanceof LocalDateTime local) {
+        else if (value instanceof LocalDateTime local)
           return truncateToPropertyPrecision(local.toInstant(ZoneOffset.UTC), property);
-        } else if (value instanceof LocalDate date) {
+        else if (value instanceof LocalDate date)
           return truncateToPropertyPrecision(date.atStartOfDay().toInstant(ZoneOffset.UTC), property);
-        } else if (value instanceof ZonedDateTime zoned) {
+        else if (value instanceof ZonedDateTime zoned)
           return truncateToPropertyPrecision(zoned.toInstant(), property);
-        } else if (value instanceof OffsetDateTime offset) {
+        else if (value instanceof OffsetDateTime offset)
           return truncateToPropertyPrecision(offset.toInstant(), property);
-        } else if (value instanceof String valueAsString) {
+        else if (value instanceof String valueAsString) {
           // This branch had no String case at all, so `arcadedb.dateTimeImplementation=java.time.Instant` left a
           // datetime literal in the record as the raw String it arrived as. It now goes through the same shared
           // chain as every other datetime target (issue #8090).
@@ -1771,14 +1741,16 @@ public enum Type {
    * LONG range check of a property, of the integral narrowing and of {@code convert('LONG')} (issue #13029).
    */
   public static boolean isBeyondLongRange(final Number value) {
-    return switch (value) {
-      case BigDecimal bigDecimal -> bigDecimal.compareTo(LONG_BEYOND_MAX_DECIMAL) >= 0 || bigDecimal.compareTo(LONG_BEYOND_MIN_DECIMAL) <= 0;
-      case BigInteger bigInteger -> bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
-      // longValue() SATURATES THESE TWO; 2^63 IS THE FIRST DOUBLE ABOVE THE RANGE, -2^63 IS EXACTLY Long.MIN_VALUE
-      case Double doubleValue -> doubleValue >= 0x1p63 || doubleValue < -0x1p63;
-      case Float floatValue -> floatValue >= 0x1p63f || floatValue < -0x1p63f;
-      case null, default -> false;
-    };
+    if (value instanceof BigDecimal bigDecimal)
+      return bigDecimal.compareTo(LONG_BEYOND_MAX_DECIMAL) >= 0 || bigDecimal.compareTo(LONG_BEYOND_MIN_DECIMAL) <= 0;
+    else if (value instanceof BigInteger bigInteger)
+      return bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
+    // longValue() SATURATES THESE TWO; 2^63 IS THE FIRST DOUBLE ABOVE THE RANGE, -2^63 IS EXACTLY Long.MIN_VALUE
+    else if (value instanceof Double doubleValue)
+      return doubleValue >= 0x1p63 || doubleValue < -0x1p63;
+    else if (value instanceof Float floatValue)
+      return floatValue >= 0x1p63f || floatValue < -0x1p63f;
+    return false;
   }
 
   /**
@@ -1933,36 +1905,34 @@ public enum Type {
           // SPECIAL CASE: UPGRADE TO LONG
           return (long) a.intValue() + (long) b.intValue();
         }
-      } else if (b instanceof Long) {
+      } else if (b instanceof Long)
         return addExactOrWiden(a.intValue(), b.longValue());
-      } else if (b instanceof Short) {
+      else if (b instanceof Short) {
         try {
           return Math.addExact(a.intValue(), b.shortValue());
         } catch (final ArithmeticException e) {
           // SPECIAL CASE: UPGRADE TO LONG
           return (long) a.intValue() + (long) b.shortValue();
         }
-      } else if (b instanceof Float) {
+      } else if (b instanceof Float)
         return a.intValue() + b.floatValue();
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.intValue() + b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return new BigDecimal(a.intValue()).add(decimal);
-      }
     } else if (a instanceof Long) {
-      if (b instanceof Integer) {
+      if (b instanceof Integer)
         return addExactOrWiden(a.longValue(), b.intValue());
-      } else if (b instanceof Long) {
+      else if (b instanceof Long)
         return addExactOrWiden(a.longValue(), b.longValue());
-      } else if (b instanceof Short) {
+      else if (b instanceof Short)
         return addExactOrWiden(a.longValue(), b.shortValue());
-      } else if (b instanceof Float) {
+      else if (b instanceof Float)
         return a.longValue() + b.floatValue();
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.longValue() + b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return new BigDecimal(a.longValue()).add(decimal);
-      }
     } else if (a instanceof Short) {
       if (b instanceof Integer) {
         try {
@@ -1971,54 +1941,51 @@ public enum Type {
           // SPECIAL CASE: UPGRADE TO LONG
           return (long) a.shortValue() + (long) b.intValue();
         }
-      } else if (b instanceof Long) {
+      } else if (b instanceof Long)
         return addExactOrWiden(a.shortValue(), b.longValue());
-      } else if (b instanceof Short) {
+      else if (b instanceof Short) {
         // A SHORT + SHORT SUM CAN NEVER OVERFLOW int (MAGNITUDE <= 2 * 32768), SO int ARITHMETIC IS ALWAYS EXACT HERE
         return a.shortValue() + b.shortValue();
-      } else if (b instanceof Float) {
+      } else if (b instanceof Float)
         return a.shortValue() + b.floatValue();
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.shortValue() + b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return new BigDecimal(a.shortValue()).add(decimal);
-      }
     } else if (a instanceof Float) {
-      if (b instanceof Integer) {
+      if (b instanceof Integer)
         return a.floatValue() + b.intValue();
-      } else if (b instanceof Long) {
+      else if (b instanceof Long)
         return a.floatValue() + b.longValue();
-      } else if (b instanceof Short) {
+      else if (b instanceof Short)
         return a.floatValue() + b.shortValue();
-      } else if (b instanceof Float) {
+      else if (b instanceof Float)
         return a.floatValue() + b.floatValue();
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return widenFloat(a.floatValue()) + b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return floatToBigDecimal(a.floatValue()).add(decimal);
-      }
     } else if (a instanceof Double) {
-      if (b instanceof Integer) {
+      if (b instanceof Integer)
         return a.doubleValue() + b.intValue();
-      } else if (b instanceof Long) {
+      else if (b instanceof Long)
         return a.doubleValue() + b.longValue();
-      } else if (b instanceof Short) {
+      else if (b instanceof Short)
         return a.doubleValue() + b.shortValue();
-      } else if (b instanceof Float) {
+      else if (b instanceof Float)
         return a.doubleValue() + widenFloat(b.floatValue());
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.doubleValue() + b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return BigDecimal.valueOf(a.doubleValue()).add(decimal);
-      }
     } else if (a instanceof BigDecimal) {
-      if (b instanceof Integer) {
+      if (b instanceof Integer)
         return ((BigDecimal) a).add(new BigDecimal(b.intValue()));
-      } else if (b instanceof Long) {
+      else if (b instanceof Long)
         return ((BigDecimal) a).add(new BigDecimal(b.longValue()));
-      } else if (b instanceof Short) {
+      else if (b instanceof Short)
         return ((BigDecimal) a).add(new BigDecimal(b.shortValue()));
-      } else if (b instanceof Float) {
+      else if (b instanceof Float) {
         // A WIDENED long SUM MUST SURVIVE A LATER NaN/INFINITY, WHICH A BigDecimal CANNOT HOLD
         if (!Float.isFinite(b.floatValue()))
           return b.floatValue();
@@ -2027,9 +1994,8 @@ public enum Type {
         if (!Double.isFinite(b.doubleValue()))
           return b.doubleValue();
         return ((BigDecimal) a).add(BigDecimal.valueOf(b.doubleValue()));
-      } else if (b instanceof BigDecimal decimal) {
+      } else if (b instanceof BigDecimal decimal)
         return ((BigDecimal) a).add(decimal);
-      }
     }
 
     throw new IllegalArgumentException(
@@ -2052,36 +2018,34 @@ public enum Type {
           // SPECIAL CASE: UPGRADE TO LONG
           return (long) a.intValue() - (long) b.intValue();
         }
-      } else if (b instanceof Long) {
+      } else if (b instanceof Long)
         return a.intValue() - b.longValue();
-      } else if (b instanceof Short) {
+      else if (b instanceof Short) {
         try {
           return Math.subtractExact(a.intValue(), b.shortValue());
         } catch (final ArithmeticException e) {
           // SPECIAL CASE: UPGRADE TO LONG
           return (long) a.intValue() - (long) b.shortValue();
         }
-      } else if (b instanceof Float) {
+      } else if (b instanceof Float)
         return a.intValue() - b.floatValue();
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.intValue() - b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return new BigDecimal(a.intValue()).subtract(decimal);
-      }
     } else if (a instanceof Long) {
-      if (b instanceof Integer) {
+      if (b instanceof Integer)
         return a.longValue() - b.intValue();
-      } else if (b instanceof Long) {
+      else if (b instanceof Long)
         return a.longValue() - b.longValue();
-      } else if (b instanceof Short) {
+      else if (b instanceof Short)
         return a.longValue() - b.shortValue();
-      } else if (b instanceof Float) {
+      else if (b instanceof Float)
         return a.longValue() - b.floatValue();
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.longValue() - b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return new BigDecimal(a.longValue()).subtract(decimal);
-      }
     } else if (a instanceof Short) {
       if (b instanceof Integer) {
         try {
@@ -2090,18 +2054,17 @@ public enum Type {
           // SPECIAL CASE: UPGRADE TO LONG
           return (long) a.shortValue() - (long) b.intValue();
         }
-      } else if (b instanceof Long) {
+      } else if (b instanceof Long)
         return a.shortValue() - b.longValue();
-      } else if (b instanceof Short) {
+      else if (b instanceof Short) {
         // A SHORT - SHORT DIFFERENCE CAN NEVER OVERFLOW int (MAGNITUDE <= 2 * 32768), SO int ARITHMETIC IS ALWAYS EXACT HERE
         return a.shortValue() - b.shortValue();
-      } else if (b instanceof Float) {
+      } else if (b instanceof Float)
         return a.shortValue() - b.floatValue();
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.shortValue() - b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return new BigDecimal(a.shortValue()).subtract(decimal);
-      }
     } else if (a instanceof Float) {
       if (b instanceof Integer)
         return a.floatValue() - b.intValue();
@@ -2116,33 +2079,31 @@ public enum Type {
       else if (b instanceof BigDecimal decimal)
         return floatToBigDecimal(a.floatValue()).subtract(decimal);
     } else if (a instanceof Double) {
-      if (b instanceof Integer) {
+      if (b instanceof Integer)
         return a.doubleValue() - b.intValue();
-      } else if (b instanceof Long) {
+      else if (b instanceof Long)
         return a.doubleValue() - b.longValue();
-      } else if (b instanceof Short) {
+      else if (b instanceof Short)
         return a.doubleValue() - b.shortValue();
-      } else if (b instanceof Float) {
+      else if (b instanceof Float)
         return a.doubleValue() - widenFloat(b.floatValue());
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return a.doubleValue() - b.doubleValue();
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return BigDecimal.valueOf(a.doubleValue()).subtract(decimal);
-      }
     } else if (a instanceof BigDecimal) {
-      if (b instanceof Integer) {
+      if (b instanceof Integer)
         return ((BigDecimal) a).subtract(new BigDecimal(b.intValue()));
-      } else if (b instanceof Long) {
+      else if (b instanceof Long)
         return ((BigDecimal) a).subtract(new BigDecimal(b.longValue()));
-      } else if (b instanceof Short) {
+      else if (b instanceof Short)
         return ((BigDecimal) a).subtract(new BigDecimal(b.shortValue()));
-      } else if (b instanceof Float) {
+      else if (b instanceof Float)
         return ((BigDecimal) a).subtract(floatToBigDecimal(b.floatValue()));
-      } else if (b instanceof Double) {
+      else if (b instanceof Double)
         return ((BigDecimal) a).subtract(BigDecimal.valueOf(b.doubleValue()));
-      } else if (b instanceof BigDecimal decimal) {
+      else if (b instanceof BigDecimal decimal)
         return ((BigDecimal) a).subtract(decimal);
-      }
     }
 
     throw new IllegalArgumentException(

@@ -420,7 +420,7 @@ public class OrderByStep extends AbstractExecutionStep implements RowCapAwareSte
    */
   static long keyBytes(final List<OrderByItem> items, final Result row, final Object key, final long holderBytes) {
     if (items.size() == 1)
-      return key == null || holdsKey(row, items.getFirst()) ? holderBytes : holderBytes + HeapEstimator.estimate(key);
+      return key == null || holdsKey(row, items.get(0)) ? holderBytes : holderBytes + HeapEstimator.estimate(key);
 
     final Object[] keys = (Object[]) key;
     long bytes = holderBytes + HeapEstimator.OBJECT_BYTES + (long) keys.length * HeapEstimator.REFERENCE_BYTES;

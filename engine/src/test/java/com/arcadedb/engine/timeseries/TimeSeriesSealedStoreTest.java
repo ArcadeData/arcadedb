@@ -18,6 +18,9 @@
  */
 package com.arcadedb.engine.timeseries;
 
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.codec.DeltaOfDeltaCodec;
 import com.arcadedb.engine.codec.DictionaryCodec;
 import com.arcadedb.engine.codec.GorillaXORCodec;
@@ -29,6 +32,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
@@ -400,7 +404,7 @@ class TimeSeriesSealedStoreTest {
       assertThat(store.getTotalSampleCount()).isEqualTo(2L);
       assertThat(store.getGlobalMinTimestamp()).isEqualTo(3000L);
 
-      final BlockEntry kept = store.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().getFirst();
+      final BlockEntry kept = store.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().get(0);
       assertThat(kept.minTimestamp).isEqualTo(3000L);
       assertThat(kept.maxTimestamp).isEqualTo(4000L);
       assertThat(kept.columnMins[2]).isEqualTo(20.0);
@@ -672,7 +676,7 @@ class TimeSeriesSealedStoreTest {
 
     private static long oldest(final TimeSeriesSealedStore store, final long fromTs, final int limit) throws IOException {
       final List<Object[]> rows = store.scanRangeAscending(fromTs, Long.MAX_VALUE, null, null, limit, null);
-      return rows.isEmpty() ? -1 : (long) rows.getFirst()[0];
+      return rows.isEmpty() ? -1 : (long) rows.get(0)[0];
     }
 
     private void assertServedInOrder(final TimeSeriesSealedStore store) throws IOException {
@@ -995,11 +999,11 @@ class TimeSeriesSealedStoreTest {
       engine.mergeSmallBlocks();
 
       final TimeSeriesSealedStore sealed = engine.getShard(0).getSealedStore();
-      final long idBefore = sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().getFirst().blockId;
+      final long idBefore = sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().get(0).blockId;
       engine.mergeSmallBlocks();
 
       assertThat(sealedBlocks(engine)).isEqualTo(1);
-      assertThat(sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().getFirst().blockId)
+      assertThat(sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().get(0).blockId)
           .as("a merge with nothing to merge must not rewrite the store").isEqualTo(idBefore);
     }
 
@@ -1144,12 +1148,12 @@ class TimeSeriesSealedStoreTest {
       }
       final int blocks = sealedBlocks(engine);
       final TimeSeriesSealedStore sealed = engine.getShard(0).getSealedStore();
-      final long firstId = sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().getFirst().blockId;
+      final long firstId = sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().get(0).blockId;
 
       engine.mergeSmallBlocks();
 
       assertThat(sealedBlocks(engine)).isEqualTo(blocks);
-      assertThat(sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().getFirst().blockId).isEqualTo(firstId);
+      assertThat(sealed.snapshotBlockDirectory(Long.MIN_VALUE, Long.MAX_VALUE).blocks().get(0).blockId).isEqualTo(firstId);
     }
 
     // #8794

@@ -519,7 +519,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   private static List<String> keyIndexNames(final Database database, final String collectionName, final String property) {
     final List<String> names = new ArrayList<>();
     for (final TypeIndex index : database.getSchema().getType(collectionName).getAllIndexes(false))
-      if (index.getPropertyNames().size() == 1 && property.equals(index.getPropertyNames().getFirst()))
+      if (index.getPropertyNames().size() == 1 && property.equals(index.getPropertyNames().get(0)))
         names.add(index.getName());
     return names;
   }

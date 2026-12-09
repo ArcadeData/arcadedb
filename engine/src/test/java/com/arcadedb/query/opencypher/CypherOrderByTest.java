@@ -18,31 +18,41 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.function.java.JavaClassFunctionLibraryDefinition;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * ORDER BY over projected expressions, grouping keys, DISTINCT and binary values.
+ * ORDER BY over projected expressions, grouping keys, DISTINCT and binary values; the order of maps, sort keys evaluated once per
+ * row, sort keys read from the projected column, and the sort step in EXPLAIN / PROFILE.
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or its Javadoc carries.
  */
 class CypherOrderByTest {
   /**
@@ -869,7 +879,7 @@ class CypherOrderByTest {
     // Regression: #11657
     @Test
     void mapsOrderBySizeThenKeysThenValues() {
-      final String list = "[" + String.join(", ", NEO4J_ORDER.reversed()) + "]";
+      final String list = "[" + String.join(", ", reversed(NEO4J_ORDER)) + "]";
       final int last = NEO4J_ORDER.size() - 1;
       // the reversed list sorted back into Neo4j's order: position i holds the map Neo4j puts at i
       assertThat(ints("WITH " + list + " AS l UNWIND range(0, size(l) - 1) AS i RETURN " + last + " - i AS v ORDER BY l[i]"))
@@ -1176,7 +1186,7 @@ class CypherOrderByTest {
           match + "ORDER BY coalesce(rel.confidence, -1.0) DESC, n.external_id ASC LIMIT $edge_limit", params);
       final List<String> byAlias = rows(match + "ORDER BY coalesce(confidence, -1.0) DESC, external_id ASC LIMIT $edge_limit", params);
       assertThat(byProperty).hasSize(25).isEqualTo(byAlias);
-      assertThat(byProperty.getFirst()).startsWith("0.6");
+      assertThat(byProperty.get(0)).startsWith("0.6");
     }
 
     // Regression: #12368
@@ -1332,5 +1342,11 @@ class CypherOrderByTest {
         return Arrays.stream(plan.split("\n")).map(String::trim).toList();
       }
     }
+  }
+
+  private static <T> List<T> reversed(final List<T> list) {
+    final List<T> copy = new ArrayList<>(list);
+    Collections.reverse(copy);
+    return copy;
   }
 }

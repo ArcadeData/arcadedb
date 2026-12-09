@@ -96,7 +96,7 @@ public class Issue11983ExactLongAggregatesOverGrpcIT extends BaseGrpcServerTest 
       buckets.addAll(stream.next().getBucketsList());
 
     assertThat(buckets).hasSize(1);
-    final List<GrpcValue> values = buckets.getFirst().getValuesList();
+    final List<GrpcValue> values = buckets.get(0).getValuesList();
     assertThat(values).extracting(GrpcValue::getKindCase).containsOnly(GrpcValue.KindCase.INT64_VALUE);
     assertThat(values).extracting(GrpcValue::getInt64Value).containsExactly(1L, BIG, BIG + 1);
   }

@@ -50,7 +50,7 @@ class FacetSpecCompilerTest {
   private static FacetSpec only(final String facets) {
     final List<FacetSpec> specs = compile(facets, Map.of());
     assertThat(specs).hasSize(1);
-    return specs.getFirst();
+    return specs.get(0);
   }
 
   @Test
@@ -184,7 +184,7 @@ class FacetSpecCompilerTest {
     final TermsFacetSpec terms = (TermsFacetSpec) specs.get(0);
     assertThat(terms.include()).containsExactly("Nike", "x");
     assertThat(terms.missingBucket()).isTrue();
-    final RangeBound bound = ((RangeFacetSpec) specs.get(1)).ranges().getFirst();
+    final RangeBound bound = ((RangeFacetSpec) specs.get(1)).ranges().get(0);
     assertThat(bound.from()).isEqualTo(5);
     assertThat(bound.to()).isEqualTo(50);
     assertThat(bound.key()).isEqualTo("5-50");
@@ -229,7 +229,7 @@ class FacetSpecCompilerTest {
   void positionalParameters() {
     final List<FacetSpec> specs = compile("b TERMS INCLUDE [?, 'x'], s: size RANGES ([?, ?))", Map.of("0", "Nike", "1", 5, "2", 50));
     assertThat(((TermsFacetSpec) specs.get(0)).include()).containsExactly("Nike", "x");
-    final RangeBound bound = ((RangeFacetSpec) specs.get(1)).ranges().getFirst();
+    final RangeBound bound = ((RangeFacetSpec) specs.get(1)).ranges().get(0);
     assertThat(bound.from()).isEqualTo(5);
     assertThat(bound.to()).isEqualTo(50);
   }

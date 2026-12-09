@@ -241,7 +241,7 @@ class CypherIndexSeekAclTest {
   void aTypeTheUserMayNotReadRefusesTheLookupByIdWhateverTheIdIs() {
     final String secret = ridOf("Secret", 3);
     final String open = ridOf("Open", 1);
-    final String absent = "#" + database.getSchema().getType("Secret").getBuckets(false).getFirst().getFileId() + ":999";
+    final String absent = "#" + database.getSchema().getType("Secret").getBuckets(false).get(0).getFileId() + ":999";
     final String[] statements = { "MATCH (p:Secret) WHERE elementId(p) = $v RETURN id(p) AS r",
         "MATCH (p:Secret) WHERE elementId(p) IN [$v] RETURN id(p) AS r", "WITH 1 AS one MATCH (p:Secret) WHERE elementId(p) = $v RETURN id(p) AS r",
         "MATCH (q)-[:K]->(p:Secret) WHERE elementId(p) = $v RETURN id(q) AS r" };
@@ -254,7 +254,7 @@ class CypherIndexSeekAclTest {
   void aRelationshipLookedUpByIdIsRefusedWhenAnEndpointTypeOrItsTypeIsNotReadable() {
     final String toSecret = ridOfEdge(3);
     final String fromSecret = ridOfEdge(13);
-    final String absent = "#" + database.getSchema().getType("K").getBuckets(false).getFirst().getFileId() + ":999";
+    final String absent = "#" + database.getSchema().getType("K").getBuckets(false).get(0).getFileId() + ":999";
     final String[] values = { toSecret, fromSecret, absent };
 
     assertDeniedWhateverTheId(new String[] { "MATCH (q)-[e:K]->(p:Secret) WHERE elementId(e) = $v RETURN id(q) AS r",

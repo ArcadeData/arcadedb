@@ -137,7 +137,7 @@ class FacetPatcherBrokenChainTest extends TestHelper {
       type.createProperty("id", Type.INTEGER);
       type.createProperty("brand", Type.STRING);
       type.createProperty("data", Type.STRING);
-      bucketId[0] = type.getBuckets(false).getFirst().getFileId();
+      bucketId[0] = type.getBuckets(false).get(0).getFileId();
     });
     if (columnarBrand)
       database.command("sql", "CREATE INDEX ON " + TYPE + " (brand) COLUMNAR");
@@ -147,7 +147,7 @@ class FacetPatcherBrokenChainTest extends TestHelper {
   /** Inserts a multi-page record at position 0 and a small one after it. */
   private RID[] insertRecords() {
     final DatabaseInternal db = (DatabaseInternal) database;
-    final int bucketId = db.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId();
+    final int bucketId = db.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId();
     final int pageSize = ((PaginatedComponentFile) db.getFileManager().getFile(bucketId)).getPageSize();
     final RID[] rids = new RID[2];
     db.transaction(() -> {

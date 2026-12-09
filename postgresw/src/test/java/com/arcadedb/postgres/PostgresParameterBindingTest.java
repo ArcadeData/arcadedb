@@ -369,11 +369,7 @@ class PostgresParameterBindingTest {
   private static List<Object> normalize(final Object list) {
     final List<Object> normalized = new ArrayList<>();
     for (final Object element : (List<?>) list)
-      normalized.add(switch (element) {
-        case byte[] bytes -> Arrays.toString(bytes);
-        case null -> null;
-        default -> element;
-      });
+      normalized.add(element instanceof byte[] bytes ? Arrays.toString(bytes) : element);
     return normalized;
   }
 

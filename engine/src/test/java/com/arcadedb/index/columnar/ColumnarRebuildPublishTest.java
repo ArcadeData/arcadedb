@@ -152,7 +152,7 @@ class ColumnarRebuildPublishTest extends TestHelper {
     });
     assertThat(manager().awaitCaughtUp(WAIT_MS)).isTrue();
     manager().flushNow();
-    return rids.getFirst();
+    return rids.get(0);
   }
 
   /** Commits an update of the record on its already scanned page and lets an apply pass take it into the current (old) state. */

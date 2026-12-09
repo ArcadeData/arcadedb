@@ -101,7 +101,7 @@ final class FullTextTopKSearch {
     // a predicate on the records decides some buckets only once their records are loaded, which no limit here can wait for
     if (ridFilter != null && ridFilter.hasRecordPredicate())
       return null;
-    final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
+    final LSMTreeFullTextIndex first = bucketIndexes.get(0);
     if (!first.isBM25())
       return null;
 

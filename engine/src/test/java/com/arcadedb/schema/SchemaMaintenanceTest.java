@@ -576,7 +576,7 @@ class SchemaMaintenanceTest {
     void aFailedSchemaChangeLeavesTheBucketMapsRight() {
       final LocalSchema schema = localSchema();
       schema.createDocumentType("Owner");
-      final String ownerBucket = schema.getType("Owner").getBuckets(false).getFirst().getName();
+      final String ownerBucket = schema.getType("Owner").getBuckets(false).get(0).getName();
 
       assertThatThrownBy(() -> database.command("sql", "CREATE DOCUMENT TYPE Thief BUCKET " + ownerBucket))//
           .hasMessageContaining("already associated");
@@ -595,7 +595,7 @@ class SchemaMaintenanceTest {
     void aSchemaChangeThatFailsAfterAttachingABucketLeavesTheBucketMapsRight() {
       final LocalSchema schema = localSchema();
       schema.createDocumentType("Owner");
-      final String ownerBucket = schema.getType("Owner").getBuckets(false).getFirst().getName();
+      final String ownerBucket = schema.getType("Owner").getBuckets(false).get(0).getName();
       database.command("sql", "CREATE BUCKET Free");
 
       assertThatThrownBy(() -> database.command("sql", "CREATE DOCUMENT TYPE Partial BUCKET Free," + ownerBucket))//
@@ -618,7 +618,7 @@ class SchemaMaintenanceTest {
       final LocalSchema schema = localSchema();
       schema.createDocumentType("First");
       schema.createDocumentType("Second");
-      final String firstBucket = schema.getType("First").getBuckets(false).getFirst().getName();
+      final String firstBucket = schema.getType("First").getBuckets(false).get(0).getName();
       final File file = schema.getConfigurationFile();
       database.close();
 
@@ -930,8 +930,8 @@ class SchemaMaintenanceTest {
         assertThat(rs.next().<Object>getProperty("newValue")).isEqualTo(minimum);
       }
       database.command("sql", "CREATE DOCUMENT TYPE Smallest").close();
-      assertThat(database.getSchema().getType("Smallest").getBuckets(false).getFirst()).isInstanceOf(LocalBucket.class);
-      assertThat(((LocalBucket) database.getSchema().getType("Smallest").getBuckets(false).getFirst()).getPageSize()).isEqualTo(minimum);
+      assertThat(database.getSchema().getType("Smallest").getBuckets(false).get(0)).isInstanceOf(LocalBucket.class);
+      assertThat(((LocalBucket) database.getSchema().getType("Smallest").getBuckets(false).get(0)).getPageSize()).isEqualTo(minimum);
 
       final RID[] rids = new RID[2];
       database.transaction(() -> {

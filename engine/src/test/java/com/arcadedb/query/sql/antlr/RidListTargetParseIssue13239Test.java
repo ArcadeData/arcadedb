@@ -81,7 +81,7 @@ class RidListTargetParseIssue13239Test extends TestHelper {
         "this JVM has no compressed references");
 
     final StatementCache cache = db().getStatementCache();
-    final long thread = Thread.currentThread().threadId();
+    final long thread = Thread.currentThread().getId();
     final int rounds = 8;
     long bytes = 0;
     // two rounds to settle the JIT and the DFA of the lexer and the parser, then the average of distinct lists (a repeated text
@@ -184,8 +184,8 @@ class RidListTargetParseIssue13239Test extends TestHelper {
     }
 
     final List<Rid> rids = ridsOf(cache.getParameterized(shapes[1]).statement());
-    assertThat(rids.getFirst().bucket.getValue()).isEqualTo(-1);
-    assertThat(rids.getFirst().position.getValue()).isEqualTo(-1);
+    assertThat(rids.get(0).bucket.getValue()).isEqualTo(-1);
+    assertThat(rids.get(0).position.getValue()).isEqualTo(-1);
     assertThat(rids.get(RIDS + 1).bucket.getValue()).isEqualTo(-2);
     assertThat(rids.get(RIDS + 2).position.getValue()).isEqualTo(-9);
 
@@ -194,7 +194,7 @@ class RidListTargetParseIssue13239Test extends TestHelper {
     assertThat(big.get(RIDS + 1).bucket.getValue()).isEqualTo(-3_000_000_000L);
 
     final List<Rid> octal = ridsOf(cache.getParameterized(shapes[5]).statement());
-    assertThat(octal.getFirst().position.getValue()).isEqualTo(10);
+    assertThat(octal.get(0).position.getValue()).isEqualTo(10);
   }
 
   @Test

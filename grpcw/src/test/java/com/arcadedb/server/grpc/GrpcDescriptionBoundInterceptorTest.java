@@ -87,7 +87,7 @@ class GrpcDescriptionBoundInterceptorTest {
       assertThat(builder.registered).as("the scan still reaches GrpcServerPlugin.configureServer's interceptors")
           .hasSizeGreaterThan(1)
           .hasAtLeastOneElementOfType(GrpcLoggingInterceptor.class);
-      assertThat(builder.registered.getLast())
+      assertThat(builder.registered.get(builder.registered.size() - 1))
           .as("GrpcDescriptionBoundInterceptor must be registered last, outside every other interceptor")
           .isInstanceOf(GrpcDescriptionBoundInterceptor.class);
     } finally {

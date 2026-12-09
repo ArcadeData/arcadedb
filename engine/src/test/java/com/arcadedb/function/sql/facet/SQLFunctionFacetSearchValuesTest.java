@@ -328,7 +328,7 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
     load(1);
     database.command("sql", "DROP INDEX `" + TYPE + "[tagsbyitem]_columnar`");
     FacetOracle.awaitCaughtUp(database);
-    final String bucketName = database.getSchema().getType(TYPE).getBuckets(false).getFirst().getName();
+    final String bucketName = database.getSchema().getType(TYPE).getBuckets(false).get(0).getName();
 
     final CountDownLatch reached = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
@@ -582,17 +582,17 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
 
     searchWith(false, TYPE, "v", 9);
     assertThat(counted).hasSize(1);
-    assertThat(parameters(counted.getFirst())).isEqualTo(32);
+    assertThat(parameters(counted.get(0))).isEqualTo(32);
 
     searchWith(false, TYPE, "v", 50);
     assertThat(counted).hasSize(1);
-    assertThat(parameters(counted.getFirst())).isEqualTo(128);
+    assertThat(parameters(counted.get(0))).isEqualTo(128);
     // 300 values in one short batch of the largest shape
     final List<Map<String, Object>> all = searchWith(false, TYPE, "v", 1000);
     assertThat(all).hasSize(300);
     assertThat(new HashSet<>(counted)).hasSize(1);
     // batch 2000 (limit capped at topMax 1000): rounded up to 2048, capped at 2 x topMax
-    assertThat(parameters(counted.getFirst())).isEqualTo(2000);
+    assertThat(parameters(counted.get(0))).isEqualTo(2000);
   }
 
   /**
@@ -618,7 +618,7 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
     final List<Map<String, Object>> rows = searchWith(true, TYPE, "ru", 5);
     assertThat(counted).isNotEmpty().doesNotContain(SQLFunctionFacetSearchValues.DIRECT);
     assertThat(rows).extracting(row -> row.get("value")).containsExactly("run", "runner");
-    assertThat(rows.getFirst().get("count")).isEqualTo(3L);
+    assertThat(rows.get(0).get("count")).isEqualTo(3L);
     assertThat(rows).isEqualTo(searchWith(false, TYPE, "ru", 5));
     // the subtype alone has a snapshot for every bucket: counted directly
     assertBothPathsEqual("Photo", "ru", 5);
@@ -658,12 +658,12 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
       final List<Map<String, Object>> rows = searchWith(true, TYPE, "run", 5);
       assertThat(counted).isNotEmpty().doesNotContain(SQLFunctionFacetSearchValues.DIRECT);
       assertThat(rows).extracting(row -> row.get("value")).containsExactly("run", "runner", "running");
-      assertThat(rows.getFirst().get("count")).isEqualTo(4L);
+      assertThat(rows.get(0).get("count")).isEqualTo(4L);
       assertThat(rows).isEqualTo(searchWith(false, TYPE, "run", 5));
     } finally {
       database.rollback();
     }
-    assertThat(searchWith(true, TYPE, "run", 5).getFirst().get("count")).isEqualTo(3L);
+    assertThat(searchWith(true, TYPE, "run", 5).get(0).get("count")).isEqualTo(3L);
     assertThat(counted).containsOnly(SQLFunctionFacetSearchValues.DIRECT);
   }
 

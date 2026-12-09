@@ -1,0 +1,1161 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ImplicitTransactionRequiredException;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Regression tests for the eager barrier between openCypher writes and later reads: absorbed SETs, property write
+ * barriers, held nodes observing later writes, the row order of writes and writes before CALL IN TRANSACTIONS.
+ *
+ * Each nested class holds the regression tests of one GitHub issue, named in its Javadoc.
+ */
+class CypherEagerWriteRegressionTest {
+  /**
+   * Issue #8809: a SET that MERGE/CREATE absorbs (#8735) must not also run as a SET step of its own, and the eager barrier
+   * of #8733 must still go in front of a later MATCH that reads the property the absorbed SET writes. Both at once.
+   */
+  @Nested
+  class AbsorbedSetWithEagerBarrier extends TestHelper {
+    private static final String  EAGER    = "EAGER";
+    // A SET step prints as "+ SET ..." at the start of its line; MERGE's own "ON CREATE SET" does not match
+    private static final Pattern SET_STEP = Pattern.compile("(?m)^\\s*\\+ SET\\b");
+
+    // Regression: #8809
+    @Test
+    void absorbedMergeSetIsNotAlsoPlannedAsASetStep() {
+      final String plan = explain("UNWIND $rows AS r MERGE (v:V8809a {id: r.id}) SET v.name = r.name", Map.of("rows", rows(0, 2)));
+      assertThat(SET_STEP.matcher(plan).find()).as(plan).isFalse();
+    }
+
+    // Regression: #8809
+    @Test
+    void absorbedCreateSetIsNotAlsoPlannedAsASetStep() {
+      final String plan = explain("UNWIND $rows AS r CREATE (v:V8809b {id: r.id}) SET v.name = r.name", Map.of("rows", rows(0, 2)));
+      assertThat(SET_STEP.matcher(plan).find()).as(plan).isFalse();
+    }
+
+    // Regression: #8809
+    @Test
+    void absorbedSetKeepsTheBarrierForALaterReadAndWritesEachNewNodeOnce() {
+      final String query = "UNWIND $rows AS r MERGE (v:V8809c {id: r.id}) SET v.k = true WITH v MATCH (m:V8809c {k: true}) RETURN count(*) AS c";
+      final String plan = explain(query, Map.of("rows", rows(0, 2)));
+      assertThat(plan).as(plan).contains(EAGER);
+      assertThat(SET_STEP.matcher(plan).find()).as(plan).isFalse();
+
+      database.transaction(() -> {
+        final long before = updates(database);
+        try (final ResultSet rs = database.command("opencypher", query, Map.of("rows", rows(0, 10)))) {
+          // every one of the 10 rows sees all 10 nodes the absorbed SET marked, because the barrier drained the writes first
+          assertThat(((Number) rs.next().getProperty("c")).longValue()).isEqualTo(100L);
+        }
+        assertThat(updates(database) - before).isZero();
+      });
+    }
+
+    // Regression: #8809
+    @Test
+    void absorbedSetAfterAReadKeepsTheBarrierAndWritesEachNewNodeOnce() {
+      database.command("opencypher", "UNWIND range(0, 9) AS i CREATE (:A8809 {id: i})").close();
+      final String query = "MATCH (a:A8809) MERGE (n:X8809 {id: a.id}) SET n.k = true WITH n MATCH (m:X8809 {k: true}) RETURN count(*) AS c";
+      assertThat(explain(query, Map.of())).contains(EAGER);
+
+      database.transaction(() -> {
+        final long before = updates(database);
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          assertThat(((Number) rs.next().getProperty("c")).longValue()).isEqualTo(100L);
+        }
+        assertThat(updates(database) - before).isZero();
+      });
+    }
+
+    // Regression: #8809
+    @Test
+    void absorbedSetCountsEachAssignedPropertyOnce() {
+      try (final ResultSet rs = database.command("opencypher", "CREATE (v:V8809d {id: 1}) SET v.name = 'x', v.other = 2")) {
+        while (rs.hasNext())
+          rs.next();
+        assertThat(rs.getStatistics().orElseThrow().getPropertiesSet()).isEqualTo(3);
+      }
+    }
+
+    private String explain(final String query, final Map<String, Object> params) {
+      try (final ResultSet resultSet = database.command("opencypher", "EXPLAIN " + query, params)) {
+        return resultSet.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+
+    private static long updates(final Database db) {
+      return ((Number) db.getStats().get("updateRecord")).longValue();
+    }
+
+    private static List<Map<String, Object>> rows(final int from, final int to) {
+      final List<Map<String, Object>> rows = new ArrayList<>();
+      for (int i = from; i < to; i++)
+        rows.add(Map.of("id", (long) i, "name", "n" + i));
+      return rows;
+    }
+  }
+
+  /**
+   * Issue #8733: a MATCH that reads a property an earlier clause writes needs an eager barrier in front of it, and one
+   * that reads nothing the writes touched must keep streaming. Checked on the plan, because the row-level symptom depends on
+   * how many rows the consumer above pulls at a time.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class EagerPropertyWriteBarrier extends TestHelper {
+    private static final String EAGER = "EAGER";
+
+    // Regression: #8733
+    @Test
+    void matchReadingAKeyWrittenByAnAbsorbedMergeSetIsEager() {
+      assertThat(explain("MATCH (a:A) MERGE (n:X {id: a.id}) SET n.k = true WITH n MATCH (m {k: true}) RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    // Regression: #8733
+    @Test
+    void matchReadingAKeyWrittenByMergeOnMatchIsEager() {
+      assertThat(explain("MATCH (a:A) MERGE (n:X {id: a.id}) ON MATCH SET n.k = true WITH n MATCH (m {k: true}) RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    // Regression: #8733
+    @Test
+    void matchReadingAKeyWrittenBySetIsEager() {
+      assertThat(explain("MATCH (a:A) SET a.k = 1 WITH a MATCH (m {k: 1}) RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    // Regression: #8733
+    @Test
+    void matchReadingAKeyWrittenByRemoveIsEager() {
+      assertThat(explain("MATCH (a:A) REMOVE a.k WITH a MATCH (m) WHERE m.k IS NULL RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    // Regression: #8733
+    @Test
+    void mapWriteIsEagerForAnyKeyRead() {
+      assertThat(explain("MATCH (a:A) SET a += {z: 1} WITH a MATCH (m {k: 1}) RETURN count(*) AS c")).contains(EAGER);
+      assertThat(explain("MATCH (a:A) SET a = {z: 1} WITH a MATCH (m {k: 1}) RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    // Regression: #8733
+    @Test
+    void matchReadingAnUnrelatedKeyStaysStreaming() {
+      assertThat(explain("MATCH (a:A) SET a.k = 1 WITH a MATCH (m {other: 1}) RETURN count(*) AS c")).doesNotContain(EAGER);
+    }
+
+    // Regression: #8733
+    @Test
+    void labelWriteWithNoReadInFlightNeedsNoBarrier() {
+      assertThat(explain("UNWIND [1,2] AS i CREATE (n:A) SET n:B RETURN count(*) AS c")).doesNotContain(EAGER);
+    }
+
+    // Regression: #8733
+    @Test
+    void labelWriteAfterAMatchIsEager() {
+      assertThat(explain("MATCH (a:A) SET a:B RETURN count(*) AS c")).contains(EAGER);
+      assertThat(explain("MATCH (a:A) REMOVE a:B RETURN count(*) AS c")).contains(EAGER);
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet resultSet = database.command("opencypher", "EXPLAIN " + query)) {
+        return resultSet.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+  }
+
+  /**
+   * Regression tests for GitHub issue #7171: inserting empty {@code FOREACH} clauses into a query changed its
+   * row count, from 480 rows to 474.
+   * <p>
+   * An empty FOREACH runs no body at all, so it cannot change anything - and it did not. What it changed was
+   * the plan around it: a FOREACH followed by a clause that reads the graph is eager (issue #6922), so it
+   * drained the MATCH before the write procedure behind it ran, and accidentally supplied a read/write barrier
+   * the query was missing. 474 is the correct answer - the pattern matched 79 edges before the query wrote
+   * anything, and 79 x 3 {@code alias0} values x 2 {@code n1} bindings is 474. The six extra rows the query
+   * without the FOREACH clauses returned were the {@code rt2} edges {@code merge.relationship} had itself just
+   * created, re-read by an enumeration that had not yet run when they appeared.
+   * <p>
+   * openCypher requires a query's reads to be unaffected by that query's own writes, so the fix is the barrier
+   * itself rather than the FOREACH: see {@code CypherEagernessAnalyzer} for where it goes and, just as
+   * importantly, where it must not.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class EagerWriteBarrier {
+    /** The reporter's graph: 45 vertices carrying up to twelve labels each, and 78 {@code R} edges. */
+    private static final String CREATE_NODES = "CREATE (:l6:l7:l0:l1:l2:l4:l8:l5:l11:l9:l3:l10 {id: 1}), (:l1:l3:l4:l8:l10:l0:l2:l7:l11:l6:l9 {id: 3}), (:l7:l5:l8:l1:l10:l6:l9:l11:l4:l3 {id: 5}), (:l4:l2:l8:l9:l0:l7:l3:l6:l11:l5:l10 {id: 7}), (:l3:l6:l7 {id: 8}), (:l3:l8:l2:l9:l10:l5:l6:l7 {id: 17}), (:l1:l0:l5:l10:l3:l2:l11:l6:l4 {id: 22}), (:l3:l8:l4:l10:l2:l7:l5:l11:l6:l9 {id: 23}), (:l10:l8:l4:l7:l6:l5 {id: 24}), (:l0:l7:l5:l6:l11:l10 {id: 26}), (:l0:l6:l7:l11:l10:l8 {id: 29}), (:l7:l8:l2:l0:l10:l11:l1 {id: 32}), (:l9:l6:l3:l8:l5:l2:l10:l0:l4:l7:l1:l11 {id: 34}), (:l11:l9:l8:l4 {id: 39}), (:l1:l10:l11:l0:l4:l6:l3:l9:l5:l7 {id: 41}), (:l1:l6:l5:l10:l8:l11:l9:l3:l0 {id: 46}), (:l5:l9:l6:l1:l2:l11:l0 {id: 47}), (:l11:l10:l2:l5:l0:l7:l6:l8:l3:l9 {id: 48, k0: ['EccO', 'Ng1RgDR', 'KLaHa4c']}), (:l11:l10:l2:l5:l0:l7:l6:l8:l3:l9 {id: 49, k0: ['EccO', 'Ng1RgDR', 'KLaHa4c']}), (:l3:l1 {id: 52}), (:l10:l11:l3:l7:l9 {id: 53}), (:l1:l6:l10 {id: 55}), (:l1:l8:l4:l3 {id: 58}), (:l5:l0:l2:l3:l6:l9:l1:l10:l11:l7 {id: 61}), (:l4:l8:l6:l7:l9:l2:l5:l11 {id: 63}), (:l8:l1:l5:l7:l10:l2:l6:l0:l11 {id: 65}), (:l10:l5:l8 {id: 68}), (:l2:l3 {id: 70}), (:l3:l8:l2:l1:l11:l7:l10 {id: 72}), (:l10:l6:l0:l3:l2:l7:l9:l11 {id: 75}), (:l7:l8:l5:l10:l6:l11:l0 {id: 76}), (:l11:l3:l4:l8:l6:l7 {id: 77}), (:l11:l6:l2:l5:l10:l1:l9:l3:l4 {id: 78}), (:l7:l6:l11:l5:l2:l8 {id: 80}), (:l10:l6:l2:l4:l5:l1:l3:l8:l9:l7:l0:l11 {id: 87}), (:l5:l7:l10:l9:l3 {id: 92}), (:l11:l9:l0:l6:l4:l3:l2:l1:l10:l8:l5 {id: 94}), (:l0:l1:l10:l3:l11:l5:l9:l8:l7:l2:l4:l6 {id: 96}), (:l0:l6:l3 {id: 97}), (:l2:l4:l9:l7:l3:l10:l6:l11:l5 {id: 105, k1: false, k3: 'vfn', k7: 1727121251}), (:l7:l0:l10:l11:l8:l6:l9:l3:l1:l5 {id: 106}), (:l8:l2:l7:l1:l3:l10:l11:l9:l0:l4:l6:l5 {id: 110}), (:l6:l8 {id: 114}), (:l11:l9:l8:l6:l10:l3:l7:l4:l2 {id: 117}), (:l3:l11:l7:l10:l8:l0:l1:l6:l2:l9 {id: 127})";
+    private static final String CREATE_EDGES = "UNWIND [[22, 61], [96, 114], [127, 114], [46, 34], [17, 17], [46, 105], [29, 29], [96, 77], [55, 117], [114, 39], [127, 46], [117, 63], [22, 87], [8, 22], [5, 78], [34, 17], [22, 80], [80, 49], [97, 32], [117, 58], [75, 5], [7, 17], [26, 76], [63, 53], [29, 61], [47, 41], [24, 87], [127, 94], [80, 127], [105, 46], [65, 76], [96, 32], [94, 114], [87, 114], [77, 17], [17, 17], [24, 24], [75, 23], [114, 58], [114, 114], [80, 127], [17, 72], [78, 72], [1, 68], [5, 1], [5, 94], [78, 58], [5, 5], [17, 114], [105, 32], [24, 29], [117, 110], [41, 92], [106, 76], [77, 5], [17, 49], [3, 94], [7, 61], [17, 70], [78, 78], [46, 87], [80, 46], [49, 49], [46, 29], [63, 63], [26, 46], [75, 75], [26, 49], [97, 49], [117, 58], [8, 32], [46, 3], [17, 17], [17, 17], [127, 94], [46, 97], [17, 52], [61, 24], [114, 68]] AS edge MATCH (s {id: edge[0]}), (t {id: edge[1]}) CREATE (s)-[:R]->(t)";
+
+    /** The reporter's query, verbatim. */
+    private static final String WITHOUT_FOREACH = """
+        FOR alias0 IN [-598838671,-1233757578,-1797380024]
+        MATCH p0 = (:l3|l8) <-[r0]- (:l6),
+          (n0 {k7: 1727121251, k1: false}),
+          (n1:l9&l3&l8&l10&l5&l0&l6&l2&l11&l7
+              {k0: ["EccO", "Ng1RgDR", "KLaHa4c"]})
+        WHERE (toStringOrNull(n0.k3) > 'S')
+        WITH * WHERE n1 IS NOT NULL AND n0 IS NOT NULL
+        CALL merge.relationship(n1, 'rt2', {}, {generated: true}, n0) YIELD rel AS alias45
+        RETURN {alias0: alias0, n0: n0, n1: n1, r0: r0, p0: p0, alias45: alias45} AS __layer_row""";
+
+    /** The same query with an empty FOREACH before FOR, MATCH, WITH and CALL. */
+    private static final String WITH_FOREACH = """
+        FOREACH (elem37 IN [] | CREATE (:NoOp))
+        FOR alias0 IN [-598838671,-1233757578,-1797380024]
+        FOREACH (elem38 IN [] | CREATE (:NoOp))
+        MATCH p0 = (:l3|l8) <-[r0]- (:l6),
+          (n0 {k7: 1727121251, k1: false}),
+          (n1:l9&l3&l8&l10&l5&l0&l6&l2&l11&l7
+              {k0: ["EccO", "Ng1RgDR", "KLaHa4c"]})
+        WHERE (toStringOrNull(n0.k3) > 'S')
+        FOREACH (elem39 IN [] | CREATE (:NoOp))
+        WITH * WHERE n1 IS NOT NULL AND n0 IS NOT NULL
+        FOREACH (elem40 IN [] | CREATE (:NoOp))
+        CALL merge.relationship(n1, 'rt2', {}, {generated: true}, n0) YIELD rel AS alias45
+        RETURN {alias0: alias0, n0: n0, n1: n1, r0: r0, p0: p0, alias45: alias45} AS __layer_row""";
+
+    /**
+     * 79 edges match {@code (:l3|l8)<-[r0]-(:l6)} in the graph as loaded, and the MATCH cross-joins that with
+     * three {@code alias0} values, one {@code n0} and two {@code n1} bindings.
+     */
+    private static final long ROWS_BEFORE_ANY_WRITE = 79 * 3 * 2;
+
+    private Database database;
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #7171
+    @Test
+    void emptyForeachClausesDoNotChangeTheRowCount() {
+      final long withoutForeach = rowCountOf("without-foreach", WITHOUT_FOREACH);
+      final long withForeach = rowCountOf("with-foreach", WITH_FOREACH);
+
+      assertThat(withForeach)
+          .as("an empty FOREACH runs no body: it cannot change what the query returns")
+          .isEqualTo(withoutForeach);
+      assertThat(withoutForeach)
+          .as("the rows are the ones the pattern matched before the query created anything")
+          .isEqualTo(ROWS_BEFORE_ANY_WRITE);
+    }
+
+    // Regression: #7171
+    /** No row may report an edge the query's own {@code merge.relationship} created. */
+    @Test
+    void theQueryNeverReadsBackTheEdgesItCreates() {
+      open("no-readback");
+
+      final List<String> types = new ArrayList<>();
+      try (final ResultSet resultSet = database.command("opencypher", """
+          FOR alias0 IN [-598838671,-1233757578,-1797380024]
+          MATCH p0 = (:l3|l8) <-[r0]- (:l6),
+            (n0 {k7: 1727121251, k1: false}),
+            (n1:l9&l3&l8&l10&l5&l0&l6&l2&l11&l7 {k0: ["EccO", "Ng1RgDR", "KLaHa4c"]})
+          CALL merge.relationship(n1, 'rt2', {}, {generated: true}, n0) YIELD rel AS alias45
+          RETURN type(r0) AS relationshipType""")) {
+        while (resultSet.hasNext())
+          types.add(resultSet.next().getProperty("relationshipType"));
+      }
+
+      assertThat(types).hasSize((int) ROWS_BEFORE_ANY_WRITE).containsOnly("R");
+      assertThat(count("MATCH ()-[r:rt2]->() RETURN count(*) AS c"))
+          .as("one rt2 edge per (n1, n0) pair, and both n1 bindings resolve to the same n0")
+          .isEqualTo(2);
+    }
+
+    // Regression: #7171
+    /**
+     * The same hazard reached through a plain MERGE rather than a procedure: {@code [r0]} is untyped, so it
+     * matches the {@code rt2} edges the MERGE adds.
+     */
+    @Test
+    void mergeAfterAnUntypedRelationshipPatternIsEager() {
+      open("merge-eager");
+
+      assertThat(rowCount("""
+          FOR alias0 IN [-598838671,-1233757578,-1797380024]
+          MATCH p0 = (:l3|l8) <-[r0]- (:l6),
+            (n0 {k7: 1727121251, k1: false}),
+            (n1:l9&l3&l8&l10&l5&l0&l6&l2&l11&l7 {k0: ["EccO", "Ng1RgDR", "KLaHa4c"]})
+          MERGE (n1)-[:rt2]->(n0)
+          RETURN r0"""))
+          .isEqualTo(ROWS_BEFORE_ANY_WRITE);
+    }
+
+    // Regression: #7171
+    /** A write whose type no pattern reads keeps streaming: the barrier is not a blanket eager mode. */
+    @Test
+    void aWriteThatNoPatternCanReadKeepsStreaming() {
+      open("no-barrier");
+      database.getSchema().createVertexType("Person");
+      database.transaction(() -> database.command("opencypher", "UNWIND range(1, 5) AS i CREATE (:Person {id: i})"));
+
+      assertThat(explain("MATCH (a:Person)-[r:KNOWS]->(b:Person) CREATE (a)-[:SCORED]->(b) RETURN a"))
+          .as("KNOWS is read, SCORED is written: nothing the CREATE adds can feed the MATCH")
+          .doesNotContain("EAGER");
+      assertThat(explain("UNWIND range(1, 10) AS i CREATE (:Person {id: i}) RETURN i"))
+          .as("a bulk insert reads nothing at all")
+          .doesNotContain("EAGER");
+      assertThat(explain("MATCH (a:Person) CREATE (:Person {name: a.name}) RETURN a"))
+          .as("the CREATE adds vertices of the very type the MATCH is scanning")
+          .contains("EAGER");
+    }
+
+    // Regression: #7171
+    /**
+     * A FOREACH whose body actually writes goes through the analyzer's recursive body walk, not the
+     * empty-body path the reported query exercises: {@code CREATE (:l6)} inside the body adds vertices the
+     * MATCH's own {@code (:l6)} anchor scans, so the FOREACH gets a barrier of its own.
+     */
+    @Test
+    void aForeachWhoseBodyWritesAConflictingPatternIsBarriered() {
+      open("foreach-body");
+
+      assertThat(explain("""
+          MATCH (:l3|l8) <-[r0]- (:l6)
+          FOREACH (x IN [1] | CREATE (:l6))
+          RETURN r0"""))
+          .as("the body creates vertices of a label the MATCH anchor scans")
+          .contains("EAGER");
+      assertThat(explain("""
+          MATCH (:l3|l8) <-[r0]- (:l6)
+          FOREACH (x IN [1] | CREATE (:Untouched))
+          RETURN r0"""))
+          .as("Untouched is a label no pattern reads")
+          .doesNotContain("EAGER");
+    }
+
+    // Regression: #7171
+    /** One barrier is enough for the writes behind it: it already drained every enumeration they could see. */
+    @Test
+    void consecutiveConflictingWritesShareOneBarrier() {
+      open("one-barrier");
+
+      final String plan = explain("""
+          MATCH (n:l6)
+          CREATE (:l6)
+          CREATE (:l6)
+          RETURN n""");
+      assertThat(plan).contains("EAGER");
+      assertThat(plan.split("EAGER", -1).length - 1).as("exactly one barrier, not one per write").isEqualTo(1);
+    }
+
+    private long rowCountOf(final String name, final String query) {
+      open(name);
+      return rowCount(query);
+    }
+
+    private long rowCount(final String query) {
+      long rows = 0;
+      try (final ResultSet resultSet = database.command("opencypher", query)) {
+        while (resultSet.hasNext()) {
+          final Result ignored = resultSet.next();
+          ++rows;
+        }
+      }
+      return rows;
+    }
+
+    private long count(final String query) {
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
+        return ((Number) resultSet.next().getProperty("c")).longValue();
+      }
+    }
+
+    private String explain(final String query) {
+      try (final ResultSet resultSet = database.command("opencypher", "EXPLAIN " + query)) {
+        return resultSet.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+
+    private void open(final String name) {
+      if (database != null)
+        database.drop();
+      database = new DatabaseFactory("./target/databases/cypher-eager-write-barrier-7171-" + name).create();
+      database.transaction(() -> {
+        database.command("opencypher", CREATE_NODES);
+        database.command("opencypher", CREATE_EDGES);
+      });
+    }
+  }
+
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/12565
+   * <p>
+   * A node held by an earlier row (buffered by an aggregation, held by {@code collect()}) must observe a write a later row of
+   * the same clause makes to it, as Neo4j and Memgraph do: a node is a reference, not a snapshot.
+   * <p>
+   * The rows a pipeline breaker (an aggregation, a sort) hands out read the records as every row before it left them. So do the
+   * rows a SET, a REMOVE or a MERGE with ON CREATE / ON MATCH SET hands out, since they run for their whole input first (issue
+   * #12656): {@link CypherSubqueryRowBindingIssue6362Test}, and {@link #aRowAfterAWriteReadsTheWriteOfEveryRow()} here.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class HeldNodeObservesLaterWrite extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:Node {id: 1, v: 1}), (:Node {id: 2, v: 2})").close());
+    }
+
+    // Regression: #12565
+    /** The issue's first repro: row 1 holds node 2, row 2 writes it, the held node reads -4. */
+    @Test
+    void singleHeldNodeSeesTheLaterRowsWrite() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            MATCH (n:Node) WITH n ORDER BY n.id
+            WITH collect(n) AS ns
+            UNWIND ns AS m
+            WITH m, last(ns) AS h
+            SET m.v = -2 * m.v
+            WITH head(collect(h)) AS first
+            RETURN first.v AS v""")) {
+          assertThat(rs.next().<Number>getProperty("v").intValue()).isEqualTo(-4);
+          assertThat(rs.hasNext()).isFalse();
+        }
+      });
+    }
+
+    // Regression: #12565
+    /** An expression around the aggregate reads the records collect() gathered as the writes of every row left them. */
+    @Test
+    void anExpressionAroundTheAggregateSeesTheLaterWrite() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            MATCH (n:Node) WITH n ORDER BY n.id
+            WITH collect(n) AS ns
+            UNWIND ns AS m
+            WITH m, last(ns) AS h
+            SET m.v = -2 * m.v
+            WITH head(collect(h)).v AS v
+            RETURN v""")) {
+          assertThat(rs.next().<Number>getProperty("v").intValue()).isEqualTo(-4);
+        }
+      });
+    }
+
+    // Regression: #12565
+    /** A sort is a pipeline breaker too: the row it hands out first reads the write the second row made. */
+    @Test
+    void aSortedRowSeesTheLaterWrite() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            MATCH (n:Node) WITH n ORDER BY n.id
+            WITH collect(n) AS ns
+            UNWIND ns AS m
+            WITH m, last(ns) AS h
+            SET m.v = -2 * m.v
+            WITH m, h ORDER BY m.id
+            RETURN m.id AS id, h.v AS v""")) {
+          Result row = rs.next();
+          assertThat(row.<Number>getProperty("id").intValue()).isEqualTo(1);
+          assertThat(row.<Number>getProperty("v").intValue()).isEqualTo(-4);
+          row = rs.next();
+          assertThat(row.<Number>getProperty("id").intValue()).isEqualTo(2);
+          assertThat(row.<Number>getProperty("v").intValue()).isEqualTo(-4);
+        }
+      });
+    }
+
+    // Regression: #12565
+    /**
+     * Without a breaker after the write either: the SET runs for every row before the clauses after it read one, so the first
+     * row reads the second row's write, as on Neo4j (issues #12627, #12656). It used to answer the value it held (issue #6362).
+     */
+    @Test
+    void aRowAfterAWriteReadsTheWriteOfEveryRow() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            MATCH (n:Node) WITH n ORDER BY n.id
+            WITH collect(n) AS ns
+            UNWIND ns AS m
+            WITH m, last(ns) AS h
+            SET m.v = -2 * m.v
+            RETURN m.id AS id, h.v AS v""")) {
+          Result row = rs.next();
+          assertThat(row.<Number>getProperty("id").intValue()).isEqualTo(1);
+          assertThat(row.<Number>getProperty("v").intValue()).isEqualTo(-4);
+          row = rs.next();
+          assertThat(row.<Number>getProperty("id").intValue()).isEqualTo(2);
+          assertThat(row.<Number>getProperty("v").intValue()).isEqualTo(-4);
+        }
+      });
+    }
+
+    // Regression: #12565
+    /** The issue's second repro: a list of per-row copies, every element reads the written value. */
+    @Test
+    void heldListOfCopiesSeesEveryWrite() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            MATCH (n:Node) WITH n ORDER BY n.id
+            WITH collect(n) AS ns
+            UNWIND ns AS m
+            WITH m, [head(ns), last(ns)] AS held
+            SET m.v = -2 * m.v
+            WITH head(collect(held)) AS first
+            RETURN [x IN first WHERE x.v <> -2 * x.id | x.id] AS stale""")) {
+          assertThat(rs.next().<List<?>>getProperty("stale")).isEmpty();
+        }
+      });
+    }
+
+    // Regression: #12565
+    /** Many rows: the held copies are evicted from the refresher's bounded index, and still read the written state. */
+    @Test
+    void heldCopiesBeyondTheRefresherBoundSeeEveryWrite() {
+      database.transaction(() -> database.command("opencypher", "UNWIND range(3, 600) AS i CREATE (:Node {id: i, v: i})").close());
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            MATCH (n:Node) WITH n ORDER BY n.id
+            WITH collect(n) AS ns
+            UNWIND ns AS m
+            WITH m, [last(ns), m, head(ns)] AS held
+            SET m.v = -2 * m.v
+            WITH collect(held) AS all
+            UNWIND all AS h
+            UNWIND h AS x
+            WITH x WHERE x.v <> -2 * x.id
+            RETURN count(x) AS stale""")) {
+          assertThat(rs.next().<Number>getProperty("stale").intValue()).isZero();
+        }
+      });
+    }
+
+    // Regression: #12565
+    /** keys(), properties(), dynamic access and the node returned whole read the written state too. */
+    @Test
+    void otherReadsOfAHeldNodeSeeTheLaterWrite() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            MATCH (n:Node) WITH n ORDER BY n.id
+            WITH collect(n) AS ns
+            UNWIND ns AS m
+            WITH m, last(ns) AS h
+            SET m.v = -2 * m.v, m.extra = m.id
+            WITH head(collect(h)) AS first
+            RETURN first['v'] AS dyn, properties(first) AS props, keys(first) AS ks, first AS node, first.extra AS extra""")) {
+          final Result row = rs.next();
+          assertThat(row.<Number>getProperty("dyn").intValue()).isEqualTo(-4);
+          assertThat(row.<Map<String, Object>>getProperty("props")).containsEntry("v", -4L).containsEntry("extra", 2);
+          assertThat(row.<List<String>>getProperty("ks")).contains("extra");
+          assertThat(row.<Number>getProperty("extra").intValue()).isEqualTo(2);
+          final Object node = row.getProperty("node");
+          assertThat(node).isInstanceOf(Document.class);
+          assertThat(((Document) node).getInteger("v")).isEqualTo(-4);
+        }
+      });
+    }
+
+    // Regression: #12565
+    /** A held node answered alone (as the row's element), inside a list and through a map projection reads the write. */
+    @Test
+    void heldNodeAnsweredWholeSeesTheLaterWrite() {
+      final String prefix = """
+          MATCH (n:Node) WITH n ORDER BY n.id
+          WITH collect(n) AS ns
+          UNWIND ns AS m
+          WITH m, last(ns) AS h
+          SET m.v = -2 * m.v
+          WITH head(collect(h)) AS first, collect(h) AS all
+          """;
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", prefix + "RETURN first")) {
+          final Result row = rs.next();
+          assertThat(row.isElement()).isTrue();
+          assertThat(row.toElement().getInteger("v")).isEqualTo(-4);
+          assertThat(row.<Document>getProperty("first").getInteger("v")).isEqualTo(-4);
+        }
+        try (final ResultSet rs = database.command("opencypher", prefix + "RETURN all, first {.v} AS projected")) {
+          final Result row = rs.next();
+          final List<?> all = row.getProperty("all");
+          assertThat(all).hasSize(2);
+          // the second statement doubles and negates again: node 2 holds -2 * -4
+          for (final Object held : all)
+            assertThat(((Document) held).getInteger("v")).isEqualTo(8);
+          assertThat(row.<Map<String, Object>>getProperty("projected")).containsEntry("v", 8L);
+        }
+      });
+    }
+
+    // Regression: #12565
+    /**
+     * A map projection around an aggregate reads the node from the group's first row: that row is read as the writes of every
+     * row left it, with no grouping key, the node as the key and a scalar key beside it.
+     */
+    @Test
+    void aGroupedMapProjectionSeesTheLaterWrite() {
+      final String prefix = """
+          MATCH (n:Node) WITH n ORDER BY n.id
+          WITH collect(n) AS ns
+          UNWIND ns AS m
+          WITH m, last(ns) AS h
+          SET m.v = -2 * m.v
+          """;
+      for (final String tail : List.of(//
+          "WITH h{.v, c: count(*)} AS projected RETURN projected.v AS v, projected.c AS c",
+          "WITH h, h{.v, c: count(*)} AS projected RETURN projected.v AS v, projected.c AS c",
+          "WITH h.id AS k, h{.v, c: count(*)} AS projected RETURN projected.v AS v, projected.c AS c",
+          "WITH h{.v, c: count(*)} AS projected, count(*) AS total RETURN projected.v AS v, projected.c AS c")) {
+        database.transaction(() -> {
+          try (final ResultSet rs = database.command("opencypher", prefix + tail)) {
+            final Result row = rs.next();
+            assertThat(row.<Number>getProperty("v").intValue()).as(tail).isEqualTo(-4);
+            assertThat(row.<Number>getProperty("c").intValue()).as(tail).isEqualTo(2);
+            assertThat(rs.hasNext()).as(tail).isFalse();
+          }
+          // every variant starts from the same values
+          database.rollback();
+          database.begin();
+        });
+      }
+    }
+
+    // Regression: #12565
+    /**
+     * Rows that share one list are resolved with one walk of it: they all end up holding the same rebuilt list, which holds the
+     * written copies. Walking the list once per row instead is quadratic in a {@code collect()} list every sorted row holds.
+     */
+    @Test
+    void aListSharedByTheRowsIsResolvedOnce() {
+      database.transaction(() -> {
+        final List<Object> held = new ArrayList<>();
+        try (final ResultSet rs = database.query("opencypher", "MATCH (n:Node) RETURN n ORDER BY n.id")) {
+          while (rs.hasNext())
+            held.add(rs.next().getProperty("n"));
+        }
+        final Map<String, Object> nested = Map.of("list", held);
+        final List<Result> rows = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+          final ResultInternal row = new ResultInternal();
+          row.setProperty("ns", held);
+          row.setProperty("wrapped", List.of(nested));
+          rows.add(row);
+        }
+        database.command("opencypher", "MATCH (n:Node) SET n.v = -2 * n.v").close();
+
+        final BasicCommandContext context = new BasicCommandContext();
+        context.setDatabase(database);
+        WrittenCopy.resolveRows(context, rows);
+
+        final Object resolved = rows.get(0).getProperty("ns");
+        assertThat(resolved).isNotSameAs(held);
+        for (final Object node : (List<?>) resolved)
+          assertThat(((Document) node).getInteger("v")).isEqualTo(-2 * ((Document) node).getInteger("id"));
+        // each row holds its own outer list, around the one map they share: that map is rebuilt once, at any depth
+        final Object sharedMap = rows.get(0).<List<?>>getProperty("wrapped").get(0);
+        assertThat(sharedMap).isNotSameAs(nested);
+        for (final Result row : rows) {
+          assertThat(row.<Object>getProperty("ns")).isSameAs(resolved);
+          assertThat(row.<List<?>>getProperty("wrapped").get(0)).isSameAs(sharedMap);
+        }
+        // the list nested in the map is the one the rows hold directly: one walk answered both
+        assertThat(((Map<?, ?>) sharedMap).get("list")).isSameAs(resolved);
+      });
+    }
+
+    // Regression: #12565
+    /** A read-only query never replaces a binding with anything (#6362/#11534): the plain read is unchanged. */
+    @Test
+    void readOnlyQueryUnchanged() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "MATCH (n:Node) RETURN n.v AS v ORDER BY n.id")) {
+          assertThat(rs.next().<Number>getProperty("v").intValue()).isEqualTo(1);
+          assertThat(rs.next().<Number>getProperty("v").intValue()).isEqualTo(2);
+        }
+      });
+    }
+  }
+
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/13120
+   * <p>
+   * A SET, a REMOVE or a MERGE with ON CREATE / ON MATCH SET holds its rows until every row has written only when a clause after
+   * it reads what it writes (issue #12656). When nothing after it does, as a FOREACH whose list and body read only row values,
+   * the rows run in order, clause after clause, as in Neo4j: a later row's write is not overtaken by an earlier row's FOREACH.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class WriteRowOrder extends TestHelper {
+    private static final String ROWS = "UNWIND [{k:'x',v:1},{k:'x',v:null},{k:'x',v:2}] AS row ";
+    private static final String NULL_ROW = "FOREACH (_ IN CASE WHEN row.v IS NULL THEN [1] ELSE [] END | ";
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createVertexType("E");
+    }
+
+    private Map<String, Object> runAndRead(final String statement) {
+      database.transaction(() -> {
+        database.command("opencypher", "MATCH (n:E) DETACH DELETE n").close();
+        database.command("opencypher", "CREATE (:E {k:'x'})").close();
+      });
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          while (rs.hasNext())
+            rs.next();
+        }
+      });
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:E) RETURN n.a AS a, n.b AS b")) {
+        final Result row = rs.next();
+        assertThat(rs.hasNext()).isFalse();
+        final Map<String, Object> values = new HashMap<>();
+        values.put("a", asLong(row.getProperty("a")));
+        values.put("b", asLong(row.getProperty("b")));
+        return values;
+      }
+    }
+
+    private static Object asLong(final Object value) {
+      return value instanceof Number number ? number.longValue() : value;
+    }
+
+    private List<List<Object>> rows(final String statement, final String... columns) {
+      database.transaction(() -> {
+        database.command("opencypher", "MATCH (n:E) DETACH DELETE n").close();
+        database.command("opencypher", "CREATE (:E {k:'x'})").close();
+      });
+      final List<List<Object>> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          while (rs.hasNext()) {
+            final Result result = rs.next();
+            final List<Object> row = new ArrayList<>();
+            for (final String column : columns) {
+              final Object value = result.getProperty(column);
+              row.add(value instanceof Number number ? number.longValue() : value);
+            }
+            rows.add(row);
+          }
+        }
+      });
+      return rows;
+    }
+
+    // Regression: #13120
+    @Test
+    void aForeachSetOfAnEarlierRowDoesNotOvertakeALaterSet() {
+      assertThat(runAndRead(ROWS + "MATCH (n:E {k: row.k}) SET n.a = row.v " + NULL_ROW + "SET n.a = 99)").get("a"))
+          .isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aForeachRemoveOfAnEarlierRowDoesNotOvertakeALaterSet() {
+      assertThat(runAndRead(ROWS + "MATCH (n:E {k: row.k}) SET n.a = row.v " + NULL_ROW + "REMOVE n.a)").get("a")).isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void theUpsertShapeRunsTheRowsInOrder() {
+      assertThat(runAndRead(ROWS + "MERGE (n:E {k: row.k}) SET n.a = row.v " + NULL_ROW + "REMOVE n.a)").get("a")).isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aMergeActionIsNotOvertakenByAnEarlierRowsForeach() {
+      assertThat(runAndRead(ROWS + "MERGE (n:E {k: row.k}) ON MATCH SET n.a = row.v " + NULL_ROW + "SET n.a = 99)").get("a"))
+          .isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aRemoveIsNotOvertakenByAnEarlierRowsForeach() {
+      // row 1 removes a and sets it to 2, row 2 removes it again: Neo4j ends with no property
+      assertThat(runAndRead("UNWIND [{k:'x',v:2},{k:'x',v:1}] AS row MATCH (n:E {k: row.k}) REMOVE n.a "
+          + "FOREACH (_ IN CASE WHEN row.v = 2 THEN [1] ELSE [] END | SET n.a = row.v)").get("a")).isNull();
+    }
+
+    // Regression: #13120
+    @Test
+    void aForwardingWithBetweenTheWritesKeepsTheRowOrder() {
+      assertThat(runAndRead(ROWS + "MATCH (n:E {k: row.k}) SET n.a = row.v WITH n, row " + NULL_ROW + "SET n.a = 99)").get("a"))
+          .isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void anUnwindBetweenTheWritesKeepsTheRowOrder() {
+      assertThat(runAndRead(ROWS + "MATCH (n:E {k: row.k}) SET n.a = row.v UNWIND [1] AS one " + NULL_ROW + "SET n.a = 99)").get("a"))
+          .isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void twoSetsAndAForeachRunRowAfterRow() {
+      final Map<String, Object> values = runAndRead(
+          ROWS + "MATCH (n:E {k: row.k}) SET n.a = row.v SET n.b = row.v " + NULL_ROW + "SET n.a = 99, n.b = 99)");
+      assertThat(values.get("a")).isEqualTo(2L);
+      assertThat(values.get("b")).isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void theRowsRunInOrderAcrossPullBatches() {
+      // more rows than one pull batch: the FOREACH of row 100 runs before the SET of row 101, not after the SET of row 250
+      assertThat(runAndRead("UNWIND range(1, 250) AS i MATCH (n:E {k:'x'}) SET n.a = i "
+          + "FOREACH (_ IN CASE WHEN i = 100 THEN [1] ELSE [] END | SET n.a = -1)").get("a")).isEqualTo(250L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aRemoveRunsTheRowsInOrderAcrossPullBatches() {
+      // the FOREACH of row 100 sets the key, the REMOVE of rows 101 to 250 takes it off again
+      assertThat(runAndRead("UNWIND range(1, 250) AS i MATCH (n:E {k:'x'}) REMOVE n.b "
+          + "FOREACH (_ IN CASE WHEN i = 100 THEN [1] ELSE [] END | SET n.b = i)").get("b")).isNull();
+    }
+
+    // Regression: #13120
+    @Test
+    void aMergeActionRunsTheRowsInOrderAcrossPullBatches() {
+      assertThat(runAndRead("UNWIND range(1, 250) AS i MERGE (n:E {k:'x'}) ON MATCH SET n.a = i "
+          + "FOREACH (_ IN CASE WHEN i = 100 THEN [1] ELSE [] END | SET n.a = -1)").get("a")).isEqualTo(250L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aCreateFromTheWrittenNodeKeepsTheReadOfTheWriteOfEveryRow() {
+      assertThat(rows("UNWIND [1, 2] AS i MATCH (n:E {k:'x'}) SET n.a = i CREATE (n)-[:R]->(:X) RETURN i, n.a AS a", "i", "a"))
+          .containsExactly(List.of(1L, 2L), List.of(2L, 2L));
+    }
+
+    // Regression: #13120
+    @Test
+    void aForeachWriteOfAnotherKeyIsKept() {
+      final Map<String, Object> values = runAndRead(ROWS + "MATCH (n:E {k: row.k}) SET n.a = row.v " + NULL_ROW + "SET n.b = 99)");
+      assertThat(values.get("a")).isEqualTo(2L);
+      assertThat(values.get("b")).isEqualTo(99L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aFollowingSetOfRowValuesRunsInRowOrder() {
+      final Map<String, Object> values = runAndRead(ROWS + "MATCH (n:E {k: row.k}) SET n.a = row.v SET n.b = coalesce(row.v, 99)");
+      assertThat(values.get("a")).isEqualTo(2L);
+      assertThat(values.get("b")).isEqualTo(2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aReturnOfTheWrittenPropertyStillReadsTheWriteOfEveryRow() {
+      // issue #12656: the read after the write sees the writes of every row
+      assertThat(rows("UNWIND [1, 2] AS i MATCH (n:E {k:'x'}) SET n.a = i " + "FOREACH (_ IN [] | SET n.z = 1) RETURN i, n.a AS a",
+          "i", "a")).containsExactly(List.of(1L, 2L), List.of(2L, 2L));
+    }
+
+    // Regression: #13120
+    @Test
+    void aWithProjectionOfTheWrittenPropertyStillReadsTheWriteOfEveryRow() {
+      assertThat(rows("UNWIND [1, 2] AS i MATCH (n:E {k:'x'}) SET n.a = i WITH i, n.a AS a RETURN i, a", "i", "a"))
+          .containsExactly(List.of(1L, 2L), List.of(2L, 2L));
+    }
+
+    // Regression: #13120
+    @Test
+    void aReadThroughAnotherVariableStillReadsTheWriteOfEveryRow() {
+      assertThat(rows("MATCH (n:E {k:'x'}), (m:E {k:'x'}) UNWIND [1, 2] AS i SET n.a = i RETURN i, m.a AS a", "i", "a"))
+          .containsExactly(List.of(1L, 2L), List.of(2L, 2L));
+    }
+
+    // Regression: #13120
+    @Test
+    void aReturnedNodeStillReadsTheWriteOfEveryRow() {
+      final List<Long> values = new ArrayList<>();
+      database.transaction(() -> {
+        database.command("opencypher", "MATCH (n:E) DETACH DELETE n").close();
+        database.command("opencypher", "CREATE (:E {k:'x'})").close();
+      });
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "UNWIND [1, 2] AS i MATCH (n:E {k:'x'}) SET n.a = i RETURN n")) {
+          while (rs.hasNext())
+            values.add(rs.next().<Document>getProperty("n").getLong("a"));
+        }
+      });
+      assertThat(values).containsExactly(2L, 2L);
+    }
+
+    // Regression: #13120
+    @Test
+    void aMergeActionReadByTheReturnStillReadsTheWriteOfEveryRow() {
+      assertThat(rows("UNWIND [1, 2] AS i MERGE (n:E {k:'x'}) ON MATCH SET n.a = i " + "FOREACH (_ IN [] | SET n.z = 1) RETURN i, n.a AS a",
+          "i", "a")).containsExactly(List.of(1L, 2L), List.of(2L, 2L));
+    }
+  }
+
+  /**
+   * Issue #13172: the batches of a {@code CALL { ... } IN TRANSACTIONS} run in transactions of their own, which do not see what the
+   * statement wrote before the CALL and has not committed. A label write before the CALL replaces the node by a new record, so the
+   * body, pointed at that record, failed with "Record #1:2 not found". The statement's own (implicit) transaction is now committed
+   * before each batch begins: IN TRANSACTIONS gives up the atomicity of the statement anyway, each batch committing on its own.
+   */
+  @Nested
+  class CallInTransactionsOuterWrites extends TestHelper {
+
+    private static final String LEFT = "MATCH (a:Probe)-[:R]->(b:Probe) "//
+        + "CALL (b) { RETURN 1 AS k } IN TRANSACTIONS OF 10 ROWS "//
+        + "RETURN a.id AS a, b.id AS b, k";
+
+    private static final String RIGHT = "MATCH (a:Probe)-[:R]->(b:Probe) "//
+        + "FOREACH (n IN [b] | SET n:TmpReview) "//
+        + "FOREACH (n IN [b] | REMOVE n:TmpReview) "//
+        + "CALL (b) { "//
+        + "  FOREACH (n IN [b] | SET n:TmpReview) "//
+        + "  FOREACH (n IN [b] | REMOVE n:TmpReview) "//
+        + "  RETURN 1 AS k "//
+        + "} IN TRANSACTIONS OF 10 ROWS "//
+        + "RETURN a.id AS a, b.id AS b, k";
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (a:Probe {id: 1})-[:R]->(b:Probe {id: 2})"));
+    }
+
+    // Regression: #13172
+    @Test
+    void leftQueryReturnsTheRow() {
+      assertSingleProbeRow(rows(LEFT));
+    }
+
+    // Regression: #13172
+    @Test
+    void rightQueryWithTemporaryLabelsReturnsTheSameRow() {
+      assertSingleProbeRow(rows(RIGHT));
+      assertGraphUnchanged();
+    }
+
+    // Regression: #13172
+    @Test
+    void rightQueryInsideAServerOpenedTransaction() {
+      final List<Result> result = new ArrayList<>();
+      // What the HTTP auto-commit wrapper does around every command it runs
+      database.transaction(() -> {
+        ((DatabaseInternal) database).getTransaction().setImplicit(true);
+        result.addAll(rows(RIGHT));
+      });
+      assertSingleProbeRow(result);
+      assertGraphUnchanged();
+    }
+
+    // Regression: #13172
+    @Test
+    void labelRoundTripBeforeTheCallThenLabelWriteInsideIt() {
+      final List<Result> result = rows("MATCH (b) SET b:T REMOVE b:T WITH b CALL (b) { SET b:U } IN TRANSACTIONS RETURN b");
+      assertThat(result).hasSize(2);
+      for (final Result row : result) {
+        final Vertex b = row.<Vertex>getProperty("b");
+        assertThat(b.getType().getName()).isNotNull();
+        assertThat(b.getType().instanceOf("U")).isTrue();
+      }
+      assertThat(count("MATCH (n:U) RETURN count(n) AS c")).isEqualTo(2L);
+      assertThat(count("MATCH (n:T) RETURN count(n) AS c")).isZero();
+      assertThat(count("MATCH (:U)-[r:R]->(:U) RETURN count(r) AS c")).isEqualTo(1L);
+    }
+
+    // Regression: #13172
+    /**
+     * The outer rows of a later batch are produced after the first batch committed, and what the clauses before the CALL write for
+     * them sits in the statement's transaction again: it is committed before that batch too, not only before the first one.
+     */
+    @Test
+    void outerWritesForALaterBatchAreCommittedBeforeIt() {
+      database.transaction(() -> database.command("opencypher", "UNWIND range(3, 6) AS i CREATE (:Probe {id: i})"));
+      final List<Result> result = rows(
+          "MATCH (b:Probe) SET b:T REMOVE b:T WITH b CALL (b) { SET b:U, b.done = true } IN TRANSACTIONS OF 1 ROW RETURN b.id AS id");
+      assertThat(result).hasSize(6);
+      assertThat(count("MATCH (n:U) WHERE n.done = true RETURN count(n) AS c")).isEqualTo(6L);
+      assertThat(count("MATCH (n:T) RETURN count(n) AS c")).isZero();
+    }
+
+    // Regression: #13172
+    /**
+     * The documented outcome of committing the statement's writes before the first batch: a batch failing under ON ERROR FAIL
+     * fails the statement, the batches committed before it stand, and so does what the statement wrote before the CALL.
+     */
+    @Test
+    void writesBeforeTheCallStandWhenALaterBatchFailsUnderOnErrorFail() {
+      database.command("sql", "CREATE VERTEX TYPE Y");
+      database.command("sql", "CREATE PROPERTY Y.i INTEGER");
+      database.command("sql", "CREATE INDEX ON Y (i) UNIQUE");
+      database.transaction(() -> database.command("opencypher", "CREATE (:Y {i: 3})"));
+
+      assertThatThrownBy(() -> database.command("opencypher",
+          "CREATE (:Pre {v: 1}) WITH 1 AS one UNWIND range(1, 5) AS i "//
+              + "CALL (i) { CREATE (:Y {i: i}) } IN TRANSACTIONS OF 2 ROWS ON ERROR FAIL").close())
+          .hasRootCauseInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(count("MATCH (n:Pre) RETURN count(n) AS c")).isEqualTo(1L);
+      // the prefilled i = 3 and the first batch, i = 1 and 2: the second batch (3, 4) failed, the third never ran
+      assertThat(count("MATCH (n:Y) RETURN count(n) AS c")).isEqualTo(3L);
+    }
+
+    // Regression: #13172
+    @Test
+    void writesBeforeTheCallStandUnderOnErrorContinue() {
+      database.command("sql", "CREATE VERTEX TYPE Y");
+      database.command("sql", "CREATE PROPERTY Y.i INTEGER");
+      database.command("sql", "CREATE INDEX ON Y (i) UNIQUE");
+      database.transaction(() -> database.command("opencypher", "CREATE (:Y {i: 3})"));
+
+      database.command("opencypher", "CREATE (:Pre {v: 1}) WITH 1 AS one UNWIND range(1, 5) AS i "//
+          + "CALL (i) { CREATE (:Y {i: i}) } IN TRANSACTIONS OF 2 ROWS ON ERROR CONTINUE").close();
+
+      assertThat(count("MATCH (n:Pre) RETURN count(n) AS c")).isEqualTo(1L);
+      // batches (1, 2) and (5) committed, (3, 4) failed on the prefilled key
+      assertThat(count("MATCH (n:Y) RETURN count(n) AS c")).isEqualTo(4L);
+    }
+
+    // Regression: #13172
+    /**
+     * The commit of what the statement wrote before the CALL fails: the statement fails with that error whatever ON ERROR says
+     * (it governs the batches, not the statement's own writes), no batch runs, nothing of the statement is committed, and no
+     * transaction is left open behind it.
+     */
+    @Test
+    void aFailedCommitOfTheWritesBeforeTheCallFailsTheStatementAndLeavesNothing() {
+      database.command("sql", "CREATE VERTEX TYPE Y");
+      database.command("sql", "CREATE PROPERTY Y.i INTEGER");
+      database.command("sql", "CREATE INDEX ON Y (i) UNIQUE");
+      database.transaction(() -> database.command("opencypher", "CREATE (:Y {i: 3})"));
+
+      assertThatThrownBy(() -> database.command("opencypher",
+          "CREATE (:Pre {v: 1}) CREATE (:Y {i: 3}) WITH 1 AS one UNWIND range(1, 3) AS i "//
+              + "CALL (i) { CREATE (:Batch {i: i}) } IN TRANSACTIONS OF 1 ROW ON ERROR CONTINUE").close())
+          .hasRootCauseInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(database.isTransactionActive()).isFalse();
+      assertThat(count("MATCH (n:Pre) RETURN count(n) AS c")).isZero();
+      assertThat(count("MATCH (n:Batch) RETURN count(n) AS c")).isZero();
+      assertThat(count("MATCH (n:Y) RETURN count(n) AS c")).isEqualTo(1L);
+      // The database takes the next statement as usual
+      assertSingleProbeRow(rows(RIGHT));
+    }
+
+    // Regression: #13172
+    /** In a transaction its caller owns, the statement is still refused before anything runs: no prefix commit happens there. */
+    @Test
+    void explicitTransactionIsStillRefusedAndItsWritesAreNotCommitted() {
+      database.begin();
+      try {
+        database.command("opencypher", "CREATE (:Outer)").close();
+        assertThatThrownBy(() -> database.command("opencypher", RIGHT).close())
+            .isInstanceOf(ImplicitTransactionRequiredException.class);
+      } finally {
+        database.rollback();
+      }
+      assertThat(count("MATCH (n:Outer) RETURN count(n) AS c")).isZero();
+      assertGraphUnchanged();
+    }
+
+    // Regression: #13172
+    /**
+     * A transaction nested inside the server-opened one belongs to whoever began it and is not implicit: the statement is refused
+     * there before anything runs, so neither its writes nor the outer transaction's are committed by a prefix commit.
+     */
+    @Test
+    void nestedTransactionIsRefusedAndTheOuterWritesAreNotCommitted() {
+      database.begin();
+      try {
+        ((DatabaseInternal) database).getTransaction().setImplicit(true);
+        database.command("opencypher", "CREATE (:Outer)").close();
+        database.begin();
+        assertThat(database.getNestedTransactions()).isEqualTo(2);
+        assertThatThrownBy(() -> database.command("opencypher", "CREATE (:Pre) WITH 1 AS one UNWIND range(1, 2) AS i "//
+            + "CALL (i) { CREATE (:Batch {i: i}) } IN TRANSACTIONS OF 1 ROW").close())
+            .isInstanceOf(ImplicitTransactionRequiredException.class);
+      } finally {
+        database.rollbackAllNested();
+      }
+      assertThat(count("MATCH (n:Outer) RETURN count(n) AS c")).isZero();
+      assertThat(count("MATCH (n:Pre) RETURN count(n) AS c")).isZero();
+      assertThat(count("MATCH (n:Batch) RETURN count(n) AS c")).isZero();
+    }
+
+    // Regression: #13172
+    /** A write after the CALL still runs in a transaction, which the statement commits at its end. */
+    @Test
+    void writesAfterTheCallAreCommittedWithTheStatement() {
+      database.command("opencypher",
+          "MATCH (b:Probe {id: 2}) SET b:T REMOVE b:T WITH b CALL (b) { SET b.inner = 1 } IN TRANSACTIONS SET b.after = 2").close();
+      assertThat(count("MATCH (n:Probe {id: 2}) WHERE n.inner = 1 AND n.after = 2 RETURN count(n) AS c")).isEqualTo(1L);
+    }
+
+    private void assertSingleProbeRow(final List<Result> result) {
+      assertThat(result).hasSize(1);
+      final Result row = result.get(0);
+      assertThat(row.<Number>getProperty("a").intValue()).isEqualTo(1);
+      assertThat(row.<Number>getProperty("b").intValue()).isEqualTo(2);
+      assertThat(row.<Number>getProperty("k").intValue()).isEqualTo(1);
+    }
+
+    private void assertGraphUnchanged() {
+      assertThat(count("MATCH (n) RETURN count(n) AS c")).isEqualTo(2L);
+      assertThat(count("MATCH (:Probe {id: 1})-[r:R]->(:Probe {id: 2}) RETURN count(r) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (n:TmpReview) RETURN count(n) AS c")).isZero();
+    }
+
+    private List<Result> rows(final String cypher) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet resultSet = database.command("opencypher", cypher)) {
+        while (resultSet.hasNext())
+          rows.add(resultSet.next());
+      }
+      return rows;
+    }
+
+    private long count(final String cypher) {
+      try (final ResultSet resultSet = database.query("opencypher", cypher)) {
+        return resultSet.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+}

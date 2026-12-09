@@ -345,8 +345,8 @@ class TimeSeriesRetentionTest extends TestHelper {
 
         final List<Object[]> rows = engine.query(Long.MIN_VALUE, Long.MAX_VALUE, null, null);
         assertThat(rows).hasSize(500);
-        assertThat((long) rows.getFirst()[0]).isEqualTo(NOW - 60_000L);
-        assertThat((long) rows.getLast()[0]).isEqualTo(NOW - 60_000L + 499 * 100L);
+        assertThat((long) rows.get(0)[0]).isEqualTo(NOW - 60_000L);
+        assertThat((long) rows.get(rows.size() - 1)[0]).isEqualTo(NOW - 60_000L + 499 * 100L);
 
         // The range covers the whole rewritten block, so it is answered from the block's statistics: they must be those of the rows
         // it kept, not of the block it was rebuilt from
@@ -355,7 +355,7 @@ class TimeSeriesRetentionTest extends TestHelper {
             new MultiColumnAggregationRequest(2, AggregationType.MIN, "min"),
             new MultiColumnAggregationRequest(2, AggregationType.MAX, "max"),
             new MultiColumnAggregationRequest(2, AggregationType.SUM, "sum")), 0L, null);
-        final long bucket = stats.getBucketTimestamps().getFirst();
+        final long bucket = stats.getBucketTimestamps().get(0);
         assertThat(stats.getValue(bucket, 0)).isEqualTo(500.0);
         assertThat(stats.getValue(bucket, 1)).isEqualTo(0.0);
         assertThat(stats.getValue(bucket, 2)).isEqualTo(499.0);
@@ -396,7 +396,7 @@ class TimeSeriesRetentionTest extends TestHelper {
       final List<BlockEntry> after = blocks(shard);
       assertThat(after).hasSize(2);
 
-      final BlockEntry trimmed = after.getFirst();
+      final BlockEntry trimmed = after.get(0);
       assertThat(trimmed.minTimestamp).isEqualTo(cutoff);
       assertThat(trimmed.maxTimestamp).isEqualTo(NOW - 21 * DAY);
       assertThat(trimmed.sampleCount).isEqualTo(10);
@@ -435,7 +435,7 @@ class TimeSeriesRetentionTest extends TestHelper {
       appendAndCompact(engine.getShard(0), samples(NOW - 40 * DAY, DAY, 20, 0.0));
       appendAndCompact(engine.getShard(1), samples(NOW - 35 * DAY, DAY, 10, 100.0));
       appendAndCompact(engine.getShard(2), samples(NOW - 5 * DAY, DAY, 5, 200.0));
-      final long untouchedId = blocks(engine.getShard(2)).getFirst().blockId;
+      final long untouchedId = blocks(engine.getShard(2)).get(0).blockId;
 
       final long cutoff = NOW - RETENTION;
       engine.applyRetention(cutoff, RETENTION);
@@ -447,7 +447,7 @@ class TimeSeriesRetentionTest extends TestHelper {
         assertThat(sealed.getTotalSampleCount()).as("shard %d", s).isEqualTo(expected[s]);
         assertThat(sealed.getGlobalMinTimestamp()).as("shard %d", s).isGreaterThanOrEqualTo(cutoff);
       }
-      assertThat(blocks(engine.getShard(2)).getFirst().blockId).isEqualTo(untouchedId);
+      assertThat(blocks(engine.getShard(2)).get(0).blockId).isEqualTo(untouchedId);
 
       database.begin();
       try {
@@ -531,15 +531,15 @@ class TimeSeriesRetentionTest extends TestHelper {
     try {
       final TimeSeriesShard shard = engine.getShard(0);
       appendAndCompact(shard, expiredAndRecent(NOW, 2, 8));
-      final long blockId = blocks(shard).getFirst().blockId;
+      final long blockId = blocks(shard).get(0).blockId;
 
       engine.applyRetention(NOW - RETENTION, RETENTION);
 
       final List<BlockEntry> after = blocks(shard);
       assertThat(after).hasSize(1);
-      assertThat(after.getFirst().blockId).as("the block is not rewritten").isEqualTo(blockId);
-      assertThat(after.getFirst().sampleCount).isEqualTo(10);
-      assertThat(after.getFirst().minTimestamp).as("its expired samples are still there").isEqualTo(NOW - 35 * DAY);
+      assertThat(after.get(0).blockId).as("the block is not rewritten").isEqualTo(blockId);
+      assertThat(after.get(0).sampleCount).isEqualTo(10);
+      assertThat(after.get(0).minTimestamp).as("its expired samples are still there").isEqualTo(NOW - 35 * DAY);
     } finally {
       engine.close();
     }
@@ -556,12 +556,12 @@ class TimeSeriesRetentionTest extends TestHelper {
     try {
       final TimeSeriesShard shard = engine.getShard(0);
       appendAndCompact(shard, expiredAndRecent(NOW, 2, 8));
-      final long blockId = blocks(shard).getFirst().blockId;
+      final long blockId = blocks(shard).get(0).blockId;
 
       // 24 days later the cutoff is 6 days ago and the oldest sample, 35 days before NOW, is not older than 36 days before NOW
       final long earlier = NOW + 24 * DAY;
       engine.applyRetention(earlier - RETENTION, RETENTION);
-      assertThat(blocks(shard).getFirst().blockId).isEqualTo(blockId);
+      assertThat(blocks(shard).get(0).blockId).isEqualTo(blockId);
 
       // 26 days later the cutoff is 4 days ago, and the oldest sample is older than 34 days before NOW
       final long later = NOW + 26 * DAY;
@@ -569,9 +569,9 @@ class TimeSeriesRetentionTest extends TestHelper {
 
       final List<BlockEntry> after = blocks(shard);
       assertThat(after).hasSize(1);
-      assertThat(after.getFirst().blockId).as("the block is rewritten").isNotEqualTo(blockId);
-      assertThat(after.getFirst().sampleCount).isEqualTo(8);
-      assertThat(after.getFirst().minTimestamp).isEqualTo(NOW - DAY);
+      assertThat(after.get(0).blockId).as("the block is rewritten").isNotEqualTo(blockId);
+      assertThat(after.get(0).sampleCount).isEqualTo(8);
+      assertThat(after.get(0).minTimestamp).isEqualTo(NOW - DAY);
     } finally {
       engine.close();
     }
@@ -590,8 +590,8 @@ class TimeSeriesRetentionTest extends TestHelper {
 
       final List<BlockEntry> after = blocks(shard);
       assertThat(after).hasSize(1);
-      assertThat(after.getFirst().sampleCount).isEqualTo(5);
-      assertThat(after.getFirst().minTimestamp).isEqualTo(NOW - DAY);
+      assertThat(after.get(0).sampleCount).isEqualTo(5);
+      assertThat(after.get(0).minTimestamp).isEqualTo(NOW - DAY);
     } finally {
       engine.close();
     }
@@ -624,14 +624,14 @@ class TimeSeriesRetentionTest extends TestHelper {
 
     final TimeSeriesShard youngShard = young.getEngine().getShard(0);
     appendAndCompact(youngShard, expiredAndRecent(now, 2, 8));
-    final long youngId = blocks(youngShard).getFirst().blockId;
+    final long youngId = blocks(youngShard).get(0).blockId;
 
     TimeSeriesMaintenanceScheduler.runMaintenance(database, issue, "RetentionIssue");
     TimeSeriesMaintenanceScheduler.runMaintenance(database, young, "RetentionYoung");
 
     assertThat(issueShard.getSealedStore().getTotalSampleCount()).isEqualTo(500L);
     assertThat(issueShard.getSealedStore().getGlobalMinTimestamp()).isEqualTo(now - 60_000L);
-    assertThat(blocks(youngShard).getFirst().blockId).isEqualTo(youngId);
+    assertThat(blocks(youngShard).get(0).blockId).isEqualTo(youngId);
     assertThat(youngShard.getSealedStore().getTotalSampleCount()).isEqualTo(10L);
   }
 
@@ -646,11 +646,11 @@ class TimeSeriesRetentionTest extends TestHelper {
     try {
       final TimeSeriesShard shard = engine.getShard(0);
       appendAndCompact(shard, expiredAndRecent(NOW, 2, 8));
-      final long blockId = blocks(shard).getFirst().blockId;
+      final long blockId = blocks(shard).get(0).blockId;
 
       assertThatThrownBy(() -> engine.applyRetention(NOW - RETENTION, 0L)).isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() -> engine.applyRetention(NOW - RETENTION, -RETENTION)).isInstanceOf(IllegalArgumentException.class);
-      assertThat(blocks(shard).getFirst().blockId).as("nothing rewritten").isEqualTo(blockId);
+      assertThat(blocks(shard).get(0).blockId).as("nothing rewritten").isEqualTo(blockId);
     } finally {
       engine.close();
     }

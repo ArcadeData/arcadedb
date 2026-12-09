@@ -80,9 +80,9 @@ class Issue12071MongoUpsertSeedTest {
     assertThat(second.get("n")).isEqualTo(1);
     final List<Document> stored = findAll("C1");
     assertThat(stored).hasSize(1);
-    assertThat(stored.getFirst().get("a")).isEqualTo(new Document("b", 5));
-    assertThat(stored.getFirst().get("hits")).isEqualTo(2);
-    assertThat(stored.getFirst().containsKey("a.b")).isFalse();
+    assertThat(stored.get(0).get("a")).isEqualTo(new Document("b", 5));
+    assertThat(stored.get(0).get("hits")).isEqualTo(2);
+    assertThat(stored.get(0).containsKey("a.b")).isFalse();
   }
 
   @Test
@@ -91,33 +91,33 @@ class Issue12071MongoUpsertSeedTest {
     upsert("C2", new Document("$and", List.of(new Document("a", 1), new Document("b", 2))), new Document("$set", new Document("c", 2)));
     final List<Document> and = findAll("C2");
     assertThat(and).hasSize(1);
-    assertThat(and.getFirst()).containsEntry("a", 1).containsEntry("b", 2).containsEntry("c", 2);
+    assertThat(and.get(0)).containsEntry("a", 1).containsEntry("b", 2).containsEntry("c", 2);
 
     upsert("C3", new Document("$or", List.of(new Document("a", 1))), new Document("$set", new Document("c", 1)));
-    assertThat(findAll("C3").getFirst()).containsEntry("a", 1);
+    assertThat(findAll("C3").get(0)).containsEntry("a", 1);
 
     // several branches say nothing about which one the document satisfies
     upsert("C4", new Document("$or", List.of(new Document("a", 1), new Document("b", 2))), new Document("$set", new Document("c", 1)));
-    assertThat(findAll("C4").getFirst()).doesNotContainKeys("a", "b");
+    assertThat(findAll("C4").get(0)).doesNotContainKeys("a", "b");
   }
 
   @Test
   void aOneValueInAndAnEmbeddedDocumentEqualityAreSeeded() {
     upsert("C5", new Document("a", new Document("$in", List.of(7))), new Document("$set", new Document("c", 1)));
-    assertThat(findAll("C5").getFirst()).containsEntry("a", 7);
+    assertThat(findAll("C5").get(0)).containsEntry("a", 7);
 
     upsert("C6", new Document("a", new Document("x", 1)), new Document("$set", new Document("a.y", 2)));
-    assertThat(findAll("C6").getFirst().get("a")).isEqualTo(new Document("x", 1).append("y", 2));
+    assertThat(findAll("C6").get(0).get("a")).isEqualTo(new Document("x", 1).append("y", 2));
 
     final Document reply = upsert("C7", new Document("_id", new Document("k", 2)), new Document("$set", new Document("c", 1)));
-    assertThat(((Document) ((List<?>) reply.get("upserted")).getFirst()).get("_id")).isEqualTo(new Document("k", 2));
-    assertThat(findAll("C7").getFirst().get("_id")).isEqualTo(new Document("k", 2));
+    assertThat(((Document) ((List<?>) reply.get("upserted")).get(0)).get("_id")).isEqualTo(new Document("k", 2));
+    assertThat(findAll("C7").get(0).get("_id")).isEqualTo(new Document("k", 2));
   }
 
   @Test
   void aReplacementUpsertTakesOnlyTheIdFromTheFilter() {
     upsert("C8", new Document("b", 1).append("_id", 5), new Document("x", 1));
-    final Document stored = findAll("C8").getFirst();
+    final Document stored = findAll("C8").get(0);
     assertThat(stored).containsEntry("_id", 5).containsEntry("x", 1).doesNotContainKey("b");
   }
 
@@ -126,7 +126,7 @@ class Issue12071MongoUpsertSeedTest {
     upsert("C9", new Document("a", 1), new Document("$set", new Document("c", 1)));
     upsert("C10", new Document("a", 1), new Document("$set", new Document("c", 1).append("_id", 9)));
     for (final String collection : List.of("C9", "C10"))
-      assertThat(new ArrayList<>(findAll(collection).getFirst().keySet())).as(collection).containsExactly("_id", "a", "c");
+      assertThat(new ArrayList<>(findAll(collection).get(0).keySet())).as(collection).containsExactly("_id", "a", "c");
   }
 
   @Test
@@ -144,7 +144,7 @@ class Issue12071MongoUpsertSeedTest {
       assertThat(reply.get("n")).as("%s", filter).isEqualTo(0);
       assertThat(reply.containsKey("upserted")).as("%s", filter).isFalse();
       assertThat(writeErrors(reply)).as("%s", filter).hasSize(1);
-      final Document error = writeErrors(reply).getFirst();
+      final Document error = writeErrors(reply).get(0);
       assertThat(error.get("index")).isEqualTo(0);
       assertThat(error.get("code")).isEqualTo(54);
       assertThat(error.get("codeName")).isEqualTo("NotSingleValueField");
@@ -161,14 +161,14 @@ class Issue12071MongoUpsertSeedTest {
 
     final Document unordered = update("C12", List.of(before, refused, after), false);
     assertThat(writeErrors(unordered)).hasSize(1);
-    assertThat(writeErrors(unordered).getFirst().get("index")).isEqualTo(1);
-    assertThat(writeErrors(unordered).getFirst().get("code")).isEqualTo(54);
+    assertThat(writeErrors(unordered).get(0).get("index")).isEqualTo(1);
+    assertThat(writeErrors(unordered).get(0).get("code")).isEqualTo(54);
     assertThat(unordered.get("n")).isEqualTo(2);
     assertThat(findAll("C12")).hasSize(2);
 
     final Document ordered = update("C13", List.of(before, refused, after), true);
     assertThat(writeErrors(ordered)).hasSize(1);
-    assertThat(writeErrors(ordered).getFirst().get("index")).isEqualTo(1);
+    assertThat(writeErrors(ordered).get(0).get("index")).isEqualTo(1);
     assertThat(ordered.get("n")).as("the statement after the refused one is not run").isEqualTo(1);
     assertThat(findAll("C13")).hasSize(1);
   }
@@ -192,7 +192,7 @@ class Issue12071MongoUpsertSeedTest {
     }
     final List<Document> stored = findAll("C14");
     assertThat(stored).hasSize(1);
-    assertThat(stored.getFirst().get("c")).isEqualTo(3);
+    assertThat(stored.get(0).get("c")).isEqualTo(3);
   }
 
   @Test
@@ -206,11 +206,11 @@ class Issue12071MongoUpsertSeedTest {
             new Document("$set", new Document("c", 1)))), true);
     assertThat(several.containsKey("writeErrors")).isFalse();
     assertThat(several.get("upserted")).isNotNull();
-    assertThat(findAll("C15").getFirst()).doesNotContainKey("qty");
+    assertThat(findAll("C15").get(0)).doesNotContainKey("qty");
 
     // and a single one is not stored as an embedded document with a "$elemMatch" key
     upsert("C16", new Document("qty", new Document("$all", List.of(elemMatch))), new Document("$set", new Document("c", 1)));
-    assertThat(findAll("C16").getFirst()).doesNotContainKey("qty");
+    assertThat(findAll("C16").get(0)).doesNotContainKey("qty");
 
     // and when a document matches, the upsert is an update of it
     upsert("C17", new Document("_id", 1),
@@ -228,7 +228,7 @@ class Issue12071MongoUpsertSeedTest {
   void aRegularExpressionAmongTheAllValuesIsNotAnEqualityAndTheOtherValueIsSeeded() {
     upsert("C18", new Document("a", new Document("$all", List.of(5, new BsonRegularExpression("x", "")))),
         new Document("$set", new Document("c", 1)));
-    assertThat(findAll("C18").getFirst()).containsEntry("a", 5);
+    assertThat(findAll("C18").get(0)).containsEntry("a", 5);
 
     // a pattern alone, in $all, in $in or as the value, is something to match: it infers nothing
     int i = 0;
@@ -236,7 +236,7 @@ class Issue12071MongoUpsertSeedTest {
         new Document("$in", List.of(new BsonRegularExpression("x", ""))))) {
       final String collection = "C19_" + i++;
       upsert(collection, new Document("a", pattern), new Document("$set", new Document("c", 1)));
-      assertThat(findAll(collection).getFirst()).as("%s", pattern).doesNotContainKey("a");
+      assertThat(findAll(collection).get(0)).as("%s", pattern).doesNotContainKey("a");
     }
   }
 
@@ -250,8 +250,8 @@ class Issue12071MongoUpsertSeedTest {
     assertThat(second.get("upserted")).isNull();
     final List<Document> stored = findAll("C20");
     assertThat(stored).hasSize(1);
-    assertThat(stored.getFirst()).containsEntry("c", 2);
-    final BsonRegularExpression seeded = (BsonRegularExpression) stored.getFirst().get("a");
+    assertThat(stored.get(0)).containsEntry("c", 2);
+    final BsonRegularExpression seeded = (BsonRegularExpression) stored.get(0).get("a");
     assertThat(seeded.getPattern()).isEqualTo("x");
     assertThat(seeded.getOptions()).isEqualTo("i");
   }
@@ -259,7 +259,7 @@ class Issue12071MongoUpsertSeedTest {
   @Test
   void aNumericPathSegmentMakesAnEmbeddedDocumentLikeMongod() {
     upsert("C21", new Document("tags.0", "x"), new Document("$set", new Document("c", 1)));
-    assertThat(findAll("C21").getFirst().get("tags")).isEqualTo(new Document("0", "x"));
+    assertThat(findAll("C21").get(0).get("tags")).isEqualTo(new Document("0", "x"));
   }
 
   @Test
@@ -267,11 +267,11 @@ class Issue12071MongoUpsertSeedTest {
     final Document first = upsert("C22", new Document("_id.k", 2), new Document("$inc", new Document("hits", 1)));
     final Document second = upsert("C22", new Document("_id.k", 2), new Document("$inc", new Document("hits", 1)));
 
-    assertThat(((Document) ((List<?>) first.get("upserted")).getFirst()).get("_id")).isEqualTo(new Document("k", 2));
+    assertThat(((Document) ((List<?>) first.get("upserted")).get(0)).get("_id")).isEqualTo(new Document("k", 2));
     assertThat(second.get("upserted")).isNull();
     assertThat(findAll("C22")).hasSize(1);
-    assertThat(findAll("C22").getFirst().get("_id")).isEqualTo(new Document("k", 2));
-    assertThat(findAll("C22").getFirst().get("hits")).isEqualTo(2);
+    assertThat(findAll("C22").get(0).get("_id")).isEqualTo(new Document("k", 2));
+    assertThat(findAll("C22").get(0).get("hits")).isEqualTo(2);
   }
 
   private Document upsert(final String collection, final Document filter, final Document u) {

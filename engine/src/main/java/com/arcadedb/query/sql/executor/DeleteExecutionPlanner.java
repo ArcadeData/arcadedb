@@ -175,7 +175,7 @@ public class DeleteExecutionPlanner {
       } else if (flattenedWhereClause.size() > 1) {
         throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
       } else {
-        final AndBlock andBlock = flattenedWhereClause.getFirst();
+        final AndBlock andBlock = flattenedWhereClause.get(0);
         // the index does all the filtering and this branch returns: the WHERE clause is kept only to name it in a refusal
         if (andBlock.getSubBlocks().size() == 1) {
           keyCondition = getKeyCondition(andBlock);

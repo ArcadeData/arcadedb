@@ -322,7 +322,7 @@ class CrossBucketOrdinalMapTest extends TestHelper {
     final ColumnarTestData data = data(3);
     data.createSchema(database);
     data.insertAssets(database, 1_500);
-    final Bucket first = database.getSchema().getType(TYPE).getBuckets(false).getFirst();
+    final Bucket first = database.getSchema().getType(TYPE).getBuckets(false).get(0);
     database.transaction(() -> {
       for (int i = 0; i < 1_200; i++)
         database.newDocument(TYPE).set("brand", "brand-" + (2_000 + i)).save(first.getName());
@@ -429,7 +429,7 @@ class CrossBucketOrdinalMapTest extends TestHelper {
       assertThat(snapshots.length).isGreaterThan(1);
       assertThat(map).isInstanceOf(CrossBucketOrdinalMap.MergedOrdinalMap.class);
       mergedByValue(map, snapshots);
-      final int assetBucket = database.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId();
+      final int assetBucket = database.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId();
       final ColumnarSnapshot asset = snapshots[indexOf(snapshots, assetBucket)];
       final int expected = map.merged(assetBucket, asset.dictionary("brand").ordinalOf("brand-5"));
       int imageBuckets = 0;
@@ -548,7 +548,7 @@ class CrossBucketOrdinalMapTest extends TestHelper {
     data.createSchema(database);
     data.insertAssets(database, 1_500);
     FacetOracle.awaitCaughtUp(database);
-    final Bucket first = database.getSchema().getType(TYPE).getBuckets(false).getFirst();
+    final Bucket first = database.getSchema().getType(TYPE).getBuckets(false).get(0);
 
     for (int cycle = 0; cycle < 4; cycle++) {
       final int from = 10_000 + cycle * 1_200;

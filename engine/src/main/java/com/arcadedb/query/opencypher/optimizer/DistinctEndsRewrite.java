@@ -87,12 +87,12 @@ final class DistinctEndsRewrite {
 
     final List<ExpandAll> chain = new ArrayList<>();
     while (operator != null && operator.getClass() == ExpandAll.class) {
-      chain.addFirst((ExpandAll) operator);
+      chain.add(0, (ExpandAll) operator);
       operator = operator.getChild();
     }
     // A run of anonymous hops at the top: the lowest hop may start from anything the input row binds
     while (chain.size() > 1 && !qualifies(chain))
-      chain.removeFirst();
+      chain.remove(0);
     if (chain.size() < 2 || !qualifies(chain))
       return root;
 

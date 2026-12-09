@@ -315,7 +315,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
    */
   private ParallelRecordScan planScan(final CommandContext context, final List<BooleanExpression> extraFilters) {
     final String variable = parallelVariable();
-    if (variable == null || !(context.getDatabase().getSchema().getTypeOrNull(edgeTypes.getFirst()) instanceof EdgeType))
+    if (variable == null || !(context.getDatabase().getSchema().getTypeOrNull(edgeTypes.get(0)) instanceof EdgeType))
       return null;
     if (relationshipFilter != null && !ParallelSafeExpressions.isParallelSafe(relationshipFilter, relationshipVariable))
       return null;
@@ -330,7 +330,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
     }
 
     final BooleanExpression rowFilter = extra;
-    final ParallelRecordScan scan = ParallelRecordScan.plan(context, edgeTypes.getFirst(), () -> new EdgeRows(rowFilter));
+    final ParallelRecordScan scan = ParallelRecordScan.plan(context, edgeTypes.get(0), () -> new EdgeRows(rowFilter));
     servedInParallel = scan != null;
     return scan;
   }

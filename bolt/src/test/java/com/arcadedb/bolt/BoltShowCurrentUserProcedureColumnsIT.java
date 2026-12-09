@@ -57,9 +57,9 @@ public class BoltShowCurrentUserProcedureColumnsIT extends BaseBoltServerTest {
     try (Driver driver = driver(); Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
       final List<Record> rows = session.run("CALL dbms.showCurrentUser() YIELD username, roles, flags RETURN username, roles, flags").list();
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().get("username").asString()).isEqualTo("root");
-      assertThat(rows.getFirst().get("roles").asList()).containsExactly("admin");
-      assertThat(rows.getFirst().get("flags").asList()).isEmpty();
+      assertThat(rows.get(0).get("username").asString()).isEqualTo("root");
+      assertThat(rows.get(0).get("roles").asList()).containsExactly("admin");
+      assertThat(rows.get(0).get("flags").asList()).isEmpty();
 
       assertThat(session.run("CALL dbms.showCurrentUser() YIELD username RETURN username").single().get("username").asString())
           .isEqualTo("root");

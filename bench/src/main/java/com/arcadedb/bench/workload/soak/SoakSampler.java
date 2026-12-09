@@ -18,6 +18,7 @@
  */
 package com.arcadedb.bench.workload.soak;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.bench.server.ServerUnderTest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -352,7 +353,7 @@ public final class SoakSampler implements AutoCloseable {
 
     @Override
     public void close() {
-      client.close();
+      HttpClientLifecycle.close(client);
     }
   }
 }

@@ -168,13 +168,13 @@ class GrpcTimeSeriesSupportTest {
         .putFields("temperature", GrpcValue.newBuilder().setDoubleValue(1.0).build())
         .build();
     assertThat(GrpcTimeSeriesSupport.toSamples(List.of(nanos), "weather",
-        TimeSeriesPrecision.TS_PRECISION_NANOSECONDS).getFirst().getTimestampMs()).isEqualTo(-1L);
+        TimeSeriesPrecision.TS_PRECISION_NANOSECONDS).get(0).getTimestampMs()).isEqualTo(-1L);
 
     final TimeSeriesPoint micros = TimeSeriesPoint.newBuilder().setType("weather").setTimestamp(-1_500L)
         .putFields("temperature", GrpcValue.newBuilder().setDoubleValue(1.0).build())
         .build();
     assertThat(GrpcTimeSeriesSupport.toSamples(List.of(micros), "weather",
-        TimeSeriesPrecision.TS_PRECISION_MICROSECONDS).getFirst().getTimestampMs()).isEqualTo(-2L);
+        TimeSeriesPrecision.TS_PRECISION_MICROSECONDS).get(0).getTimestampMs()).isEqualTo(-2L);
   }
 
   @Test

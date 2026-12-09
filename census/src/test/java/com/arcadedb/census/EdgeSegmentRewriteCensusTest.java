@@ -42,7 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * concurrent commit on the page made the merge rebase it - committed image plus this transaction's tracked appends - and the
  * removal vanished, while the edge record it named was deleted for good. A segment write that is not an in-chunk append must go
  * through {@code EdgeLinkedList.updateRewrittenSegment}, which excludes the page from the merge; the behaviour is pinned by
- * {@code Issue10375IteratorRemoveEdgeAppendMergeTest}.
+ * {@code EdgeIteratorWalkRegressionTest.IteratorRemoveEdgeAppendMerge}.
  * <p>
  * The census ranges over the authority (#11288): every call of {@code updateRecord} whose argument is an {@code EdgeSegment} - by
  * the static type of the value handed to it: a local's declared type, a cast, a call's return type, a field's - in the compiled
@@ -100,13 +100,17 @@ class EdgeSegmentRewriteCensusTest {
     if (producers.size() != 1)
       return null;
     final AbstractInsnNode producer = producers.iterator().next();
-    final String descriptor = switch (producer) {
-      case VarInsnNode load -> localType(method, load);
-      case TypeInsnNode cast -> "L" + cast.desc + ";";
-      case MethodInsnNode call -> Type.getReturnType(call.desc).getDescriptor();
-      case FieldInsnNode field -> field.desc;
-      default -> null;
-    };
+    final String descriptor;
+    if (producer instanceof VarInsnNode load)
+      descriptor = localType(method, load);
+    else if (producer instanceof TypeInsnNode cast)
+      descriptor = "L" + cast.desc + ";";
+    else if (producer instanceof MethodInsnNode call)
+      descriptor = Type.getReturnType(call.desc).getDescriptor();
+    else if (producer instanceof FieldInsnNode field)
+      descriptor = field.desc;
+    else
+      descriptor = null;
     return descriptor != null && descriptor.startsWith("L") ? Type.getType(descriptor).getInternalName() : null;
   }
 

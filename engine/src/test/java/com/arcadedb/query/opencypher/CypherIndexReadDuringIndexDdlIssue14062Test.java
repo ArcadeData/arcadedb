@@ -154,7 +154,7 @@ class CypherIndexReadDuringIndexDdlIssue14062Test extends TestHelper {
     if (!failures.isEmpty())
       throw new AssertionError(failures.size() + " read(s) failed with something else than a stale index, beside " + completed.get()
           + " exact ones, distinct: " + failures.stream().map(e -> e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage())
-          .replace('\n', ' ')).distinct().limit(8).toList(), failures.getFirst());
+          .replace('\n', ' ')).distinct().limit(8).toList(), failures.get(0));
     assertThat(completed.get()).as("the readers must have answered").isGreaterThan(0);
   }
 

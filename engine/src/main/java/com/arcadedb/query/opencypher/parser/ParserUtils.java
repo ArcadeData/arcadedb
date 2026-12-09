@@ -401,7 +401,7 @@ public class ParserUtils {
       final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
     final List<Cypher25Parser.LabelExpression3Context> operands = ctx.labelExpression3();
     if (operands.size() == 1)
-      return buildLabelPredicate(operands.getFirst(), parser);
+      return buildLabelPredicate(operands.get(0), parser);
     final LabelPredicate[] out = new LabelPredicate[operands.size()];
     for (int i = 0; i < out.length; i++)
       out[i] = buildLabelPredicate(operands.get(i), parser);
@@ -412,7 +412,7 @@ public class ParserUtils {
       final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
     final List<Cypher25Parser.LabelExpression2Context> operands = ctx.labelExpression2();
     if (operands.size() == 1)
-      return buildLabelPredicate(operands.getFirst(), parser);
+      return buildLabelPredicate(operands.get(0), parser);
     final LabelPredicate[] out = new LabelPredicate[operands.size()];
     for (int i = 0; i < out.length; i++)
       out[i] = buildLabelPredicate(operands.get(i), parser);

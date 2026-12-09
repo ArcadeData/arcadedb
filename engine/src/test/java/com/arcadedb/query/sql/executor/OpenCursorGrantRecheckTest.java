@@ -95,7 +95,7 @@ class OpenCursorGrantRecheckTest {
       resultSet.next();
       ++delivered;
 
-      user.revokeFile(database.getSchema().getType(ENTRY_TYPE).getBucketIds(false).getFirst());
+      user.revokeFile(database.getSchema().getType(ENTRY_TYPE).getBucketIds(false).get(0));
 
       try {
         while (resultSet.hasNext()) {

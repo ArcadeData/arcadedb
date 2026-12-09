@@ -93,9 +93,9 @@ public final class IdSeekValues {
       final List<Expression> written = in.getList();
       if (written == null || written.isEmpty())
         return null;
-      final boolean wholeList = written.size() == 1 && !(written.getFirst() instanceof ListExpression);
+      final boolean wholeList = written.size() == 1 && !(written.get(0) instanceof ListExpression);
       // IN [a, b] is parsed as one list literal: its items are the values
-      final List<Expression> list = written.size() == 1 && written.getFirst() instanceof ListExpression listExpression ?
+      final List<Expression> list = written.size() == 1 && written.get(0) instanceof ListExpression listExpression ?
           listExpression.getElements() :
           written;
       for (final Expression element : list)
@@ -118,7 +118,7 @@ public final class IdSeekValues {
     final String name = call.getFunctionName();
     if (!"id".equalsIgnoreCase(name) && !"elementid".equalsIgnoreCase(name))
       return false;
-    return call.getArguments().getFirst() instanceof VariableExpression argument && variable.equals(argument.getVariableName());
+    return call.getArguments().get(0) instanceof VariableExpression argument && variable.equals(argument.getVariableName());
   }
 
   /**

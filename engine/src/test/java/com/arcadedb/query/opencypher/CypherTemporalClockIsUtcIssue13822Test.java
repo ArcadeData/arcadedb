@@ -93,7 +93,7 @@ class CypherTemporalClockIsUtcIssue13822Test extends TestHelper {
   private String text(final String query) {
     final List<String> values = columns(query, "v");
     assertThat(values).hasSize(1);
-    return values.getFirst();
+    return values.get(0);
   }
 
   /**

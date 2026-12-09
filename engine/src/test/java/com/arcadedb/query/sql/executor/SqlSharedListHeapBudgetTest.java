@@ -69,8 +69,8 @@ class SqlSharedListHeapBudgetTest extends TestHelper {
     final List<Integer> ordered = read("SELECT i, $ns AS ns FROM W LET $ns = (SELECT FROM V) ORDER BY i DESC");
 
     assertThat(ordered).hasSize(ROWS);
-    assertThat(ordered.getFirst()).isEqualTo(ROWS - 1);
-    assertThat(ordered.getLast()).isEqualTo(0);
+    assertThat(ordered.get(0)).isEqualTo(ROWS - 1);
+    assertThat(ordered.get(ordered.size() - 1)).isEqualTo(0);
   }
 
   @Test
@@ -78,8 +78,8 @@ class SqlSharedListHeapBudgetTest extends TestHelper {
     final List<Integer> ordered = read("SELECT i, $ns AS ns FROM W LET $ns = (SELECT FROM V) ORDER BY i DESC LIMIT 100");
 
     assertThat(ordered).hasSize(100);
-    assertThat(ordered.getFirst()).isEqualTo(ROWS - 1);
-    assertThat(ordered.getLast()).isEqualTo(ROWS - 100);
+    assertThat(ordered.get(0)).isEqualTo(ROWS - 1);
+    assertThat(ordered.get(ordered.size() - 1)).isEqualTo(ROWS - 100);
   }
 
   private List<Integer> read(final String query) {

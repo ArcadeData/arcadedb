@@ -103,7 +103,7 @@ class SchemaReloadIndexPagesNotFlushedTest extends TestHelper {
         .as("flush suspension must engage or the new pages could reach disk, invalidating the test").isTrue();
     try {
       database.command("sql", "CREATE INDEX ON Asset (brand) " + indexType);
-      final String indexName = database.getSchema().getType("Asset").getIndexesByProperties("brand").getFirst().getName();
+      final String indexName = database.getSchema().getType("Asset").getIndexesByProperties("brand").get(0).getName();
       final List<IndexInternal> before = typeIndex(indexName).getSubIndexes();
       assertThat(before).hasSize(2);
       for (final IndexInternal sub : before) {

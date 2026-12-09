@@ -493,7 +493,7 @@ public class ArcadeDbGrpcServiceExtendedTest extends BaseGrpcServerTest {
           .setRecord(GrpcRecord.newBuilder().setType("Person").putProperties("name", stringValue("Survivor" + i)).build())
           .build()).getRid());
 
-    final String bucket = rids.getFirst().substring(0, rids.getFirst().indexOf(':'));
+    final String bucket = rids.get(0).substring(0, rids.get(0).indexOf(':'));
     for (final long position : new long[] { -1, -5, -2049, Long.MIN_VALUE }) {
       final DeleteRecordRequest request = DeleteRecordRequest.newBuilder()
           .setDatabase(getDatabaseName())

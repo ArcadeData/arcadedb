@@ -84,7 +84,7 @@ class Issue13087GremlinServerResultSetLimitIT extends AbstractGremlinServerIT {
       final Client client = cluster.connect();
       final RequestOptions gremlinLang = RequestOptions.build().language("gremlin-lang").create();
       assertThat(client.submit("g.V().hasLabel('Capped')", gremlinLang).all().get()).hasSize(QUOTA);
-      assertThat(client.submit("g.V().hasLabel('Capped').count()", gremlinLang).all().get().getFirst().getLong()).isEqualTo(RECORDS);
+      assertThat(client.submit("g.V().hasLabel('Capped').count()", gremlinLang).all().get().get(0).getLong()).isEqualTo(RECORDS);
       assertThat(client.submit("g.V().hasLabel('Capped').has('k', " + RECORDS + ").values('k')", gremlinLang).all().get())
           .hasSize(1);
     } finally {

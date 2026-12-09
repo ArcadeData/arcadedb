@@ -243,7 +243,7 @@ class CypherApocAggregatesTest {
         try (final ResultSet rs = database.query("opencypher", "UNWIND [1, 2, 3, 4] AS x RETURN apoc.agg.median(x) AS r")) {
           final List<Result> rows = rs.stream().toList();
           assertThat(rows).hasSize(4);
-          assertThat(rows.getFirst().<String>getProperty("r")).isEqualTo("mine");
+          assertThat(rows.get(0).<String>getProperty("r")).isEqualTo("mine");
         }
       } finally {
         CypherFunctionRegistry.registerOrReplace(original);
@@ -278,7 +278,7 @@ class CypherApocAggregatesTest {
       try (final ResultSet rs = database.query("opencypher", query)) {
         final List<Result> rows = rs.stream().toList();
         assertThat(rows).as(query).hasSize(1);
-        return rows.getFirst().getProperty("r");
+        return rows.get(0).getProperty("r");
       }
     }
   }

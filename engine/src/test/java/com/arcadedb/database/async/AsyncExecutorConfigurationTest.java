@@ -324,7 +324,7 @@ class AsyncExecutorConfigurationTest {
       final Set<Long> ids = new HashSet<>();
       for (final Thread t : Thread.getAllStackTraces().keySet())
         if (t.getName().startsWith(prefix))
-          ids.add(t.threadId());
+          ids.add(t.getId());
       return ids;
     }
   }
@@ -1076,7 +1076,7 @@ class AsyncExecutorConfigurationTest {
       final Set<Long> ids = new HashSet<>();
       for (final Thread t : Thread.getAllStackTraces().keySet())
         if (t.getName().startsWith(prefix) && t.isAlive())
-          ids.add(t.threadId());
+          ids.add(t.getId());
       return ids;
     }
 

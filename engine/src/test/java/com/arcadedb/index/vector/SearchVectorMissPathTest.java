@@ -72,7 +72,7 @@ class SearchVectorMissPathTest {
     final Run missing = searchWith(100, vectors);
     final Run off = searchWith(-1, vectors);
 
-    assertThat(resident.answers().getFirst()).hasSize(K);
+    assertThat(resident.answers().get(0)).hasSize(K);
     assertThat(missing.answers()).isEqualTo(resident.answers());
     assertThat(off.answers()).isEqualTo(resident.answers());
     assertThat(missing.fetches()).as("a cache of 100 vectors misses on most candidates").isGreaterThan(QUERIES * 50L);

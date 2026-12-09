@@ -658,7 +658,7 @@ class TypeRenameTest {
     }
 
     private IndexInternal subIndexOn(final String typeName) {
-      final int bucketId = database.getSchema().getType(typeName).getBuckets(false).getFirst().getFileId();
+      final int bucketId = database.getSchema().getType(typeName).getBuckets(false).get(0).getFileId();
       for (final TypeIndex index : database.getSchema().getType("T5").getAllIndexes(false))
         for (final IndexInternal subIndex : index.getIndexesOnBuckets())
           if (subIndex.getAssociatedBucketId() == bucketId)
@@ -1473,7 +1473,7 @@ class TypeRenameTest {
       for (final String kind : kinds) {
         final List<TypeIndex> indexes = new ArrayList<>(database.getSchema().getType("R_" + kind).getAllIndexes(false));
         assertThat(indexes).as("kind %s keeps its index", kind).hasSize(1);
-        assertThat(indexes.getFirst().getName()).as("kind %s", kind).startsWith("R_" + kind + "[");
+        assertThat(indexes.get(0).getName()).as("kind %s", kind).startsWith("R_" + kind + "[");
       }
       for (final String oldName : oldNames)
         assertThat(database.getSchema().existsIndex(oldName)).as("the retired name %s", oldName).isFalse();
@@ -1698,7 +1698,7 @@ class TypeRenameTest {
       database.command("sql", "CREATE BUCKET Race12715Late_0");
 
       final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("Race12715");
-      final Bucket own = type.getBuckets(false).getFirst();
+      final Bucket own = type.getBuckets(false).get(0);
       final Bucket late = database.getSchema().getBucketByName("Race12715Late_0");
 
       assertThatThrownBy(() -> type.moveBucketTo(own, "Race12715Late_0")).isInstanceOf(AlreadyExistsException.class)

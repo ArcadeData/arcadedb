@@ -55,7 +55,7 @@ class ClosedDatabasePermissionCheckTest {
       factory.open().drop();
     database = (LocalDatabase) factory.create();
     database.command("sql", "CREATE DOCUMENT TYPE Note");
-    bucketId = database.getSchema().getType("Note").getBucketIds(false).getFirst();
+    bucketId = database.getSchema().getType("Note").getBucketIds(false).get(0);
   }
 
   @AfterEach

@@ -3694,7 +3694,7 @@ public class PostgresNetworkExecutor extends Thread {
       bytesLeft -= 2;
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL: bind paramFormatCount=%d (thread=%s)",
-            paramFormatCount, Thread.currentThread().threadId());
+            paramFormatCount, Thread.currentThread().getId());
       // What has to follow the format codes: the parameter count and the result format count
       if (paramFormatCount * 2L + 4 > bytesLeft) {
         refuseMessageAndClose("bind message declares " + paramFormatCount + " parameter formats, more than its length holds");
@@ -3802,7 +3802,7 @@ public class PostgresNetworkExecutor extends Thread {
 
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind deserializing param %d typeCode=%d formatCode=%d (thread=%s)",
-                i, typeCode, formatCode, Thread.currentThread().threadId());
+                i, typeCode, formatCode, Thread.currentThread().getId());
           try {
             portal.parameterValues.add(PostgresType.deserialize(typeCode, formatCode, paramValue));
           } catch (final PostgresType.UnsupportedTypeException e) {
@@ -3815,7 +3815,7 @@ public class PostgresNetworkExecutor extends Thread {
       }
 
       if (DEBUG)
-        LogManager.instance().log(this, Level.INFO, "PSQL: bind reading resultFormatCount (thread=%s)", Thread.currentThread().threadId());
+        LogManager.instance().log(this, Level.INFO, "PSQL: bind reading resultFormatCount (thread=%s)", Thread.currentThread().getId());
       final int resultFormatCount = channel.readUnsignedShort();
       bytesLeft -= 2;
       // The result format codes are the last field: they take what is left of the message, no less and no more

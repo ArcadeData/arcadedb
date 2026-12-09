@@ -177,18 +177,22 @@ final class MongoCommandFields {
    * a collection validates with when it is given no other.
    */
   private static boolean asksForNothing(final String field, final Object value) {
-    return switch (value) {
-      case null -> true;
-      case Boolean flag -> "autoIndexId".equals(field) ? flag : !flag && FALSE_IS_DEFAULT.contains(field);
-      // mongod reads a number as a flag too
-      case Number flag -> "autoIndexId".equals(field) ? isSet(flag) : !isSet(flag) && FALSE_IS_DEFAULT.contains(field);
-      case Document document when document.isEmpty() -> EMPTY_IS_DEFAULT.contains(field);
-      case Document document -> "collation".equals(field) && document.size() == 1 && "simple".equals(document.get("locale"));
-      case List<?> list -> list.isEmpty() && EMPTY_IS_DEFAULT.contains(field);
-      // the defaults of a collection without a validator, which is the only kind created: the validator itself is refused
-      case String text -> "validationLevel".equals(field) && "strict".equals(text) || "validationAction".equals(field) && "error".equals(text);
-      default -> false;
-    };
+    if (value == null)
+      return true;
+    if (value instanceof Boolean flag)
+      return "autoIndexId".equals(field) ? flag : !flag && FALSE_IS_DEFAULT.contains(field);
+    // mongod reads a number as a flag too
+    if (value instanceof Number flag)
+      return "autoIndexId".equals(field) ? isSet(flag) : !isSet(flag) && FALSE_IS_DEFAULT.contains(field);
+    if (value instanceof Document document)
+      return document.isEmpty() ? EMPTY_IS_DEFAULT.contains(field)
+          : "collation".equals(field) && document.size() == 1 && "simple".equals(document.get("locale"));
+    if (value instanceof List<?> list)
+      return list.isEmpty() && EMPTY_IS_DEFAULT.contains(field);
+    // the defaults of a collection without a validator, which is the only kind created: the validator itself is refused
+    if (value instanceof String text)
+      return "validationLevel".equals(field) && "strict".equals(text) || "validationAction".equals(field) && "error".equals(text);
+    return false;
   }
 
   /**

@@ -219,7 +219,7 @@ class CypherInRowWorkBoundsTest {
           + "none(x IN range(1, 5000) WHERE x < 0) AS f, single(x IN range(1, 5000) WHERE x = 7) AS g");
 
       assertThat(rows).hasSize(1);
-      final Result row = rows.getFirst();
+      final Result row = rows.get(0);
       assertThat(row.<Number>getProperty("a").longValue()).isEqualTo(5000L);
       assertThat(row.<Number>getProperty("b").longValue()).isEqualTo(12_502_500L);
       assertThat(row.<Boolean>getProperty("c")).isTrue();
@@ -249,7 +249,7 @@ class CypherInRowWorkBoundsTest {
       final List<Result> rows = drain("MATCH (a:PNode {v: 0}) RETURN size([(a)-[:PLINK*1..2]->(b) WHERE b.v >= 0 | b]) AS n");
 
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<Number>getProperty("n").longValue()).isEqualTo(100L + 100L * 100L);
+      assertThat(rows.get(0).<Number>getProperty("n").longValue()).isEqualTo(100L + 100L * 100L);
     }
   }
 
@@ -311,8 +311,8 @@ class CypherInRowWorkBoundsTest {
       final List<Result> rows = drain("MERGE (n:Item {v: 5}) RETURN n.v AS v");
 
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<Number>getProperty("v").intValue()).isEqualTo(5);
-      assertThat(drain("MATCH (n:Item) RETURN count(n) AS c").getFirst().<Number>getProperty("c").longValue()).isEqualTo(ELEMENTS);
+      assertThat(rows.get(0).<Number>getProperty("v").intValue()).isEqualTo(5);
+      assertThat(drain("MATCH (n:Item) RETURN count(n) AS c").get(0).<Number>getProperty("c").longValue()).isEqualTo(ELEMENTS);
     }
   }
 
@@ -335,8 +335,8 @@ class CypherInRowWorkBoundsTest {
           + "exists((h)-[:HAS]->(:Leaf {k: -1})) AS missing");
 
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<Boolean>getProperty("found")).isTrue();
-      assertThat(rows.getFirst().<Boolean>getProperty("missing")).isFalse();
+      assertThat(rows.get(0).<Boolean>getProperty("found")).isTrue();
+      assertThat(rows.get(0).<Boolean>getProperty("missing")).isFalse();
     }
   }
 
@@ -347,7 +347,7 @@ class CypherInRowWorkBoundsTest {
     final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
     final List<Result> rows = drain("RETURN size(coll.remove([x IN range(1, 600000) | x], 10, 400000)) AS n");
 
-    assertThat(rows.getFirst().<Number>getProperty("n").longValue()).isEqualTo(200_000L);
+    assertThat(rows.get(0).<Number>getProperty("n").longValue()).isEqualTo(200_000L);
     stopwatch.assertStayedUnder(5_000L, "removing a span of a list shifts the elements behind it once, not once per removed element");
   }
 
@@ -356,7 +356,7 @@ class CypherInRowWorkBoundsTest {
     final List<Result> rows = drain("RETURN coll.remove([x IN range(1, 10) | x], 2, 3) AS a, coll.remove([x IN range(1, 10) | x], 8, 5) AS b, "
         + "coll.remove([x IN range(1, 10) | x], 4, 0) AS c, coll.remove([x IN range(1, 10) | x], 4) AS d");
 
-    final Result row = rows.getFirst();
+    final Result row = rows.get(0);
     assertThat(row.<List<Object>>getProperty("a")).containsExactly(1L, 2L, 6L, 7L, 8L, 9L, 10L);
     assertThat(row.<List<Object>>getProperty("b")).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L);
     assertThat(row.<List<Object>>getProperty("c")).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);

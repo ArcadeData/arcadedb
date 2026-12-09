@@ -312,7 +312,7 @@ public class GraphAnalyticalViewBuilder {
   private String withoutColumnMessage(final List<String> withoutColumn) {
     final boolean anyEdgeType = edgeTypes == null || edgeTypes.length == 0;
     final String names = withoutColumn.stream().map(n -> "'" + n + "'").collect(Collectors.joining(", "));
-    final String declaration = "CREATE PROPERTY " + (anyEdgeType ? "<EdgeType>" : edgeTypes[0]) + "." + withoutColumn.getFirst()
+    final String declaration = "CREATE PROPERTY " + (anyEdgeType ? "<EdgeType>" : edgeTypes[0]) + "." + withoutColumn.get(0)
         + " DOUBLE";
 
     final StringBuilder message = new StringBuilder("Graph Analytical View");

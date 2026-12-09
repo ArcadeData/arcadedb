@@ -144,7 +144,7 @@ class ServerSecurityDatabaseUserSchemaChangesTest extends TestHelper {
   }
 
   private int firstBucketId(final String typeName) {
-    return database.getSchema().getType(typeName).getBuckets(false).getFirst().getFileId();
+    return database.getSchema().getType(typeName).getBuckets(false).get(0).getFileId();
   }
 
   /** Every access to the type {@code Granted}, nothing on any other type. */

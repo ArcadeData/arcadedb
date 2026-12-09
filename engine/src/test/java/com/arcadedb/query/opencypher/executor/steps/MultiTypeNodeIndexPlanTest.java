@@ -175,7 +175,7 @@ class MultiTypeNodeIndexPlanTest extends TestHelper {
 
     assertThat(plan).isNotNull();
     assertThat(plan.parts()).hasSize(1);
-    final MultiTypeNodeIndexPlan.Part part = plan.parts().getFirst();
+    final MultiTypeNodeIndexPlan.Part part = plan.parts().get(0);
     assertThat(part.isSeek()).isTrue();
     assertThat(part.wholeIndex()).as("the index also covers the buckets of A or of B, which the labels do not select").isFalse();
     final BitSet expected = new BitSet();
@@ -234,7 +234,7 @@ class MultiTypeNodeIndexPlanTest extends TestHelper {
     final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.ofInList(database.getSchema(), List.of(), false, "a", keysOf("x"));
     assertThat(plan).isNotNull();
     assertThat(plan.parts()).as("the bucket of the type is answered once").hasSize(1);
-    assertThat(plan.parts().getFirst().propertyNames()).containsExactly("a");
+    assertThat(plan.parts().get(0).propertyNames()).containsExactly("a");
   }
 
   @Test
@@ -268,7 +268,7 @@ class MultiTypeNodeIndexPlanTest extends TestHelper {
 
     assertThat(plan).isNotNull();
     assertThat(plan.parts()).hasSize(1);
-    final MultiTypeNodeIndexPlan.Part part = plan.parts().getFirst();
+    final MultiTypeNodeIndexPlan.Part part = plan.parts().get(0);
     assertThat(part.isSeek()).isTrue();
     assertThat(part.wholeIndex()).as("the index also covers the buckets of A or of B, which the labels do not select").isFalse();
     final BitSet expected = new BitSet();
@@ -313,11 +313,11 @@ class MultiTypeNodeIndexPlanTest extends TestHelper {
 
     final MultiTypeNodeIndexPlan single = MultiTypeNodeIndexPlan.of(database.getSchema(), List.of(), false, pinned("a", "x"));
     assertThat(single).isNotNull();
-    assertThat(single.parts().getFirst().propertyNames()).as("only the index on a alone is an equality on its whole key").containsExactly("a");
+    assertThat(single.parts().get(0).propertyNames()).as("only the index on a alone is an equality on its whole key").containsExactly("a");
 
     final MultiTypeNodeIndexPlan both = MultiTypeNodeIndexPlan.of(database.getSchema(), List.of(), false, pinned("a", "x", "b", "y"));
     assertThat(both).isNotNull();
-    assertThat(both.parts().getFirst().propertyNames()).as("the longest key narrows most").containsExactly("a", "b");
+    assertThat(both.parts().get(0).propertyNames()).as("the longest key narrows most").containsExactly("a", "b");
     assertThat(both.parts()).as("the bucket of the type is answered once").hasSize(1);
   }
 

@@ -1109,7 +1109,7 @@ public class CypherOptimizer {
       return null;
 
     // A list parameter is costed as a handful of ids; each is a record read with its two endpoints
-    final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+    final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().get(0)) ? 10 : ids.getValues().size();
     final double cost = rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);
     final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
     final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());

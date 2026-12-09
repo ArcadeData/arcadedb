@@ -92,7 +92,7 @@ class GremlinDefaultSourceDatabaseIT extends BaseGraphServerTest {
       final RequestOptions lang = RequestOptions.build().language("gremlin-lang").create();
 
       // 'g' IS USED, AND REMEMBERED, WHILE THE ONLY DATABASE IS 'alpha'
-      assertThat(root.connect().submit("g.V().hasLabel('Item').count()", lang).all().get().getFirst().getLong()).isEqualTo(3L);
+      assertThat(root.connect().submit("g.V().hasLabel('Item').count()", lang).all().get().get(0).getLong()).isEqualTo(3L);
 
       // THE DATABASE 'g' RESOLVES TO IS NOW 'graph'
       createDatabaseWithItems("graph", 1);
@@ -101,8 +101,8 @@ class GremlinDefaultSourceDatabaseIT extends BaseGraphServerTest {
       final Cluster user = createCluster(USER, PASSWORD);
       try {
         final Client client = user.connect();
-        assertThat(client.submit("g.V().hasLabel('Item').count()", lang).all().get().getFirst().getLong()).isEqualTo(1L);
-        assertThat(root.connect().submit("g.V().hasLabel('Item').count()", lang).all().get().getFirst().getLong()).isEqualTo(1L);
+        assertThat(client.submit("g.V().hasLabel('Item').count()", lang).all().get().get(0).getLong()).isEqualTo(1L);
+        assertThat(root.connect().submit("g.V().hasLabel('Item').count()", lang).all().get().get(0).getLong()).isEqualTo(1L);
       } finally {
         user.close();
       }

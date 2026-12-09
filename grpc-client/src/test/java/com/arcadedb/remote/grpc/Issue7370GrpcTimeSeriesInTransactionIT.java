@@ -497,7 +497,7 @@ class Issue7370GrpcTimeSeriesInTransactionIT extends BaseGrpcClientServerTest {
    * The DOCUMENT insert in the same transaction is the control: it proves the statements ran inside a live
    * transaction that really did roll back, so "the sample survived" cannot be explained by the transaction
    * never having existed. #7410 closed the divergence between this and {@code TimeSeriesEngine}'s javadoc, in
-   * favour of what this test measures; {@code Issue7410AppendTransactionScopeTest} pins the same contract
+   * favour of what this test measures; {@code TimeSeriesEngineTest} pins the same contract
    * embedded, at the engine and SQL entry points.
    */
   @Test
@@ -542,7 +542,7 @@ class Issue7370GrpcTimeSeriesInTransactionIT extends BaseGrpcClientServerTest {
    * cannot tell the two apart: a time-series append is already committed and already global whether or not the
    * read joined the transaction. The behavioural consequences of the binding - the echoed session id, the
    * refusal of a write naming an unresolvable session - are asserted over HTTP in
-   * {@code Issue7402TimeSeriesHttpSessionIT}; what this test keeps is the cross-protocol statement that the two
+   * {@code TimeSeriesHttpSessionIT.TimeSeriesRoutes}; what this test keeps is the cross-protocol statement that the two
    * premises of #7370 have now been separated, one closed and one still open.
    */
   @Test

@@ -40,7 +40,7 @@ class ColumnarExplicitLockTest extends TestHelper {
     final DocumentType type = database.getSchema().getType("Asset");
     final IndexInternal key = type.getIndexByProperties("brand").getIndexesOnBuckets()[0];
     final IndexInternal columnar = type.getColumnarIndex("brand").getIndexesOnBuckets()[0];
-    final String bucketName = type.getBuckets(false).getFirst().getName();
+    final String bucketName = type.getBuckets(false).get(0).getName();
 
     database.begin();
     try {

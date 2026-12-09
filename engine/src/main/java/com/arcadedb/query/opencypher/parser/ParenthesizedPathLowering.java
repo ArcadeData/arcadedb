@@ -182,9 +182,9 @@ final class ParenthesizedPathLowering {
     }
 
     if (outerNodes.size() == outerRels.size() + 1)
-      outerNodes.set(outerNodes.size() - 1, mergeJuxtaposedNodes(outerNodes.getLast(), innerNodes.getFirst()));
+      outerNodes.set(outerNodes.size() - 1, mergeJuxtaposedNodes(outerNodes.get(outerNodes.size() - 1), innerNodes.get(0)));
     else
-      outerNodes.add(innerNodes.getFirst());
+      outerNodes.add(innerNodes.get(0));
     for (int i = 0; i < inner.getRelationshipCount(); i++) {
       outerRels.add(inner.getRelationship(i));
       outerNodes.add(innerNodes.get(i + 1));

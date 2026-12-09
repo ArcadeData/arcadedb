@@ -163,7 +163,7 @@ class GrpcAdmissionInterceptorTest {
     final AtomicReference<String> observed = new AtomicReference<>();
     CompletableFuture.runAsync(() -> {
       final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
-          (c, h) -> new ServerCall.Listener<>() {
+          (c, h) -> new ServerCall.Listener<StreamQueryRequest>() {
             @Override
             public void onHalfClose() {
               final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
@@ -204,7 +204,7 @@ class GrpcAdmissionInterceptorTest {
     final AtomicInteger runningWhenRefused = new AtomicInteger(-1);
     CompletableFuture.runAsync(() -> {
       final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
-          (c, h) -> new ServerCall.Listener<>() {
+          (c, h) -> new ServerCall.Listener<StreamQueryRequest>() {
             @Override
             public void onHalfClose() {
               final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
@@ -241,7 +241,7 @@ class GrpcAdmissionInterceptorTest {
     final AtomicReference<Boolean> whileFree = new AtomicReference<>();
     CompletableFuture.runAsync(() -> {
       final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
-          (c, h) -> new ServerCall.Listener<>() {
+          (c, h) -> new ServerCall.Listener<StreamQueryRequest>() {
             @Override
             public void onHalfClose() {
               final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
@@ -274,7 +274,7 @@ class GrpcAdmissionInterceptorTest {
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     CompletableFuture.runAsync(() -> {
       final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
-          (c, h) -> new ServerCall.Listener<>() {
+          (c, h) -> new ServerCall.Listener<StreamQueryRequest>() {
             @Override
             public void onHalfClose() {
               final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
@@ -317,7 +317,7 @@ class GrpcAdmissionInterceptorTest {
     final AtomicReference<Throwable> refusal = new AtomicReference<>();
     CompletableFuture.runAsync(() -> {
       final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
-          (c, h) -> new ServerCall.Listener<>() {
+          (c, h) -> new ServerCall.Listener<StreamQueryRequest>() {
             @Override
             public void onHalfClose() {
               final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
@@ -368,7 +368,7 @@ class GrpcAdmissionInterceptorTest {
     final AtomicReference<String> otherValue = new AtomicReference<>();
     CompletableFuture.runAsync(() -> {
       final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
-          (c, h) -> Contexts.interceptCall(Context.current().withValue(other, "derived"), c, h, (c2, h2) -> new ServerCall.Listener<>() {
+          (c, h) -> Contexts.interceptCall(Context.current().withValue(other, "derived"), c, h, (c2, h2) -> new ServerCall.Listener<StreamQueryRequest>() {
             @Override
             public void onHalfClose() {
               found.set(GrpcAdmissionInterceptor.currentAdmission());
@@ -395,7 +395,7 @@ class GrpcAdmissionInterceptorTest {
     final StreamCall call = new StreamCall();
     CompletableFuture.runAsync(() -> {
       final ServerCall.Listener<ExecuteQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(new RecordingCall(),
-          new Metadata(), (c, h) -> new ServerCall.Listener<>() {
+          new Metadata(), (c, h) -> new ServerCall.Listener<ExecuteQueryRequest>() {
             @Override
             public void onHalfClose() {
               unary.set(GrpcAdmissionInterceptor.currentAdmission());
@@ -406,7 +406,7 @@ class GrpcAdmissionInterceptorTest {
       listener.onHalfClose();
 
       final ServerCall.Listener<StreamQueryRequest> stream = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
-          (c, h) -> new ServerCall.Listener<>() {
+          (c, h) -> new ServerCall.Listener<StreamQueryRequest>() {
             @Override
             public void onHalfClose() {
               c.close(Status.OK, new Metadata());

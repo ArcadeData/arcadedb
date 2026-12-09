@@ -21,17 +21,38 @@ package com.arcadedb.engine.timeseries.promql;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.promql.PromQLResult.InstantVector;
+import com.arcadedb.engine.timeseries.promql.PromQLResult.MatrixResult;
+import com.arcadedb.engine.timeseries.promql.PromQLResult.MatrixSeries;
+import com.arcadedb.engine.timeseries.promql.PromQLResult.RangeSeries;
+import com.arcadedb.engine.timeseries.promql.PromQLResult.RangeVector;
+import com.arcadedb.engine.timeseries.promql.PromQLResult.ScalarResult;
+import com.arcadedb.engine.timeseries.promql.PromQLResult.VectorSample;
+import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.BinaryExpr;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.TimeSeriesTypeBuilder;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.StallAwareStopwatch;
-
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TimeZone;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.offset;
 import static org.assertj.core.api.Assertions.within;
 
 /**
@@ -487,10 +508,10 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final List<VectorSample> samples = vectorOf("m8926_errors / m8926_total");
       assertThat(samples).hasSize(1);
-      assertThat(samples.getFirst().value()).isEqualTo(0.25);
-      assertThat(samples.getFirst().labels()).doesNotContainKey("__name__").containsEntry("host", "api");
+      assertThat(samples.get(0).value()).isEqualTo(0.25);
+      assertThat(samples.get(0).labels()).doesNotContainKey("__name__").containsEntry("host", "api");
 
-      assertThat(vectorOf("m8926_errors + m8926_total").getFirst().value()).isEqualTo(15.0);
+      assertThat(vectorOf("m8926_errors + m8926_total").get(0).value()).isEqualTo(15.0);
       // a range function drops the name, so the two sides match on their labels. Not rate(): each series holds ONE sample, and
       // rate() answers no sample for it, as Prometheus does (issue #11980)
       assertThat(vectorOf("sum_over_time(m8926_errors[5m]) / sum_over_time(m8926_total[5m])")).hasSize(1);
@@ -516,10 +537,10 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       createSeries("m8926_w2", new String[] { "api" }, new double[] { 12.0 });
 
       final List<VectorSample> one = vectorOf("sum without (instance) (m8926_w1)");
-      assertThat(one.getFirst().labels()).doesNotContainKey("__name__");
+      assertThat(one.get(0).labels()).doesNotContainKey("__name__");
       final List<VectorSample> ratio = vectorOf("sum without (instance) (m8926_w1) / sum without (instance) (m8926_w2)");
       assertThat(ratio).hasSize(1);
-      assertThat(ratio.getFirst().value()).isEqualTo(0.25);
+      assertThat(ratio.get(0).value()).isEqualTo(0.25);
     }
 
     // #8926
@@ -531,7 +552,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       // api is matched (left wins), web is the unmatched right-hand sample
       final List<VectorSample> samples = vectorOf("m8926_o1 or m8926_o2");
       assertThat(samples).hasSize(2);
-      assertThat(samples.getFirst().value()).isEqualTo(3.0);
+      assertThat(samples.get(0).value()).isEqualTo(3.0);
       assertThat(samples.get(1).labels()).containsEntry("host", "web");
     }
 
@@ -564,7 +585,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       final List<VectorSample> byHost = vectorOf("topk by (host) (1, m8927_g)");
       assertThat(byHost).hasSize(2);
       assertThat(vectorOf("bottomk without (host) (1, m8927_g)")).hasSize(1);
-      assertThat(vectorOf("bottomk without (host) (1, m8927_g)").getFirst().value()).isEqualTo(1.0);
+      assertThat(vectorOf("bottomk without (host) (1, m8927_g)").get(0).value()).isEqualTo(1.0);
       assertThatThrownBy(() -> vectorOf("topk(0/0, m8927_g{host=\"nobody\"})")).isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -575,11 +596,11 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final List<VectorSample> top = vectorOf("topk(1, m8927_k)");
       assertThat(top).hasSize(1);
-      assertThat(top.getFirst().labels()).containsEntry("host", "a");
+      assertThat(top.get(0).labels()).containsEntry("host", "a");
 
       final List<VectorSample> bottom = vectorOf("bottomk(1, m8927_k)");
       assertThat(bottom).hasSize(1);
-      assertThat(bottom.getFirst().labels()).containsEntry("host", "c");
+      assertThat(bottom.get(0).labels()).containsEntry("host", "c");
 
       // the absent sample only fills a slot when there is nothing else, as Prometheus does
       final List<VectorSample> top3 = vectorOf("topk(3, m8927_k)");
@@ -626,7 +647,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
     @Test
     void roundKeepsAnAbsentSampleAbsent() throws Exception {
       createSeries("m8928_r", new String[] { "a" }, new double[] { Double.NaN });
-      assertThat(vectorOf("round(m8928_r)").getFirst().value()).isNaN();
+      assertThat(vectorOf("round(m8928_r)").get(0).value()).isNaN();
     }
 
     // ---- #8929
@@ -775,8 +796,8 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       // only h1 exists on both sides: h2 of n9644 has no partner in m9644, so it is not in the result at all
       final InstantVector iv = evaluate("n9644 < bool m9644");
       assertThat(iv.samples()).hasSize(1);
-      assertThat(iv.samples().getFirst().labels()).containsEntry("host", "h1").doesNotContainKey("__name__");
-      assertThat(iv.samples().getFirst().value()).isEqualTo(1.0);
+      assertThat(iv.samples().get(0).labels()).containsEntry("host", "h1").doesNotContainKey("__name__");
+      assertThat(iv.samples().get(0).value()).isEqualTo(1.0);
     }
 
     // #9644
@@ -836,9 +857,9 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       assertThat(result).isInstanceOf(MatrixResult.class);
       final List<MatrixSeries> series = ((MatrixResult) result).series();
       assertThat(series).hasSize(1);
-      assertThat(series.getFirst().labels()).doesNotContainKey("__name__").containsEntry("host", "h1");
+      assertThat(series.get(0).labels()).doesNotContainKey("__name__").containsEntry("host", "h1");
       // steps at 1000 (1.5 -> 0), 3000 (3.5 -> 1), 5000 (5.5 -> 1): the false step is reported, not filtered
-      final List<double[]> values = series.getFirst().values();
+      final List<double[]> values = series.get(0).values();
       assertThat(values).hasSize(3);
       assertThat(values.get(0)[1]).isEqualTo(0.0);
       assertThat(values.get(1)[1]).isEqualTo(1.0);
@@ -852,7 +873,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
     private VectorSample only(final String promql) {
       final InstantVector iv = evaluate(promql);
       assertThat(iv.samples()).as(promql).hasSize(1);
-      return iv.samples().getFirst();
+      return iv.samples().get(0);
     }
 
     private double scalar(final String promql) {
@@ -949,7 +970,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
     void aComparisonWithAVectorOperandStillFiltersWithoutBool() {
       final InstantVector left = (InstantVector) instant("m9723 > 1");
       assertThat(left.samples()).hasSize(1);
-      final VectorSample s = left.samples().getFirst();
+      final VectorSample s = left.samples().get(0);
       assertThat(s.value()).isEqualTo(5.5);
       assertThat(s.labels()).containsEntry("__name__", "m9723");
 
@@ -1057,8 +1078,8 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       for (final String promql : new String[] { "m9743 and m9743", "m9743 or m9743" }) {
         final List<VectorSample> samples = ((InstantVector) instant(promql)).samples();
         assertThat(samples).as(promql).hasSize(1);
-        assertThat(samples.getFirst().value()).as(promql).isEqualTo(5.5);
-        assertThat(samples.getFirst().labels()).as(promql).containsEntry("__name__", "m9743").containsEntry("host", "h1");
+        assertThat(samples.get(0).value()).as(promql).isEqualTo(5.5);
+        assertThat(samples.get(0).labels()).as(promql).containsEntry("__name__", "m9743").containsEntry("host", "h1");
       }
       assertThat(((InstantVector) instant("m9743 unless m9743")).samples()).isEmpty();
     }
@@ -1198,16 +1219,16 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final List<VectorSample> plusOne = ((InstantVector) instant("m9788 + 1")).samples();
       assertThat(plusOne).hasSize(1);
-      assertThat(plusOne.getFirst().value()).isEqualTo(6.5);
+      assertThat(plusOne.get(0).value()).isEqualTo(6.5);
 
       final List<VectorSample> negated = ((InstantVector) instant("-m9788")).samples();
       assertThat(negated).hasSize(1);
-      assertThat(negated.getFirst().value()).isEqualTo(-5.5);
+      assertThat(negated.get(0).value()).isEqualTo(-5.5);
 
       // a range vector consumed by a range function is an instant vector, a legal operand
       final List<VectorSample> summed = ((InstantVector) instant("sum_over_time(m9788[5m]) * 2")).samples();
       assertThat(summed).hasSize(1);
-      assertThat(summed.getFirst().value()).isEqualTo(11.0);
+      assertThat(summed.get(0).value()).isEqualTo(11.0);
     }
 
     private void assertRefused(final String promql, final String message) {
@@ -1361,9 +1382,9 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
     // #9883
     @Test
     void validArgumentsStillWork() {
-      assertThat(((InstantVector) instant("sum(m9883)")).samples().getFirst().value()).isCloseTo(2.8, offset(1e-9));
+      assertThat(((InstantVector) instant("sum(m9883)")).samples().get(0).value()).isCloseTo(2.8, offset(1e-9));
       assertThat(((InstantVector) instant("sum(sum_over_time(m9883[5m]))")).samples()).hasSize(1);
-      assertThat(((InstantVector) instant("topk(1, m9883)")).samples().getFirst().value()).isEqualTo(5.4);
+      assertThat(((InstantVector) instant("topk(1, m9883)")).samples().get(0).value()).isEqualTo(5.4);
       assertThat(((InstantVector) instant("sum(missing_9883)")).samples()).isEmpty();
 
       final List<VectorSample> abs = ((InstantVector) instant("abs(m9883)")).samples();
@@ -1557,12 +1578,12 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
     void validRangeQueriesStillWork() {
       final MatrixResult vector = range("m9922");
       assertThat(vector.series()).hasSize(1);
-      assertThat(vector.series().getFirst().values()).isNotEmpty();
+      assertThat(vector.series().get(0).values()).isNotEmpty();
 
       final MatrixResult scalar = range("1 + 1");
       assertThat(scalar.series()).hasSize(1);
-      assertThat(scalar.series().getFirst().values()).hasSize(3);
-      assertThat(scalar.series().getFirst().values().getFirst()[1]).isEqualTo(2.0);
+      assertThat(scalar.series().get(0).values()).hasSize(3);
+      assertThat(scalar.series().get(0).values().get(0)[1]).isEqualTo(2.0);
 
       assertThat(range("sum_over_time(m9922[5m])").series()).hasSize(1);
       // an instant vector with no series is still an instant vector: an empty matrix, not a refusal
@@ -1661,7 +1682,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final InstantVector iv = (InstantVector) result;
       assertThat(iv.samples()).as("the query must produce exactly one sample: %s", promql).hasSize(1);
-      final VectorSample sample = iv.samples().getFirst();
+      final VectorSample sample = iv.samples().get(0);
       return sample.value();
     }
   }
@@ -1702,7 +1723,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       final InstantVector iv = evaluateInstant("sum(promql6938_or_a) or sum(promql6938_or_b)");
 
       assertThat(iv.samples()).hasSize(1);
-      final VectorSample sample = iv.samples().getFirst();
+      final VectorSample sample = iv.samples().get(0);
       assertThat(sample.value()).isNotNaN();
       assertThat(sample.value()).isEqualTo(30.0); // 10 + 20 from the left side, never the right side's 400
       assertThat(sample.labels()).isEmpty();
@@ -1848,7 +1869,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       final List<MatrixSeries> series = ((MatrixResult) result).series();
       assertThat(series).hasSize(1);
 
-      final List<double[]> points = series.getFirst().values();
+      final List<double[]> points = series.get(0).values();
       assertThat(points).hasSize(5);
       for (int i = 0; i < points.size(); i++)
         assertThat(points.get(i)[0]).as("point %d must sit on the step grid", i).isEqualTo(1000.0 + i * 1000.0);
@@ -1869,7 +1890,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final List<MatrixSeries> series = ((MatrixResult) result).series();
       assertThat(series).hasSize(1);
-      final List<double[]> points = series.getFirst().values();
+      final List<double[]> points = series.get(0).values();
       assertThat(points).hasSize(3);
       assertThat(points.get(0)[0]).isEqualTo(2000.0);
       assertThat(points.get(1)[0]).isEqualTo(4000.0);
@@ -2138,7 +2159,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final RangeVector range = (RangeVector) new PromQLEvaluator((DatabaseInternal) database).evaluateInstant(
           new PromQLParser("m1[5m]").parse(), T + LOOKBACK - 1);
-      final RangeSeries series = range.series().getFirst();
+      final RangeSeries series = range.series().get(0);
       // The window itself still starts at t-5m: only which samples fall in it changed
       assertThat(series.rangeStartMs()).isEqualTo(T - 1);
       assertThat(series.rangeEndMs()).isEqualTo(T + LOOKBACK - 1);
@@ -2154,7 +2175,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       });
       final List<VectorSample> samples = instant("count_over_time(m1[5m])", T + LOOKBACK);
       assertThat(samples).hasSize(1);
-      assertThat(samples.getFirst().value()).isEqualTo(5.0);
+      assertThat(samples.get(0).value()).isEqualTo(5.0);
     }
 
     // #9801
@@ -2237,7 +2258,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       assertThat(result).isInstanceOf(InstantVector.class);
       final InstantVector iv = (InstantVector) result;
       assertThat(iv.samples()).hasSize(1);
-      final VectorSample sample = iv.samples().getFirst();
+      final VectorSample sample = iv.samples().get(0);
       // the element of an instant vector is stamped with the evaluation time, as Prometheus does (issue #11990); the value is what
       // tells the true latest sample from the last one scanned
       assertThat(sample.timestampMs()).as("the evaluation time").isEqualTo(5_000L);
@@ -2271,7 +2292,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
       assertThat(result).isInstanceOf(InstantVector.class);
       final InstantVector iv = (InstantVector) result;
       assertThat(iv.samples()).hasSize(1);
-      assertThat(iv.samples().getFirst().value())
+      assertThat(iv.samples().get(0).value())
           .as("the 1-second, chronologically-correct gap, not the 2-second scan-order gap")
           .isEqualTo(100.0);
     }
@@ -2377,7 +2398,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final InstantVector empty = evaluate("e9363{host=\"\"}");
       assertThat(empty.samples()).hasSize(1);
-      assertThat(empty.samples().getFirst().value()).isEqualTo(1.0);
+      assertThat(empty.samples().get(0).value()).isEqualTo(1.0);
 
       // an absent label is "" for the regex matchers too
       assertThat(evaluate("e9363{host=~\".*\"}").samples()).hasSize(2);
@@ -2387,7 +2408,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
 
       final InstantVector present = evaluate("e9363{host!=\"\"}");
       assertThat(present.samples()).hasSize(1);
-      assertThat(present.samples().getFirst().value()).isEqualTo(2.0);
+      assertThat(present.samples().get(0).value()).isEqualTo(2.0);
     }
 
     private DatabaseInternal getDatabaseInternal() {
@@ -2397,7 +2418,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
     private VectorSample only(final String promql) {
       final InstantVector iv = evaluate(promql);
       assertThat(iv.samples()).hasSize(1);
-      return iv.samples().getFirst();
+      return iv.samples().get(0);
     }
 
     private InstantVector evaluate(final String promql) {

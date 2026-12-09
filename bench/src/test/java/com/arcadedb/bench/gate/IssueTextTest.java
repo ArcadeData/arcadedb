@@ -174,8 +174,8 @@ class IssueTextTest {
 
     final List<String> rows = tableRows(body);
     assertThat(rows).hasSize(40);
-    assertThat(rows.getFirst()).contains("| case-00 |");
-    assertThat(rows.getLast()).contains("| case-39 |");
+    assertThat(rows.get(0)).contains("| case-00 |");
+    assertThat(rows.get(rows.size() - 1)).contains("| case-39 |");
     assertThat(body).contains("and 5 more lines: see the dashboard: [fulltext](https://perf.arcadedb.com/workload.html?w=fulltext), "
         + "[vector](https://perf.arcadedb.com/workload.html?w=vector)");
     assertThat(Marker.parse(body).lineIds()).hasSize(45);
@@ -200,9 +200,9 @@ class IssueTextTest {
     final List<String> rows = IssueText.runRows(marker, B);
 
     assertThat(rows).hasSize(41);
-    assertThat(rows.getFirst()).contains("case-00");
+    assertThat(rows.get(0)).contains("case-00");
     assertThat(rows.get(39)).contains("case-39");
-    assertThat(rows.getLast()).startsWith("\nand 5 more lines: see the dashboard: [vector](https://perf.arcadedb.com/workload.html?w=vector)");
+    assertThat(rows.get(rows.size() - 1)).startsWith("\nand 5 more lines: see the dashboard: [vector](https://perf.arcadedb.com/workload.html?w=vector)");
   }
 
   @Test

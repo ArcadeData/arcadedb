@@ -127,6 +127,6 @@ class CypherReturnProjectionElementContractTest extends TestHelper {
         rows.add(rs.next());
     }
     assertThat(rows).as(cypher).hasSize(1);
-    return rows.getFirst();
+    return rows.get(0);
   }
 }

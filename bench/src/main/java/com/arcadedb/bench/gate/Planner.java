@@ -121,7 +121,7 @@ public final class Planner {
         // every run since the last one followed moves the streak; the comment shows the newest
         for (final Point run : runs)
           PlanEntries.follow(entry, run, LineKey.STATUS.equals(key.metric()));
-        addRun(runsByIssue, number, runs.getLast());
+        addRun(runsByIssue, number, runs.get(runs.size() - 1));
       }
     }
 
@@ -150,11 +150,11 @@ public final class Planner {
         final Marker marker = markers.get(existing);
         for (final Verdict v : worse)
           marker.putLine(v.key().id(), PlanEntries.reported(v, true));
-        addRun(runsByIssue, existing, worse.getFirst().newest());
+        addRun(runsByIssue, existing, worse.get(0).newest());
         continue;
       }
-      final Point newest = worse.getFirst().newest();
-      final String scale = NIGHTLY.equals(newest.trigger()) ? eventScale(worse.getFirst().key()) : null;
+      final Point newest = worse.get(0).newest();
+      final String scale = NIGHTLY.equals(newest.trigger()) ? eventScale(worse.get(0).key()) : null;
       final Marker marker = Marker.create(newest.trigger(), newest.ref(), scale, PlanEntries.eventBaseRef(worse));
       for (final Verdict v : worse)
         marker.putLine(v.key().id(), PlanEntries.reported(v, false));

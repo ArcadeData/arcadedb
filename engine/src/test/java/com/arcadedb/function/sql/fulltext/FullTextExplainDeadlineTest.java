@@ -114,7 +114,7 @@ class FullTextExplainDeadlineTest extends TestHelper {
   }
 
   private static Expression[] argumentsOf(final SelectStatement statement) {
-    final BaseExpression call = (BaseExpression) statement.getProjection().getItems().getFirst().getExpression().mathExpression;
+    final BaseExpression call = (BaseExpression) statement.getProjection().getItems().get(0).getExpression().mathExpression;
     return call.identifier.levelZero.functionCall.getParams().toArray(new Expression[0]);
   }
 

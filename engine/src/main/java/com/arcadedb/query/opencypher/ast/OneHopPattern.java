@@ -122,15 +122,15 @@ public final class OneHopPattern {
     if (body == null || body instanceof UnionStatement)
       return UNSUPPORTED;
     final List<ClauseEntry> clauses = body.getClausesInOrder();
-    if (clauses == null || clauses.size() != 1 || clauses.getFirst().getType() != ClauseEntry.ClauseType.MATCH)
+    if (clauses == null || clauses.size() != 1 || clauses.get(0).getType() != ClauseEntry.ClauseType.MATCH)
       return UNSUPPORTED;
     if (body.getWhereClause() != null || body.getReturnClause() != null || body.getOrderByClause() != null
         || body.getSkip() != null || body.getLimit() != null)
       return UNSUPPORTED;
-    final MatchClause match = clauses.getFirst().getTypedClause();
+    final MatchClause match = clauses.get(0).getTypedClause();
     if (match.isOptional() || match.hasWhereClause() || match.getPathPatterns().size() != 1)
       return UNSUPPORTED;
-    return of(match.getPathPatterns().getFirst());
+    return of(match.getPathPatterns().get(0));
   }
 
   /** A qualifying pattern, or {@link #UNSUPPORTED}. */
@@ -264,7 +264,7 @@ public final class OneHopPattern {
     if (edgeTypes.length != 1 || side.farLabels.size() != 1 || !(vertex.getDatabase() instanceof DatabaseInternal database)
         || IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), edgeTypes))
       return;
-    final DocumentType type = database.getSchema().getTypeOrNull(side.farLabels.getFirst());
+    final DocumentType type = database.getSchema().getTypeOrNull(side.farLabels.get(0));
     // An edge type named as a label is not counted: it keeps no record when its edges are lightweight
     if (type == null || type.getType() == Edge.RECORD_TYPE)
       return;

@@ -120,8 +120,8 @@ class Issue12073MongoTypedKeysTest {
     assertThat(ks("Oids", new Document("_id", new Document("$lt", "z")))).containsExactlyInAnyOrder("string", "hex");
     assertThat(ks("Oids", new Document("_id", new Document("$gt", new ObjectId("000000000000000000000000"))))).containsExactly(
         "objectid");
-    assertThat(find("Oids", new Document("_id", HEX)).getFirst().get("_id")).isEqualTo(HEX);
-    assertThat(find("Oids", new Document("_id", OID)).getFirst().get("_id")).isEqualTo(OID);
+    assertThat(find("Oids", new Document("_id", HEX)).get(0).get("_id")).isEqualTo(HEX);
+    assertThat(find("Oids", new Document("_id", OID)).get(0).get("_id")).isEqualTo(OID);
 
     final Document updated = command("update", "Oids",
         new Document("updates", List.of(new Document("q", new Document("_id", HEX)).append("u", new Document("$set", new Document("k", "changed"))))));
@@ -184,7 +184,7 @@ class Issue12073MongoTypedKeysTest {
 
     final List<String> indexed = new ArrayList<>();
     for (final TypeIndex index : database.getSchema().getType("Legacy").getAllIndexes(false))
-      indexed.add(index.getPropertyNames().getFirst());
+      indexed.add(index.getPropertyNames().get(0));
     assertThat(indexed).containsExactly(MongoKeys.ID_KEY);
     assertThat(ks("Legacy", new Document("_id", 1))).containsExactly("int");
     assertThat(ks("Legacy", new Document("_id", "1"))).containsExactly("string");
@@ -196,7 +196,7 @@ class Issue12073MongoTypedKeysTest {
   @Test
   void theDerivedKeysAreNotFieldsOfTheDocument() {
     insert("Hidden", new Document("_id", 1).append("a", 2));
-    assertThat(find("Hidden", new Document()).getFirst().keySet()).containsExactly("_id", "a");
+    assertThat(find("Hidden", new Document()).get(0).keySet()).containsExactly("_id", "a");
     assertThatThrownBy(() -> insert("Hidden", new Document("_id", 2).append(MongoKeys.ID_KEY, "x"))).isInstanceOf(MongoServerError.class);
   }
 
@@ -216,13 +216,13 @@ class Issue12073MongoTypedKeysTest {
     insert("Embedded", new Document("_id", 1).append("e", new Document("_id", HEX)), new Document("_id", 2).append("e", new Document("_id", OID)),
         new Document("_id", 3).append("l", List.of(new Document("_id", HEX))));
 
-    assertThat(((Document) find("Embedded", new Document("_id", 1)).getFirst().get("e")).get("_id")).isEqualTo(HEX);
-    assertThat(((Document) find("Embedded", new Document("_id", 2)).getFirst().get("e")).get("_id")).isEqualTo(OID);
-    assertThat(((Document) ((List<?>) find("Embedded", new Document("_id", 3)).getFirst().get("l")).getFirst()).get("_id")).isEqualTo(HEX);
+    assertThat(((Document) find("Embedded", new Document("_id", 1)).get(0).get("e")).get("_id")).isEqualTo(HEX);
+    assertThat(((Document) find("Embedded", new Document("_id", 2)).get(0).get("e")).get("_id")).isEqualTo(OID);
+    assertThat(((Document) ((List<?>) find("Embedded", new Document("_id", 3)).get(0).get("l")).get(0)).get("_id")).isEqualTo(HEX);
 
     // and the prefix of the derived keys is reserved for the fields of the document itself: inside an embedded document it is a name
     insert("Embedded", new Document("_id", 4).append("e", new Document(MongoKeys.PREFIX + "x", 1)));
-    assertThat(find("Embedded", new Document("_id", 4)).getFirst().get("e")).isEqualTo(new Document(MongoKeys.PREFIX + "x", 1));
+    assertThat(find("Embedded", new Document("_id", 4)).get(0).get("e")).isEqualTo(new Document(MongoKeys.PREFIX + "x", 1));
   }
 
   @Test
@@ -232,7 +232,7 @@ class Issue12073MongoTypedKeysTest {
     for (int i = 0; i < values.size(); i++)
       insert("Decimals", new Document("_id", i).append("d", values.get(i)));
     for (int i = 0; i < values.size(); i++)
-      assertThat(find("Decimals", new Document("_id", i)).getFirst().get("d")).isEqualTo(values.get(i));
+      assertThat(find("Decimals", new Document("_id", i)).get(0).get("d")).isEqualTo(values.get(i));
   }
 
   @Test
@@ -242,9 +242,9 @@ class Issue12073MongoTypedKeysTest {
     for (int id = 1; id <= 3; id++)
       command("update", "Incs", new Document("updates",
           List.of(new Document("q", new Document("_id", id)).append("u", new Document("$inc", new Document("d", 1))))));
-    assertThat(find("Incs", new Document("_id", 1)).getFirst().get("d")).isEqualTo(new Decimal128(BigDecimal.ONE));
-    assertThat(find("Incs", new Document("_id", 2)).getFirst().get("d")).isEqualTo(Decimal128.NaN);
-    assertThat(find("Incs", new Document("_id", 3)).getFirst().get("d")).isEqualTo(Decimal128.POSITIVE_INFINITY);
+    assertThat(find("Incs", new Document("_id", 1)).get(0).get("d")).isEqualTo(new Decimal128(BigDecimal.ONE));
+    assertThat(find("Incs", new Document("_id", 2)).get(0).get("d")).isEqualTo(Decimal128.NaN);
+    assertThat(find("Incs", new Document("_id", 3)).get(0).get("d")).isEqualTo(Decimal128.POSITIVE_INFINITY);
   }
 
   @Test
@@ -315,7 +315,7 @@ class Issue12073MongoTypedKeysTest {
     assertThatThrownBy(() -> MongoDBCollectionWrapper.createKeyIndex(database, "Kept", "p")).isInstanceOf(IllegalArgumentException.class);
     final List<String> left = new ArrayList<>();
     for (final TypeIndex index : database.getSchema().getType("Kept").getAllIndexes(false))
-      left.add(index.getPropertyNames().getFirst());
+      left.add(index.getPropertyNames().get(0));
     assertThat(left).containsExactly("p");
   }
 
@@ -690,7 +690,7 @@ class Issue12073MongoTypedKeysTest {
     final List<String> properties = new ArrayList<>();
     for (final TypeIndex index : database.getSchema().getType(collection).getAllIndexes(false))
       if (index.isUnique())
-        properties.add(index.getPropertyNames().getFirst());
+        properties.add(index.getPropertyNames().get(0));
     return properties;
   }
 

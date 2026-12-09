@@ -317,7 +317,7 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
   void aNewPageMissedWhileItsFirstCommitIsBetweenItsCachePutAndItsEnqueueIsNotReportedMissing() throws Exception {
     database.transaction(() -> database.getSchema().createDocumentType("StaleImageNewPage"));
     final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("StaleImageNewPage").getBuckets(false).getFirst();
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("StaleImageNewPage").getBuckets(false).get(0);
     final PageId pageId = new PageId(database, bucket.getFileId(), 0);
     final int pageSize = bucket.getPageSize();
     assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();

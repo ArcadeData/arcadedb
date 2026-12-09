@@ -113,19 +113,16 @@ public abstract sealed class LabelPredicate {
   }
 
   private static void collectDynamic(final LabelPredicate predicate, final List<Expression> out) {
-    switch (predicate) {
-    case Dynamic dynamic -> out.add(dynamic.expression);
-    case Not not -> collectDynamic(not.operand, out);
-    case And and -> {
+    if (predicate instanceof Dynamic dynamic)
+      out.add(dynamic.expression);
+    else if (predicate instanceof Not not)
+      collectDynamic(not.operand, out);
+    else if (predicate instanceof And and) {
       for (final LabelPredicate operand : and.operands)
         collectDynamic(operand, out);
-    }
-    case Or or -> {
+    } else if (predicate instanceof Or or) {
       for (final LabelPredicate operand : or.operands)
         collectDynamic(operand, out);
-    }
-    default -> {
-    }
     }
   }
 

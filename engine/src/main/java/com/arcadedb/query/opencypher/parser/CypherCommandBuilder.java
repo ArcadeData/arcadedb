@@ -153,33 +153,27 @@ final class CypherCommandBuilder {
     final CypherShowSchemaStatement.ConstraintFilter filter;
     Cypher25Parser.ShowConstraintEntityContext entity = null;
     final Cypher25Parser.ShowConstraintsEndContext end;
-    switch (ctx) {
-    case Cypher25Parser.ShowConstraintUniqueContext unique -> {
+    if (ctx instanceof Cypher25Parser.ShowConstraintUniqueContext unique) {
       filter = CypherShowSchemaStatement.ConstraintFilter.UNIQUENESS;
       entity = unique.showConstraintEntity();
       end = unique.showConstraintsEnd();
-    }
-    case Cypher25Parser.ShowConstraintExistContext exist -> {
+    } else if (ctx instanceof Cypher25Parser.ShowConstraintExistContext exist) {
       filter = CypherShowSchemaStatement.ConstraintFilter.EXISTENCE;
       entity = exist.showConstraintEntity();
       end = exist.showConstraintsEnd();
-    }
-    case Cypher25Parser.ShowConstraintKeyContext key -> {
+    } else if (ctx instanceof Cypher25Parser.ShowConstraintKeyContext key) {
       filter = CypherShowSchemaStatement.ConstraintFilter.KEY;
       entity = key.showConstraintEntity();
       end = key.showConstraintsEnd();
-    }
-    case Cypher25Parser.ShowConstraintPropTypeContext propType -> {
+    } else if (ctx instanceof Cypher25Parser.ShowConstraintPropTypeContext propType) {
       filter = CypherShowSchemaStatement.ConstraintFilter.PROPERTY_TYPE;
       entity = propType.showConstraintEntity();
       end = propType.showConstraintsEnd();
-    }
-    case Cypher25Parser.ShowConstraintAllContext all -> {
+    } else if (ctx instanceof Cypher25Parser.ShowConstraintAllContext all) {
       filter = CypherShowSchemaStatement.ConstraintFilter.ALL;
       end = all.showConstraintsEnd();
-    }
-    default -> throw new CommandParsingException("Unsupported SHOW CONSTRAINTS form: " + ctx.getText());
-    }
+    } else
+      throw new CommandParsingException("Unsupported SHOW CONSTRAINTS form: " + ctx.getText());
     if (end.composableCommandClauses() != null)
       throw new CommandParsingException("SHOW CONSTRAINTS cannot be followed by another command");
 

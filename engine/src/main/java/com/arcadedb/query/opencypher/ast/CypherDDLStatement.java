@@ -104,7 +104,7 @@ public class CypherDDLStatement implements CypherStatement {
       final String nameParameter, final List<String> labelNames, final List<String> propertyNames, final boolean ifNotExists,
       final boolean ifExists, final boolean forRelationship, final CypherTypeName typedName, final IndexKind indexKind,
       final Expression options) {
-    final String labelName = labelNames == null ? null : labelNames.getFirst();
+    final String labelName = labelNames == null ? null : labelNames.get(0);
     this.nameParameter = nameParameter;
     this.labelNames = labelNames;
     this.kind = kind;
@@ -161,14 +161,13 @@ public class CypherDDLStatement implements CypherStatement {
    * floating point one a Double whatever Java type the driver or the embedded caller passed, and null is NO_VALUE.
    */
   private static String valueTypeName(final Object value) {
-    return switch (value) {
-      case null -> "NO_VALUE";
-      case Integer ignored -> "Long";
-      case Short ignored -> "Long";
-      case Byte ignored -> "Long";
-      case Float ignored -> "Double";
-      default -> value.getClass().getSimpleName();
-    };
+    if (value == null)
+      return "NO_VALUE";
+    if (value instanceof Integer || value instanceof Short || value instanceof Byte)
+      return "Long";
+    if (value instanceof Float)
+      return "Double";
+    return value.getClass().getSimpleName();
   }
 
   public Kind getKind() {

@@ -321,7 +321,7 @@ class ColumnarIngestOverheadBenchmark extends TestHelper {
 
   /** Commits the open transaction and returns the bytes the calling thread allocated inside the commit. */
   private long commit() {
-    final long threadId = Thread.currentThread().threadId();
+    final long threadId = Thread.currentThread().getId();
     final long before = threads.getThreadAllocatedBytes(threadId);
     database.commit();
     return threads.getThreadAllocatedBytes(threadId) - before;

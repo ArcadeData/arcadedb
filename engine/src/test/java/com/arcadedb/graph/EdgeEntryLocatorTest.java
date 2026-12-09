@@ -177,7 +177,7 @@ class EdgeEntryLocatorTest extends TestHelper {
     database.begin();
     try {
       // The first removal walks to the oldest chunk and records the chunks it passed
-      oldestFirst.getFirst().asEdge().delete();
+      oldestFirst.get(0).asEdge().delete();
       final EdgeEntryLocator locator = ((DatabaseInternal) database).getTransaction().getEdgeEntryLocator(false);
       assertThat(locator).isNotNull();
       final RID located = oldestFirst.get(1);
@@ -190,7 +190,7 @@ class EdgeEntryLocatorTest extends TestHelper {
       list.removeEdgeRID(located);
       assertThat(list.removeEdge(edge)).isZero();
       // An entry it never recorded is walked to as well
-      final Edge newest = oldestFirst.getLast().asEdge();
+      final Edge newest = oldestFirst.get(oldestFirst.size() - 1).asEdge();
       assertThat(list.removeEdge(newest)).isEqualTo(1);
       assertThat(list.removeEdge(newest)).isZero();
     } finally {

@@ -51,7 +51,7 @@ class CypherCreateSingleNodePathIssue14182Test extends TestHelper {
         assertThat(row.<Number>getProperty("len").longValue()).isEqualTo(0L);
         final List<?> nodes = row.getProperty("ns");
         assertThat(nodes).hasSize(1);
-        assertThat(((Vertex) nodes.getFirst()).getIdentity()).isEqualTo(a.getIdentity());
+        assertThat(((Vertex) nodes.get(0)).getIdentity()).isEqualTo(a.getIdentity());
         assertThat(rs.hasNext()).isFalse();
       }
     });

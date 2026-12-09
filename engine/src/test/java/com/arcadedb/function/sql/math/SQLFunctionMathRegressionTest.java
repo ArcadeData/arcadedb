@@ -498,16 +498,22 @@ class SQLFunctionMathRegressionTest {
     /** The total through the primitive adders, each input by its own class; any other class through {@link NumericSum#add}. */
     private static Number primitive(final List<Number> values) {
       final NumericSum sum = new NumericSum();
-      for (final Number v : values)
-        switch (v) {
-        case Integer i -> sum.addInt(i);
-        case Long l -> sum.addLong(l);
-        case Double d -> sum.addDouble(d);
-        case Float f -> sum.addFloat(f);
-        case Short s -> sum.addShort(s);
-        case Byte b -> sum.addByte(b);
-        default -> sum.add(v);
-        }
+      for (final Number v : values) {
+        if (v instanceof Integer i)
+          sum.addInt(i);
+        else if (v instanceof Long l)
+          sum.addLong(l);
+        else if (v instanceof Double d)
+          sum.addDouble(d);
+        else if (v instanceof Float f)
+          sum.addFloat(f);
+        else if (v instanceof Short s)
+          sum.addShort(s);
+        else if (v instanceof Byte b)
+          sum.addByte(b);
+        else
+          sum.add(v);
+      }
       return sum.get();
     }
 

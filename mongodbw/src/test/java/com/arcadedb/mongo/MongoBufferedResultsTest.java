@@ -274,7 +274,7 @@ class MongoBufferedResultsTest {
     assertThat(reads.get()).as("so does a limit after a match").isLessThan(MANY / 2);
 
     final List<Document> counted = firstBatch(aggregate("Many", new Document("$count", "n")));
-    assertThat(((Number) counted.getFirst().get("n")).intValue()).as("a count over the collection still answers").isEqualTo(MANY);
+    assertThat(((Number) counted.get(0).get("n")).intValue()).as("a count over the collection still answers").isEqualTo(MANY);
   }
 
   @Test
@@ -304,12 +304,12 @@ class MongoBufferedResultsTest {
     final List<Document> counted = firstBatch(aggregate(new Document("$match", new Document("k", new Document("$gt", 0))),
         new Document("$count", "n")));
     assertThat(counted).hasSize(1);
-    assertThat(((Number) counted.getFirst().get("n")).intValue()).isEqualTo(RECORDS);
+    assertThat(((Number) counted.get(0).get("n")).intValue()).isEqualTo(RECORDS);
 
     final List<Document> grouped = firstBatch(
         aggregate(new Document("$group", new Document("_id", null).append("n", new Document("$sum", 1)))));
     assertThat(grouped).hasSize(1);
-    assertThat(((Number) grouped.getFirst().get("n")).intValue()).isEqualTo(RECORDS);
+    assertThat(((Number) grouped.get(0).get("n")).intValue()).isEqualTo(RECORDS);
   }
 
   @Test

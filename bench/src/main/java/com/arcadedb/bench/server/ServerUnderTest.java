@@ -18,6 +18,7 @@
  */
 package com.arcadedb.bench.server;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.test.support.ContainersTestTemplate;
@@ -269,7 +270,7 @@ public final class ServerUnderTest implements AutoCloseable {
     final List<String> repoDigests = inspect.getRepoDigests();
     String digest = inspect.getId();
     if (repoDigests != null && !repoDigests.isEmpty()) {
-      final String first = repoDigests.getFirst();
+      final String first = repoDigests.get(0);
       digest = first.substring(first.indexOf('@') + 1);
     }
     final Map<String, String> labels = inspect.getConfig() != null ? inspect.getConfig().getLabels() : null;
@@ -344,7 +345,8 @@ public final class ServerUnderTest implements AutoCloseable {
   }
 
   private boolean answers(final String path) {
-    try (final HttpClient client = HttpClient.newBuilder().connectTimeout(READY_TIMEOUT).build()) {
+    final HttpClient client = HttpClient.newBuilder().connectTimeout(READY_TIMEOUT).build();
+    try {
       final HttpRequest request = HttpRequest.newBuilder(URI.create(httpUrl() + path)).timeout(READY_TIMEOUT).GET()
           .build();
       final int status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
@@ -354,6 +356,8 @@ public final class ServerUnderTest implements AutoCloseable {
       return false;
     } catch (final IOException | RuntimeException e) {
       return false;
+    } finally {
+      HttpClientLifecycle.close(client);
     }
   }
 
@@ -628,7 +632,7 @@ public final class ServerUnderTest implements AutoCloseable {
     }
     final List<Throwable> failures = release(statsCallback, container, hostDir);
     if (!failures.isEmpty())
-      LOGGER.warn("Server under test closed with {} cleanup failure(s), first: {}", failures.size(), failures.getFirst().toString());
+      LOGGER.warn("Server under test closed with {} cleanup failure(s), first: {}", failures.size(), failures.get(0).toString());
   }
 
   /** Hands the databases directory of the host to the test, which checks that {@link #close()} removed it. */

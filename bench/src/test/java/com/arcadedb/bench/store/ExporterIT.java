@@ -118,9 +118,9 @@ class ExporterIT {
     final RunInfo info = new RunInfo(runId, startedAt, startedAt.plus(Duration.ofMinutes(40)), base.info().trigger(),
         base.info().source(), arcadedb, machine, base.info().config());
     final List<CaseResult> cases = new ArrayList<>(base.results());
-    final CaseResult first = cases.getFirst();
+    final CaseResult first = cases.get(0);
     final List<Metric> metrics = new ArrayList<>(first.metrics());
-    final Metric m = metrics.getFirst();
+    final Metric m = metrics.get(0);
     metrics.set(0, new Metric(m.name(), m.unit(), m.better(), median, m.values()));
     cases.set(0, new CaseResult(first.workload(), first.caseName(), first.scale(), first.params(), first.reps(), first.warmup(),
         metrics, first.status(), first.error()));
@@ -216,7 +216,7 @@ class ExporterIT {
   void failedRunWithOnlyAStatusRowIsAFailedPointOfTheMetricSeriesAndOfLatest() {
     final RunResult base = sample();
     upload(variant(base, "r1", T0, "jvm", "perf-01", null, 100.0));
-    final CaseResult first = base.results().getFirst();
+    final CaseResult first = base.results().get(0);
     final CaseResult failed = new CaseResult(first.workload(), first.caseName(), first.scale(), first.params(), first.reps(),
         first.warmup(), List.of(), CaseResult.Status.FAILED, "boom");
     upload(withTrigger(base, "r2", T0.plus(Duration.ofDays(1)), "nightly", "abc1234", List.of(failed)));
@@ -373,7 +373,7 @@ class ExporterIT {
   @Test
   void previousReleaseSkipsAFailedRelease() {
     final RunResult base = sample();
-    final CaseResult first = base.results().getFirst();
+    final CaseResult first = base.results().get(0);
     final CaseResult failed = new CaseResult(first.workload(), first.caseName(), first.scale(), first.params(), first.reps(),
         first.warmup(), List.of(), CaseResult.Status.FAILED, "boom");
     upload(variant(base, "r1", T0, "jvm", "perf-01", "26.11.1", 100.0));
@@ -391,7 +391,7 @@ class ExporterIT {
   @Test
   void aFailedReleaseOnlyLeavesNoPreviousRelease() {
     final RunResult base = sample();
-    final CaseResult first = base.results().getFirst();
+    final CaseResult first = base.results().get(0);
     final CaseResult failed = new CaseResult(first.workload(), first.caseName(), first.scale(), first.params(), first.reps(),
         first.warmup(), List.of(), CaseResult.Status.FAILED, "boom");
     final RunResult failedRelease = variant(base, "r1", T0, "jvm", "perf-01", "26.12.1", 0.0);
@@ -404,7 +404,7 @@ class ExporterIT {
   @Test
   void aStatusRowAndARealPointOfTheSameCaseAndRunAreOnePoint() {
     final RunResult base = sample();
-    final CaseResult first = base.results().getFirst();
+    final CaseResult first = base.results().get(0);
     final CaseResult failed = new CaseResult(first.workload(), first.caseName(), first.scale(), first.params(), first.reps(),
         first.warmup(), List.of(), CaseResult.Status.FAILED, "boom");
     // the same case twice in one run, once with its metrics and once as a bare status row: the series keeps the real point
@@ -445,7 +445,7 @@ class ExporterIT {
   void unsafeNamesAreSanitized() {
     final RunResult base = sample();
     final List<CaseResult> cases = new ArrayList<>();
-    final CaseResult first = base.results().getFirst();
+    final CaseResult first = base.results().get(0);
     cases.add(new CaseResult("../Evil/x", "a b/../c", first.scale(), first.params(), first.reps(), first.warmup(),
         first.metrics(), first.status(), first.error()));
     upload(new RunResult(base.info(), cases));
@@ -502,7 +502,7 @@ class ExporterIT {
   @Test
   void namesDifferingOnlyByCaseGetDistinctFiles() {
     final RunResult base = sample();
-    final CaseResult first = base.results().getFirst();
+    final CaseResult first = base.results().get(0);
     final List<CaseResult> cases = new ArrayList<>();
     for (final String name : List.of("A", "a"))
       cases.add(new CaseResult(first.workload(), name, first.scale(), first.params(), first.reps(), first.warmup(), first.metrics(),

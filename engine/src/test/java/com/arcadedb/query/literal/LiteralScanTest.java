@@ -166,7 +166,7 @@ class LiteralScanTest {
     }
     final String list = text.toString();
 
-    final long thread = Thread.currentThread().threadId();
+    final long thread = Thread.currentThread().getId();
     long bytes = 0;
     final int rounds = 5;
     for (int round = 0; round < rounds + 3; round++) {

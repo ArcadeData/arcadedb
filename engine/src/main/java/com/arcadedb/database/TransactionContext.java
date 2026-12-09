@@ -369,6 +369,9 @@ public class TransactionContext implements Transaction {
   // Group commit (arcadedb.txWalGroupCommit): raised by commit() around its 2nd phase, the only path that waits for the
   // deferred flush. The ticket is what that flush owes this transaction, 0 when nothing is owed
   private       boolean                              deferWALSync;
+  // Set by publishReplicatedCommittedPages for the length of the publication: the replication log is what makes the commit
+  // durable, so its WAL record is written without a flush (issue #11746)
+  private       boolean                              replicatedPublication;
   private       long                                 deferredWALSyncTicket;
   private final boolean                              configuredGroupCommit;
   private       Boolean                              asyncFlush;
@@ -3243,7 +3246,7 @@ public class TransactionContext implements Transaction {
     // #5608: MUST stay here, in the method that produces the rebased page. Re-running the compression on the page the
     // merge just re-derived is what makes compressPage's COVERAGE_ALL_MERGES declaration true rather than merely
     // plausible - a declaration that, without this call, would vouch for a defrag the rebase silently dropped.
-    // Pinned by Issue5608RebasedPageCompressionTest.
+    // Pinned by PageWriteCommitTest.
     //
     // The null-tolerant two-arg lookup, where rebaseSlots below simply reuses the bucket it already resolved, is not an
     // accident: THAT method needs its bucket to replay the slots at all, so it is non-null long before it compresses,
@@ -3312,8 +3315,8 @@ public class TransactionContext implements Transaction {
           chains.set(i, previous);
         else {
           // the last one was walked this round already
-          chains.set(i, chains.getLast());
-          chains.removeLast();
+          chains.set(i, chains.get(chains.size() - 1));
+          chains.remove(chains.size() - 1);
         }
       }
     return false;
@@ -3619,7 +3622,7 @@ public class TransactionContext implements Transaction {
     if (buffer.isDeleted(slot) && !buffer.isInserted(slot)) {
       // DELETE followed by an INSERT on the SAME slot within one transaction. LocalBucket.getFreeSpaceInPage never
       // hands back a slot this transaction has just freed (guarded by
-      // Issue5279ConcurrentInsertTest.deletedSlotsAreRecycledByTheNextInsert), so this cannot happen today - but
+      // ConcurrentRecordWriteTest.ConcurrentInsert.deletedSlotsAreRecycledByTheNextInsert), so this cannot happen today - but
       // replaying it as a plain insert would skip the pre-image check the delete relies on, so if that allocation
       // policy ever changes the page must fall back to a normal retry instead of silently mis-merging.
       poisonSlotRebasePage(fileId, pageNumber);
@@ -4462,7 +4465,7 @@ public class TransactionContext implements Transaction {
     // #5608: MUST stay here, in the method that produces the rebased page. A shrinking update or a delete replayed
     // above leaves a hole exactly as the original write did, and re-running the compression is what makes
     // compressPage's COVERAGE_ALL_MERGES declaration true rather than merely plausible (a declaration that, without
-    // this call, would vouch for a defrag the rebase silently dropped). Pinned by Issue5608RebasedPageCompressionTest.
+    // this call, would vouch for a defrag the rebase silently dropped). Pinned by PageWriteCommitTest.
     bucket.compressPage(committed, false);
 
     // Counted AFTER the compression, for the reason given at the end of rebaseEdgeAppends: only a merge that really
@@ -5285,6 +5288,25 @@ public class TransactionContext implements Transaction {
     }
   }
 
+  /**
+   * Publishes the pages of a commit the replication log has already made durable, on the node that originated it (the HA leader
+   * applying its own entry, issue #11746). The WAL record is written as {@link #publishCommittedPages} writes it, but never
+   * flushed, whatever {@code arcadedb.txWalFlush} says: the entry is in the Raft log a majority flushed before it committed, a
+   * restart replays every entry past the last snapshot marker from that log (with the same page deltas and the same page-version
+   * rule this WAL's recovery would apply), and the snapshot that moves the marker forces the data files first. That is how every
+   * other node applies the same entry, with no WAL record at all. Forcing it here added nothing to that, and put one flush per
+   * commit on the single thread that applies the entries of every database of the node, which halved the commit rate of a
+   * cluster with {@code txWalFlush} 1 against the same cluster with 0.
+   */
+  public void publishReplicatedCommittedPages(final TransactionPhase1 changes) {
+    replicatedPublication = true;
+    try {
+      publishCommittedPages(changes);
+    } finally {
+      replicatedPublication = false;
+    }
+  }
+
   private void publishCommittedPagesInternal(final TransactionPhase1 changes) {
     try {
       if (database.getMode() == ComponentFile.MODE.READ_ONLY)
@@ -5547,7 +5569,7 @@ public class TransactionContext implements Transaction {
   private void publishPagesWithColumnarMarks(final ColumnarIndexManager columnar, final boolean projected, final TransactionPhase1 changes,
       final List<MutablePage> pagesToPublish) throws IOException, InterruptedException {
     final boolean withoutWAL = changes.result == null;
-    final WALFile marksWAL = projected && !withoutWAL && !changes.modifiedPages.isEmpty() ? changes.modifiedPages.getFirst().getWALFile() : null;
+    final WALFile marksWAL = projected && !withoutWAL && !changes.modifiedPages.isEmpty() ? changes.modifiedPages.get(0).getWALFile() : null;
     // a group commit's record is still queued (#10509): no file holds it yet, the transaction manager counts it instead
     final TransactionManager marksQueue = projected && !withoutWAL && marksWAL == null && deferredWALSyncTicket > 0 ?
         database.getTransactionManager() : null;

@@ -161,6 +161,6 @@ class Issue14747GroupAfterRelabelTest extends TestHelper {
 
   private long count(final String query) {
     final List<Result> rows = database.query("opencypher", query).stream().toList();
-    return ((Number) rows.getFirst().getProperty("c")).longValue();
+    return ((Number) rows.get(0).getProperty("c")).longValue();
   }
 }

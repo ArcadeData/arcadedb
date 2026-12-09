@@ -1152,7 +1152,7 @@ class BenchRunnerTest {
       }
     };
     final CaseResult r = new BenchRunner(2, 0, Duration.ofSeconds(10)).run(w, CTX, null, l -> {
-    }).getFirst();
+    }).get(0);
     assertThat(r.status()).isEqualTo(CaseResult.Status.FAILED);
     assertThat(r.error()).isEqualTo("teardown: java.lang.IllegalStateException: drop failed");
     assertThat(r.metrics()).hasSize(1);
@@ -1178,7 +1178,7 @@ class BenchRunnerTest {
     runner.stallTiming(Duration.ofMillis(20), Duration.ofSeconds(1));
     final DumpingGuard guard = new DumpingGuard();
     final CaseResult r = runner.run(w, CTX, guard, null, l -> {
-    }).getFirst();
+    }).get(0);
     assertThat(guard.dumps).isEmpty();
     assertThat(r.notes().has("stallDumps")).isFalse();
     assertThat(r.notes().has("stallsWithoutDump")).isFalse();
@@ -1304,6 +1304,6 @@ class BenchRunnerTest {
   void noGuardMeansNoWatchdog() {
     final List<CaseResult> results = stallRunner().run(new Stalling("stall-1"), CTX, null, null, r -> {
     });
-    assertThat(results.getFirst().notes().has("stallDumps")).isFalse();
+    assertThat(results.get(0).notes().has("stallDumps")).isFalse();
   }
 }

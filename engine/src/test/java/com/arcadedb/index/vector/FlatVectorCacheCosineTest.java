@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The cosine of the flat search cache (issue #13274): the norm of the query is worked out once for a search and the norm of a
@@ -146,6 +147,9 @@ class FlatVectorCacheCosineTest {
    */
   @Test
   void termsThatCancelInOneAccumulatorButOverflowInFourScoreAsJvectorScoresThem() {
+    // JDK17: the cancellation needs jvector's one accumulator per LANE, which is its Panama provider (Java 20+); on 17 it falls
+    // back to its scalar loop, one accumulator in all, which overflows on every lane count tried
+    assumeTrue(Runtime.version().feature() >= 20, "jvector scores through its scalar provider before Java 20");
     int cancelledQueryNorm = 0;
     int cancelledDataNorm = 0;
     for (final int lanes : new int[] { 2, 4, 8, 16, 32 }) {

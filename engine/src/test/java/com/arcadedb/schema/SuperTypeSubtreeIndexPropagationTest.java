@@ -22,10 +22,12 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -316,7 +318,7 @@ class SuperTypeSubtreeIndexPropagationTest extends TestHelper {
   }
 
   private String bucketOf(final String type) {
-    return database.getSchema().getType(type).getBuckets(false).getFirst().getName();
+    return database.getSchema().getType(type).getBuckets(false).get(0).getName();
   }
 
   private long subIndexCountOnBucket(final String indexName, final String bucketName) {
@@ -349,5 +351,49 @@ class SuperTypeSubtreeIndexPropagationTest extends TestHelper {
       return rs.stream().map(r -> r.getElement().orElseGet(() -> ((Identifiable) r.getProperty("record")).asDocument()).getTypeName())
           .toList();
     }
+  }
+
+  /*
+   * Regression test for #11577: the persisted definition of an index is written per bucket, and the one of a bucket that a
+   * subtype owns names the subtype ({@code "typeName": "E"} for an index on {@code P} with {@code E extends P}).
+   * {@code withPersistedMetadata} took that type name over the builder's own, so restoring such an entry, as the JSONL
+   * importer does for every entry of the parent type, created a second LSM_VECTOR index on the subtype.
+   */
+  // Regression: #11577
+  @Test
+  void restoringTheEntryOfASubtypeBucketBuildsTheIndexOnTheBuilderType() {
+    database.command("sql", "CREATE VERTEX TYPE P");
+    database.command("sql", "CREATE VERTEX TYPE E EXTENDS P");
+    database.command("sql", "CREATE PROPERTY P.vec ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON P (vec) LSM_VECTOR METADATA {dimensions: 3, similarity: 'EUCLIDEAN'}");
+
+    JSONObject subtypeEntry = null;
+    for (final IndexInternal onBucket : ((TypeIndex) database.getSchema().getIndexByName("P[vec]")).getIndexesOnBuckets()) {
+      final JSONObject entry = onBucket.toJSON();
+      if ("E".equals(entry.getString("typeName")))
+        subtypeEntry = entry;
+    }
+    assertThat(subtypeEntry).as("the entry of the bucket E owns names E").isNotNull();
+
+    database.command("sql", "DROP INDEX `P[vec]`");
+
+    final TypeLSMVectorIndexBuilder builder = database.getSchema().buildTypeIndex("P", new String[] { "vec" })
+        .withType(Schema.INDEX_TYPE.LSM_VECTOR).withLSMVectorType();
+    builder.withPersistedMetadata(subtypeEntry);
+    builder.withIgnoreIfExists(true);
+    final TypeIndex created = builder.create();
+
+    assertThat(created.getName()).isEqualTo("P[vec]");
+    assertThat(created.getTypeName()).isEqualTo("P");
+    assertThat(created.getPropertyNames()).containsExactly("vec");
+    assertThat(vectorIndexNames()).containsExactly("P[vec]");
+  }
+
+  private List<String> vectorIndexNames() {
+    final List<String> names = new ArrayList<>();
+    for (final Index index : database.getSchema().getIndexes())
+      if (index instanceof TypeIndex && index.getType() == Schema.INDEX_TYPE.LSM_VECTOR)
+        names.add(index.getName());
+    return names;
   }
 }

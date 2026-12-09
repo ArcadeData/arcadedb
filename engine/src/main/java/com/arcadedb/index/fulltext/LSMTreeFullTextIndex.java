@@ -2084,7 +2084,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
     // The analyzer of the only property of a one-property index is the analyzer of the index (issue #12163)
     final String onlyPropertyAnalyzer = metadata.propertyNames != null && metadata.propertyNames.size() == 1 ?
-        appliedFieldAnalyzerClass(metadata, metadata.propertyNames.getFirst()) :
+        appliedFieldAnalyzerClass(metadata, metadata.propertyNames.get(0)) :
         null;
     final String analyzerClass = onlyPropertyAnalyzer != null ? onlyPropertyAnalyzer :
         forIndexing ? metadata.getIndexAnalyzerClass() : metadata.getQueryAnalyzerClass();

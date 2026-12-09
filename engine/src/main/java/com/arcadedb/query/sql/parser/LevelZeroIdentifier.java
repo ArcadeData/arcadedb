@@ -171,7 +171,7 @@ public class LevelZeroIdentifier extends SimpleNode {
       throw new CommandSemanticException(
           "Invalid expand expression: " + functionCall + ". expand() takes exactly one argument, it was given "
               + functionCall.getParams().size());
-    return functionCall.getParams().getFirst();
+    return functionCall.getParams().get(0);
   }
 
   public boolean isAggregate(final CommandContext context) {

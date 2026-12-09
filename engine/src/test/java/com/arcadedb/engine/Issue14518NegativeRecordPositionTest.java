@@ -52,7 +52,7 @@ class Issue14518NegativeRecordPositionTest extends TestHelper {
       for (int i = 0; i < 10; i++)
         database.newDocument("D").set("x", i).save();
     });
-    bucketId = database.getSchema().getType("D").getBuckets(false).getFirst().getFileId();
+    bucketId = database.getSchema().getType("D").getBuckets(false).get(0).getFileId();
   }
 
   @ParameterizedTest
@@ -167,7 +167,7 @@ class Issue14518NegativeRecordPositionTest extends TestHelper {
   }
 
   private Bucket firstBucketOf(final String type) {
-    return database.getSchema().getType(type).getBuckets(false).getFirst();
+    return database.getSchema().getType(type).getBuckets(false).get(0);
   }
 
   /** A path of 10 vertices joined by 9 edges. */

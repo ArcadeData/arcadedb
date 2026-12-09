@@ -150,7 +150,7 @@ class ColumnarReconcilerTest extends TestHelper {
 
     final Map<String, String> fingerprints = ColumnarReconciler.hierarchyFingerprints(database.getSchema(), hierarchies());
     assertThat(fingerprints).containsOnlyKeys("Tag", "ParentOf");
-    final String tagBuckets = String.valueOf(database.getSchema().getType("Tag").getBuckets(false).getFirst().getFileId());
+    final String tagBuckets = String.valueOf(database.getSchema().getType("Tag").getBuckets(false).get(0).getFileId());
     assertThat(fingerprints.get("Tag")).isEqualTo("exists|" + tagBuckets + "|path:STRING");
 
     database.command("sql", "DROP PROPERTY Tag.path");
@@ -317,7 +317,7 @@ class ColumnarReconcilerTest extends TestHelper {
 
     reopenDatabase();
     awaitCaughtUp();
-    assertThat(bucketDir(database.getSchema().getType("Item").getBuckets(false).getFirst().getFileId())).isEqualTo(dir);
+    assertThat(bucketDir(database.getSchema().getType("Item").getBuckets(false).get(0).getFileId())).isEqualTo(dir);
     assertThat(Files.isDirectory(dir)).isTrue();
     assertThat(stats().rebuildsTotal()).isZero();
     assertMatchesGroupBy("Item", "brand", "brand");

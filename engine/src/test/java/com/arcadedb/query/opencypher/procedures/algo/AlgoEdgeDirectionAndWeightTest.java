@@ -33,11 +33,12 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Type;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -838,7 +839,7 @@ class AlgoEdgeDirectionAndWeightTest {
               .as("the view must actually back the call")
               .isEqualTo(true);
           assertThat(rows).hasSize(1);
-          assertThat(((Number) rows.getFirst().getProperty("weight")).doubleValue()).isEqualTo(3.0);
+          assertThat(((Number) rows.get(0).getProperty("weight")).doubleValue()).isEqualTo(3.0);
         } finally {
           database.rollback();
         }
@@ -1018,7 +1019,7 @@ class AlgoEdgeDirectionAndWeightTest {
         final List<Result> rows = collect(new AlgoBellmanFord().execute(
             new Object[] { vertexNamed("X"), vertexNamed("Z"), "ROAD", "w" }, null, context));
         assertThat(rows).hasSize(1);
-        return ((Number) rows.getFirst().getProperty("weight")).doubleValue();
+        return ((Number) rows.get(0).getProperty("weight")).doubleValue();
       } finally {
         database.rollback();
       }
@@ -1204,7 +1205,7 @@ class AlgoEdgeDirectionAndWeightTest {
               .as("the view must actually back the call")
               .isEqualTo(true);
           assertThat(rows).hasSize(4);
-          assertThat(((Number) rows.getFirst().getProperty("cutWeight")).doubleValue()).isEqualTo(115.0);
+          assertThat(((Number) rows.get(0).getProperty("cutWeight")).doubleValue()).isEqualTo(115.0);
         } finally {
           database.rollback();
         }
@@ -1224,7 +1225,7 @@ class AlgoEdgeDirectionAndWeightTest {
         final List<Result> rows = collect(new AlgoMaxKCut().execute(
             new Object[] { 2, Map.of("weightProperty", "w", "seed", seed) }, null, context));
         assertThat(rows).hasSize(4);
-        return ((Number) rows.getFirst().getProperty("cutWeight")).doubleValue();
+        return ((Number) rows.get(0).getProperty("cutWeight")).doubleValue();
       } finally {
         database.rollback();
       }

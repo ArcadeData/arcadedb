@@ -525,7 +525,7 @@ class MatchPatternRegressionTest extends TestHelper {
     assertThat(ridColumn("MATCH {type:S, as:s}.out('R'){as:p} RETURN s.@rid AS srid, p.n AS pn ORDER BY s.@rid ASC", "srid"))
         .containsExactlyElementsOf(expected);
     assertThat(ridColumn("MATCH {type:S, as:s}.out('R'){as:p} RETURN s.@rid AS srid, p.n AS pn ORDER BY s.@rid DESC", "srid"))
-        .containsExactlyElementsOf(expected.reversed());
+        .containsExactlyElementsOf(reversed(expected));
   }
 
   /** Regression test for issue #9911. */
@@ -536,7 +536,7 @@ class MatchPatternRegressionTest extends TestHelper {
     assertThat(ridColumn("MATCH {type:S, as:s}.out('R'){as:p} RETURN s.@rid AS srid, p.n AS pn ORDER BY srid ASC", "srid"))
         .containsExactlyElementsOf(expected);
     assertThat(ridColumn("MATCH {type:S, as:s}.out('R'){as:p} RETURN s.@rid AS srid, p.n AS pn ORDER BY srid DESC", "srid"))
-        .containsExactlyElementsOf(expected.reversed());
+        .containsExactlyElementsOf(reversed(expected));
   }
 
   /** Regression test for issue #9911. */
@@ -549,7 +549,7 @@ class MatchPatternRegressionTest extends TestHelper {
       while (rs.hasNext())
         actual.add(rs.next().getIdentity().get());
     }
-    assertThat(actual).containsExactlyElementsOf(expected.reversed());
+    assertThat(actual).containsExactlyElementsOf(reversed(expected));
   }
 
   private List<RID> allSRids() {
@@ -683,8 +683,8 @@ class MatchPatternRegressionTest extends TestHelper {
   @Test
   void ridWithABucketOfAnotherTypeAnswersNoRows() {
     ridWithTypeGraph();
-    final String smallBucket = database.getSchema().getType("Small").getBuckets(false).getFirst().getName();
-    final String bigBucket = database.getSchema().getType("Big").getBuckets(false).getFirst().getName();
+    final String smallBucket = database.getSchema().getType("Small").getBuckets(false).get(0).getName();
+    final String bigBucket = database.getSchema().getType("Big").getBuckets(false).get(0).getName();
     assertThat(column("MATCH {bucket:" + smallBucket + ", as:x, rid:" + small2 + "} RETURN x.n AS n", "n")).containsExactly(2);
     assertThat(column("MATCH {bucket:" + bigBucket + ", as:x, rid:" + small2 + "} RETURN x.n AS n", "n")).isEmpty();
     assertThat(column("MATCH {bucket:" + bigBucket + ", as:b, rid:" + big7 + "}.in('R'){as:o} RETURN o.n AS n ORDER BY n", "n"))
@@ -712,14 +712,14 @@ class MatchPatternRegressionTest extends TestHelper {
   void typeAndBucketWithoutRidAreBothApplied() {
     ridWithTypeGraph();
     // THE SAME RULE WITHOUT A rid: THE ROOT SCANNED THE TYPE AND DROPPED THE bucket:, WHILE A TRAVERSAL CHECKED BOTH
-    final String smallBucket = database.getSchema().getType("Small").getBuckets(false).getFirst().getName();
-    final String subBucket = database.getSchema().getType("SmallSub").getBuckets(false).getFirst().getName();
+    final String smallBucket = database.getSchema().getType("Small").getBuckets(false).get(0).getName();
+    final String subBucket = database.getSchema().getType("SmallSub").getBuckets(false).get(0).getName();
     assertThat(column("MATCH {type:Small, bucket:" + subBucket + ", as:x} RETURN x.n AS n", "n")).containsExactly(100);
     assertThat(column("MATCH {type:Small, bucket:" + smallBucket + ", as:x} RETURN x.n AS n ORDER BY n", "n"))
         .containsExactly(0, 1, 2, 3, 4);
     assertThat(column("MATCH {type:Small, bucket:" + subBucket + ", as:x}.in('R'){as:o} RETURN o.n AS n ORDER BY n", "n"))
         .containsExactly(0, 1, 2);
-    final String bigBucket = database.getSchema().getType("Big").getBuckets(false).getFirst().getName();
+    final String bigBucket = database.getSchema().getType("Big").getBuckets(false).get(0).getName();
     assertThat(column("MATCH {type:Big, bucket:" + bigBucket + ", as:x}.in('R'){as:o} RETURN count(*) AS c", "c"))
         .containsExactly(3L * BIG_COUNT);
   }
@@ -1164,5 +1164,11 @@ class MatchPatternRegressionTest extends TestHelper {
         "0.0@0[]", //
         "1.1@1[1.1]", "2.1@2[1.1, 2.1]", "2.0@2[1.1, 2.0]", //
         "1.0@1[1.0]", "2.1@2[1.0, 2.1]", "2.0@2[1.0, 2.0]");
+  }
+
+  private static <T> List<T> reversed(final List<T> list) {
+    final List<T> copy = new ArrayList<>(list);
+    Collections.reverse(copy);
+    return copy;
   }
 }

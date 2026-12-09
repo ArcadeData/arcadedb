@@ -89,7 +89,7 @@ public class ShowCommandTailBoundsIT extends BaseBoltServerTest {
           .list();
 
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().get("name").asString()).isEqualTo("system");
+      assertThat(rows.get(0).get("name").asString()).isEqualTo("system");
     }
   }
 
@@ -100,7 +100,7 @@ public class ShowCommandTailBoundsIT extends BaseBoltServerTest {
           "CALL dbms.components() YIELD name, versions, edition UNWIND versions AS version RETURN name, version, edition").list();
 
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().get("version").asString()).isEqualTo("5.26.0");
+      assertThat(rows.get(0).get("version").asString()).isEqualTo("5.26.0");
     }
   }
 

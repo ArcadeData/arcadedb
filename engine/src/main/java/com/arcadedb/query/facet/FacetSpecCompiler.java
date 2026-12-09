@@ -97,22 +97,17 @@ public final class FacetSpecCompiler {
     if (target == null)
       return;
     for (final FacetSpec spec : specs)
-      switch (spec) {
-      case StatsFacetSpec stats -> {
+      if (spec instanceof StatsFacetSpec stats) {
         if (!anyTypeMatches(target, type -> {
           final Property declared = type.getPolymorphicPropertyIfExists(stats.property());
           return declared != null && isStatsType(declared.getType());
         }))
           throw new CommandSQLParsingException(
               "STATS requires a property of type BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, DATE or DATETIME: " + stats.property());
-      }
-      case HierarchyFacetSpec hierarchy -> {
+      } else if (spec instanceof HierarchyFacetSpec hierarchy) {
         if (!anyTypeMatches(target, type -> hasHierarchy(type, hierarchy.property())))
           throw new CommandSQLParsingException(
               "HIERARCHY requires a COLUMNAR index with METADATA hierarchy on " + target.getName() + "." + hierarchy.property());
-      }
-      default -> {
-      }
       }
   }
 

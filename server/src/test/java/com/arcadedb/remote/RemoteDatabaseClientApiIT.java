@@ -100,7 +100,7 @@ class RemoteDatabaseClientApiIT {
     @Test
     void iterateBucketYieldsEveryRecord() {
       try (final RemoteDatabase remote = newRemoteDatabase()) {
-        final String bucket = remote.getSchema().getType(TYPE_NAME).getBuckets(false).getFirst().getName();
+        final String bucket = remote.getSchema().getType(TYPE_NAME).getBuckets(false).get(0).getName();
         assertThat(remote.countBucket(bucket)).isEqualTo(RECORDS);
         assertThat(count(remote.iterateBucket(bucket))).isEqualTo(RECORDS);
       }
@@ -146,7 +146,7 @@ class RemoteDatabaseClientApiIT {
         assertThatThrownBy(() -> remote.iterateType(TYPE_NAME, true)).hasMessageContaining("maximum of " + CEILING + " rows");
         assertThatThrownBy(() -> remote.iterateType(TYPE_NAME, false)).hasMessageContaining("maximum of " + CEILING + " rows");
 
-        final String bucket = remote.getSchema().getType(TYPE_NAME).getBuckets(false).getFirst().getName();
+        final String bucket = remote.getSchema().getType(TYPE_NAME).getBuckets(false).get(0).getName();
         assertThatThrownBy(() -> remote.iterateBucket(bucket)).hasMessageContaining("maximum of " + CEILING + " rows");
       } finally {
         resetCeiling();
@@ -693,7 +693,7 @@ class RemoteDatabaseClientApiIT {
         for (int i = 0; i < pageSize; i++)
           read.add(farEndpoint(it.next(), Vertex.DIRECTION.OUT));
 
-        deleteLightweightEdge(fixture.hub, read.getFirst(), Vertex.DIRECTION.OUT);
+        deleteLightweightEdge(fixture.hub, read.get(0), Vertex.DIRECTION.OUT);
 
         while (it.hasNext())
           read.add(farEndpoint(it.next(), Vertex.DIRECTION.OUT));
@@ -717,7 +717,7 @@ class RemoteDatabaseClientApiIT {
         for (int i = 0; i < pageSize; i++)
           read.add(farEndpoint(it.next(), Vertex.DIRECTION.IN));
 
-        deleteLightweightEdge(fixture.hub, read.getFirst(), Vertex.DIRECTION.IN);
+        deleteLightweightEdge(fixture.hub, read.get(0), Vertex.DIRECTION.IN);
 
         while (it.hasNext())
           read.add(farEndpoint(it.next(), Vertex.DIRECTION.IN));
@@ -744,7 +744,7 @@ class RemoteDatabaseClientApiIT {
           read.add(farEndpoint(it.next(), Vertex.DIRECTION.OUT));
 
         // the third of the edges read is the first of the twins: the leaf before it is not
-        deleteLightweightEdge(fixture.hub, read.getFirst(), Vertex.DIRECTION.OUT);
+        deleteLightweightEdge(fixture.hub, read.get(0), Vertex.DIRECTION.OUT);
 
         while (it.hasNext())
           read.add(farEndpoint(it.next(), Vertex.DIRECTION.OUT));

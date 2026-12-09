@@ -76,18 +76,24 @@ final class PostgresCommandTag {
   }
 
   static String ofStatement(final Statement statement, final long count) {
-    return switch (statement) {
-      case InsertStatement ignored -> "INSERT 0 " + count;
-      case CreateVertexStatement ignored -> "INSERT 0 " + count;
-      case CreateEdgeStatement ignored -> "INSERT 0 " + count;
-      case UpdateStatement ignored -> "UPDATE " + count;
-      case DeleteStatement ignored -> "DELETE " + count;
-      case SelectStatement ignored -> "SELECT " + count;
-      case MatchStatement ignored -> "SELECT " + count;
-      case TraverseStatement ignored -> "SELECT " + count;
-      // a schema change among them, which returns no rows and changes none: no count, as CREATE TABLE has none on PostgreSQL
-      default -> KEYWORDS.get(statement.getClass());
-    };
+    if (statement instanceof InsertStatement)
+      return "INSERT 0 " + count;
+    if (statement instanceof CreateVertexStatement)
+      return "INSERT 0 " + count;
+    if (statement instanceof CreateEdgeStatement)
+      return "INSERT 0 " + count;
+    if (statement instanceof UpdateStatement)
+      return "UPDATE " + count;
+    if (statement instanceof DeleteStatement)
+      return "DELETE " + count;
+    if (statement instanceof SelectStatement)
+      return "SELECT " + count;
+    if (statement instanceof MatchStatement)
+      return "SELECT " + count;
+    if (statement instanceof TraverseStatement)
+      return "SELECT " + count;
+    // a schema change among them, which returns no rows and changes none: no count, as CREATE TABLE has none on PostgreSQL
+    return KEYWORDS.get(statement.getClass());
   }
 
   static String ofText(final String text, final long count) {

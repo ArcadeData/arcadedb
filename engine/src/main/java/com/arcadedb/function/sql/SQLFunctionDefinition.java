@@ -110,7 +110,7 @@ public class SQLFunctionDefinition implements FunctionDefinition {
         SQLLibraryFunctionWrites.addTo(database, statement.getDottedFunctionNames(), operations, inProgress);
       }
     } finally {
-      inProgress.removeLast();
+      inProgress.remove(inProgress.size() - 1);
     }
   }
 

@@ -83,9 +83,9 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
    * @param hops the hops of the chain, from the one reading the input row to the one binding the far end
    */
   public ExpandToDistinctEnds(final List<ExpandAll> hops) {
-    super(hops.getFirst().getChild(), hops.getLast().getEstimatedCost(), hops.getLast().getEstimatedCardinality());
+    super(hops.get(0).getChild(), hops.get(hops.size() - 1).getEstimatedCost(), hops.get(hops.size() - 1).getEstimatedCardinality());
     this.hops = hops.toArray(new ExpandAll[0]);
-    this.replacedTop = hops.getLast();
+    this.replacedTop = hops.get(hops.size() - 1);
 
     final int count = this.hops.length;
     checkedAgainst = new boolean[count][count];

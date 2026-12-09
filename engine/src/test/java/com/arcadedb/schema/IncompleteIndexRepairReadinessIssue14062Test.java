@@ -88,8 +88,8 @@ class IncompleteIndexRepairReadinessIssue14062Test extends TestHelper {
     }
 
     assertThat(readyWhenAttached).as("the hook still reaches the bucket index the repair attaches").hasSize(1);
-    assertThat(readyWhenAttached.getFirst()).as("ready while its new bucket index is attached, empty and not awaiting fill").isFalse();
-    assertThat(answeredWhenAttached.getFirst()).as("a lookup of every key while the new bucket index is empty: refused").isEqualTo(-1L);
+    assertThat(readyWhenAttached.get(0)).as("ready while its new bucket index is attached, empty and not awaiting fill").isFalse();
+    assertThat(answeredWhenAttached.get(0)).as("a lookup of every key while the new bucket index is empty: refused").isEqualTo(-1L);
 
     assertThat(index.isReadyForQueries()).as("the repaired index").isTrue();
     for (final IndexInternal onBucket : index.getIndexesOnBuckets())

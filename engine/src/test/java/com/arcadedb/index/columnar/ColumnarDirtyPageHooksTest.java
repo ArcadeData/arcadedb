@@ -127,7 +127,7 @@ class ColumnarDirtyPageHooksTest extends TestHelper {
         rids.add(database.newDocument("Blob").set("brand", "b" + i).set("blob", BLOB).set("payload", "x".repeat(300)).save()
             .getIdentity());
     });
-    final RID rid = rids.getLast();
+    final RID rid = rids.get(rids.size() - 1);
     assertThat(pagesOf(List.of(rid), bucketId)).containsExactly(1);
     final ColumnarProjection projection = manager().projection(bucketId);
     assertThat(projection.externalFileId()).isEqualTo(externalId);
@@ -265,7 +265,7 @@ class ColumnarDirtyPageHooksTest extends TestHelper {
     });
     assertThat(pagesOf(rids, bucketId)).containsExactly(0, 1);
     // a second version of page 0, so an entry one version older than the disk exists
-    database.transaction(() -> rids.getFirst().asDocument().modify().set("brand", "c").save());
+    database.transaction(() -> rids.get(0).asDocument().modify().set("brand", "c").save());
     final int version0 = (int) page(bucketId, 0).getVersion();
     final int version1 = (int) page(bucketId, 1).getVersion();
     assertThat(version0).isPositive();

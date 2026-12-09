@@ -118,12 +118,12 @@ public final class ShowCommandTail {
     // The head is the command itself: everything in front of the tail, or the whole text when it has none, less the semicolon that
     // ends it. A UNION has no single tail (see tailOf) and so stays in the head, where the grammar refuses it
     final List<Token> tail = tailOf(tokens);
-    final Token last = tokens.getLast();
-    final int end = tail != null ? charOffsetOf(query, tail.getFirst().getStartIndex()) :
+    final Token last = tokens.get(tokens.size() - 1);
+    final int end = tail != null ? charOffsetOf(query, tail.get(0).getStartIndex()) :
         last.getType() == Cypher25Lexer.SEMICOLON ? charOffsetOf(query, last.getStartIndex()) : query.length();
 
     final Cypher25AntlrParser.ShowDatabaseTarget target = new Cypher25AntlrParser(database instanceof Database db ? db : null)
-        .parseShowDatabaseHead(query.substring(charOffsetOf(query, tokens.getFirst().getStartIndex()), end));
+        .parseShowDatabaseHead(query.substring(charOffsetOf(query, tokens.get(0).getStartIndex()), end));
     if (target == null || !target.parameter())
       return target != null ? target.name() : null;
 
@@ -242,7 +242,7 @@ public final class ShowCommandTail {
   }
 
   private static boolean startsWithCall(final List<Token> tokens) {
-    return !tokens.isEmpty() && tokens.getFirst().getType() == Cypher25Lexer.CALL;
+    return !tokens.isEmpty() && tokens.get(0).getType() == Cypher25Lexer.CALL;
   }
 
   /** The rewritten query and the columns it returns, or null for those a {@code *} leaves to the first row. */
@@ -446,8 +446,8 @@ public final class ShowCommandTail {
   private static String textOf(final String query, final List<Token> tokens) {
     if (tokens.isEmpty())
       return "";
-    final int from = charOffsetOf(query, tokens.getFirst().getStartIndex());
-    return query.substring(from, query.offsetByCodePoints(from, tokens.getLast().getStopIndex() + 1 - tokens.getFirst().getStartIndex()));
+    final int from = charOffsetOf(query, tokens.get(0).getStartIndex());
+    return query.substring(from, query.offsetByCodePoints(from, tokens.get(tokens.size() - 1).getStopIndex() + 1 - tokens.get(0).getStartIndex()));
   }
 
   /**

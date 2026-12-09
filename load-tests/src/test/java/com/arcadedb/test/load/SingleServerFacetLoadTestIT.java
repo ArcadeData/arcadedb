@@ -59,7 +59,7 @@ class SingleServerFacetLoadTestIT extends FacetLoadTestTemplate {
   @Timeout(value = 30, unit = TimeUnit.MINUTES) // hang detector, not a latency bound
   void singleServerFacetLoadTest(final DatabaseWrapper.Protocol protocol) throws Exception {
     createArcadeContainer("arcade", network);
-    final ServerWrapper server = startContainers().getFirst();
+    final ServerWrapper server = startContainers().get(0);
 
     startCumulativeMeters();
     try (final FacetDatabaseWrapper admin = new FacetDatabaseWrapper(server, protocol, ADMIN_ID)) {

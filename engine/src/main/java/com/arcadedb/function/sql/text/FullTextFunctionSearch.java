@@ -235,7 +235,7 @@ final class FullTextFunctionSearch {
   Object explainScoring(final CommandContext context) {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     if (indexes.size() == 1)
-      return FullTextSearch.explainScoring(indexes.getFirst(), query, restrictedFields, guard);
+      return FullTextSearch.explainScoring(indexes.get(0), query, restrictedFields, guard);
     // a logical index: one explanation per member, under its name
     final JSONObject explain = new JSONObject();
     for (final TypeIndex index : indexes)
@@ -535,7 +535,7 @@ final class FullTextFunctionSearch {
       complete = null;
       trustedPrefix = -1;
       // pop() leaves the rows it served behind the heap, in the tail of its array
-      final Set<RID> done = HashSet.newHashSet(Math.max(12, served));
+      final Set<RID> done = new HashSet<>(Math.max(12, served));
       for (int i = size; i < size + served; i++)
         done.add(rids[i]);
       buildHeap(search.get(), continuationFilter, done);

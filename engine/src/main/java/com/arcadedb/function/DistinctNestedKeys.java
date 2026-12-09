@@ -77,7 +77,7 @@ final class DistinctNestedKeys {
 
       final Object key;
       if (container instanceof Map<?, ?> map) {
-        final LinkedHashMap<Object, Object> entries = LinkedHashMap.newLinkedHashMap(map.size());
+        final LinkedHashMap<Object, Object> entries = new LinkedHashMap<>(map.size());
         for (final Map.Entry<?, ?> entry : map.entrySet())
           entries.put(entry.getKey(), element(entry.getValue()));
         key = new MapKey(entries);

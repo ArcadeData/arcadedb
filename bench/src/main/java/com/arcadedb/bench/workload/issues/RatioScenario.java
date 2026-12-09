@@ -133,7 +133,7 @@ public class RatioScenario implements IssueScenario {
     if (slowTotal == 0)
       throw new IllegalStateException(caseName() + ": both forms answered no row, the ratio would time nothing");
     if (!mismatches.isEmpty())
-      throw new IllegalStateException(caseName() + ": the forms' rows differ at " + abbreviate(mismatches.getFirst()));
+      throw new IllegalStateException(caseName() + ": the forms' rows differ at " + abbreviate(mismatches.get(0)));
     LOGGER.info("{}: both forms answer the same {} rows", caseName(), slowTotal);
   }
 

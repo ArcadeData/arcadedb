@@ -460,7 +460,7 @@ class ProtoUtilsTest {
     final Database database = factory.create();
     try {
       assertBoundTo(ProtoUtils.fromGrpcValue(link, database), database);
-      assertBoundTo(((List<?>) ProtoUtils.fromGrpcValue(list, database)).getFirst(), database);
+      assertBoundTo(((List<?>) ProtoUtils.fromGrpcValue(list, database)).get(0), database);
       assertBoundTo(((Map<?, ?>) ProtoUtils.fromGrpcValue(map, database)).get("x"), database);
       assertBoundTo(((Map<?, ?>) ProtoUtils.fromGrpcValue(embedded, database)).get("y"), database);
 

@@ -331,7 +331,7 @@ class BucketChunkChainTest {
 
       // The second head now links, in the new form, to the first record's first continuation chunk
       database.transaction(() -> onSlot(rids[1], page -> {
-        page.writeLong(linkOffset(page, rids[1]), LocalBucket.nextChunkLinkOf(ownerChunks.getFirst()));
+        page.writeLong(linkOffset(page, rids[1]), LocalBucket.nextChunkLinkOf(ownerChunks.get(0)));
         return 0L;
       }));
       final String first = readPayload(rids[0]);
@@ -414,7 +414,7 @@ class BucketChunkChainTest {
           page.writeByteArray(offset + Binary.INT_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE, tail);
           return 0L;
         });
-        final RID last = new RID(record[0].getBucketId(), chunks.getLast());
+        final RID last = new RID(record[0].getBucketId(), chunks.get(chunks.size() - 1));
         onSlot(last, page -> {
           page.writeLong(linkOffset(page, last), LocalBucket.nextChunkLinkOf(0L));
           return 0L;
@@ -1056,7 +1056,7 @@ class BucketChunkChainTest {
         final VertexType type = db.getSchema().createVertexType(TYPE, 1);
         type.createProperty("id", Type.INTEGER);
         type.createProperty("data", Type.STRING);
-        bucketIdHolder[0] = type.getBuckets(false).getFirst().getFileId();
+        bucketIdHolder[0] = type.getBuckets(false).get(0).getFileId();
       });
 
       final int pageSize = ((PaginatedComponentFile) db.getFileManager().getFile(bucketIdHolder[0])).getPageSize();
@@ -1328,7 +1328,7 @@ class BucketChunkChainTest {
     void theHeadChunkIsAccountedInThePageFreeSpaceStatistics() {
       database.transaction(() -> database.getSchema().createDocumentType("Accounted", 1).createProperty("v", Type.STRING));
 
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Accounted").getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Accounted").getBuckets(false).get(0);
       final RID chunked = sealFirstPage("Accounted");
 
       assertThat(bucket.getFreeSpaceHintForPage(0)).as("a page a spill has sealed has no free space left to offer")
@@ -1461,7 +1461,7 @@ class BucketChunkChainTest {
       assertThat((Long) bucketStats("Corrupted").get("totalMultiPageRecords")).as("the fixture must have spilled")
           .isEqualTo(1L);
 
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Corrupted").getBuckets(false).getFirst();
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Corrupted").getBuckets(false).get(0);
 
       database.begin();
       try {
@@ -1701,7 +1701,7 @@ class BucketChunkChainTest {
       bumper.join();
 
       if (!errors.isEmpty())
-        throw new AssertionError("the competing write failed: " + errors.getFirst(), errors.getFirst());
+        throw new AssertionError("the competing write failed: " + errors.get(0), errors.get(0));
       assertThat(committed).as("the delete must eventually commit").isTrue();
 
       assertThat(bucket.getFreeSpaceHintForPage(0)).as("a page can never be offered less than no free space")

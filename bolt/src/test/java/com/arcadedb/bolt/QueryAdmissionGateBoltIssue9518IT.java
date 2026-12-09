@@ -159,7 +159,7 @@ public class QueryAdmissionGateBoltIssue9518IT extends BaseBoltServerTest {
       assertThat(summary.metadata().get("has_more")).isEqualTo(false);
       assertThat(summary.records()).hasSize(rows);
       for (int i = 0; i < rows; i++)
-        assertThat(((Number) ((List<?>) summary.records().get(i)).getFirst()).intValue()).isEqualTo(i + 1);
+        assertThat(((Number) ((List<?>) summary.records().get(i)).get(0)).intValue()).isEqualTo(i + 1);
     }
     await().atMost(Duration.ofSeconds(30)).until(() -> gate.getRunning() == 0);
   }

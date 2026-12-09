@@ -95,6 +95,9 @@ class MongoWideDecimalReadTest {
 
   @Test
   void aDecimalOfMillionsOfDigitsIsReadWithoutConvertingItsDigits() {
+    // JDK17: BigDecimal/BigInteger.doubleValue() of millions of digits goes through their decimal string before JDK 21 (about 1.5 s
+    // here), so the CPU bound below only holds from Java 21
+    assumeTrue(Runtime.version().feature() >= 21, "BigDecimal/BigInteger.doubleValue() is not constant-time before Java 21");
     // 10^4999997: millions of digits and an exponent far beyond the largest one of a Decimal128
     final BigDecimal decimal = new BigDecimal(BigInteger.TEN.pow(WIDE_DIGITS), 3);
 
@@ -104,6 +107,9 @@ class MongoWideDecimalReadTest {
 
   @Test
   void anIntegerOfMillionsOfDigitsIsReadWithoutConvertingItsDigits() {
+    // JDK17: BigDecimal/BigInteger.doubleValue() of millions of digits goes through their decimal string before JDK 21 (about 1.5 s
+    // here), so the CPU bound below only holds from Java 21
+    assumeTrue(Runtime.version().feature() >= 21, "BigDecimal/BigInteger.doubleValue() is not constant-time before Java 21");
     final BigInteger integer = BigInteger.TEN.pow(WIDE_DIGITS).add(BigInteger.valueOf(7));
 
     assertThat(cpuMillisOf(() -> assertThat(convertedValue(integer)).isEqualTo(Double.POSITIVE_INFINITY))).as(

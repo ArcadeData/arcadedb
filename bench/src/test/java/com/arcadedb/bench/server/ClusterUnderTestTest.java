@@ -121,7 +121,7 @@ class ClusterUnderTestTest {
     }, nodes -> -1, () -> events.add("network closed"))).isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("leader");
     assertThat(events).contains("closed ha-0", "closed ha-1", "closed ha-2");
-    assertThat(events.getLast()).isEqualTo("network closed");
+    assertThat(events.get(events.size() - 1)).isEqualTo("network closed");
   }
 
   @Test
@@ -142,7 +142,7 @@ class ClusterUnderTestTest {
       return new FakeNode(events, "ha-" + i, null);
     }, nodes -> 0, () -> events.add("network closed"))).hasMessageContaining("boom");
     assertThat(events).contains("closed ha-0", "closed ha-2");
-    assertThat(events.getLast()).isEqualTo("network closed");
+    assertThat(events.get(events.size() - 1)).isEqualTo("network closed");
   }
 
   @Test

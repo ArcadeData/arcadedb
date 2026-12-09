@@ -25,7 +25,7 @@
     <parent>
         <groupId>com.arcadedb</groupId>
         <artifactId>arcadedb-parent</artifactId>
-        <version>26.11.1-SNAPSHOT</version>
+        <version>26.12.1-SNAPSHOT</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
@@ -36,9 +36,9 @@
     <properties>
         <!-- gremlin.version is defined in the parent pom so arcadedb-gremlin-it can share it -->
         <translation.version>1.0.4</translation.version>
-        <snakeyaml.version>2.6</snakeyaml.version>
-        <netty.version>4.2.13.Final</netty.version>
-        <commons-configuration2.version>2.14.0</commons-configuration2.version>
+        <snakeyaml.version>2.7</snakeyaml.version>
+        <netty.version>4.2.21.Final</netty.version>
+        <commons-configuration2.version>2.15.1</commons-configuration2.version>
         <commons-beanutils.version>1.11.0</commons-beanutils.version>
         <commons-lang3.version>3.22.0</commons-lang3.version>
         <!-- Both properties below are dictated by TinkerPop, not chosen by ArcadeDB.

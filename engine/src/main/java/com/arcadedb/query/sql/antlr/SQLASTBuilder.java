@@ -228,6 +228,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -673,13 +674,12 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       item.alias = visitIdentifier(ctx.identifier());
     item.expression = (Expression) visit(ctx.expression());
 
-    switch (ctx.facetBody()) {
-    case SQLParser.TermsFacetContext terms -> {
+    final SQLParser.FacetBodyContext facetBody = Objects.requireNonNull(ctx.facetBody());
+    if (facetBody instanceof SQLParser.TermsFacetContext terms) {
       item.kind = FacetItem.Kind.TERMS;
       for (final SQLParser.FacetTermsOptionContext option : terms.facetTermsOption())
         buildFacetTermsOption(item, option);
-    }
-    case SQLParser.RangesFacetContext ranges -> {
+    } else if (facetBody instanceof SQLParser.RangesFacetContext ranges) {
       item.kind = FacetItem.Kind.RANGES;
       item.ranges = new ArrayList<>(ranges.facetRange().size());
       for (final SQLParser.FacetRangeContext rangeCtx : ranges.facetRange()) {
@@ -694,8 +694,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         item.defaultLabel = decodeStringLiteral(ranges.STRING_LITERAL().getText());
       if (ranges.facetFilter() != null)
         item.filter = (WhereClause) visit(ranges.facetFilter().whereClause());
-    }
-    case SQLParser.HistogramFacetContext histogram -> {
+    } else if (facetBody instanceof SQLParser.HistogramFacetContext histogram) {
       item.kind = FacetItem.Kind.HISTOGRAM;
       item.calendar = histogram.CALENDAR() != null;
       final SQLParser.FacetIntervalContext interval = histogram.facetInterval();
@@ -714,26 +713,22 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         }
         buildFacetHistogramOption(item, option);
       }
-    }
-    case SQLParser.HierarchyFacetContext hierarchy -> {
+    } else if (facetBody instanceof SQLParser.HierarchyFacetContext hierarchy) {
       item.kind = FacetItem.Kind.HIERARCHY;
       for (final SQLParser.FacetHierarchyOptionContext option : hierarchy.facetHierarchyOption())
         buildFacetHierarchyOption(item, option);
-    }
-    case SQLParser.DistinctFacetContext distinct -> {
+    } else if (facetBody instanceof SQLParser.DistinctFacetContext distinct) {
       item.kind = FacetItem.Kind.DISTINCT;
       if (distinct.INTEGER_LITERAL() != null)
         item.precision = parseIntegerLiteral(distinct.INTEGER_LITERAL().getText()).longValue();
       if (distinct.facetFilter() != null)
         buildFacetFilter(item, distinct.facetFilter());
-    }
-    case SQLParser.StatsFacetContext stats -> {
+    } else if (facetBody instanceof SQLParser.StatsFacetContext stats) {
       item.kind = FacetItem.Kind.STATS;
       if (stats.facetFilter() != null)
         buildFacetFilter(item, stats.facetFilter());
-    }
-    default -> throw new CommandSQLParsingException("Unsupported facet: " + ctx.facetBody().getText());
-    }
+    } else
+      throw new CommandSQLParsingException("Unsupported facet: " + ctx.facetBody().getText());
     return item;
   }
 
@@ -5276,9 +5271,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
    */
   private static Identifier bareUnwindField(final Expression operand) {
     if (operand != null && operand.mathExpression instanceof final BaseExpression baseExpr && baseExpr.modifier == null
-        && baseExpr.identifier != null && baseExpr.identifier.levelZero == null
-        && baseExpr.identifier.suffix instanceof final SuffixIdentifier si && si.identifier != null)
-      return si.identifier;
+        && baseExpr.identifier != null && baseExpr.identifier.levelZero == null) {
+      final SuffixIdentifier si = baseExpr.identifier.suffix;
+      if (si != null && si.identifier != null)
+        return si.identifier;
+    }
     return null;
   }
 

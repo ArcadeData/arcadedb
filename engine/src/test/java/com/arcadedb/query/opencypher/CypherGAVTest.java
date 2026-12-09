@@ -1526,7 +1526,7 @@ class CypherGAVTest {
 
     private static long allocatedBytes() {
       final ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-      return bean.getThreadAllocatedBytes(Thread.currentThread().threadId());
+      return bean.getThreadAllocatedBytes(Thread.currentThread().getId());
     }
   }
 

@@ -218,7 +218,7 @@ public class RemoteDatabaseFacetsIT extends BaseGraphServerTest {
       final List<Map<String, Object>> remoteRows = rows(remote, sql);
       assertThat(remoteRows).hasSize(6);
       assertThat(remoteRows).isEqualTo(rows(getServerDatabase(0, getDatabaseName()), sql));
-      assertThat(remoteRows.getFirst().get("count")).isInstanceOf(Long.class);
+      assertThat(remoteRows.get(0).get("count")).isInstanceOf(Long.class);
     }
   }
 

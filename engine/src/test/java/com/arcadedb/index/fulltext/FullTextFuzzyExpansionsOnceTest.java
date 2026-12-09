@@ -181,7 +181,7 @@ class FullTextFuzzyExpansionsOnceTest extends TestHelper {
   }
 
   private TypeIndex typeIndex(final String type) {
-    return database.getSchema().getType(type).getIndexesByProperties("t").getFirst();
+    return database.getSchema().getType(type).getIndexesByProperties("t").get(0);
   }
 
   private static long postingsOf(final TypeIndex typeIndex) {

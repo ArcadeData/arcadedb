@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.remote.RemoteDatabase;
@@ -746,8 +747,11 @@ class HttpTransactionSessionIT {
 
     /** A client per request, closed with it: a client kept in a field leaves its selector thread behind for every test instance. */
     private static HttpResponse<String> send(final HttpRequest request) throws Exception {
-      try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpClient client = HttpClient.newHttpClient();
+      try {
         return client.send(request, BodyHandlers.ofString());
+      } finally {
+        HttpClientLifecycle.close(client);
       }
     }
 
@@ -911,8 +915,11 @@ class HttpTransactionSessionIT {
           .POST(HttpRequest.BodyPublishers.ofString(body));
       if (session != null)
         request.header(HttpSessionManager.ARCADEDB_SESSION_ID, session);
-      try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpClient client = HttpClient.newHttpClient();
+      try {
         return client.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      } finally {
+        HttpClientLifecycle.close(client);
       }
     }
   }

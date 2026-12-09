@@ -42,7 +42,7 @@ class LocalBucketHeldPositionTest extends TestHelper {
   }
 
   private LocalBucket bucket() {
-    return (LocalBucket) database.getSchema().getType("Doc").getBuckets(false).getFirst();
+    return (LocalBucket) database.getSchema().getType("Doc").getBuckets(false).get(0);
   }
 
   private List<RID> create(final int count) {
@@ -108,7 +108,7 @@ class LocalBucketHeldPositionTest extends TestHelper {
   @Test
   void aPageEmptiedWhileHeldIsNotAppendedToUntilReleased() throws InterruptedException {
     final List<RID> rids = create(1);
-    final RID only = rids.getFirst();
+    final RID only = rids.get(0);
 
     bucket().holdPosition(only.getPosition());
     delete(only);

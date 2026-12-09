@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.UnknownFunctionException;
@@ -520,8 +521,11 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", language).put("command", command).toString()))
         .build();
-    try (final HttpClient client = HttpClient.newHttpClient()) {
+    final HttpClient client = HttpClient.newHttpClient();
+    try {
       return client.send(request, HttpResponse.BodyHandlers.ofString());
+    } finally {
+      HttpClientLifecycle.close(client);
     }
   }
 

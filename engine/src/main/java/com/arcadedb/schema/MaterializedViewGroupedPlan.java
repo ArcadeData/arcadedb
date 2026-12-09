@@ -163,7 +163,7 @@ final class MaterializedViewGroupedPlan {
           || from.inputParam != null || from.inputParams != null)
         return null;
       final String sourceType = from.identifier.getStringValue();
-      if (!sourceType.equals(sourceTypes.getFirst()))
+      if (!sourceType.equals(sourceTypes.get(0)))
         return null;
 
       // a subquery anywhere, the WHERE included, reads more than the record

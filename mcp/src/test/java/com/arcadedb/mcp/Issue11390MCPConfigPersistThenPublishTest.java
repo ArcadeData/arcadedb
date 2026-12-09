@@ -27,6 +27,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.net.URI;
+import com.arcadedb.network.HttpClientLifecycle;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -149,8 +150,11 @@ class Issue11390MCPConfigPersistThenPublishTest extends BaseGraphServerTest {
   }
 
   private static HttpResponse<String> send(final HttpRequest request) throws Exception {
-    try (final HttpClient client = HttpClient.newHttpClient()) {
+    final HttpClient client = HttpClient.newHttpClient();
+    try {
       return client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    } finally {
+      HttpClientLifecycle.close(client);
     }
   }
 }

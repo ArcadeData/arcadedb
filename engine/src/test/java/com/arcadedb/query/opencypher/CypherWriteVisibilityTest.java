@@ -373,7 +373,7 @@ class CypherWriteVisibilityTest {
       setup("CREATE (:A {k: 0})");
       final List<Result> rows = drain("MATCH (n:A) REMOVE n:A SET n:A RETURN labels(n) AS l");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().<List<String>>getProperty("l")).containsExactly("A");
+      assertThat(rows.get(0).<List<String>>getProperty("l")).containsExactly("A");
       assertThat(graph()).containsExactly("[A]{k=0}");
     }
 
@@ -686,8 +686,8 @@ class CypherWriteVisibilityTest {
     void indexOrderedDescendingReturnRaisesEveryKeyOnceInOrder() {
       final List<Result> rows = drain("MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000 RETURN n.k AS k ORDER BY k DESC");
       assertThat(rows).hasSize(N);
-      assertThat(rows.getFirst().<Number>getProperty("k").intValue()).isEqualTo(N + 1000);
-      assertThat(rows.getLast().<Number>getProperty("k").intValue()).isEqualTo(1001);
+      assertThat(rows.get(0).<Number>getProperty("k").intValue()).isEqualTo(N + 1000);
+      assertThat(rows.get(rows.size() - 1).<Number>getProperty("k").intValue()).isEqualTo(1001);
       assertRaisedOnce(1000);
     }
 
@@ -1456,7 +1456,7 @@ class CypherWriteVisibilityTest {
       assertThat(explain(query)).contains(EAGER);
       final List<Result> rows = run(query);
       assertThat(rows).hasSize(150);
-      final Object first = rows.getFirst().getProperty("c");
+      final Object first = rows.get(0).getProperty("c");
       for (final Result row : rows)
         assertThat((Object) row.getProperty("c")).isEqualTo(first);
     }
@@ -1682,7 +1682,7 @@ class CypherWriteVisibilityTest {
         final long previous = number(row.getProperty("i")) - 1;
         assertThat(number(row.getProperty("before"))).isEqualTo(previous);
         assertThat(number(row.getProperty("chained"))).isEqualTo(previous);
-        assertThat(number(((List<?>) row.getProperty("listed")).getFirst())).isEqualTo(previous);
+        assertThat(number(((List<?>) row.getProperty("listed")).get(0))).isEqualTo(previous);
         assertThat(number(((Map<?, ?>) row.getProperty("projected")).get("c"))).isEqualTo(previous);
         assertThat(number(((Map<?, ?>) row.getProperty("all")).get("c"))).isEqualTo(previous);
         assertThat(number(((Map<?, ?>) row.getProperty("props")).get("c"))).isEqualTo(previous);

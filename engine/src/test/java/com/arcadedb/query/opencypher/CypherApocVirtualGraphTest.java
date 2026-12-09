@@ -83,7 +83,7 @@ class CypherApocVirtualGraphTest {
     private Result single(final String cypher) {
       final List<Result> rows = run(cypher);
       assertThat(rows).as(cypher).hasSize(1);
-      return rows.getFirst();
+      return rows.get(0);
     }
 
     private static long longOf(final Object value) {

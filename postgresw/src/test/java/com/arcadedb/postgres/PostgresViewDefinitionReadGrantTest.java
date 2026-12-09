@@ -118,14 +118,14 @@ class PostgresViewDefinitionReadGrantTest {
   private Object functionOverAReadableRelation(final String call) {
     final List<Map<String, Object>> rows = answer("select " + call + " as d from pg_class where relname = 'Catalog'");
     assertThat(rows).hasSize(1);
-    return rows.getFirst().get("d");
+    return rows.get(0).get("d");
   }
 
   private int ruleOf(final String viewName) {
     final List<Map<String, Object>> rows = answer(
         "select r.oid as rule from pg_rewrite r join pg_class c on c.oid = r.ev_class where c.relname = '" + viewName + "'");
     assertThat(rows).hasSize(1);
-    return ((Number) rows.getFirst().get("rule")).intValue();
+    return ((Number) rows.get(0).get("rule")).intValue();
   }
 
   private List<Map<String, Object>> answer(final String query) {

@@ -184,7 +184,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       if (inProperty == null)
         return equalities;
       final LinkedHashMap<String, Object> all = new LinkedHashMap<>(equalities);
-      all.put(inProperty, inValues.getFirst());
+      all.put(inProperty, inValues.get(0));
       return all;
     }
   }
@@ -692,7 +692,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
     boolean whole = true;
     // the values are read in the caller's context, which is not meant to be shared between threads
     synchronized (this) {
-      for (final BooleanExpression conjunct : blocks.getFirst().getSubBlocks()) {
+      for (final BooleanExpression conjunct : blocks.get(0).getSubBlocks()) {
         if (conjunct instanceof InCondition in) {
           final String property = propertyName(in.getLeft());
           final List<Object> values = property == null || inProperty != null ? null : constantsOf(in);

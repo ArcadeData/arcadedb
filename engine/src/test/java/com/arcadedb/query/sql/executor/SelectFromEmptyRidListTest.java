@@ -59,7 +59,7 @@ class SelectFromEmptyRidListTest extends TestHelper {
 
     final List<Result> count = query("SELECT count(*) AS c FROM []");
     assertThat(count).hasSize(1);
-    assertThat(count.getFirst().<Long>getProperty("c")).isZero();
+    assertThat(count.get(0).<Long>getProperty("c")).isZero();
   }
 
   /**
@@ -73,7 +73,7 @@ class SelectFromEmptyRidListTest extends TestHelper {
 
     final List<Result> one = query("SELECT FROM [" + rid[0] + "]");
     assertThat(one).hasSize(1);
-    assertThat(one.getFirst().<Integer>getProperty("x")).isEqualTo(1);
+    assertThat(one.get(0).<Integer>getProperty("x")).isEqualTo(1);
 
     final List<Result> list = query("SELECT FROM [" + rid[0] + ", " + rid[0] + "]");
     assertThat(list).hasSize(2);
@@ -108,16 +108,16 @@ class SelectFromEmptyRidListTest extends TestHelper {
     database.transaction(() -> {
       final List<Result> updated = command("UPDATE [] SET x = 2");
       assertThat(updated).hasSize(1);
-      assertThat(updated.getFirst().<Long>getProperty("count")).isZero();
+      assertThat(updated.get(0).<Long>getProperty("count")).isZero();
 
       final List<Result> deleted = command("DELETE FROM []");
       assertThat(deleted).hasSize(1);
-      assertThat(deleted.getFirst().<Long>getProperty("count")).isZero();
+      assertThat(deleted.get(0).<Long>getProperty("count")).isZero();
     });
 
     final List<Result> rows = query("SELECT x FROM D");
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<Integer>getProperty("x")).isEqualTo(1);
+    assertThat(rows.get(0).<Integer>getProperty("x")).isEqualTo(1);
   }
 
   /**

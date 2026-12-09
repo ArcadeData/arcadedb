@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
@@ -54,6 +55,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Regression tests for the buckets of a type and the attach of a super type, one nested class per fixed issue.
@@ -102,7 +104,7 @@ class TypeBucketTest {
     @Test
     void getBucketByIdIfExistsStillReturnsARealBucket() {
       database.getSchema().createDocumentType("Doc", 1);
-      final int bucketId = database.getSchema().getType("Doc").getBuckets(false).getFirst().getFileId();
+      final int bucketId = database.getSchema().getType("Doc").getBuckets(false).get(0).getFileId();
 
       final LocalSchema schema = database.getSchema().getEmbedded();
       assertThat(schema.getBucketByIdIfExists(bucketId)).isNotNull();
@@ -117,7 +119,7 @@ class TypeBucketTest {
       assertThat(schema.getBucketByNameIfExists("NoSuchBucket")).isNull();
 
       database.getSchema().createDocumentType("Doc", 1);
-      final String bucketName = database.getSchema().getType("Doc").getBuckets(false).getFirst().getName();
+      final String bucketName = database.getSchema().getType("Doc").getBuckets(false).get(0).getName();
       assertThat(schema.getBucketByNameIfExists(bucketName)).isNotNull();
     }
 
@@ -230,7 +232,7 @@ class TypeBucketTest {
     void insertFromASelectResolvesAParameterizedBucketName() {
       database.getSchema().createDocumentType("Doc", 1);
       database.getSchema().createDocumentType("Copy", 1);
-      final String target = database.getSchema().getType("Copy").getBuckets(false).getFirst().getName();
+      final String target = database.getSchema().getType("Copy").getBuckets(false).get(0).getName();
 
       database.transaction(() -> {
         database.newDocument("Doc").set("k", 1).save();
@@ -248,7 +250,7 @@ class TypeBucketTest {
     void insertIntoAKnownBucketFromASelectStillWorks() {
       database.getSchema().createDocumentType("Doc", 1);
       database.getSchema().createDocumentType("Copy", 1);
-      final String target = database.getSchema().getType("Copy").getBuckets(false).getFirst().getName();
+      final String target = database.getSchema().getType("Copy").getBuckets(false).get(0).getName();
 
       database.transaction(() -> {
         database.newDocument("Doc").set("k", 1).save();
@@ -302,7 +304,7 @@ class TypeBucketTest {
     @Test
     void selectFromAKnownBucketByIdStillWorks() {
       database.getSchema().createDocumentType("Doc", 1);
-      final int bucketId = database.getSchema().getType("Doc").getBuckets(false).getFirst().getFileId();
+      final int bucketId = database.getSchema().getType("Doc").getBuckets(false).get(0).getFileId();
 
       database.transaction(() -> database.newDocument("Doc").set("k", 1).save());
 
@@ -315,7 +317,7 @@ class TypeBucketTest {
     @Test
     void insertIntoAKnownBucketStillWorks() {
       database.getSchema().createDocumentType("Doc", 1);
-      final String bucketName = database.getSchema().getType("Doc").getBuckets(false).getFirst().getName();
+      final String bucketName = database.getSchema().getType("Doc").getBuckets(false).get(0).getName();
 
       database.transaction(() -> database.command("sql", "insert into bucket:" + bucketName + " set k = 1").close());
 
@@ -423,7 +425,7 @@ class TypeBucketTest {
       final List<Record> scanned = new ArrayList<>();
       database.scanBucket("x", scanned::add);
       assertThat(scanned).hasSize(1);
-      assertThat(((Document) scanned.getFirst()).getInteger("id")).isEqualTo(1);
+      assertThat(((Document) scanned.get(0)).getInteger("id")).isEqualTo(1);
     }
 
     @Test
@@ -689,7 +691,7 @@ class TypeBucketTest {
       // DUPLICATE CREATED A SECOND COMPONENT BESIDE THE FIRST ATTEMPT'S, AND THE BUCKET STAYED ATTACHED WITH BOTH
       createSuperTypeHolding("x");
       final DocumentType a = database.getSchema().createDocumentType("A", 1);
-      final String bucketName = a.getBuckets(false).getFirst().getName();
+      final String bucketName = a.getBuckets(false).get(0).getName();
       database.transaction(() -> database.newDocument("A").set("k", "x").save());
       a.removeBucket(database.getSchema().getBucketByName(bucketName));
 
@@ -718,7 +720,7 @@ class TypeBucketTest {
       // EARLIER WORK, AND THE COMPONENTS THE ATTEMPT CREATED ARE DROPPED, NOT LEFT BEHIND AS FILES NO INDEX OWNS
       createSuperTypeHolding("x");
       final DocumentType a = database.getSchema().createDocumentType("A", 1);
-      final String bucketName = a.getBuckets(false).getFirst().getName();
+      final String bucketName = a.getBuckets(false).get(0).getName();
       database.transaction(() -> database.newDocument("A").set("k", "x").save());
       a.removeBucket(database.getSchema().getBucketByName(bucketName));
 
@@ -828,6 +830,71 @@ class TypeBucketTest {
         assertThat(r.<Collection<?>>getProperty("corruptedIndexes")).isNullOrEmpty();
         assertThat(r.<Collection<?>>getProperty("incompleteIndexes")).isNullOrEmpty();
       }
+    }
+  }
+
+  /**
+   * Issue #12436: {@code CREATE ... TYPE X BUCKET <id>} read the name of the bucket before checking it was named by name, so a bucket
+   * given by its id crashed the statement with a raw {@code NullPointerException} and the branch that looks the id up was never
+   * reached. A bucket named by its id has no name to create: it has to exist already, and then it is the type's own.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class CreateTypeBucketById extends TestHelper {
+
+    // Regression: #12436
+    @Test
+    void anExistingBucketNamedByItsIdBecomesTheBucketOfTheType() {
+      database.command("sql", "CREATE BUCKET Spare12436");
+      final int bucketId = database.getSchema().getBucketByName("Spare12436").getFileId();
+
+      database.command("sql", "CREATE DOCUMENT TYPE ById12436 BUCKET " + bucketId);
+
+      final List<Bucket> buckets = database.getSchema().getType("ById12436").getBuckets(false);
+      assertThat(buckets).hasSize(1);
+      assertThat(buckets.get(0).getName()).isEqualTo("Spare12436");
+      assertThat(database.getSchema().getTypeByBucketName("Spare12436").getName()).isEqualTo("ById12436");
+
+      database.transaction(() -> database.command("sql", "INSERT INTO ById12436 SET x = 1"));
+
+      try (final ResultSet resultSet = database.query("sql", "SELECT count(@rid) AS n FROM bucket:Spare12436")) {
+        assertThat(resultSet.next().<Long>getProperty("n")).as("the record landed in the bucket given by its id").isEqualTo(1L);
+      }
+    }
+
+    // Regression: #12436
+    @Test
+    void aVertexTypeTakesABucketNamedByItsIdToo() {
+      database.command("sql", "CREATE BUCKET SpareVertices12436");
+      final int bucketId = database.getSchema().getBucketByName("SpareVertices12436").getFileId();
+
+      database.command("sql", "CREATE VERTEX TYPE VertexById12436 BUCKET " + bucketId);
+
+      assertThat(database.getSchema().getType("VertexById12436").getBuckets(false)).extracting(Bucket::getName)
+          .containsExactly("SpareVertices12436");
+    }
+
+    // Regression: #12436
+    @Test
+    void aBucketNamedByAnIdNobodyHoldsIsASchemaErrorAndCreatesNothing() {
+      final Throwable refused = catchThrowable(() -> database.command("sql", "CREATE DOCUMENT TYPE Unknown12436 BUCKET 999999"));
+
+      assertThat(refused).isInstanceOf(SchemaException.class).hasMessageContaining("999999");
+      assertThat(database.getSchema().existsType("Unknown12436")).isFalse();
+    }
+
+    // Regression: #12436
+    @Test
+    void aBucketAnotherTypeOwnsIsRefusedAndTheOwnerKeepsIt() {
+      database.command("sql", "CREATE DOCUMENT TYPE Owner12436");
+      final Bucket owned = database.getSchema().getType("Owner12436").getBuckets(false).get(0);
+
+      final Throwable refused = catchThrowable(() -> database.command("sql", "CREATE DOCUMENT TYPE Thief12436 BUCKET " + owned.getFileId()));
+
+      assertThat(refused).isInstanceOf(SchemaException.class).hasMessageContaining("already associated to the type 'Owner12436'");
+      assertThat(database.getSchema().existsType("Thief12436")).isFalse();
+      assertThat(database.getSchema().getTypeByBucketName(owned.getName()).getName()).isEqualTo("Owner12436");
     }
   }
 }

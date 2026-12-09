@@ -266,7 +266,7 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     @Test
     void aBucketATypeKeepsForItsOwnUseIsRefusedAs400() throws Exception {
       final Database database = getServerDatabase(0, getDatabaseName());
-      final String vertexBucket = database.getSchema().getType(V).getBuckets(false).getFirst().getName();
+      final String vertexBucket = database.getSchema().getType(V).getBuckets(false).get(0).getName();
       final String edgeList = InternalBucketNaming.outEdgesBucketName(vertexBucket);
       final long segments = database.countBucket(edgeList);
       assertThat(segments).isPositive();

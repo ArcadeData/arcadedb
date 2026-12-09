@@ -2381,7 +2381,7 @@ public class CypherExecutionPlan {
    * <p>
    * <b>This is a wider shape than the one the ordinary push-down accepts</b>, which is a {@code RETURN} of exactly one
    * count item. {@code RETURN *} and a projection of several non-aggregating items are both accepted here, and both
-   * are outside what {@code CypherUncorrelatedSubqueryCountPushDownIssue5686Test} asserts
+   * are outside what {@code CypherCountPushDownRegressionTest.UncorrelatedSubqueryCountPushDown} asserts
    * {@link CypherReferencedVariables} models - that tie is about the other entry point and does not carry over to
    * this one. What makes the widening safe is that no projection can add or drop a row, so the row count is the match
    * count whatever the body names - the seed row included, since a seeded body's projection cannot change how many
@@ -2548,10 +2548,10 @@ public class CypherExecutionPlan {
     final List<MatchClause> matchClauses = statement.getMatchClauses();
     if (matchClauses == null || matchClauses.isEmpty())
       return false;
-    final MatchClause first = matchClauses.getFirst();
+    final MatchClause first = matchClauses.get(0);
     if (first.isOptional() || !first.hasPathPatterns())
       return false;
-    final PathPattern path = first.getPathPatterns().getFirst();
+    final PathPattern path = first.getPathPatterns().get(0);
     if (path instanceof ShortestPathPattern)
       return false;
     final NodePattern node = path.getFirstNode();

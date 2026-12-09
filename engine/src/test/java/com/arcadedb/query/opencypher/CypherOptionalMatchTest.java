@@ -26,20 +26,23 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * OPTIONAL MATCH: identity batches, zero-length paths, barriers before CALL and aggregation scope after UNWIND.
+ * OPTIONAL MATCH: identity batches, zero-length paths, barriers before CALL, aggregation scope after UNWIND, CASE over an optional
+ * relationship, named paths in an optional pattern and a standalone OPTIONAL MATCH across pull batches.
  * <p>
  * Each nested class holds the regression tests of the GitHub issue its name carries.
  */
@@ -630,6 +633,410 @@ class CypherOptionalMatchTest {
       assertThat(rows).hasSize(1);
       assertThat(rows.get(0).<Object>getProperty("end")).isEqualTo(Map.of("n", 2));
       assertThat(rows.get(0).<Object>getProperty("start")).isEqualTo(Map.of("n", 1, "v", 1L));
+    }
+  }
+
+  /**
+   * Regression test for issue #5137: {@code CASE WHEN r IS NOT NULL} mis-evaluates a relationship
+   * variable introduced by a preceding {@code OPTIONAL MATCH}.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class CaseOptionalMatchRel {
+    private Database database;
+
+    @BeforeEach
+    void setup() {
+      database = new DatabaseFactory("./target/databases/cyphercase5137").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", """
+            CREATE
+              (a:User {id: 1, active: true}),
+              (b:User {id: 2, active: true}),
+              (c:User {active: false}),
+              (a)-[:FRIEND]->(c)
+            """);
+      });
+    }
+
+    @AfterEach
+    void teardown() {
+      if (database != null)
+        database.drop();
+    }
+
+    // Regression: #5137
+    @Test
+    void diagnosticRawPredVsCasePred() {
+      database.transaction(() -> {
+        final ResultSet rs = database.query("opencypher", """
+            MATCH (u:User {active: true})
+            OPTIONAL MATCH (u)-[r:FRIEND]->(:User)
+            RETURN
+              u.id AS id,
+              r IS NOT NULL AS raw_pred,
+              CASE WHEN r IS NOT NULL THEN 1 ELSE 0 END AS case_pred
+            ORDER BY id
+            """);
+
+        final Map<Object, Result> byId = new HashMap<>();
+        while (rs.hasNext()) {
+          final Result r = rs.next();
+          byId.put(r.getProperty("id"), r);
+        }
+
+        assertThat(byId).hasSize(2);
+
+        // User 1 has a FRIEND relationship
+        assertThat((Boolean) byId.get(1).getProperty("raw_pred")).isTrue();
+        assertThat(((Number) byId.get(1).getProperty("case_pred")).intValue()).isEqualTo(1);
+
+        // User 2 has no FRIEND relationship
+        assertThat((Boolean) byId.get(2).getProperty("raw_pred")).isFalse();
+        assertThat(((Number) byId.get(2).getProperty("case_pred")).intValue()).isEqualTo(0);
+      });
+    }
+
+    // Regression: #5137
+    @Test
+    void withCaseThenReturn() {
+      database.transaction(() -> {
+        final ResultSet rs = database.query("opencypher", """
+            MATCH (u:User {active: true})
+            OPTIONAL MATCH (u)-[r:FRIEND]->(:User)
+            WITH u, CASE WHEN r IS NOT NULL THEN 1 ELSE 0 END AS b
+            RETURN u.id AS id, b
+            ORDER BY id
+            """);
+
+        final Map<Object, Object> byId = new HashMap<>();
+        while (rs.hasNext()) {
+          final Result r = rs.next();
+          byId.put(r.getProperty("id"), r.getProperty("b"));
+        }
+        assertThat(((Number) byId.get(1)).intValue()).isEqualTo(1);
+        assertThat(((Number) byId.get(2)).intValue()).isEqualTo(0);
+      });
+    }
+
+    // Regression: #5137
+    @Test
+    void directSetWithCase() {
+      database.transaction(() -> {
+        database.command("opencypher", """
+            MATCH (u:User {active: true})
+            OPTIONAL MATCH (u)-[r:FRIEND]->(:User)
+            SET u.boundary = CASE WHEN r IS NOT NULL THEN 1 ELSE 0 END
+            """);
+      });
+
+      database.transaction(() -> {
+        final ResultSet rs = database.query("opencypher", """
+            MATCH (u:User)
+            WHERE u.id IS NOT NULL
+            RETURN u.id AS id, u.boundary AS boundary
+            ORDER BY id
+            """);
+        final Map<Object, Object> byId = new HashMap<>();
+        while (rs.hasNext()) {
+          final Result r = rs.next();
+          byId.put(r.getProperty("id"), r.getProperty("boundary"));
+        }
+        assertThat(((Number) byId.get(1)).intValue()).isEqualTo(1);
+        assertThat(((Number) byId.get(2)).intValue()).isEqualTo(0);
+      });
+    }
+
+    // Regression: #5137
+    @Test
+    void withCasePredicateThenSet() {
+      database.transaction(() -> {
+        database.command("opencypher", """
+            MATCH (u:User {active: true})
+            OPTIONAL MATCH (u)-[r:FRIEND]->(:User)
+            WITH u, CASE WHEN r IS NOT NULL THEN 1 ELSE 0 END AS b
+            SET u.boundary = b
+            """);
+      });
+
+      database.transaction(() -> {
+        final ResultSet rs = database.query("opencypher", """
+            MATCH (u:User)
+            WHERE u.id IS NOT NULL
+            RETURN u.id AS id, u.boundary AS boundary
+            ORDER BY id
+            """);
+
+        final Map<Object, Object> boundaryById = new HashMap<>();
+        while (rs.hasNext()) {
+          final Result r = rs.next();
+          boundaryById.put(r.getProperty("id"), r.getProperty("boundary"));
+        }
+
+        assertThat(((Number) boundaryById.get(1)).intValue()).isEqualTo(1);
+        assertThat(((Number) boundaryById.get(2)).intValue()).isEqualTo(0);
+      });
+    }
+  }
+
+  /**
+   * Regression test for issue #6544: an OPTIONAL MATCH that carries a single-node named path
+   * ({@code p = (n)}) alongside other pattern parts must bind the path variable exactly when the
+   * whole pattern matches, whatever position the named path takes in the comma-separated list.
+   * <p>
+   * The reported symptom was a query whose row count changed when an identity {@code CASE}
+   * projection was appended: the named path was dropped from the plan, so {@code WHERE p1 IS NOT
+   * NULL} filtered the only row away.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class OptionalMatchIdentityProjection {
+    private Database database;
+
+    @BeforeEach
+    void setup() {
+      database = new DatabaseFactory("./target/databases/cypher6544").create();
+      database.transaction(() -> database.command("opencypher", "CREATE (a:V {id: 38})-[:R {k9: [1]}]->(b:V {id: 39})"));
+    }
+
+    @AfterEach
+    void teardown() {
+      if (database != null)
+        database.drop();
+    }
+
+    private List<Result> rows(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+
+    // Regression: #6544
+    /**
+     * The two queries of the issue: identical apart from a projection that returns every variable
+     * unchanged, so they must agree on the number of rows.
+     */
+    @Test
+    void identityProjectionDoesNotChangeCardinality() {
+      database.transaction(() -> {
+        final String control = """
+            OPTIONAL MATCH () <-[r0:R]-(n0:V), p1 = (n0), (n0)
+            WHERE all(item IN r0.k9 WHERE item IS NOT NULL)
+            WITH *
+            WHERE n0 IS NOT NULL AND p1 IS NOT NULL
+            ORDER BY n0 ASC, p1 ASC
+            RETURN null AS relationships
+            """;
+        final String identityProjection = """
+            OPTIONAL MATCH () <-[r0:R]-(n0:V), p1 = (n0), (n0)
+            WHERE all(item IN r0.k9 WHERE item IS NOT NULL)
+            WITH *
+            WHERE n0 IS NOT NULL AND p1 IS NOT NULL
+            ORDER BY n0 ASC, p1 ASC
+            WITH CASE WHEN n0 IS NULL THEN null ELSE n0 END AS n0,
+                 CASE WHEN r0 IS NULL THEN null ELSE r0 END AS r0,
+                 CASE WHEN p1 IS NULL THEN null ELSE p1 END AS p1
+            RETURN null AS relationships
+            """;
+
+        assertThat(rows(control)).hasSize(1);
+        assertThat(rows(identityProjection)).hasSize(1);
+      });
+    }
+
+    // Regression: #6544
+    /**
+     * The same pattern returning its variables: the named path over the traversed node is bound.
+     */
+    @Test
+    void namedPathAfterRelationshipPartIsBound() {
+      database.transaction(() -> {
+        final List<Result> rows = rows("""
+            OPTIONAL MATCH () <-[r0:R]-(n0:V), p1 = (n0), (n0)
+            RETURN n0.id AS id, r0.k9 AS k9, p1
+            """);
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).<Object>getProperty("id")).isEqualTo(38);
+        assertThat(rows.get(0).<Object>getProperty("p1")).isNotNull();
+      });
+    }
+
+    // Regression: #6544
+    /**
+     * The mirror image: the named path comes first, over a variable already bound by an earlier
+     * clause. It used to be built into the plan and then dropped when the following pattern part
+     * re-seated the head of the OPTIONAL chain.
+     */
+    @Test
+    void namedPathBeforeRelationshipPartIsBound() {
+      database.transaction(() -> {
+        final List<Result> rows = rows("""
+            MATCH (x:V)
+            OPTIONAL MATCH p = (x), (x)-[r:R]->(z)
+            RETURN x.id AS id, p, z.id AS zid
+            ORDER BY id
+            """);
+
+        assertThat(rows).hasSize(2);
+        // The whole optional pattern matches for the vertex with the outgoing edge: both variables bind.
+        assertThat(rows.get(0).<Object>getProperty("id")).isEqualTo(38);
+        assertThat(rows.get(0).<Object>getProperty("zid")).isEqualTo(39);
+        assertThat(rows.get(0).<Object>getProperty("p")).isNotNull();
+        // No outgoing edge: the pattern does not match, so the path is null as well.
+        assertThat(rows.get(1).<Object>getProperty("id")).isEqualTo(39);
+        assertThat(rows.get(1).<Object>getProperty("zid")).isNull();
+        assertThat(rows.get(1).<Object>getProperty("p")).isNull();
+      });
+    }
+
+    // Regression: #6544
+    /**
+     * A named path over a bound variable, on its own, still binds one path per input row. This shape
+     * cannot regress the way the ones above can - with no other pattern part there is nothing to
+     * re-seat the chain head, and the pattern cannot fail to match - so it pins the shape, not the
+     * bug: it passes with and without the fix.
+     */
+    @Test
+    void namedPathAloneOverBoundVariable() {
+      database.transaction(() -> {
+        final List<Result> rows = rows("""
+            MATCH (x:V)
+            OPTIONAL MATCH p = (x)
+            RETURN x.id AS id, p
+            ORDER BY id
+            """);
+
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).<Object>getProperty("p")).isNotNull();
+        assertThat(rows.get(1).<Object>getProperty("p")).isNotNull();
+      });
+    }
+
+    // Regression: #6544
+    /**
+     * When the optional pattern does not match, every variable it introduces - the named path
+     * included - is null, and the input row survives.
+     */
+    @Test
+    void unmatchedOptionalNullsTheNamedPath() {
+      database.transaction(() -> {
+        final List<Result> driven = rows("""
+            MATCH (x:V)
+            OPTIONAL MATCH p = (x), (x)-[r:NONE]->(z)
+            RETURN x.id AS id, p, z
+            ORDER BY id
+            """);
+        assertThat(driven).hasSize(2);
+        for (final Result row : driven) {
+          assertThat(row.<Object>getProperty("p")).isNull();
+          assertThat(row.<Object>getProperty("z")).isNull();
+        }
+
+        final List<Result> standalone = rows("""
+            OPTIONAL MATCH () <-[r0:R]-(n0:V {id: 999}), p1 = (n0), (n0)
+            RETURN n0, r0, p1
+            """);
+        assertThat(standalone).hasSize(1);
+        assertThat(standalone.get(0).<Object>getProperty("n0")).isNull();
+        assertThat(standalone.get(0).<Object>getProperty("r0")).isNull();
+        assertThat(standalone.get(0).<Object>getProperty("p1")).isNull();
+      });
+    }
+  }
+
+  /**
+   * Regression test for issue #6668: a standalone {@code OPTIONAL MATCH} used as the first clause
+   * of a query kept its match cursor in a local variable that was re-created on every
+   * {@code fetchMore} call, so once the pattern had more rows than the pull batch size (100) it
+   * re-ran the scan from the beginning on every subsequent batch, emitting the first 100 rows
+   * repeatedly and never terminating.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class StandaloneOptionalMatchPullBatch {
+    private static final int NODE_COUNT = 250;
+
+    private Database database;
+
+    @BeforeEach
+    void setup() {
+      database = new DatabaseFactory("./target/databases/cypher6668").create();
+      database.transaction(() -> {
+        for (int i = 0; i < NODE_COUNT; i++)
+          database.command("opencypher", "CREATE (:Person {id: $id})", java.util.Map.of("id", i));
+      });
+    }
+
+    @AfterEach
+    void teardown() {
+      if (database != null)
+        database.drop();
+    }
+
+    private List<Result> rows(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+
+    // Regression: #6668
+    /**
+     * A standalone leading OPTIONAL MATCH whose cardinality exceeds the 100-row pull batch must
+     * terminate and emit each matched node exactly once, not repeat the first batch forever.
+     */
+    @Test
+    void standaloneOptionalMatchExceedingPullBatchTerminatesWithoutDuplicates() {
+      database.transaction(() -> {
+        final List<Result> rows = rows("OPTIONAL MATCH (n:Person) RETURN n.id AS id");
+
+        assertThat(rows).hasSize(NODE_COUNT);
+
+        final Set<Object> ids = new HashSet<>();
+        for (final Result row : rows)
+          ids.add(row.getProperty("id"));
+        assertThat(ids).hasSize(NODE_COUNT);
+      });
+    }
+
+    // Regression: #6668
+    /**
+     * The no-match case must still resolve to a single all-NULL row once the (empty) pattern scan
+     * is exhausted.
+     */
+    @Test
+    void standaloneOptionalMatchWithNoMatchesEmitsSingleNullRow() {
+      database.transaction(() -> {
+        final List<Result> rows = rows("OPTIONAL MATCH (n:Person {id: -1}) RETURN n");
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).<Object>getProperty("n")).isNull();
+      });
+    }
+
+    // Regression: #6668
+    /**
+     * A leading OPTIONAL MATCH whose cardinality fits within a single pull batch must still work
+     * (this shape already passed before the fix, it pins the non-regressed case).
+     */
+    @Test
+    void standaloneOptionalMatchWithinPullBatchStillWorks() {
+      database.transaction(() -> {
+        final List<Result> rows = rows("OPTIONAL MATCH (n:Person {id: 0}) RETURN n.id AS id");
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).<Object>getProperty("id")).isEqualTo(0);
+      });
     }
   }
 }

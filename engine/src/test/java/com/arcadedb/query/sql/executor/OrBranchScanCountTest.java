@@ -25,6 +25,7 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.IntPredicate;
 
@@ -112,7 +113,7 @@ class OrBranchScanCountTest extends TestHelper {
   void anOrderByOnAnIndexedPropertyKeepsItsOrderOverTheScanOfAnOrWithAnUnindexedBranch() {
     final List<Integer> expected = matching(i -> i == 5 || i % 7 == 3);
     assertThat(values("SELECT FROM Mixed WHERE id = 5 OR b = 3 ORDER BY id", "id")).containsExactlyElementsOf(expected);
-    assertThat(values("SELECT FROM Mixed WHERE id = 5 OR b = 3 ORDER BY id DESC", "id")).containsExactlyElementsOf(expected.reversed());
+    assertThat(values("SELECT FROM Mixed WHERE id = 5 OR b = 3 ORDER BY id DESC", "id")).containsExactlyElementsOf(reversed(expected));
     // the same statement run again: the plan is the same, the rows are too
     assertThat(values("SELECT FROM Mixed WHERE id = 5 OR b = 3 ORDER BY id", "id")).containsExactlyElementsOf(expected);
   }
@@ -191,5 +192,11 @@ class OrBranchScanCountTest extends TestHelper {
       for (final ExecutionPlan sub : internal.getSubExecutionPlans())
         for (final ExecutionStep subStep : sub.getSteps())
           collectStepNames(subStep, found);
+  }
+
+  private static <T> List<T> reversed(final List<T> list) {
+    final List<T> copy = new ArrayList<>(list);
+    Collections.reverse(copy);
+    return copy;
   }
 }

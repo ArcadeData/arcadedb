@@ -209,7 +209,7 @@ class RIDParseTest {
   private static boolean modelIs(final String valueAsString) {
     if (valueAsString.length() > 3 && valueAsString.charAt(0) == '#') {
       final List<String> parts = CodeUtils.split(valueAsString.substring(1), ':', 3);
-      return parts.size() == 2 && NumberUtils.isIntegerNumber(parts.getFirst()) && NumberUtils.isIntegerNumber(parts.get(1));
+      return parts.size() == 2 && NumberUtils.isIntegerNumber(parts.get(0)) && NumberUtils.isIntegerNumber(parts.get(1));
     }
     return false;
   }
@@ -220,6 +220,6 @@ class RIDParseTest {
     final List<String> parts = CodeUtils.split(value.substring(1), ':', 2);
     if (parts.size() != 2)
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
-    return new long[] { Integer.parseInt(parts.getFirst()), Long.parseLong(parts.get(1)) };
+    return new long[] { Integer.parseInt(parts.get(0)), Long.parseLong(parts.get(1)) };
   }
 }

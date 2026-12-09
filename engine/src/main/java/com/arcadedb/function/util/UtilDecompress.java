@@ -68,12 +68,14 @@ public class UtilDecompress extends AbstractUtilFunction {
       return null;
 
     final CompressionConfig config = CompressionConfig.of(args.length > 1 ? args[1] : null);
-    final byte[] compressedBytes = switch (args[0]) {
-      case byte[] bytes -> bytes;
-      case String base64 -> Base64.getDecoder().decode(base64);
-      default -> throw new IllegalArgumentException(
+    final byte[] compressedBytes;
+    if (args[0] instanceof byte[] bytes)
+      compressedBytes = bytes;
+    else if (args[0] instanceof String base64)
+      compressedBytes = Base64.getDecoder().decode(base64);
+    else
+      throw new IllegalArgumentException(
           "util.decompress expects the byte array util.compress returns, got: " + args[0].getClass().getSimpleName());
-    };
 
     try {
       final ByteArrayInputStream bais = new ByteArrayInputStream(compressedBytes);

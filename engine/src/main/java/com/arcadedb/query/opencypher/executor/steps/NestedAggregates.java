@@ -61,88 +61,69 @@ final class NestedAggregates {
    * arguments.
    */
   static void forEach(final Expression expr, final Consumer<FunctionCallExpression> action) {
-    switch (expr) {
-    case null -> {
-    }
-    case FunctionCallExpression function -> {
+    if (expr instanceof FunctionCallExpression function) {
       if (function.isAggregation())
         action.accept(function);
       else
         for (final Expression argument : function.getArguments())
           forEach(argument, action);
-    }
-    case ArithmeticExpression arithmetic -> {
+    } else if (expr instanceof ArithmeticExpression arithmetic) {
       forEach(arithmetic.getLeft(), action);
       forEach(arithmetic.getRight(), action);
-    }
-    case ListComprehensionExpression comprehension -> {
+    } else if (expr instanceof ListComprehensionExpression comprehension) {
       forEach(comprehension.getListExpression(), action);
       forEach(comprehension.getWhereExpression(), action);
       forEach(comprehension.getMapExpression(), action);
-    }
-    case ListPredicateExpression predicate -> {
+    } else if (expr instanceof ListPredicateExpression predicate) {
       forEach(predicate.getListExpression(), action);
       forEach(predicate.getWhereExpression(), action);
-    }
-    case PatternComprehensionExpression pattern -> {
+    } else if (expr instanceof PatternComprehensionExpression pattern) {
       forEach(pattern.getWhereExpression(), action);
       forEach(pattern.getMapExpression(), action);
-    }
-    case ListExpression list -> {
+    } else if (expr instanceof ListExpression list) {
       for (final Expression element : list.getElements())
         forEach(element, action);
-    }
-    case ComparisonExpressionWrapper comparison -> {
+    } else if (expr instanceof ComparisonExpressionWrapper comparison) {
       forEach(comparison.getComparison().getLeft(), action);
       forEach(comparison.getComparison().getRight(), action);
-    }
-    case CaseExpression caseExpression -> {
+    } else if (expr instanceof CaseExpression caseExpression) {
       forEach(caseExpression.getCaseExpression(), action);
       for (final CaseAlternative alternative : caseExpression.getAlternatives()) {
         forEach(alternative.getWhenExpression(), action);
         forEach(alternative.getThenExpression(), action);
       }
       forEach(caseExpression.getElseExpression(), action);
-    }
-    case MapExpression map -> {
+    } else if (expr instanceof MapExpression map) {
       for (final Expression value : map.getEntries().values())
         forEach(value, action);
-    }
-    case MapProjectionExpression projection -> {
+    } else if (expr instanceof MapProjectionExpression projection) {
       for (final MapProjectionExpression.ProjectionElement element : projection.getElements())
         if (element.isKeyExpression())
           forEach(element.getExpression(), action);
-    }
-    case ListSliceExpression slice -> {
+    } else if (expr instanceof ListSliceExpression slice) {
       forEach(slice.getListExpression(), action);
       forEach(slice.getFromExpression(), action);
       forEach(slice.getToExpression(), action);
-    }
-    case ListIndexExpression index -> {
+    } else if (expr instanceof ListIndexExpression index) {
       forEach(index.getListExpression(), action);
       forEach(index.getIndexExpression(), action);
-    }
-    case ChainedPropertyAccessExpression chained -> forEach(chained.getBaseExpression(), action);
-    case ReduceExpression reduce -> {
+    } else if (expr instanceof ChainedPropertyAccessExpression chained) {
+      forEach(chained.getBaseExpression(), action);
+    } else if (expr instanceof ReduceExpression reduce) {
       forEach(reduce.getInitialValue(), action);
       forEach(reduce.getListExpression(), action);
       forEach(reduce.getReduceExpression(), action);
-    }
-    case AllReduceExpression allReduce -> {
+    } else if (expr instanceof AllReduceExpression allReduce) {
       forEach(allReduce.getInitialValue(), action);
       forEach(allReduce.getListExpression(), action);
       forEach(allReduce.getReduceExpression(), action);
       forEach(allReduce.getPredicateExpression(), action);
-    }
-    case BooleanWrapperExpression wrapper ->
-        BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(), operand -> forEach(operand, action));
-    case TernaryLogicalExpression logical -> {
+    } else if (expr instanceof BooleanWrapperExpression wrapper) {
+      BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(), operand -> forEach(operand, action));
+    } else if (expr instanceof TernaryLogicalExpression logical) {
       // AND, OR, XOR and NOT in expression position (issue #11597)
       forEach(logical.getLeft(), action);
       forEach(logical.getRight(), action);
-    }
-    default -> {
-    }
     }
   }
 }

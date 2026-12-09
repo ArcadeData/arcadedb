@@ -299,7 +299,7 @@ final class CypherStepBuilder {
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // The physical plan runs every MATCH ahead of the clauses below: only one that starts the statement binds a row each.
         // An identity check on purpose: the loop walks the statement's own list, not a copy
-        final boolean startsStatement = entry == clausesInOrder.getFirst();
+        final boolean startsStatement = entry == clausesInOrder.get(0);
         switch (entry.getType()) {
         case MATCH: {
           // MATCH pattern AND its WHERE are handled by the optimizer above: the physical plan applies every MATCH-level
@@ -1491,7 +1491,7 @@ final class CypherStepBuilder {
    * the following MATCH runs, against the value the row carries, not from this bookkeeping - a
    * {@code RETURN *} subquery answers exactly as the same query written with an explicit list, or with
    * {@code WITH}, which is what {@link
-   * com.arcadedb.query.opencypher.CypherClauseScopedRelationshipUniquenessIssue7165Test} pins.
+   * com.arcadedb.query.opencypher.CypherRelationshipUniquenessRegressionTest.ClauseScopedRelationshipUniqueness} pins.
    */
   private static void collectSubqueryOutputVariables(final SubqueryClause subqueryClause,
       final Set<String> boundVariables) {

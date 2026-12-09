@@ -318,7 +318,7 @@ class ColumnarApplierTest extends BucketPageLayoutTestSupport {
     final DocumentType type = database.getSchema().createDocumentType("Blob", 1);
     type.createProperty("brand", Type.STRING).setExternal(true);
     database.command("sql", "CREATE INDEX ON Blob (brand) COLUMNAR");
-    final int bucketId = type.getBuckets(false).getFirst().getFileId();
+    final int bucketId = type.getBuckets(false).get(0).getFileId();
     final int externalId = ((LocalDocumentType) type).getExternalBucketIdFor(bucketId);
     final String before = "x".repeat(300);
     final String after = "x".repeat(299) + "y";
@@ -370,7 +370,7 @@ class ColumnarApplierTest extends BucketPageLayoutTestSupport {
       rids[1] = database.newVertex("Shop").save().getIdentity();
     });
     final ColumnarProjection projection = manager().projection(
-        database.getSchema().getType("Product").getBuckets(false).getFirst().getFileId());
+        database.getSchema().getType("Product").getBuckets(false).get(0).getFileId());
     assertThat(manager().awaitCaughtUp(10_000)).isTrue();
     manager().flushNow();
     assertThat(projection.overlay().rows()).isZero();
@@ -679,7 +679,7 @@ class ColumnarApplierTest extends BucketPageLayoutTestSupport {
     final DocumentType type = database.getSchema().createDocumentType("Blob", 1);
     type.createProperty("brand", Type.STRING).setExternal(true);
     database.command("sql", "CREATE INDEX ON Blob (brand) COLUMNAR");
-    final int bucketId = type.getBuckets(false).getFirst().getFileId();
+    final int bucketId = type.getBuckets(false).get(0).getFileId();
     final ColumnarProjection projection = manager().projection(bucketId);
     final RID[] rid = new RID[1];
     final List<RID> neighbours = new ArrayList<>();
@@ -725,7 +725,7 @@ class ColumnarApplierTest extends BucketPageLayoutTestSupport {
     final DocumentType type = database.getSchema().createDocumentType("Blob", 1);
     type.createProperty("brand", Type.STRING).setExternal(true);
     database.command("sql", "CREATE INDEX ON Blob (brand) COLUMNAR");
-    final ColumnarProjection projection = manager().projection(type.getBuckets(false).getFirst().getFileId());
+    final ColumnarProjection projection = manager().projection(type.getBuckets(false).get(0).getFileId());
     // longer than a 256 KB external page
     final String before = "x".repeat(600 * 1024);
     final String after = "x".repeat(600 * 1024 - 1) + "y";

@@ -72,7 +72,7 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
     // LIST'S OWN NoSuchElementException OR IndexOutOfBoundsException, WHICH NO CALLER READS AS A BAD ARGUMENT (ISSUE #14048)
     if (parts.size() != 2)
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
-    this.bucketId = Integer.parseInt(parts.getFirst());
+    this.bucketId = Integer.parseInt(parts.get(0));
     this.offset = Long.parseLong(parts.get(1));
   }
 

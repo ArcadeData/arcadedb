@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.network.HttpClientLifecycle;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
@@ -104,7 +105,7 @@ class RaftForwardedClientErrorIT extends BaseRaftHATest {
       assertAnsweredAsTheLeaderDoes(client, leaderIndex, followerIndex, "sql",
           "CREATE EDGE " + EDGE_TYPE + " FROM " + existingVertex + " TO #98:98", 404);
     } finally {
-      client.close();
+      HttpClientLifecycle.close(client);
     }
   }
 

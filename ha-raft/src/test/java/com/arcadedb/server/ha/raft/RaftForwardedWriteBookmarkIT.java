@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -107,7 +108,7 @@ class RaftForwardedWriteBookmarkIT extends BaseRaftHATest {
     final String dbName = getDatabaseName();
 
     // Hold the follower's apply thread off the database: the install apply gate is the lock it takes before applying an entry
-    // for it (as in Issue8454SnapshotSourceBehindFollowerIT). The leader still commits with the other follower.
+    // for it (as in SnapshotSourceBehindFollowerIT). The leader still commits with the other follower.
     final RaftHAServer followerRaft = getRaftPlugin(followerIndex).getRaftHAServer();
     final CountDownLatch held = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
@@ -164,8 +165,11 @@ class RaftForwardedWriteBookmarkIT extends BaseRaftHATest {
         .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", "sql").put("command", sql).toString()));
     if (readAfter != null)
       request.header("X-ArcadeDB-Read-Consistency", "read_your_writes").header("X-ArcadeDB-Read-After", readAfter);
-    try (final HttpClient client = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build()) {
+    final HttpClient client = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build();
+    try {
       return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    } finally {
+      HttpClientLifecycle.close(client);
     }
   }
 }

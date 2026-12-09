@@ -451,7 +451,7 @@ public class SelectExecutor {
     return iterator;
   }
 
-  // PACKAGE-PRIVATE (NOT private) SO Issue6565SelectIndexCandidateLimitTest CAN VERIFY THE COMPUTED CAP DIRECTLY:
+  // PACKAGE-PRIVATE (NOT private) SO SelectIndexCandidatesTest.CandidateLimit CAN VERIFY THE COMPUTED CAP DIRECTLY:
   // A RESULT-COUNT ASSERTION CANNOT TELL A CORRECTLY APPLIED CAP APART FROM THE UNCAPPED FALLBACK, SINCE THE
   // LAZY-PULL CONSUMERS (SelectIterator, executeCount()) ALREADY STOP AT skip + limit ON THEIR OWN EITHER WAY
   MultiIndexCursor lookForIndexes() {
@@ -729,7 +729,7 @@ public class SelectExecutor {
     }
 
     final boolean orderByElided = select.orderBy != null && select.orderBy.size() == 1 && trailingProperty != null
-        && select.orderBy.getFirst().getFirst().equals(trailingProperty) && !SelectExecutionPlanner.keysOrderOtherThanValues(bestIndex);
+        && select.orderBy.get(0).getFirst().equals(trailingProperty) && !SelectExecutionPlanner.keysOrderOtherThanValues(bestIndex);
 
     // A KEY SHORTER THAN THE INDEX'S FULL ARITY IS A PREFIX, NOT AN EXACT KEY: get() PERFORMS A SINGLE POSITIONAL
     // LOOKUP AND ONLY RETURNS EVERY MATCH WHEN THE KEY'S ARITY MATCHES THE INDEX'S OWN EXACTLY, SO A PREFIX MUST GO

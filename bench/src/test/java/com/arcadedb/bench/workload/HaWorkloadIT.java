@@ -135,13 +135,13 @@ class HaWorkloadIT {
       assertThat(cluster.types()).contains(HaWorkload.TYPE);
       final List<JSONObject> first = cluster.page(leader, HaWorkload.TYPE, null, 7);
       assertThat(first).hasSize(7);
-      final JSONObject record = first.getFirst();
+      final JSONObject record = first.get(0);
       assertThat(record.getInt("writer")).isEqualTo(5);
       assertThat(record.getString("payload")).hasSize(HaWorkload.PAYLOAD_CHARS);
       assertThat(record.getString("@rid")).matches("#\\d+:\\d+");
-      final List<JSONObject> second = cluster.page(leader, HaWorkload.TYPE, first.getLast().getString("@rid"), 7);
+      final List<JSONObject> second = cluster.page(leader, HaWorkload.TYPE, first.get(first.size() - 1).getString("@rid"), 7);
       assertThat(second).hasSize(7);
-      assertThat(second.getFirst().getString("@rid")).isNotEqualTo(first.getLast().getString("@rid"));
+      assertThat(second.get(0).getString("@rid")).isNotEqualTo(first.get(first.size() - 1).getString("@rid"));
 
       for (int n = 0; n < 3; n++) {
         assertThat(cluster.count(n)).as("ha-" + n).isEqualTo(records);

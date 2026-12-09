@@ -65,7 +65,7 @@ public class Issue13583CommentAfterCallIT extends BaseBoltServerTest {
       assertThat(result.keys()).containsExactly("name");
       final List<Record> records = result.list();
       assertThat(records).hasSize(1);
-      assertThat(records.getFirst().get("name").asString()).isEqualTo("Neo4j Kernel");
+      assertThat(records.get(0).get("name").asString()).isEqualTo("Neo4j Kernel");
     }
   }
 
@@ -74,7 +74,7 @@ public class Issue13583CommentAfterCallIT extends BaseBoltServerTest {
     try (final Driver driver = driver(); final Session session = session(driver)) {
       final List<Record> records = session.run("CALL // line comment\n dbms.components() YIELD name RETURN name").list();
       assertThat(records).hasSize(1);
-      assertThat(records.getFirst().get("name").asString()).isEqualTo("Neo4j Kernel");
+      assertThat(records.get(0).get("name").asString()).isEqualTo("Neo4j Kernel");
     }
   }
 

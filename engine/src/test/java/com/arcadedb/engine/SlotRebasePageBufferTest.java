@@ -64,7 +64,7 @@ class SlotRebasePageBufferTest extends TestHelper {
   void eachFurtherRebasedPageCostsTheCommitLessThanAPage() throws Exception {
     // each run takes the first two records of a stretch of pages
     final List<List<RID>> pages = insertRecordsByPage(1100);
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(pages.getFirst().getFirst().getBucketId());
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(pages.get(0).get(0).getBucketId());
     assertThat(pages.size()).as("pages the records fill").isGreaterThanOrEqualTo(FEW_PAGES + MANY_PAGES);
 
     final long recycledBefore = ((DatabaseInternal) database).getPageManager().getStats().txPageBuffersRecycled;
@@ -100,7 +100,7 @@ class SlotRebasePageBufferTest extends TestHelper {
       for (int i = 0; i < count; i++)
         all.add(database.newDocument("Rebased").set("tag", BULKY).set("n", i).save().getIdentity());
     });
-    final int perPage = ((LocalBucket) database.getSchema().getBucketById(all.getFirst().getBucketId())).getMaxRecordsInPage();
+    final int perPage = ((LocalBucket) database.getSchema().getBucketById(all.get(0).getBucketId())).getMaxRecordsInPage();
     final TreeMap<Long, List<RID>> byPage = new TreeMap<>();
     for (final RID rid : all)
       byPage.computeIfAbsent(rid.getPosition() / perPage, k -> new ArrayList<>()).add(rid);
@@ -142,7 +142,7 @@ class SlotRebasePageBufferTest extends TestHelper {
     final long mergesBefore = ((DatabaseInternal) database).getPageManager().getStats().txPageSlotMerges;
     // fully qualified: java.lang.management.ThreadMXBean has no per-thread allocation counter, and the two names clash
     final com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
-    final long thread = Thread.currentThread().threadId();
+    final long thread = Thread.currentThread().getId();
     long allocated;
 
     database.begin();
@@ -167,7 +167,7 @@ class SlotRebasePageBufferTest extends TestHelper {
       competitor.join(TimeUnit.SECONDS.toMillis(HANDOFF_TIMEOUT_SECONDS));
     }
     if (!errors.isEmpty())
-      throw new AssertionError("competitor failed: " + errors.getFirst(), errors.getFirst());
+      throw new AssertionError("competitor failed: " + errors.get(0), errors.get(0));
 
     final long merges = ((DatabaseInternal) database).getPageManager().getStats().txPageSlotMerges - mergesBefore;
     assertThat(merges).as("pages rebased by the commit").isEqualTo(onPages.size());

@@ -42,12 +42,12 @@ class SchemaChangeCreatedFilesAcrossEntriesTest {
   void thePublishingChunkOfASplitChangeKnowsTheFilesItsFirstChunkCreated() {
     final List<RaftLogEntryCodec.DecodedEntry> chunks = split(DB, Map.of(7, "data", 8, "graph"), false);
     assertThat(chunks.size()).as("entries the change was split into").isGreaterThanOrEqualTo(3);
-    assertThat(chunks.getLast().filesToAdd()).as("files the publishing chunk names itself").isEmpty();
+    assertThat(chunks.get(chunks.size() - 1).filesToAdd()).as("files the publishing chunk names itself").isEmpty();
 
     final SchemaEntryApplier applier = new SchemaEntryApplier(null);
     for (int i = 0; i < chunks.size() - 1; i++)
       assertThat(applier.filesCreatedByTheChange(chunks.get(i), true)).as("files published by delivery-only chunk %d", i).isEmpty();
-    assertThat(applier.filesCreatedByTheChange(chunks.getLast(), false)).containsExactlyInAnyOrder(7, 8);
+    assertThat(applier.filesCreatedByTheChange(chunks.get(chunks.size() - 1), false)).containsExactlyInAnyOrder(7, 8);
 
     // Taken out by the publication: the next change of the database starts from nothing
     final RaftLogEntryCodec.DecodedEntry next = single(DB, Map.of());

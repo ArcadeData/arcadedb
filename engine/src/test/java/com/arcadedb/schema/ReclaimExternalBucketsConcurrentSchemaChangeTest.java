@@ -120,7 +120,7 @@ class ReclaimExternalBucketsConcurrentSchemaChangeTest extends TestHelper {
 
     final StringWriter reclaimStack = new StringWriter();
     if (!reclaimFailures.isEmpty())
-      reclaimFailures.getFirst().printStackTrace(new PrintWriter(reclaimStack));
+      reclaimFailures.get(0).printStackTrace(new PrintWriter(reclaimStack));
     assertThat(reclaimFailures).as("failures of the reclaim over %d cycles%n%s", cycles.get(), reclaimStack).isEmpty();
     assertThat(staleEntries).as("dropped external buckets still answering to the type '%s' over %d cycles", TYPE, cycles.get())
         .isEmpty();

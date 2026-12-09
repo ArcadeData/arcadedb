@@ -190,9 +190,9 @@ class Issue11387NonJsonErrorBodyTest {
     assertThat(proxy.requestsTo("/api/v1/command/db")).as("FIXED: resent with its id, up to the election budget").isEqualTo(1 + 4);
     // the four attempts of the FIXED call are one logical request, and the resends name the process that holds its entry
     final List<String[]> fixedCall = proxy.commandHeaders().subList(1, 5);
-    assertThat(fixedCall.getFirst()[0]).isNotEmpty();
+    assertThat(fixedCall.get(0)[0]).isNotEmpty();
     for (final String[] attempt : fixedCall)
-      assertThat(attempt[0]).isEqualTo(fixedCall.getFirst()[0]);
+      assertThat(attempt[0]).isEqualTo(fixedCall.get(0)[0]);
     for (final String[] attempt : fixedCall.subList(1, 4))
       assertThat(attempt[1]).isEqualTo("instance-1");
   }

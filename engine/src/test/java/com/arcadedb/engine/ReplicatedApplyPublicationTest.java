@@ -78,7 +78,7 @@ class ReplicatedApplyPublicationTest {
           db.newDocument("TestType").set("name", "record-" + i).save();
       });
 
-      final int fileId = db.getSchema().getType("TestType").getBuckets(false).getFirst().getFileId();
+      final int fileId = db.getSchema().getType("TestType").getBuckets(false).get(0).getFileId();
       final PaginatedComponentFile file = (PaginatedComponentFile) db.getFileManager().getFile(fileId);
       final int pageSize = file.getPageSize();
       final PageId pageId = new PageId(db, fileId, 0);
@@ -141,7 +141,7 @@ class ReplicatedApplyPublicationTest {
           db.newDocument("TestType").set("name", "record-" + i).save();
       });
 
-      final int fileId = db.getSchema().getType("TestType").getBuckets(false).getFirst().getFileId();
+      final int fileId = db.getSchema().getType("TestType").getBuckets(false).get(0).getFileId();
       final PaginatedComponentFile file = (PaginatedComponentFile) db.getFileManager().getFile(fileId);
       final int pageSize = file.getPageSize();
       final PageId pageId = new PageId(db, fileId, 0);
@@ -216,7 +216,7 @@ class ReplicatedApplyPublicationTest {
 
       db.transaction(() -> db.newDocument("TestType").set("name", "seed").save());
 
-      final int fileId = db.getSchema().getType("TestType").getBuckets(false).getFirst().getFileId();
+      final int fileId = db.getSchema().getType("TestType").getBuckets(false).get(0).getFileId();
       final PaginatedComponentFile file = (PaginatedComponentFile) db.getFileManager().getFile(fileId);
       final int pageSize = file.getPageSize();
       final PageId pageId = new PageId(db, fileId, 0);
@@ -321,7 +321,7 @@ class ReplicatedApplyPublicationTest {
     /** A WAL entry that raises page 0 of the type's bucket by one version, with the content the page already holds. */
     private WALFile.WALTransaction entryAdvancingTheBucketPage() throws Exception {
       final DatabaseInternal db = (DatabaseInternal) database;
-      final int fileId = db.getSchema().getType("Doc").getBuckets(false).getFirst().getFileId();
+      final int fileId = db.getSchema().getType("Doc").getBuckets(false).get(0).getFileId();
       final PaginatedComponentFile file = (PaginatedComponentFile) db.getFileManager().getFile(fileId);
       final PageManager pageManager = db.getPageManager();
       assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(db)).isTrue();

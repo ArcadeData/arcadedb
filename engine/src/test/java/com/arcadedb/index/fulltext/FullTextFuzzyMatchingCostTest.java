@@ -78,7 +78,7 @@ class FullTextFuzzyMatchingCostTest extends TestHelper {
     // code points are worked out once for each walk (the parser, the analyzer and the clause all hold their copies of the term)
     final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
     assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled());
-    final long thread = Thread.currentThread().threadId();
+    final long thread = Thread.currentThread().getId();
     final long before = threads.getThreadAllocatedBytes(thread);
     final Map<Integer, Float> matches = search("Words", longTerm + "~2");
     final long allocated = threads.getThreadAllocatedBytes(thread) - before;
@@ -208,7 +208,7 @@ class FullTextFuzzyMatchingCostTest extends TestHelper {
   }
 
   private List<LSMTreeFullTextIndex> bucketIndexes(final String type) {
-    final TypeIndex typeIndex = database.getSchema().getType(type).getIndexesByProperties("t").getFirst();
+    final TypeIndex typeIndex = database.getSchema().getType(type).getIndexesByProperties("t").get(0);
     final List<LSMTreeFullTextIndex> buckets = new ArrayList<>();
     for (final Index index : typeIndex.getIndexesOnBuckets())
       buckets.add((LSMTreeFullTextIndex) index);

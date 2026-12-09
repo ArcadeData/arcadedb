@@ -114,7 +114,7 @@ class SuperTypeAdmissionTest {
       assertThat(roots).hasSize(1);
       // every polymorphic walk ends, and the root of the chain reaches the record of C: the scans, and a schema change that saves the
       // schema again
-      final String root = roots.getFirst().getName();
+      final String root = roots.get(0).getName();
       assertThat(database.countType(root, true)).isEqualTo(1L);
       try (final ResultSet rs = database.query("sql", "SELECT FROM " + root)) {
         assertThat(rs.stream().count()).isEqualTo(1);

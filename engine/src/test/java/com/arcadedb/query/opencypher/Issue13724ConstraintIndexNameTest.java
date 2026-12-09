@@ -44,13 +44,13 @@ class Issue13724ConstraintIndexNameTest extends TestHelper {
 
     final List<Map<String, Object>> indexes = rows("SHOW INDEXES YIELD name, type, owningConstraint, labelsOrTypes, properties");
     assertThat(indexes).hasSize(1);
-    assertThat(indexes.getFirst()).containsEntry("name", "c_b").containsEntry("type", "RANGE")
+    assertThat(indexes.get(0)).containsEntry("name", "c_b").containsEntry("type", "RANGE")
         .containsEntry("owningConstraint", "c_b").containsEntry("labelsOrTypes", List.of("B"))
         .containsEntry("properties", List.of("id"));
     assertThat(rows("SHOW INDEXES YIELD name WHERE name = 'c_b' RETURN name")).hasSize(1);
     assertThat(rows("SHOW INDEXES YIELD name WHERE name = 'B[id]' RETURN name")).isEmpty();
 
-    final Map<String, Object> constraint = rows("SHOW CONSTRAINTS YIELD name, type, ownedIndex, options").getFirst();
+    final Map<String, Object> constraint = rows("SHOW CONSTRAINTS YIELD name, type, ownedIndex, options").get(0);
     assertThat(constraint).containsEntry("name", "c_b").containsEntry("type", "UNIQUENESS").containsEntry("ownedIndex", "c_b");
     assertThat(constraint.get("options")).isEqualTo(Map.of("indexProvider", "range-1.0", "indexConfig", Map.of()));
   }
@@ -58,26 +58,26 @@ class Issue13724ConstraintIndexNameTest extends TestHelper {
   @Test
   void theStatementListedForThatIndexCreatesTheConstraint() {
     command("CREATE CONSTRAINT c_b FOR (n:B) REQUIRE n.id IS UNIQUE");
-    final String index = (String) rows("SHOW INDEXES YIELD createStatement").getFirst().get("createStatement");
-    final String constraint = (String) rows("SHOW CONSTRAINTS YIELD createStatement").getFirst().get("createStatement");
+    final String index = (String) rows("SHOW INDEXES YIELD createStatement").get(0).get("createStatement");
+    final String constraint = (String) rows("SHOW CONSTRAINTS YIELD createStatement").get(0).get("createStatement");
     assertThat(index).startsWith("CREATE CONSTRAINT `c_b` FOR (n:`B`)").endsWith("IS UNIQUE").isEqualTo(constraint);
   }
 
   @Test
   void anUnnamedConstraintNamesItsIndexToo() {
     command("CREATE CONSTRAINT FOR (n:B2) REQUIRE n.id IS UNIQUE");
-    final String constraint = (String) rows("SHOW CONSTRAINTS YIELD name").getFirst().get("name");
-    final Map<String, Object> index = rows("SHOW INDEXES YIELD name, owningConstraint").getFirst();
+    final String constraint = (String) rows("SHOW CONSTRAINTS YIELD name").get(0).get("name");
+    final Map<String, Object> index = rows("SHOW INDEXES YIELD name, owningConstraint").get(0);
     assertThat(index).containsEntry("name", constraint).containsEntry("owningConstraint", constraint);
-    assertThat(rows("SHOW CONSTRAINTS YIELD ownedIndex").getFirst()).containsEntry("ownedIndex", constraint);
+    assertThat(rows("SHOW CONSTRAINTS YIELD ownedIndex").get(0)).containsEntry("ownedIndex", constraint);
   }
 
   @Test
   void aNodeKeyIsListedTheSameWay() {
     command("CREATE CONSTRAINT k FOR (n:K) REQUIRE (n.a, n.b) IS NODE KEY");
-    assertThat(rows("SHOW INDEXES YIELD name, owningConstraint, properties").getFirst()).containsEntry("name", "k")
+    assertThat(rows("SHOW INDEXES YIELD name, owningConstraint, properties").get(0)).containsEntry("name", "k")
         .containsEntry("owningConstraint", "k").containsEntry("properties", List.of("a", "b"));
-    assertThat(rows("SHOW CONSTRAINTS YIELD ownedIndex").getFirst()).containsEntry("ownedIndex", "k");
+    assertThat(rows("SHOW CONSTRAINTS YIELD ownedIndex").get(0)).containsEntry("ownedIndex", "k");
   }
 
   @Test
@@ -113,10 +113,10 @@ class Issue13724ConstraintIndexNameTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE S");
     database.command("sql", "CREATE PROPERTY S.code STRING");
     database.command("sql", "CREATE INDEX ON S (code) UNIQUE");
-    final Map<String, Object> index = rows("SHOW INDEXES YIELD name, owningConstraint, createStatement").getFirst();
+    final Map<String, Object> index = rows("SHOW INDEXES YIELD name, owningConstraint, createStatement").get(0);
     assertThat(index.get("owningConstraint")).isEqualTo(index.get("name"));
     assertThat((String) index.get("createStatement")).startsWith("CREATE CONSTRAINT ");
-    assertThat(rows("SHOW CONSTRAINTS YIELD name, ownedIndex").getFirst()).containsEntry("name", index.get("name"))
+    assertThat(rows("SHOW CONSTRAINTS YIELD name, ownedIndex").get(0)).containsEntry("name", index.get("name"))
         .containsEntry("ownedIndex", index.get("name"));
   }
 
@@ -138,7 +138,7 @@ class Issue13724ConstraintIndexNameTest extends TestHelper {
   @Test
   void showConstraintsYieldStarCarriesTheOptionsInTheirColumn() {
     command("CREATE CONSTRAINT c_b FOR (n:B) REQUIRE n.id IS UNIQUE");
-    final Map<String, Object> row = rows("SHOW CONSTRAINTS YIELD *").getFirst();
+    final Map<String, Object> row = rows("SHOW CONSTRAINTS YIELD *").get(0);
     assertThat(row.get("ownedIndex")).isEqualTo("c_b");
     assertThat(row.get("options")).isEqualTo(Map.of("indexProvider", "range-1.0", "indexConfig", Map.of()));
     assertThat((String) row.get("createStatement")).startsWith("CREATE CONSTRAINT `c_b`");

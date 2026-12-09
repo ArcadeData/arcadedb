@@ -69,6 +69,6 @@ public class TextFormat extends AbstractTextFunction {
 
     // APOC fails on a null language; it is the default one here
     final String language = args.length > 2 && args[2] != null ? requireString(args[2]) : DEFAULT_LANGUAGE;
-    return StringUtils.format(getName(), Locale.of(language), format, values);
+    return StringUtils.format(getName(), new Locale(language), format, values);
   }
 }

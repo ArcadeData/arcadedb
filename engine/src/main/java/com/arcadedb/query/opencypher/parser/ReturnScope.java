@@ -207,7 +207,7 @@ public final class ReturnScope {
    */
   public static List<String> declaredColumns(final CypherStatement parsed) {
     // The branches of a UNION answer the same columns, under the names of the first one
-    final CypherStatement statement = parsed instanceof UnionStatement union ? union.getQueries().getFirst() : parsed;
+    final CypherStatement statement = parsed instanceof UnionStatement union ? union.getQueries().get(0) : parsed;
     if (statement.hasFinishClause())
       return null;
 
@@ -224,9 +224,9 @@ public final class ReturnScope {
    */
   private static List<String> standaloneCallColumns(final CypherStatement statement) {
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
-    if (clauses == null || clauses.size() != 1 || clauses.getFirst().getType() != ClauseEntry.ClauseType.CALL)
+    if (clauses == null || clauses.size() != 1 || clauses.get(0).getType() != ClauseEntry.ClauseType.CALL)
       return null;
-    final CallClause call = clauses.getFirst().getTypedClause();
+    final CallClause call = clauses.get(0).getTypedClause();
     // no YIELD: a standalone CALL answers every output of the procedure
     return call.hasYield() ? yieldedFields(call) : procedureOutputs(call);
   }
@@ -356,7 +356,7 @@ public final class ReturnScope {
         // walked the same way (issue #11571): the names the body imports are outer names already, so the walk does not need
         // to seed them, and the WITH that imports them clears and rebinds the body's scope as any WITH does
         final CypherStatement body = ((SubqueryClause) entry.getTypedClause()).getInnerStatement();
-        final CypherStatement inner = body instanceof UnionStatement union ? union.getQueries().getFirst() : body;
+        final CypherStatement inner = body instanceof UnionStatement union ? union.getQueries().get(0) : body;
         if (inner == null || inner.getReturnClause() == null)
           yield ScopeWalk.NEXT;
         final List<String> returned = returnedColumns(inner, inner.getReturnClause());

@@ -104,7 +104,7 @@ class CypherLabelWriteRegressionTest extends TestHelper {
     final List<String> left = new ArrayList<>();
     database.transaction(() -> left.addAll(groups(LEFT)));
     assertThat(left).hasSize(1);
-    assertThat(left.getFirst()).contains("l9").endsWith("=655");
+    assertThat(left.get(0)).contains("l9").endsWith("=655");
 
     // the LEFT query took l9 off: put it back
     database.transaction(() -> database.command("opencypher", "MATCH (n {k3: 'i8c'}) SET n:l9").close());
@@ -272,7 +272,7 @@ class CypherLabelWriteRegressionTest extends TestHelper {
 
       assertThat(rows).hasSize(1);
       // The row answers the new A vertex, not the relabelled vertex its binding was redirected to
-      final Vertex returned = rows.getFirst().<Identifiable>getProperty("x").asVertex();
+      final Vertex returned = rows.get(0).<Identifiable>getProperty("x").asVertex();
       assertThat(returned.getTypeName()).isEqualTo("A");
       assertThat(returned.getBoolean("fresh")).isTrue();
       assertThat(returned.getIdentity()).isNotEqualTo(freed);

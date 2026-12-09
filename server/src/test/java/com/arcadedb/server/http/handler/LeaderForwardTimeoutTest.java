@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
@@ -571,8 +572,9 @@ class LeaderForwardTimeoutTest {
     /** The defect at its root: a buffered read of a body the leader stops writing half-way. */
     @Test
     void sendBoundedGivesUpOnALeaderThatStallsInsideItsBody() throws Exception {
-      try (final FakeLeader leader = FakeLeader.scripted(out -> write(out, STALLED_BODY));
-          final HttpClient client = HttpClient.newHttpClient()) {
+      try (final FakeLeader leader = FakeLeader.scripted(out -> write(out, STALLED_BODY))) {
+        final HttpClient client = HttpClient.newHttpClient();
+        try {
         // No request timeout at all: the bound under test is sendBounded's own, on every JDK.
         final HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + leader.address() + "/")).GET().build();
 
@@ -586,6 +588,9 @@ class LeaderForwardTimeoutTest {
 
         assertThat(leader.awaitConnectionClosedByClient(GAVE_UP_BOUND_MS, TimeUnit.MILLISECONDS))
             .as("the exchange is cancelled, not only abandoned by the calling thread").isTrue();
+        } finally {
+          HttpClientLifecycle.close(client);
+        }
       }
     }
 
@@ -593,8 +598,9 @@ class LeaderForwardTimeoutTest {
     void sendBoundedReturnsAWholeAnswer() throws Exception {
       final String body = "{\"result\":[1,2,3]}";
       try (final FakeLeader leader = FakeLeader.scripted(out -> write(out,
-          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length() + "\r\n\r\n" + body));
-          final HttpClient client = HttpClient.newHttpClient()) {
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length() + "\r\n\r\n" + body))) {
+        final HttpClient client = HttpClient.newHttpClient();
+        try {
         final HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + leader.address() + "/")).GET().build();
 
         final HttpResponse<String> response = LeaderDial.sendBounded(client, request, HttpResponse.BodyHandlers.ofString(),
@@ -602,6 +608,9 @@ class LeaderForwardTimeoutTest {
 
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).isEqualTo(body);
+        } finally {
+          HttpClientLifecycle.close(client);
+        }
       }
     }
 
@@ -612,19 +621,23 @@ class LeaderForwardTimeoutTest {
       try (final ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
         unreachable = probe.getInetAddress().getHostAddress() + ":" + probe.getLocalPort();
       }
-      try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpClient client = HttpClient.newHttpClient();
+      try {
         final HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + unreachable + "/")).GET().build();
 
         assertThatThrownBy(() -> LeaderDial.sendBounded(client, request, HttpResponse.BodyHandlers.ofString(), BUDGET_MS * 10))
             .isInstanceOf(ConnectException.class);
+      } finally {
+        HttpClientLifecycle.close(client);
       }
     }
 
     /** An interrupt while waiting reaches the caller as itself, and the exchange it abandons is cancelled. */
     @Test
     void sendBoundedInterruptedWhileWaitingThrowsTheInterruptAndCancelsTheExchange() throws Exception {
-      try (final FakeLeader leader = FakeLeader.scripted(out -> write(out, STALLED_BODY));
-          final HttpClient client = HttpClient.newHttpClient()) {
+      try (final FakeLeader leader = FakeLeader.scripted(out -> write(out, STALLED_BODY))) {
+        final HttpClient client = HttpClient.newHttpClient();
+        try {
         final HttpRequest request = HttpRequest.newBuilder(URI.create("http://" + leader.address() + "/")).GET().build();
         final AtomicReference<Throwable> thrown = new AtomicReference<>();
         final CountDownLatch done = new CountDownLatch(1);
@@ -646,6 +659,9 @@ class LeaderForwardTimeoutTest {
         assertThat(done.await(GAVE_UP_BOUND_MS, TimeUnit.MILLISECONDS)).as("the interrupt releases the caller").isTrue();
         assertThat(thrown.get()).isInstanceOf(InterruptedException.class);
         assertThat(leader.awaitConnectionClosedByClient(GAVE_UP_BOUND_MS, TimeUnit.MILLISECONDS)).isTrue();
+        } finally {
+          HttpClientLifecycle.close(client);
+        }
       }
     }
 

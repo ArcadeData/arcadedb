@@ -75,7 +75,7 @@ class CypherLiteralAndBoundRegressionTest {
   private static Object x(final Database db, final String query) {
     final List<Object> values = xs(db, query);
     assertThat(values).as(query).hasSize(1);
-    return values.getFirst();
+    return values.get(0);
   }
 
   /** Asserts the statement is refused with the parameterization on and off, and that the message names {@code code}. */

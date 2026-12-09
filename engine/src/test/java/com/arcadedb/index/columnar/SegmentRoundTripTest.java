@@ -336,7 +336,7 @@ class SegmentRoundTripTest {
       final Pairs brand = new Pairs();
       reader.column("brand").forEachOrdinal(matches, brand);
       assertThat(brand.pairs).isNotEmpty();
-      assertThat(brand.pairs.getLast()[0]).isGreaterThan(data.positions[2 * BLOCK_ROWS]);
+      assertThat(brand.pairs.get(brand.pairs.size() - 1)[0]).isGreaterThan(data.positions[2 * BLOCK_ROWS]);
       for (int i = 1; i < brand.pairs.size(); i++)
         assertThat(brand.pairs.get(i)[0]).isGreaterThan(brand.pairs.get(i - 1)[0]);
 
@@ -479,7 +479,7 @@ class SegmentRoundTripTest {
       for (int i = 0; i < readers.size(); i++)
         assertThat(readers.get(i).column("brand").isPresent(data.positions[i * 7])).isEqualTo(data.brandPresent[i * 7]);
       // the calling thread pins the last presence block and the last row block only, both of the last reader
-      final long last = readers.getLast().file().cacheFileId();
+      final long last = readers.get(readers.size() - 1).file().cacheFileId();
       assertThat(SegmentReader.pointMemoFileIdsForTesting()).containsExactly(last, last);
       // another thread's memo is its own
       final long[][] other = new long[1][];
@@ -488,7 +488,7 @@ class SegmentRoundTripTest {
       thread.join();
       assertThat(other[0]).containsExactly(0L, 0L);
       // no reader or column keeps a block of its own
-      for (final Class<?> type : List.of(SegmentReader.class, readers.getFirst().column("brand").getClass()))
+      for (final Class<?> type : List.of(SegmentReader.class, readers.get(0).column("brand").getClass()))
         for (final Field field : type.getDeclaredFields())
           if (!Modifier.isStatic(field.getModifiers()))
             assertThat(field.getType().getSimpleName()).as(type.getSimpleName() + "." + field.getName())

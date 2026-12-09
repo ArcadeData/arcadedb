@@ -77,7 +77,7 @@ class SparseTransactionOverlayTieBreakTest {
     final List<RidScore> top = overlay.topK(new int[] { DIM }, new float[] { 1f }, null, 3);
 
     assertThat(top).hasSize(3);
-    assertThat(top.getFirst().rid()).isEqualTo(best);
+    assertThat(top.get(0).rid()).isEqualTo(best);
     final List<RID> expected = new ArrayList<>(rids);
     expected.remove(best);
     Collections.sort(expected);

@@ -83,10 +83,10 @@ class ClusterSessionTokenWorkerThreadDispatchTest extends BaseGraphServerTest {
       assertThat(getDatabases(token).statusCode()).isEqualTo(200);
 
       assertThat(peer.lookups()).as("the issuer the token names was asked, once").hasSize(1);
-      assertThat(peer.lookups().getFirst().issuer()).isEqualTo(PEER);
-      assertThat(peer.lookups().getFirst().onIoThread())
+      assertThat(peer.lookups().get(0).issuer()).isEqualTo(PEER);
+      assertThat(peer.lookups().get(0).onIoThread())
           .as("the call to the issuing node ran on %s: on an IO thread it stalls every connection of that selector",
-              peer.lookups().getFirst().thread())
+              peer.lookups().get(0).thread())
           .isFalse();
 
       // The copy is now held here and inside its lease: the next request is a hash-map lookup again.
@@ -110,8 +110,8 @@ class ClusterSessionTokenWorkerThreadDispatchTest extends BaseGraphServerTest {
     assertThat(getDatabases(token).statusCode()).isEqualTo(401);
 
     assertThat(peer.lookups()).hasSize(1);
-    assertThat(peer.lookups().getFirst().onIoThread())
-        .as("the call to the issuing node ran on %s", peer.lookups().getFirst().thread()).isFalse();
+    assertThat(peer.lookups().get(0).onIoThread())
+        .as("the call to the issuing node ran on %s", peer.lookups().get(0).thread()).isFalse();
 
     assertThat(theRouteThatNeverDispatches().sessionTokenNeedsWorkerThread(requestWith("Bearer " + token)))
         .as("a refusal a peer gave a moment ago is answered from memory").isFalse();

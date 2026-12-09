@@ -243,7 +243,7 @@ class DisjunctiveFacetsTest extends TestHelper {
     }
 
     // LIMIT: the rows are cut, the facets are not, and the PROJECTION filter's snapshots are released with the result set
-    final int bucketId = database.getSchema().getType(TYPE).getBuckets(true).getFirst().getFileId();
+    final int bucketId = database.getSchema().getType(TYPE).getBuckets(true).get(0).getFileId();
     final int references = ColumnarTestAccess.stateReferences(manager(), bucketId);
     try (final ResultSet rs = database.query("sql", sql + " LIMIT 3")) {
       assertThat(rs.stream().count()).isEqualTo(3);

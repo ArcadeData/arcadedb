@@ -216,12 +216,14 @@ class IntegralConversionRangeTest extends TestHelper {
 
   /** The number as the exact decimal it holds, {@code null} for the ones with no value (NaN, the infinities). */
   private static BigDecimal exactValue(final Object number) {
-    return switch (number) {
-      case BigDecimal decimal -> decimal;
-      case BigInteger integer -> new BigDecimal(integer);
-      case Double value -> value.isNaN() || value.isInfinite() ? null : new BigDecimal(value);
-      case Float value -> value.isNaN() || value.isInfinite() ? null : new BigDecimal(value.doubleValue());
-      default -> BigDecimal.valueOf(((Number) number).longValue());
-    };
+    if (number instanceof BigDecimal decimal)
+      return decimal;
+    if (number instanceof BigInteger integer)
+      return new BigDecimal(integer);
+    if (number instanceof Double value)
+      return value.isNaN() || value.isInfinite() ? null : new BigDecimal(value);
+    if (number instanceof Float value)
+      return value.isNaN() || value.isInfinite() ? null : new BigDecimal(value.doubleValue());
+    return BigDecimal.valueOf(((Number) number).longValue());
   }
 }

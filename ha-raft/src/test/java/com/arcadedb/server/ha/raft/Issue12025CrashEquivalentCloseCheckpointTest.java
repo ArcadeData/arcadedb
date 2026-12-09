@@ -206,7 +206,8 @@ class Issue12025CrashEquivalentCloseCheckpointTest {
   }
 
   private static void dropIfPresent(final Path path) {
-    if (DatabaseFactory.getActiveDatabaseInstance(path.toString()) instanceof Database open && open.isOpen())
+    final Database open = DatabaseFactory.getActiveDatabaseInstance(path.toString());
+    if (open != null && open.isOpen())
       open.drop();
     else {
       final DatabaseFactory factory = new DatabaseFactory(path.toString());

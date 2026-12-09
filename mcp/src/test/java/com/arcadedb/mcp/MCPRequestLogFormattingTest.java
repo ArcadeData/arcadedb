@@ -170,7 +170,7 @@ class MCPRequestLogFormattingTest extends BaseGraphServerTest {
         () -> dispatch("tools/call", new JSONObject().put("name", "query").put("arguments", arguments)));
 
     assertThat(lines).hasSize(3).allSatisfy(MCPRequestLogFormattingTest::assertOneLine);
-    assertThat(lines.getLast()).contains("-> error: Database 'db" + ESCAPED + "' does not exist");
+    assertThat(lines.get(lines.size() - 1)).contains("-> error: Database 'db" + ESCAPED + "' does not exist");
   }
 
   @Test
@@ -184,7 +184,7 @@ class MCPRequestLogFormattingTest extends BaseGraphServerTest {
         () -> dispatch("tools/call", new JSONObject().put("name", "query").put("arguments", arguments)));
 
     assertThat(lines).hasSize(3).allSatisfy(MCPRequestLogFormattingTest::assertOneLine);
-    assertThat(lines.getLast()).contains("lang" + ESCAPED);
+    assertThat(lines.get(lines.size() - 1)).contains("lang" + ESCAPED);
   }
 
   @Test

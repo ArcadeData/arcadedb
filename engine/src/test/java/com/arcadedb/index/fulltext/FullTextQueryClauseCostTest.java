@@ -186,7 +186,7 @@ class FullTextQueryClauseCostTest extends TestHelper {
     final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
     // THE THREAD'S ALLOCATION COUNTER IS A HOTSPOT FEATURE: A JVM WITHOUT IT HAS NOTHING TO MEASURE
     assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled());
-    final long thread = Thread.currentThread().threadId();
+    final long thread = Thread.currentThread().getId();
 
     long least = Long.MAX_VALUE;
     for (int round = 0; round < 3; round++) {

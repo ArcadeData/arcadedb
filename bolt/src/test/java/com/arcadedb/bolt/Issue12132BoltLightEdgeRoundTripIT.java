@@ -81,7 +81,7 @@ public class Issue12132BoltLightEdgeRoundTripIT extends BaseBoltServerTest {
 
       // the id read from the b1 edge names that edge only
       final int deleted = session.run("MATCH ()-[r:L12132]->() WHERE elementId(r) = $id DELETE r",
-          Map.of("id", relationships.getFirst().elementId())).consume().counters().relationshipsDeleted();
+          Map.of("id", relationships.get(0).elementId())).consume().counters().relationshipsDeleted();
       assertThat(deleted).isEqualTo(1);
 
       final List<String> left = session.run("MATCH (:A12132)-[:L12132]->(b:B12132) RETURN b.k AS k ORDER BY k")

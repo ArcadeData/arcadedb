@@ -44,7 +44,7 @@ class BucketIdSetTest extends TestHelper {
     final DocumentType type = database.getSchema().buildDocumentType().withName("B12758").withTotalBuckets(3).create();
     final List<Bucket> buckets = type.getBuckets(false);
     final BucketIdSet set = new BucketIdSet(database.getSchema(), idsOf(buckets, true));
-    final String oldName = buckets.getFirst().getName();
+    final String oldName = buckets.get(0).getName();
 
     // REPETITIONS COLLAPSE
     assertThat(set).hasSize(3);
@@ -52,7 +52,7 @@ class BucketIdSetTest extends TestHelper {
 
     database.command("sql", "ALTER TYPE B12758 NAME B12758r");
 
-    final String newName = buckets.getFirst().getName();
+    final String newName = buckets.get(0).getName();
     assertThat(newName).isNotEqualTo(oldName);
     for (final Bucket bucket : buckets) {
       assertThat(BucketIdSet.includes(set, bucket)).isTrue();

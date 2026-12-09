@@ -171,7 +171,7 @@ final class CypherSchemaRuleConflicts {
     if (labels.size() != 1 || !schema.existsIndex(name))
       return false;
     final Index index = schema.getIndexByName(name);
-    return !index.isUnique() && labels.getFirst().equals(index.getTypeName()) && ddl.getPropertyNames().equals(index.getPropertyNames())
+    return !index.isUnique() && labels.get(0).equals(index.getTypeName()) && ddl.getPropertyNames().equals(index.getPropertyNames())
         && index.getType() == indexType(ddl.getIndexKind())
         && (index.getType() != Schema.INDEX_TYPE.FULL_TEXT || TextTrigramAnalyzer.isTextIndex(index) == (ddl.getIndexKind() == IndexKind.TEXT))
         && schema.getType(index.getTypeName()) instanceof EdgeType == ddl.isForRelationship();

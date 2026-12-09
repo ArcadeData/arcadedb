@@ -51,7 +51,7 @@ class Issue12286ParentPropertyInSemanticsTest extends TestHelper {
     final String sql = "SELECT (SELECT key FROM InnerRec WHERE $parent.$current.key IN [1]) AS m FROM OuterRec";
     final List<List<String>> rows = rows(sql);
     assertThat(rows).as("one outer row").hasSize(1);
-    assertThat(rows.getFirst()).as("the string '01' is not the integer 1").isEmpty();
+    assertThat(rows.get(0)).as("the string '01' is not the integer 1").isEmpty();
   }
 
   @Test
@@ -60,7 +60,7 @@ class Issue12286ParentPropertyInSemanticsTest extends TestHelper {
     final String sql = "SELECT (SELECT key FROM InnerRec WHERE $parent.$current.num IN [1]) AS m FROM OuterRec";
     final List<List<String>> rows = rows(sql);
     assertThat(rows).as("one outer row").hasSize(1);
-    assertThat(rows.getFirst()).as("the integer 1 is the integer 1").containsExactly("1");
+    assertThat(rows.get(0)).as("the integer 1 is the integer 1").containsExactly("1");
   }
 
   private List<List<String>> rows(final String sql) {

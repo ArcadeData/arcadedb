@@ -131,15 +131,22 @@ public final class NumericSum {
 
   /** Adds a non-null value. */
   public void add(final Number value) {
-    switch (value) {
-    case Integer i -> addInt(i);
-    case Long l -> addLong(l);
-    case Double d -> addDouble(d);
-    case Float f -> addFloat(f);
-    case Short s -> addShort(s);
-    case Byte b -> addByte(b);
-    default -> addBoxed(value);
-    }
+    if (value == null)
+      throw new NullPointerException("Cannot add a null value");
+    if (value instanceof Integer i)
+      addInt(i);
+    else if (value instanceof Long l)
+      addLong(l);
+    else if (value instanceof Double d)
+      addDouble(d);
+    else if (value instanceof Float f)
+      addFloat(f);
+    else if (value instanceof Short s)
+      addShort(s);
+    else if (value instanceof Byte b)
+      addByte(b);
+    else
+      addBoxed(value);
   }
 
   /** Adds an {@code Integer} value without boxing it. */

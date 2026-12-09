@@ -75,6 +75,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -884,7 +885,7 @@ public final class CypherEagernessAnalyzer {
       final List<String> scope = clause.getScopeVariables();
       if (scope == null)
         return new DeletedReadDetector(Set.of(), List.of(), found, boundVariables);
-      if (scope.size() == 1 && "*".equals(scope.getFirst()))
+      if (scope.size() == 1 && "*".equals(scope.get(0)))
         return new DeletedReadDetector(boundVariables, List.of(), found);
       final Set<String> imported = new HashSet<>();
       for (final String name : scope)
@@ -1003,7 +1004,7 @@ public final class CypherEagernessAnalyzer {
     final List<String> scope = subqueryClause.getScopeVariables();
     if (scope == null)
       return new HashSet<>();
-    if (scope.size() == 1 && "*".equals(scope.getFirst()))
+    if (scope.size() == 1 && "*".equals(scope.get(0)))
       return boundVariables != null ? new HashSet<>(boundVariables) : new HashSet<>();
     return new HashSet<>(scope);
   }
@@ -2301,7 +2302,7 @@ public final class CypherEagernessAnalyzer {
         final CypherStatement inner = ((SubqueryClause) clause.getClause()).getInnerStatement();
         // a UNION answers the RETURN of its first branch only
         final CypherStatement returning = inner instanceof UnionStatement union && !union.getQueries().isEmpty() ?
-            union.getQueries().getFirst() :
+            union.getQueries().get(0) :
             inner;
         final ReturnClause returnClause = returning != null ? returning.getReturnClause() : null;
         if (returnClause != null)
@@ -2817,6 +2818,7 @@ public final class CypherEagernessAnalyzer {
 
     @Override
     public void visit(final Expression expression) {
+      Objects.requireNonNull(expression);
       if (expression instanceof PropertyAccessExpression access)
         read(access.getVariableName(), access.getPropertyName(), pairs.get(access));
       else if (expression instanceof ListIndexExpression index) {
@@ -2835,8 +2837,7 @@ public final class CypherEagernessAnalyzer {
             read(projection.getVariableName(), null);
           else if (element.isPropertySelector())
             read(projection.getVariableName(), element.getPropertyName());
-      }
-      case FunctionCallExpression call -> {
+      } else if (expression instanceof FunctionCallExpression call) {
         // A function handed an entity as it is reads whatever it needs of it: properties(n), keys(n), but also
         // apoc.convert.toJson(r) and a user-defined function (issue #15274). An aggregation drains its input at its own boundary.
         // the entities it is handed are also those a list literal or head()/coalesce() passes on: toJson(head([r])) reads r
@@ -2886,22 +2887,20 @@ public final class CypherEagernessAnalyzer {
       return this;
     }
 
+    private String pairedVariable(final Object value) {
+      if (value instanceof PropertyAccessExpression access && pairs.containsKey(access))
+        return access.getVariableName();
+      if (value instanceof VariableExpression name)
+        return pairs.get(name);
+      return null;
+    }
+
     private void readInline(final String variable, final Map<String, Object> properties, final String parameterName) {
       if (parameterName != null)
         read(variable, null);
       else if (properties != null)
         for (final Map.Entry<String, Object> entry : properties.entrySet())
-        {
-          final Object entryValue = entry.getValue();
-          final String pair;
-          if (entryValue instanceof PropertyAccessExpression access && pairs.containsKey(access))
-            pair = access.getVariableName();
-          else if (entryValue instanceof VariableExpression name)
-            pair = pairs.get(name);
-          else
-            pair = null;
-          read(variable, entry.getKey(), pair);
-        }
+          read(variable, entry.getKey(), pairedVariable(entry.getValue()));
     }
 
     // a name of the outer query that holds no record, seen from a subquery body that imports it and does not bind it again

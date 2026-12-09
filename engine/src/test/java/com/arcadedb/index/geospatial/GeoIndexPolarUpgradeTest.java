@@ -143,7 +143,7 @@ class GeoIndexPolarUpgradeTest {
   }
 
   private static LSMTreeGeoIndex bucketIndex(final Database database) {
-    final TypeIndex typeIndex = database.getSchema().getType("Line").getAllIndexes(false).iterator().next() instanceof final TypeIndex t ? t : null;
+    final TypeIndex typeIndex = database.getSchema().getType("Line").getAllIndexes(false).iterator().next();
     return (LSMTreeGeoIndex) typeIndex.getIndexesOnBuckets()[0];
   }
 

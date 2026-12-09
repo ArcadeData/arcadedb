@@ -412,10 +412,10 @@ class CypherAnchoredCountPushDownRegressionTest {
           record.newEdge("P1", h2);
         for (final MutableVertex leaf : leaves)
           h1.newEdge("P2", leaf);
-        h1.newEdge("P2", leaves.getFirst());
+        h1.newEdge("P2", leaves.get(0));
         h2.newEdge("P2", leaves.get(1));
         h2.newEdge("P2", leaves.get(2));
-        leaves.getFirst().newEdge("P3", leaves.getFirst());
+        leaves.get(0).newEdge("P3", leaves.get(0));
         leaves.get(1).newEdge("P3", leaves.get(2));
         leaves.get(1).newEdge("P3", leaves.get(2));
       });

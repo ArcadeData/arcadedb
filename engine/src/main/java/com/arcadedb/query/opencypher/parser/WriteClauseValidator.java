@@ -180,16 +180,15 @@ final class WriteClauseValidator {
    * non-scalar operand is not).
    */
   private static boolean isStaticallyScalar(final Expression expression) {
-    return switch (expression) {
-      case BooleanWrapperExpression ignored -> true;
-      case ComparisonExpressionWrapper ignored -> true;
-      case TernaryLogicalExpression ignored -> true;
-      case LiteralExpression literal -> literal.getValue() != null && !(literal.getValue() instanceof Collection)
-          && !(literal.getValue() instanceof Map);
-      case ArithmeticExpression arithmetic -> arithmetic.getLeft() != null && arithmetic.getRight() != null
-          && isStaticallyScalar(arithmetic.getLeft()) && isStaticallyScalar(arithmetic.getRight());
-      default -> false;
-    };
+    if (expression instanceof BooleanWrapperExpression || expression instanceof ComparisonExpressionWrapper
+        || expression instanceof TernaryLogicalExpression)
+      return true;
+    if (expression instanceof LiteralExpression literal)
+      return literal.getValue() != null && !(literal.getValue() instanceof Collection) && !(literal.getValue() instanceof Map);
+    if (expression instanceof ArithmeticExpression arithmetic)
+      return arithmetic.getLeft() != null && arithmetic.getRight() != null && isStaticallyScalar(arithmetic.getLeft())
+          && isStaticallyScalar(arithmetic.getRight());
+    return false;
   }
 
   // ============================================

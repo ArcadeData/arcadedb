@@ -232,7 +232,7 @@ class JsonlImportManyForwardLinksTest {
     final boolean counted = threads.isThreadAllocatedMemorySupported();
     if (counted)
       threads.setThreadAllocatedMemoryEnabled(true);
-    final long threadId = Thread.currentThread().threadId();
+    final long threadId = Thread.currentThread().getId();
     final long before = counted ? threads.getThreadAllocatedBytes(threadId) : 0L;
     final long dangling;
     try (final ResultSet rs = target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath())) {

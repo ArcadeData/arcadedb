@@ -106,7 +106,7 @@ public class TypeColumnarIndexBuilder extends TypeIndexBuilder {
     ColumnarIndexFactoryHandler.checkDefinition(unique, metadata.propertyNames);
 
     final LocalDocumentType type = database.getSchema().getEmbedded().getType(metadata.typeName);
-    final String indexProperty = metadata.propertyNames.getFirst();
+    final String indexProperty = metadata.propertyNames.get(0);
     final boolean byItem = indexProperty.endsWith(ColumnarIndex.BY_ITEM_SUFFIX);
     final String property = Index.basePropertyName(indexProperty);
     checkNoOtherColumnarIndex(type, property, type.getPolymorphicIndexByProperties(metadata.propertyNames, Schema.INDEX_TYPE.COLUMNAR));
@@ -129,7 +129,7 @@ public class TypeColumnarIndexBuilder extends TypeIndexBuilder {
   @Override
   protected void checkUnderSchemaLock(final LocalDocumentType type, final TypeIndex replacing) {
     // any index on the requested properties was decided over (answered or refused) before this point; the one replaced is not dropped yet
-    checkNoOtherColumnarIndex(type, Index.basePropertyName(metadata.propertyNames.getFirst()), replacing);
+    checkNoOtherColumnarIndex(type, Index.basePropertyName(metadata.propertyNames.get(0)), replacing);
   }
 
   private void checkNoOtherColumnarIndex(final LocalDocumentType type, final String property, final TypeIndex answering) {
@@ -155,7 +155,7 @@ public class TypeColumnarIndexBuilder extends TypeIndexBuilder {
     for (final TypeIndex index : type.getAllIndexes(true))
       // getType() first: an index with no sub-index left answers null, and has no property names to ask
       if (index != except && index.getType() == Schema.INDEX_TYPE.COLUMNAR && property.equals(
-          Index.basePropertyName(index.getPropertyNames().getFirst())))
+          Index.basePropertyName(index.getPropertyNames().get(0))))
         return index;
     for (final DocumentType subType : type.getSubTypes()) {
       final TypeIndex found = findColumnarIndexReaching((LocalDocumentType) subType, property, except, visited);

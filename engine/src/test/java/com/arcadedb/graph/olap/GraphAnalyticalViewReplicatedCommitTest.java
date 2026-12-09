@@ -187,7 +187,7 @@ class GraphAnalyticalViewReplicatedCommitTest extends TestHelper {
   }
 
   private int bucketOf(final String typeName) {
-    return database.getSchema().getType(typeName).getBuckets(false).getFirst().getFileId();
+    return database.getSchema().getType(typeName).getBuckets(false).get(0).getFileId();
   }
 
   private static WALFile.WALTransaction entryWriting(final int... fileIds) {

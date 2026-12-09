@@ -347,7 +347,7 @@ class LocalBucketCommittedPageVisitorTest extends BucketPageLayoutTestSupport {
       for (int i = 0; i < 300; i++)
         database.newDocument("Ext").set("payload", "x".repeat(50)).save();
     });
-    final int primaryId = type.getBuckets(false).getFirst().getFileId();
+    final int primaryId = type.getBuckets(false).get(0).getFileId();
     final int externalId = ((LocalDocumentType) type).getExternalBucketIdFor(primaryId);
     final LocalBucket external = (LocalBucket) ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(externalId);
 
@@ -359,7 +359,7 @@ class LocalBucketCommittedPageVisitorTest extends BucketPageLayoutTestSupport {
     assertThat(first.slots).allMatch(s -> s.position >= 0 && s.position < 256 && s.kind == CommittedSlotVisitor.RECORD);
     assertThat(second.slots).isNotEmpty();
     assertThat(second.slots).allMatch(s -> s.position >= 256 && s.position < 512);
-    assertThat(second.slots.getFirst().position).isEqualTo(256L);
+    assertThat(second.slots.get(0).position).isEqualTo(256L);
   }
 
   @Test

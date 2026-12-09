@@ -78,7 +78,7 @@ class IndexEntrySkipTest extends TestHelper {
 
   @Test
   void aRecordThatIsGoneHasToBeLoaded() {
-    final RID gone = wide.getFirst();
+    final RID gone = wide.get(0);
     database.transaction(() -> gone.asVertex().delete());
 
     final IndexEntrySkip judge = new IndexEntrySkip((DatabaseInternal) database, null);
@@ -90,7 +90,7 @@ class IndexEntrySkipTest extends TestHelper {
   void aRecordDeletedByTheTransactionHasToBeLoaded() {
     database.begin();
     try {
-      final RID gone = item.getFirst();
+      final RID gone = item.get(0);
       gone.asVertex().delete();
 
       final IndexEntrySkip judge = new IndexEntrySkip((DatabaseInternal) database, null);
@@ -124,7 +124,7 @@ class IndexEntrySkipTest extends TestHelper {
     assertThat(judge.verdict(new RID(-1, 0))).isEqualTo(Verdict.LOAD);
     assertThat(judge.verdict(new RID(Integer.MAX_VALUE, 0))).isEqualTo(Verdict.LOAD);
     assertThat(judge.verdict(new RID(9_000, 0))).isEqualTo(Verdict.LOAD);
-    assertThat(judge.verdict(wide.getFirst())).isEqualTo(Verdict.ROW);
+    assertThat(judge.verdict(wide.get(0))).isEqualTo(Verdict.ROW);
   }
 
   private static List<Integer> bucketsOf(final List<RID> rids) {

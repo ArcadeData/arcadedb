@@ -2302,7 +2302,7 @@ public class MergeStep extends AbstractExecutionStep {
    */
   private void applySetClauses(final List<SetClause> setClauses, final Result result, final LabelReplacements labelReplacements) {
     if (setClauses.size() == 1) {
-      applySetClause(setClauses.getFirst(), result, labelReplacements);
+      applySetClause(setClauses.get(0), result, labelReplacements);
       return;
     }
     final Map<RID, MutableDocument> written = new HashMap<>();

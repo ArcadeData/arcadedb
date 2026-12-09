@@ -80,7 +80,7 @@ class SqlOrderGroupByPositionTest extends TestHelper {
   private List<Object> column(final String sql, final String column) {
     final List<Object> out = new ArrayList<>();
     for (final List<Object> row : rows(sql, column))
-      out.add(row.getFirst());
+      out.add(row.get(0));
     return out;
   }
 
@@ -115,7 +115,7 @@ class SqlOrderGroupByPositionTest extends TestHelper {
     // the RIDs in descending order, whatever buckets the records went to
     final List<RID> rids = new ArrayList<>();
     for (final List<Object> row : rows("select @rid from T", "@rid"))
-      rids.add((RID) row.getFirst());
+      rids.add((RID) row.get(0));
     rids.sort(Comparator.reverseOrder());
 
     assertThat(column("select @rid, b from T order by 1 desc", "@rid")).isEqualTo(rids);
@@ -173,7 +173,7 @@ class SqlOrderGroupByPositionTest extends TestHelper {
     final String sql = "select id, b from T where id >= ? order by 2 desc";
     assertThat(rowsOf(database.query("sql", sql, 0), "b")).hasSize(6).first().isEqualTo(List.of("z"));
     assertThat(rowsOf(database.query("sql", sql, 3), "b")).containsExactly(List.of("w"), List.of("v"), List.of("u"));
-    assertThat(rowsOf(database.query("sql", sql, 0), "id")).extracting(r -> r.getFirst()).containsExactly(2L, 1L, 0L, 3L, 4L, 5L);
+    assertThat(rowsOf(database.query("sql", sql, 0), "id")).extracting(r -> r.get(0)).containsExactly(2L, 1L, 0L, 3L, 4L, 5L);
   }
 
   /** Only a bare integer literal is a position: a parameter, a parenthesized or a computed number stay constant keys. */

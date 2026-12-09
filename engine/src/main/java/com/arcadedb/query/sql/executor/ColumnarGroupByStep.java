@@ -96,8 +96,8 @@ public class ColumnarGroupByStep extends AbstractExecutionStep implements RowCap
     super(context);
     this.plan = plan;
     this.fallback = fallback;
-    this.fallbackFirst = (ExecutionStepInternal) fallback.getSteps().getFirst();
-    this.fallbackLast = (ExecutionStepInternal) fallback.getSteps().getLast();
+    this.fallbackFirst = (ExecutionStepInternal) fallback.getSteps().get(0);
+    this.fallbackLast = (ExecutionStepInternal) fallback.getSteps().get(fallback.getSteps().size() - 1);
   }
 
   /** {@code "columnar"}, {@code "normal: <reason>"}, or null before the first pull of this execution. */

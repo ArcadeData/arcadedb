@@ -107,7 +107,7 @@ class ChunkChainPastOwnPageCounterTest extends TestHelper {
 
   private LocalBucket createBucket() {
     database.getSchema().createDocumentType("C", 1);
-    return (LocalBucket) database.getSchema().getType("C").getBuckets(false).getFirst();
+    return (LocalBucket) database.getSchema().getType("C").getBuckets(false).get(0);
   }
 
   /**

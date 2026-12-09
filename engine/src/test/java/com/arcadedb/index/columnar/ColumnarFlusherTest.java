@@ -72,7 +72,7 @@ class ColumnarFlusherTest extends TestHelper {
     if (bucket == null) {
       final DocumentType type = database.getSchema().createDocumentType("Asset", 1);
       type.createProperty("brand", Type.STRING);
-      bucket = (LocalBucket) type.getBuckets(false).getFirst();
+      bucket = (LocalBucket) type.getBuckets(false).get(0);
       bucketDir = ColumnarStore.bucketDir(Path.of(database.getDatabasePath()), bucket.getFileId());
     }
     final ColumnarProjection projection = ColumnarProjection.open((DatabaseInternal) database, bucket, COLUMNS, stats);
@@ -218,7 +218,7 @@ class ColumnarFlusherTest extends TestHelper {
     assertThat(manifest.generation()).isEqualTo(generation + 1);
     assertThat(manifest.lastTransactionId()).isEqualTo(42);
     assertThat(manifest.segments()).hasSize(1);
-    final ColumnarManifest.SegmentEntry entry = manifest.segments().getFirst();
+    final ColumnarManifest.SegmentEntry entry = manifest.segments().get(0);
     assertThat(entry.rows()).isEqualTo(4);
     assertThat(entry.deadVersion()).isZero();
     assertThat(entry.minPage()).isZero();
@@ -227,7 +227,7 @@ class ColumnarFlusherTest extends TestHelper {
     assertThat(ColumnarManifest.load(bucketDir).generation()).isEqualTo(manifest.generation());
     try (final ColumnarSnapshot snapshot = projection.acquire()) {
       assertThat(snapshot.segments()).hasSize(2);
-      assertThat(snapshot.segments().getFirst()).isInstanceOf(SegmentReader.class);
+      assertThat(snapshot.segments().get(0)).isInstanceOf(SegmentReader.class);
     }
     assertThat(counts(projection)).isEqualTo(expected(1, 1, 2, 1, 3, 1, 4, 1));
     assertThat(recoverySet(projection).isEmpty()).isTrue();
@@ -313,7 +313,7 @@ class ColumnarFlusherTest extends TestHelper {
     assertThat(ColumnarFlusher.shouldFlush(projection, flushedAt + 1000, 1000, 65_536, 0, 1000)).isTrue();
 
     ColumnarFlusher.flush(projection, 2);
-    final ColumnarManifest.SegmentEntry entry = projection.manifest().segments().getFirst();
+    final ColumnarManifest.SegmentEntry entry = projection.manifest().segments().get(0);
     assertThat(projection.manifest().segments()).hasSize(1);
     assertThat(entry.deadVersion()).isEqualTo(1);
     assertThat(entry.deadRows()).isEqualTo(1);
@@ -477,7 +477,7 @@ class ColumnarFlusherTest extends TestHelper {
     assertThat(pending.contains(7)).isFalse();
     assertThat(counts(projection)).isEqualTo(expected(2, 1, 3, 1));
     // the deleted row is the new segment's initial dead set, version 1
-    final ColumnarManifest.SegmentEntry entry = projection.manifest().segments().getFirst();
+    final ColumnarManifest.SegmentEntry entry = projection.manifest().segments().get(0);
     assertThat(entry.deadVersion()).isEqualTo(1);
     assertThat(entry.deadRows()).isEqualTo(1);
   }
@@ -529,7 +529,7 @@ class ColumnarFlusherTest extends TestHelper {
     pause.release();
     flush.get(30, TimeUnit.SECONDS);
 
-    final long segmentId = projection.manifest().segments().getFirst().segmentId();
+    final long segmentId = projection.manifest().segments().get(0).segmentId();
     assertThat(projection.liveValueLookup(1, BRAND, out)).isEqualTo(segmentId);
     assertThat(out.ordinal[BRAND]).isEqualTo(3);
   }
@@ -889,7 +889,7 @@ class ColumnarFlusherTest extends TestHelper {
       all[i] = after.get(i).segmentId();
     ColumnarFlusher.merge(projection, all);
     assertThat(projection.manifest().segments()).hasSize(1);
-    assertThat(projection.manifest().segments().getFirst().rows()).isEqualTo(26);
+    assertThat(projection.manifest().segments().get(0).rows()).isEqualTo(26);
     assertThat(counts(projection)).isEqualTo(oracle);
     final RowValues out = new RowValues(COLUMNS.length);
     projection.liveValueLookup(2L * MAX + 9, BRAND, out);
@@ -913,7 +913,7 @@ class ColumnarFlusherTest extends TestHelper {
     pause.release();
     merge.get(30, TimeUnit.SECONDS);
 
-    final ColumnarManifest.SegmentEntry merged = projection.manifest().segments().getFirst();
+    final ColumnarManifest.SegmentEntry merged = projection.manifest().segments().get(0);
     assertThat(merged.rows()).isEqualTo(20);
     assertThat(merged.deadRows()).isEqualTo(1);
     assertThat(merged.deadVersion()).isEqualTo(1);
@@ -935,7 +935,7 @@ class ColumnarFlusherTest extends TestHelper {
     ColumnarFlusher.merge(projection, new long[] { inputs.get(0).segmentId(), inputs.get(1).segmentId(), inputs.get(2).segmentId() });
 
     try (final ColumnarSnapshot snapshot = projection.acquire()) {
-      final SegmentReader merged = (SegmentReader) snapshot.segments().getFirst();
+      final SegmentReader merged = (SegmentReader) snapshot.segments().get(0);
       assertThat(merged.rowCount()).isEqualTo(3);
       assertThat(merged.pageVersion(0)).isEqualTo(9);
       assertThat(merged.pageVersion(4)).isEqualTo(2);
@@ -981,7 +981,7 @@ class ColumnarFlusherTest extends TestHelper {
     held.close();
     assertThat(first).doesNotExist();
     assertThat(second).doesNotExist();
-    assertThat(bucketDir.resolve(projection.manifest().segments().getFirst().file())).exists();
+    assertThat(bucketDir.resolve(projection.manifest().segments().get(0).file())).exists();
   }
 
   @Test

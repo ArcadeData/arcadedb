@@ -129,7 +129,7 @@ class GrpcBearerSessionRenewalTest {
     assertThat(outcome.served).isTrue();
     assertThat(outcome.status).isNull();
     assertThat(peer.lookups()).as("the due lease was confirmed with the issuer").hasSize(lookups + 1);
-    assertThat(peer.lookups().getLast().issuer()).isEqualTo("node-a");
+    assertThat(peer.lookups().get(peer.lookups().size() - 1).issuer()).isEqualTo("node-a");
     assertThat(sessions.getSessionByToken(TOKEN_FROM_A)).isSameAs(copy);
   }
 

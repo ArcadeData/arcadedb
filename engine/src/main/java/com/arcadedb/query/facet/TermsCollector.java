@@ -750,7 +750,7 @@ public final class TermsCollector implements FacetCollector, OrdinalConsumer {
           final long[] count = counts.get(key);
           matched += count == null ? 0L : count[0];
         }
-        included.putIfAbsent(keys.getFirst(), new long[] { matched });
+        included.putIfAbsent(keys.iterator().next(), new long[] { matched });
       }
       ranked = FacetRanker.topValues(included, included.size(), 0, spec.order());
     } else
@@ -762,7 +762,7 @@ public final class TermsCollector implements FacetCollector, OrdinalConsumer {
       returned += entry.getValue();
     }
     if (ranked.size() > n)
-      cursor = buckets.getLast().value();
+      cursor = buckets.get(buckets.size() - 1).value();
     returned -= addMissingBucket(buckets, missingTotal);
     return paged(FacetResult.of("terms", "index", buckets, total - returned, missingTotal));
   }
@@ -799,6 +799,6 @@ public final class TermsCollector implements FacetCollector, OrdinalConsumer {
     if (at >= limit)
       return 0;
     buckets.add(at, FacetBucket.missing(missingCount));
-    return buckets.size() > limit ? buckets.removeLast().count() : 0;
+    return buckets.size() > limit ? buckets.remove(buckets.size() - 1).count() : 0;
   }
 }

@@ -544,8 +544,8 @@ class PageManagerFlushSuspendTest {
       final long deadline = System.currentTimeMillis() + 30_000;
       boolean blocked = false;
       while (!blocked && waiter.isAlive() && System.currentTimeMillis() < deadline) {
-        final ThreadInfo info = threads.getThreadInfo(waiter.threadId());
-        blocked = info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == owner.threadId();
+        final ThreadInfo info = threads.getThreadInfo(waiter.getId());
+        blocked = info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == owner.getId();
         if (!blocked)
           Thread.sleep(1);
       }

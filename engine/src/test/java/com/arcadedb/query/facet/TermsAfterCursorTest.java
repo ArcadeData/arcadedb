@@ -153,7 +153,7 @@ class TermsAfterCursorTest extends TestHelper {
         return all;
       // a cursor is returned only with a full page, and it is the last value of the page, as a row holds it
       assertThat(values).as(sql).hasSize(top);
-      assertThat(result.after()).as(sql).isEqualTo(values.getLast().value());
+      assertThat(result.after()).as(sql).isEqualTo(values.get(values.size() - 1).value());
       cursor = result.after();
     }
     throw new AssertionError("More than " + PAGES_MAX + " pages");
@@ -175,7 +175,7 @@ class TermsAfterCursorTest extends TestHelper {
   void pagesThroughAllValuesInValueOrder() {
     load(1);
     // 26 values: no rank view, every ordinal ranks 0 and the value check decides
-    assertThat(manager().projection(database.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId()).dictionary("brand")
+    assertThat(manager().projection(database.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId()).dictionary("brand")
         .sortedOrdinals()).isEmpty();
     final List<List<Object>> expected = oracle(TYPE, "brand", 1);
     assertThat(expected).hasSize(26);
@@ -207,11 +207,11 @@ class TermsAfterCursorTest extends TestHelper {
   void lastPageHasNullAfter() {
     load(1);
     final FacetResult full = facet("SELECT FROM " + TYPE + " FACETS f: brand TERMS TOP 3 AFTER 'v'");
-    assertThat(pairs(full.buckets())).extracting(p -> p.getFirst()).containsExactly("w", "x", "y");
+    assertThat(pairs(full.buckets())).extracting(p -> p.get(0)).containsExactly("w", "x", "y");
     assertThat(full.after()).isEqualTo("y");
     // exactly the last values: no value follows, so no cursor
     final FacetResult last = facet("SELECT FROM " + TYPE + " FACETS f: brand TERMS TOP 3 AFTER 'w'");
-    assertThat(pairs(last.buckets())).extracting(p -> p.getFirst()).containsExactly("x", "y", "z");
+    assertThat(pairs(last.buckets())).extracting(p -> p.get(0)).containsExactly("x", "y", "z");
     assertThat(last.hasAfter()).isTrue();
     assertThat(last.after()).isNull();
     assertThat(last.toJSON().has("after")).isTrue();
@@ -230,10 +230,10 @@ class TermsAfterCursorTest extends TestHelper {
     assertThat(expected).hasSizeBetween(5, 20);
     assertThat(pairs(pageAll(TYPE, "brand", " MIN_COUNT 3", 4, "index"))).containsExactlyElementsOf(expected);
     // "y" and "z" follow the last value that qualifies, below MIN_COUNT: no cursor after it
-    final Object lastQualifying = expected.getLast().getFirst();
+    final Object lastQualifying = expected.get(expected.size() - 1).get(0);
     final FacetResult tail = facets("SELECT FROM " + TYPE + " FACETS f: brand TERMS TOP 1 MIN_COUNT 3 AFTER :c",
-        expected.get(expected.size() - 2).getFirst()).get("f");
-    assertThat(pairs(tail.buckets())).extracting(p -> p.getFirst()).containsExactly(lastQualifying);
+        expected.get(expected.size() - 2).get(0)).get("f");
+    assertThat(pairs(tail.buckets())).extracting(p -> p.get(0)).containsExactly(lastQualifying);
     assertThat(tail.after()).isNull();
   }
 
@@ -243,8 +243,8 @@ class TermsAfterCursorTest extends TestHelper {
     load(1);
     final List<Object> above = new ArrayList<>();
     for (final List<Object> pair : oracle(TYPE, "fileSize", 1))
-      if ((Long) pair.getFirst() > 1000L)
-        above.add(pair.getFirst());
+      if ((Long) pair.get(0) > 1000L)
+        above.add(pair.get(0));
     assertThat(above).isNotEmpty();
     assertThat(values("SELECT FROM " + TYPE + " FACETS f: fileSize TERMS TOP 1000 AFTER 1000", null)).containsExactlyElementsOf(above);
     // a fractional cursor on integral terms: 999.5 < 1000
@@ -258,8 +258,8 @@ class TermsAfterCursorTest extends TestHelper {
     // double terms are counted by their bit patterns, where -2.0 sorts above -1.0: compared as numbers
     final List<Object> scoresAbove = new ArrayList<>();
     for (final List<Object> pair : oracle(TYPE, "score", 1))
-      if ((Double) pair.getFirst() > -1.5d)
-        scoresAbove.add(pair.getFirst());
+      if ((Double) pair.get(0) > -1.5d)
+        scoresAbove.add(pair.get(0));
     assertThat(scoresAbove).contains(-0.75d, 0.25d);
     assertThat(values("SELECT FROM " + TYPE + " FACETS f: score TERMS TOP 1000 AFTER -1.5", null)).containsExactlyElementsOf(scoresAbove);
     assertThat(pairs(pageAll(TYPE, "score", "", 4, "index"))).containsExactlyElementsOf(oracle(TYPE, "score", 1));
@@ -287,7 +287,7 @@ class TermsAfterCursorTest extends TestHelper {
         insert(TYPE, String.format("v%05d", i * 2), i);
     });
     FacetOracle.awaitCaughtUp(database);
-    final GlobalDictionary dictionary = manager().projection(database.getSchema().getType(TYPE).getBuckets(false).getFirst().getFileId())
+    final GlobalDictionary dictionary = manager().projection(database.getSchema().getType(TYPE).getBuckets(false).get(0).getFileId())
         .dictionary("brand");
     dictionary.rebuildRankView();
     assertThat(dictionary.rankViewSize()).isEqualTo(1_100);
@@ -331,8 +331,8 @@ class TermsAfterCursorTest extends TestHelper {
     final LocalDateTime cursor = LocalDateTime.of(2021, 1, 10, 0, 30);
     final List<Object> after = new ArrayList<>();
     for (final List<Object> pair : expected)
-      if (((LocalDateTime) pair.getFirst()).isAfter(cursor) && after.size() < 3)
-        after.add(pair.getFirst());
+      if (((LocalDateTime) pair.get(0)).isAfter(cursor) && after.size() < 3)
+        after.add(pair.get(0));
     assertThat(values("SELECT FROM " + TYPE + " FACETS f: publishDate TERMS TOP 3 AFTER '2021-01-10 00:30:00'", null))
         .containsExactlyElementsOf(after);
   }
@@ -376,16 +376,16 @@ class TermsAfterCursorTest extends TestHelper {
           assertThat(buckets).as(sql).last().isEqualTo(List.of("<missing>", 3L));
           break;
         }
-        assertThat(buckets).as(sql).hasSize(top).extracting(List::getFirst).doesNotContain("<missing>");
+        assertThat(buckets).as(sql).hasSize(top).extracting(l -> l.get(0)).doesNotContain("<missing>");
       }
       assertThat(seen).as("TOP " + top).containsExactlyElementsOf(expected);
     }
     // outside TOP: the last page holds its TOP values and the bucket besides
     final FacetResult last = facet("SELECT FROM " + TYPE + " FACETS f: brand TERMS TOP 3 MISSING AFTER 'w'");
-    assertThat(pairs(last.buckets())).extracting(List::getFirst).containsExactly("x", "y", "z", "<missing>");
+    assertThat(pairs(last.buckets())).extracting(l -> l.get(0)).containsExactly("x", "y", "z", "<missing>");
     assertThat(last.after()).isNull();
     final FacetResult notLast = facet("SELECT FROM " + TYPE + " FACETS f: brand TERMS TOP 3 MISSING AFTER 'v'");
-    assertThat(pairs(notLast.buckets())).extracting(List::getFirst).containsExactly("w", "x", "y");
+    assertThat(pairs(notLast.buckets())).extracting(l -> l.get(0)).containsExactly("w", "x", "y");
   }
 
   /**
@@ -535,7 +535,7 @@ class TermsAfterCursorTest extends TestHelper {
     }
     final List<List<Object>> expected = new ArrayList<>();
     for (final List<Object> pair : oracle(TYPE, "brand", 1))
-      if (!"c2".equals(pair.getFirst()))
+      if (!"c2".equals(pair.get(0)))
         expected.add(pair);
     // "c2" sorts before the cursor: never seen; "f2" after it: on a later page, once
     assertThat(pairs(seen)).containsExactlyElementsOf(expected);

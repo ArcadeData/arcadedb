@@ -75,16 +75,16 @@ class MongoUpdatePathLimitsTest {
     final Document set = update("deepest", statement(new Document("_id", 1), new Document("$set", new Document(path, 7))));
     assertThat(set.containsKey("writeErrors")).as("%s", set).isFalse();
     assertThat(set.get("nModified")).isEqualTo(1);
-    assertThat(leaf(findAll("deepest").getFirst(), MAX_DEPTH)).isEqualTo(7);
+    assertThat(leaf(findAll("deepest").get(0), MAX_DEPTH)).isEqualTo(7);
 
     final Document inc = update("deepest", statement(new Document("_id", 1), new Document("$inc", new Document(path, 1))));
     assertThat(inc.containsKey("writeErrors")).as("%s", inc).isFalse();
-    assertThat(leaf(findAll("deepest").getFirst(), MAX_DEPTH)).isEqualTo(8);
+    assertThat(leaf(findAll("deepest").get(0), MAX_DEPTH)).isEqualTo(8);
 
     final Document unset = update("deepest", statement(new Document("_id", 1), new Document("$unset", new Document(path, ""))));
     assertThat(unset.containsKey("writeErrors")).as("%s", unset).isFalse();
     assertThat(unset.get("nModified")).isEqualTo(1);
-    assertThat(leaf(findAll("deepest").getFirst(), MAX_DEPTH)).isNull();
+    assertThat(leaf(findAll("deepest").get(0), MAX_DEPTH)).isNull();
   }
 
   @Test
@@ -96,7 +96,7 @@ class MongoUpdatePathLimitsTest {
     final Document set = update("wide", statement(new Document("_id", 1), new Document("$set", new Document(path, "v"))));
     assertThat(set.containsKey("writeErrors")).as("%s", set).isFalse();
 
-    Object current = findAll("wide").getFirst();
+    Object current = findAll("wide").get(0);
     for (int i = 0; i < MAX_DEPTH; i++)
       current = ((Map<?, ?>) current).get(segment);
     assertThat(current).isEqualTo("v");
@@ -114,9 +114,9 @@ class MongoUpdatePathLimitsTest {
             statement(new Document("_id", 1), new Document(operator, new Document(path(depth, "s"), operator.equals("$unset") ? "" : 1))));
 
         assertThat(writeErrors(reply)).as("%s of %d segments", operator, depth).hasSize(1);
-        assertThat(writeErrors(reply).getFirst().get("index")).isEqualTo(0);
-        assertThat(writeErrors(reply).getFirst().get("code")).isEqualTo(BAD_VALUE);
-        assertThat(writeErrors(reply).getFirst().get("codeName")).isEqualTo("BadValue");
+        assertThat(writeErrors(reply).get(0).get("index")).isEqualTo(0);
+        assertThat(writeErrors(reply).get(0).get("code")).isEqualTo(BAD_VALUE);
+        assertThat(writeErrors(reply).get(0).get("codeName")).isEqualTo("BadValue");
         assertThat(reply.get("nModified")).isEqualTo(0);
         assertThat(findAll(collection)).containsExactly(original);
       }
@@ -129,14 +129,14 @@ class MongoUpdatePathLimitsTest {
     // no such collection: the statement is refused all the same, and the collection is not created
     final Document missing = update("nothing", statement(new Document("_id", 1), new Document("$set", new Document(path, 1))));
     assertThat(writeErrors(missing)).hasSize(1);
-    assertThat(writeErrors(missing).getFirst().get("code")).isEqualTo(BAD_VALUE);
+    assertThat(writeErrors(missing).get(0).get("code")).isEqualTo(BAD_VALUE);
     assertThat(database.getSchema().existsType("nothing")).isFalse();
 
     // no such document
     insert("nomatch", new Document("_id", 1));
     final Document none = update("nomatch", statement(new Document("_id", 99), new Document("$set", new Document(path, 1))));
     assertThat(writeErrors(none)).hasSize(1);
-    assertThat(writeErrors(none).getFirst().get("code")).isEqualTo(BAD_VALUE);
+    assertThat(writeErrors(none).get(0).get("code")).isEqualTo(BAD_VALUE);
   }
 
   @Test
@@ -151,8 +151,8 @@ class MongoUpdatePathLimitsTest {
     final Document reply = update("batch", List.of(before, refused, after), false);
 
     assertThat(writeErrors(reply)).hasSize(1);
-    assertThat(writeErrors(reply).getFirst().get("index")).isEqualTo(1);
-    assertThat(writeErrors(reply).getFirst().get("code")).isEqualTo(BAD_VALUE);
+    assertThat(writeErrors(reply).get(0).get("index")).isEqualTo(1);
+    assertThat(writeErrors(reply).get(0).get("code")).isEqualTo(BAD_VALUE);
     assertThat(reply.get("n")).isEqualTo(2);
     assertThat(reply.get("nModified")).isEqualTo(2);
   }
@@ -165,7 +165,7 @@ class MongoUpdatePathLimitsTest {
     final Document reply = update("seeded", refused);
 
     assertThat(writeErrors(reply)).hasSize(1);
-    assertThat(writeErrors(reply).getFirst().get("code")).isEqualTo(BAD_VALUE);
+    assertThat(writeErrors(reply).get(0).get("code")).isEqualTo(BAD_VALUE);
     assertThat(reply.containsKey("upserted")).isFalse();
     assertThat(database.getSchema().existsType("seeded") ? findAll("seeded") : List.of()).isEmpty();
 
@@ -175,13 +175,13 @@ class MongoUpdatePathLimitsTest {
     final Document inserted = update("seeded", accepted);
     assertThat(inserted.containsKey("writeErrors")).as("%s", inserted).isFalse();
     assertThat(inserted.get("upserted")).isNotNull();
-    assertThat(leaf(findAll("seeded").getFirst(), MAX_DEPTH)).isEqualTo(1);
+    assertThat(leaf(findAll("seeded").get(0), MAX_DEPTH)).isEqualTo(1);
   }
 
   @Test
   void aPathAndOneBelowItConflictWhateverSortsBetweenThem() {
     insert("conflicts", new Document("_id", 1));
-    final Document original = findAll("conflicts").getFirst();
+    final Document original = findAll("conflicts").get(0);
 
     // "a-b" and "a0" sort around "a.b" by character: the conflict is still found
     for (final Document set : List.of(//
@@ -193,7 +193,7 @@ class MongoUpdatePathLimitsTest {
     {
       final Document reply = update("conflicts", statement(new Document("_id", 1), new Document("$set", set)));
       assertThat(writeErrors(reply)).as("%s", set).hasSize(1);
-      assertThat(writeErrors(reply).getFirst().get("code")).as("%s", set).isEqualTo(CONFLICT);
+      assertThat(writeErrors(reply).get(0).get("code")).as("%s", set).isEqualTo(CONFLICT);
       assertThat(findAll("conflicts")).containsExactly(original);
     }
 
@@ -205,7 +205,7 @@ class MongoUpdatePathLimitsTest {
     {
       final Document reply = update("conflicts", statement(new Document("_id", 1), operators));
       assertThat(writeErrors(reply)).as("%s", operators).hasSize(1);
-      assertThat(writeErrors(reply).getFirst().get("code")).as("%s", operators).isEqualTo(CONFLICT);
+      assertThat(writeErrors(reply).get(0).get("code")).as("%s", operators).isEqualTo(CONFLICT);
     }
     assertThat(findAll("conflicts")).containsExactly(original);
   }
@@ -218,7 +218,7 @@ class MongoUpdatePathLimitsTest {
     final Document reply = update("siblings", statement(new Document("_id", 1), new Document("$set", set)));
 
     assertThat(reply.containsKey("writeErrors")).as("%s", reply).isFalse();
-    final Document stored = findAll("siblings").getFirst();
+    final Document stored = findAll("siblings").get(0);
     assertThat(stored).containsEntry("a-b", 1).containsEntry("ab", 3).containsEntry("a0", 4).containsEntry("a b", 6);
     assertThat(stored.get("a")).isEqualTo(new Document("b", 2).append("c", 5));
   }
@@ -232,14 +232,14 @@ class MongoUpdatePathLimitsTest {
 
     final Document applied = update("many", statement(new Document("_id", 1), new Document("$set", set)));
     assertThat(applied.containsKey("writeErrors")).as("%s", applied).isFalse();
-    final Document stored = findAll("many").getFirst();
+    final Document stored = findAll("many").get(0);
     assertThat(stored.get("f1999")).isEqualTo(new Document("x", 1999));
 
     // a path that is one of those named earlier, however far apart they are
     set.put("f0", 1);
     final Document refused = update("many", statement(new Document("_id", 1), new Document("$set", set)));
     assertThat(writeErrors(refused)).hasSize(1);
-    assertThat(writeErrors(refused).getFirst().get("code")).isEqualTo(CONFLICT);
+    assertThat(writeErrors(refused).get(0).get("code")).isEqualTo(CONFLICT);
     assertThat(findAll("many")).containsExactly(stored);
   }
 

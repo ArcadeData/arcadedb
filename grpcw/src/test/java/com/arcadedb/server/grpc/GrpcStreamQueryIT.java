@@ -463,11 +463,11 @@ public class GrpcStreamQueryIT extends BaseGrpcServerTest {
       final String query = "SELECT $rows AS rows LET $rows = (SELECT *, !@rid FROM " + TYPE + ")";
       final List<GrpcRecord> unaryRows = unary(query);
       assertThat(unaryRows).hasSize(1);
-      assertNestedRowsExcludeRid(unaryRows.getFirst(), "ExecuteQuery");
+      assertNestedRowsExcludeRid(unaryRows.get(0), "ExecuteQuery");
       for (final StreamQueryRequest.RetrievalMode mode : MODES) {
         final List<GrpcRecord> rows = stream(query, mode);
         assertThat(rows).as(mode.name()).hasSize(1);
-        assertNestedRowsExcludeRid(rows.getFirst(), mode.name());
+        assertNestedRowsExcludeRid(rows.get(0), mode.name());
       }
     }
 

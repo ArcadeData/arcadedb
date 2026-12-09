@@ -306,7 +306,7 @@ final class VariableScopeValidator {
                   // UNION body return the same columns, under the names of the first one
                   final CypherStatement body = subqueryClause.getInnerStatement();
                   final Set<String> exported = ReturnScope.scopeAtReturn(
-                      body instanceof UnionStatement union ? union.getQueries().getFirst() : body);
+                      body instanceof UnionStatement union ? union.getQueries().get(0) : body);
                   if (exported != null) {
                     // The star cannot export an outer name the body declared afresh: one it did not import is a new
                     // variable there, and exporting it would overwrite the outer one on the rows the body answers only

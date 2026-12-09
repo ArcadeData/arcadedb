@@ -121,7 +121,7 @@ public class MaterializedViewQueryClassifier {
         return false;
 
       // A whole record carries every property its type declares, so the same collision comes from the schema
-      if (wholeRecord && declaresSourceRid(database.getSchema(), sourceTypes.getFirst()))
+      if (wholeRecord && declaresSourceRid(database.getSchema(), sourceTypes.get(0)))
         return false;
 
       // a subquery over the same type passes the type count, so count the select statements of the whole tree

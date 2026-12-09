@@ -7535,9 +7535,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         builder.putProperties(Property.RID_PROPERTY, toGrpcValue(document.getIdentity(), null, budget));
       }
 
-      if (!builder.containsProperties(Property.TYPE_PROPERTY) && document instanceof Document doc
-          && doc.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY)) {
-        builder.putProperties(Property.TYPE_PROPERTY, toGrpcValue(doc.getTypeName(), null, budget));
+      if (!builder.containsProperties(Property.TYPE_PROPERTY) && document != null
+          && document.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY)) {
+        builder.putProperties(Property.TYPE_PROPERTY, toGrpcValue(document.getTypeName(), null, budget));
       }
 
       // @cat identifies the record's Java shape (document/vertex/edge), matching what JsonSerializer sends over

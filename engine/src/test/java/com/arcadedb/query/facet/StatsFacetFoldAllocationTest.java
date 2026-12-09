@@ -51,7 +51,7 @@ class StatsFacetFoldAllocationTest {
     for (int i = 0; i < WARMUP_ROUNDS; i++)
       sink = StatsFacetCollector.fold(current, candidate, (i & 1) == 0);
 
-    final long threadId = Thread.currentThread().threadId();
+    final long threadId = Thread.currentThread().getId();
     final long before = threads.getThreadAllocatedBytes(threadId);
     for (int i = 0; i < MEASURED_ROUNDS; i++)
       sink = StatsFacetCollector.fold(current, candidate, (i & 1) == 0);

@@ -192,7 +192,7 @@ class ProtocolsWorkloadTest {
     final Map<Integer, Long> threadOfClient = new ConcurrentHashMap<>();
     final AtomicInteger clash = new AtomicInteger();
     ProtocolsWorkload.runClients(16, 1_000, op -> {
-      final long thread = Thread.currentThread().threadId();
+      final long thread = Thread.currentThread().getId();
       final Long previous = threadOfClient.putIfAbsent(op % 16, thread);
       if (previous != null && previous != thread)
         clash.incrementAndGet();

@@ -85,7 +85,7 @@ public final class FullTextRecordScorer {
       // the search answers nothing
       return new FullTextRecordScorer(Map.of(), keys -> false, Map.of(), null);
 
-    final LSMTreeFullTextIndex first = indexes.getFirst();
+    final LSMTreeFullTextIndex first = indexes.get(0);
     if (!first.isBM25() || first.getFullTextMetadata() == null)
       return null;
     for (final String property : first.getPropertyNames())

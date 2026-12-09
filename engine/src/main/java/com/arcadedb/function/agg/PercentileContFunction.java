@@ -108,9 +108,9 @@ public class PercentileContFunction implements StatelessFunction, HeapBufferingF
     // answers that value, with the type it had, so an INTEGER input gives an INTEGER back (issue #13794). An integral
     // value is answered as a long, not as a double: a LONG past 2^53 is not the double it rounds to (#12699).
     if (percentile == 1.0)
-      return CypherFunctionHelper.asCypherNumber(values.getLast());
+      return CypherFunctionHelper.asCypherNumber(values.get(values.size() - 1));
     if (percentile == 0.0)
-      return CypherFunctionHelper.asCypherNumber(values.getFirst());
+      return CypherFunctionHelper.asCypherNumber(values.get(0));
     final double pos = percentile * (values.size() - 1);
     final int lower = (int) Math.floor(pos);
     final int upper = (int) Math.ceil(pos);

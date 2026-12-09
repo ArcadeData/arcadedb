@@ -176,7 +176,7 @@ public class FacetsHttpIT extends BaseGraphServerTest {
     final JSONObject rows = post("SELECT day AS d, at AS a, price AS p, score AS s FROM Typed", null, null, null);
     final JSONObject buffered = post(facets, null, null, null).getJSONObject("facets");
     final List<JSONObject> lines = postStream(facets);
-    final JSONObject streamed = lines.getLast().getJSONObject("stats").getJSONObject("facets");
+    final JSONObject streamed = lines.get(lines.size() - 1).getJSONObject("stats").getJSONObject("facets");
     for (final String alias : List.of("d", "a", "p", "s")) {
       final Set<Object> rowValues = new HashSet<>();
       final JSONArray result = rows.getJSONArray("result");
@@ -258,7 +258,7 @@ public class FacetsHttpIT extends BaseGraphServerTest {
     assertThat(lines).hasSize(4);
     for (final JSONObject line : lines)
       assertThat(line.keySet()).doesNotContain("facets");
-    assertThat(lines.getLast().getJSONObject("stats").keySet()).containsExactly("limit", "returned", "truncated");
+    assertThat(lines.get(lines.size() - 1).getJSONObject("stats").keySet()).containsExactly("limit", "returned", "truncated");
 
     final JSONObject viaGet = new JSONObject(send(getRequest(sql, null)).body());
     assertThat(viaGet.has("facets")).isFalse();

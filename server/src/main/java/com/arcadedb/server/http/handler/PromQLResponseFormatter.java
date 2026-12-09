@@ -47,36 +47,32 @@ final class PromQLResponseFormatter {
     response.put("status", "success");
 
     final JSONObject data = new JSONObject();
-    // A switch over the sealed result, so a kind without a branch is a compile error: a range vector - what an instant query of
+    // A chain over the sealed result that throws on a kind without a branch: a range vector - what an instant query of
     // `metric[5m]` answers - had none, and was answered as a success with an empty 'data' (issue #11982)
-    switch (result) {
-    case InstantVector iv -> {
+    if (result instanceof InstantVector iv) {
       data.put("resultType", "vector");
       data.put("result", formatVector(iv));
-    }
-    case MatrixResult mr -> {
+    } else if (result instanceof MatrixResult mr) {
       data.put("resultType", "matrix");
       final JSONArray series = new JSONArray();
       for (final MatrixSeries s : mr.series())
         series.put(formatSeries(s.labels(), s.values()));
       data.put("result", series);
-    }
-    case RangeVector rv -> {
+    } else if (result instanceof RangeVector rv) {
       // the raw samples of each series in the window, as Prometheus answers an instant query of a range selector
       data.put("resultType", "matrix");
       final JSONArray series = new JSONArray();
       for (final RangeSeries s : rv.series())
         series.put(formatSeries(s.labels(), s.values()));
       data.put("result", series);
-    }
-    case ScalarResult sr -> {
+    } else if (result instanceof ScalarResult sr) {
       data.put("resultType", "scalar");
       final JSONArray val = new JSONArray();
       val.put(sr.timestampMs() / 1000.0);
       val.put(doubleToString(sr.value()));
       data.put("result", val);
-    }
-    }
+    } else
+      throw new IllegalStateException("Unexpected PromQL result: " + result);
 
     response.put("data", data);
     return response.toString();

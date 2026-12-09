@@ -321,14 +321,16 @@ public final class TemporalMapFields {
    * base, which then defaulted to January 1 of the current year.
    */
   public static LocalDate dateOf(final Object value) {
-    return switch (TemporalUtil.fromCoreJavaType(value)) {
-      case CypherDate d -> d.getValue();
-      case CypherLocalDateTime ldt -> ldt.getValue().toLocalDate();
-      case CypherDateTime dt -> dt.getValue().toLocalDate();
-      case CypherLocalTime ignored -> throw new IllegalArgumentException("Cannot get the date of: " + value);
-      case CypherTime ignored -> throw new IllegalArgumentException("Cannot get the date of: " + value);
-      case null, default -> throw new IllegalArgumentException("Cannot construct date from: " + describe(value));
-    };
+    final Object temporal = TemporalUtil.fromCoreJavaType(value);
+    if (temporal instanceof CypherDate d)
+      return d.getValue();
+    if (temporal instanceof CypherLocalDateTime ldt)
+      return ldt.getValue().toLocalDate();
+    if (temporal instanceof CypherDateTime dt)
+      return dt.getValue().toLocalDate();
+    if (temporal instanceof CypherLocalTime || temporal instanceof CypherTime)
+      throw new IllegalArgumentException("Cannot get the date of: " + value);
+    throw new IllegalArgumentException("Cannot construct date from: " + describe(value));
   }
 
   /**
@@ -336,14 +338,18 @@ public final class TemporalMapFields {
    * or a datetime. Anything else is refused.
    */
   public static LocalTime timeOf(final Object value) {
-    return switch (TemporalUtil.fromCoreJavaType(value)) {
-      case CypherLocalTime lt -> lt.getValue();
-      case CypherTime t -> t.getValue().toLocalTime();
-      case CypherLocalDateTime ldt -> ldt.getValue().toLocalTime();
-      case CypherDateTime dt -> dt.getValue().toLocalTime();
-      case CypherDate ignored -> throw new IllegalArgumentException("Cannot get the time of: " + value);
-      case null, default -> throw new IllegalArgumentException("Cannot construct time from: " + describe(value));
-    };
+    final Object temporal = TemporalUtil.fromCoreJavaType(value);
+    if (temporal instanceof CypherLocalTime lt)
+      return lt.getValue();
+    if (temporal instanceof CypherTime t)
+      return t.getValue().toLocalTime();
+    if (temporal instanceof CypherLocalDateTime ldt)
+      return ldt.getValue().toLocalTime();
+    if (temporal instanceof CypherDateTime dt)
+      return dt.getValue().toLocalTime();
+    if (temporal instanceof CypherDate)
+      throw new IllegalArgumentException("Cannot get the time of: " + value);
+    throw new IllegalArgumentException("Cannot construct time from: " + describe(value));
   }
 
   /**
@@ -351,14 +357,16 @@ public final class TemporalMapFields {
    * that have both. Anything else is refused.
    */
   public static LocalDateTime dateTimeOf(final Object value) {
-    return switch (TemporalUtil.fromCoreJavaType(value)) {
-      case CypherLocalDateTime ldt -> ldt.getValue();
-      case CypherDateTime dt -> dt.getValue().toLocalDateTime();
-      case CypherDate ignored -> throw new IllegalArgumentException("Cannot get the time of: " + value);
-      case CypherLocalTime ignored -> throw new IllegalArgumentException("Cannot get the date of: " + value);
-      case CypherTime ignored -> throw new IllegalArgumentException("Cannot get the date of: " + value);
-      case null, default -> throw new IllegalArgumentException("Cannot construct date time from: " + describe(value));
-    };
+    final Object temporal = TemporalUtil.fromCoreJavaType(value);
+    if (temporal instanceof CypherLocalDateTime ldt)
+      return ldt.getValue();
+    if (temporal instanceof CypherDateTime dt)
+      return dt.getValue().toLocalDateTime();
+    if (temporal instanceof CypherDate)
+      throw new IllegalArgumentException("Cannot get the time of: " + value);
+    if (temporal instanceof CypherLocalTime || temporal instanceof CypherTime)
+      throw new IllegalArgumentException("Cannot get the date of: " + value);
+    throw new IllegalArgumentException("Cannot construct date time from: " + describe(value));
   }
 
   /**

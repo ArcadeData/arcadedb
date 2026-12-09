@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.StaticBaseServerTest;
 import com.arcadedb.server.http.handler.NotFoundRouteHandler;
@@ -251,7 +252,8 @@ class HttpRequestRefusalTest extends BaseGraphServerTest {
       final int port = allocateFreePorts(1)[0];
       undertow = Undertow.builder().addHttpListener(port, "127.0.0.1").setHandler(paths).build();
       undertow.start();
-      try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpClient client = HttpClient.newHttpClient();
+      try {
         final HttpResponse<String> response = client.send(
             HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/nosuchpath")).GET().build(),
             HttpResponse.BodyHandlers.ofString());
@@ -262,6 +264,7 @@ class HttpRequestRefusalTest extends BaseGraphServerTest {
         assertThat(response.headers().firstValue("X-ArcadeDB-Replay-Protection")).as("the replay-protection header is on the answer")
             .isPresent();
       } finally {
+        HttpClientLifecycle.close(client);
         undertow.stop();
         undertow = null;
       }

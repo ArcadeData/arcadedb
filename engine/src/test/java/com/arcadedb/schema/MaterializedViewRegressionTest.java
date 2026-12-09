@@ -68,7 +68,6 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -962,7 +961,7 @@ class MaterializedViewRegressionTest {
       assertThat(buckets()).isEqualTo(expected);
       assertThat(aggregate().getBackingType().getPolymorphicIndexByProperties("hr")).isNotNull();
       insert(H0 + 4 * HOUR + 4_000, "b", 1);
-      assertThat(buckets().getLast()).isEqualTo(new Bucket(H0 + 4 * HOUR, "b", 101));
+      assertThat(buckets().get(buckets().size() - 1)).isEqualTo(new Bucket(H0 + 4 * HOUR, "b", 101));
     }
 
     /**
@@ -1872,9 +1871,9 @@ class MaterializedViewRegressionTest {
       for (final String statement : List.of("TRUNCATE TYPE mv", "TRUNCATE TYPE mv UNSAFE", "INSERT INTO mv SET region = 'NEVER IN THE QUERY'",
           "UPDATE mv SET total = 0", "UPDATE mv SET total = 1 UPSERT WHERE region = 'NOWHERE'",
           "UPDATE mv SET total = 1 UPSERT WHERE region = 'EU'", "DELETE FROM mv", "DELETE FROM mv WHERE region = 'EU'",
-          "INSERT INTO BUCKET:" + database.getSchema().getBucketById(buckets.getFirst()).getName() + " SET region = 'X'",
-          "TRUNCATE BUCKET " + database.getSchema().getBucketById(buckets.getFirst()).getName(),
-          "ALTER TYPE mv BUCKET -" + database.getSchema().getBucketById(buckets.getFirst()).getName()))
+          "INSERT INTO BUCKET:" + database.getSchema().getBucketById(buckets.get(0)).getName() + " SET region = 'X'",
+          "TRUNCATE BUCKET " + database.getSchema().getBucketById(buckets.get(0)).getName(),
+          "ALTER TYPE mv BUCKET -" + database.getSchema().getBucketById(buckets.get(0)).getName()))
         assertThatThrownBy(() -> database.command("sql", statement)).as(statement).isInstanceOf(SchemaException.class)
             .hasMessageContaining("backing type for materialized view 'mv'").hasMessageContaining("REFRESH MATERIALIZED VIEW mv");
 
@@ -1979,15 +1978,6 @@ class MaterializedViewRegressionTest {
       schema.materializedViews.merge("mv", view, (a, b) -> b);
       assertThatThrownBy(() -> schema.checkBackingTypeWrite("mv", "insert into")).isInstanceOf(SchemaException.class);
 
-      // and the SequencedMap mutators and views of LinkedHashMap
-      final LinkedHashMap<String, MaterializedViewImpl> sequenced = (LinkedHashMap<String, MaterializedViewImpl>) schema.materializedViews;
-      assertThat(sequenced.pollFirstEntry().getValue()).isSameAs(view);
-      schema.checkBackingTypeWrite("mv", "insert into");
-      sequenced.putLast("mv", view);
-      assertThatThrownBy(() -> schema.checkBackingTypeWrite("mv", "insert into")).isInstanceOf(SchemaException.class);
-      assertThatThrownBy(() -> sequenced.sequencedKeySet().removeFirst()).isInstanceOf(UnsupportedOperationException.class);
-      assertThatThrownBy(() -> sequenced.reversed().pollFirstEntry()).isInstanceOf(UnsupportedOperationException.class);
-
       // issue #11203: so are the entries the views hand out, whose setValue replaced an owner behind the guard
       final MaterializedViewImpl other = new MaterializedViewImpl(database, "other", "SELECT FROM Sale", "other", List.of("Sale"),
           MaterializedViewRefreshMode.MANUAL, true, 0);
@@ -1995,12 +1985,7 @@ class MaterializedViewRegressionTest {
           () -> schema.materializedViews.entrySet().iterator().next().setValue(other),
           () -> schema.materializedViews.entrySet().forEach(entry -> entry.setValue(other)),
           () -> schema.materializedViews.entrySet().stream().findFirst().orElseThrow().setValue(other),
-          () -> schema.materializedViews.entrySet().removeIf(entry -> true),
-          () -> sequenced.sequencedEntrySet().getFirst().setValue(other),
-          () -> sequenced.sequencedEntrySet().reversed().iterator().next().setValue(other),
-          () -> sequenced.sequencedEntrySet().removeFirst(),
-          () -> sequenced.reversed().entrySet().iterator().next().setValue(other),
-          () -> sequenced.firstEntry().setValue(other));
+          () -> schema.materializedViews.entrySet().removeIf(entry -> true));
       for (final Runnable write : entryWrites)
         assertThatThrownBy(write::run).isInstanceOf(UnsupportedOperationException.class);
       assertThat(schema.materializedViews.entrySet()).extracting(Map.Entry::getKey).containsExactly("mv");
@@ -2012,7 +1997,7 @@ class MaterializedViewRegressionTest {
     @Test
     void aDocumentOfAnotherTypeIsNotWrittenIntoABackingBucket() {
       createView("");
-      final String bucket = database.getSchema().getBucketById(database.getSchema().getType("mv").getBucketIds(false).getFirst())
+      final String bucket = database.getSchema().getBucketById(database.getSchema().getType("mv").getBucketIds(false).get(0))
           .getName();
 
       assertThatThrownBy(() -> database.transaction(() -> {
@@ -2354,7 +2339,7 @@ class MaterializedViewRegressionTest {
    * These are the engine-side half of the acceptance criteria: that executing the rendered SQL yields the same
    * declaration as calling {@code create()} on the very same builder state - the local-to-local parity the remote path
    * rides on - and that a state the grammar cannot express fails at build time rather than as invalid DDL on the server.
-   * The end-to-end embedded-vs-remote comparison lives in {@code Issue7688RemoteViewBuildersIT}.
+   * The end-to-end embedded-vs-remote comparison lives in {@code RemoteViewBuildersIT.ViewBuilders}.
    */
   @Nested
   class ViewBuilderSQL extends TestHelper {
@@ -2399,8 +2384,8 @@ class MaterializedViewRegressionTest {
       final DocumentType createdBacking = database.getSchema().getType("ViaCreate");
       final DocumentType sqlBacking = database.getSchema().getType("ViaSQL");
       assertThat(sqlBacking.getBuckets(false)).as(sql).hasSameSizeAs(createdBacking.getBuckets(false));
-      assertThat(((LocalBucket) sqlBacking.getBuckets(false).getFirst()).getPageSize()).as(sql)
-          .isEqualTo(((LocalBucket) createdBacking.getBuckets(false).getFirst()).getPageSize());
+      assertThat(((LocalBucket) sqlBacking.getBuckets(false).get(0)).getPageSize()).as(sql)
+          .isEqualTo(((LocalBucket) createdBacking.getBuckets(false).get(0)).getPageSize());
       assertThat(database.countType("ViaSQL", false)).as(sql).isEqualTo(database.countType("ViaCreate", false));
 
       database.getSchema().dropMaterializedView("ViaCreate");

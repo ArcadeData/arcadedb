@@ -53,22 +53,27 @@ public class SQLFunctionVectorDimension extends SQLFunctionVectorAbstract {
 
     final Object vector = params[0];
 
-    return switch (vector) {
-      // Issue #3099: a NULL argument returns 0, consistent with .size()/.length() on a null collection,
-      // instead of throwing.
-      case null -> 0;
-      case float[] floatArray -> floatArray.length;
-      // The shapes the HTTP handler gives a JSON array (double[] for [0.1, 0.2], long[] for [1, 2]) and the other primitive arrays that
-      // VectorUtils.toFloatArray reads, so every vector.* function takes the same arguments
-      case double[] doubleArray -> doubleArray.length;
-      case long[] longArray -> longArray.length;
-      case int[] intArray -> intArray.length;
-      case short[] shortArray -> shortArray.length;
-      case Object[] objArray -> objArray.length;
-      case List<?> list -> list.size();
-      default ->
-          throw new CommandSQLParsingException("Vector must be an array or list, found: " + vector.getClass().getSimpleName());
-    };
+    // Issue #3099: a NULL argument returns 0, consistent with .size()/.length() on a null collection,
+    // instead of throwing.
+    if (vector == null)
+      return 0;
+    if (vector instanceof float[] floatArray)
+      return floatArray.length;
+    // The shapes the HTTP handler gives a JSON array (double[] for [0.1, 0.2], long[] for [1, 2]) and the other primitive arrays that
+    // VectorUtils.toFloatArray reads, so every vector.* function takes the same arguments
+    if (vector instanceof double[] doubleArray)
+      return doubleArray.length;
+    if (vector instanceof long[] longArray)
+      return longArray.length;
+    if (vector instanceof int[] intArray)
+      return intArray.length;
+    if (vector instanceof short[] shortArray)
+      return shortArray.length;
+    if (vector instanceof Object[] objArray)
+      return objArray.length;
+    if (vector instanceof List<?> list)
+      return list.size();
+    throw new CommandSQLParsingException("Vector must be an array or list, found: " + vector.getClass().getSimpleName());
   }
 
   public String getSyntax() {

@@ -1331,7 +1331,7 @@ public class PageManager extends LockContext {
       // channelLock acquisition - ran under the JVM-wide lock the rest of this barrier works to keep short, and on a
       // stalled filesystem not one of them was bounded by SNAPSHOT_BARRIER_MAX_MILLIS the way every other step is.
       // PaginatedComponentFile now keeps the count itself; see its `totalPages` field for why it is exact, and
-      // Issue6132SnapshotBarrierFollowupsTest for the assertion that it agrees with the filesystem at t0.
+      // PageSnapshotWindowTest.SnapshotBarrierFollowups for the assertion that it agrees with the filesystem at t0.
       files.add(new PageSnapshot.SnapshotFile(paginated.getFileId(), paginated, paginated.getPageSize(),
           (int) paginated.getTotalPages(), paginated.getFileName()));
     }
@@ -3196,7 +3196,7 @@ public class PageManager extends LockContext {
         warned = true;
         LogManager.instance().log(this, Level.WARNING,
             "Load of page %s waited more than %dms for the publications in flight on its stripe to end (threadId=%d)", null, pageId,
-            QUIET_STRIPE_WARN_NANOS / 1_000_000, Thread.currentThread().threadId());
+            QUIET_STRIPE_WARN_NANOS / 1_000_000, Thread.currentThread().getId());
       }
       // a few yields cover the common publication (a cache put and an enqueue), then back off so a stripe kept busy by a hot writer
       // does not burn a core per waiting reader

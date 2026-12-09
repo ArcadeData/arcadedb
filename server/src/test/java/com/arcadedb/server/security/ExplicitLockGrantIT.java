@@ -43,7 +43,7 @@ class ExplicitLockGrantIT extends BaseGraphServerTest {
     testEachServer(serverIndex -> {
       assertThat(adminCommand(serverIndex, "CREATE DOCUMENT TYPE Registry")).isEqualTo(200);
       final String bucketName = getServerDatabase(serverIndex, getDatabaseName()).getSchema().getType("Registry").getBuckets(false)
-          .getFirst().getName();
+          .get(0).getName();
 
       final String token = "Bearer " + createToken(serverIndex, "lock-read-token", "readRecord");
       try {
@@ -64,7 +64,7 @@ class ExplicitLockGrantIT extends BaseGraphServerTest {
     testEachServer(serverIndex -> {
       assertThat(adminCommand(serverIndex, "CREATE DOCUMENT TYPE Journal")).isEqualTo(200);
       final String bucketName = getServerDatabase(serverIndex, getDatabaseName()).getSchema().getType("Journal").getBuckets(false)
-          .getFirst().getName();
+          .get(0).getName();
 
       for (final String write : new String[] { "createRecord", "updateRecord", "deleteRecord" }) {
         final String name = "lock-" + write + "-token";

@@ -856,7 +856,7 @@ class MaterializedViewGroupedDeltaTest extends TestHelper {
 
     // the linked record changes: no source record did, so the view is stale until a source record changes
     database.transaction(() -> ((Document) database.lookupByRID(owner[0], true)).modify().set("active", false).save());
-    database.transaction(() -> database.lookupByRID(items.getFirst(), true).delete());
+    database.transaction(() -> database.lookupByRID(items.get(0), true).delete());
     assertThat(viewRows("OView")).containsExactlyInAnyOrderElementsOf(queryRows(query));
     assertThat(viewRows("OView")).isEmpty();
   }

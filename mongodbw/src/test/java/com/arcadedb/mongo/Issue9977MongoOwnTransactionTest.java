@@ -181,7 +181,7 @@ class Issue9977MongoOwnTransactionTest {
   private static int writeErrorCode(final Document reply) {
     final List<Document> errors = (List<Document>) reply.get("writeErrors");
     assertThat(errors).as("writeErrors of %s", reply).hasSize(1);
-    return ((Number) errors.getFirst().get("code")).intValue();
+    return ((Number) errors.get(0).get("code")).intValue();
   }
 
   private long count(final String type) {

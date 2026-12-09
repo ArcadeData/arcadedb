@@ -354,8 +354,8 @@ public class Issue11502MongoWireRepliesTest extends BaseMongoServerTest {
           List.of(new Document("_id", 10).append("age", 1), new Document("_id", 11).append("age", 99), new Document("_id", 12).append("age", 2))));
       assertThat(e).isNotNull();
       assertThat(e.getWriteErrors()).hasSize(1);
-      assertThat(e.getWriteErrors().getFirst().getIndex()).isEqualTo(1);
-      assertThat(e.getWriteErrors().getFirst().getCode()).isEqualTo(121);
+      assertThat(e.getWriteErrors().get(0).getIndex()).isEqualTo(1);
+      assertThat(e.getWriteErrors().get(0).getCode()).isEqualTo(121);
       assertThat(v.countDocuments()).isEqualTo(1L);
       assertThat(v.countDocuments(eq("_id", 10))).isEqualTo(1L);
     }
@@ -368,8 +368,8 @@ public class Issue11502MongoWireRepliesTest extends BaseMongoServerTest {
           new InsertManyOptions().ordered(false)));
       assertThat(e).isNotNull();
       assertThat(e.getWriteErrors()).hasSize(1);
-      assertThat(e.getWriteErrors().getFirst().getIndex()).isEqualTo(1);
-      assertThat(e.getWriteErrors().getFirst().getCode()).isEqualTo(121);
+      assertThat(e.getWriteErrors().get(0).getIndex()).isEqualTo(1);
+      assertThat(e.getWriteErrors().get(0).getCode()).isEqualTo(121);
       assertThat(v.countDocuments()).isEqualTo(2L);
     }
 
@@ -398,8 +398,8 @@ public class Issue11502MongoWireRepliesTest extends BaseMongoServerTest {
       assertThat(unordered.get("nModified", Number.class).intValue()).isEqualTo(2);
       final List<Document> errors = unordered.getList("writeErrors", Document.class);
       assertThat(errors).hasSize(1);
-      assertThat(errors.getFirst().get("index", Number.class).intValue()).isEqualTo(1);
-      assertThat(errors.getFirst().get("code", Number.class).intValue()).isEqualTo(121);
+      assertThat(errors.get(0).get("index", Number.class).intValue()).isEqualTo(1);
+      assertThat(errors.get(0).get("code", Number.class).intValue()).isEqualTo(121);
       assertThat(v.find(eq("_id", 1)).first().getInteger("age")).isEqualTo(2);
       assertThat(v.find(eq("_id", 2)).first().getInteger("age")).isEqualTo(1);
       assertThat(v.find(eq("_id", 3)).first().getInteger("age")).isEqualTo(3);
@@ -428,7 +428,7 @@ public class Issue11502MongoWireRepliesTest extends BaseMongoServerTest {
       assertThat(reply.get("nModified", Number.class).intValue()).isEqualTo(2);
       final List<Document> errors = reply.getList("writeErrors", Document.class);
       assertThat(errors).hasSize(1);
-      assertThat(errors.getFirst().get("index", Number.class).intValue()).isEqualTo(1);
+      assertThat(errors.get(0).get("index", Number.class).intValue()).isEqualTo(1);
       assertThat(collection.find(eq("_id", 1)).first().getInteger("a")).isEqualTo(7);
       assertThat(collection.find(eq("_id", 2)).first().getInteger("a")).isEqualTo(9);
       assertThat(collection.countDocuments()).isEqualTo(3L);
@@ -454,8 +454,8 @@ public class Issue11502MongoWireRepliesTest extends BaseMongoServerTest {
       assertThat(reply.get("n", Number.class).intValue()).isEqualTo(2);
       final List<Document> errors = reply.getList("writeErrors", Document.class);
       assertThat(errors).hasSize(1);
-      assertThat(errors.getFirst().get("index", Number.class).intValue()).isEqualTo(1);
-      assertThat(errors.getFirst().get("code", Number.class).intValue()).isEqualTo(11000);
+      assertThat(errors.get(0).get("index", Number.class).intValue()).isEqualTo(1);
+      assertThat(errors.get(0).get("code", Number.class).intValue()).isEqualTo(11000);
       assertThat(collection.countDocuments(eq("_id", 301))).isZero();
       assertThat(collection.countDocuments()).isEqualTo(5L);
     }

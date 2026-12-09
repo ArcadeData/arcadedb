@@ -248,7 +248,7 @@ final class MongoFindCursor implements Cursor {
         final List<Document> batch = takeBatch(1, Long.MAX_VALUE);
         if (batch.isEmpty())
           return false;
-        next = batch.getFirst();
+        next = batch.get(0);
         return true;
       }
 

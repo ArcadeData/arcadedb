@@ -243,7 +243,7 @@ class Issue11304RemoteClusterReloadFailoverTest {
     assertThat(client.reloadClusterConfiguration()).isTrue();
 
     assertThat(routeDuringProbe).hasSize(1);
-    assertThat(routeDuringProbe.getFirst()).contains(original.address());
+    assertThat(routeDuringProbe.get(0)).contains(original.address());
     assertThat(client.getUrl("x")).contains(liveReplica.address());
   }
 

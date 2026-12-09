@@ -184,7 +184,7 @@ public class GrpcTemporalLogicalTypeIT extends BaseGrpcServerTest {
 
     @Test
     void aDateParameterIsSentBackAsADate() {
-      final GrpcValue echoed = query("cypher", "RETURN $p AS p").getFirst().getPropertiesOrThrow("p");
+      final GrpcValue echoed = query("cypher", "RETURN $p AS p").get(0).getPropertiesOrThrow("p");
       assertThat(echoed.getLogicalType()).isEqualTo(GrpcTemporalCodec.DATE);
       assertThat(echoed.getTimestampValue().getSeconds()).isEqualTo(DAY.toEpochDay() * 86_400L);
     }

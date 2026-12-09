@@ -123,7 +123,7 @@ class UnidirectionalEdgeTest {
       database.transaction(() -> question[0] = database.newVertex("Question").set("qid", 0).save().getIdentity());
 
       try (final GraphBatch batch = database.batch().withBidirectional(false).build()) {
-        assertThatThrownBy(() -> batch.newEdge(question[0], "TAGGED_WITH", tags.getFirst()))
+        assertThatThrownBy(() -> batch.newEdge(question[0], "TAGGED_WITH", tags.get(0)))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("Edge type 'TAGGED_WITH' is bidirectional");
       }
@@ -142,7 +142,7 @@ class UnidirectionalEdgeTest {
       final List<RID> tags = createTags();
       database.transaction(() -> {
         final MutableVertex q = database.newVertex("Question").set("qid", 0).save();
-        assertThatThrownBy(() -> q.newEdge("TAGGED_WITH", tags.getFirst(), false, (Object[]) null))
+        assertThatThrownBy(() -> q.newEdge("TAGGED_WITH", tags.get(0), false, (Object[]) null))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("Edge type 'TAGGED_WITH' is bidirectional");
       });
@@ -977,7 +977,7 @@ class UnidirectionalEdgeTest {
       final List<List<String>> withoutView = new ArrayList<>();
       for (final String query : queries) {
         withoutView.add(rows(uni, "opencypher", query));
-        assertThat(withoutView.getLast()).as(query).isEqualTo(rows(database, "opencypher", query));
+        assertThat(withoutView.get(withoutView.size() - 1)).as(query).isEqualTo(rows(database, "opencypher", query));
       }
 
       uni.command("sql", "CREATE GRAPH ANALYTICAL VIEW algoView VERTEX TYPES (N) EDGE TYPES (R) PROPERTIES (w) UPDATE MODE OFF");

@@ -381,7 +381,7 @@ class SQLFunctionVectorFuseTest extends TestHelper {
       }
     }
 
-    assertThat(scores).as("the premise: every document has the same fused score").hasSize(docs).containsOnly(scores.getFirst());
+    assertThat(scores).as("the premise: every document has the same fused score").hasSize(docs).containsOnly(scores.get(0));
     final List<RID> expected = new ArrayList<>(rids);
     expected.sort(null);
     assertThat(ranked).containsExactlyElementsOf(expected);
@@ -422,7 +422,7 @@ class SQLFunctionVectorFuseTest extends TestHelper {
         scored(b, 1.0f, c, 0.7f, a, 0.2f, z, 0f), //
         scored(c, 1.0f, a, 0.7f, b, 0.2f, z, 0f));
 
-    assertThat(scores.subList(0, 3)).as("an analytic tie must fuse to the same float").containsOnly(scores.getFirst());
+    assertThat(scores.subList(0, 3)).as("an analytic tie must fuse to the same float").containsOnly(scores.get(0));
     assertThat(ranked).containsExactly(a, b, c, z);
   }
 

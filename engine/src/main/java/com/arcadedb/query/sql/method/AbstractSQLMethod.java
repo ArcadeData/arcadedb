@@ -46,7 +46,7 @@ public abstract class AbstractSQLMethod implements SQLMethod {
    * <p>
    * It is a list of names, so a subclass that reuses one of them inherits {@code true}: harmless, because the planner asks only the
    * implementations the method factory registered itself ({@code DefaultSQLMethodFactory#isBuiltInDeterministic}). The census
-   * test {@code MethodCallPlanCacheIssue12466Test} pins the resulting set.
+   * test {@code SqlParameterPlanCacheTest#theDeterministicBuiltInsAreExactlyTheReviewedList} pins the resulting set.
    */
   private static final Set<String> DETERMINISTIC = Set.of("size", "length", "tolowercase", "touppercase", "trim", "left", "right",
       "substring", "charat", "indexof", "lastindexof", "prefix", "append", "capitalize", "first", "last", "keys", "values");

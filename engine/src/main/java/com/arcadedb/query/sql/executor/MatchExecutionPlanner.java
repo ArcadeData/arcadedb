@@ -1386,7 +1386,7 @@ public class MatchExecutionPlanner {
    */
   private static void collectConjuncts(final BooleanExpression expression, final List<BooleanExpression> conjuncts) {
     if (expression instanceof OrBlock or && or.getSubBlocks().size() == 1)
-      collectConjuncts(or.getSubBlocks().getFirst(), conjuncts);
+      collectConjuncts(or.getSubBlocks().get(0), conjuncts);
     else if (expression instanceof AndBlock and)
       for (final BooleanExpression sub : and.getSubBlocks())
         collectConjuncts(sub, conjuncts);

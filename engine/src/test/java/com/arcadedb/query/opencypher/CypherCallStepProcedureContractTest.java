@@ -193,8 +193,8 @@ class CypherCallStepProcedureContractTest extends TestHelper {
     read.failOnExecute = new IllegalStateException("boom");
     final List<Result> rows = run("OPTIONAL CALL test.probeRead() YIELD a, b RETURN a, b");
     assertThat(rows).hasSize(1);
-    assertThat((Object) rows.getFirst().getProperty("a")).isNull();
-    assertThat((Object) rows.getFirst().getProperty("b")).isNull();
+    assertThat((Object) rows.get(0).getProperty("a")).isNull();
+    assertThat((Object) rows.get(0).getProperty("b")).isNull();
 
     final List<Result> kept = run("UNWIND [7, 8] AS x OPTIONAL CALL test.probeRead() YIELD a RETURN x, a");
     assertThat(kept).hasSize(2);
@@ -207,12 +207,12 @@ class CypherCallStepProcedureContractTest extends TestHelper {
     read.rows = 0;
     final List<Result> starred = run("OPTIONAL CALL test.probeRead() YIELD * RETURN *");
     assertThat(starred).hasSize(1);
-    assertThat(starred.getFirst().getPropertyNames()).containsExactlyInAnyOrder("a", "b");
-    assertThat((Object) starred.getFirst().getProperty("a")).isNull();
+    assertThat(starred.get(0).getPropertyNames()).containsExactlyInAnyOrder("a", "b");
+    assertThat((Object) starred.get(0).getProperty("a")).isNull();
 
     final List<Result> renamed = run("OPTIONAL CALL test.probeRead() YIELD b AS text RETURN text");
     assertThat(renamed).hasSize(1);
-    assertThat(renamed.getFirst().getPropertyNames()).containsExactly("text");
+    assertThat(renamed.get(0).getPropertyNames()).containsExactly("text");
   }
 
   @Test

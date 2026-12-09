@@ -185,7 +185,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
     } catch (final CommandSQLParsingException e) {
       return false;
     }
-    return statements != null && !statements.isEmpty() && hasNoLimit(statements.getLast());
+    return statements != null && !statements.isEmpty() && hasNoLimit(statements.get(statements.size() - 1));
   }
 
   /**

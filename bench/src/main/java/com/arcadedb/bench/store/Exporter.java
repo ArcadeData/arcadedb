@@ -265,14 +265,17 @@ public final class Exporter {
   }
 
   private static String toIso(final Object value) {
-    return switch (value) {
-      case null -> "";
-      case Instant i -> i.toString();
-      case LocalDateTime l -> l.toInstant(ZoneOffset.UTC).toString();
-      case Date d -> d.toInstant().toString();
-      case Number n -> Instant.ofEpochMilli(n.longValue()).toString();
-      default -> value.toString();
-    };
+    if (value == null)
+      return "";
+    if (value instanceof Instant i)
+      return i.toString();
+    if (value instanceof LocalDateTime l)
+      return l.toInstant(ZoneOffset.UTC).toString();
+    if (value instanceof Date d)
+      return d.toInstant().toString();
+    if (value instanceof Number n)
+      return Instant.ofEpochMilli(n.longValue()).toString();
+    return value.toString();
   }
 
   private static final class Line {
@@ -397,7 +400,7 @@ public final class Exporter {
     }
     olds.sort(Comparator.comparingLong(p -> nanosOf(p, name)));
     if (!Files.exists(target) && !olds.isEmpty()) {
-      final Path last = olds.removeLast();
+      final Path last = olds.remove(olds.size() - 1);
       try {
         Files.move(last, target, StandardCopyOption.ATOMIC_MOVE);
       } catch (final IOException e) {

@@ -117,7 +117,7 @@ class GraphSONNestedValueConversionTest {
     assertThat(stored).isInstanceOf(List.class);
     final List<?> outer = (List<?>) stored;
     assertThat(outer).hasSize(1);
-    final List<?> converted = (List<?>) outer.getFirst();
+    final List<?> converted = (List<?>) outer.get(0);
     assertThat(converted).hasSize(6);
     assertThat(converted.get(0)).isEqualTo("--03-04");
     assertThat(converted.get(1)).isEqualTo((short) 3);

@@ -68,19 +68,18 @@ public class BooleanCoercionExpression implements BooleanExpression {
    * of an operand under AND/OR/XOR/NOT reads this, in RETURN and WITH as in WHERE (issue #11760).
    */
   public static String nonBooleanKindOf(final Expression operand) {
-    return switch (operand) {
-      case LiteralExpression literal -> literal.getValue() == null || literal.getValue() instanceof Boolean ?
-          null :
-          literal.getValue().getClass().getSimpleName();
-      case ListExpression ignored -> LIST_KIND;
-      case MapExpression ignored -> "Map";
-      case ArithmeticExpression arithmetic -> {
-        if (arithmetic.getOperator() != ArithmeticExpression.Operator.ADD)
-          yield "Number";
-        yield arithmetic.getLeft() instanceof ListExpression || arithmetic.getRight() instanceof ListExpression ? LIST_KIND : null;
-      }
-      case null, default -> null;
-    };
+    if (operand instanceof LiteralExpression literal)
+      return literal.getValue() == null || literal.getValue() instanceof Boolean ? null : literal.getValue().getClass().getSimpleName();
+    if (operand instanceof ListExpression)
+      return LIST_KIND;
+    if (operand instanceof MapExpression)
+      return "Map";
+    if (operand instanceof ArithmeticExpression arithmetic) {
+      if (arithmetic.getOperator() != ArithmeticExpression.Operator.ADD)
+        return "Number";
+      return arithmetic.getLeft() instanceof ListExpression || arithmetic.getRight() instanceof ListExpression ? LIST_KIND : null;
+    }
+    return null;
   }
 
   /** {@link #nonBooleanKindOf(Expression)} of the value this predicate adapts, {@code null} for any other predicate form. */

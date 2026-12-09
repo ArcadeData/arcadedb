@@ -107,7 +107,7 @@ class ReadOnlySchemaChangesRefusedTest extends TestHelper {
     assertRefusedWithoutTouchingTheDirectory(
         () -> database.getSchema().getType("Note").addBucket(database.getSchema().getBucketByName("loose")));
     assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Person")
-        .removeBucket(database.getSchema().getType("Person").getBuckets(false).getFirst()));
+        .removeBucket(database.getSchema().getType("Person").getBuckets(false).get(0)));
   }
 
   @Test

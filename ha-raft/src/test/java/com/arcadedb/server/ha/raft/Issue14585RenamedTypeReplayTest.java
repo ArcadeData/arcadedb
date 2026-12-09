@@ -162,7 +162,7 @@ class Issue14585RenamedTypeReplayTest {
     leader.command("sql", "CREATE DOCUMENT TYPE R BUCKETS 1");
     leader.command("sql", "ALTER TYPE R NAME R2");
 
-    final int fileId = leaderDb.getSchema().getType("R2").getBuckets(false).getFirst().getFileId();
+    final int fileId = leaderDb.getSchema().getType("R2").getBuckets(false).get(0).getFileId();
     final String name = leaderDb.getFileManager().getFile(fileId).getFileName();
     final ByteString foreign = RaftLogEntryCodec.encodeSchemaEntry(leaderDb.getName(),
         leaderDb.getSchema().getEmbedded().toJSON().toString(), Map.of(fileId, "Other" + name.substring(name.indexOf('_'))),
@@ -226,7 +226,7 @@ class Issue14585RenamedTypeReplayTest {
           true, Collections.emptyList(), null, Collections.emptyMap()));
     assertThat(log).as("the session shipped instalments").isNotEmpty();
     log.addAll(shippedEntries());
-    assertThat((Map<Integer, String>) broker.calls("replicateSchema").getFirst().get(9)).as("a rename of an announced file")
+    assertThat((Map<Integer, String>) broker.calls("replicateSchema").get(0).get(9)).as("a rename of an announced file")
         .containsValue("B_0");
 
     assertThatCode(() -> apply(followerDb, followerServer, log)).doesNotThrowAnyException();

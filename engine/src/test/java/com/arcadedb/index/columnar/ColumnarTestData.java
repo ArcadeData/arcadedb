@@ -353,8 +353,8 @@ public final class ColumnarTestData {
   private void delete(final Database db) {
     final int index = random.nextInt(live.size());
     final RID rid = live.get(index);
-    live.set(index, live.getLast());
-    live.removeLast();
+    live.set(index, live.get(live.size() - 1));
+    live.remove(live.size() - 1);
     db.deleteRecord(db.lookupByRID(rid, true));
   }
 
@@ -439,6 +439,6 @@ public final class ColumnarTestData {
   }
 
   private static LocalBucket bucket(final Database db) {
-    return (LocalBucket) db.getSchema().getType(TYPE).getBuckets(false).getFirst();
+    return (LocalBucket) db.getSchema().getType(TYPE).getBuckets(false).get(0);
   }
 }

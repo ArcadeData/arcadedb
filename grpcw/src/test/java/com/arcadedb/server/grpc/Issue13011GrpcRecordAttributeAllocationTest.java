@@ -162,7 +162,7 @@ class Issue13011GrpcRecordAttributeAllocationTest {
   /** Bytes the calling thread allocates per call, warmed up and averaged over {@link #CALLS}. */
   private long allocatedBytesPerCall(final Supplier<Object> call) {
     final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-    final long threadId = Thread.currentThread().threadId();
+    final long threadId = Thread.currentThread().getId();
 
     for (int i = 0; i < WARM_UP; i++)
       kept = call.get();

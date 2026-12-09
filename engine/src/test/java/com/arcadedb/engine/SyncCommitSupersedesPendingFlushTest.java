@@ -191,7 +191,7 @@ class SyncCommitSupersedesPendingFlushTest {
       try (final DatabaseInternal db = (DatabaseInternal) new DatabaseFactory(DATABASE_PATH).create()) {
         try {
           final PaginatedComponent bucket = (PaginatedComponent) db.getSchema().createDocumentType("Item").getBuckets(false)
-              .getFirst();
+              .get(0);
           pageSize = bucket.getPageSize();
           pageId = new PageId(db, bucket.getFileId(), bucket.getTotalPages());
 
@@ -258,7 +258,7 @@ class SyncCommitSupersedesPendingFlushTest {
       try (final DatabaseInternal db = (DatabaseInternal) new DatabaseFactory(DATABASE_PATH).create()) {
         try {
           final PaginatedComponent bucket = (PaginatedComponent) db.getSchema().createDocumentType("Item").getBuckets(false)
-              .getFirst();
+              .get(0);
           final int pageSize = bucket.getPageSize();
           final PageManager pageManager = db.getPageManager();
 
@@ -324,7 +324,7 @@ class SyncCommitSupersedesPendingFlushTest {
       try (final DatabaseInternal db = (DatabaseInternal) new DatabaseFactory(DATABASE_PATH).create()) {
         try {
           final PaginatedComponent bucket = (PaginatedComponent) db.getSchema().createDocumentType("Item").getBuckets(false)
-              .getFirst();
+              .get(0);
           pageSize = bucket.getPageSize();
           pageId = new PageId(db, bucket.getFileId(), bucket.getTotalPages());
           final PageManager pageManager = db.getPageManager();
@@ -399,7 +399,7 @@ class SyncCommitSupersedesPendingFlushTest {
         try {
           db.setAsyncFlush(false);
           final PaginatedComponent bucket = (PaginatedComponent) db.getSchema().createDocumentType("Item").getBuckets(false)
-              .getFirst();
+              .get(0);
           pageSize = bucket.getPageSize();
           pageId = new PageId(db, bucket.getFileId(), bucket.getTotalPages());
           final PageManager pageManager = db.getPageManager();
@@ -452,7 +452,7 @@ class SyncCommitSupersedesPendingFlushTest {
   void aFailedOlderCopyIsNotKeptForARetryOverASynchronousWrite() throws Exception {
     try (final DatabaseInternal db = (DatabaseInternal) new DatabaseFactory(DATABASE_PATH).create()) {
       final PaginatedComponent bucket = (PaginatedComponent) db.getSchema().createDocumentType("Item").getBuckets(false)
-          .getFirst();
+          .get(0);
       final int pageSize = bucket.getPageSize();
       final PageId pageId = new PageId(db, bucket.getFileId(), bucket.getTotalPages());
       final PageManager pageManager = db.getPageManager();

@@ -168,7 +168,7 @@ class VectorRidFilterParseTest extends TestHelper {
       picked.add(rids.get(i));
     final List<Object> asStrings = new ArrayList<>(strings(picked));
     asStrings.add(1, "#9999:5");
-    asStrings.add(picked.size() / 2, strings(picked).getFirst());
+    asStrings.add(picked.size() / 2, strings(picked).get(0));
 
     final List<Map<String, Object>> viaStrings = search(asStrings, 10);
     final List<Map<String, Object>> viaRids = search(new ArrayList<>(picked), 10);
@@ -190,7 +190,7 @@ class VectorRidFilterParseTest extends TestHelper {
 
   @Test
   void aMalformedStringFailsTheQueryAndAValidPrefixAnswersNothing() {
-    assertThatThrownBy(() -> search(Arrays.asList(allRids().getFirst().toString(), "#nope"), 5))
+    assertThatThrownBy(() -> search(Arrays.asList(allRids().get(0).toString(), "#nope"), 5))
         .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("must contain RIDs");
   }
 

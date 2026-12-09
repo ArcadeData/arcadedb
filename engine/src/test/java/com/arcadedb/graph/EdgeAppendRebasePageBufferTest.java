@@ -88,7 +88,7 @@ class EdgeAppendRebasePageBufferTest extends TestHelper {
       competitor.join(TimeUnit.SECONDS.toMillis(HANDOFF_TIMEOUT_SECONDS));
     }
     if (!errors.isEmpty())
-      throw new AssertionError("competitor failed: " + errors.getFirst(), errors.getFirst());
+      throw new AssertionError("competitor failed: " + errors.get(0), errors.get(0));
 
     final var after = ((DatabaseInternal) database).getPageManager().getStats();
     assertThat(after.edgeAppendMerges - mergesBefore).as("edge-append merges").isEqualTo(1);

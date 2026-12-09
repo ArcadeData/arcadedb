@@ -1297,7 +1297,7 @@ public class MathExpression extends SimpleNode {
    */
   public boolean isPlainMemberRead() {
     if (this.childExpressions != null && childExpressions.size() == 1)
-      return childExpressions.getFirst().isPlainMemberRead();
+      return childExpressions.get(0).isPlainMemberRead();
 
     return false;
   }
@@ -1461,7 +1461,7 @@ public class MathExpression extends SimpleNode {
    * place that can be written (issue #12896, see {@link BaseExpression#writeBack}).
    */
   public boolean writeBack(final ResultInternal result, final Object value, final CommandContext context) {
-    return childExpressions.size() == 1 && operators.isEmpty() && childExpressions.getFirst().writeBack(result, value, context);
+    return childExpressions.size() == 1 && operators.isEmpty() && childExpressions.get(0).writeBack(result, value, context);
   }
 
   @Override

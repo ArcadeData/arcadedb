@@ -243,7 +243,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             return true;
           }
           scan = null;
-          wholeKey = !seekKeys.isEmpty() && seekKeys.getFirst().length == index.getPropertyNames().size();
+          wholeKey = !seekKeys.isEmpty() && seekKeys.get(0).length == index.getPropertyNames().size();
           widened = false;
           for (final Object[] key : seekKeys)
             if (FloatingKeyBound.hasLossyDecimal(keyTypes, key)) {

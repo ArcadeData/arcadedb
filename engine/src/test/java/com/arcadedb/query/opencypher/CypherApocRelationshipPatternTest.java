@@ -231,7 +231,7 @@ class CypherApocRelationshipPatternTest {
       try (final ResultSet rs = database.query("opencypher", query)) {
         final List<Result> rows = rs.stream().toList();
         assertThat(rows).as(query).hasSize(1);
-        return rows.getFirst().getProperty("r");
+        return rows.get(0).getProperty("r");
       }
     }
   }
@@ -306,7 +306,7 @@ class CypherApocRelationshipPatternTest {
       try (final ResultSet rs = database.query("opencypher", "MATCH (a:P {uid: 1}), (c:P {uid: 3}) " + call)) {
         final List<Result> rows = rs.stream().toList();
         assertThat(rows).as(call).hasSize(1);
-        return rows.getFirst();
+        return rows.get(0);
       }
     }
 

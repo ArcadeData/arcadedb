@@ -125,7 +125,7 @@ public class FunctionCallExpression implements Expression {
    */
   public Long sizeWithoutList(final StatelessFunction function, final Result result, final CommandContext context) {
     if (!(function instanceof SizeFunction) || arguments.size() != 1
-        || !(arguments.getFirst() instanceof PatternComprehensionExpression comprehension))
+        || !(arguments.get(0) instanceof PatternComprehensionExpression comprehension))
       return null;
     final long count = comprehension.countElements(result, context);
     return count != OneHopPattern.NOT_ANSWERED ? count : null;

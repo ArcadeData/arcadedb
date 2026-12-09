@@ -127,9 +127,9 @@ public final class BenchRunner {
       throw new IllegalArgumentException("reps must be at least 1, got " + reps);
     if (warmup < 0)
       throw new IllegalArgumentException("warmup must not be negative, got " + warmup);
-    if (!stepTimeout.isPositive())
+    if ((stepTimeout.isZero() || stepTimeout.isNegative()))
       throw new IllegalArgumentException("step timeout must be positive, got " + stepTimeout);
-    if (!prepareTimeout.isPositive())
+    if ((prepareTimeout.isZero() || prepareTimeout.isNegative()))
       throw new IllegalArgumentException("prepare timeout must be positive, got " + prepareTimeout);
     if (caseTimeout.isNegative())
       throw new IllegalArgumentException("case timeout must not be negative (zero = no cap), got " + caseTimeout);

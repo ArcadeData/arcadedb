@@ -134,7 +134,7 @@ public class Issue12191GrpcRemoteVertexPagingIT extends BaseGrpcClientServerTest
         read.add(farEndpoint(it.next()));
 
       // another client deletes the first edge already read
-      final RID firstRead = read.getFirst();
+      final RID firstRead = read.get(0);
       embeddedDatabase.transaction(() -> {
         for (final Edge edge : embeddedDatabase.lookupByRID(lightHub, true).asVertex().getEdges(Vertex.DIRECTION.OUT, EDGE))
           if (edge.getIn().equals(firstRead)) {

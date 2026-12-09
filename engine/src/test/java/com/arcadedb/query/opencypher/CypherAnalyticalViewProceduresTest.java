@@ -270,8 +270,8 @@ class CypherAnalyticalViewProceduresTest extends TestHelper {
         "CALL db.analyticalView.list() YIELD name, status, nodeCount, edgeCount, memoryUsageBytes, buildError "
             + "RETURN name, status, nodeCount, edgeCount, memoryUsageBytes, buildError"));
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<String>getProperty("name")).isEqualTo("roads");
-    assertThat(rows.getFirst().getPropertyNames()).contains("buildError");
+    assertThat(rows.get(0).<String>getProperty("name")).isEqualTo("roads");
+    assertThat(rows.get(0).getPropertyNames()).contains("buildError");
   }
 
   @Test
@@ -374,7 +374,7 @@ class CypherAnalyticalViewProceduresTest extends TestHelper {
   private static Result single(final ResultSet resultSet) {
     final List<Result> rows = all(resultSet);
     assertThat(rows).hasSize(1);
-    return rows.getFirst();
+    return rows.get(0);
   }
 
   private static List<Result> all(final ResultSet resultSet) {

@@ -935,14 +935,14 @@ class VectorBuildMemoryTest {
           assertThat(ErrorCategory.of(refusedBySql)).isEqualTo(ErrorCategory.RETRY);
           // The HTTP handler answers 503 for a QueryHeapBudgetExceededException found on the exception itself or one generic
           // wrapper (CommandExecutionException, TransactionException) down, and no deeper: the SQL path delivers it unwrapped,
-          // so the one level the server's auto-commit wrapper may add still reaches it (Issue6201ErrorStatusParityTest)
+          // so the one level the server's auto-commit wrapper may add still reaches it (HttpErrorStatusMappingTest.ErrorStatusParity)
           assertThat(refusedBySql).as("the refusal must reach the HTTP status mapping").isInstanceOf(VectorGraphBuildRefusedException.class);
 
           // The heap has room again: the query is its own retry, and gets the whole corpus, not a part of it
           index.pinSearchBuildHeapReadingForTest(-1L, -1L);
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(7), 5, 64);
           assertThat(results).hasSize(5);
-          assertThat(results.getFirst().getFirst()).as("the exact match is in the graph").isEqualTo(ridOf(db, 7));
+          assertThat(results.get(0).getFirst()).as("the exact match is in the graph").isEqualTo(ridOf(db, 7));
           assertThat(index.getStats().get("graphNodeCount")).isEqualTo((long) NUM_VECTORS);
           assertThat(index.getStats().get("searchRebuildsWithoutPermit"))
               .as("the refused builds must have handed their permit back").isZero();
@@ -985,7 +985,7 @@ class VectorBuildMemoryTest {
           // And the question is answered once the heap has room: the whole corpus, the new vector included
           index.pinSearchBuildHeapReadingForTest(-1L, -1L);
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(7), 5, 64);
-          assertThat(results.getFirst().getFirst()).isEqualTo(ridOf(db, 7));
+          assertThat(results.get(0).getFirst()).isEqualTo(ridOf(db, 7));
           assertThat(index.graphNotYetMaterialisedForTest()).isFalse();
           assertThat(index.getStats().get("graphNodeCount") + index.getStats().get("deltaVectorsCount"))
               .as("every vector is searchable").isGreaterThanOrEqualTo(NUM_VECTORS + 1L);
@@ -1023,7 +1023,7 @@ class VectorBuildMemoryTest {
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(11), 5, 64);
 
           assertThat(results).hasSize(5);
-          assertThat(results.getFirst().getFirst()).isEqualTo(ridOf(db, 11));
+          assertThat(results.get(0).getFirst()).isEqualTo(ridOf(db, 11));
           assertThat(index.getStats().get("searchRebuildsWithReducedCache")).isEqualTo(1L);
           assertThat(index.getStats().get("searchRebuildsRefusedForMemory")).isZero();
           assertThat(index.getStats().get("lastGraphBuildCacheSize"))
@@ -1053,7 +1053,7 @@ class VectorBuildMemoryTest {
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(3), 5, 64);
 
           assertThat(results).hasSize(5);
-          assertThat(results.getFirst().getFirst()).isEqualTo(ridOf(db, 3));
+          assertThat(results.get(0).getFirst()).isEqualTo(ridOf(db, 3));
           assertThat(index.getStats().get("searchRebuildsRefusedForMemory")).isZero();
           assertThat(index.getStats().get("searchRebuildsWithReducedCache")).isZero();
         } finally {

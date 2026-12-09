@@ -87,7 +87,7 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
     final String query = "MATCH (n:P12196) RETURN n ORDER BY n.name";
     final List<String> rows = rows(http.query("opencypher", query));
     assertThat(rows).hasSize(2);
-    assertThat(rows.getFirst()).contains("name=a").contains("age=1");
+    assertThat(rows.get(0)).contains("name=a").contains("age=1");
     assertThat(rows(grpc.query("opencypher", query))).isEqualTo(rows);
   }
 
@@ -96,7 +96,7 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
     final String query = "MATCH (:P12196)-[r:K12196]->(:P12196) RETURN r";
     final List<String> rows = rows(http.query("opencypher", query));
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst()).contains("since=2020");
+    assertThat(rows.get(0)).contains("since=2020");
     assertThat(rows(grpc.query("opencypher", query))).isEqualTo(rows);
 
     try (final ResultSet rs = grpc.query("opencypher", query)) {
@@ -113,7 +113,7 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
     final String query = "MATCH (a:P12196)-[r:K12196]->(b:P12196) RETURN a, r, b";
     final List<String> rows = rows(getServerDatabase(0, getDatabaseName()).query("opencypher", query));
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst()).contains("a=record:").contains("r=record:").contains("b=record:");
+    assertThat(rows.get(0)).contains("a=record:").contains("r=record:").contains("b=record:");
     assertThat(rows(grpc.query("opencypher", query))).isEqualTo(rows);
 
     // the columns are the record classes, not their lookalike maps
@@ -134,13 +134,13 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
     final String query = "MATCH (n:P12196) WITH n ORDER BY n.name RETURN collect(n) AS nodes";
     final List<String> rows = rows(getServerDatabase(0, getDatabaseName()).query("opencypher", query));
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst()).contains("record:").contains("name=a").contains("name=b");
+    assertThat(rows.get(0)).contains("record:").contains("name=a").contains("name=b");
     assertThat(rows(grpc.query("opencypher", query))).isEqualTo(rows);
 
     try (final ResultSet rs = grpc.query("opencypher", query)) {
       final List<?> nodes = rs.next().getProperty("nodes");
       assertThat(nodes).hasSize(2).allSatisfy(node -> assertThat(node).isInstanceOf(Vertex.class));
-      assertThat(((Vertex) nodes.getFirst()).getString("name")).isEqualTo("a");
+      assertThat(((Vertex) nodes.get(0)).getString("name")).isEqualTo("a");
     }
   }
 
@@ -150,7 +150,7 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
     final String query = "MATCH (n:P12196 {name: 'a'}) RETURN [null, n, 1, n] AS items, [1, 2, 3] AS plain";
     final List<String> rows = rows(getServerDatabase(0, getDatabaseName()).query("opencypher", query));
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst()).contains("[null, record:").contains("plain=[1, 2, 3]");
+    assertThat(rows.get(0)).contains("[null, record:").contains("plain=[1, 2, 3]");
     assertThat(rows(grpc.query("opencypher", query))).isEqualTo(rows);
 
     try (final ResultSet rs = grpc.query("opencypher", query)) {
@@ -167,8 +167,8 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
     final String query = "MATCH (n:P12196) OPTIONAL MATCH (n)-[:K12196]->(b:P12196) RETURN n, b ORDER BY n.name";
     final List<String> rows = rows(getServerDatabase(0, getDatabaseName()).query("opencypher", query));
     assertThat(rows).hasSize(2);
-    assertThat(rows.getFirst()).contains("b=record:");
-    assertThat(rows.getLast()).contains("b=null");
+    assertThat(rows.get(0)).contains("b=record:");
+    assertThat(rows.get(rows.size() - 1)).contains("b=null");
     assertThat(rows(grpc.query("opencypher", query))).isEqualTo(rows);
 
     try (final ResultSet rs = grpc.query("opencypher", query)) {
@@ -185,7 +185,7 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
     final String query = "SELECT @rid, @type, @this FROM P12196 ORDER BY name";
     final List<String> rows = rows(getServerDatabase(0, getDatabaseName()).query("sql", query));
     assertThat(rows).hasSize(2);
-    assertThat(rows.getFirst()).startsWith("projection{").contains("@this=record:");
+    assertThat(rows.get(0)).startsWith("projection{").contains("@this=record:");
     assertThat(rows(grpc.query("sql", query))).isEqualTo(rows);
   }
 

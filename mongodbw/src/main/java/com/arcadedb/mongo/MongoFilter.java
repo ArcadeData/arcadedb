@@ -662,7 +662,7 @@ final class MongoFilter {
    * {@link #requireBoundedRegexes} refuses the ones the preparation did not turn into a bounded expression.
    */
   static List<Document> boundPipeline(final List<Document> pipeline, final RegexBudget budget) {
-    final boolean libraryMatch = !pipeline.isEmpty() && pipeline.getFirst().containsKey("$changeStream");
+    final boolean libraryMatch = !pipeline.isEmpty() && pipeline.get(0).containsKey("$changeStream");
     final List<Document> bounded = new ArrayList<>(pipeline.size());
     for (final Document stage : pipeline)
       bounded.add(boundStage(stage, budget, libraryMatch));

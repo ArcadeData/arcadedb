@@ -133,7 +133,7 @@ class ConsistentKeyLookupLockOrderTest extends TestHelper {
   private static Thread threadOnTheStripeOf(final Thread reference, final Runnable body, final String name) {
     for (int attempt = 0; attempt < 100_000; attempt++) {
       final Thread thread = new Thread(body, name);
-      if ((thread.threadId() - reference.threadId()) % 64 == 0) {
+      if ((thread.getId() - reference.getId()) % 64 == 0) {
         thread.setDaemon(true);
         return thread;
       }

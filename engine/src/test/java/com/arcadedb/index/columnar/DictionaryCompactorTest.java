@@ -551,7 +551,7 @@ class DictionaryCompactorTest extends TestHelper {
   }
 
   private static ColumnarSegmentView lastView(final ColumnarSnapshot snapshot) {
-    return snapshot.segments().getLast();
+    return snapshot.segments().get(snapshot.segments().size() - 1);
   }
 
   private static Map<Long, Integer> overlayOrdinals(final ColumnarSegmentView overlay, final String property) {

@@ -559,7 +559,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // The last accessor is the property written. Any accessor before it reads the record to write from the base:
         // SET m.n.q = v writes q on the node m.n, as SET (m.n).q = v does (issue #13048)
         final List<Cypher25Parser.PropertyContext> accessors = propExprCtx.property();
-        final String propertyName = stripBackticks(accessors.getLast().propertyKeyName().getText());
+        final String propertyName = stripBackticks(accessors.get(accessors.size() - 1).propertyKeyName().getText());
         // Check if the base expression is a simple variable or a complex expression (e.g., CASE)
         final Cypher25Parser.Expression1Context baseExpr1 = propExprCtx.expression1();
         if (accessors.size() > 1) {
@@ -711,7 +711,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // does for SET: joined into one name, REMOVE m.n.q looked for a property "n.q" on m and removed nothing, and
         // REMOVE p.home.city left the field SET p.home.city had written in the embedded document (issue #13048)
         final List<Cypher25Parser.PropertyContext> accessors = propExprCtx.property();
-        final String propertyName = stripBackticks(accessors.getLast().propertyKeyName().getText());
+        final String propertyName = stripBackticks(accessors.get(accessors.size() - 1).propertyKeyName().getText());
         final Cypher25Parser.Expression1Context baseExpr1 = propExprCtx.expression1();
         final Expression target = accessors.size() > 1 ? chainedTarget(baseExpr1, accessors) : removeTarget(baseExpr1);
         if (target == null)
@@ -1278,7 +1278,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // A node pattern written right after an unquantified parenthesized path is that path's last node (GQL
         // juxtaposition): the two are one node, not two consecutive ones
         if (i > 0 && ParenthesizedPathLowering.isUnquantifiedParenthesizedPath(ctx.getChild(i - 1)))
-          nodes.set(nodes.size() - 1, ParenthesizedPathLowering.mergeJuxtaposedNodes(nodes.getLast(), node));
+          nodes.set(nodes.size() - 1, ParenthesizedPathLowering.mergeJuxtaposedNodes(nodes.get(nodes.size() - 1), node));
         else
           nodes.add(node);
       } else if (child instanceof Cypher25Parser.RelationshipPatternContext) {

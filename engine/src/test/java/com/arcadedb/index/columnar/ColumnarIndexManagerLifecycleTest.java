@@ -499,7 +499,7 @@ class ColumnarIndexManagerLifecycleTest extends TestHelper {
     // a full schema reload registers a new ColumnarIndex per file id and unregisters none of the superseded ones
     ((LocalSchema) ((DatabaseInternal) database).getEmbedded().getSchema()).load(ComponentFile.MODE.READ_WRITE, true);
 
-    assertThat(typeIndex().getSubIndexes().getFirst()).isNotSameAs(previous.getFirst());
+    assertThat(typeIndex().getSubIndexes().get(0)).isNotSameAs(previous.get(0));
     assertThat(manager().projection(buckets[0])).isSameAs(before);
     assertThat(before.columns()).hasSize(1);
     for (final Index sub : typeIndex().getSubIndexes())
@@ -815,7 +815,7 @@ class ColumnarIndexManagerLifecycleTest extends TestHelper {
     final int failedBucket = failedType.equals("Asset") ? asset : other;
     final int openBucket = failedType.equals("Asset") ? other : asset;
     final ColumnarIndex failedIndex = (ColumnarIndex) ((TypeIndex) database.getSchema().getIndexByName(failedType + "[brand]_columnar"))
-        .getSubIndexes().getFirst();
+        .getSubIndexes().get(0);
     assertThat(failedIndex.isUsable()).isFalse();
     // a commit while the bucket has no projection: its marks have nowhere to go
     database.transaction(() -> database.newDocument(failedType).set("brand", "acme").save());

@@ -32,6 +32,10 @@ import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.StringLiteral;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.UnaryExpr;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr.VectorSelector;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -458,7 +462,7 @@ class PromQLParserTest {
   private static String matcherValue(final String query) {
     final VectorSelector selector = (VectorSelector) new PromQLParser(query).parse();
     assertThat(selector.matchers()).hasSize(1);
-    return selector.matchers().getFirst().value();
+    return selector.matchers().get(0).value();
   }
 
   // #12680

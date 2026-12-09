@@ -80,7 +80,7 @@ class ExplicitLockGrantTest {
   @Test
   void aUserWithReadGrantsOnlyIsRefusedTheLockOfATypeAndOfItsBucket() {
     bindUser(Map.of("Account", EnumSet.of(SecurityDatabaseUser.ACCESS.READ_RECORD)));
-    final String bucketName = database.getSchema().getType("Account").getBuckets(false).getFirst().getName();
+    final String bucketName = database.getSchema().getType("Account").getBuckets(false).get(0).getName();
 
     database.begin();
     assertThat(catchThrowable(() -> database.command("sql", "LOCK TYPE Account"))).isInstanceOf(SecurityException.class);
@@ -121,7 +121,7 @@ class ExplicitLockGrantTest {
 
     // the files of the refused type and of its refused bucket stay out of the request that was refused them, which the same
     // transaction then uses for a type it may write. One request throughout: a new one would be empty whatever the refusal left
-    final String accountBucket = database.getSchema().getType("Account").getBuckets(false).getFirst().getName();
+    final String accountBucket = database.getSchema().getType("Account").getBuckets(false).get(0).getName();
     final LocalTransactionExplicitLock lock = (LocalTransactionExplicitLock) database.acquireLock();
     assertThat(catchThrowable(() -> lock.type("Account"))).isInstanceOf(SecurityException.class).hasMessageContaining("Account");
     assertThat(catchThrowable(() -> lock.bucket(accountBucket))).isInstanceOf(SecurityException.class).hasMessageContaining("Account");
@@ -171,7 +171,7 @@ class ExplicitLockGrantTest {
     for (final SecurityDatabaseUser.ACCESS write : new SecurityDatabaseUser.ACCESS[] { SecurityDatabaseUser.ACCESS.CREATE_RECORD,
         SecurityDatabaseUser.ACCESS.UPDATE_RECORD, SecurityDatabaseUser.ACCESS.DELETE_RECORD }) {
       bindUser(Map.of("Account", EnumSet.of(SecurityDatabaseUser.ACCESS.READ_RECORD, write)));
-      final String bucketName = database.getSchema().getType("Account").getBuckets(false).getFirst().getName();
+      final String bucketName = database.getSchema().getType("Account").getBuckets(false).get(0).getName();
 
       database.begin();
       database.command("sql", "LOCK TYPE Account");

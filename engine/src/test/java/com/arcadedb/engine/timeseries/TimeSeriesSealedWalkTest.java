@@ -283,16 +283,16 @@ class TimeSeriesSealedWalkTest {
 
       final long retainedId;
       try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(FOLLOWER_PATH, columns)) {
-        retainedId = store.snapshotBlockDirectory(5000L, 6000L).blocks().getFirst().blockId;
+        retainedId = store.snapshotBlockDirectory(5000L, 6000L).blocks().get(0).blockId;
         // Drops the first block and copies the second verbatim - into the current layout, which records the id.
         store.truncateBefore(5000L);
         assertThat(store.getBlockCount()).isEqualTo(1);
-        assertThat(store.snapshotBlockDirectory(0L, Long.MAX_VALUE).blocks().getFirst().blockId)
+        assertThat(store.snapshotBlockDirectory(0L, Long.MAX_VALUE).blocks().get(0).blockId)
             .as("a verbatim copy keeps the id, derived or not").isEqualTo(retainedId);
       }
 
       try (final TimeSeriesSealedStore reopened = new TimeSeriesSealedStore(FOLLOWER_PATH, columns)) {
-        assertThat(reopened.snapshotBlockDirectory(0L, Long.MAX_VALUE).blocks().getFirst().blockId)
+        assertThat(reopened.snapshotBlockDirectory(0L, Long.MAX_VALUE).blocks().get(0).blockId)
             .as("and the rewrite wrote it down, so the reopen reads it back rather than deriving it at a new offset")
             .isEqualTo(retainedId);
       }
@@ -1557,8 +1557,8 @@ class TimeSeriesSealedWalkTest {
 
         final List<Object[]> latest = store.scanRangeDescending(Long.MIN_VALUE, Long.MAX_VALUE, null, null, 1, null);
         assertThat(latest).hasSize(1);
-        assertThat((long) latest.getFirst()[0]).isEqualTo(T0 + 3_500);
-        assertThat((long) latest.getFirst()[0]).isEqualTo(store.getGlobalMaxTimestamp());
+        assertThat((long) latest.get(0)[0]).isEqualTo(T0 + 3_500);
+        assertThat((long) latest.get(0)[0]).isEqualTo(store.getGlobalMaxTimestamp());
 
         for (final int limit : new int[] { 1, 2, 50, 401, 1_000, 0 })
           assertDescendingMirrorsScanRange(store, Long.MIN_VALUE, Long.MAX_VALUE, limit);

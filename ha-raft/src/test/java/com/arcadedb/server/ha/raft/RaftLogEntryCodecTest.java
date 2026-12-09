@@ -18,19 +18,35 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
+import com.arcadedb.utility.FileUtils;
+import org.apache.ratis.proto.RaftProtos.LogEntryProto;
+import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
+import org.apache.ratis.protocol.Message;
+import org.apache.ratis.statemachine.TransactionContext;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.assertj.core.api.Assertions;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RaftLogEntryCodecTest {
 
@@ -994,10 +1010,10 @@ class RaftLogEntryCodecTest {
       for (final ByteString chunk : chunks)
         decoded.add(RaftLogEntryCodec.decode(chunk));
 
-      assertThat(decoded.getFirst().filesToAdd()).isEqualTo(filesToAdd);
-      assertThat(decoded.getFirst().schemaJson()).isEmpty();
-      assertThat(decoded.getLast().schemaJson()).isEqualTo(schemaJson);
-      assertThat(decoded.getLast().filesToRemove()).isEqualTo(filesToRemove);
+      assertThat(decoded.get(0).filesToAdd()).isEqualTo(filesToAdd);
+      assertThat(decoded.get(0).schemaJson()).isEmpty();
+      assertThat(decoded.get(decoded.size() - 1).schemaJson()).isEqualTo(schemaJson);
+      assertThat(decoded.get(decoded.size() - 1).filesToRemove()).isEqualTo(filesToRemove);
       for (int i = 1; i < decoded.size(); i++)
         assertThat(decoded.get(i).filesToAdd()).as("only the first chunk creates files").isEmpty();
       for (int i = 0; i < decoded.size() - 1; i++) {

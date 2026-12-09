@@ -642,15 +642,15 @@ class LabelReplacementsTest {
   @Test
   void aPageEmptiedWhileItsSlotsAreHeldIsReusedOnceTheHoldsAreReleased() {
     database.getSchema().buildDocumentType().withName("Small").withTotalBuckets(1).create();
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Small").getBuckets(false).getFirst();
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("Small").getBuckets(false).get(0);
     final int maxRecordsInPage = bucket.getMaxRecordsInPage();
     final List<RID> rids = new ArrayList<>();
     database.transaction(() -> {
       for (int i = 0; i < maxRecordsInPage; i++)
         rids.add(database.newDocument("Small").save().getIdentity());
     });
-    final RID first = rids.getFirst();
-    assertThat(rids.getLast().getPosition()).as("the record table of page 0 is full").isEqualTo(first.getPosition() + maxRecordsInPage - 1);
+    final RID first = rids.get(0);
+    assertThat(rids.get(rids.size() - 1).getPosition()).as("the record table of page 0 is full").isEqualTo(first.getPosition() + maxRecordsInPage - 1);
 
     // What a statement relabelling every record of the page does to it: every slot held, every record deleted and committed
     for (final RID rid : rids)

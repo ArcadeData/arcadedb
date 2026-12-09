@@ -197,7 +197,7 @@ public class RefactorMergeNodes implements CypherProcedure {
     final Database database = context.getDatabase();
 
     if (nodes.size() == 1)
-      return createResultStream(CypherVertexReload.latest(database, nodes.getFirst()));
+      return createResultStream(CypherVertexReload.latest(database, nodes.get(0)));
 
     // Every node here arrives as the instance its row carried, loaded before the rows ahead of it applied their
     // merges. The survivor is the one the rows share: mergeProperties READS its properties and save() writes the
@@ -322,7 +322,7 @@ public class RefactorMergeNodes implements CypherProcedure {
           addDistinct(combined, survivorValue);
           addDistinct(combined, absorbedValue);
           // singleElementAsArray keeps a single distinct value in a list, as APOC does when asked to
-          survivor.set(propertyName, !singleElementAsArray && !anyContributionWasList && combined.size() == 1 ? combined.getFirst() : combined);
+          survivor.set(propertyName, !singleElementAsArray && !anyContributionWasList && combined.size() == 1 ? combined.get(0) : combined);
         }
         // unreachable in practice - extractPropertiesPolicy validates policy against VALID_POLICIES
         // before mergeProperties is ever called; kept as a defensive fallback against the two drifting

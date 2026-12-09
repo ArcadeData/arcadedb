@@ -746,7 +746,7 @@ public class LocalDocumentType implements DocumentType {
     final List<LocalDocumentType> toVisit = new ArrayList<>();
     toVisit.add(this);
     while (!toVisit.isEmpty()) {
-      final LocalDocumentType type = toVisit.removeLast();
+      final LocalDocumentType type = toVisit.remove(toVisit.size() - 1);
       // a diamond reaches the same sub type through more than one path
       if (!visited.add(type))
         continue;
@@ -4292,7 +4292,7 @@ public class LocalDocumentType implements DocumentType {
     if (newLinkage)
       for (final TypeIndex incoming : superType.getAllIndexes(true))
         if (incoming.getType() == Schema.INDEX_TYPE.COLUMNAR) {
-          final String property = Index.basePropertyName(incoming.getPropertyNames().getFirst());
+          final String property = Index.basePropertyName(incoming.getPropertyNames().get(0));
           final TypeIndex existing = TypeColumnarIndexBuilder.findColumnarIndexReaching(this, property, incoming);
           if (existing != null)
             throw TypeColumnarIndexBuilder.columnarConflict("Cannot make type '" + name + "' a sub type of '" + superType.getName()

@@ -344,7 +344,7 @@ final class CountStarShapeDetector {
     // An IN-list on the key is one vertex per element, which the ordinary plan seeks too when the walk is the longer and the
     // output cannot show the row order the seek changes (issue #11715)
     if (hopCount == 1) {
-      final PathPattern keyed = HopEdgeTrackingAnalyzer.withWhereEqualities(List.of(pathPattern), whereClause).getFirst();
+      final PathPattern keyed = HopEdgeTrackingAnalyzer.withWhereEqualities(List.of(pathPattern), whereClause).get(0);
       final Map<String, Set<String>> inListKeys = CypherOptimizer.rowOrderIsInvisible(statement) ?
           HopEdgeTrackingAnalyzer.whereInListKeys(whereClause) :
           Map.of();
@@ -414,7 +414,7 @@ final class CountStarShapeDetector {
   private CountOp uniqueKeySeededChainOp(final Database db, final PathPattern pathPattern, final WhereClause where,
       final String[] nodeLabels, final String[] edgeTypes, final Vertex.DIRECTION[] directions,
       final VertexPredicate[] nodePredicates, final CommandContext context) {
-    final PathPattern keyed = HopEdgeTrackingAnalyzer.withWhereEqualities(List.of(pathPattern), where).getFirst();
+    final PathPattern keyed = HopEdgeTrackingAnalyzer.withWhereEqualities(List.of(pathPattern), where).get(0);
     final UniqueKeyAnchor first = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(0), pathPattern.getNode(0), context);
     if (first != null)
       return new PropagateChainOp(nodeLabels, edgeTypes, directions, first, nodePredicates);
@@ -1104,13 +1104,13 @@ final class CountStarShapeDetector {
   CountOp tryDetectSingleTriangleCountStar() {
     if (statement.getMatchClauses() == null || statement.getMatchClauses().size() != 1)
       return null;
-    final MatchClause matchClause = statement.getMatchClauses().getFirst();
+    final MatchClause matchClause = statement.getMatchClauses().get(0);
     if (matchClause.isOptional() || !matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
       return null;
     // the parser writes a MATCH's WHERE on the clause: a statement carrying one as well would have one of them ignored
     if (matchClause.hasWhereClause() && statement.getWhereClause() != null)
       return null;
-    final PathPattern pathPattern = matchClause.getPathPatterns().getFirst();
+    final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
     if (pathPattern.getRelationshipCount() != 3 || pathPattern.hasPathVariable())
       return null;
 
@@ -1134,8 +1134,8 @@ final class CountStarShapeDetector {
           || rel.getTypes().size() != 1 || rel.hasProperties() || rel.hasWhereExpression() || rel.getDirection() != Direction.BOTH)
         return null;
       if (edgeType == null)
-        edgeType = rel.getTypes().getFirst();
-      else if (!edgeType.equals(rel.getTypes().getFirst()))
+        edgeType = rel.getTypes().get(0);
+      else if (!edgeType.equals(rel.getTypes().get(0)))
         return null;
     }
 
@@ -1148,9 +1148,9 @@ final class CountStarShapeDetector {
         return null;
       if (!node.hasLabels())
         continue;
-      if (labelled && !label.equals(node.getLabels().getFirst()))
+      if (labelled && !label.equals(node.getLabels().get(0)))
         return null;
-      label = node.getLabels().getFirst();
+      label = node.getLabels().get(0);
       labelled = true;
     }
     // the closing node repeats the first, so its label counts for that variable: every other position must carry it too

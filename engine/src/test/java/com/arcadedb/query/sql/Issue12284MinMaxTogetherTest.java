@@ -189,7 +189,7 @@ class Issue12284MinMaxTogetherTest extends TestHelper {
   private Map<String, Object> row(final String sql) {
     final List<Map<String, Object>> rows = rows("sql", sql);
     assertThat(rows).as(sql).hasSize(1);
-    return rows.getFirst();
+    return rows.get(0);
   }
 
   private List<Map<String, Object>> rows(final String language, final String query) {

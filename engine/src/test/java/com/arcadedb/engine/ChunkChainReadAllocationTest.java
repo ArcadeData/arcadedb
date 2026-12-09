@@ -79,7 +79,7 @@ class ChunkChainReadAllocationTest extends TestHelper {
           .isGreaterThan(RECORDS / 2);
     }
 
-    final int stored = storedSize(rids.getFirst());
+    final int stored = storedSize(rids.get(0));
     final long perRead = allocatedPerRead(rids);
     // One copy of the chunks into the record, the record, the Document and its property map: roughly 3.4 times the stored size. The
     // walk used to copy every chunk twice and to size its trace for eight chunks: roughly 4.9 times. The bound sits between the two.
@@ -102,7 +102,7 @@ class ChunkChainReadAllocationTest extends TestHelper {
     if (!wasEnabled)
       threads.setThreadAllocatedMemoryEnabled(true);
     try {
-      final long threadId = Thread.currentThread().threadId();
+      final long threadId = Thread.currentThread().getId();
 
       for (final RID rid : rids)
         ((Document) database.lookupByRID(rid, true)).get("embedding_model");

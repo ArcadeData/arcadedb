@@ -126,7 +126,7 @@ final class FullTextQueryParsers {
       for (final Query query : level) {
         if (query instanceof final BooleanQuery group) {
           for (final BooleanClause clause : group.clauses())
-            below.add(clause.query());
+            below.add(clause.getQuery());
         } else if (query instanceof final BoostQuery boost)
           below.add(boost.getQuery());
         else if (query instanceof TermRangeQuery)

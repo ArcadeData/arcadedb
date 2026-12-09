@@ -895,7 +895,7 @@ class CypherDurationTest {
         while (rs.hasNext())
           values.add(rs.next().getProperty("v"));
         assertThat(values).hasSize(1);
-        return values.getFirst();
+        return values.get(0);
       }
     }
   }

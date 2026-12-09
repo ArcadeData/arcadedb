@@ -20,8 +20,12 @@ package com.arcadedb.query.opencypher.procedures.refactor;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
@@ -31,6 +35,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -243,7 +248,7 @@ class RefactorMergeNodesTest {
     database.commit();
 
     assertThat(rows).hasSize(1);
-    final Vertex node = rows.getFirst().getVertex().get();
+    final Vertex node = rows.get(0).getVertex().get();
     assertThat(node.getIdentity()).isEqualTo(a.getIdentity());
     assertThat(node.getString("name")).isEqualTo("A");
     assertThat(node.getLong("age")).isEqualTo(30L);
@@ -271,9 +276,9 @@ class RefactorMergeNodesTest {
     database.commit();
 
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<List<String>>getProperty("l")).containsExactly("Person");
-    assertThat(rows.getFirst().<String>getProperty("name")).isEqualTo("A");
-    assertThat(rows.getFirst().<Long>getProperty("c")).isEqualTo(1L);
+    assertThat(rows.get(0).<List<String>>getProperty("l")).containsExactly("Person");
+    assertThat(rows.get(0).<String>getProperty("name")).isEqualTo("A");
+    assertThat(rows.get(0).<Long>getProperty("c")).isEqualTo(1L);
     assertThat(database.query("opencypher", "MATCH (:Person {name:'A'})-[r:KNOWS]->(:Person {name:'B'}) RETURN r").stream().count())
         .isEqualTo(1L);
   }
@@ -355,7 +360,7 @@ class RefactorMergeNodesTest {
     database.commit();
 
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<String>getProperty("name")).isEqualTo("A");
+    assertThat(rows.get(0).<String>getProperty("name")).isEqualTo("A");
     assertThat(database.lookupByRID(a.getIdentity(), true)).isNotNull();
   }
 
@@ -1095,7 +1100,7 @@ class RefactorMergeNodesTest {
         + "WHERE NOT lab IN ['__Entity__'] WITH name, lab, collect(n) AS entities "
         + "CALL apoc.refactor.mergeNodes(entities, {properties:'discard', mergeRels:true}) YIELD node RETURN count(node) AS c");
     assertThat(rows).hasSize(1);
-    assertThat(num(rows.getFirst(), "c")).isEqualTo(2L);
+    assertThat(num(rows.get(0), "c")).isEqualTo(2L);
 
     assertThat(count("MATCH (:P {name:'Alice'})-[r:FROM_CHUNK]->(:Chunk)")).isEqualTo(1L);
     assertThat(count("MATCH (:P {name:'Alice'})-[r:LIVES_IN]->(:Country {name:'Sweden'})")).isEqualTo(1L);

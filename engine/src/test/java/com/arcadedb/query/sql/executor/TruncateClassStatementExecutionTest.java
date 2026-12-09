@@ -456,7 +456,7 @@ class TruncateClassStatementExecutionTest extends TestHelper {
         database.command("sql", "INSERT INTO BoomBucket SET n = ?", i);
     });
 
-    final String bucketName = database.getSchema().getType("BoomBucket").getBuckets(false).getFirst().getName();
+    final String bucketName = database.getSchema().getType("BoomBucket").getBuckets(false).get(0).getName();
 
     final AtomicInteger deletes = new AtomicInteger();
     final BeforeRecordDeleteListener boom = (final Record record) -> {
@@ -493,7 +493,7 @@ class TruncateClassStatementExecutionTest extends TestHelper {
         database.command("sql", "INSERT INTO B SET n = ?", i);
     });
 
-    final String bucketName = database.getSchema().getType("B").getBuckets(false).getFirst().getName();
+    final String bucketName = database.getSchema().getType("B").getBuckets(false).get(0).getName();
 
     database.begin();
     database.command("sql", "TRUNCATE BUCKET `" + bucketName + "` UNSAFE").close();
@@ -1233,7 +1233,7 @@ class TruncateClassStatementExecutionTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE Person BUCKETS 1").close();
     database.transaction(() -> database.command("sql", "INSERT INTO Person SET name = 'a'").close());
 
-    final String bucketName = database.getSchema().getType("Person").getBuckets(false).getFirst().getName();
+    final String bucketName = database.getSchema().getType("Person").getBuckets(false).get(0).getName();
 
     assertThatThrownBy(() -> database.command("sql", "TRUNCATE BUCKET `" + bucketName + "`").close())
         .isInstanceOf(CommandExecutionException.class).hasMessageContaining("not empty vertex bucket");

@@ -633,14 +633,19 @@ public final class FacetExecutor {
    */
   private static FacetCollector collectorFor(final FacetSpec spec, final ColumnDefinition column, final long matchCount,
       final DatabaseInternal db, final ColumnConversion extractor, final String declaringType, final long budgetWaitMs) {
-    return switch (spec) {
-      case TermsFacetSpec terms -> new TermsCollector(terms, column, matchCount, budgetWaitMs, db, extractor);
-      case RangeFacetSpec range -> new RangeCollector(range, column, budgetWaitMs, db, extractor);
-      case HistogramFacetSpec histogram -> new HistogramCollector(histogram, column, budgetWaitMs, db, extractor);
-      case HierarchyFacetSpec hierarchy -> new HierarchyFacetCollector(hierarchy, column, matchCount, db, declaringType, budgetWaitMs);
-      case DistinctFacetSpec distinct -> new DistinctFacetCollector(distinct, column, matchCount, db, declaringType, budgetWaitMs);
-      case StatsFacetSpec stats -> new StatsFacetCollector(stats, column, matchCount, db, budgetWaitMs);
-    };
+    if (spec instanceof TermsFacetSpec terms)
+      return new TermsCollector(terms, column, matchCount, budgetWaitMs, db, extractor);
+    if (spec instanceof RangeFacetSpec range)
+      return new RangeCollector(range, column, budgetWaitMs, db, extractor);
+    if (spec instanceof HistogramFacetSpec histogram)
+      return new HistogramCollector(histogram, column, budgetWaitMs, db, extractor);
+    if (spec instanceof HierarchyFacetSpec hierarchy)
+      return new HierarchyFacetCollector(hierarchy, column, matchCount, db, declaringType, budgetWaitMs);
+    if (spec instanceof DistinctFacetSpec distinct)
+      return new DistinctFacetCollector(distinct, column, matchCount, db, declaringType, budgetWaitMs);
+    if (spec instanceof StatsFacetSpec stats)
+      return new StatsFacetCollector(stats, column, matchCount, db, budgetWaitMs);
+    throw new IllegalArgumentException("Unsupported facet spec " + spec.getClass().getSimpleName());
   }
 
   /**
@@ -786,8 +791,8 @@ public final class FacetExecutor {
         if (facetMatches != null)
           matchCount += facetMatches.cardinality();
       }
-      final FacetFallbackScanner.Source source = scanSourceOf[members.getFirst()];
-      final DocumentType bucketType = db.getSchema().getTypeByBucketId(bucketIds[members.getFirst()]);
+      final FacetFallbackScanner.Source source = scanSourceOf[members.get(0)];
+      final DocumentType bucketType = db.getSchema().getTypeByBucketId(bucketIds[members.get(0)]);
       final FacetCollector collector = spec instanceof HierarchyFacetSpec hierarchy ?
           new HierarchyFacetCollector(hierarchy, source.column(), matchCount, db, declaringTypeName(bucketType, spec.property()),
               bucketType != null ? bucketType.getName() : null, views, GlobalConfiguration.COLUMNAR_QUERY_BUDGET_WAIT.getValueAsLong()) :
@@ -1064,7 +1069,7 @@ public final class FacetExecutor {
       if (collectors.isEmpty())
         collectors.add(collectorFor(spec, declaringType(db, target, spec.property()), null, 0));
 
-      final FacetCollector first = collectors.getFirst();
+      final FacetCollector first = collectors.get(0);
       for (int i = 1; i < collectors.size(); i++)
         first.merge(collectors.get(i));
       FacetResult result = first.finish();
@@ -1503,13 +1508,18 @@ public final class FacetExecutor {
 
   /** The {@code type} member of the facet's result. */
   static String kindName(final FacetSpec spec) {
-    return switch (spec) {
-      case TermsFacetSpec t -> "terms";
-      case RangeFacetSpec r -> "range";
-      case HistogramFacetSpec h -> "histogram";
-      case HierarchyFacetSpec h -> "hierarchy";
-      case DistinctFacetSpec d -> "distinct";
-      case StatsFacetSpec s -> "stats";
-    };
+    if (spec instanceof TermsFacetSpec)
+      return "terms";
+    if (spec instanceof RangeFacetSpec)
+      return "range";
+    if (spec instanceof HistogramFacetSpec)
+      return "histogram";
+    if (spec instanceof HierarchyFacetSpec)
+      return "hierarchy";
+    if (spec instanceof DistinctFacetSpec)
+      return "distinct";
+    if (spec instanceof StatsFacetSpec)
+      return "stats";
+    throw new IllegalArgumentException("Unsupported facet spec " + spec.getClass().getSimpleName());
   }
 }

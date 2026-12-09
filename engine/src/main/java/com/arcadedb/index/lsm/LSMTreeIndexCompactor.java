@@ -325,7 +325,7 @@ public class LSMTreeIndexCompactor {
     LogManager.instance().log(mainIndex, Level.INFO,
         "Full compaction of index '%s' (series=%d mutablePagesToCompact=%d deadKeysSkippedByScans=%d threadId=%d)...", null,
         mainIndex.getName(), seriesCount, lastPageToMerge + 1, mainIndex.getDeadEntriesSkippedSinceFullCompaction(),
-        Thread.currentThread().threadId());
+        Thread.currentThread().getId());
 
     // The cursors of the mutable pages are opened first: a page that reads as blank fails the compaction (issue #14428) before a
     // series cursor is registered with the compacted file, and before any file is created
@@ -521,7 +521,7 @@ public class LSMTreeIndexCompactor {
     LogManager.instance().log(mainIndex, Level.INFO,
         "Index '%s' fully compacted in %dms (keys=%d values=%d droppedKeys=%d droppedValues=%d mergedSeries=%d newFile=%s(%d) threadId=%d)",
         null, mainIndex.getName(), System.currentTimeMillis() - startTime, totalKeys, totalValues, droppedKeys, droppedValues,
-        seriesCount, newCompacted.getName(), newCompacted.getFileId(), Thread.currentThread().threadId());
+        seriesCount, newCompacted.getName(), newCompacted.getFileId(), Thread.currentThread().getId());
 
     return true;
   }
@@ -562,7 +562,7 @@ public class LSMTreeIndexCompactor {
     }
 
     LogManager.instance().log(mainIndex, Level.FINE, "- Compacting pages 0-%d (threadId=%d)", null, lastPageToMerge,
-        Thread.currentThread().threadId());
+        Thread.currentThread().getId());
 
     for (int pageIndex = 0; pageIndex <= lastPageToMerge; ) {
       final long totalRAMNeeded = (lastPageToMerge - pageIndex + 1L) * mutableIndex.getPageSize();
@@ -722,7 +722,7 @@ public class LSMTreeIndexCompactor {
           "- compacted %d pages, remaining %d pages (totalKeys=%d totalValues=%d totalMergedKeys=%d totalMergedValues=%d, threadId=%d)",
           null, compactedPages,
           lastPageToMerge - compactedPages + 1, totalKeys, totalValues, totalMergedKeys, totalMergedValues,
-          Thread.currentThread().threadId());
+          Thread.currentThread().getId());
 
       pageIndex += pagesToCompact;
     }
@@ -743,7 +743,7 @@ public class LSMTreeIndexCompactor {
         null, mainIndex.getName(), System.currentTimeMillis() - startTime, totalKeys, totalValues, newIndex.getTotalPages(),
         compactedIndex.getTotalPages(), iterations, oldMutableFileName, oldMutableFileId, mainIndex.getMutableIndex().getName(),
         mainIndex.getMutableIndex().getFileId(), compactedIndex.getName(), compactedIndex.getFileId(),
-        Thread.currentThread().threadId());
+        Thread.currentThread().getId());
 
     if (debug) {
       System.out.println("AFTER COMPACTING:");

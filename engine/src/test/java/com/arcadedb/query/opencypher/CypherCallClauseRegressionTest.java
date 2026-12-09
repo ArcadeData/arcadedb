@@ -76,9 +76,9 @@ class CypherCallClauseRegressionTest {
     void yieldAllReturnAllOfAFunctionBackedCallReturnsItsColumns() {
       final List<Result> rows = rows("CALL vector.neighbors('D[e]', [1.0, 0.1, 0.0], 2) YIELD * RETURN *");
       assertThat(rows).hasSize(2);
-      assertThat((String) rows.getFirst().getProperty("name")).isEqualTo("a");
-      assertThat(rows.getFirst().getPropertyNames()).contains("name", "distance");
-      assertThat((Object) rows.getFirst().getProperty("distance")).isNotNull();
+      assertThat((String) rows.get(0).getProperty("name")).isEqualTo("a");
+      assertThat(rows.get(0).getPropertyNames()).contains("name", "distance");
+      assertThat((Object) rows.get(0).getProperty("distance")).isNotNull();
     }
 
     // Regression: #12124
@@ -98,7 +98,7 @@ class CypherCallClauseRegressionTest {
     void yieldAllThenANamedColumn() {
       final List<Result> rows = rows("CALL vector.neighbors('D[e]', [1.0, 0.1, 0.0], 2) YIELD * RETURN name, distance ORDER BY distance");
       assertThat(rows).hasSize(2);
-      assertThat((String) rows.getFirst().getProperty("name")).isEqualTo("a");
+      assertThat((String) rows.get(0).getProperty("name")).isEqualTo("a");
       assertThat((String) rows.get(1).getProperty("name")).isEqualTo("b");
     }
 
@@ -107,7 +107,7 @@ class CypherCallClauseRegressionTest {
     void yieldAllThroughWithStar() {
       final List<Result> rows = rows("CALL vector.neighbors('D[e]', [1.0, 0.1, 0.0], 2) YIELD * WITH * WHERE name = 'b' RETURN *");
       assertThat(rows).hasSize(1);
-      assertThat((String) rows.getFirst().getProperty("name")).isEqualTo("b");
+      assertThat((String) rows.get(0).getProperty("name")).isEqualTo("b");
     }
 
     // Regression: #12124
@@ -115,7 +115,7 @@ class CypherCallClauseRegressionTest {
     void procedureYieldAllStillWorks() {
       final List<Result> rows = rows("CALL db.index.vector.queryNodes('D[e]', 2, [1.0, 0.1, 0.0]) YIELD * RETURN *");
       assertThat(rows).hasSize(2);
-      assertThat(rows.getFirst().getPropertyNames()).containsExactlyInAnyOrder("node", "score");
+      assertThat(rows.get(0).getPropertyNames()).containsExactlyInAnyOrder("node", "score");
     }
 
     // Regression: #12124
@@ -136,7 +136,7 @@ class CypherCallClauseRegressionTest {
     void aColumnNoRowCarriesReadsAsNull() {
       final List<Result> rows = rows("CALL vector.neighbors('D[e]', [1.0, 0.1, 0.0], 2) YIELD * RETURN name, missing");
       assertThat(rows).hasSize(2);
-      assertThat((Object) rows.getFirst().getProperty("missing")).isNull();
+      assertThat((Object) rows.get(0).getProperty("missing")).isNull();
     }
 
     // Regression: #12124
@@ -693,7 +693,7 @@ class CypherCallClauseRegressionTest {
     void aVoidCallAsFirstClauseAnswersTheRowOfTheReturn() {
       final List<Result> rows = query("CALL apoc.util.sleep(10) RETURN 1 AS x");
       assertThat(rows).hasSize(1);
-      assertThat(((Number) rows.getFirst().getProperty("x")).intValue()).isEqualTo(1);
+      assertThat(((Number) rows.get(0).getProperty("x")).intValue()).isEqualTo(1);
     }
 
     // Regression: #13537
@@ -845,7 +845,7 @@ class CypherCallClauseRegressionTest {
     private long count(final String cypher) {
       final List<Result> rows = query(cypher);
       assertThat(rows).hasSize(1);
-      return ((Number) rows.getFirst().getProperty("c")).longValue();
+      return ((Number) rows.get(0).getProperty("c")).longValue();
     }
 
     private static List<Integer> column(final List<Result> rows, final String name) {
@@ -991,7 +991,7 @@ class CypherCallClauseRegressionTest {
     void theFunctionFormStillAnswersTrue() {
       final List<Result> rows = query("RETURN apoc.util.validatePredicate(false, 'boom', []) AS ok");
       assertThat(rows).hasSize(1);
-      assertThat((Boolean) rows.getFirst().getProperty("ok")).isTrue();
+      assertThat((Boolean) rows.get(0).getProperty("ok")).isTrue();
     }
 
     private List<Result> query(final String cypher) {
@@ -1037,8 +1037,8 @@ class CypherCallClauseRegressionTest {
     void aQuotedOutputNameOfATerminalCallIsAColumnOfTheCall() {
       final List<Result> rows = rows("CALL db.labels() YIELD `label`");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().getPropertyNames()).containsExactly("label");
-      assertThat((String) rows.getFirst().getProperty("label")).isEqualTo("P13929");
+      assertThat(rows.get(0).getPropertyNames()).containsExactly("label");
+      assertThat((String) rows.get(0).getProperty("label")).isEqualTo("P13929");
     }
 
     // Regression: #13929
@@ -1069,8 +1069,8 @@ class CypherCallClauseRegressionTest {
     void theColumnOfATerminalCallCarriesNoBackticks() {
       final List<Result> rows = rows("CALL db.labels() YIELD label AS `x y`");
       assertThat(rows).hasSize(1);
-      assertThat(rows.getFirst().getPropertyNames()).containsExactly("x y");
-      assertThat((String) rows.getFirst().getProperty("x y")).isEqualTo("P13929");
+      assertThat(rows.get(0).getPropertyNames()).containsExactly("x y");
+      assertThat((String) rows.get(0).getProperty("x y")).isEqualTo("P13929");
     }
 
     // Regression: #13929

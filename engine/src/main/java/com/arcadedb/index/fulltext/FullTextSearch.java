@@ -166,7 +166,7 @@ public class FullTextSearch {
   public static Map<RID, Float> search(final List<TypeIndex> typeIndexes, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
     if (typeIndexes.size() == 1)
-      return search(typeIndexes.getFirst(), queryText, limit, guard, restrictedFields, ridFilter, reuse);
+      return search(typeIndexes.get(0), queryText, limit, guard, restrictedFields, ridFilter, reuse);
 
     final int effectiveLimit = limit < 1 ? -1 : limit;
     final List<List<LSMTreeFullTextIndex>> members = new ArrayList<>(typeIndexes.size());
@@ -302,7 +302,7 @@ public class FullTextSearch {
   private static Map<RID, Float> searchMatchingFirst(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
       final int effectiveLimit, final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter,
       final FullTextQueryExecutor.FuzzySelection fuzzyExpansions) {
-    if (bucketIndexes.size() > 1 && bucketIndexes.getFirst().isBM25())
+    if (bucketIndexes.size() > 1 && bucketIndexes.get(0).isBM25())
       return searchBM25(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter, fuzzyExpansions);
 
     final Map<RID, Float> allResults = new HashMap<>();
@@ -512,7 +512,7 @@ public class FullTextSearch {
     final Map<String, Float> shownTokens = firstTokens(allTokens, MAX_EXPLAIN_TERMS);
     final BM25ScoringContext context = createScoringContext(bucketIndexes,
         scanDocumentFrequencies(bucketIndexes, shownTokens, guard));
-    final FullTextIndexMetadata metadata = bucketIndexes.getFirst().getFullTextMetadata();
+    final FullTextIndexMetadata metadata = bucketIndexes.get(0).getFullTextMetadata();
 
     final boolean wholeCorpus = bucketIndexes.get(0).isCorpusReadable();
     final JSONObject explain = new JSONObject()

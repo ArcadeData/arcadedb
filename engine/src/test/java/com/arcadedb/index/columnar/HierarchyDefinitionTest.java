@@ -134,6 +134,6 @@ class HierarchyDefinitionTest extends TestHelper {
   private ColumnarIndexMetadata metadataOf(final String indexName) {
     final Index index = database.getSchema().getIndexByName(indexName);
     assertThat(index).isInstanceOf(TypeIndex.class);
-    return ((ColumnarIndex) ((TypeIndex) index).getSubIndexes().getFirst()).getColumnarMetadata();
+    return ((ColumnarIndex) ((TypeIndex) index).getSubIndexes().get(0)).getColumnarMetadata();
   }
 }

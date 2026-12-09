@@ -418,7 +418,7 @@ class FacetPatchingTest extends TestHelper {
       try (final MatchSet matches = MatchSet.fromProjection((DatabaseInternal) database, bucketIds(), 0)) {
         noFilters(matches);
         // the deleted positions are pending (their commit marked them, record by record since Task 15 of #10662)...
-        final PositionBitmap pending = matches.snapshot(rids.getFirst().getBucketId()).pendingPositions();
+        final PositionBitmap pending = matches.snapshot(rids.get(0).getBucketId()).pendingPositions();
         for (int i = 0; i < 5; i++)
           assertThat(pending.get(rids.get(i * 101).getPosition())).as("deleted record %d is pending", i).isTrue();
         final FacetResults results = executeOn(matches);
@@ -509,8 +509,8 @@ class FacetPatchingTest extends TestHelper {
         bucketIds(), 0)) {
       matches.setFacetFilterIndex(new int[] { -1, -1 });
       // a record committed after the match set was made: not one of its matches, though the bucket's records are the matches
-      final RID later = data.insertAssets(database, 1).getFirst();
-      final RID matched = firstMatches("brand IS NOT NULL", 1).getFirst();
+      final RID later = data.insertAssets(database, 1).get(0);
+      final RID matched = firstMatches("brand IS NOT NULL", 1).get(0);
       assertThat(matches.forFacet(0, bucketId).get(later.getPosition())).isFalse();
       assertThat(matches.forFacet(0, bucketId).get(matched.getPosition())).isTrue();
 
@@ -551,7 +551,7 @@ class FacetPatchingTest extends TestHelper {
 
     try (final MatchSet matches = MatchSet.fromProjection((DatabaseInternal) database, bucketIds(), 0)) {
       matches.setFacetFilterIndex(new int[] { -1 });
-      final RID matched = firstMatches("brand IS NOT NULL", 1).getFirst();
+      final RID matched = firstMatches("brand IS NOT NULL", 1).get(0);
       final PositionBitmap patch = new PositionBitmap(matches.forBucket(bucketId).maxRecordsInPage());
       patch.set(matched.getPosition());
       final ColumnDefinition planned = column("brand");
@@ -735,7 +735,7 @@ class FacetPatchingTest extends TestHelper {
     GlobalConfiguration.COLUMNAR_PATCH_BUDGET_RATIO.setValue(0d);
     try (final AutoCloseable hold = suspendApply()) {
       data.mutate(database, 300);
-      final RID mine = firstMatches("brand IS NOT NULL", 1).getFirst();
+      final RID mine = firstMatches("brand IS NOT NULL", 1).get(0);
       database.begin();
       try {
         setBrand(List.of(mine), "Mine");

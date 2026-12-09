@@ -152,7 +152,7 @@ class MongoSubPipelineRegexWireTest extends BaseMongoServerTest {
     for (final Document shape : List.of(of("s", Pattern.compile("^AL", Pattern.CASE_INSENSITIVE)), of("s", of("$regex", "^al")),
         of("s", of("$regex", "^AL", "$options", "i")), of("s", of("$in", List.of(Pattern.compile("^al"), "b"))),
         of("s", of("$not", Pattern.compile("^a{3}"))), of("s", of("$regex", "^al", "$ne", "b"))))
-      assertThat(run(c, facet(shape)).getFirst().getList("f", Document.class)).as(shape.toString()).extracting(d -> d.get("_id"))
+      assertThat(run(c, facet(shape)).get(0).getList("f", Document.class)).as(shape.toString()).extracting(d -> d.get("_id"))
           .contains(2);
 
     // the sub-pipeline of a lookup takes the same shapes: the stage is accepted (this plugin joins no document from a sub-pipeline,

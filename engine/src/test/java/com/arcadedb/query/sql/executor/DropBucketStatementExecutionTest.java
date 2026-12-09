@@ -132,7 +132,7 @@ class DropBucketStatementExecutionTest extends TestHelper {
     final Schema schema = database.getSchema();
     final DocumentType type = schema.createDocumentType("Doc", 1);
     type.createProperty("blob", Type.STRING).setExternal(true);
-    final String paired = InternalBucketNaming.externalPropertyBucketName(type.getBuckets(false).getFirst().getName());
+    final String paired = InternalBucketNaming.externalPropertyBucketName(type.getBuckets(false).get(0).getName());
 
     final RID[] saved = new RID[1];
     database.transaction(() -> saved[0] = database.newDocument("Doc").set("blob", "kept value").save().getIdentity());
@@ -205,7 +205,7 @@ class DropBucketStatementExecutionTest extends TestHelper {
       final MutableVertex b = database.newVertex("Person").set("name", "b").save();
       a.newEdge("Knows", b);
     });
-    return schema.getType("Person").getBuckets(false).getFirst().getName();
+    return schema.getType("Person").getBuckets(false).get(0).getName();
   }
 
   private void assertEdgesAreIntact() {

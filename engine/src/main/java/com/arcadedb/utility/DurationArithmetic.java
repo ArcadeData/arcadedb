@@ -224,23 +224,28 @@ public final class DurationArithmetic {
    */
   public static Object shift(final Object dateTime, final Duration amount) {
     try {
-      return switch (dateTime) {
-        case LocalDateTime localDateTime -> localDateTime.plus(amount);
-        case ZonedDateTime zonedDateTime -> zonedDateTime.plus(amount);
-        case OffsetDateTime offsetDateTime -> offsetDateTime.plus(amount);
-        case Instant instant -> instant.plus(amount);
-        case LocalDate localDate -> amount.getNano() == 0 && amount.getSeconds() % 86_400 == 0 ?
+      if (dateTime instanceof LocalDateTime localDateTime)
+        return localDateTime.plus(amount);
+      else if (dateTime instanceof ZonedDateTime zonedDateTime)
+        return zonedDateTime.plus(amount);
+      else if (dateTime instanceof OffsetDateTime offsetDateTime)
+        return offsetDateTime.plus(amount);
+      else if (dateTime instanceof Instant instant)
+        return instant.plus(amount);
+      else if (dateTime instanceof LocalDate localDate)
+        return amount.getNano() == 0 && amount.getSeconds() % 86_400 == 0 ?
             localDate.plusDays(amount.getSeconds() / 86_400) :
             localDate.atStartOfDay().plus(amount);
-        case Timestamp timestamp -> Timestamp.from(timestamp.toInstant().plus(amount));
-        case Date date -> Date.from(date.toInstant().plus(amount));
-        case Calendar calendar -> {
-          final Calendar result = (Calendar) calendar.clone();
-          result.setTimeInMillis(calendar.toInstant().plus(amount).toEpochMilli());
-          yield result;
-        }
-        default -> throw new IllegalArgumentException("Not a datetime: " + dateTime);
-      };
+      else if (dateTime instanceof Timestamp timestamp)
+        return Timestamp.from(timestamp.toInstant().plus(amount));
+      else if (dateTime instanceof Date date)
+        return Date.from(date.toInstant().plus(amount));
+      else if (dateTime instanceof Calendar calendar) {
+        final Calendar result = (Calendar) calendar.clone();
+        result.setTimeInMillis(calendar.toInstant().plus(amount).toEpochMilli());
+        return result;
+      }
+      throw new IllegalArgumentException("Not a datetime: " + dateTime);
     } catch (final DateTimeException | ArithmeticException e) {
       throw new ArithmeticErrorException("Cannot move the datetime '" + dateTime + "' by " + amount + ": the result is out of range", e);
     }
@@ -266,20 +271,23 @@ public final class DurationArithmetic {
   }
 
   private static BigDecimal toDecimal(final Number number, final String what) {
-    return switch (number) {
-      case BigDecimal bigDecimal -> bigDecimal;
-      case BigInteger bigInteger -> new BigDecimal(bigInteger);
-      case Long l -> BigDecimal.valueOf(l);
-      case Integer i -> BigDecimal.valueOf(i);
-      case Short s -> BigDecimal.valueOf(s);
-      case Byte b -> BigDecimal.valueOf(b);
-      default -> {
-        final double value = number instanceof Float f ? Type.widenFloat(f) : number.doubleValue();
-        if (!Double.isFinite(value))
-          throw new ArithmeticErrorException("Cannot " + what + " " + value);
-        yield BigDecimal.valueOf(value);
-      }
-    };
+    if (number instanceof BigDecimal bigDecimal)
+      return bigDecimal;
+    else if (number instanceof BigInteger bigInteger)
+      return new BigDecimal(bigInteger);
+    else if (number instanceof Long l)
+      return BigDecimal.valueOf(l);
+    else if (number instanceof Integer i)
+      return BigDecimal.valueOf(i);
+    else if (number instanceof Short s)
+      return BigDecimal.valueOf(s);
+    else if (number instanceof Byte b)
+      return BigDecimal.valueOf(b);
+
+    final double value = number instanceof Float f ? Type.widenFloat(f) : number.doubleValue();
+    if (!Double.isFinite(value))
+      throw new ArithmeticErrorException("Cannot " + what + " " + value);
+    return BigDecimal.valueOf(value);
   }
 
   /** A {@link Duration} operation that overflows the range of a duration is the caller's error, not an internal one. */

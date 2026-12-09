@@ -73,13 +73,16 @@ public interface CypherTemporalValue extends Comparable<CypherTemporalValue> {
     if (!(value instanceof CypherTemporalValue))
       return value;
 
-    return switch (value) {
-      case CypherDate date -> date.getValue();
-      case CypherLocalDateTime localDateTime -> localDateTime.getValue();
-      case CypherDateTime dateTime -> dateTime.getValue();
-      case CypherLocalTime localTime -> localTime.getValue();
-      case CypherTime time -> time.getValue();
-      default -> value;
-    };
+    if (value instanceof CypherDate date)
+      return date.getValue();
+    if (value instanceof CypherLocalDateTime localDateTime)
+      return localDateTime.getValue();
+    if (value instanceof CypherDateTime dateTime)
+      return dateTime.getValue();
+    if (value instanceof CypherLocalTime localTime)
+      return localTime.getValue();
+    if (value instanceof CypherTime time)
+      return time.getValue();
+    return value;
   }
 }

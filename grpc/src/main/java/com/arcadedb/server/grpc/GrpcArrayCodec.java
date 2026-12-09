@@ -41,14 +41,17 @@ public final class GrpcArrayCodec {
 
   /** The tag of a primitive numeric array, null for any other value. */
   public static String logicalTypeOf(final Object value) {
-    return switch (value) {
-      case short[] ignored -> SHORT_ARRAY;
-      case int[] ignored -> INT_ARRAY;
-      case long[] ignored -> LONG_ARRAY;
-      case float[] ignored -> FLOAT_ARRAY;
-      case double[] ignored -> DOUBLE_ARRAY;
-      case null, default -> null;
-    };
+    if (value instanceof short[])
+      return SHORT_ARRAY;
+    if (value instanceof int[])
+      return INT_ARRAY;
+    if (value instanceof long[])
+      return LONG_ARRAY;
+    if (value instanceof float[])
+      return FLOAT_ARRAY;
+    if (value instanceof double[])
+      return DOUBLE_ARRAY;
+    return null;
   }
 
   /**

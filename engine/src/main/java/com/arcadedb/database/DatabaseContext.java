@@ -299,7 +299,7 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
    * @return true when the contexts were released
    */
   public boolean releaseCurrentThreadContextsIfIdle() {
-    final ThreadContexts registered = CONTEXTS.get(Thread.currentThread().threadId());
+    final ThreadContexts registered = CONTEXTS.get(Thread.currentThread().getId());
     if (registered == null)
       return false;
     for (final DatabaseContextTL context : registered.contexts.values())

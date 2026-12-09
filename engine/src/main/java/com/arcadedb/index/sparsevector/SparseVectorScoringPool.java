@@ -535,7 +535,7 @@ public final class SparseVectorScoringPool extends DedicatedThreadPool {
       throw abort;
     }
     if (!errors.isEmpty()) {
-      final Throwable first = errors.getFirst();
+      final Throwable first = errors.get(0);
       final RuntimeException toThrow = first instanceof RuntimeException re ? re
           : new IndexException("Sparse-vector fan-out failed", first);
       for (int i = 1; i < errors.size(); i++)

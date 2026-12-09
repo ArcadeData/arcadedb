@@ -18,6 +18,7 @@
  */
 package com.arcadedb.bench.workload;
 
+import com.arcadedb.network.HttpClientLifecycle;
 import com.arcadedb.bench.data.DatasetGenerator;
 import com.arcadedb.bench.model.Metric;
 import com.arcadedb.bench.runner.CaseFailedWithMetrics;
@@ -466,7 +467,8 @@ public class CorrectnessWorkload implements Workload {
     final String body = new JSONObject().put("language", "sql")
         .put("command", "EXPLAIN SELECT count(*) AS n FROM " + ITEM_TYPE + " WHERE " + condition).toString();
     final String auth = Base64.getEncoder().encodeToString(("root:" + ServerUnderTest.PASSWORD).getBytes(StandardCharsets.UTF_8));
-    try (final HttpClient client = HttpClient.newHttpClient()) {
+    final HttpClient client = HttpClient.newHttpClient();
+    try {
       final HttpResponse<String> response = client.send(HttpRequest.newBuilder(URI.create(server.httpUrl() + "/api/v1/query/" + database))
           .header("Authorization", "Basic " + auth).header("Content-Type", "application/json")
           .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
@@ -481,6 +483,8 @@ public class CorrectnessWorkload implements Workload {
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("interrupted while asking for the plan of: " + condition, e);
+    } finally {
+      HttpClientLifecycle.close(client);
     }
   }
 

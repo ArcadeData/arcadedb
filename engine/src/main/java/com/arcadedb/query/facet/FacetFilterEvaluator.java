@@ -105,7 +105,7 @@ public abstract sealed class FacetFilterEvaluator implements AutoCloseable permi
       return new Record(filter);
     final Type type = declared.getType();
 
-    if (atoms.size() == 1 && isLookup(atoms.getFirst()) && Index.isKeyType(type) && Index.keyIndex(targetType, property) != null)
+    if (atoms.size() == 1 && isLookup(atoms.get(0)) && Index.isKeyType(type) && Index.keyIndex(targetType, property) != null)
       return new Index(filter, targetType.getName(), property, type);
     if (Projection.isProjectable(type) && targetType.getPolymorphicColumnarIndex(property) != null)
       return new Projection(filter, property, type);
@@ -149,20 +149,23 @@ public abstract sealed class FacetFilterEvaluator implements AutoCloseable permi
     final List<AndBlock> ors = filter.flatten();
     if (ors.size() != 1)
       return null;
-    final List<BooleanExpression> atoms = ors.getFirst().getSubBlocks();
+    final List<BooleanExpression> atoms = ors.get(0).getSubBlocks();
     if (atoms.isEmpty())
       return null;
     for (final BooleanExpression atom : atoms) {
-      final boolean comparison = switch (atom) {
-        case BinaryCondition binary -> binary.left.isBaseIdentifier() && binary.right.isLiteral(true) && (
+      final boolean comparison;
+      if (atom instanceof BinaryCondition binary)
+        comparison = binary.left.isBaseIdentifier() && binary.right.isLiteral(true) && (
             binary.operator instanceof EqualsCompareOperator || binary.operator instanceof LtOperator
                 || binary.operator instanceof LeOperator || binary.operator instanceof GtOperator || binary.operator instanceof GeOperator);
-        case InCondition in -> in.left.isBaseIdentifier() && !in.not && in.rightStatement == null && in.right == null && (
+      else if (atom instanceof InCondition in)
+        comparison = in.left.isBaseIdentifier() && !in.not && in.rightStatement == null && in.right == null && (
             in.rightParam != null || (in.rightMathExpression != null && in.rightMathExpression.isLiteral(true)));
-        case BetweenCondition between -> between.getFirst().isBaseIdentifier() && between.getSecond().isLiteral(true)
+      else if (atom instanceof BetweenCondition between)
+        comparison = between.getFirst().isBaseIdentifier() && between.getSecond().isLiteral(true)
             && between.getThird().isLiteral(true);
-        default -> false;
-      };
+      else
+        comparison = false;
       if (!comparison)
         return null;
     }
@@ -173,11 +176,13 @@ public abstract sealed class FacetFilterEvaluator implements AutoCloseable permi
   private static String property(final List<BooleanExpression> atoms) {
     String property = null;
     for (final BooleanExpression atom : atoms) {
-      final Expression left = switch (atom) {
-        case BinaryCondition binary -> binary.left;
-        case InCondition in -> in.left;
-        default -> ((BetweenCondition) atom).getFirst();
-      };
+      final Expression left;
+      if (atom instanceof BinaryCondition binary)
+        left = binary.left;
+      else if (atom instanceof InCondition in)
+        left = in.left;
+      else
+        left = ((BetweenCondition) atom).getFirst();
       final String name = left.getDefaultAlias().getStringValue();
       if (property == null)
         property = name;
@@ -333,7 +338,7 @@ public abstract sealed class FacetFilterEvaluator implements AutoCloseable permi
      * of the property's type is left out: no stored value can equal it, as the row's own comparison finds.
      */
     private List<Object> keys(final CommandContext ctx) {
-      final BooleanExpression atom = comparisons(filter).getFirst();
+      final BooleanExpression atom = comparisons(filter).get(0);
       final List<Object> keys = new ArrayList<>();
       if (atom instanceof BinaryCondition binary)
         keys.add(binary.right.execute((Result) null, ctx));

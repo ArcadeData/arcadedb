@@ -448,7 +448,7 @@ public enum PostgresType {
         throw new IllegalArgumentException("Invalid input syntax for type json: '" + abbreviate(text) + "'");
       final JsonArray holder = new JsonArray(1);
       holder.add(element);
-      return new JSONArray(holder).toList().getFirst();
+      return new JSONArray(holder).toList().get(0);
     } catch (final IllegalArgumentException e) {
       throw e;
     } catch (final IOException | RuntimeException e) {
@@ -961,40 +961,21 @@ public enum PostgresType {
       // Shorts and boxed bytes widen to int4[]: getArrayTypeForElementType answers ARRAY_INT for a Short or a
       // Byte element, and there is no int2[] entry to pair with a narrower answer. Only the primitive byte[]
       // means BINARY (handled above); a Byte[] is an array of small integers.
-      if (val instanceof short[])
+      if (val instanceof short[] || val instanceof Short[] || val instanceof Byte[] || val instanceof int[] || val instanceof Integer[])
         return PostgresType.ARRAY_INT;
-      else if (val instanceof Short[])
-        return PostgresType.ARRAY_INT;
-      else if (val instanceof Byte[])
-        return PostgresType.ARRAY_INT;
-      else if (val instanceof int[])
-        return PostgresType.ARRAY_INT;
-      else if (val instanceof Integer[])
-        return PostgresType.ARRAY_INT;
-      else if (val instanceof long[])
+      if (val instanceof long[] || val instanceof Long[])
         return PostgresType.ARRAY_LONG;
-      else if (val instanceof Long[])
-        return PostgresType.ARRAY_LONG;
-      else if (val instanceof double[])
+      if (val instanceof double[] || val instanceof Double[])
         return PostgresType.ARRAY_DOUBLE;
-      else if (val instanceof Double[])
-        return PostgresType.ARRAY_DOUBLE;
-      else if (val instanceof float[])
+      if (val instanceof float[] || val instanceof Float[])
         return PostgresType.ARRAY_REAL;
-      else if (val instanceof Float[])
-        return PostgresType.ARRAY_REAL;
-      else if (val instanceof boolean[])
+      if (val instanceof boolean[] || val instanceof Boolean[])
         return PostgresType.ARRAY_BOOLEAN;
-      else if (val instanceof Boolean[])
-        return PostgresType.ARRAY_BOOLEAN;
-      else if (val instanceof char[])
+      if (val instanceof char[] || val instanceof Character[])
         return PostgresType.ARRAY_CHAR;
-      else if (val instanceof Character[])
-        return PostgresType.ARRAY_CHAR;
-      else if (val instanceof String[])
+      if (val instanceof String[])
         return PostgresType.ARRAY_TEXT;
-      else
-        throw new IllegalStateException("Unexpected value: " + val);
+      throw new IllegalStateException("Unexpected value: " + val);
     } else if (val instanceof Date) {
       return PostgresType.DATE;
     } else if (val instanceof LocalDate) {
@@ -1459,15 +1440,18 @@ public enum PostgresType {
   }
 
   private static OffsetDateTime toOffsetDateTimeValue(final Object value) {
-    return switch (value) {
-      case OffsetDateTime offset -> offset;
-      case ZonedDateTime zoned -> zoned.toOffsetDateTime();
-      case Instant instant -> instant.atOffset(ZoneOffset.UTC);
-      case Date date -> date.toInstant().atOffset(ZoneOffset.UTC);
-      // a timestamp without a zone is the UTC wall time this protocol reports for the session
-      case LocalDateTime local -> local.atOffset(ZoneOffset.UTC);
-      default -> parseTimestampTzText(value.toString()).toOffsetDateTime();
-    };
+    if (value instanceof OffsetDateTime offset)
+      return offset;
+    if (value instanceof ZonedDateTime zoned)
+      return zoned.toOffsetDateTime();
+    if (value instanceof Instant instant)
+      return instant.atOffset(ZoneOffset.UTC);
+    if (value instanceof Date date)
+      return date.toInstant().atOffset(ZoneOffset.UTC);
+    // a timestamp without a zone is the UTC wall time this protocol reports for the session
+    if (value instanceof LocalDateTime local)
+      return local.atOffset(ZoneOffset.UTC);
+    return parseTimestampTzText(value.toString()).toOffsetDateTime();
   }
 
   /** The element type of an array type: its {@code typelem}, the one place the pairing is declared. */
@@ -1482,23 +1466,33 @@ public enum PostgresType {
   private String arrayElementToText(final Object rawElement) {
     // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
     final Object element = CypherTemporalValue.toJavaTime(rawElement);
-    return switch (element) {
-      case String str -> str;
-      case Float f -> String.valueOf(f.floatValue());
-      case Double d -> String.valueOf(d.doubleValue());
-      case Date date -> LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
-      case LocalDateTime ldt -> ldt.format(POSTGRES_DATETIME_FORMATTER);
-      case Binary binary -> binary.getString();
-      case Collection<?> nested -> serializeNestedAsJsonArray(nested).toString();
-      case Result result -> toJsonDocument(result).toString();
-      case JSONObject json -> json.toString();
-      case Map<?, ?> map -> toJsonDocument(map).toString();
-      // a Cypher path as the same JSON object the text array carries, not its toString() (issue #9913)
-      case TraversalPath path -> toJsonDocument(path).toString();
-      case Record record -> toJsonDocument(record).toString();
-      default -> element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)).toString()
-          : element.toString();
-    };
+    if (element instanceof String str)
+      return str;
+    if (element instanceof Float f)
+      return String.valueOf(f.floatValue());
+    if (element instanceof Double d)
+      return String.valueOf(d.doubleValue());
+    if (element instanceof Date date)
+      return LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
+    if (element instanceof LocalDateTime ldt)
+      return ldt.format(POSTGRES_DATETIME_FORMATTER);
+    if (element instanceof Binary binary)
+      return binary.getString();
+    if (element instanceof Collection<?> nested)
+      return serializeNestedAsJsonArray(nested).toString();
+    if (element instanceof Result result)
+      return toJsonDocument(result).toString();
+    if (element instanceof JSONObject json)
+      return json.toString();
+    if (element instanceof Map<?, ?> map)
+      return toJsonDocument(map).toString();
+    // a Cypher path as the same JSON object the text array carries, not its toString() (issue #9913)
+    if (element instanceof TraversalPath path)
+      return toJsonDocument(path).toString();
+    if (element instanceof Record record)
+      return toJsonDocument(record).toString();
+    return element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)).toString()
+        : element.toString();
   }
 
   private void writeString(final Binary typeBuffer, final String value) {
@@ -1553,8 +1547,8 @@ public enum PostgresType {
       } else if (pgType == ARRAY_DATE && element instanceof Date date) {
         // a date[] element is the date alone, as the scalar DATE is written: the time of day is not part of the value
         appendQuoted(sb, date.toInstant().atZone(ZoneOffset.UTC).format(DateTimeFormatter.ISO_LOCAL_DATE));
-      } else if (elementType != null && temporalText(elementType, element) instanceof String temporal) {
-        appendQuoted(sb, temporal);
+      } else if (elementType != null && temporalText(elementType, element) != null) {
+        appendQuoted(sb, temporalText(elementType, element));
       } else if (element instanceof Character) {
         // A Postgres array literal quotes an element with the DOUBLE quote and nothing else: a single quote is
         // an ordinary data character there, so wrapping the character in single quotes (issue #7801) shipped
@@ -1620,20 +1614,29 @@ public enum PostgresType {
   private Object toJsonElement(final Object rawElement) {
     // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
     final Object element = CypherTemporalValue.toJavaTime(rawElement);
-    return switch (element) {
-      case null -> null;
-      case JSONObject json -> json;
-      case JSONArray json -> json;
-      case Result result -> toJsonDocument(result);
-      case Record record -> toJsonDocument(record);
-      case Map<?, ?> map -> toJsonDocument(map);
-      case TraversalPath path -> toJsonDocument(path);
-      case Collection<?> nested -> serializeNestedAsJsonArray(nested);
-      case Binary binary -> binary.getString();
-      case Date date -> LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
-      case LocalDateTime ldt -> ldt.format(POSTGRES_DATETIME_FORMATTER);
-      default -> element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)) : element;
-    };
+    if (element == null)
+      return null;
+    if (element instanceof JSONObject json)
+      return json;
+    if (element instanceof JSONArray json)
+      return json;
+    if (element instanceof Result result)
+      return toJsonDocument(result);
+    if (element instanceof Record record)
+      return toJsonDocument(record);
+    if (element instanceof Map<?, ?> map)
+      return toJsonDocument(map);
+    if (element instanceof TraversalPath path)
+      return toJsonDocument(path);
+    if (element instanceof Collection<?> nested)
+      return serializeNestedAsJsonArray(nested);
+    if (element instanceof Binary binary)
+      return binary.getString();
+    if (element instanceof Date date)
+      return LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
+    if (element instanceof LocalDateTime ldt)
+      return ldt.format(POSTGRES_DATETIME_FORMATTER);
+    return element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)) : element;
   }
 
   /** A record, a row, a map or a path: the values a json column carries as one JSON document. */
@@ -1654,11 +1657,13 @@ public enum PostgresType {
     // Its own toJSON(true) stays the rendering, as before.
     if (value instanceof Record record && !(record instanceof Document))
       return record.toJSON(true);
-    final Database database = switch (value) {
-      case Document document -> document.getDatabase();
-      case Result result -> result.isElement() ? result.toElement().getDatabase() : result.getDatabase();
-      default -> null;
-    };
+    final Database database;
+    if (value instanceof Document document)
+      database = document.getDatabase();
+    else if (value instanceof Result result)
+      database = result.isElement() ? result.toElement().getDatabase() : result.getDatabase();
+    else
+      database = null;
     return JSON_DOCUMENT_SERIALIZER.serializeValue(database, value);
   }
 

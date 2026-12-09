@@ -25,7 +25,7 @@
     <parent>
         <groupId>com.arcadedb</groupId>
         <artifactId>arcadedb-parent</artifactId>
-        <version>26.11.1-SNAPSHOT</version>
+        <version>26.12.1-SNAPSHOT</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
@@ -91,7 +91,7 @@
         <jvector.version>4.0.2</jvector.version>
         <spatial4j.version>0.8</spatial4j.version>
         <jts-core.version>1.20.0</jts-core.version>
-        <buildnumber-maven-plugin.version>3.3.0</buildnumber-maven-plugin.version>
+        <buildnumber-maven-plugin.version>3.4.0</buildnumber-maven-plugin.version>
         <!-- Drives both the antlr4-maven-plugin that generates the engine's own grammar
              and the matching antlr4-runtime, so the generator and runtime versions must
              stay equal. Free to track the latest ANTLR and should keep doing so.
@@ -100,7 +100,7 @@
              converge. -->
         <antlr4.version>4.13.2</antlr4.version>
         <antlr4.visitor>true</antlr4.visitor>
-        <cucumber.version>7.34.3</cucumber.version>
+        <cucumber.version>8.1.0</cucumber.version>
         <jmh.version>1.37</jmh.version>
     </properties>
 

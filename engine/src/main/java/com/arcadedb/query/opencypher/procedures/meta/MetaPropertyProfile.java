@@ -49,6 +49,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -144,38 +145,66 @@ final class MetaPropertyProfile {
   }
 
   private static String scalarTypeName(final Object value) {
-    return switch (value) {
-      case Long l -> "Long";
-      case Integer i -> "Long";
-      case Short s -> "Long";
-      case Byte b -> "Long";
-      case Double d -> "Double";
-      case Float f -> "Double";
-      case BigDecimal d -> "BigDecimal";
-      case String s -> "String";
-      case Character c -> "String";
-      case Boolean b -> "Boolean";
-      case LocalDate d -> "Date";
-      case CypherDate d -> "Date";
-      case ZonedDateTime d -> "DateTime";
-      case OffsetDateTime d -> "DateTime";
-      case CypherDateTime d -> "DateTime";
-      case Date d -> "DateTime";
-      case Calendar c -> "DateTime";
-      case Instant i -> "DateTime";
-      case LocalDateTime d -> "LocalDateTime";
-      case CypherLocalDateTime d -> "LocalDateTime";
-      case OffsetTime t -> "Time";
-      case CypherTime t -> "Time";
-      case LocalTime t -> "LocalTime";
-      case CypherLocalTime t -> "LocalTime";
-      case CypherDuration d -> "Duration";
-      case Duration d -> "Duration";
-      case Map<?, ?> map -> map.containsKey("crs") ? "Point" : "Map";
-      case Document d -> "Map";
-      case Identifiable i -> "Link";
-      default -> value.getClass().getSimpleName();
-    };
+    Objects.requireNonNull(value);
+    if (value instanceof Long)
+      return "Long";
+    if (value instanceof Integer)
+      return "Long";
+    if (value instanceof Short)
+      return "Long";
+    if (value instanceof Byte)
+      return "Long";
+    if (value instanceof Double)
+      return "Double";
+    if (value instanceof Float)
+      return "Double";
+    if (value instanceof BigDecimal)
+      return "BigDecimal";
+    if (value instanceof String)
+      return "String";
+    if (value instanceof Character)
+      return "String";
+    if (value instanceof Boolean)
+      return "Boolean";
+    if (value instanceof LocalDate)
+      return "Date";
+    if (value instanceof CypherDate)
+      return "Date";
+    if (value instanceof ZonedDateTime)
+      return "DateTime";
+    if (value instanceof OffsetDateTime)
+      return "DateTime";
+    if (value instanceof CypherDateTime)
+      return "DateTime";
+    if (value instanceof Date)
+      return "DateTime";
+    if (value instanceof Calendar)
+      return "DateTime";
+    if (value instanceof Instant)
+      return "DateTime";
+    if (value instanceof LocalDateTime)
+      return "LocalDateTime";
+    if (value instanceof CypherLocalDateTime)
+      return "LocalDateTime";
+    if (value instanceof OffsetTime)
+      return "Time";
+    if (value instanceof CypherTime)
+      return "Time";
+    if (value instanceof LocalTime)
+      return "LocalTime";
+    if (value instanceof CypherLocalTime)
+      return "LocalTime";
+    if (value instanceof CypherDuration)
+      return "Duration";
+    if (value instanceof Duration)
+      return "Duration";
+    if (value instanceof Map<?, ?> map)
+      return map.containsKey("crs") ? "Point" : "Map";
+    if (value instanceof Document)
+      return "Map";
+    if (value instanceof Identifiable)
+      return "Link";
+    return value.getClass().getSimpleName();
   }
 
   /**

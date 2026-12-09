@@ -149,7 +149,7 @@ class CountChainDuringConcurrentDetachDeleteTest extends TestHelper {
 
     if (!failures.isEmpty()) {
       final Map<String, Long> perQuery = failures.stream().collect(Collectors.groupingBy(Throwable::getMessage, Collectors.counting()));
-      throw new AssertionError(failures.size() + " failure(s) by query: " + perQuery + ", first: " + failures.getFirst(), failures.getFirst());
+      throw new AssertionError(failures.size() + " failure(s) by query: " + perQuery + ", first: " + failures.get(0), failures.get(0));
     }
     assertThat(counts.get()).as("the readers must have run").isGreaterThan(0);
   }

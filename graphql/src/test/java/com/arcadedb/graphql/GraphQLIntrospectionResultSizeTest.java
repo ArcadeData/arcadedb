@@ -190,7 +190,7 @@ class GraphQLIntrospectionResultSizeTest extends AbstractGraphQLTest {
           if ("Generated3".equals(type.getProperty("name"))) {
             final List<Result> fields = type.getProperty("f0");
             assertThat(fields).hasSize(10);
-            assertThat(fields.getFirst().<Result>getProperty("y0").<String>getProperty("kind")).isEqualTo("SCALAR");
+            assertThat(fields.get(0).<Result>getProperty("y0").<String>getProperty("kind")).isEqualTo("SCALAR");
           }
       }
       return null;

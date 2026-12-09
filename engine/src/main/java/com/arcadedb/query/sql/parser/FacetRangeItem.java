@@ -52,15 +52,20 @@ public class FacetRangeItem extends SimpleNode {
    * type needs, a quoted string, or the parameter.
    */
   static void appendBound(final Map<String, Object> params, final StringBuilder builder, final Object bound) {
-    switch (bound) {
-    case null -> builder.append('*');
-    case InputParameter parameter -> parameter.toString(params, builder);
-    case String string -> appendQuotedStringLiteral(builder, string);
-    case Long l -> builder.append(l).append('L');
-    case Float f -> builder.append(f).append('f');
-    case BigDecimal d -> builder.append(d.toPlainString());
-    default -> builder.append(bound);
-    }
+    if (bound == null)
+      builder.append('*');
+    else if (bound instanceof InputParameter parameter)
+      parameter.toString(params, builder);
+    else if (bound instanceof String string)
+      appendQuotedStringLiteral(builder, string);
+    else if (bound instanceof Long l)
+      builder.append(l).append('L');
+    else if (bound instanceof Float f)
+      builder.append(f).append('f');
+    else if (bound instanceof BigDecimal d)
+      builder.append(d.toPlainString());
+    else
+      builder.append(bound);
   }
 
   static Object copyBound(final Object bound) {

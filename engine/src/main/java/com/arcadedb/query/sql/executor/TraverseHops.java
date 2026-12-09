@@ -78,7 +78,6 @@ final class TraverseHops extends AbstractList<Object> implements RandomAccess {
   }
 
   /** The same hops in the other order, which is what {@link java.util.List#reversed()} asks: the stack of a path, the path of a stack. */
-  @Override
   public TraverseHops reversed() {
     return head == null ? (rootFirst ? EMPTY_STACK : EMPTY_PATH) : new TraverseHops(head, !rootFirst);
   }

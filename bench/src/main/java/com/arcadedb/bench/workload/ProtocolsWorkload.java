@@ -536,7 +536,7 @@ public class ProtocolsWorkload implements Workload {
 
   private static List<Map<String, Object>> corrupted(final List<Map<String, Object>> rows) {
     final List<Map<String, Object>> copy = new ArrayList<>(rows);
-    final Map<String, Object> first = new LinkedHashMap<>(copy.getFirst());
+    final Map<String, Object> first = new LinkedHashMap<>(copy.get(0));
     final String column = first.keySet().iterator().next();
     first.put(column, -1L);
     copy.set(0, first);

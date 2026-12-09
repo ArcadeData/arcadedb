@@ -94,7 +94,7 @@ public final class ColumnarIndexFactoryHandler implements IndexFactoryHandler {
     }
 
     // The key type of a property indexed BY ITEM is the item type, and BY ITEM is accepted on a LIST only
-    final boolean byItem = metadata.propertyNames.getFirst().endsWith(ColumnarIndex.BY_ITEM_SUFFIX);
+    final boolean byItem = metadata.propertyNames.get(0).endsWith(ColumnarIndex.BY_ITEM_SUFFIX);
     ColumnKind.of(byItem ? Type.LIST : keyTypes[0], byItem);
 
     final ColumnarIndex index = new ColumnarIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
@@ -116,7 +116,7 @@ public final class ColumnarIndexFactoryHandler implements IndexFactoryHandler {
     if (propertyNames.size() != 1)
       throw new IllegalArgumentException(
           "A COLUMNAR index is defined on exactly one property (one index per property), got " + propertyNames);
-    final String indexProperty = propertyNames.getFirst();
+    final String indexProperty = propertyNames.get(0);
     if (!indexProperty.equals(Index.basePropertyName(indexProperty)) && !indexProperty.endsWith(ColumnarIndex.BY_ITEM_SUFFIX))
       throw new IllegalArgumentException("A COLUMNAR index does not support BY KEY or BY VALUE, got '" + indexProperty + "'");
   }

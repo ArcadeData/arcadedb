@@ -457,14 +457,13 @@ public final class CypherVariableUsage {
     public void visit(final Expression expression) {
       if (found)
         return;
-      switch (expression) {
-      case VariableExpression variableExpression -> found = contains(variableExpression.getVariableName());
-      case PropertyAccessExpression property -> found = contains(property.getVariableName());
-      case MapProjectionExpression projection -> found = contains(projection.getVariableName());
-      default -> {
-        // Not a name-carrying node; the walk still descends into its children.
-      }
-      }
+      if (expression instanceof VariableExpression variableExpression)
+        found = contains(variableExpression.getVariableName());
+      else if (expression instanceof PropertyAccessExpression property)
+        found = contains(property.getVariableName());
+      else if (expression instanceof MapProjectionExpression projection)
+        found = contains(projection.getVariableName());
+      // Otherwise not a name-carrying node; the walk still descends into its children.
     }
 
     @Override

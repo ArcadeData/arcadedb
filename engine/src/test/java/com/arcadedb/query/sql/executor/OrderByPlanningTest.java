@@ -166,7 +166,7 @@ class OrderByPlanningTest extends TestHelper {
         expected.add(rs.next().<Number>getProperty("b").longValue());
     }
     assertThat(expected).hasSize(5);
-    assertThat(expected.getFirst()).isEqualTo(1000L);
+    assertThat(expected.get(0)).isEqualTo(1000L);
     assertIndexOrdered("SELECT b FROM V ORDER BY a ASC LIMIT 5", "b", expected);
   }
 
@@ -629,7 +629,7 @@ class OrderByPlanningTest extends TestHelper {
       walked.addAll(page);
       if (page.size() < KEYSET_PAGE)
         return walked;
-      bound = page.getLast();
+      bound = page.get(page.size() - 1);
     }
   }
 

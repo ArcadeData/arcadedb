@@ -108,8 +108,12 @@ public class ContainsCondition extends BooleanExpression {
             return false;
         }
       }
+      // A nested list or map is an element of its own kind, as containsValue() reads it for a list operand: `[[3]] CONTAINS 3`
+      // asked whether the element [3] "=" 3, which the scalar-into-list conversion of "=" answers true, while the BY ITEM index
+      // holds no entry 3 for that row (issue #11730). The operand is no collection here, so a nested list is never the element
+      final boolean rightIsMap = right instanceof Map;
       for (final Object o : (Collection<?>) left) {
-        if (equalsInContainsSpace(o, right))
+        if (!(o instanceof List) && (o instanceof Map) == rightIsMap && equalsInContainsSpace(o, right))
           return true;
       }
       return false;
@@ -283,6 +287,7 @@ public class ContainsCondition extends BooleanExpression {
     result.left = left == null ? null : left.copy();
     result.right = right == null ? null : right.copy();
     result.condition = condition == null ? null : condition.copy();
+    result.lookUpWholeOperand = lookUpWholeOperand;
     return result;
   }
 

@@ -166,7 +166,7 @@ public class GrpcCallLogRecordIT extends BaseGrpcServerTest {
   private Entry single(final String text) {
     final List<Entry> found = entries.stream().filter(e -> e.message().contains(text)).toList();
     assertThat(found).as("records containing '%s'", text).hasSize(1);
-    return found.getFirst();
+    return found.get(0);
   }
 
   private static void assertOneShortLine(final Entry entry) {

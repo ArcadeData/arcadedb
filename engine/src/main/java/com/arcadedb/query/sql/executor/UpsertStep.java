@@ -115,7 +115,7 @@ public class UpsertStep extends AbstractExecutionStep {
       return true;
 
     final Set<String> keyProperties = new HashSet<>();
-    for (final BooleanExpression condition : flattened.getFirst().getSubBlocks()) {
+    for (final BooleanExpression condition : flattened.get(0).getSubBlocks()) {
       final Optional<UpdateItem> item = condition.transformToUpdateItem();
       if (item.isPresent() && item.get().getOperator() == UpdateItem.OPERATOR_EQ && item.get().getLeftModifier() == null
           && item.get().getLeft() != null)

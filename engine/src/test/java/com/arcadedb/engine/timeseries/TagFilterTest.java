@@ -18,9 +18,30 @@
  */
 package com.arcadedb.engine.timeseries;
 
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
+import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.TimeSeriesTypeBuilder;
+import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Unit tests for {@link TagFilter}, including the {@code matchesMapped} method that
@@ -1245,9 +1266,9 @@ class TagFilterTest {
         });
 
         assertThat(visited).hasSize(1);
-        assertThat(visited.getFirst()).as("just the timestamp: one series, identified by its metric name alone")
+        assertThat(visited.get(0)).as("just the timestamp: one series, identified by its metric name alone")
             .hasSize(1);
-        assertThat((long) visited.getFirst()[0]).isEqualTo(1000L);
+        assertThat((long) visited.get(0)[0]).isEqualTo(1000L);
         assertThat(metrics.getMaterializedRows())
             .as("a block that cannot disagree with itself needs no read").isZero();
       } finally {

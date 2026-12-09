@@ -163,8 +163,8 @@ class Issue12594MongoRegexEqualityTest extends BaseMongoServerTest {
       final List<Document> stored = collection.find().into(new ArrayList<>());
       assertThat(stored).as("%s", filter.toJson()).hasSize(1);
       final Object expected = filter.get("a") instanceof Document operators && operators.containsKey("$eq") ? operators.get("$eq") : filter.get("a");
-      assertThat(stored.getFirst().get("a")).as("%s", filter.toJson()).isEqualTo(expected);
-      assertThat(stored.getFirst().get("n")).isEqualTo(2);
+      assertThat(stored.get(0).get("a")).as("%s", filter.toJson()).isEqualTo(expected);
+      assertThat(stored.get(0).get("n")).isEqualTo(2);
     }
   }
 
@@ -200,7 +200,7 @@ class Issue12594MongoRegexEqualityTest extends BaseMongoServerTest {
       collection.updateOne(filter, new Document("$set", new Document("n", 1)), new UpdateOptions().upsert(true));
       final List<Document> stored = collection.find().into(new ArrayList<>());
       assertThat(stored).as("%s", filter.toJson()).hasSize(1);
-      assertThat(stored.getFirst().containsKey("a")).as("%s", filter.toJson()).isFalse();
+      assertThat(stored.get(0).containsKey("a")).as("%s", filter.toJson()).isFalse();
     }
   }
 

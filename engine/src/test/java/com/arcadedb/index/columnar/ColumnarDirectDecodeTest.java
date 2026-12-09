@@ -157,7 +157,7 @@ class ColumnarDirectDecodeTest extends TestHelper {
       assertThat(assertDecodesAgree("Enc", false)[3]).as("encrypted records declined").isEqualTo(30);
       FacetOracle.assertEquivalent(database, "Enc", "brand", null);
       // the record path read the plain values, and no ciphertext was ever taken for a value
-      final ColumnarProjection projection = manager().projection(database.getSchema().getType("Enc").getBuckets(false).getFirst().getFileId());
+      final ColumnarProjection projection = manager().projection(database.getSchema().getType("Enc").getBuckets(false).get(0).getFileId());
       final GlobalDictionary brands = projection.dictionary("brand");
       assertThat(brands.size()).isEqualTo(4);
       for (int i = 0; i < 4; i++)

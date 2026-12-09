@@ -57,11 +57,11 @@ class CypherSystemProceduresIssue13719Test extends TestHelper {
 
     final List<Result> components = rows("CALL dbms.components()");
     assertThat(components).hasSize(1);
-    assertThat(components.getFirst().<String>getProperty("name")).isEqualTo("Neo4j Kernel");
-    assertThat(components.getFirst().<List<String>>getProperty("versions")).containsExactly("5.26.0");
-    assertThat(components.getFirst().<String>getProperty("edition")).isEqualTo("community");
-    assertThat(rows("CALL db.ping()").getFirst().<Boolean>getProperty("success")).isTrue();
-    assertThat(rows("CALL dbms.info() YIELD id, name RETURN id, name").getFirst().<String>getProperty("id"))
+    assertThat(components.get(0).<String>getProperty("name")).isEqualTo("Neo4j Kernel");
+    assertThat(components.get(0).<List<String>>getProperty("versions")).containsExactly("5.26.0");
+    assertThat(components.get(0).<String>getProperty("edition")).isEqualTo("community");
+    assertThat(rows("CALL db.ping()").get(0).<Boolean>getProperty("success")).isTrue();
+    assertThat(rows("CALL dbms.info() YIELD id, name RETURN id, name").get(0).<String>getProperty("id"))
         .startsWith("arcadedb-");
     assertThat(rows("CALL dbms.clientConfig()")).isEmpty();
   }
@@ -71,7 +71,7 @@ class CypherSystemProceduresIssue13719Test extends TestHelper {
   void chainedAfterUnwindAndWith() {
     assertThat(rows("UNWIND [1] AS x CALL dbms.components() YIELD name RETURN name").stream()
         .map(r -> r.<String>getProperty("name"))).containsExactly("Neo4j Kernel");
-    assertThat(rows("WITH 1 AS x CALL dbms.components() YIELD edition RETURN x, edition").getFirst().<String>getProperty("edition"))
+    assertThat(rows("WITH 1 AS x CALL dbms.components() YIELD edition RETURN x, edition").get(0).<String>getProperty("edition"))
         .isEqualTo("community");
     assertThat(rows("UNWIND [1, 2, 3] AS x CALL db.ping() YIELD success RETURN x, success")).hasSize(3);
     assertThat(rows("WITH 1 AS x CALL dbms.info() YIELD name RETURN x, name")).hasSize(1);
@@ -80,9 +80,9 @@ class CypherSystemProceduresIssue13719Test extends TestHelper {
 
   @Test
   void inASubqueryAndAUnionBranch() {
-    assertThat(rows("CALL () { CALL dbms.components() YIELD edition RETURN edition } RETURN edition").getFirst()
+    assertThat(rows("CALL () { CALL dbms.components() YIELD edition RETURN edition } RETURN edition").get(0)
         .<String>getProperty("edition")).isEqualTo("community");
-    assertThat(rows("CALL { CALL db.ping() YIELD success RETURN success AS v } RETURN v").getFirst().<Boolean>getProperty("v"))
+    assertThat(rows("CALL { CALL db.ping() YIELD success RETURN success AS v } RETURN v").get(0).<Boolean>getProperty("v"))
         .isTrue();
     final List<Result> union = rows("RETURN 1 AS v UNION CALL dbms.components() YIELD name AS v RETURN v");
     assertThat(union).hasSize(2);
@@ -95,7 +95,7 @@ class CypherSystemProceduresIssue13719Test extends TestHelper {
     final List<Result> rows = rows(
         "CALL dbms.components() YIELD versions, edition UNWIND versions AS version RETURN version, edition");
     assertThat(rows).hasSize(1);
-    assertThat(rows.getFirst().<String>getProperty("version")).isEqualTo("5.26.0");
+    assertThat(rows.get(0).<String>getProperty("version")).isEqualTo("5.26.0");
   }
 
   @Test
@@ -112,7 +112,7 @@ class CypherSystemProceduresIssue13719Test extends TestHelper {
   @Test
   void dbmsInfoAnswersTheNameTheServerBound() {
     final String configured = database.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_NAME);
-    final Result embedded = rows("CALL dbms.info()").getFirst();
+    final Result embedded = rows("CALL dbms.info()").get(0);
     assertThat(embedded.<String>getProperty("name")).isEqualTo(configured);
     assertThat(embedded.<String>getProperty("id")).isEqualTo("arcadedb-" + configured);
 
@@ -120,7 +120,7 @@ class CypherSystemProceduresIssue13719Test extends TestHelper {
     internal.setWrapper(DbmsInfo.SERVER_NAME_WRAPPER, "issue13719-node");
     try {
       for (final String statement : List.of("CALL dbms.info()", "UNWIND [1] AS x CALL dbms.info() YIELD id, name RETURN id, name")) {
-        final Result bound = rows(statement).getFirst();
+        final Result bound = rows(statement).get(0);
         assertThat(bound.<String>getProperty("name")).as(statement).isEqualTo("issue13719-node");
         assertThat(bound.<String>getProperty("id")).as(statement).isEqualTo("arcadedb-issue13719-node");
       }

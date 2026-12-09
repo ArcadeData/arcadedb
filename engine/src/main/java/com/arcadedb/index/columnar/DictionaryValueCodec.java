@@ -56,21 +56,22 @@ public final class DictionaryValueCodec {
   static int encode(final Object value, final Binary out) {
     final int start = out.position();
     out.putByte(typeOf(value));
-    switch (value) {
-    case String string -> out.putString(string);
-    case Long number -> out.putNumber(number);
-    case BigDecimal decimal -> {
+    if (value instanceof String string)
+      out.putString(string);
+    else if (value instanceof Long number)
+      out.putNumber(number);
+    else if (value instanceof BigDecimal decimal) {
       out.putNumber(decimal.scale());
       out.putBytes(decimal.unscaledValue().toByteArray());
-    }
-    case Double number -> out.putLong(Double.doubleToRawLongBits(number));
-    case Boolean bool -> out.putByte((byte) (bool ? 1 : 0));
-    case RID rid -> {
+    } else if (value instanceof Double number)
+      out.putLong(Double.doubleToRawLongBits(number));
+    else if (value instanceof Boolean bool)
+      out.putByte((byte) (bool ? 1 : 0));
+    else if (value instanceof RID rid) {
       out.putInt(rid.getBucketId());
       out.putNumber(rid.getPosition());
-    }
-    default -> throw new IllegalArgumentException("Unsupported dictionary value type");
-    }
+    } else
+      throw new IllegalArgumentException("Unsupported dictionary value type");
     return out.position() - start;
   }
 
@@ -176,14 +177,18 @@ public final class DictionaryValueCodec {
   }
 
   private static byte typeOf(final Object value) {
-    return switch (value) {
-      case String ignored -> STRING;
-      case Long ignored -> LONG;
-      case BigDecimal ignored -> DECIMAL;
-      case Double ignored -> DOUBLE;
-      case Boolean ignored -> BOOLEAN;
-      case RID ignored -> RID;
-      case null, default -> throw new IllegalArgumentException("Unsupported dictionary value type");
-    };
+    if (value instanceof String)
+      return STRING;
+    if (value instanceof Long)
+      return LONG;
+    if (value instanceof BigDecimal)
+      return DECIMAL;
+    if (value instanceof Double)
+      return DOUBLE;
+    if (value instanceof Boolean)
+      return BOOLEAN;
+    if (value instanceof RID)
+      return RID;
+    throw new IllegalArgumentException("Unsupported dictionary value type");
   }
 }

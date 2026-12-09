@@ -77,7 +77,7 @@ class ColumnarIndexDdlTest extends TestHelper {
     assertThat(column.property()).isEqualTo("brand");
     assertThat(column.kind()).isEqualTo(ColumnKind.ORDINAL);
     assertThat(column.byItem()).isFalse();
-    assertThat(column.indexFileId()).isEqualTo(((IndexInternal) index.getSubIndexes().getFirst()).getFileId());
+    assertThat(column.indexFileId()).isEqualTo(((IndexInternal) index.getSubIndexes().get(0)).getFileId());
   }
 
   @Test
@@ -268,7 +268,7 @@ class ColumnarIndexDdlTest extends TestHelper {
     assertThatThrownBy(() -> database.command("sql", "CREATE INDEX ON Asset (attributes BY KEY) COLUMNAR"))
         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("BY KEY");
     // the factory refuses it too, for a builder that comes without the type builder's checks
-    final String bucket = database.getSchema().getType("Asset").getBuckets(false).getFirst().getName();
+    final String bucket = database.getSchema().getType("Asset").getBuckets(false).get(0).getName();
     final IndexBuilder<?> builder = database.getSchema().buildBucketIndex("Asset", bucket, new String[] { "attributes" })
         .withType(Schema.INDEX_TYPE.COLUMNAR).withKeyTypes(new Type[] { Type.STRING })
         .withMetadata(new IndexMetadata("Asset", new String[] { "attributes by key" }, -1));
@@ -281,7 +281,7 @@ class ColumnarIndexDdlTest extends TestHelper {
     // refused by the manual builder already, and by the factory for any builder without a type
     assertThatThrownBy(() -> database.getSchema().buildManualIndex("manualColumnar", new Type[] { Type.STRING })
         .withType(Schema.INDEX_TYPE.COLUMNAR).create()).hasMessageContaining("manual");
-    final String bucket = database.getSchema().getType("Asset").getBuckets(false).getFirst().getName();
+    final String bucket = database.getSchema().getType("Asset").getBuckets(false).get(0).getName();
     final IndexBuilder<?> typeless = database.getSchema().buildBucketIndex("Asset", bucket, new String[] { "brand" })
         .withType(Schema.INDEX_TYPE.COLUMNAR).withKeyTypes(new Type[] { Type.STRING })
         .withMetadata(new IndexMetadata(null, null, -1));
@@ -397,7 +397,7 @@ class ColumnarIndexDdlTest extends TestHelper {
   }
 
   private static ColumnarIndex columnar(final TypeIndex index) {
-    return (ColumnarIndex) index.getSubIndexes().getFirst();
+    return (ColumnarIndex) index.getSubIndexes().get(0);
   }
 
   private static List<Integer> subIndexFileIds(final TypeIndex index) {

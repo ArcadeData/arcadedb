@@ -127,7 +127,7 @@ class Issue12286ParentKeySubqueryIndexTest extends TestHelper {
   private static String nameOf(final Object nxt) {
     if (!(nxt instanceof List<?> list) || list.isEmpty())
       return "";
-    return ((Result) list.getFirst()).getProperty("name");
+    return ((Result) list.get(0)).getProperty("name");
   }
 
   private static List<String> expected(final int below, final boolean withNoId) {

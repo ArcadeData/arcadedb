@@ -160,7 +160,7 @@ class GrpcRequestUserBindingTest extends BaseGraphServerTest {
 
     final ArcadeDBServer server = getServer(0);
     final Thread caller = new Thread(request, "grpc-request-user-binding");
-    final long testThreadId = Thread.currentThread().threadId();
+    final long testThreadId = Thread.currentThread().getId();
     synchronized (server.getDatabasesLock()) {
       caller.start();
       await().atMost(30, TimeUnit.SECONDS).until(() -> !caller.isAlive() || isBlockedBy(caller, testThreadId));
@@ -172,7 +172,7 @@ class GrpcRequestUserBindingTest extends BaseGraphServerTest {
   }
 
   private static boolean isBlockedBy(final Thread thread, final long ownerId) {
-    final ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId());
+    final ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId());
     return info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == ownerId;
   }
 

@@ -128,7 +128,7 @@ class Issue13861ShowCommandTailYieldStarColumnOrderTest {
     final ShowCommandTail.Table ordered = apply("SHOW DATABASES YIELD * ORDER BY name DESC LIMIT 1", Map.of());
     assertThat(ordered.fields()).containsExactlyElementsOf(DATABASE_FIELDS);
     assertThat(ordered.rows()).hasSize(1);
-    assertThat(ordered.rows().getFirst().getFirst()).isEqualTo("beta");
+    assertThat(ordered.rows().get(0).get(0)).isEqualTo("beta");
 
     final ShowCommandTail.Table filtered = apply("SHOW DATABASES YIELD * WHERE access = 'read-only'", Map.of());
     assertThat(filtered.fields()).containsExactlyElementsOf(DATABASE_FIELDS);

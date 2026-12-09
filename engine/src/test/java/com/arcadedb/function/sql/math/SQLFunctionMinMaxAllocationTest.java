@@ -123,7 +123,7 @@ class SQLFunctionMinMaxAllocationTest {
     for (int i = 0; i < WARMUP_ROUNDS; i++)
       fold.aggregate(null, row, null);
 
-    final long threadId = Thread.currentThread().threadId();
+    final long threadId = Thread.currentThread().getId();
     final long before = threads.getThreadAllocatedBytes(threadId);
     for (int i = 0; i < MEASURED_ROUNDS; i++)
       fold.aggregate(null, row, null);

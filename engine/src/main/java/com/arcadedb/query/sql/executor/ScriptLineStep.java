@@ -72,7 +72,7 @@ public class ScriptLineStep extends AbstractExecutionStep {
     } else if (plan instanceof IfExecutionPlan) {
       // both branches: the one that runs is known only when the condition is evaluated, and the statements hold the answer
       // whether or not the branch has been planned yet
-      final IfStep step = (IfStep) plan.getSteps().getFirst();
+      final IfStep step = (IfStep) plan.getSteps().get(0);
       return Statement.anyContainsReturn(step.positiveStatements) || Statement.anyContainsReturn(step.negativeStatements);
     } else if (plan instanceof ForEachExecutionPlan executionPlan)
       return executionPlan.containsReturn();

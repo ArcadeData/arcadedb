@@ -80,7 +80,7 @@ class TruncateBucketOwnershipTest {
     database.getSchema().createVertexType("Person", 1);
     database.getSchema().createEdgeType("Knows");
     database.getSchema().createEdgeType("Likes");
-    vertexBucket = database.getSchema().getType("Person").getBuckets(false).getFirst().getName();
+    vertexBucket = database.getSchema().getType("Person").getBuckets(false).get(0).getName();
 
     database.transaction(() -> {
       final MutableVertex a = database.newVertex("Person").set("name", "a").save();
@@ -171,7 +171,7 @@ class TruncateBucketOwnershipTest {
   void pairedBucketOfExternalValuesIsNotTruncated() {
     final DocumentType type = database.getSchema().createDocumentType("Doc", 1);
     type.createProperty("blob", Type.STRING).setExternal(true);
-    final String bucketName = type.getBuckets(false).getFirst().getName();
+    final String bucketName = type.getBuckets(false).get(0).getName();
     final String paired = InternalBucketNaming.externalPropertyBucketName(bucketName);
 
     final RID[] saved = new RID[1];

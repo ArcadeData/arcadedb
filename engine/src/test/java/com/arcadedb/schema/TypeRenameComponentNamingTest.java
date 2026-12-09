@@ -122,7 +122,7 @@ class TypeRenameComponentNamingTest extends TestHelper {
 
   /**
    * A bucket attached with {@link DocumentType#addBucket} carries a name of its own (see
-   * {@code Issue774AddBucketWithIndexTest}, which attaches "O202203" to type "Order"). That name is not derived
+   * {@code IndexSchemaDdlTest.AddBucketWithIndex}, which attaches "O202203" to type "Order"). That name is not derived
    * from the type name, so it must stay put when the type is renamed rather than be rebased onto the new name or
    * abort the rename half-way through.
    */
@@ -476,7 +476,7 @@ class TypeRenameComponentNamingTest extends TestHelper {
   @Test
   void theNamesAFileCarriedBeforeARenameSurviveAReopen() {
     createVertexTypeWithRecords("First", 10);
-    final int fileId = database.getSchema().getType("First").getBuckets(false).getFirst().getFileId();
+    final int fileId = database.getSchema().getType("First").getBuckets(false).get(0).getFileId();
     final String firstFileName = fileName(fileId);
 
     database.getSchema().getType("First").rename("Second");

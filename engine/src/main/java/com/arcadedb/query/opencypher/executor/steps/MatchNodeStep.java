@@ -1659,10 +1659,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
     final List<Object> elements = new ArrayList<>();
     try {
       if (list.size() == 1) {
-        final Object listValue = evaluator.evaluate(list.getFirst(), currentInputResult, context);
+        final Object listValue = evaluator.evaluate(list.get(0), currentInputResult, context);
         if (listValue instanceof Collection<?> collection) {
-          if (RowIndependentValues.isComputedList(list.getFirst()) && collection.size() > scanned.getAsLong()
-              && InExpression.isAnsweredInConstantTime(list.getFirst(), collection,
+          if (RowIndependentValues.isComputedList(list.get(0)) && collection.size() > scanned.getAsLong()
+              && InExpression.isAnsweredInConstantTime(list.get(0), collection,
               keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
             return null;
           elements.addAll(collection);

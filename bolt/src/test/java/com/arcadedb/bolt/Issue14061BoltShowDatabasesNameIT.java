@@ -104,12 +104,12 @@ public class Issue14061BoltShowDatabasesNameIT extends BaseBoltServerTest {
           "SHOW DATABASES " + name + " WHERE name <> 'nothing'", "SHOW DATABASES " + name + " YIELD name WHERE name = '" + name + "' RETURN name")) {
         final List<Record> rows = session.run(query).list();
         assertThat(rows).as(query).hasSize(1);
-        assertThat(rows.getFirst().get("name").asString()).as(query).isEqualTo(name);
+        assertThat(rows.get(0).get("name").asString()).as(query).isEqualTo(name);
       }
 
       final List<Record> byParameter = session.run("SHOW DATABASES $db YIELD name", Map.of("db", name)).list();
       assertThat(byParameter).hasSize(1);
-      assertThat(byParameter.getFirst().get("name").asString()).isEqualTo(name);
+      assertThat(byParameter.get(0).get("name").asString()).isEqualTo(name);
 
       // a parameter named like a clause, and a character outside the Basic Multilingual Plane in front of the tail
       assertThat(session.run("SHOW DATABASES $where YIELD name", Map.of("where", name)).list()).hasSize(1);
@@ -117,11 +117,11 @@ public class Issue14061BoltShowDatabasesNameIT extends BaseBoltServerTest {
       assertThat(session.run("SHOW DATABASES /*" + emoji + "*/ " + name + ";").list()).hasSize(1);
       final List<Record> afterEmoji = session.run("SHOW DATABASES /*" + emoji + "*/ " + name + " YIELD name WHERE name = '" + name + "'").list();
       assertThat(afterEmoji).hasSize(1);
-      assertThat(afterEmoji.getFirst().get("name").asString()).isEqualTo(name);
+      assertThat(afterEmoji.get(0).get("name").asString()).isEqualTo(name);
 
       final List<Record> system = session.run("SHOW DATABASES system").list();
       assertThat(system).hasSize(1);
-      assertThat(system.getFirst().get("name").asString()).isEqualTo("system");
+      assertThat(system.get(0).get("name").asString()).isEqualTo("system");
     }
   }
 

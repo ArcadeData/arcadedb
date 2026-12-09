@@ -95,13 +95,13 @@ class PostgresCatalogDependTest {
     // Regression: #10961
     @Test
     void aTableDependsOnItsSchema() {
-      final int schemaOid = number(resolve("select oid from pg_namespace where nspname = '" + database.getName() + "'").rows.getFirst(), "oid");
+      final int schemaOid = number(resolve("select oid from pg_namespace where nspname = '" + database.getName() + "'").rows.get(0), "oid");
       for (final String table : List.of("Account", "Plain")) {
         final List<Map<String, Object>> rows = resolve(
             "select classid, objsubid, refclassid, refobjid, refobjsubid, deptype from pg_depend where classid = " + PG_CLASS
                 + " and refclassid = " + PG_NAMESPACE + " and objid = " + oidOfClass(table)).rows;
         assertThat(rows).as(table).hasSize(1);
-        assertThat(rows.getFirst()).containsEntry("objsubid", 0).containsEntry("refobjid", schemaOid).containsEntry("refobjsubid", 0)
+        assertThat(rows.get(0)).containsEntry("objsubid", 0).containsEntry("refobjid", schemaOid).containsEntry("refobjsubid", 0)
             .containsEntry("deptype", "n");
       }
     }
@@ -110,11 +110,11 @@ class PostgresCatalogDependTest {
     @Test
     void theRowTypeOfATableDependsOnTheTable() {
       for (final String table : List.of("Account", "Plain")) {
-        final int rowType = number(resolve("select reltype from pg_class where relname = '" + table + "'").rows.getFirst(), "reltype");
+        final int rowType = number(resolve("select reltype from pg_class where relname = '" + table + "'").rows.get(0), "reltype");
         final List<Map<String, Object>> rows = resolve(
             "select classid, objsubid, refclassid, refobjid, refobjsubid, deptype from pg_depend where objid = " + rowType).rows;
         assertThat(rows).as(table).hasSize(1);
-        assertThat(rows.getFirst()).containsEntry("classid", PG_TYPE).containsEntry("objsubid", 0).containsEntry("refclassid", PG_CLASS)
+        assertThat(rows.get(0)).containsEntry("classid", PG_TYPE).containsEntry("objsubid", 0).containsEntry("refclassid", PG_CLASS)
             .containsEntry("refobjid", oidOfClass(table)).containsEntry("refobjsubid", 0).containsEntry("deptype", "i");
       }
     }
@@ -141,7 +141,7 @@ class PostgresCatalogDependTest {
     void theCatalogsOfTheNewDependenciesAreRegclassNames() {
       final Map<String, Object> row = resolve("""
           select 'pg_namespace'::regclass as n, 'pg_catalog.pg_type'::regclass as t, 2615::regclass as nn, 1247::regclass as tn
-          from pg_namespace limit 1""").rows.getFirst();
+          from pg_namespace limit 1""").rows.get(0);
       assertThat(row).containsEntry("n", PG_NAMESPACE).containsEntry("t", PG_TYPE).containsEntry("nn", "pg_namespace")
           .containsEntry("tn", "pg_type");
     }
@@ -149,7 +149,7 @@ class PostgresCatalogDependTest {
     private int oidOfClass(final String name) {
       final List<Map<String, Object>> rows = resolve("select oid from pg_class where relname = '" + name + "'").rows;
       assertThat(rows).as(name).hasSize(1);
-      return number(rows.getFirst(), "oid");
+      return number(rows.get(0), "oid");
     }
 
     private static int number(final Map<String, Object> row, final String column) {
@@ -649,7 +649,7 @@ class PostgresCatalogDependTest {
         for (final List<Map<String, Object>> rows : List.of(recognised, generic)) {
           assertThat(rows).as("the row of %s", expected[1]).hasSize(1);
           for (int i = 0; i < columns; i++)
-            assertThat(normalized(rows.getFirst().get(COLUMNS[i]))).as("%s.%s", expected[1], COLUMNS[i]).isEqualTo(normalized(expected[i]));
+            assertThat(normalized(rows.get(0).get(COLUMNS[i]))).as("%s.%s", expected[1], COLUMNS[i]).isEqualTo(normalized(expected[i]));
         }
       }
     }
@@ -723,7 +723,7 @@ class PostgresCatalogDependTest {
       jsonb.putInt(json.length + 1).put((byte) 1).put(json);
       final List<?> documents = (List<?>) PostgresType.deserialize(3807, 1, jsonb.array());
       assertThat(documents).hasSize(1);
-      assertThat(documents.getFirst().toString()).contains("\"a\"").contains("1");
+      assertThat(documents.get(0).toString()).contains("\"a\"").contains("1");
     }
 
     // Regression: #12449

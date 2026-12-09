@@ -73,7 +73,7 @@ class Issue14674SelectFromVariableProjectionTest extends TestHelper {
         "SELECT k, $b AS b FROM T LET $a = (SELECT k, i * 10 AS z FROM T ORDER BY k), $b = (SELECT z FROM $a) WHERE k = 1")) {
       final List<Result> b = rs.next().getProperty("b");
       assertThat(b).hasSize(2);
-      assertThat(b.getFirst().<Integer>getProperty("z")).isEqualTo(20);
+      assertThat(b.get(0).<Integer>getProperty("z")).isEqualTo(20);
     }
   }
 
@@ -144,7 +144,7 @@ class Issue14674SelectFromVariableProjectionTest extends TestHelper {
         "SELECT k, $b AS b FROM T LET $a = (SELECT k, i * 10 AS z FROM T ORDER BY k), $b = (SELECT z FROM $a[0]) WHERE k = 1")) {
       final List<Result> b = rs.next().getProperty("b");
       assertThat(b).hasSize(1);
-      assertThat(b.getFirst().<Integer>getProperty("z")).isEqualTo(20);
+      assertThat(b.get(0).<Integer>getProperty("z")).isEqualTo(20);
     }
   }
 
@@ -204,7 +204,7 @@ class Issue14674SelectFromVariableProjectionTest extends TestHelper {
       while (rs.hasNext()) {
         final List<Result> c = rs.next().getProperty("c");
         assertThat(c).hasSize(1);
-        values.add(c.getFirst().<Integer>getProperty("z"));
+        values.add(c.get(0).<Integer>getProperty("z"));
       }
     }
     return values;

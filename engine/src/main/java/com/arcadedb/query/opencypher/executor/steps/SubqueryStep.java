@@ -805,7 +805,7 @@ public class SubqueryStep extends AbstractExecutionStep {
   private String[] returnedColumns() {
     if (returnedColumns == null) {
       final CypherStatement body = subqueryClause.getInnerStatement();
-      final CypherStatement first = body instanceof UnionStatement union ? union.getQueries().getFirst() : body;
+      final CypherStatement first = body instanceof UnionStatement union ? union.getQueries().get(0) : body;
       final ReturnClause innerReturn = first != null ? first.getReturnClause() : null;
       if (innerReturn == null)
         returnedColumns = new String[0];

@@ -578,7 +578,7 @@ class FacetReadEventsTest extends TestHelper {
         database.newDocument("Doc").set("brand", "brand-" + (i % 7)).save();
     });
     FacetOracle.awaitCaughtUp(database);
-    final int hiddenBucket = database.getSchema().getType("Doc").getBuckets(false).getFirst().getFileId();
+    final int hiddenBucket = database.getSchema().getType("Doc").getBuckets(false).get(0).getFileId();
     final String readableBucket = database.getSchema().getType("Doc").getBuckets(false).get(1).getName();
     final AtomicLong reads = new AtomicLong();
     // every thread's reads: a scan of two buckets reads them in parallel (the projection is caught up, the apply reads nothing)

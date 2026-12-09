@@ -52,7 +52,7 @@ class BucketMapsStaleMarkTest extends TestHelper {
     final LocalDocumentType type = (LocalDocumentType) database.getSchema().createDocumentType("Doc", 1);
     final Property blob = type.createProperty("blob", Type.STRING);
     blob.setExternal(true);
-    final int primaryId = type.getBuckets(false).getFirst().getFileId();
+    final int primaryId = type.getBuckets(false).get(0).getFileId();
     final int externalId = type.getExternalBucketIdFor(primaryId);
 
     final AtomicBoolean stop = new AtomicBoolean();
@@ -102,7 +102,7 @@ class BucketMapsStaleMarkTest extends TestHelper {
   void theTypesSerialMovesAgainOnceTheRebuiltMapsArePublished() {
     final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
     final LocalDocumentType type = (LocalDocumentType) database.getSchema().createDocumentType("Doc", 1);
-    final int bucketId = type.getBuckets(false).getFirst().getFileId();
+    final int bucketId = type.getBuckets(false).get(0).getFileId();
 
     schema.bucketMembershipChanged();
     final long serial = schema.getTypesChangeSerial();

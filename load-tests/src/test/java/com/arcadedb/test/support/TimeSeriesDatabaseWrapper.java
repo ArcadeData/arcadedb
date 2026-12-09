@@ -340,7 +340,7 @@ public class TimeSeriesDatabaseWrapper implements AutoCloseable {
     if (answerBody == null || answerBody.isBlank())
       return 0;
     try {
-      return Math.clamp(new JSONObject(answerBody).getInt("written", 0), 0, points);
+      return Math.max(0, Math.min(new JSONObject(answerBody).getInt("written", 0), points));
     } catch (final RuntimeException e) {
       return 0;
     }

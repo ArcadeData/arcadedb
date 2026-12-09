@@ -75,7 +75,7 @@ class HierarchyBuilderTest extends TestHelper {
     data.insertAssets(database, 30);
 
     final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName(INDEX_NAME);
-    def = ((ColumnarIndex) index.getSubIndexes().getFirst()).getColumnarMetadata().getHierarchyDefinition();
+    def = ((ColumnarIndex) index.getSubIndexes().get(0)).getColumnarMetadata().getHierarchyDefinition();
   }
 
   @Test
@@ -168,7 +168,7 @@ class HierarchyBuilderTest extends TestHelper {
     // one WARNING for the build, naming the index and one key on the cycle
     final List<String> cycleWarnings = warnings.stream().filter(w -> w.contains(CYCLE_LOG)).toList();
     assertThat(cycleWarnings).hasSize(1);
-    assertThat(cycleWarnings.getFirst()).contains("'" + INDEX_NAME + "'").containsAnyOf("'a'", "'a/b'", "'a/b/c'");
+    assertThat(cycleWarnings.get(0)).contains("'" + INDEX_NAME + "'").containsAnyOf("'a'", "'a/b'", "'a/b/c'");
     assertThat(parentValues(v, "a")).containsExactly("a/b/c");
     // no root reaches the cycle, nor the a/d branch hanging off it; x stays a root
     assertThat(v.depth(v.nodeOfValue("a"))).isEqualTo(-1);

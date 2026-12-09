@@ -189,7 +189,7 @@ class FacetResultsJsonTest {
         "sum:" + Type.LONG.getId() + ",value:junk");
     final FacetResult plain = FacetResults.fromJSON(new JSONObject().put("t", terms), (value, type) -> type + ":" + value).get("t");
     assertThat(plain.valueType()).isNull();
-    assertThat(plain.buckets().getFirst().value()).isEqualTo("null:x");
+    assertThat(plain.buckets().get(0).value()).isEqualTo("null:x");
   }
 
   /** Task 9 M8: replacing the statistics of a result keeps every other member (its value type, its cursor). */

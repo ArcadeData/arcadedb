@@ -2629,13 +2629,15 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * channel's {@code CountDownLatch}, which does not pin a carrier.
    */
   private void closeRetiredClient(final RaftClient retired) {
-    Thread.ofVirtual().name("arcadedb-raft-client-close").start(() -> {
+    final Thread closer = new Thread(() -> {
       try {
         retired.close();
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING, "Error closing stale RaftClient during refresh", e);
       }
-    });
+    }, "arcadedb-raft-client-close");
+    closer.setDaemon(true);
+    closer.start();
   }
 
   /**

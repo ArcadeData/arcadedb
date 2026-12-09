@@ -104,7 +104,7 @@ public class RemoteTypeIndex extends TypeIndex {
   private static List<String> propertyNamesOf(final Object value) {
     if (!(value instanceof List<?> list) || list.isEmpty())
       return Collections.emptyList();
-    final List<?> names = list.getFirst() instanceof List<?> inner ? inner : list;
+    final List<?> names = list.get(0) instanceof List<?> inner ? inner : list;
     return names.stream().map(Object::toString).toList();
   }
 

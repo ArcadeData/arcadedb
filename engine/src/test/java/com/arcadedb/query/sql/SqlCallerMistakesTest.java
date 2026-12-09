@@ -214,8 +214,8 @@ class SqlCallerMistakesTest extends TestHelper {
 
     // stored as a link to itself
     database.transaction(() -> {
-      final Document reloaded = updated.getFirst().asDocument();
-      assertThat(reloaded.get("self")).isEqualTo(updated.getFirst());
+      final Document reloaded = updated.get(0).asDocument();
+      assertThat(reloaded.get("self")).isEqualTo(updated.get(0));
     });
   }
 

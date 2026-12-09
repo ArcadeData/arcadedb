@@ -140,7 +140,7 @@ class GrpcEdgeInsertEndpointPropertiesTest extends BaseGraphServerTest {
       assertThat(error).isNull();
       assertThat(completed).isTrue();
       assertThat(values).hasSize(1);
-      return values.getFirst();
+      return values.get(0);
     }
   }
 }

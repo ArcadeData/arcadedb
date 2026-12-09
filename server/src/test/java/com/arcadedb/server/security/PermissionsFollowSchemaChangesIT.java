@@ -76,7 +76,7 @@ class PermissionsFollowSchemaChangesIT extends BaseGraphServerTest {
           "CREATE TIMESERIES TYPE LateSeries TIMESTAMP ts TAGS (id STRING) FIELDS (value DOUBLE) SHARDS 1"))
           .as(this::lastResponse).isEqualTo(200);
 
-      final int lateBucketId = database.getSchema().getType("LateDocument").getBuckets(false).getFirst().getFileId();
+      final int lateBucketId = database.getSchema().getType("LateDocument").getBuckets(false).get(0).getFileId();
       assertThat(dbUser.requestAccessOnFile(lateBucketId, SecurityDatabaseUser.ACCESS.READ_RECORD)).isFalse();
       assertThat(dbUser.requestAccessOnFile(lateBucketId, SecurityDatabaseUser.ACCESS.CREATE_RECORD)).isFalse();
       assertThat(dbUser.requestAccessOnFile(extraBucket.getFileId(), SecurityDatabaseUser.ACCESS.READ_RECORD)).isFalse();
@@ -85,7 +85,7 @@ class PermissionsFollowSchemaChangesIT extends BaseGraphServerTest {
       assertThat(dbUser.requestAccessOnType("LateSeries", SecurityDatabaseUser.ACCESS.CREATE_RECORD)).isFalse();
 
       // THE TYPE THE PRINCIPAL IS GRANTED KEEPS WORKING
-      final int grantedBucketId = database.getSchema().getType("Granted").getBuckets(false).getFirst().getFileId();
+      final int grantedBucketId = database.getSchema().getType("Granted").getBuckets(false).get(0).getFileId();
       assertThat(dbUser.requestAccessOnFile(grantedBucketId, SecurityDatabaseUser.ACCESS.READ_RECORD)).isTrue();
       assertThat(dbUser.requestAccessOnFile(grantedBucketId, SecurityDatabaseUser.ACCESS.CREATE_RECORD)).isTrue();
       assertThat(dbUser.requestAccessOnType("Granted", SecurityDatabaseUser.ACCESS.UPDATE_RECORD)).isTrue();

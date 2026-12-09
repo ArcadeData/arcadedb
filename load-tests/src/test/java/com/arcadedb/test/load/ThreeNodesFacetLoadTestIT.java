@@ -92,7 +92,7 @@ class ThreeNodesFacetLoadTestIT extends FacetLoadTestTemplate {
 
   private void runLoad(final List<ServerWrapper> servers, final DatabaseWrapper.Protocol protocol, final List<FacetDatabaseWrapper> nodes)
       throws Exception {
-    final FacetDatabaseWrapper admin = nodes.getFirst();
+    final FacetDatabaseWrapper admin = nodes.get(0);
     admin.createDatabase();
     admin.createSchema();
     // every node serves the facets from the index before the first write (a write racing an async create would count a rebuild)
@@ -113,7 +113,7 @@ class ThreeNodesFacetLoadTestIT extends FacetLoadTestTemplate {
 
     final long startNanos = System.nanoTime();
     final ExecutorService writers = Executors.newFixedThreadPool(NUM_WRITERS);
-    final List<Future<FacetDatabaseWrapper.OpCounts>> writes = startWriters(writers, servers.getFirst(), protocol, NUM_WRITERS,
+    final List<Future<FacetDatabaseWrapper.OpCounts>> writes = startWriters(writers, servers.get(0), protocol, NUM_WRITERS,
         OPS_PER_WRITER);
 
     final List<AtomicReference<FacetSnapshot>> lastSamples = new ArrayList<>();
