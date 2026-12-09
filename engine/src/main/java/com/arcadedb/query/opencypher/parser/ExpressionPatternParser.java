@@ -85,11 +85,17 @@ final class ExpressionPatternParser {
     final List<NodePattern> nodes = new ArrayList<>();
     final List<RelationshipPattern> relationships = new ArrayList<>();
 
-    // Only a path of the shape (a)-[...]-(b) can be searched for its shortest path. A parenthesised path pattern has no node
-    // pattern of its own here: Neo4j answers "requires a pattern containing a single relationship", where this used to end in an
-    // IndexOutOfBoundsException on the first node, reported as an unexplained "Failed to parse Cypher query"
-    if (ctx.nodePattern().isEmpty())
-      throw new CommandParsingException("shortestPath() and allShortestPaths() require a pattern containing a single relationship, such as (a)-[:TYPE*]-(b)");
+    // The loop below reads the node and relationship patterns by position, so anything else in the element would be lost
+    for (int i = 0; i < ctx.getChildCount(); i++) {
+      // A parenthesized or quantified path was never read here: it was discarded with everything it held and the
+      // shortest path ran without it. Neo4j refuses both forms inside shortestPath()/allShortestPaths() too
+      if (ctx.getChild(i) instanceof Cypher25Parser.ParenthesizedPathContext)
+        throw new CommandParsingException(
+            "InvalidSyntax: shortestPath(...) and allShortestPaths(...) do not support a parenthesized or quantified path pattern, they require a pattern containing a single relationship");
+      // (a) (b): refused as the clause builder does, nodePattern(i + 1) below would pair the wrong node with each
+      // relationship and drop the trailing one (issue #14037)
+      ParserUtils.refuseJuxtaposedNodePattern(ctx, i);
+    }
 
     // First node
     if (!ctx.nodePattern().isEmpty()) {
@@ -156,8 +162,16 @@ final class ExpressionPatternParser {
     if (ctx.properties() != null) {
       if (ctx.properties().parameter() != null)
         propertiesParameterName = CypherASTBuilder.stripBackticks(ctx.properties().parameter().parameterName().getText());
-      else if (ctx.properties().map() != null)
+      else if (ctx.properties().map() != null) {
         properties = parseMapProperties(ctx.properties().map());
+        // A key the map repeats is a further predicate on the node, as in a MATCH (issue #14038)
+        if (ParserUtils.repeatsAKey(ctx.properties().map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, ctx.properties().map(), expressions::parseExpression));
+        }
+      }
     }
 
     // Inline WHERE predicate, e.g. the WHERE x.v = 2 in [(a)-[:E]->(x:A WHERE x.v = 2) | x]. Parsed
@@ -215,8 +229,16 @@ final class ExpressionPatternParser {
     if (ctx.properties() != null) {
       if (ctx.properties().parameter() != null)
         propertiesParameterName = CypherASTBuilder.stripBackticks(ctx.properties().parameter().parameterName().getText());
-      else if (ctx.properties().map() != null)
+      else if (ctx.properties().map() != null) {
         properties = parseMapProperties(ctx.properties().map());
+        // A key the map repeats is a further predicate on the relationship, as in a MATCH (issue #14038)
+        if (ParserUtils.repeatsAKey(ctx.properties().map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, ctx.properties().map(), expressions::parseExpression));
+        }
+      }
     }
 
     // Path length (variable-length relationships), read through the one place that knows what [*] means.
@@ -281,6 +303,9 @@ final class ExpressionPatternParser {
 
     for (int i = 0; i < keys.size() && i < values.size(); i++) {
       final String key = CypherASTBuilder.stripBackticks(keys.get(i).getText());
+      // The first entry of a repeated key is kept, the others are checked as predicates by the caller (issue #14038)
+      if (map.containsKey(key))
+        continue;
       final Expression expr = expressions.parseExpression(values.get(i));
       if (expr instanceof LiteralExpression) {
         map.put(key, ((LiteralExpression) expr).getValue());
