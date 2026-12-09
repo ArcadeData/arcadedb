@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -30,6 +31,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 
 import java.lang.reflect.Array;
+import java.time.Duration;
+import java.time.Period;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -816,6 +819,12 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
                 + "'", e);
       }
     }
+
+    // An undeclared property stores a java.time.Duration or Period as the CypherDuration a declared DURATION property converts it
+    // to (issue #13935): converting it here, where the declared one is converted, keeps the record and the keys of an index on the
+    // property (a STRING key is the text of the value) what is stored, instead of "P12M" indexed for a record that reads "P1Y"
+    if (value instanceof Duration || value instanceof Period)
+      return Type.convert(database, value, CypherDuration.class);
 
     return value;
   }

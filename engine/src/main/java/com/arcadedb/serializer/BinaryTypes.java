@@ -216,9 +216,9 @@ public class BinaryTypes {
     else if (value instanceof LocalTime)
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_LOCAL_TIME;
     else if (value instanceof CypherDuration || value instanceof Duration || value instanceof Period)
-      // A java.time.Duration (WHAT SQL date - date ANSWERS) OR Period IS THE DURATION A DECLARED DURATION PROPERTY CONVERTS IT TO:
-      // IT USED TO FALL TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF THE RECORD AND A LIST OR MAP ELEMENT BECAME
-      // null (ISSUE #13935). BinarySerializer CONVERTS IT TO THE CypherDuration IT WRITES
+      // A java.time.Duration (what SQL date - date answers) or Period is the duration a declared DURATION property converts it to:
+      // it used to fall to the unknown branch below, so the property was left out of the record and a list or map element became
+      // null (issue #13935). BinarySerializer converts it to the CypherDuration it writes
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_DURATION;
     else if (value instanceof OffsetDateTime time) {
       if (propertyType != null)

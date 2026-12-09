@@ -26,6 +26,8 @@ import com.arcadedb.exception.SerializationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexCursor;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -161,6 +163,63 @@ class Issue13935DurationPropertyTest extends TestHelper {
       assertThat(row.hasProperty("gap")).isTrue();
       assertThat(row.<Object>getProperty("gap")).isEqualTo(new CypherDuration(0, 0, 5_400, 0));
     }
+  }
+
+  /**
+   * The SQL {@code duration()} function answers a {@link Duration} too: its result kept in an undeclared property, alone, in a
+   * list or in a map, was dropped or read back as null.
+   */
+  @Test
+  void sqlDurationFunctionResultIsKept() {
+    database.getSchema().createDocumentType("DurationFn");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO DurationFn SET t = 'scalar', v = duration(5, 'second')");
+      database.command("sql", "INSERT INTO DurationFn SET t = 'list', v = [duration('PT5S'), 1]");
+      database.command("sql", "INSERT INTO DurationFn SET t = 'map', v = {'k': duration(2, 'week')}");
+    });
+
+    final Map<String, Object> byName = new LinkedHashMap<>();
+    try (final ResultSet rs = database.query("sql", "SELECT t, v FROM DurationFn")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        byName.put(row.getProperty("t"), row.getProperty("v"));
+      }
+    }
+    assertThat(byName.get("scalar")).isEqualTo(new CypherDuration(0, 0, 5, 0));
+    assertThat(byName.get("list")).isEqualTo(List.of(new CypherDuration(0, 0, 5, 0), 1));
+    assertThat(byName.get("map")).isEqualTo(Map.of("k", new CypherDuration(0, 0, 14 * 86_400, 0)));
+  }
+
+  /**
+   * An undeclared property indexed by a Cypher index has STRING keys, computed from the value the record holds in memory. The
+   * value is converted to the duration it is stored as when it is set, so the key is the text of that duration: a
+   * {@code Period.ofMonths(12)} used to be indexed as "P12M" while the record read back "P1Y", so a lookup with the stored value
+   * missed the record and deleting the record left the "P12M" entry behind.
+   */
+  @Test
+  void indexedUndeclaredPeriodIsIndexedAsTheStoredDuration() {
+    database.command("opencypher", "CREATE INDEX FOR (n:DurationIndexed) ON (n.p)");
+    final Index index = database.getSchema().getType("DurationIndexed").getPolymorphicIndexByProperties("p");
+
+    final RID[] rid = new RID[1];
+    database.transaction(() -> {
+      final MutableDocument vertex = database.newVertex("DurationIndexed").set("p", Period.ofMonths(12));
+      // THE RECORD HOLDS WHAT IT IS STORED AS, BEFORE AND AFTER THE SAVE, AS A DECLARED DURATION PROPERTY DOES
+      assertThat(vertex.get("p")).isEqualTo(new CypherDuration(12, 0, 0, 0));
+      rid[0] = vertex.save().getIdentity();
+    });
+
+    final Object stored = database.lookupByRID(rid[0], true).asVertex().get("p");
+    assertThat(stored).isEqualTo(new CypherDuration(12, 0, 0, 0));
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:DurationIndexed) WHERE n.p = duration('P1Y') RETURN n")) {
+      assertThat(rs.hasNext()).isTrue();
+    }
+    final IndexCursor cursor = index.get(new Object[] { stored });
+    assertThat(cursor.hasNext()).isTrue();
+    assertThat(cursor.next().getIdentity()).isEqualTo(rid[0]);
+
+    database.transaction(() -> database.lookupByRID(rid[0], true).delete());
+    assertThat(index.countEntries()).isZero();
   }
 
   @Test
