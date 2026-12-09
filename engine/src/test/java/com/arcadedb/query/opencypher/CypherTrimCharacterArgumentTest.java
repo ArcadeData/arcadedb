@@ -51,16 +51,16 @@ class CypherTrimCharacterArgumentTest extends TestHelper {
     assertThat(single("RETURN trim(LEADING 'x' FROM 'xxaxx') AS v")).isEqualTo("axx");
     assertThat(single("RETURN trim(TRAILING 'x' FROM 'xxaxx') AS v")).isEqualTo("xxa");
     // a precomposed letter and a character outside the basic plane (two chars in Java) are one code point each
-    assertThat(single("RETURN trim(BOTH 'é' FROM 'éxé') AS v")).isEqualTo("x");
-    assertThat(single("RETURN trim(BOTH '😀' FROM '😀x😀') AS v")).isEqualTo("x");
-    assertThat(single("RETURN trim(LEADING $c FROM $s) AS v", Map.of("c", "😀", "s", "😀x"))).isEqualTo("x");
+    assertThat(single("RETURN trim(BOTH '\u00e9' FROM '\u00e9x\u00e9') AS v")).isEqualTo("x");
+    assertThat(single("RETURN trim(BOTH '\ud83d\ude00' FROM '\ud83d\ude00x\ud83d\ude00') AS v")).isEqualTo("x");
+    assertThat(single("RETURN trim(LEADING $c FROM $s) AS v", Map.of("c", "\ud83d\ude00", "s", "\ud83d\ude00x"))).isEqualTo("x");
     assertThat(single("RETURN trim(BOTH ' ' FROM '  x  ') AS v")).isEqualTo("x");
   }
 
   @Test
   void aCharacterThatIsEmptyOrLongerThanOneIsRefused() {
     // "ab" is two characters, "e" + U+0301 (combining acute accent) is two code points and so is the emoji followed by "x"
-    for (final String character : new String[] { "", "ab", "é", "😀x" })
+    for (final String character : new String[] { "", "ab", "e\u0301", "\ud83d\ude00x" })
       for (final String mode : new String[] { "BOTH", "LEADING", "TRAILING" })
         assertThatThrownBy(() -> single("RETURN trim(" + mode + " $c FROM $s) AS v", Map.of("c", character, "s", "abxba")))
             .as("%s '%s'", mode, character)
