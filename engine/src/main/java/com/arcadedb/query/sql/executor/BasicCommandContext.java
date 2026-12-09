@@ -568,13 +568,22 @@ public class BasicCommandContext implements CommandContext {
    * A bare row (no record, no value, no property) does not count: it is the row a SELECT without a target runs its projection on,
    * so {@code SELECT expand(vector.neighbors(..., { filter: (SELECT ...) }))} would otherwise scan its filter on one thread
    * though there is nothing a worker could read concurrently (issue #12537). A real row further up the chain still counts.
+   * <p>
+   * A partial MATCH row bound as {@code $matched}, on this context or above it, counts too: the root of a node that reads another alias
+   * of the pattern is fetched for every row (a correlated level of a {@link CartesianProductStep}, a {@link MatchJoinRootStep}), and the
+   * workers of a parallel scan read the records of that row concurrently with each other and with the thread that holds it, which
+   * answered rows of other candidates or none (issue #13415).
    */
   @Override
   public boolean isUnderEnclosingRow() {
+    if (variables != null && variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
+      return true;
     for (CommandContext ancestor = parent; ancestor != null; ancestor = ancestor.getParent())
       if (ancestor instanceof BasicCommandContext basic && basic.variables != null) {
         final Object current = basic.variables.get("current");
         if (current != null && !(current instanceof ResultInternal row && row.isBare()))
+          return true;
+        if (basic.variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
           return true;
       }
     return false;

@@ -158,7 +158,8 @@ class MatchRootRegressionTest {
     // Regression: #12743
     /**
      * An untyped source whose {@code where:} reads the target through {@code $matched} starts nothing before the target is
-     * bound, so the recursive edge must not wait for it: the walk from the target is what answers the match.
+     * bound, so the recursive edge must not wait for it: the target is bound first and the source, joined to it, walks the edge
+     * forward into it (issue #13415).
      */
     @Test
     void recursiveEdgeDoesNotWaitForAnUntypedSourceThatReadsItsTarget() {
@@ -248,6 +249,164 @@ class MatchRootRegressionTest {
     private List<String> pairs(final String language, final String match) {
       final List<String> result = new ArrayList<>();
       try (final ResultSet rs = database.query(language, match)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          result.add(row.getProperty("a") + "-" + row.getProperty("b"));
+        }
+      }
+      return result;
+    }
+  }
+
+  /**
+   * Regression test for #13415: a recursive item ({@code while:}) is walked only forward, so its target waits for its source when
+   * the source can be a root. A source with a {@code type:}, a {@code bucket:} or a {@code rid:} counted as one even when its
+   * {@code where:} reads the target through {@code $matched}, although it cannot start before the target is bound: the statement
+   * answered no rows (later it was refused as a circular dependency), where the same statement with an untyped source, which
+   * #12743 already kept out of the roots, answered the matches.
+   */
+  @Nested
+  class SourceReadingItsTargetThroughMatched extends TestHelper {
+    // VERTEX 3 IS THE ONLY MC REACHED THROUGH MR WITH A SMALLER id: FROM 1 (1 -> 2 -> 3) AND FROM 2. VERTEX 4 IS AN MD, SO BOTH AN MA
+    // AND AN MC, BUT NO MC IT REACHES HAS A GREATER id
+    private final List<String> expected = List.of("1-3", "2-3");
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createVertexType("MA");
+        database.getSchema().createVertexType("MB").addSuperType("MA");
+        database.getSchema().createVertexType("MC");
+        database.getSchema().createVertexType("MD").addSuperType("MB").addSuperType("MC");
+        database.getSchema().createEdgeType("MR");
+
+        database.command("opencypher", """
+            CREATE (a:MA {id: 1}), (b:MB {id: 2}), (c:MC {id: 3}), (d:MD {id: 4})
+            CREATE (a)-[:MR]->(b), (b)-[:MR]->(c), (d)-[:MR]->(a)""");
+      });
+    }
+
+    // Regression: #13415
+    @Test
+    void untypedSourceAnswersTheMatches() {
+      assertThat(pairs("""
+          MATCH {as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(expected);
+    }
+
+    // Regression: #13415
+    @Test
+    void typedSourceAnswersWhatTheUntypedOneDoes() {
+      assertThat(pairs("""
+          MATCH {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(expected);
+      // THE TARGET NAMED FIRST, SO IT IS THE FIRST START THE SCHEDULE CONSIDERS
+      assertThat(pairs("""
+          MATCH {type: MC, as: n1}, {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(expected);
+      // AN UNTYPED TARGET: EVERY VERTEX REACHED, NOT ONLY THE MCs
+      assertThat(pairs("""
+          MATCH {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-2", "1-3", "2-3"));
+    }
+
+    // Regression: #13415
+    @Test
+    void bucketSourceAnswersTheMatchesOfItsBucket() {
+      final String bucket = bucketOf(1);
+      assertThat(pairs("""
+          MATCH {bucket: %s, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""".formatted(bucket))).isEqualTo(List.of("1-3"));
+    }
+
+    // Regression: #13415
+    @Test
+    void ridSourceAnswersTheMatchesOfItsRecord() {
+      final String rid = ridOf(1);
+      assertThat(pairs("""
+          MATCH {rid: %s, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 9)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""".formatted(rid))).isEqualTo(List.of("1-3"));
+    }
+
+    // Regression: #13415
+    /**
+     * An alias bound by another disjoint sub-pattern is supplied by the outer tuple, so a typed source that reads it still starts,
+     * and the recursive edge, whose target reads {@code $depth}, still waits for it and is walked forward.
+     */
+    @Test
+    void typedSourceThatReadsAnotherSubPatternIsStillWaitedFor() {
+      assertThat(pairs("""
+          MATCH {type: MB, as: seed, where: (id = 2)},
+                {type: MA, as: n0, where: (id < $matched.seed.id)}.out('MR'){type: MC, as: n1, while: ($depth < 2), where: ($depth = 2)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-3"));
+    }
+
+    // Regression: #13415
+    /**
+     * A {@code while:} that reads a property is evaluated on the vertices the walk expands from, so the edge is walked forward from
+     * the source even when the source reads the target through {@code $matched}: the target is bound first, the source is joined to
+     * it and walks into it. Walked backwards from the target, the {@code while:} was evaluated on vertex 3 instead of on 1 and 2, and
+     * the untyped source answered no rows as well.
+     */
+    @Test
+    void whileIsEvaluatedFromTheSourceThatReadsTheTarget() {
+      // WITHOUT THE $matched READ: FROM 1 AND 2 THE WALK EXPANDS AND REACHES 3, FROM 3 AND 4 IT STOPS AT DEPTH 0
+      assertThat(pairs("""
+          MATCH {as: n0}.out('MR'){type: MC, as: n1, while: (id < 3)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-3", "2-3", "3-3", "4-4"));
+      for (final String source : new String[] { "", "type: MA, " })
+        assertThat(pairs("""
+            MATCH {%sas: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 3)}
+            RETURN n0.id AS a, n1.id AS b ORDER BY a, b""".formatted(source))).as(source).isEqualTo(expected);
+    }
+
+    // Regression: #13415
+    /**
+     * The source is fetched again for every row of the target, and the workers of a parallel scan read the records of that row
+     * concurrently: every run must answer the same rows. Before, a run in about six answered a part of them.
+     */
+    @Test
+    void correlatedRootAnswersTheSameRowsOnEveryRun() {
+      final String match = """
+          MATCH {type: MA, as: n0, where: (id < $matched.n1.id)}.out('MR'){type: MC, as: n1, while: (id < 3)}
+          RETURN n0.id AS a, n1.id AS b ORDER BY a, b""";
+      for (int i = 0; i < 200; i++)
+        assertThat(pairs(match)).as("run %d", i).isEqualTo(expected);
+    }
+
+    // Regression: #13415
+    @Test
+    void boundMatchedRowIsAnEnclosingRow() {
+      final BasicCommandContext statement = new BasicCommandContext();
+      statement.setDatabase(database);
+      assertThat(statement.isUnderEnclosingRow()).isFalse();
+
+      final BasicCommandContext perRow = new BasicCommandContext();
+      perRow.setDatabase(database);
+      perRow.setParent(statement);
+      statement.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, new ResultInternal(database));
+      assertThat(statement.isUnderEnclosingRow()).isTrue();
+      assertThat(perRow.isUnderEnclosingRow()).isTrue();
+
+      statement.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, null);
+      assertThat(perRow.isUnderEnclosingRow()).isFalse();
+    }
+
+    private String ridOf(final int id) {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM MA WHERE id = ?", id)) {
+        return rs.next().getIdentity().get().toString();
+      }
+    }
+
+    private String bucketOf(final int id) {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM MA WHERE id = ?", id)) {
+        return database.getSchema().getBucketById(rs.next().getIdentity().get().getBucketId()).getName();
+      }
+    }
+
+    private List<String> pairs(final String match) {
+      final List<String> result = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", match)) {
         while (rs.hasNext()) {
           final Result row = rs.next();
           result.add(row.getProperty("a") + "-" + row.getProperty("b"));
