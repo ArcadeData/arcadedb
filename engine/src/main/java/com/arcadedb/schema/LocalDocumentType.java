@@ -331,6 +331,14 @@ public class LocalDocumentType implements DocumentType {
     return hasListenersInLineage(RecordEventsRegistry::hasBeforeUpdateListeners);
   }
 
+  /**
+   * Whether a BEFORE UPDATE listener of this type or of a trigger in its lineage may write the record it is handed: see
+   * {@link RecordEventsRegistry#hasRecordWritingBeforeUpdateListeners()}.
+   */
+  public boolean hasRecordWritingBeforeUpdateListeners() {
+    return hasListenersInLineage(RecordEventsRegistry::hasRecordWritingBeforeUpdateListeners);
+  }
+
   /** See {@link #hasBeforeCreateListeners()}. */
   public boolean hasAfterUpdateListeners() {
     return hasListenersInLineage(RecordEventsRegistry::hasAfterUpdateListeners);

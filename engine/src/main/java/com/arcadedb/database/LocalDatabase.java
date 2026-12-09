@@ -2137,8 +2137,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           resumeEdgeAppendAfterListeners(edgeAppend);
         }
 
-        // #14976: WHAT A BEFORE UPDATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO, READONLY against the stored image as above
-        if (beforeListened && record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record))
+        // #14976: WHAT A BEFORE UPDATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO, READONLY against the stored image as above. Only
+        // when a listener that may write the record ran: the capture of a grouped materialized view, which every update of its
+        // source type goes through, only reads it, and a second validation there (in a database that has a trigger on any type)
+        // would double the cost of the update for nothing
+        if (beforeListened && record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record)
+            && (events.hasRecordWritingBeforeUpdateListeners()
+            || ((LocalDocumentType) document.getType()).hasRecordWritingBeforeUpdateListeners()))
           document.validate();
       }
     } catch (final RuntimeException | Error e) {

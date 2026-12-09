@@ -27,6 +27,8 @@ import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.MaterializedViewRefreshMode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -145,6 +147,65 @@ class BeforeTriggerWriteValidationTest extends TestHelper {
 
     // nothing was written: the slot is still free
     assertThat(catchThrowable(() -> database.lookupByRID(rid, true))).isInstanceOf(RecordNotFoundException.class);
+  }
+
+  /**
+   * The capture of a grouped incremental materialized view is a BEFORE UPDATE listener on every source type, and it only reads the
+   * record: it must not make every update of the type validate twice. A listener that may write the record, next to it, does.
+   */
+  @Test
+  void theCaptureOfAGroupedMaterializedViewIsNotAListenerThatWritesTheRecord() {
+    // a trigger anywhere in the database is what makes a write look at the registries the capture is registered on
+    database.command("sql", "CREATE DOCUMENT TYPE Other");
+    database.command("sql", "CREATE TRIGGER elsewhere BEFORE UPDATE ON TYPE Other EXECUTE JAVASCRIPT 'true'");
+
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("D");
+    assertThat(type.hasBeforeUpdateListeners()).isFalse();
+    assertThat(type.hasRecordWritingBeforeUpdateListeners()).isFalse();
+
+    database.transaction(() -> database.getSchema().buildMaterializedView().withName("DByM")
+        .withQuery("SELECT m, count(*) AS n, sum(mx) AS s FROM D GROUP BY m").withRefreshMode(MaterializedViewRefreshMode.INCREMENTAL)
+        .create());
+
+    // the capture is registered (only a grouped view registers one), and it is the one listener that is not counted as a writer
+    assertThat(type.hasBeforeUpdateListeners()).isTrue();
+    assertThat(type.hasRecordWritingBeforeUpdateListeners()).isFalse();
+
+    // the update itself is still validated, and the view follows it
+    assertThat(catchThrowable(() -> database.transaction(() -> database.command("sql", "UPDATE D SET mx = 999"))))
+        .isInstanceOf(ValidationException.class);
+    database.transaction(() -> database.command("sql", "UPDATE D SET mx = 7"));
+    assertThat(database.query("sql", "SELECT s FROM DByM").next().<Number>getProperty("s").longValue()).isEqualTo(7);
+
+    // a trigger next to the capture is a writer, and what it writes is validated
+    database.command("sql", "CREATE TRIGGER bu BEFORE UPDATE ON TYPE D EXECUTE JAVASCRIPT 'record.set(\"mx\", 999); true'");
+    assertThat(type.hasRecordWritingBeforeUpdateListeners()).isTrue();
+    assertThat(catchThrowable(() -> database.transaction(() -> database.command("sql", "UPDATE D SET a = 1"))))
+        .isInstanceOf(ValidationException.class);
+
+    database.command("sql", "DROP TRIGGER bu");
+    assertThat(type.hasRecordWritingBeforeUpdateListeners()).isFalse();
+
+    // so is a listener registered through the API, on the type or on the database, and the count is given back
+    final BeforeRecordUpdateListener writer = record -> {
+      ((MutableDocument) record).set("mx", 999);
+      return true;
+    };
+    type.getEvents().registerListener(writer);
+    type.getEvents().registerListener(writer);
+    try {
+      assertThat(type.hasRecordWritingBeforeUpdateListeners()).isTrue();
+      assertThat(catchThrowable(() -> database.transaction(() -> database.command("sql", "UPDATE D SET a = 1"))))
+          .isInstanceOf(ValidationException.class);
+    } finally {
+      type.getEvents().unregisterListener(writer);
+    }
+    type.getEvents().unregisterListener(writer);
+    assertThat(type.hasRecordWritingBeforeUpdateListeners()).isFalse();
+
+    database.transaction(() -> database.command("sql", "UPDATE D SET mx = 3"));
+    assertThat(database.query("sql", "SELECT s FROM DByM").next().<Number>getProperty("s").longValue()).isEqualTo(3);
+    assertThat(rid.asDocument(true).getInteger("mx")).isEqualTo(3);
   }
 
   private void assertUnchanged() {
