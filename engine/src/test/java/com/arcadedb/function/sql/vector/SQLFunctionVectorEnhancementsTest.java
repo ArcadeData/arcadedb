@@ -613,7 +613,7 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
   @Test
   void approxDistanceExplicitBinaryWithInt8ResultsGivesParsingError() {
     // The BINARY path is reached for (int8, int8, 'BINARY') and (int8, binary, 'BINARY'). It must surface a
-    // CommandSQLParsingException naming BinaryQuantizationResult, never a raw ClassCastException. The asserted
+    // CommandSQLParsingException naming the vector.quantizeBinary() result, never a raw ClassCastException. The asserted
     // message text is owned by SQLFunctionVectorApproxDistance.computeBinaryDistance() - keep them in sync.
     final SQLFunctionVectorQuantizeInt8 qi = new SQLFunctionVectorQuantizeInt8();
     final SQLFunctionVectorQuantizeBinary qb = new SQLFunctionVectorQuantizeBinary();
@@ -625,10 +625,10 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
 
     assertThatThrownBy(() -> ad.execute(null, null, null, new Object[] { int8a, int8b, "BINARY" }, ctx()))
         .isInstanceOf(CommandSQLParsingException.class)
-        .hasMessageContaining("Expected BinaryQuantizationResult");
+        .hasMessageContaining("expects a vector.quantizeBinary() result, found: a vector.quantizeInt8() result");
     assertThatThrownBy(() -> ad.execute(null, null, null, new Object[] { int8a, binary, "BINARY" }, ctx()))
         .isInstanceOf(CommandSQLParsingException.class)
-        .hasMessageContaining("Expected BinaryQuantizationResult");
+        .hasMessageContaining("expects a vector.quantizeBinary() result, found: a vector.quantizeInt8() result");
   }
 
   /*
