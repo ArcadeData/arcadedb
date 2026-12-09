@@ -187,6 +187,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     assignedAfterSave = false;
   }
 
+  @Override
+  protected boolean isAwaitingIdentity() {
+    return rid == null && !(this instanceof EmbeddedDocument);
+  }
+
   public MutableDocument fromMap(final Map<String, Object> map) {
     this.map = new LinkedHashMap<>(map.size());
     // AN EXPLICIT OVERWRITE OF THE WHOLE CONTENT: WHAT COULD NOT BE READ IS REPLACED ON PURPOSE
@@ -644,12 +649,59 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
           result.append(Array.getLength(v));
           result.append(']');
         } else
-          result.append(v);
+          appendValue(result, v);
         i++;
       }
     }
     result.append(']');
     return result.toString();
+  }
+
+  /**
+   * Appends a property value to the text of the record. A record held in a property is a link and is named by its identity,
+   * also inside a list, a set or a map, which are written here in the format of the JDK collections because their own
+   * {@code toString()} would print the record whole: a record that refers to itself (SET n.z = n, SET n.z = [n]) recursed
+   * without end and ended in a StackOverflowError (issue #14031). A record not saved yet has no identity and is named by its
+   * type. An embedded document never has one: it is content of its owner and is printed whole.
+   */
+  private static void appendValue(final StringBuilder result, final Object value) {
+    if (value instanceof Document nested) {
+      final RID identity = nested.getIdentity();
+      if (identity != null)
+        result.append(identity);
+      else if (nested instanceof EmbeddedDocument)
+        result.append(nested);
+      else
+        result.append("<unsaved ").append(nested.getTypeName()).append('>');
+    } else if (value instanceof Collection<?> collection) {
+      result.append('[');
+      boolean first = true;
+      for (final Object element : collection) {
+        if (!first)
+          result.append(", ");
+        first = false;
+        if (element == collection)
+          result.append("(this Collection)");
+        else
+          appendValue(result, element);
+      }
+      result.append(']');
+    } else if (value instanceof Map<?, ?> nestedMap) {
+      result.append('{');
+      boolean first = true;
+      for (final Map.Entry<?, ?> entry : nestedMap.entrySet()) {
+        if (!first)
+          result.append(", ");
+        first = false;
+        result.append(entry.getKey() == nestedMap ? "(this Map)" : entry.getKey()).append('=');
+        if (entry.getValue() == nestedMap)
+          result.append("(this Map)");
+        else
+          appendValue(result, entry.getValue());
+      }
+      result.append('}');
+    } else
+      result.append(value);
   }
 
   /**
