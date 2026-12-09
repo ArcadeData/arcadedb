@@ -109,6 +109,32 @@ class Issue14875GroupByLetVariableTest extends TestHelper {
   }
 
   @Test
+  void groupByTheDollarAliasOfAProperty() {
+    // GROUP BY $y NAMES THE PROJECTION ALIAS, NOT A CONTEXT VARIABLE: IT MUST GROUP ON THE CARRIED COLUMN, NOT ON AN UNSET $y
+    final Map<Object, Object> counts = new HashMap<>();
+    try (final ResultSet rs = database.query("sql", "SELECT g AS $y, count(*) AS c FROM P GROUP BY $y")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        counts.put(row.getProperty("$y"), row.getProperty("c"));
+      }
+    }
+    assertThat(counts).containsExactlyInAnyOrderEntriesOf(Map.of("a", 2L, "b", 1L));
+  }
+
+  @Test
+  void projectionAliasTakesPrecedenceOverTheCarriedExpression() {
+    // GROUP BY g NAMES THE PROJECTION "k AS g", NOT THE SOURCE PROPERTY g CARRIED FOR $y
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "SELECT k AS g, g AS $y, count(*) AS c FROM P GROUP BY g ORDER BY g")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.getProperty("g") + "/" + row.getProperty("$y") + "=" + row.getProperty("c"));
+      }
+    }
+    assertThat(rows).containsExactly("1/a=1", "2/a=1", "3/b=1");
+  }
+
+  @Test
   void groupByReusesTheCarriedLetKey() {
     // THE GROUP BY KEY IS THE CARRIED COLUMN: $x IS NOT EVALUATED A SECOND TIME PER RECORD UNDER A GROUP BY ALIAS OF ITS OWN
     try (final ResultSet rs = database.command("sql", "EXPLAIN SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x")) {
