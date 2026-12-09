@@ -179,7 +179,7 @@ final class MatchStepBuilder {
     for (int patternIndex = 0; patternIndex < pathPatterns.size(); patternIndex++) {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
       // Issue #13603: so is a chain that ends on a node an index seek answers, when it starts from an unconstrained scan
-      if (startsFromBoundLastNode(pathPatterns.get(patternIndex), stepBeforeMatch, whereClause, boundVariables, matchVariables)
+      if (startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
           || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables)) {
         if (!pathPatternsCopied) {
           pathPatterns = new ArrayList<>(pathPatterns);
@@ -383,12 +383,17 @@ final class MatchStepBuilder {
         // Example: OPTIONAL MATCH (c:Comment)-[:COMMENTED_ON]->(q) where q is bound
         // Without reversal: scan all Comments → check if each connects to q (slow!)
         // With reversal: start from q → follow INCOMING COMMENTED_ON edges (fast!)
+        // The target is bound by a clause before this MATCH or by an earlier pattern of it, MATCH (q), (c:Comment)-[:COMMENTED_ON]->(q)
+        // being no different from MATCH (q) MATCH (c:Comment)-[:COMMENTED_ON]->(q) (issue #14403); a source an earlier pattern
+        // bound too is a check between two bound nodes, which stays a walk from the source. So does a hop whose relationship or
+        // target reads a variable the walk back binds after it checks them (reversedHopReadsOnlyWhatTheRowHolds).
         if (!reversed && !sourceAlreadyBound && pathPattern.getRelationshipCount() == 1
             && !pathPattern.getRelationship(0).isVariableLength()) {
           final NodePattern targetNode = pathPattern.getLastNode();
           final String targetVar = targetNode.getVariable();
-          if (targetVar != null && stepBeforeMatch != null
-              && (boundVariables.contains(targetVar) || matchVariables.contains(targetVar))) {
+          if (rowHoldsLastNode(pathPatterns, patternIndex, targetVar, stepBeforeMatch, whereClause, boundVariables, matchVariables)
+              && (stepBeforeMatch != null || !matchVariables.contains(sourceVar))
+              && reversedHopReadsOnlyWhatTheRowHolds(pathPattern, boundVariables, matchVariables)) {
             // Target IS bound - reverse the traversal. Over an edge type declared unidirectional the reversed hop
             // reads the incoming side no vertex stores, which the step answers through the query's lookup
             // (issue #8625): one scan of the type instead of a scan of the source side for every bound target.
@@ -1182,6 +1187,90 @@ final class MatchStepBuilder {
   }
 
   /**
+   * Whether the row holds the last node of a pattern when the pattern is planned, so that the pattern can be walked back from it:
+   * a clause before the MATCH bound it or, in a MATCH of several patterns, an earlier pattern of it did (issue #14403). In a
+   * leading MATCH, not a variable a correlated subquery pins ({@link #pinnedAsACorrelatedSubqueryDoes}).
+   */
+  private static boolean rowHoldsLastNode(final List<PathPattern> pathPatterns, final int patternIndex, final String lastVar,
+      final AbstractExecutionStep stepBeforeMatch, final WhereClause whereClause, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    if (lastVar == null)
+      return false;
+    if (stepBeforeMatch != null)
+      return boundVariables.contains(lastVar) || matchVariables.contains(lastVar);
+    return matchVariables.contains(lastVar) && !pinnedAsACorrelatedSubqueryDoes(pathPatterns, patternIndex, lastVar, whereClause);
+  }
+
+  /**
+   * Whether a single hop walked back from its bound last node checks only what the row holds by then. The walk back checks the
+   * last node first (its property map, its dynamic labels), then the relationship (its property map, its inline {@code WHERE}),
+   * and binds the written first node last. One of those reading a variable the row does not hold yet, {@code (m)-[:R]->(p {id:
+   * m.x})} or {@code (m)-[:R {w: m.x}]->(p)}, would be checked against a null and reject every row, so such a hop keeps the
+   * written walk (issue #14403). The inline {@code WHERE} of the relationship may also read the relationship itself.
+   */
+  private static boolean reversedHopReadsOnlyWhatTheRowHolds(final PathPattern pathPattern, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    final NodePattern last = pathPattern.getLastNode();
+    if (!relationship.hasProperties() && !relationship.hasWhereExpression() && !last.hasProperties() && !last.hasDynamicLabels()
+        && !last.hasWhereExpression())
+      return true;
+
+    final Set<String> held = new HashSet<>(boundVariables);
+    held.addAll(matchVariables);
+    if (!readsOnlyEarlierClauses(relationship.getProperties(), held) || !readsOnlyEarlierClauses(last.getProperties(), held))
+      return false;
+    if (last.hasDynamicLabels())
+      for (final Expression label : last.getDynamicLabels())
+        if (!valueReadsOnlyEarlierClauses(label, held))
+          return false;
+    if (last.hasWhereExpression() && !predicateReadsOnly(last.getWhereExpression(), held))
+      return false;
+    if (!relationship.hasWhereExpression())
+      return true;
+    final String relationshipVar = relationship.getVariable();
+    if (relationshipVar != null && !relationshipVar.isEmpty())
+      held.add(relationshipVar);
+    return predicateReadsOnly(relationship.getWhereExpression(), held);
+  }
+
+  /** Whether a predicate reads no variable but the ones given. */
+  private static boolean predicateReadsOnly(final BooleanExpression predicate, final Set<String> held) {
+    final CypherReferencedVariables referenced = CypherReferencedVariables.of(predicate);
+    return referenced.isComplete() && held.containsAll(referenced.getNames());
+  }
+
+  /**
+   * Whether the variable is one a correlated subquery pins to the vertex it takes from the outer row. The body of an EXISTS, a
+   * COUNT, a pattern predicate or a pattern comprehension is run as {@code MATCH (q), <body> WHERE id(q) = $id}
+   * ({@code CorrelatedSubqueryRewriter}): a bare node, with no label, no property and no predicate, in front of the patterns of
+   * the body, and its id in the {@code WHERE}. Such a body keeps the written walk: the answers it gives a user denied a type
+   * are the ones the edge-list fast path of the same expression gives, which follows the written walk (issue #11891). A bare
+   * node the {@code WHERE} does not pin by id is a scan of every vertex, the case the walk back is for.
+   */
+  private static boolean pinnedAsACorrelatedSubqueryDoes(final List<PathPattern> pathPatterns, final int patternIndex,
+      final String variable, final WhereClause whereClause) {
+    return CypherExecutionPlan.extractIdFilter(whereClause, variable) != null
+        && namedOnlyByBareNodes(pathPatterns, patternIndex, variable);
+  }
+
+  /**
+   * Whether every pattern before {@code patternIndex} that names the variable names it as a bare node, {@code (q)}: no label,
+   * no property, no predicate.
+   */
+  private static boolean namedOnlyByBareNodes(final List<PathPattern> pathPatterns, final int patternIndex, final String variable) {
+    for (int i = 0; i < patternIndex; i++) {
+      final PathPattern earlier = pathPatterns.get(i);
+      for (final NodePattern node : earlier.getNodes())
+        if (variable.equals(node.getVariable())
+            && (!earlier.isSingleNode() || node.hasLabels() || node.hasProperties() || node.hasWhereExpression()
+            || node.hasDynamicLabels() || node.getPropertiesParameterName() != null))
+          return false;
+    }
+    return true;
+  }
+
+  /**
    * Whether a fixed-length relationship of a pattern is one an earlier clause already bound (issue #14347): the row then holds the
    * one edge it can match, so a plan can start from that edge's ends. A variable-length or quantified relationship binds a list.
    */
@@ -1196,18 +1285,23 @@ final class MatchStepBuilder {
    * Whether a chain of two or more fixed-length hops is planned back to front (issue #13621): its first node is new to the row
    * and its last node is one the row already holds, so the written order starts from a scan of every vertex the first node
    * allows, repeated for every input row, and expands all of them to find the few that reach the bound node. Read from the
-   * bound node the same chain is a walk of its relationships. A last relationship an earlier clause bound counts as a bound last
-   * node (issue #14347): the reversed chain starts from the end of that edge. A single hop has its own rules (the bound-target reversal below
-   * and issue #12149). A chain with a path variable or a path mode keeps the written order, which is the order of the path it
+   * bound node the same chain is a walk of its relationships. The row holds a node when a clause before the MATCH bound it or,
+   * in a MATCH of several patterns, an earlier pattern of it did (issue #14403). A last relationship an earlier clause bound
+   * counts as a bound last node (issue #14347): the reversed chain starts from the end of that edge. A single hop has its own
+   * rules (the bound-target reversal below and issue #12149). A chain with a path variable or a path mode keeps the written
+   * order, which is the order of the path it
    * binds, and so does one with a variable-length or quantified hop, whose relationship lists follow the written direction.
    * A first node an index seek or an id answers stays where it is: one lookup per row is no worse than the walk. So does one
    * that carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map of properties), as the
    * reversed chain reaches it through a hop, and so does a chain whose other nodes or relationships read a variable of the chain
    * in a property map or an inline WHERE, which the reversed chain would check before it binds that variable.
    */
-  private boolean startsFromBoundLastNode(final PathPattern pathPattern, final AbstractExecutionStep stepBeforeMatch,
-      final WhereClause whereClause, final Set<String> boundVariables, final Set<String> matchVariables) {
-    if (stepBeforeMatch == null || pathPattern instanceof ShortestPathPattern || pathPattern.hasPathVariable()
+  private boolean startsFromBoundLastNode(final List<PathPattern> pathPatterns, final int patternIndex,
+      final AbstractExecutionStep stepBeforeMatch, final WhereClause whereClause, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final PathPattern pathPattern = pathPatterns.get(patternIndex);
+    if ((stepBeforeMatch == null && matchVariables.isEmpty()) || pathPattern instanceof ShortestPathPattern
+        || pathPattern.hasPathVariable()
         || pathPattern.getPathMode() != null || pathPattern.getRelationshipCount() < 2)
       return false;
     for (final RelationshipPattern relationship : pathPattern.getRelationships())
@@ -1217,7 +1311,8 @@ final class MatchStepBuilder {
     final String lastVar = pathPattern.getLastNode().getVariable();
     // Issue #14347: a last relationship an earlier clause bound pins the chain's far end as a bound last node does, unless the
     // first relationship is bound too, which seeds the chain as written
-    final boolean lastNodeBound = lastVar != null && (boundVariables.contains(lastVar) || matchVariables.contains(lastVar));
+    final boolean lastNodeBound = rowHoldsLastNode(pathPatterns, patternIndex, lastVar, stepBeforeMatch, whereClause, boundVariables,
+        matchVariables);
     if (!lastNodeBound && (!isBoundRelationship(pathPattern.getRelationship(pathPattern.getRelationshipCount() - 1), boundVariables)
         || isBoundRelationship(pathPattern.getRelationship(0), boundVariables)))
       return false;
