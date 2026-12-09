@@ -67,9 +67,11 @@ public class BackupRetentionManager {
    * default {@code <db>-backup-<timestamp>.zip} name, because the retention policy reads its age from that name; a partial one
    * has no such reader. An on-demand backup may carry a name of the caller's own ({@code BACKUP DATABASE 'mybackup.zip'}), and
    * the partial it leaves when it is killed is as unreachable as any other, so asking for the default name here left it on disk
-   * for good (issue #13533).
+   * for good (issue #13533). Nor is the {@code .zip} extension required of that name ({@code BACKUP DATABASE 'nightly.bak'} and
+   * {@code BACKUP DATABASE 'nightly'} are accepted as they are), and the backup names its partial {@code <backupFile>.partial}
+   * whatever the backup file is called, so the suffix is the only thing that tells a partial archive apart (issue #15237).
    */
-  private static final FilenameFilter PARTIAL_FILE_FILTER = (dir, name) -> name.endsWith(".zip" + PARTIAL_SUFFIX);
+  private static final FilenameFilter PARTIAL_FILE_FILTER = (dir, name) -> name.endsWith(PARTIAL_SUFFIX);
 
   private final String                            backupDirectory;
   private final Map<String, DatabaseBackupConfig> databaseConfigs;
@@ -211,9 +213,9 @@ public class BackupRetentionManager {
    * (the default) no retention runs, so this is the only thing that can remove what a crashed one left. The caller must hold the
    * database's BACKUP slot, which is what keeps it from running next to a backup of that database on this server.
    * <p>
-   * Every file named {@code *.zip.partial} in the directory is a candidate, not only one under the default archive name (issue
-   * #13533): the directory is the one this server keeps the backups of that database in, and a backup given a name of its own
-   * writes its partial there too.
+   * Every file named {@code *.partial} in the directory is a candidate, not only one under the default archive name (issue
+   * #13533) and not only one whose name ends {@code .zip} (issue #15237): the directory is the one this server keeps the backups
+   * of that database in, and a backup given a name of its own writes its partial there too, named after whatever that name is.
    *
    * @param dbBackupDir the backup directory of ONE database; a missing one is nothing to sweep
    *
