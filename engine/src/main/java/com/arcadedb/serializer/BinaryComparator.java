@@ -21,7 +21,10 @@ package com.arcadedb.serializer;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.opencypher.temporal.CypherDate;
+import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
@@ -55,6 +58,16 @@ import java.util.function.BiPredicate;
 import static com.arcadedb.utility.CollectionUtils.arrayToList;
 
 public class BinaryComparator {
+  /** What {@link #compareInstants} answers when either operand has no exact instant. */
+  private static final int      NOT_INSTANTS    = Integer.MIN_VALUE;
+  /** {@link #epochSecond} of a value that is no point in time: no instant has it. */
+  private static final long     NO_EPOCH_SECOND = Long.MIN_VALUE;
+  /**
+   * {@code java.sql.Timestamp}, which holds nanoseconds its {@code Date.getTime()} drops, or null on a runtime image without the
+   * java.sql module: looked up rather than named, so this class links without it.
+   */
+  private static final Class<?> SQL_TIMESTAMP   = optionalClass("java.sql.Timestamp");
+
   public int compare(final Object value1, final byte type1, final Object value2, final byte type2) {
     if (value1 == null) {
       if (value2 == null)
@@ -399,15 +412,10 @@ public class BinaryComparator {
     return value instanceof OffsetDateTime offset ? offset.toZonedDateTime() : (ZonedDateTime) value;
   }
 
-  /** What {@link #compareInstants} answers when either operand has no exact instant. */
-  private static final int NOT_INSTANTS = Integer.MIN_VALUE;
-
-  /** {@link #epochSecond} of a value that is no point in time: no instant has it. */
-  private static final long NO_EPOCH_SECOND = Long.MIN_VALUE;
-
   /**
    * Two points in time by their epoch second, then by their nanosecond, which the full range of every java.time value has:
-   * {@link #NOT_INSTANTS} when either operand is not one, left to the timestamp conversion. Nothing is allocated.
+   * {@link #NOT_INSTANTS} when either operand is not one, left to the timestamp conversion. Nothing is allocated, but for a
+   * {@code java.sql.Timestamp}.
    */
   private static int compareInstants(final Object a, final Object b) {
     final long secondA = epochSecond(a);
@@ -420,12 +428,30 @@ public class BinaryComparator {
     return result != 0 ? result : Integer.compare(nanoOfSecond(a), nanoOfSecond(b));
   }
 
-  /** A date-time text as the date-time it names, exactly as the timestamp conversion parses it; any other value as it is. */
+  /**
+   * A date-time text as the date-time it names, exactly as the timestamp conversion parses it, and a bare epoch count as the instant
+   * it names at the precision its digit count tells, exactly too: converted to nanoseconds, a count of seconds past 2262-04-11
+   * saturated and compared equal to every date-time past it (issue #15004). Any other value as it is. Throws what the timestamp
+   * conversion throws for a text it cannot read.
+   */
   private static Object pointInTime(final Object value) {
-    return value instanceof String string && !FileUtils.isLong(string) ? DateUtils.parseDateTime(null, string) : value;
+    if (!(value instanceof String string))
+      return value;
+    return FileUtils.isLong(string) ? DateUtils.epochCountAsInstant(Long.parseLong(string)) : DateUtils.parseDateTime(null, string);
   }
 
-  /** The epoch second of a DATE (its UTC midnight) or of a date-time, {@link #NO_EPOCH_SECOND} for any other value. */
+  private static Class<?> optionalClass(final String name) {
+    try {
+      return Class.forName(name);
+    } catch (final ClassNotFoundException | LinkageError e) {
+      return null;
+    }
+  }
+
+  /**
+   * The epoch second of a DATE (its UTC midnight) or of a date-time, an openCypher one included, {@link #NO_EPOCH_SECOND} for any
+   * other value.
+   */
   private static long epochSecond(final Object value) {
     if (value instanceof LocalDateTime dateTime)
       return dateTime.toEpochSecond(ZoneOffset.UTC);
@@ -437,11 +463,19 @@ public class BinaryComparator {
       return zoned.toEpochSecond();
     if (value instanceof OffsetDateTime offset)
       return offset.toEpochSecond();
-    // the milliseconds, as the timestamp conversion reads a Date (a java.sql.Date has no toInstant())
+    // the milliseconds, as the timestamp conversion reads a Date (a java.sql.Date has no toInstant()). A java.sql.Timestamp has
+    // the same second there: its getTime() carries the milliseconds of its nanoseconds, never a whole second of them
     if (value instanceof Date date)
       return Math.floorDiv(date.getTime(), 1_000L);
     if (value instanceof Calendar calendar)
       return Math.floorDiv(calendar.getTimeInMillis(), 1_000L);
+    // last, so the engine's own classes pay nothing for them: the openCypher temporals that name a moment (issue #10441)
+    if (value instanceof CypherDateTime dateTime)
+      return dateTime.getValue().toEpochSecond();
+    if (value instanceof CypherLocalDateTime dateTime)
+      return dateTime.getValue().toEpochSecond(ZoneOffset.UTC);
+    if (value instanceof CypherDate date)
+      return date.getValue().toEpochDay() * 86_400L;
     return NO_EPOCH_SECOND;
   }
 
@@ -456,9 +490,16 @@ public class BinaryComparator {
     if (value instanceof OffsetDateTime offset)
       return offset.getNano();
     if (value instanceof Date date)
-      return (int) Math.floorMod(date.getTime(), 1_000L) * 1_000_000;
+      // a java.sql.Timestamp keeps the nanoseconds getTime() drops, which a comparison against a DATE read before (issue #11625)
+      return SQL_TIMESTAMP != null && SQL_TIMESTAMP.isInstance(date) ?
+          date.toInstant().getNano() :
+          (int) Math.floorMod(date.getTime(), 1_000L) * 1_000_000;
     if (value instanceof Calendar calendar)
       return (int) Math.floorMod(calendar.getTimeInMillis(), 1_000L) * 1_000_000;
+    if (value instanceof CypherDateTime dateTime)
+      return dateTime.getValue().getNano();
+    if (value instanceof CypherLocalDateTime dateTime)
+      return dateTime.getValue().getNano();
     return 0;
   }
 
@@ -924,7 +965,8 @@ public class BinaryComparator {
         throw new IllegalArgumentException(
             "Comparison between " + a.getClass().getName() + " and " + b.getClass().getName() + " not supported");
       // the untyped twin of the exact-instant arm of the typed compare(): the NANOS conversion below saturates outside 1677-2262,
-      // so two different instants there would compare equal (issues #11625, #15004)
+      // so two different instants there would compare equal (issues #11625, #15004). A string is the instant it names, a bare
+      // epoch count included, which is what an index range bound of a DATETIME key is converted to (numericStringAsDateTime)
       final int exact = compareInstants(pointInTime(a), pointInTime(b));
       if (exact != NOT_INSTANTS)
         return exact;
