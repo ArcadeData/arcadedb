@@ -113,6 +113,54 @@ class LabelWriteVetoIssue14975Test extends TestHelper {
   }
 
   @Test
+  void moveVertexWithSetRefusedCreateKeepsTheVertex() {
+    // MOVE VERTEX ... SET saves the record the statement built for the target type (#14552): that create is refused too
+    schema(true);
+    database.command("sql", "CREATE TRIGGER only_positive BEFORE CREATE ON TYPE B EXECUTE SQL 'SELECT ($record.x >= 0) AS ok'");
+
+    assertVetoed(() -> database.command("sql", "MOVE VERTEX (SELECT FROM A WHERE x = -1) TO TYPE:B SET y = 1"));
+    assertUnchanged("A", true);
+  }
+
+  @Test
+  void moveVertexWithSetAcceptedByTheTriggerStillMovesTheVertex() {
+    // The trigger judges the values the statement gave the moved vertex, not the ones of the original
+    schema(true);
+    database.command("sql", "CREATE TRIGGER only_positive BEFORE CREATE ON TYPE B EXECUTE SQL 'SELECT ($record.x >= 0) AS ok'");
+
+    database.transaction(() -> drain(() -> database.command("sql", "MOVE VERTEX (SELECT FROM A WHERE x = -1) TO TYPE:B SET x = 1")));
+    try (final ResultSet rs = database.query("opencypher", "MATCH (a:B)-[:E]->(b) RETURN a.x AS x, b.x AS y")) {
+      final Result row = rs.next();
+      assertThat(row.<Number>getProperty("x").longValue()).isEqualTo(1L);
+      assertThat(row.<Number>getProperty("y").longValue()).isEqualTo(5L);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  @Test
+  void moveVertexToBucketRefusedCreateKeepsTheVertex() {
+    schema(true);
+    database.command("sql", "CREATE TRIGGER only_positive BEFORE CREATE ON TYPE B EXECUTE SQL 'SELECT ($record.x >= 0) AS ok'");
+    final String bucketOfB = database.getSchema().getType("B").getBuckets(false).getFirst().getName();
+
+    assertVetoed(() -> database.command("sql", "MOVE VERTEX (SELECT FROM A WHERE x = -1) TO BUCKET:" + bucketOfB));
+    assertUnchanged("A", true);
+  }
+
+  @Test
+  void moveToBucketRefusedDeleteDoesNotDuplicateTheVertex() {
+    schema(true);
+    database.command("sql", "CREATE TRIGGER keep_a BEFORE DELETE ON TYPE A EXECUTE SQL 'SELECT ($record.x >= 0) AS ok'");
+    final String bucketOfB = database.getSchema().getType("B").getBuckets(false).getFirst().getName();
+    final Vertex vertex = database.query("sql", "SELECT FROM A WHERE x = -1").next().getVertex().orElseThrow();
+
+    // No transaction is open: the move opens and rolls back its own
+    final Throwable thrown = catchThrowable(() -> vertex.moveToBucket(bucketOfB));
+    assertThat(thrown).isInstanceOf(RecordVetoedException.class);
+    assertUnchanged("A", true);
+  }
+
+  @Test
   void moveToTypeRefusedCreateKeepsTheVertex() {
     schema(true);
     database.command("sql", "CREATE TRIGGER only_positive BEFORE CREATE ON TYPE B EXECUTE SQL 'SELECT ($record.x >= 0) AS ok'");
