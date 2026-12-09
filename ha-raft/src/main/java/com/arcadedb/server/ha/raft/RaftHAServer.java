@@ -50,8 +50,8 @@ import org.apache.ratis.proto.RaftProtos;
 import org.apache.ratis.proto.RaftProtos.RequestVoteReplyProto;
 import org.apache.ratis.proto.RaftProtos.RequestVoteRequestProto;
 import org.apache.ratis.protocol.ClientId;
-import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.protocol.GroupInfoReply;
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
@@ -3680,13 +3680,20 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * every {@code arcadedb.ha.healthCheckInterval}, and a read before it is no worse off than it was.
    * Anything that cannot be checked leaves {@code readIndex} as it is: a read must never be served from less than the
    * leader had committed.
+   * <p>
+   * That call is bounded by {@link #LEADER_COMMIT_PROBE_TIMEOUT_MS} and not by the budget of the caller (the client of a
+   * probe fixes its request timeout when it is built), so it is started only while the caller has budget left, and it can
+   * run past it by less than that timeout. A spent budget leaves the ReadIndex unchecked, which is what the read would have
+   * had without the check: the wait that follows then ends with the same refusal.
+   *
+   * @param remainingMs what is left of the budget of the caller, {@link Long#MAX_VALUE} when it has none
    */
-  long boundReadIndex(final long readIndex, final RaftPeerId replier) {
+  long boundReadIndex(final long readIndex, final RaftPeerId replier, final long remainingMs) {
     if (replier == null)
       return readIndex;
     if (replier.equals(getLocalPeerId()))
       return LeaderCommitIndex.boundReadIndex(readIndex, getCommitIndex());
-    if (!leaderCommitCacheAhead)
+    if (!leaderCommitCacheAhead || remainingMs <= 0)
       return readIndex;
     final RaftPeer peer = peerOf(replier);
     if (peer == null)

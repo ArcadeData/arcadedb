@@ -69,8 +69,8 @@ final class LeaderCommitIndex {
 
   /**
    * The commit index {@code serverId} reports in {@code reply}: the commit index of its log when the reply carries it,
-   * otherwise the cached figure bounded by the last entry or snapshot the log holds (a commit index cannot lie past
-   * either), otherwise the cached figure as it is.
+   * otherwise (the committed entry was purged) the index of its snapshot, which is then the commit index, otherwise
+   * {@link #UNKNOWN}. The cached figure is trusted only when the reply carries no log information at all.
    */
   static Reading read(final GroupInfoReply reply, final RaftPeerId serverId) {
     final long reported = RaftHAServer.reportedCommitIndexOf(reply.getCommitInfos(), serverId);
@@ -81,14 +81,13 @@ final class LeaderCommitIndex {
       if (log.hasCommitted())
         return new Reading(log.getCommitted().getIndex(), cached);
 
-      // The log does not hold the entry it committed last any more (compacted away). The bound is what it does hold.
-      long bound = UNKNOWN;
-      if (log.hasLastEntry())
-        bound = Math.max(bound, log.getLastEntry().getIndex());
+      // The log does not hold the entry it committed last any more: it was purged, and a log purges only what a snapshot
+      // covers, while a snapshot covers only what is committed. So the commit index IS the snapshot index. The last entry
+      // of the log is no stand-in for it: it can be one nobody has committed yet, and would count entries in flight as lag.
       if (log.hasLastSnapshot())
-        bound = Math.max(bound, log.getLastSnapshot().getIndex());
-      if (bound >= 0 && cached >= 0)
-        return new Reading(Math.min(cached, bound), cached);
+        return new Reading(log.getLastSnapshot().getIndex(), cached);
+      // Neither the committed entry nor a snapshot: nothing proves a commit index, and the cache is the very figure in doubt.
+      return new Reading(UNKNOWN, cached);
     }
     return new Reading(cached, cached);
   }

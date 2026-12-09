@@ -80,10 +80,12 @@ class LeaderCommitIndexTest {
     assertThat(reading.cacheIsAhead()).isFalse();
   }
 
-  // The committed entry may no longer be held by the log (compacted away): the cached figure is then bounded by what the log holds
+  // The committed entry may no longer be held by the log (purged): a log purges only what a snapshot covers and a snapshot
+  // covers only what is committed, so the commit index is the snapshot index, and an entry past it is not counted (review of
+  // PR #15394: entries still in flight must not read as lag on a follower that has applied everything committed)
   @Test
-  void withoutACommittedEntryTheCachedFigureIsBoundedByTheLastEntry() {
-    final GroupInfoReply reply = reply(STALE_CACHED, logInfoWithoutCommitted(REAL_COMMIT, REAL_COMMIT - 100));
+  void withoutACommittedEntryTheSnapshotIsTheCommitIndexAndNotTheLastEntry() {
+    final GroupInfoReply reply = reply(STALE_CACHED, logInfoWithoutCommitted(REAL_COMMIT + 200, REAL_COMMIT));
 
     final LeaderCommitIndex.Reading reading = LeaderCommitIndex.read(reply, leader.getId());
 
@@ -92,7 +94,7 @@ class LeaderCommitIndexTest {
   }
 
   @Test
-  void withoutACommittedEntryTheCachedFigureIsBoundedByTheSnapshotWhenTheLogIsEmpty() {
+  void withoutACommittedEntryTheSnapshotIsTheCommitIndexWhenTheLogIsEmpty() {
     final GroupInfoReply reply = reply(STALE_CACHED, logInfoWithoutCommitted(-1L, REAL_COMMIT));
 
     final LeaderCommitIndex.Reading reading = LeaderCommitIndex.read(reply, leader.getId());
@@ -102,23 +104,24 @@ class LeaderCommitIndexTest {
   }
 
   @Test
-  void withoutACommittedEntryAnHonestCachedFigureIsKept() {
-    final GroupInfoReply reply = reply(REAL_COMMIT - 3, logInfoWithoutCommitted(REAL_COMMIT, -1L));
-
-    final LeaderCommitIndex.Reading reading = LeaderCommitIndex.read(reply, leader.getId());
-
-    assertThat(reading.committed()).isEqualTo(REAL_COMMIT - 3);
-    assertThat(reading.cacheIsAhead()).isFalse();
-  }
-
-  // Nothing to check the cache against: it is all there is, as before
-  @Test
-  void withoutAnyLogInformationTheCachedFigureIsUsed() {
-    final GroupInfoReply reply = reply(REAL_COMMIT, RaftProtos.LogInfoProto.getDefaultInstance());
+  void withoutACommittedEntryAnHonestCacheAgreesWithTheSnapshot() {
+    final GroupInfoReply reply = reply(REAL_COMMIT, logInfoWithoutCommitted(REAL_COMMIT, REAL_COMMIT));
 
     final LeaderCommitIndex.Reading reading = LeaderCommitIndex.read(reply, leader.getId());
 
     assertThat(reading.committed()).isEqualTo(REAL_COMMIT);
+    assertThat(reading.cacheIsAhead()).isFalse();
+  }
+
+  // Neither a committed entry nor a snapshot: nothing proves a commit index, and the cache is the figure in doubt
+  @Test
+  void aLogWithNeitherACommittedEntryNorASnapshotProvesNothing() {
+    final GroupInfoReply reply = reply(STALE_CACHED, logInfoWithoutCommitted(REAL_COMMIT, -1L));
+
+    final LeaderCommitIndex.Reading reading = LeaderCommitIndex.read(reply, leader.getId());
+
+    assertThat(reading.isKnown()).isFalse();
+    assertThat(reading.committed()).isEqualTo(LeaderCommitIndex.UNKNOWN);
     assertThat(reading.cacheIsAhead()).isFalse();
   }
 
