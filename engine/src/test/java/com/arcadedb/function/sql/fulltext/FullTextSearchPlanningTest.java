@@ -447,6 +447,25 @@ class FullTextSearchPlanningTest {
           .hasSize(TENANT_B_DOCUMENTS - 15);
     }
 
+    // Regression: #15355. A search handed no limit (a RID order, or no LIMIT at all) leaves a condition no index lists to the
+    // records it loads row by row, as they are pulled: it must not load and test every match before the first row
+    @Test
+    void sqlFilterWithoutAnIndexAndWithoutALimitLoadsOnlyThePulledRows() {
+      createCorpus(1, false);
+      final String ridOrder = "SELECT FROM Doc WHERE " + SEARCH + " AND tenant = 'a' ORDER BY @rid LIMIT " + WANTED;
+      assertThat(recordsLoadedBy(ridOrder)).as("records loaded for LIMIT " + WANTED + " in RID order of " + DOCUMENTS + " matches")
+          .isLessThanOrEqualTo(WANTED + SLACK);
+      assertThat(tenantsOf(ridOrder)).containsOnly("a").hasSize(WANTED);
+
+      final long before = readRecords();
+      try (final ResultSet rs = database.query("sql", "SELECT FROM Doc WHERE " + SEARCH + " AND tenant = 'a'")) {
+        for (int i = 0; i < WANTED; i++)
+          assertThat(rs.next().<String>getProperty("tenant")).isEqualTo("a");
+      }
+      assertThat(readRecords() - before).as("records loaded for the first " + WANTED + " rows of an unlimited statement")
+          .isLessThanOrEqualTo(WANTED + SLACK);
+    }
+
     @Test
     void sqlConditionOnAPerRecordVariableIsNotPushedAsAConstant() {
       createCorpus(1, true);

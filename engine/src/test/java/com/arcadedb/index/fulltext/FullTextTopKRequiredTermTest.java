@@ -579,6 +579,54 @@ class FullTextTopKRequiredTermTest extends TestHelper {
     assertThat(readRecords() - before).isEqualTo(10);
   }
 
+  // Regression: #15355. The top-k walk does not count a bucket's matches, so the listing is read against an upper bound of them: a
+  // listing longer than the longest posting list but no longer than the matches is read, as the general path reads it, rather than
+  // refused for a load of every candidate. It is read only where a candidate would enter the heap, and never without a limit
+  @Test
+  void aListingIsReadAgainstAnUpperBoundOfTheMatchesWhereACandidateCompetes() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Split BUCKETS 2");
+      database.command("sql", "CREATE PROPERTY Split.body STRING");
+      database.command("sql", "CREATE PROPERTY Split.grp STRING");
+      database.command("sql", "CREATE INDEX ON Split (body) FULL_TEXT");
+      database.command("sql", "CREATE INDEX ON Split (grp) NOTUNIQUE");
+      // first bucket: every document holds one of the two words, three times in a short text (the best scores); 30 of its 40 are g1,
+      // more than either word's 20 postings
+      for (int i = 0; i < 40; i++)
+        database.newDocument("Split").set("body", i % 2 == 0 ? "alpha alpha alpha" : "beta beta beta").set("grp", i < 30 ? "g1" : "g2")
+            .save("Split_0");
+      // second bucket: one occurrence in a long text, so none of its documents can enter the best five of the first bucket
+      for (int i = 0; i < 40; i++)
+        database.newDocument("Split").set("body", "alpha " + "filler ".repeat(20 + i)).set("grp", "g1").save("Split_1");
+    });
+    final int best = database.getSchema().getBucketByName("Split_0").getFileId();
+    final int worst = database.getSchema().getBucketByName("Split_1").getFileId();
+    final TypeIndex index = FullTextSearch.resolveFullTextIndex(database, "Split[body]");
+    final List<LSMTreeFullTextIndex> bucketIndexes = FullTextSearch.getBucketIndexes(index);
+    assertThat(bucketIndexes.getFirst().getAssociatedBucketId()).as("the bucket of the best matches is scored first").isEqualTo(best);
+    final String q = "alpha beta";
+
+    final Map<RID, Float> expected = new HashMap<>();
+    for (final Map.Entry<RID, Float> match : general(index, q, -1, null).entrySet())
+      if ("g1".equals(database.lookupByRID(match.getKey(), true).asDocument().getString("grp")))
+        expected.put(match.getKey(), match.getValue());
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final RIDFilter filter = RIDFilter.resolve(List.of(), RecordPredicateRidSet.of(Map.of("grp", "g1"), null, "test", context), context);
+    final long before = readRecords();
+    final Map<RID, Float> top = FullTextTopKSearch.search(bucketIndexes, q, 5, WorkGuard.forCommandDeadline(null), null, filter);
+    assertThat(readRecords() - before).as("records loaded with an exact listing longer than the longest posting list").isZero();
+    assertThat(top).isNotNull();
+    assertThat(rankedEntries(top, 5)).isEqualTo(rankedEntries(expected, 5));
+    assertThat(filter.decidesBucket(best)).as("the bucket whose candidates enter the heap is listed").isTrue();
+    assertThat(filter.decidesBucket(worst)).as("a bucket none of whose candidates enters the heap reads no listing").isFalse();
+
+    // without a limit every match would enter the heap and be tested on its loaded record: the general path keeps the search
+    final RIDFilter unbounded = RIDFilter.resolve(List.of(), RecordPredicateRidSet.matching(record -> true, context), context);
+    assertThat(FullTextTopKSearch.search(bucketIndexes, q, -1, WorkGuard.forCommandDeadline(null), null, unbounded)).isNull();
+  }
+
   private long readRecords() {
     return ((Number) ((DatabaseInternal) database).getStats().get("readRecord")).longValue();
   }

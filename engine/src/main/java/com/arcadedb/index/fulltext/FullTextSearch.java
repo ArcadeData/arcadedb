@@ -252,8 +252,10 @@ public class FullTextSearch {
    * With a {@code ridFilter} the matches it rejects are dropped before they are scored and before the limit picks the best
    * ones, and a bucket it rejects as a whole is not scored at all (issue #9909). The corpus statistics are still those of
    * every match, so a match scores the same with and without the filter. A filter with a predicate on the records lists each
-   * bucket's candidates once its matches are known (issue #11069): a bucket it cannot decide exactly that way is answered
-   * without the limit, all of its matches the listing keeps, for the caller to test on the records it loads.
+   * bucket's candidates once its matches are known (issue #11069). A disjunction of terms with a limit is answered by
+   * {@link FullTextTopKSearch}, which tests the predicate on the records of a bucket the listing does not decide exactly as their
+   * scores would enter the best {@code limit} (issue #15355), so every match it returns passes it; any other search answers such
+   * a bucket without the limit, all of its matches the listing keeps, for the caller to test on the records it loads.
    *
    * @param restrictedFields the properties an unqualified clause is searched in, or null for every indexed property
    * @param ridFilter        the filter the matches' RIDs must pass, or null to keep every match

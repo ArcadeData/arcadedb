@@ -202,8 +202,9 @@ public final class RIDFilter {
   }
 
   /**
-   * Lists the predicate's candidates in bucket {@code bucketId}, where the search found {@code matches} matches, if no more
-   * than that many: from then on {@link #accepts} decides the matches of the bucket against the listing. Nothing to do
+   * Lists the predicate's candidates in bucket {@code bucketId}, where the search found {@code matches} matches (or, for a search
+   * that does not count them, an upper bound of them: {@code FullTextTopKSearch}, issue #15355), if no more than that many: from
+   * then on {@link #accepts} decides the matches of the bucket against the listing. Nothing to do
    * without a predicate, or for a bucket listed already (the first listing is kept, so a search repeated without its limit
    * decides the bucket the same way).
    */
@@ -228,7 +229,8 @@ public final class RIDFilter {
 
   /**
    * {@link #accepts}, and for a RID of a bucket no listing decides, the predicate tested on its record, which is
-   * loaded for it.
+   * loaded for it (issue #15355). The answer is remembered by the predicate, so a later {@link #acceptsRecord} of the same record
+   * does not test it again.
    */
   public boolean acceptsLoading(final RID rid) {
     if (!accepts(rid))

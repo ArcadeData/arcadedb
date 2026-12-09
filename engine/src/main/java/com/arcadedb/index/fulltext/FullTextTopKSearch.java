@@ -73,7 +73,8 @@ final class FullTextTopKSearch {
   /**
    * The best {@code limit} matches of the query with their scores, or every match without a limit ({@code limit < 1}); null when
    * the query is not a disjunction of terms, alone or ANDed with required terms (see {@link FullTextQueryExecutor#termShape}), or
-   * the filter has a predicate on the records, for the caller to take the general path.
+   * the filter has a predicate on the records and there is no limit, for the caller to take the general path. With a limit, the
+   * predicate is decided here: every match returned passes it (issue #15355).
    */
   static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter) {
@@ -98,9 +99,13 @@ final class FullTextTopKSearch {
   private static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final long[] exactScores,
       final FullTextPostingsReuse reuse) {
-    // A predicate on the records does not leave the top-k path (issue #15355). A candidate is tested, loading its record when no
-    // index listing decides its bucket, only once its score would enter the heap (see Scorer.scoreBucket), so the threshold
-    // rises on accepted records alone and the pruning stays exact.
+    // A predicate on the records keeps a limited search on the top-k path (issue #15355): a candidate is tested, loading its record
+    // when no index listing decides its bucket, only once its score would enter the heap (see Scorer.scoreBucket), so the threshold
+    // rises on accepted records alone and the pruning stays exact. Without a limit every match enters the heap, so the same test
+    // would load every match before the first row: the general path keeps them for the caller, which tests each record as it
+    // loads it, row by row
+    if (limit < 1 && ridFilter != null && ridFilter.hasRecordPredicate())
+      return null;
     final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
     if (!first.isBM25())
       return null;
@@ -175,23 +180,6 @@ final class FullTextTopKSearch {
       final int bucketId = ftIndex.getAssociatedBucketId();
       if (ridFilter != null && !ridFilter.acceptsBucket(bucketId))
         continue;
-      if (ridFilter != null && ridFilter.hasRecordPredicate()) {
-        // Lets an index list the predicate's candidates of the bucket, as the general path does, so that none of them is loaded.
-        // The general path passes the bucket's matches, which are not counted here. The bound only limits how much of the index
-        // the listing may read, never which records are accepted, so an estimate is safe: the shortest required list (no fewer
-        // than the matches), or without a required token the longest list (no more than the matches)
-        long shortestRequired = Long.MAX_VALUE;
-        long longest = 0;
-        for (int t = 0; t < tokenCount; ++t) {
-          final long size = postings[bucket][t].size();
-          if (required[t])
-            shortestRequired = Math.min(shortestRequired, size);
-          else
-            longest = Math.max(longest, size);
-        }
-        final long matchesBound = shortestRequired != Long.MAX_VALUE ? shortestRequired : longest;
-        ridFilter.listBucket(bucketId, (int) Math.min(Integer.MAX_VALUE, matchesBound));
-      }
       scorer.scoreBucket(ftIndex, bucketId, postings[bucket]);
     }
     if (exactScores != null)
@@ -256,8 +244,16 @@ final class FullTextTopKSearch {
       // The lists of this bucket that hold a posting, and the largest contribution of each
       int lists = 0;
       int optionalLists = 0;
+      // an upper bound of the bucket's matches: the shortest required list, or without a required token every optional posting
+      long shortestRequired = Long.MAX_VALUE;
+      long optionalPostings = 0;
       for (int t = 0; t < tokenCount; ++t) {
-        if (postings[t].size() > 0) {
+        final int size = postings[t].size();
+        if (requiredToken[t])
+          shortestRequired = Math.min(shortestRequired, size);
+        else
+          optionalPostings += size;
+        if (size > 0) {
           ++lists;
           if (!requiredToken[t])
             ++optionalLists;
@@ -267,6 +263,16 @@ final class FullTextTopKSearch {
       }
       if (optionalLists == 0)
         return;
+
+      // A predicate on the records is listed through an index, as the general path lists it, so that a bucket the listing decides
+      // loads no record. The general path counts the bucket's matches first and passes them; this walk does not count them, so it
+      // passes the upper bound above: a listing the general path reads is never refused for a load of every candidate, and the
+      // index entries it may read are at most the postings this search read already. The bound limits only how much of the index
+      // is read, never which records are accepted. The listing is read by the first candidate that would enter the heap, so a
+      // bucket none of whose matches gets that far reads no index entry at all
+      boolean listed = ridFilter == null || !ridFilter.hasRecordPredicate();
+      final int listingBound = (int) Math.min(Integer.MAX_VALUE,
+          shortestRequired != Long.MAX_VALUE ? shortestRequired : optionalPostings);
 
       final int[] token = new int[lists];
       final boolean[] required = new boolean[lists];
@@ -415,8 +421,15 @@ final class FullTextTopKSearch {
             final float score = (float) (nonEssential == 0 && !hasRequired ? partial : exactScore(document));
             if (!top.beats(score, bucketId, document))
               continue;
-            if (ridFilter != null && !ridFilter.acceptsLoading(new DatabaseRID(ftIndex.getDatabase(), bucketId, document)))
-              continue;
+            if (ridFilter != null) {
+              if (!listed) {
+                ridFilter.listBucket(bucketId, listingBound);
+                listed = true;
+              }
+              // tested only now, so that the threshold rises on accepted records alone (issue #15355)
+              if (!ridFilter.acceptsLoading(new DatabaseRID(ftIndex.getDatabase(), bucketId, document)))
+                continue;
+            }
             top.add(score, bucketId, document);
           }
         }
