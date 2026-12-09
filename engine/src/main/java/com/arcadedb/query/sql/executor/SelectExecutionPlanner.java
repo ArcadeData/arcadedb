@@ -5987,7 +5987,7 @@ public class SelectExecutionPlanner {
       // A BY ITEM/KEY/VALUE property holds one entry per element and none for an empty collection: walked in order, the index
       // repeats the records with several elements and misses those with none, whichever of its properties is sorted on, and
       // the null sub-plan below only adds the records whose properties are all null (issue #12518)
-      if (hasExpandedProperty(indexFields))
+      if (IndexSearchDescriptor.hasExpandedProperty(indexFields))
         continue;
       if (indexFields.size() < info.orderBy.getItems().size()) {
         continue;
@@ -6514,7 +6514,7 @@ public class SelectExecutionPlanner {
           continue;
         // A BY ITEM/KEY/VALUE property holds one entry per element and none for an empty collection: walked, the index repeats
         // records and misses others. The whole-index walk could pick it, so its presence keeps the current plan there too
-        if (hasExpandedProperty(properties)) {
+        if (IndexSearchDescriptor.hasExpandedProperty(properties)) {
           expandedLeadingIndex = true;
           continue;
         }
@@ -6614,7 +6614,7 @@ public class SelectExecutionPlanner {
     final List<Object[]> keys = new ArrayList<>();
     try {
       final List<String> properties = index.getPropertyNames();
-      if (hasExpandedProperty(properties))
+      if (IndexSearchDescriptor.hasExpandedProperty(properties))
         return -1;
 
       // p IS NOT NULL reads the whole index (issue #12285)
@@ -6705,7 +6705,7 @@ public class SelectExecutionPlanner {
   private static long countRangeEntries(final IndexSearchDescriptor search, final TypeIndex index, final long cap,
       final CommandContext context) {
     final List<String> properties = index.getPropertyNames();
-    if (properties.size() != 1 || hasExpandedProperty(properties))
+    if (properties.size() != 1 || IndexSearchDescriptor.hasExpandedProperty(properties))
       return -1;
 
     final List<BooleanExpression> conditions = new ArrayList<>(2);
@@ -6786,14 +6786,6 @@ public class SelectExecutionPlanner {
       return NO_BOUND;
     final Object value = bound.execute((Result) null, context);
     return value == null || MultiValue.isMultiValue(value) ? NO_BOUND : value;
-  }
-
-  /** Whether an index property is a BY ITEM, BY KEY or BY VALUE expansion of a collection, which holds one entry per element. */
-  private static boolean hasExpandedProperty(final List<String> indexProperties) {
-    for (final String property : indexProperties)
-      if (!Index.basePropertyName(property).equals(property))
-        return true;
-    return false;
   }
 
   private static long countUpTo(final IndexCursor cursor, final long max) {
@@ -7143,9 +7135,8 @@ public class SelectExecutionPlanner {
     if (holdsFoldedKeys(index))
       return null;
     final List<String> indexProperties = index.getPropertyNames();
-    for (final String property : indexProperties)
-      if (!Index.basePropertyName(property).equals(property))
-        return null;
+    if (IndexSearchDescriptor.hasExpandedProperty(indexProperties))
+      return null;
 
     final AndBlock keyFilter = new AndBlock();
     boolean allEquality = true;
@@ -7350,7 +7341,7 @@ public class SelectExecutionPlanner {
         || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
       return null;
     final List<String> properties = index.getPropertyNames();
-    if (properties.size() != 1 || hasExpandedProperty(properties))
+    if (properties.size() != 1 || IndexSearchDescriptor.hasExpandedProperty(properties))
       return null;
     final String propertyName = properties.getFirst();
 
