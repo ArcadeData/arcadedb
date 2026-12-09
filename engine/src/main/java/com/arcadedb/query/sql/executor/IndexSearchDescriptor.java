@@ -60,9 +60,15 @@ public class IndexSearchDescriptor {
    */
   public boolean duplicateResultsForRecord() {
     final List<String> properties = getIndex().getPropertyNames();
-    if (properties == null || properties.isEmpty())
-      return false;
-    return properties.size() > 1 || !properties.getFirst().equals(Index.basePropertyName(properties.getFirst()));
+    return properties.size() > 1 || hasExpandedProperty(properties);
+  }
+
+  /** Whether an index property is a BY ITEM, BY KEY or BY VALUE expansion of a collection, which holds one entry per element. */
+  static boolean hasExpandedProperty(final List<String> indexProperties) {
+    for (final String property : indexProperties)
+      if (!Index.basePropertyName(property).equals(property))
+        return true;
+    return false;
   }
 
   protected Index getIndex() {
