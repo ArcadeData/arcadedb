@@ -119,7 +119,12 @@ public class FunctionCall extends SimpleNode {
       record = targetObjects;
     }
 
-    if (record == null) {
+    if (record == null && SuffixIdentifier.probesEveryRead(context)) {
+      // Asked what the call reads with no record: the implicit $current (in a sub-query, the row of the enclosing statement) is not
+      // the record, and a traversal reads the record it starts from (issue #13423)
+      if (isTraverseFunction(context))
+        throw SuffixIdentifier.needsARecord("traversal '" + name + "()'");
+    } else if (record == null) {
       final Object current = context == null ? null : context.getVariable("current");
       if (current != null) {
         if (current instanceof Identifiable) {
