@@ -227,6 +227,67 @@ class CypherInScalarPropertyTest extends TestHelper {
     assertThatThrownBy(() -> flags("RETURN 5 IN $p AS r", Map.of("p", 5))).hasStackTraceContaining("got INTEGER");
   }
 
+  /**
+   * A CALL { } body sees only the names it imports (issue #14912): a variable of the outside bound to a stored value is one inside
+   * the body that imports it, and a name the body binds for itself is not that variable, so what Neo4j types there stays refused.
+   */
+  @Test
+  void aCallBodySeesOnlyTheVariablesItImports() {
+    database.getSchema().createVertexType("In");
+    database.transaction(() -> database.command("opencypher", "CREATE (:In {i: 5})").close());
+
+    for (final String query : new String[] {
+        "MATCH (n:In) WITH n.i AS x CALL (x) { RETURN 5 IN x AS r } RETURN r",
+        "MATCH (n:In) WITH n.i AS x CALL (*) { RETURN 5 IN x AS r } RETURN r",
+        "MATCH (n:In) WITH n.i AS x CALL { WITH x RETURN 5 IN x AS r } RETURN r",
+        "MATCH (n:In) WITH n.i AS x CALL (x) { RETURN 5 IN x AS r UNION RETURN 5 IN x AS r } RETURN r" })
+      assertThat(flags(query, Map.of())).as(query).containsExactly(true);
+
+    for (final String query : new String[] {
+        // x is the node the body matches, not the stored value of the outside
+        "MATCH (n:In) WITH n.i AS x CALL { MATCH (x:In) RETURN 5 IN x AS r } RETURN r",
+        "MATCH (n:In) WITH n.i AS x CALL () { MATCH (x:In) RETURN 5 IN x AS r } RETURN r",
+        "MATCH (n:In) WITH n.i AS x, n.i AS y CALL (y) { MATCH (x:In) RETURN 5 IN x AS r } RETURN r",
+        "MATCH (n:In) WITH n.i AS x CALL { MATCH (x:In) RETURN 5 IN x AS r UNION MATCH (x:In) RETURN 5 IN x AS r } RETURN r" })
+      assertThatThrownBy(() -> flags(query, Map.of())).as(query).hasStackTraceContaining("IN requires a list");
+  }
+
+  /**
+   * A name bound to a stored value that another clause binds again is no longer that value (issue #14912): the loop variable of a
+   * FOREACH is the element inside its body, and a subquery or a procedure that returns the name is refused when the statement is
+   * parsed.
+   */
+  @Test
+  void aNameBoundAgainByAnotherClauseIsNotTheStoredValue() {
+    database.getSchema().createVertexType("In");
+    database.transaction(() -> database.command("opencypher", "CREATE (:In {i: 5})").close());
+
+    // the body reads the variable of the outside
+    database.transaction(() -> assertThat(commandFlags(
+        "MATCH (n:In) WITH n, n.i AS x FOREACH (y IN [1] | SET n.g = 5 IN x) RETURN n.g AS r")).containsExactly(true));
+    database.transaction(() -> assertThat(commandFlags(
+        "MATCH (n:In) WITH n.i AS x CALL { MATCH (m:In) RETURN m AS y } RETURN 5 IN x AS r")).containsExactly(true));
+
+    // x is the node the loop walks, which is no list
+    assertThatThrownBy(() -> database.transaction(
+        () -> commandFlags("MATCH (n:In) WITH n, n.i AS x FOREACH (x IN [n] | SET n.f = 5 IN x) RETURN true AS r")))
+        .hasStackTraceContaining("IN requires a list");
+
+    for (final String query : new String[] {
+        "MATCH (n:In) WITH n.i AS x CALL { MATCH (m:In) RETURN m AS x } RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS x CALL db.labels() YIELD label AS x RETURN 5 IN x AS r" })
+      assertThatThrownBy(() -> commandFlags(query)).as(query).hasStackTraceContaining("VariableAlreadyBound");
+  }
+
+  private List<Boolean> commandFlags(final String query) {
+    final List<Boolean> flags = new ArrayList<>();
+    try (final ResultSet rs = database.command("opencypher", query)) {
+      while (rs.hasNext())
+        flags.add(rs.next().getProperty("r"));
+    }
+    return flags;
+  }
+
   private long count(final String query, final Map<String, Object> parameters) {
     try (final ResultSet rs = database.query("opencypher", query, parameters)) {
       return ((Number) rs.next().getProperty("c")).longValue();

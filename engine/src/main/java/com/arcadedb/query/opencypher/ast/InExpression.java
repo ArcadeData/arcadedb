@@ -206,7 +206,8 @@ public class InExpression implements BooleanExpression {
             return known;
         }
       }
-      valuesToCheck = listOperand(listValue, rightSideTypedAtRunTime);
+      // A list is its own elements whatever the right side is: the flag, a volatile, is read only for a value that is none
+      valuesToCheck = listValue instanceof Collection<?> collection ? collection : listOperand(listValue, rightSideTypedAtRunTime);
     } else {
       // Multiple expressions (parsed list literal items)
       final List<Object> evaluated = new ArrayList<>(list.size());
@@ -354,8 +355,9 @@ public class InExpression implements BooleanExpression {
         case "head", "last" -> call.getArguments().size() == 1 && holdsTypedAtRunTime(call.getArguments().getFirst(), values, lists);
         default -> false;
       };
-      case CaseExpression caseExpression -> isTypedAtRunTime(caseExpression.getElseExpression(), values, lists)
-          || caseExpression.getAlternatives().stream().anyMatch(a -> isTypedAtRunTime(a.getThenExpression(), values, lists));
+      // A CASE answers the value of one of its branches, so it is typed at run time as soon as one of them is
+      case CaseExpression caseExpression ->
+          isTypedAtRunTime(caseExpression.getElseExpression(), values, lists) || anyBranchTypedAtRunTime(caseExpression, values, lists);
       // + of a value typed at run time may be a list concatenation as well as a sum
       case ArithmeticExpression arithmetic -> arithmetic.getOperator() == ArithmeticExpression.Operator.ADD && (
           isTypedAtRunTime(arithmetic.getLeft(), values, lists) || isTypedAtRunTime(arithmetic.getRight(), values, lists));
@@ -371,7 +373,7 @@ public class InExpression implements BooleanExpression {
    */
   public static boolean holdsTypedAtRunTime(final Expression expression, final Set<String> values, final Set<String> lists) {
     return switch (expression) {
-      case ListExpression list -> list.getElements().stream().anyMatch(e -> e instanceof ListExpression || isTypedAtRunTime(e, values, lists));
+      case ListExpression list -> anyElementTypedAtRunTime(list.getElements(), values, lists);
       case FunctionCallExpression call when "collect".equals(call.getFunctionName()) -> anyTypedAtRunTime(call.getArguments(), values, lists);
       case VariableExpression variable -> lists.contains(variable.getVariableName());
       case null, default -> false;
@@ -398,9 +400,27 @@ public class InExpression implements BooleanExpression {
     return copy;
   }
 
+  // Plain loops, no stream: the check without variables is asked on every row by a slice and by a comprehension
   private static boolean anyTypedAtRunTime(final List<Expression> expressions, final Set<String> values, final Set<String> lists) {
-    for (final Expression expression : expressions)
-      if (isTypedAtRunTime(expression, values, lists))
+    for (int i = 0; i < expressions.size(); i++)
+      if (isTypedAtRunTime(expressions.get(i), values, lists))
+        return true;
+    return false;
+  }
+
+  private static boolean anyElementTypedAtRunTime(final List<Expression> elements, final Set<String> values,
+      final Set<String> lists) {
+    for (int i = 0; i < elements.size(); i++)
+      if (elements.get(i) instanceof ListExpression || isTypedAtRunTime(elements.get(i), values, lists))
+        return true;
+    return false;
+  }
+
+  private static boolean anyBranchTypedAtRunTime(final CaseExpression caseExpression, final Set<String> values,
+      final Set<String> lists) {
+    final List<CaseAlternative> alternatives = caseExpression.getAlternatives();
+    for (int i = 0; i < alternatives.size(); i++)
+      if (isTypedAtRunTime(alternatives.get(i).getThenExpression(), values, lists))
         return true;
     return false;
   }

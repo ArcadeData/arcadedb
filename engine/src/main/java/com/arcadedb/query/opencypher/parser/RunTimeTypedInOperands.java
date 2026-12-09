@@ -22,14 +22,18 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.LoadCSVClause;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
+import com.arcadedb.query.opencypher.ast.SubqueryClause;
+import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 
-import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -43,14 +47,25 @@ import java.util.Set;
  * ({@link InExpression#holdsTypedAtRunTime}) or a parameter, whose elements Neo4j types as ANY. A name bound any other way (a
  * literal, which the parameterizer turns into a parameter, a parameter, a pattern element, a stored list unwound) is neither, so its
  * refusal stays as it was.
+ * <p>
+ * The body of an {@code EXISTS}, {@code COUNT} or {@code COLLECT} sees the whole outer row, so it keeps the names. A
+ * {@code CALL { }} body sees only what it imports: a name it does not import is its own there ({@code CALL { MATCH (x) ... }}), and
+ * is not the stored value the outside bound to it.
  */
 final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
-  private final Set<String> values;
-  private final Set<String> lists;
+  private final Set<String>    values;
+  private final Set<String>    lists;
+  // The CALL { } clause whose body the walk is about to enter, null everywhere else
+  private final SubqueryClause callSubquery;
 
   private RunTimeTypedInOperands(final Set<String> values, final Set<String> lists) {
+    this(values, lists, null);
+  }
+
+  private RunTimeTypedInOperands(final Set<String> values, final Set<String> lists, final SubqueryClause callSubquery) {
     this.values = values;
     this.lists = lists;
+    this.callSubquery = callSubquery;
   }
 
   static void mark(final CypherStatement statement) {
@@ -69,6 +84,32 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
   }
 
   @Override
+  public CypherExpressionWalker.Visitor forCallSubquery(final SubqueryClause clause) {
+    // nothing is tracked, so nothing can leak into the body
+    return values.isEmpty() && lists.isEmpty() ? this : new RunTimeTypedInOperands(values, lists, clause);
+  }
+
+  @Override
+  public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
+    // A UNION body is entered as a whole and then once per branch, and it is the branch that opens with an importing WITH or not
+    if (callSubquery == null || nested instanceof UnionStatement)
+      return this;
+    final List<String> imported = callSubquery.getScopeVariables();
+    if (imported == null)
+      // An importing WITH opens the body on the whole scope and narrows it to what it names; a body with neither imports nothing
+      return VariableScopeValidator.startsWithImportingWith(nested) ?
+          new RunTimeTypedInOperands(values, lists) :
+          new RunTimeTypedInOperands(Set.of(), Set.of());
+    if (imported.size() == 1 && "*".equals(imported.getFirst()))
+      return new RunTimeTypedInOperands(values, lists);
+    final Set<String> importedValues = new HashSet<>(values);
+    final Set<String> importedLists = new HashSet<>(lists);
+    importedValues.retainAll(imported);
+    importedLists.retainAll(imported);
+    return new RunTimeTypedInOperands(importedValues, importedLists);
+  }
+
+  @Override
   public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
     return switch (entry.getType()) {
       case WITH -> project(entry.getTypedClause());
@@ -84,6 +125,11 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
           nextValues.remove(unwind.getVariable());
         yield next(nextValues, nextLists);
       }
+      // The loop variable is the element inside the body, whatever the name was bound to before. The walk keeps one scope for the
+      // body and for what follows the clause, so the name stays untracked after it: an IN over it there is refused as it was
+      // before these names were tracked, and Neo4j refuses the whole statement, which declares the name twice
+      case FOREACH -> without(((ForeachClause) entry.getTypedClause()).getVariable());
+      case LOAD_CSV -> without(((LoadCSVClause) entry.getTypedClause()).getVariable());
       default -> this;
     };
   }
@@ -91,11 +137,25 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
   @Override
   public CypherExpressionWalker.Visitor forLocalBindings(final String... names) {
     // a comprehension or reduce() variable shadows the outer name and is not tracked
+    return without(names);
+  }
+
+  private RunTimeTypedInOperands without(final String... names) {
+    boolean tracked = false;
+    for (final String name : names)
+      if (name != null && (values.contains(name) || lists.contains(name))) {
+        tracked = true;
+        break;
+      }
+    if (!tracked)
+      return this;
     final Set<String> nextValues = new HashSet<>(values);
     final Set<String> nextLists = new HashSet<>(lists);
-    nextValues.removeAll(Arrays.asList(names));
-    nextLists.removeAll(Arrays.asList(names));
-    return next(nextValues, nextLists);
+    for (final String name : names) {
+      nextValues.remove(name);
+      nextLists.remove(name);
+    }
+    return new RunTimeTypedInOperands(nextValues, nextLists);
   }
 
   private RunTimeTypedInOperands project(final WithClause with) {
