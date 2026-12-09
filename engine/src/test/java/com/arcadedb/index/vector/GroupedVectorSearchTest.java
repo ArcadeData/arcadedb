@@ -1430,10 +1430,14 @@ class GroupedVectorSearchTest {
       assertThat(plain.getFirst().<Integer>getProperty("pid")).isEqualTo(42);
       assertThat(grouped.getFirst().<Integer>getProperty("pid")).isEqualTo(42);
       assertThat(grouped.getFirst().<Float>getProperty("distance")).isCloseTo(0f, within(1e-5f));
+      // Every row carries the exact distance of its stored vector, and grouping by one record a group costs no rank the
+      // plain search has. Not the plain search's rows one for one: since issue #14916 the grouped walk reranks at least
+      // the rows the plain one does, so it may find a nearer neighbour the plain rerank never scored.
+      assertThat(grouped).hasSameSizeAs(plain);
       for (int i = 0; i < plain.size(); i++) {
-        assertThat(grouped.get(i).<Integer>getProperty("pid")).isEqualTo(plain.get(i).<Integer>getProperty("pid"));
-        assertThat(grouped.get(i).<Float>getProperty("distance")).isCloseTo(plain.get(i).<Float>getProperty("distance"),
-            within(1e-5f));
+        final float distance = grouped.get(i).<Float>getProperty("distance");
+        assertThat((double) distance).isCloseTo(l2(query, vectorOfPid(grouped.get(i).<Integer>getProperty("pid"))), within(1e-5));
+        assertThat(distance).isLessThanOrEqualTo(plain.get(i).<Float>getProperty("distance") + 1e-5f);
       }
 
       final List<Result> bounded = query(

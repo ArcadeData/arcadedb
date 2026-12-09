@@ -10926,12 +10926,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     for (int attempt = 0; attempt < BINARY_RERANK_MAX_ATTEMPTS; attempt++) {
       // A restricted search (issue #8002) fills a fixed set of groups: only the members per group can be widened.
       final long widening = oversample / BINARY_RERANK_OVERSAMPLE;
-      final int candidateGroups = onlyGroups != null ? limit :
-          (int) Math.min(Integer.MAX_VALUE, groupsForRows > Long.MAX_VALUE / widening ? Long.MAX_VALUE : groupsForRows * widening);
+      final int candidateGroups = onlyGroups != null ? limit : saturatedIntProduct(groupsForRows, widening);
       final int candidateGroupSize = (int) Math.min(Integer.MAX_VALUE, groupSize * oversample);
 
-      final GroupedCandidates candidates = new GroupedCandidates(limit,
-          (int) Math.min(Integer.MAX_VALUE, rows > Long.MAX_VALUE / widening ? Long.MAX_VALUE : rows * widening));
+      final GroupedCandidates candidates = new GroupedCandidates(limit, saturatedIntProduct(rows, widening));
       // In admission order, aligned with candidates.groupKeys: the walk leaves them unsorted for this caller
       final List<Pair<RID, Float>> approximate = groupedSearch(queryVector, candidateGroups, candidateGroupSize, efSearch,
           allowedRIDs, groupKeyResolver, onlyGroups, Float.POSITIVE_INFINITY, candidates, guard);
@@ -10983,6 +10981,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
       oversample *= BINARY_RERANK_OVERSAMPLE;
     }
     return answer;
+  }
+
+  /** {@code a * b} for non-negative operands, saturated at {@link Integer#MAX_VALUE} instead of overflowing. */
+  private static int saturatedIntProduct(final long a, final long b) {
+    return (int) Math.min(Integer.MAX_VALUE, b != 0 && a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b);
   }
 
   /**
