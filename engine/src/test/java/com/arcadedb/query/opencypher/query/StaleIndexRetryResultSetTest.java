@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -169,6 +170,26 @@ class StaleIndexRetryResultSetTest extends TestHelper {
     });
 
     assertThat(rs.hasNext()).isTrue();
+    assertThat(opened.get()).isEqualTo(2);
+  }
+
+  @Test
+  void aFullTextQueryThatDoesNotParseIsNotRetried() {
+    // the caller's mistake: every attempt would plan and run the statement only to meet it again
+    final AtomicInteger opened = new AtomicInteger();
+    final FullTextQueryParseException parseFailure = new FullTextQueryParseException("unbalanced quote");
+    final StaleIndexRetryResultSet rs = new StaleIndexRetryResultSet(attempt -> {
+      opened.incrementAndGet();
+      return new Scripted(new CommandExecutionException("wrapped", parseFailure), null);
+    });
+
+    assertThatThrownBy(rs::hasNext).hasCause(parseFailure);
+    assertThat(opened.get()).isEqualTo(1);
+
+    assertThatThrownBy(() -> new StaleIndexRetryResultSet(attempt -> {
+      opened.incrementAndGet();
+      throw parseFailure;
+    })).isSameAs(parseFailure);
     assertThat(opened.get()).isEqualTo(2);
   }
 

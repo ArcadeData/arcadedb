@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
@@ -69,10 +70,14 @@ final class StaleIndexRetryResultSet implements ResultSet {
       }
   }
 
-  /** Counts the next attempt when {@code e} is an index failure met before the first row and there is one left; throws {@code e} otherwise. */
+  /**
+   * Counts the next attempt when {@code e} is an index failure met before the first row and there is one left; throws {@code e}
+   * otherwise. A full-text query text that does not parse is the caller's mistake, which every attempt would repeat, so it is not
+   * one.
+   */
   private void startNextAttempt(final RuntimeException e) {
     final IndexException indexFailure = CauseChain.find(e, IndexException.class);
-    if (indexFailure == null || rowAnswered || attempt >= MAX_ATTEMPTS)
+    if (indexFailure == null || indexFailure instanceof FullTextQueryParseException || rowAnswered || attempt >= MAX_ATTEMPTS)
       throw e;
     ++attempt;
     LogManager.instance().log(this, Level.INFO, "Planning the statement again (attempt %d), its index was dropped or rebuilt: %s", null,
@@ -94,6 +99,7 @@ final class StaleIndexRetryResultSet implements ResultSet {
     while (true)
       try {
         final Result row = delegate.next();
+        // Set only once a row is handed out: a failure of next() after hasNext() answered true has handed out nothing yet, so it retries
         rowAnswered = true;
         return row;
       } catch (final RuntimeException e) {

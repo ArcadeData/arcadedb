@@ -752,25 +752,26 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     final DatabaseInternal execDb = executionDatabase(statement);
-    final CypherExecutionPlan plan = planStatement(queryString, statement, configuration, parameters, execDb, explain, profile);
-
-    if (explain)
-      return plan.explain();
 
     // A read-only statement writes nothing, so there is no half-written record for the scope to hold and no reason
     // to pay for one. A write statement is drained to completion inside plan.profile()/plan.execute(), so the line
     // after the call is the end of the statement and the moment Neo4j - and now we - enforce existence constraints
     // (issue #7945). A nested plan (CALL subquery, FOREACH body, UNION branch) joins this scope rather than opening
     // one of its own, so the whole statement is covered by this single pair.
-    if (statement.isReadOnly())
-      // A plan that reads an index a concurrent DDL drops or rebuilds before the first row is planned again (issues #9331, #9615 for
-      // SQL): the request was fine and the same statement succeeds once the schema has settled. The first attempt runs the plan
-      // above, which may be a cached one that predates the DDL, so the next attempts plan afresh, past the cache
+    if (statement.isReadOnly() && !explain)
+      // A plan that reads an index a concurrent DDL drops or rebuilds before the first row is planned again (issue #14060, and
+      // #9331, #9615 for SQL): the request was fine and the same statement succeeds once the schema has settled. The planning is
+      // inside the retry too, since the planner reads the indexes it picks more than once. The first attempt may take a cached plan
+      // that predates the DDL, so the next attempts plan afresh, past the cache
       return new StaleIndexRetryResultSet(attempt -> {
-        final CypherExecutionPlan attemptPlan =
-            attempt == 1 ? plan : planStatement(null, statement, configuration, parameters, execDb, false, profile);
-        return profile ? attemptPlan.profile() : attemptPlan.execute(null, timeExecution);
+        final CypherExecutionPlan plan = planStatement(attempt == 1 ? queryString : null, statement, configuration, parameters, execDb,
+            false, profile);
+        return profile ? plan.profile() : plan.execute(null, timeExecution);
       });
+
+    final CypherExecutionPlan plan = planStatement(queryString, statement, configuration, parameters, execDb, explain, profile);
+    if (explain)
+      return plan.explain();
 
     if (execDb.isTransactionActive()) {
       // CALL { ... } IN TRANSACTIONS commits its batches on their own, so inside a transaction its CALLER owns (HTTP /begin,
