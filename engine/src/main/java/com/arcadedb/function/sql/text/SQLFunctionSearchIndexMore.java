@@ -31,6 +31,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.MoreLikeThisConfig;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -160,6 +161,8 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
 
         if (buckets.length == 0 || !(buckets[0] instanceof LSMTreeFullTextIndex))
           throw new InvalidArgumentException("Index '" + indexName + "' is not a full-text index");
+        // a TEXT index is a full-text index over trigrams: the terms of a source document are not what it holds (issue #15231)
+        FullTextSearch.requireNotTextIndex(typeIndex, indexName);
         bucketIndexes.addAll(Arrays.asList(buckets));
       }
 
