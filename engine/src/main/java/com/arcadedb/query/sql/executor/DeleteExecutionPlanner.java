@@ -265,6 +265,10 @@ public class DeleteExecutionPlanner {
       final FromClause fromClause,
       final WhereClause whereClause) {
     result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, null, sourcePlanKey, context), context, context));
+    // #14870: a $parent sub-query of the WHERE reads the target: the records are chosen before the first one is deleted, or it
+    // sees the deletes of the statement itself
+    if (UpdateExecutionPlanner.holdsCorrelatedSubQuery(whereClause))
+      result.chain(new MaterializeRecordsStep(context, limit != null ? limit.getValue(context) : 0));
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {

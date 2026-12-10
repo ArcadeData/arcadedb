@@ -46,8 +46,21 @@ public class SubQueryCollector {
 
   protected static final String GENERATED_ALIAS_PREFIX = GeneratedAlias.PREFIX + "SUBQUERY$$$_";
   protected              int    nextAliasId            = 0;
+  private final          String aliasPrefix;
 
   protected final Map<Identifier, Statement> subQueries = new LinkedHashMap<>();
+
+  public SubQueryCollector() {
+    this("");
+  }
+
+  /**
+   * @param scope added to the generated aliases, so the LETs of two collectors planned onto one context do not overwrite each
+   *              other (the SET of an UPDATE and the WHERE of its source plan, issue #14870)
+   */
+  public SubQueryCollector(final String scope) {
+    this.aliasPrefix = GENERATED_ALIAS_PREFIX + scope;
+  }
 
   /**
    * Tells whether {@code name} is one of the aliases this collector generates when it lifts a sub-query out of an
@@ -60,7 +73,7 @@ public class SubQueryCollector {
   }
 
   protected Identifier getNextAlias() {
-    final Identifier result = new Identifier(GENERATED_ALIAS_PREFIX + (nextAliasId++));
+    final Identifier result = new Identifier(aliasPrefix + (nextAliasId++));
     result.internalAlias = true;
     return result;
   }
