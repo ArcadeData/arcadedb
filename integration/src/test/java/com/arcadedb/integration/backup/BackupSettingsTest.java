@@ -218,4 +218,31 @@ class BackupSettingsTest {
 
     assertThatCode(settings::validateSettings).doesNotThrowAnyException();
   }
+
+  /**
+   * Issue #15387: a backup writes its archive under {@code <name>.partial} until it is complete and the stale-partial
+   * sweep deletes every {@code *.partial} file it finds, so a caller name that itself ends in the suffix would be swept
+   * as soon as it is old enough.
+   */
+  @Test
+  void rejectsAFileNameEndingInThePartialSuffix() {
+    final BackupSettings pinned = new BackupSettings();
+    pinned.directory = "backups" + File.separator;
+    pinned.file = "weekly.partial";
+    pinned.databaseName = "test";
+    assertThatThrownBy(pinned::validateSettings).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(".partial");
+
+    final BackupSettings fileUrl = new BackupSettings();
+    fileUrl.file = "file://backups/weekly.zip.partial";
+    fileUrl.databaseName = "test";
+    assertThatThrownBy(fileUrl::validateSettings).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(".partial");
+
+    final BackupSettings inTheMiddle = new BackupSettings();
+    inTheMiddle.directory = "backups" + File.separator;
+    inTheMiddle.file = "weekly.partial.zip";
+    inTheMiddle.databaseName = "test";
+    assertThatCode(inTheMiddle::validateSettings).doesNotThrowAnyException();
+  }
 }
