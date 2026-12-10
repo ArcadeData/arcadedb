@@ -676,7 +676,7 @@ public class OrientDBImporter {
             else if (pValue instanceof EmbeddedDocument) {
               // AN EMBEDDED DOCUMENT IS IMMUTABLE: THE PROPERTY GETS A CONVERTED COPY (issue #14896)
               final Object converted = convertRIDs(record, pName, pValue);
-              rewritten = converted != pValue;
+              rewritten = converted != pValue; // NOPMD: by identity, convertRIDs answers a value without links itself
               if (rewritten)
                 record.set(pName, converted);
             } else
@@ -785,7 +785,7 @@ public class OrientDBImporter {
       for (int i = 0; i < list.size(); i++) {
         final Object item = list.get(i);
         final Object convertedItem = convertRIDs(owner, propertyName, item);
-        if (convertedItem != item) {
+        if (convertedItem != item) { // NOPMD: by identity, an item without links is answered itself
           if (converted == null)
             converted = new ArrayList<>(list);
           converted.set(i, convertedItem);
@@ -805,7 +805,7 @@ public class OrientDBImporter {
         final Object convertedItem = convertRIDs(owner, propertyName, item);
         // A STRING THAT ONLY LOOKS LIKE A RID AND MATCHES NO RECORD OF THE EXPORT STAYS A STRING. A LINK TO A RECORD THAT IS NOT
         // IN THE EXPORT BECOMES null, AS IN A LINK LIST
-        if (convertedItem != item && (convertedItem != null || item instanceof RID)) {
+        if (convertedItem != item && (convertedItem != null || item instanceof RID)) { // NOPMD: by identity, as above
           if (converted == null)
             converted = new LinkedHashMap<>(properties);
           converted.put(entry.getKey(), convertedItem);
@@ -828,7 +828,7 @@ public class OrientDBImporter {
     for (final Map.Entry<?, ?> entry : map.entrySet()) {
       final Object item = entry.getValue();
       final Object convertedItem = convertRIDs(owner, propertyName, item);
-      if (convertedItem != item) {
+      if (convertedItem != item) { // NOPMD: by identity, an item without links is answered itself
         if (converted == null)
           converted = new LinkedHashMap<>(map);
         converted.put(entry.getKey(), convertedItem);
@@ -895,7 +895,7 @@ public class OrientDBImporter {
           changed |= convertLinksInContainer(owner, propertyName, item);
         else if (item instanceof EmbeddedDocument) {
           final Object converted = convertRIDs(owner, propertyName, item);
-          if (converted != item) {
+          if (converted != item) { // NOPMD: by identity, an embedded document without links is answered itself
             list.set(i, converted);
             changed = true;
           }
@@ -913,7 +913,7 @@ public class OrientDBImporter {
           changed |= convertLinksInContainer(owner, propertyName, value);
         else if (value instanceof EmbeddedDocument) {
           final Object converted = convertRIDs(owner, propertyName, value);
-          if (converted != value) {
+          if (converted != value) { // NOPMD: by identity, an embedded document without links is answered itself
             map.put(key, converted);
             changed = true;
           }
