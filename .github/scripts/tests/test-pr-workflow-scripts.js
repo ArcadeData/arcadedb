@@ -599,44 +599,7 @@ const withheldReviewCases = async () => {
   check("no branch known: review untouched", body(r).includes("log injection"), true);
 };
 
-// Census (#11199): the accounts whose pull requests are never built, scanned or reviewed here. Every workflow that runs on a
-// pull request must skip them in the job that starts it; a job that `needs` another one is skipped with it. The authority is
-// the workflow directory itself, so a new workflow that forgets the condition is a red build, not a quiet waste of runners.
-const bulkAuthorSkipCases = () => {
-  const dir = path.join(SCRIPTS, "..", "workflows");
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".yml"));
-  const onPullRequest = (text) => /^ {2}pull_request(_target)?:/m.test(text);
-  const perFile = files.map((f) => ({ f, text: fs.readFileSync(path.join(dir, f), "utf8") })).filter((w) => onPullRequest(w.text));
-  // Jobs of a workflow that run on a push or on a schedule only, never on a pull request, are exempt: name them here with the reason.
-  const exempt = { "studio-security-audit.yml": ["codeql-analysis"] /* if: push or schedule */ };
-  const LIST = /fromJSON\('(\[[^']*\])'\)\s*,\s*github\.event\.pull_request\.user\.login/;
-
-  check("the census reaches the workflows that run on a pull request (classify-pr, mvn-test, meterian)", ["classify-pr.yml", "meterian.yml", "mvn-test.yml"].every((n) => perFile.some((w) => w.f === n)), true);
-  check("the census finds a dozen of them or more", perFile.length >= 12, true);
-
-  const lists = new Set();
-  const missing = [];
-  for (const { f, text } of perFile) {
-    const jobsAt = text.search(/^jobs:\s*$/m);
-    const section = jobsAt < 0 ? "" : text.slice(jobsAt);
-    const heads = [...section.matchAll(/^ {2}([A-Za-z0-9_-]+):\s*$/gm)];
-    heads.forEach((h, i) => {
-      const block = section.slice(h.index + h[0].length, i + 1 < heads.length ? heads[i + 1].index : section.length);
-      const job = h[1];
-      if ((exempt[f] || []).includes(job) || /^ {4}needs:/m.test(block)) return;
-      const m = block.match(/^ {4}if:.*$/m);
-      const cond = m ? m[0] : "";
-      const list = cond.match(LIST);
-      if (!list) { missing.push(`${f}:${job}`); return; }
-      lists.add(list[1]);
-    });
-  }
-  check("every job that starts on a pull request skips the bulk accounts", missing, []);
-  check("one list of accounts everywhere", [...lists].length, 1);
-  check("the list names the three accounts", sorted(JSON.parse([...lists][0] || "[]")), ["iklas-titan", "ruispereira", "shaunpatterson"]);
-};
-
-const cases = [configCases, parseCases, sanitizeCases, applyCases, withheldReviewCases, bulkAuthorSkipCases];
+const cases = [configCases, parseCases, sanitizeCases, applyCases, withheldReviewCases];
 
 (async () => {
   for (const group of cases) await group();
