@@ -24,6 +24,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.DocumentValidator.ReadonlyDeferral;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.EmbeddedModifierProperty;
 import com.arcadedb.database.MutableDocument;
@@ -109,6 +111,8 @@ public class OrientDBImporter {
   private              List<Map<String, Object>>  parsedIndexes;
   private final        ConsoleLogger              logger;
   private              String                     databasePath;
+  // WHETHER createDatabase() OPENED OR CREATED THE DATABASE, AS OPPOSED TO THE CALLER HAVING PASSED ONE IN
+  private              boolean                    ownsDatabase = false;
   private              String                     inputFile;
   private              String                     databaseName;
   private              boolean                    createSecurityFiles             = false;
@@ -231,6 +235,31 @@ public class OrientDBImporter {
   }
 
   public Database run() throws IOException, ClassNotFoundException {
+    try {
+      return runImport();
+    } catch (final Throwable failure) {
+      // THE DATABASE THIS IMPORTER CREATED (createDatabase()) IS HANDED TO THE CALLER ONLY BY A RUN THAT RETURNS: AFTER A FAILURE THE
+      // CALLER HAS NO REFERENCE TO IT, SO IT STAYED OPEN AND THE SAME PATH COULD NOT BE OPENED AGAIN IN THIS JVM ("Found active
+      // instance of database ... already in use"). A DATABASE THE CALLER PASSED IN IS THE CALLER'S TO CLOSE
+      if (ownsDatabase && database != null && database.isOpen()) {
+        // EACH STEP ON ITS OWN, SO A ROLLBACK THAT FAILS (IT RELOADS THE SCHEMA) STILL LEAVES THE DATABASE CLOSED
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+        } catch (final Exception rollbackFailure) {
+          failure.addSuppressed(rollbackFailure);
+        }
+        try {
+          database.close();
+        } catch (final Exception closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      throw failure;
+    }
+  }
+
+  private Database runImport() throws IOException, ClassNotFoundException {
     if (file != null && !file.exists()) {
       error = true;
       throw new IllegalArgumentException("File '" + inputFile + "' not found");
@@ -348,6 +377,8 @@ public class OrientDBImporter {
 
   private boolean createDatabase() {
     if (database == null) {
+      // EVERY DATABASE THIS BRANCH OPENS OR CREATES IS THE IMPORTER'S, INCLUDING THE ONE IT OPENS TO DROP: A FAILED drop() LEFT IT OPEN
+      ownsDatabase = true;
       factory = new DatabaseFactory(databasePath);
       if (factory.exists()) {
         if (!overwriteDatabase) {
@@ -623,19 +654,47 @@ public class OrientDBImporter {
       // durable still has to come back off the counter.
       boolean completed = false;
 
+      final long danglingBefore = context.danglingLinks.get();
+
       try {
         for (RID rid : documentsWithLinksToUpdate) {
           final MutableDocument record = database.lookupByRID(rid, true).asDocument().modify();
           // The links are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
           record.clearBasedOnStaleRead();
+          final DocumentType type = record.getType();
+          // The READONLY properties this pass rewrites, created only for a record that has one
+          Set<String> rewrittenReadonly = null;
+          // getPropertyNames() answers a copy, so a property left out below does not change the loop
           for (String pName : record.getPropertyNames()) {
             final Object pValue = record.get(pName);
-            final Object converted = convertRIDs(record, pName, pValue);
-            // A LINK TO A RECORD THAT IS NOT IN THE EXPORT (null) IS KEPT HERE, WHILE INSIDE A COLLECTION OR AN EMBEDDED DOCUMENT IT BECOMES null
-            if (converted != pValue && converted != null)
-              record.set(pName, converted);
+            final Property property = type.getPolymorphicPropertyIfExists(pName);
+            final boolean rewritten;
+            if (RID.is(pValue))
+              rewritten = rewriteSingleLink(rid, record, pName, pValue, property);
+            else if (pValue instanceof EmbeddedDocument) {
+              // AN EMBEDDED DOCUMENT IS IMMUTABLE: THE PROPERTY GETS A CONVERTED COPY (issue #14896)
+              final Object converted = convertRIDs(record, pName, pValue);
+              rewritten = converted != pValue;
+              if (rewritten)
+                record.set(pName, converted);
+            } else
+              rewritten = convertLinksInContainer(record, pName, pValue);
+
+            if (rewritten && property != null && property.isReadonly()) {
+              if (rewrittenReadonly == null)
+                rewrittenReadonly = new HashSet<>();
+              rewrittenReadonly.add(pName);
+            }
           }
-          record.save();
+
+          if (rewrittenReadonly != null) {
+            // Rewriting a READONLY link to the RID the import gave its target is the second half of creating the record, not an
+            // alteration of it, as for the JSONL restore (#12722): the refusal is suspended for this one save, for these properties only
+            try (final ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(record, rewrittenReadonly)) {
+              record.save();
+            }
+          } else
+            record.save();
 
           context.updatedDocuments.incrementAndGet();
 
@@ -655,6 +714,13 @@ public class OrientDBImporter {
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         completed = true;
         logger.logLine(1, "- Updated LINKs in %,d records", context.updatedDocuments.get());
+
+        final long dangling = context.danglingLinks.get() - danglingBefore;
+        if (dangling > 0) {
+          ++warnings;
+          logger.logLine(1, "- %,d LINK(s) point to records that are not in the export (deleted before it was taken, or of an excluded "
+              + "class): they are imported as null, or left out of a NOT NULL property", dangling);
+        }
       } finally {
         // In the finally rather than in a catch so that an Error - an OutOfMemoryError is the one a large import
         // can realistically raise - resolves the transaction too.
@@ -704,8 +770,13 @@ public class OrientDBImporter {
    * @param propertyName the property of the owner that holds the value
    */
   private Object convertRIDs(final Document owner, final String propertyName, final Object value) {
-    if (RID.is(value))
-      return convertRID(value);
+    if (RID.is(value)) {
+      final RID converted = convertRID(value);
+      // A STRING THAT ONLY LOOKS LIKE A RID IS TEXT: IT IS NOT A DANGLING LINK
+      if (converted == null && value instanceof RID)
+        context.danglingLinks.incrementAndGet();
+      return converted;
+    }
 
     if (value instanceof List<?> list) {
       List<Object> converted = null;
@@ -762,6 +833,99 @@ public class OrientDBImporter {
       }
     }
     return converted != null ? converted : map;
+  }
+
+  /**
+   * Rewrites a property that holds one link to the RID the import gave its target. A link to a record that is not in the export
+   * (deleted without cleaning the link, or of an excluded class such as OUser) used to keep the RID of the source database, which in
+   * this one names a bucket that does not exist or an unrelated record (#14236). It now becomes null, as the elements of a LINKLIST
+   * or a LINKMAP already did, and is left out of a NOT NULL property, which refuses the null. A string that only looks like a RID is
+   * text and stays as it is.
+   *
+   * @return whether the property changed
+   */
+  private boolean rewriteSingleLink(final RID record, final MutableDocument document, final String name, final Object link,
+      final Property property) {
+    final RID converted = convertRID(link);
+    if (converted != null) {
+      document.set(name, converted);
+      return true;
+    }
+
+    if (!(link instanceof RID))
+      return false;
+
+    if (property != null && property.isNotNull() && property.isMandatory()) {
+      // Neither a null nor an absent value is valid, so no value can replace the link. Failing the validation would roll back the
+      // whole LINK update pass: the source RID stays, and the import reports it as an error that names the record to fix
+      logger.errorLine("- ERROR: record %s: the LINK '%s' points to %s, a record that is not in the export, and the property is "
+          + "MANDATORY and NOT NULL: the RID of the source database is kept and has to be fixed after the import", record, name, link);
+      ++errors;
+      return false;
+    }
+
+    context.danglingLinks.incrementAndGet();
+    logger.logLine(2, "- Record %s: the LINK '%s' points to %s, a record that is not in the export", record, name, link);
+    if (property != null && property.isNotNull())
+      document.remove(name);
+    else
+      document.set(name, null);
+    return true;
+  }
+
+  /**
+   * Converts in place the links inside a list or a map, at any depth. A link to a record that is not in the export becomes null and
+   * is counted in the dangling links.
+   *
+   * @param owner        the record the container belongs to, owner of the embedded documents this replaces
+   * @param propertyName the property of the owner that holds the container
+   * @return whether any link was rewritten
+   */
+  private boolean convertLinksInContainer(final Document owner, final String propertyName, final Object container) {
+    boolean changed = false;
+    if (container instanceof List list) {
+      for (int i = 0; i < list.size(); i++) {
+        final Object item = list.get(i);
+        if (RID.is(item)) {
+          list.set(i, convertContainerLink(item));
+          changed = true;
+        } else if (item instanceof List || item instanceof Map)
+          changed |= convertLinksInContainer(owner, propertyName, item);
+        else if (item instanceof EmbeddedDocument) {
+          final Object converted = convertRIDs(owner, propertyName, item);
+          if (converted != item) {
+            list.set(i, converted);
+            changed = true;
+          }
+        }
+      }
+    } else if (container instanceof Map map) {
+      final List keys = new ArrayList(map.keySet());
+      for (int i = 0; i < keys.size(); i++) {
+        final Object key = keys.get(i);
+        final Object value = map.get(key);
+        if (RID.is(value)) {
+          map.put(key, convertContainerLink(value));
+          changed = true;
+        } else if (value instanceof List || value instanceof Map)
+          changed |= convertLinksInContainer(owner, propertyName, value);
+        else if (value instanceof EmbeddedDocument) {
+          final Object converted = convertRIDs(owner, propertyName, value);
+          if (converted != value) {
+            map.put(key, converted);
+            changed = true;
+          }
+        }
+      }
+    }
+    return changed;
+  }
+
+  private RID convertContainerLink(final Object link) {
+    final RID converted = convertRID(link);
+    if (converted == null)
+      context.danglingLinks.incrementAndGet();
+    return converted;
   }
 
   private void createEdges(final AtomicLong processedItems, final Map<String, Object> attributes,
