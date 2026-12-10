@@ -521,7 +521,7 @@ class VectorDeltaSegmentSearchTest {
 
   private static float euclideanDistance(final float[] a, final float[] b) {
     return LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN,
-        VectorSimilarityFunction.EUCLIDEAN.compare(VTS.createFloatVector(a), VTS.createFloatVector(b)));
+        FlatVectorCache.similarity(VectorSimilarityFunction.EUCLIDEAN, VTS.createFloatVector(a), VTS.createFloatVector(b)));
   }
 
   /**

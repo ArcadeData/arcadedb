@@ -875,6 +875,16 @@ public final class LSMVectorIndexSegments {
   }
 
   /**
+   * The exact score of every vector of a segment graph on the engine's scale, which {@code LSMVectorIndex.scoreToDistance} reads
+   * back: EUCLIDEAN is {@code 1 / d^2}, where jvector's own exact provider answers {@code 1 / (1 + d^2)} (issue #14155).
+   */
+  private static DefaultSearchScoreProvider exactScores(final VectorFloat<?> query, final VectorSimilarityFunction similarity,
+      final OnDiskGraphIndex.View view) {
+    final ScoreFunction.ExactScoreFunction exact = ordinal -> FlatVectorCache.similarity(similarity, query, view.getVector(ordinal));
+    return new DefaultSearchScoreProvider(exact, exact);
+  }
+
+  /**
    * Searches every segment of {@code segments} for the {@code k} nearest vectors to {@code query}, with a beam of {@code max(k, efSearch)}. An ordinal is accepted only when its
    * id is not negative (a compaction tombstone), live, not covered by the main graph, and its RID is allowed ({@code null} = all). Hits are
    * scored with the exact vectors stored inline in the segment graph. {@code guard}, the bound of the caller's search, is checked
@@ -903,7 +913,7 @@ public final class LSMVectorIndexSegments {
       boolean searched = false;
       try {
         final OnDiskGraphIndex.View view = (OnDiskGraphIndex.View) searcher.getView();
-        final DefaultSearchScoreProvider scores = DefaultSearchScoreProvider.exact(query, similarity, view);
+        final DefaultSearchScoreProvider scores = exactScores(query, similarity, view);
         final SearchResult result = searcher.search(scores, k, Math.max(k, efSearch), 0.0f, 0.0f, accept);
         searched = true;
         for (final SearchResult.NodeScore hit : result.getNodes()) {
@@ -1083,7 +1093,7 @@ public final class LSMVectorIndexSegments {
      */
     private DefaultSearchScoreProvider scoreProvider(final int[] ids, final OnDiskGraphIndex.View view) {
       if (scorer == null)
-        return DefaultSearchScoreProvider.exact(query, similarity, view);
+        return exactScores(query, similarity, view);
       final ScoreFunction.ExactScoreFunction byId = ordinal -> {
         if (ordinal < 0 || ordinal >= ids.length || ids[ordinal] < 0)
           return UNSCORABLE;

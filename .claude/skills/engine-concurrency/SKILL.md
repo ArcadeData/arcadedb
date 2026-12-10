@@ -126,4 +126,4 @@ assertion - which is how #6568 arrived, as a wedged `ParallelScanSafetyTest`.
    UNION branch) runs on the thread of the statement that drove it. Move one onto another thread and it finds no
    scope and validates eagerly - the pre-#7945 behaviour, so a `MERGE ... SET` upsert against a `NOT NULL`
    constraint starts failing again rather than corrupting anything. It fails silently in the sense that nothing
-   logs it; `CypherExistenceConstraintWithSetIssue7945Test` is what trips.
+   logs it; `CypherWriteConstraintRegressionTest.ExistenceConstraintWithSet` is what trips.

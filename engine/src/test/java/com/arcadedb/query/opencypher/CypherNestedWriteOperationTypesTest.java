@@ -20,8 +20,15 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.procedures.control.DoWhen;
 import org.junit.jupiter.api.Test;
 
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -182,6 +189,178 @@ class CypherNestedWriteOperationTypesTest extends TestHelper {
     assertThat(operationTypes(
         "CREATE (a:Person) WITH a CALL { CALL db.analyticalView.drop('roads') YIELD name RETURN name } RETURN a"))
         .containsExactlyInAnyOrder(OperationType.SCHEMA, OperationType.CREATE);
+  }
+
+  private static final Set<OperationType> EVERY_OPERATION = Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE,
+      OperationType.SCHEMA, OperationType.ADMIN);
+
+  /** {@code apoc.do.when} with literal branches: the first one runs when the condition holds, the second otherwise. */
+  private static String doWhen(final String ifBranch, final String elseBranch) {
+    return "CALL apoc.do.when(true, " + ifBranch + ", " + elseBranch + ") YIELD value RETURN value";
+  }
+
+  @Test
+  void aBranchOfDoWhenDeclaresTheTypesOfTheStatementItRuns() {
+    final String adminBranch = "\"CREATE USER branchprobe SET PASSWORD 'ProbePass1!'\"";
+    final String dropUserBranch = "\"DROP USER branchprobe IF EXISTS\"";
+    final String showUsersBranch = "'SHOW USERS'";
+    assertThat(operationTypes(doWhen(adminBranch, "''"))).containsExactly(OperationType.ADMIN);
+    assertThat(operationTypes(doWhen(dropUserBranch, "''"))).containsExactly(OperationType.ADMIN);
+    assertThat(operationTypes(doWhen(showUsersBranch, "''"))).containsExactly(OperationType.ADMIN);
+    // The second branch counts as the first, and so does the call with the optional trailing argument written
+    assertThat(operationTypes(doWhen("'RETURN 1 AS one'", adminBranch))).containsExactly(OperationType.ADMIN);
+    assertThat(operationTypes("CALL apoc.do.when(true, " + adminBranch + ", '', {}) YIELD value RETURN value"))
+        .containsExactly(OperationType.ADMIN);
+    assertThat(operationTypes("CALL apoc.do.when(true, 'RETURN 1 AS one', " + adminBranch + ", {}) YIELD value RETURN value"))
+        .containsExactly(OperationType.ADMIN);
+  }
+
+  @Test
+  void aBranchOfDoWhenThatOnlyListsRunningStatementsIsNotARead() {
+    final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine("opencypher").analyze(doWhen("'SHOW TRANSACTIONS'", "''"));
+    assertThat(analyzed.getOperationTypes()).containsExactly(OperationType.ADMIN);
+    assertThat(analyzed.isIdempotent()).isFalse();
+  }
+
+  @Test
+  void aSchemaChangingBranchOfDoWhenDeclaresTheSchemaChange() {
+    assertThat(operationTypes(doWhen("'CREATE CONSTRAINT FOR (p:Person) REQUIRE p.id IS UNIQUE'", "''")))
+        .containsExactly(OperationType.SCHEMA);
+    assertThat(operationTypes(doWhen("'RETURN 1 AS one'", "'DROP CONSTRAINT branchprobe IF EXISTS'")))
+        .containsExactly(OperationType.SCHEMA);
+    assertThat(operationTypes(doWhen("'CREATE INDEX FOR (p:Person) ON (p.name)'", "''"))).containsExactly(OperationType.SCHEMA);
+    assertThat(operationTypes(doWhen("'CALL db.analyticalView.drop(\\'roads\\') YIELD name RETURN name'", "''")))
+        .containsExactly(OperationType.SCHEMA);
+  }
+
+  @Test
+  void aDataWritingBranchOfDoWhenDeclaresTheDataWritesItRuns() {
+    assertThat(operationTypes(doWhen("'CREATE (n:Person) RETURN n'", "''"))).containsExactly(OperationType.CREATE);
+    assertThat(operationTypes(doWhen("'MATCH (n:Person) SET n.name = 1 RETURN n'", "''"))).containsExactly(OperationType.UPDATE);
+    assertThat(operationTypes(doWhen("'MATCH (n:Person) DELETE n'", "''"))).containsExactly(OperationType.DELETE);
+    assertThat(operationTypes(doWhen("'CREATE (n:Person) RETURN n'", "'MATCH (n:Person) DELETE n'")))
+        .containsExactlyInAnyOrder(OperationType.CREATE, OperationType.DELETE);
+    // A branch that is not given, written as the null literal or left blank, runs nothing
+    assertThat(operationTypes(doWhen("'CREATE (n:Person) RETURN n'", "null"))).containsExactly(OperationType.CREATE);
+  }
+
+  @Test
+  void aBranchOfDoWhenThatIsNotWrittenOutDeclaresEveryOperation() {
+    assertThat(operationTypes("CALL apoc.do.when(true, $branch, '') YIELD value RETURN value")).isEqualTo(EVERY_OPERATION);
+    assertThat(operationTypes("CALL apoc.do.when(true, 'RETURN 1 AS one', $branch) YIELD value RETURN value"))
+        .isEqualTo(EVERY_OPERATION);
+    assertThat(operationTypes("CALL apoc.do.when(true, 'CREATE USER branch' + 'probe SET PASSWORD \\'x\\'', '') YIELD value RETURN value"))
+        .isEqualTo(EVERY_OPERATION);
+    assertThat(operationTypes("WITH 'RETURN 1 AS one' AS branch CALL apoc.do.when(true, branch, '') YIELD value RETURN value"))
+        .isEqualTo(EVERY_OPERATION);
+    // A text that does not parse as written is not known to run nothing
+    assertThat(operationTypes(doWhen("'NOT CYPHER AT ALL'", "''"))).isEqualTo(EVERY_OPERATION);
+  }
+
+  @Test
+  void aBranchOfDoWhenThatReadsOrCannotRunStaysARead() {
+    assertThat(operationTypes(doWhen("'RETURN 1 AS one'", "'RETURN 2 AS one'"))).containsExactly(OperationType.READ);
+    assertThat(operationTypes("CALL apoc.do.when(true, 'RETURN 1') YIELD value RETURN value")).containsExactly(OperationType.READ);
+    assertThat(operationTypes(doWhen("1", "''"))).containsExactly(OperationType.READ);
+  }
+
+  @Test
+  void aBranchOfDoWhenThatIsNotATextRunsNothingNextToABranchThatWrites() {
+    // A literal that is not a text is refused when the call runs, and a blank one runs nothing: only the other branch counts
+    assertThat(operationTypes(doWhen("'CREATE (n:Person) RETURN n'", "1"))).containsExactly(OperationType.CREATE);
+    assertThat(operationTypes(doWhen("true", "'MATCH (n:Person) DELETE n'"))).containsExactly(OperationType.DELETE);
+    assertThat(operationTypes(doWhen("'  '", "'MATCH (n:Person) DELETE n'"))).containsExactly(OperationType.DELETE);
+  }
+
+  @Test
+  void aBranchOfDoWhenThatControlsTheSessionOrTheTransactionDeclaresEveryDataWrite() {
+    // Not read-only (HA routes them to the leader) yet no operation of their own: the call counts as every data write
+    final Set<OperationType> everyDataWrite = Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    assertThat(operationTypes(doWhen("'COMMIT'", "''"))).isEqualTo(everyDataWrite);
+    assertThat(operationTypes(doWhen("'RETURN 1 AS one'", "'START TRANSACTION'"))).isEqualTo(everyDataWrite);
+    assertThat(operationTypes(doWhen("'SESSION RESET'", "''"))).isEqualTo(everyDataWrite);
+  }
+
+  @Test
+  void aCallOfDoWhenThatDeclaresNoWriteIsEveryDataWrite() {
+    final Set<OperationType> everyDataWrite = Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    // The null branch is not told apart from one that is not written out, so the call is a write that declares no type
+    assertThat(operationTypes(doWhen("'RETURN 1 AS one'", "null"))).isEqualTo(everyDataWrite);
+    assertThat(database.getQueryEngine("opencypher").analyze(doWhen("'RETURN 1 AS one'", "null")).isIdempotent()).isFalse();
+    // Inside a subquery body too: a body that writes never declares less than one kind of write
+    assertThat(operationTypes("MATCH (a:Person) CALL (a) { " + doWhen("'RETURN 1 AS one'", "null") + " } RETURN a"))
+        .isEqualTo(everyDataWrite);
+  }
+
+  @Test
+  void aCallOfDoWhenThatIsRefusedWhenItRunsDeclaresNoTypeNextToATopLevelWrite() {
+    // Two arguments: refused by the argument check before a branch can run, so the call adds nothing to the CREATE
+    assertThat(operationTypes("CREATE (a:Person) WITH a CALL apoc.do.when(true, 'SHOW USERS') YIELD value RETURN a"))
+        .containsExactly(OperationType.CREATE);
+  }
+
+  @Test
+  void aCallOfAProcedureThatIsNotRegisteredDeclaresEveryDataWrite() {
+    final Set<OperationType> everyDataWrite = Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    assertThat(operationTypes("CALL unknownlibrary.run(1) YIELD value RETURN value")).isEqualTo(everyDataWrite);
+    assertThat(operationTypes("CREATE (a:Person) WITH a CALL unknownlibrary.run(1) YIELD value RETURN a")).isEqualTo(everyDataWrite);
+  }
+
+  @Test
+  void aCallOfDoWhenWithTheWrongNumberOfArgumentsDeclaresNothing() {
+    final DoWhen doWhen = new DoWhen();
+    final Expression branch = new LiteralExpression("CREATE (n:Person) RETURN n", "'CREATE (n:Person) RETURN n'");
+    final Set<OperationType> operations = EnumSet.noneOf(OperationType.class);
+    // Refused when the call runs, before a branch can: nothing of it is declared
+    doWhen.collectWriteOperations(List.of(), operations);
+    doWhen.collectWriteOperations(List.of(branch, branch), operations);
+    doWhen.collectWriteOperations(List.of(branch, branch, branch, branch, branch), operations);
+    assertThat(operations).isEmpty();
+    doWhen.collectWriteOperations(List.of(branch, branch, branch), operations);
+    assertThat(operations).containsExactly(OperationType.CREATE);
+  }
+
+  @Test
+  void aServerControlStatementIsAReadOfItsOwn() {
+    assertThat(operationTypes("START TRANSACTION")).containsExactly(OperationType.READ);
+    assertThat(operationTypes("COMMIT")).containsExactly(OperationType.READ);
+    assertThat(operationTypes("ROLLBACK")).containsExactly(OperationType.READ);
+    assertThat(operationTypes("SESSION RESET")).containsExactly(OperationType.READ);
+  }
+
+  @Test
+  void aStatementThatIsNotAReadAndDeclaresNoWriteIsEveryDataWrite() {
+    final CypherStatement statement = new CypherStatement() {
+      @Override
+      public boolean isReadOnly() {
+        return false;
+      }
+    };
+    assertThat(statement.getOperationTypes()).isEqualTo(Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE));
+  }
+
+  @Test
+  void aDoWhenNestedInsideADoWhenBranchDeclaresTheTypesOfTheInnerBranch() {
+    final String inner = "CALL apoc.do.when(true, 'SHOW USERS', '') YIELD value RETURN value";
+    assertThat(operationTypes(doWhen("\"" + inner + "\"", "''"))).containsExactly(OperationType.ADMIN);
+    final String innerSchema = "CALL apoc.do.when(true, 'CREATE CONSTRAINT FOR (p:Person) REQUIRE p.id IS UNIQUE', '') YIELD value RETURN value";
+    assertThat(operationTypes(doWhen("''", "\"" + innerSchema + "\""))).containsExactly(OperationType.SCHEMA);
+  }
+
+  @Test
+  void aDoWhenInsideASubqueryAUnionBranchOrAConditionalBranchDeclaresTheTypesOfItsBranch() {
+    final String call = "CALL apoc.do.when(true, 'SHOW USERS', '') YIELD value RETURN value";
+    assertThat(operationTypes("CALL { " + call + " } RETURN value")).containsExactly(OperationType.ADMIN);
+    assertThat(operationTypes("CREATE (a:Person) WITH a CALL { " + call + " } RETURN a"))
+        .containsExactlyInAnyOrder(OperationType.CREATE, OperationType.ADMIN);
+    assertThat(operationTypes("RETURN 1 AS value UNION " + call)).containsExactly(OperationType.ADMIN);
+    assertThat(operationTypes("WHEN $mode = 1 THEN RETURN 1 AS value ELSE " + call)).containsExactly(OperationType.ADMIN);
+  }
+
+  @Test
+  void aDoWhenNextToATopLevelWriteAddsTheTypesOfItsBranch() {
+    assertThat(operationTypes("CREATE (a:Person) WITH a " + doWhen("'SHOW USERS'", "''")))
+        .containsExactlyInAnyOrder(OperationType.CREATE, OperationType.ADMIN);
   }
 
   @Test

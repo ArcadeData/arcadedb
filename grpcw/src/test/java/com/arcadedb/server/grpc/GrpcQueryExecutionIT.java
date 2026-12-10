@@ -530,6 +530,85 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
       final GrpcMap entries = asMap.getListValue().getValues(0).getMapValue();
       assertThat(entries.getEntriesMap().get("name").getStringValue()).isEqualTo("b");
       assertThat(entries.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridB);
+      assertThat(entries.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+    }
+
+    @Test
+    void aNestedEdgeKeepsItsCategoryAndEndpointsInMapMode() {
+      final GrpcValue edges = project("outE('" + EDGE + "')", "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, 0));
+      final GrpcMap edge = edges.getListValue().getValues(0).getMapValue();
+      assertThat(edge.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(edge.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(edge.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
+    }
+
+    // Regression: #13545
+    @Test
+    void aCypherRowOfNodesAndARelationshipCarriesTheirMetadataInMapMode() {
+      // The shape of the issue: RETURN a, r, b. Each column is an element nested in the row, and a client rebuilds a node or a
+      // relationship from it only if it can tell the two apart and find the endpoints of the relationship
+      final ExecuteQueryResponse response = stub.executeQuery(ExecuteQueryRequest.newBuilder().setDatabase(getDatabaseName())
+          .setCredentials(DatabaseCredentials.newBuilder().setUsername("root").setPassword(DEFAULT_PASSWORD_FOR_TESTS).build())
+          .setLanguage("opencypher").setQuery("MATCH (a:" + VERTEX + ")-[r:" + EDGE + "]->(b) RETURN a, r, b")
+          .setProjectionSettings(projection(ProjectionEncoding.PROJECTION_AS_MAP, 0)).build());
+      assertThat(response.getResults(0).getRecordsCount()).isEqualTo(1);
+      final GrpcRecord row = response.getResults(0).getRecords(0);
+
+      final GrpcMap a = row.getPropertiesMap().get("a").getMapValue();
+      assertThat(a.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(a.getEntriesMap().get("@type").getStringValue()).isEqualTo(VERTEX);
+      assertThat(a.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+      assertThat(a.getEntriesMap().get("name").getStringValue()).isEqualTo("a");
+      assertThat(a.getEntriesMap()).as("a node has no endpoints").doesNotContainKeys("@out", "@in");
+
+      final GrpcMap r = row.getPropertiesMap().get("r").getMapValue();
+      assertThat(r.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridEdge);
+      assertThat(r.getEntriesMap().get("@type").getStringValue()).isEqualTo(EDGE);
+      assertThat(r.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(r.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(r.getEntriesMap().get("@out").getLogicalType()).isEqualTo("rid");
+      assertThat(r.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
+
+      final GrpcMap b = row.getPropertiesMap().get("b").getMapValue();
+      assertThat(b.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridB);
+      assertThat(b.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+    }
+
+    // Regression: #13545
+    @Test
+    void aNestedDocumentIsCategorizedAsADocumentInMapMode() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE TD13545");
+      database.transaction(() -> database.newDocument("TD13545").set("name", "doc").save());
+
+      final GrpcValue value = project("(SELECT FROM TD13545)", "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, 0));
+      final GrpcMap document = value.getListValue().getValues(0).getMapValue();
+      assertThat(document.getEntriesMap().get("name").getStringValue()).isEqualTo("doc");
+      assertThat(document.getEntriesMap().get("@cat").getStringValue()).isEqualTo("d");
+      assertThat(document.getEntriesMap()).doesNotContainKeys("@out", "@in");
+    }
+
+    // Regression: #13545
+    @Test
+    void theSoftLimitCountsTheMetadataOfANestedEdge() {
+      final String expression = "outE('" + EDGE + "')";
+      final GrpcMap whole = project(expression, "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, 0)).getListValue()
+          .getValues(0).getMapValue();
+      assertThat(whole.getEntriesMap()).containsKeys("@rid", "@type", "@cat", "@out", "@in");
+
+      // Room for @rid, @type and @cat, to the byte: the endpoints are what the limit leaves out
+      int room = 0;
+      for (final String key : List.of("@rid", "@type", "@cat"))
+        room += GrpcTypeConverter.bytesOf(key) + whole.getEntriesMap().get(key).getSerializedSize();
+
+      final GrpcMap bounded = project(expression, "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, room)).getListValue()
+          .getValues(0).getMapValue();
+      assertThat(bounded.getEntriesMap()).containsOnlyKeys("@rid", "@type", "@cat");
+
+      // One byte less and @cat does not fit either
+      final GrpcMap tighter = project(expression, "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, room - 1)).getListValue()
+          .getValues(0).getMapValue();
+      assertThat(tighter.getEntriesMap()).containsOnlyKeys("@rid", "@type");
     }
 
     @Test
@@ -565,6 +644,32 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
       assertThat(row.getEntriesMap().get("alias").getStringValue()).isEqualTo("b");
       assertThat(row.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridB);
       assertThat(row.getEntriesMap().get("@type").getStringValue()).isEqualTo(VERTEX);
+    }
+
+    // Regression: #13545
+    @Test
+    void aNestedRowWithColumnsOfItsOwnCarriesTheMetadataOfItsRecord() {
+      // The row is not collapsed to its record, so it is encoded by an arm of its own: the same metadata, as HTTP sends it
+      final GrpcValue vertices = project("(SELECT *, name AS alias FROM " + VERTEX + " WHERE name = 'b')", "a", null);
+      final GrpcMap vertex = vertices.getListValue().getValues(0).getMapValue();
+      assertThat(vertex.getEntriesMap().get("alias").getStringValue()).isEqualTo("b");
+      assertThat(vertex.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+      assertThat(vertex.getEntriesMap()).as("a node has no endpoints").doesNotContainKeys("@out", "@in");
+
+      final GrpcValue edges = project("(SELECT *, 1 AS alias FROM " + EDGE + ")", "a", null);
+      assertThat(edges.getListValue().getValuesCount()).isEqualTo(1);
+      final GrpcMap edge = edges.getListValue().getValues(0).getMapValue();
+      assertThat(edge.getEntriesMap()).containsKey("alias");
+      assertThat(edge.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridEdge);
+      assertThat(edge.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(edge.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(edge.getEntriesMap().get("@out").getLogicalType()).isEqualTo("rid");
+      assertThat(edge.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
+
+      // A nested SELECT *, !@cat row keeps its exclusions, as it does for @rid and @type
+      final GrpcValue excluded = project("(SELECT *, !@cat, !@out, 1 AS alias FROM " + EDGE + ")", "a", null);
+      final GrpcMap bare = excluded.getListValue().getValues(0).getMapValue();
+      assertThat(bare.getEntriesMap()).containsKeys("alias", "@in").doesNotContainKeys("@cat", "@out");
     }
 
     @Test

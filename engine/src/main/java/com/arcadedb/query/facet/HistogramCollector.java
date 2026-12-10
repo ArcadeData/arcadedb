@@ -19,7 +19,6 @@
 package com.arcadedb.query.facet;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.sql.time.SQLFunctionTimeBucket;
 import com.arcadedb.index.columnar.ColumnDefinition;
@@ -342,7 +341,7 @@ public final class HistogramCollector implements FacetCollector {
     try {
       return SQLFunctionTimeBucket.resolveOffset(options, spec.interval().text(), spec.interval().fixedMillis());
     } catch (final IllegalArgumentException e) {
-      throw new CommandExecutionException("FACETS " + spec.alias() + ": " + e.getMessage());
+      throw new CommandSQLParsingException("FACETS " + spec.alias() + ": " + e.getMessage());
     }
   }
 
