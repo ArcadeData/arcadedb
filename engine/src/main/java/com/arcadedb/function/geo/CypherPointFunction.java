@@ -195,7 +195,7 @@ public class CypherPointFunction implements StatelessFunction {
    */
   public static Object readField(final Map<?, ?> map, final String name) {
     final Object value = map.get(name);
-    if (value != null || name == null || !CypherValues.isPointShaped(map))
+    if (value != null || name == null || map.containsKey(name) || !CypherValues.isPointShaped(map))
       return value;
     final String lowerCase = name.toLowerCase(Locale.ROOT);
     return !lowerCase.equals(name) && FIELDS.contains(lowerCase) ? map.get(lowerCase) : null;

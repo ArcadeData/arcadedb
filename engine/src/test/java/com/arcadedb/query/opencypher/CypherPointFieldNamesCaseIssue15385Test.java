@@ -101,6 +101,11 @@ class CypherPointFieldNamesCaseIssue15385Test extends TestHelper {
     }
   }
 
+  @Test
+  void anExactKeyWithANullValueIsNotReplacedByTheLowerCaseKey() {
+    assertThat(value("{x: 1, y: 2, crs: 'cartesian', X: null}.X")).isNull();
+  }
+
   private static String[] spellings(final String field) {
     return new String[] { field.toUpperCase(Locale.ROOT), Character.toUpperCase(field.charAt(0)) + field.substring(1) };
   }
