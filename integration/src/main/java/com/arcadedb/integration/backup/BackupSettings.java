@@ -107,7 +107,9 @@ public class BackupSettings {
       }
     }
 
-    if (file != null && file.endsWith(FullBackupFormat.PARTIAL_SUFFIX))
+    // THE NAME FullBackupFormat PUBLISHES UNDER: java.io.File DROPS A TRAILING SEPARATOR, SO "weekly.partial/" BECOMES "weekly.partial"
+    if (file != null && new File(file.startsWith("file://") ? file.substring("file://".length()) : file).getName()
+        .endsWith(FullBackupFormat.PARTIAL_SUFFIX))
       throw new IllegalArgumentException(
           "Backup file name cannot end in '%s': that suffix marks an incomplete backup, which is deleted when stale".formatted(
               FullBackupFormat.PARTIAL_SUFFIX));
