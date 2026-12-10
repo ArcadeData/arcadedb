@@ -82,6 +82,7 @@ import com.arcadedb.query.opencypher.executor.steps.ProductCountStep;
 import com.arcadedb.query.opencypher.executor.steps.ProjectReturnStep;
 import com.arcadedb.query.opencypher.executor.steps.PropagateChainOp;
 import com.arcadedb.query.opencypher.executor.steps.RemoveStep;
+import com.arcadedb.query.opencypher.executor.steps.SeededBindingsStep;
 import com.arcadedb.query.opencypher.executor.steps.SetStep;
 import com.arcadedb.query.opencypher.executor.steps.SkipStep;
 import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
@@ -166,7 +167,7 @@ public class CypherExecutionPlan {
       MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class,
       OptionalMatchStep.class, FilterPropertiesStep.class, UnwindStep.class, WithStep.class, ProjectReturnStep.class,
       VariableProjectionStep.class, AggregationStep.class, GroupByAggregationStep.class, OrderByStep.class, SkipStep.class,
-      LimitStep.class, FinalProjectionStep.class);
+      LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class);
 
   /**
    * How much smaller than its label an index seek's estimated rows must be for a count to be left to the ordinary plan rather than
@@ -207,6 +208,24 @@ public class CypherExecutionPlan {
    * (issue #11680). Set before the folded plan is published.
    */
   private CypherExecutionPlan pipelinePlan = this;
+  /**
+   * Whether the names of the seed row are global to this body, as the variables a {@code CALL (x) { }} scope clause imports and the
+   * outer variables of an {@code EXISTS { }}, {@code COUNT { }} or {@code COLLECT { }} body are: a {@code WITH} of the body that
+   * does not list them leaves them readable (issue #14315). An old-style importing {@code WITH} is a projection of its own and is
+   * not global.
+   */
+  private boolean seedGlobalToBody;
+
+  /**
+   * Marks the plan of a body whose seed names are global to it (see {@link #seedGlobalToBody}), before it is run. The plan of a
+   * {@code CALL (x) { }} body and of an {@code EXISTS { }}, {@code COUNT { }} or {@code COLLECT { }} body is.
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withSeedGlobalToBody(final boolean global) {
+    this.seedGlobalToBody = global;
+    return this;
+  }
 
   /**
    * The step chain the last seeded run of this body built, kept to run the next outer row of the same statement execution on
@@ -805,7 +824,7 @@ public class CypherExecutionPlan {
         final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
         for (int i = 0; i < branches.size(); i++) {
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
-              expressionEvaluator);
+              expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody);
           branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
           plans.add(branchPlan);
         }
@@ -890,7 +909,8 @@ public class CypherExecutionPlan {
     final SeedCorrelation correlation = seedCorrelationOf(seedRow);
     final AbstractExecutionStep rootStep;
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
-      rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames);
+      rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
+          seedGlobalToBody ? seedStep::currentSeed : null);
     else
       rootStep = seedStep; // Fallback: just return the seed
 
@@ -953,6 +973,11 @@ public class CypherExecutionPlan {
     void seed(final Result row) {
       this.seedRow = row;
       this.consumed = false;
+    }
+
+    /** The outer row this run of the chain is for. */
+    Result currentSeed() {
+      return seedRow;
     }
 
     @Override

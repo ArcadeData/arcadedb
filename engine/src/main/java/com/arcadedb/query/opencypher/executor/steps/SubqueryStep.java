@@ -1045,9 +1045,10 @@ public class SubqueryStep extends AbstractExecutionStep {
     if (innerMayWrite)
       refreshWrittenBindings(outerRow);
     if (innerPlan == null) {
-      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
+      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings.
+      // The variables a scope clause imports are global to the body: a WITH of it that does not list them leaves them readable (issue #14315)
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
-          null, expressionEvaluator);
+          null, expressionEvaluator).withSeedGlobalToBody(subqueryClause.getScopeVariables() != null);
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
       // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)
       if (innerMayWrite) {
