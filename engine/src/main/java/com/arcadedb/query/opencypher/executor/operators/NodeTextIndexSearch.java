@@ -21,7 +21,6 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
@@ -299,7 +298,7 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
         null;
     if (!(index instanceof TypeIndex typeIndex) || !TextTrigramAnalyzer.isTextIndex(typeIndex) || !typeIndex.getPropertyNames()
         .equals(List.of(propertyName)))
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
     return typeIndex;
   }

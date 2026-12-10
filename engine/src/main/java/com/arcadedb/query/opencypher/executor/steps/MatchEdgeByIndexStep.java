@@ -21,8 +21,8 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Edge;
@@ -33,6 +33,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
@@ -221,12 +222,15 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean nextTypeSeek() {
         while (++typeIndex < seeks.size()) {
           seek = seeks.get(typeIndex);
-          index = context.getDatabase().getSchema().getIndexByName(seek.indexName());
-          if (index == null)
-            // The planner picked an index that the schema no longer offers. Returning an empty result set
-            // here would silently drop rows the query must return, so fail instead (as NodeIndexSeek does).
-            throw new CommandExecutionException(
-                "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query");
+          try {
+            index = context.getDatabase().getSchema().getIndexByName(seek.indexName());
+          } catch (final SchemaException e) {
+            // The planner picked an index that the schema no longer offers (getIndexByName refuses a missing one, it does not answer
+            // null). Returning an empty result set here would silently drop rows the query must return, so fail with the
+            // refusal a re-plan answers (as NodeIndexSeek does).
+            throw new StaleIndexException(
+                "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query", e);
+          }
 
           keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
           seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());

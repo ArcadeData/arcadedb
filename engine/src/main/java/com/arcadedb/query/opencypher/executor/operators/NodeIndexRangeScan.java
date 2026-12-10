@@ -28,6 +28,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IntegralKeyBound;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -869,13 +870,13 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     if (typeIndex == null)
       // The planner picked an index the schema no longer offers. An empty result set here would
       // silently drop rows the query must return, so fail instead.
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
 
     // A hash index is a RangeIndex by type only: the planner never offers one to a range (issue #8835), so a plan that
     // reaches it was built before the schema changed
     if (!typeIndex.supportsOrderedIterations())
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' cannot be read in key order now: re-plan the query");
 
     // Resolve bounds from predicates (may involve parameter resolution)
@@ -883,7 +884,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     // No bound is a range of a case-insensitive index, whose keys are case-folded (issues #8666, #8699), and the scan
     // does not re-check what it consumes: the planner never anchors on one, so this plan predates the index
     if (foldedKeys && !predicates.isEmpty())
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is case-insensitive now: re-plan the query");
     Object lowerBound = null;
     boolean lowerInclusive = false;

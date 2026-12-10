@@ -18,12 +18,12 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
@@ -135,12 +135,12 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
     // would pass for a label with no values, so fail instead
     final TypeIndex index = type.getIndexByProperties(propertyName);
     if (!(index instanceof RangeIndex))
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "The index on '" + typeName + "." + propertyName + "' is no longer available: re-plan the query");
     // The planner refuses a case-insensitive index, whose key is the folded value (issue #8698): so must a plan that
     // predates one
     if (SelectExecutionPlanner.isIndexCaseInsensitive(index, 0))
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "The index on '" + typeName + "." + propertyName + "' is case-insensitive now: re-plan the query");
 
     if (filter != null)
