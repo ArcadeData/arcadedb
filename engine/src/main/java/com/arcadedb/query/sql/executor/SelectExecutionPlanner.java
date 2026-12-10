@@ -187,6 +187,8 @@ public class SelectExecutionPlanner {
    * search are computed from it), and so must not be reused for another set of parameters.
    */
   private              boolean           planDependsOnInputParameters;
+  // the types answered from their sub types alone because they had no record of their own when planned (issue #14905)
+  private              List<String>      typesWithoutOwnRecords;
   /**
    * Set when {@link #rewriteRangeMinMaxAsOrderedFetch} turned {@code SELECT min(a) FROM T WHERE a > ?} into an ordered
    * fetch of {@code a} limited to one row: the column the fetch publishes, and the one the statement asked for.
@@ -607,10 +609,14 @@ public class SelectExecutionPlanner {
   }
 
   private void cachePlan(final SelectExecutionPlan plan, final CommandContext context, final boolean useCache, final long planningEpoch) {
-    if (useCache && !context.isProfiling() && statement.executionPlanCanBeCached() && !planDependsOnInputParameters && plan.canBeCached())
+    if (useCache && !context.isProfiling() && statement.executionPlanCanBeCached() && !planDependsOnInputParameters && plan.canBeCached()) {
+      // a copy of the plan answers a later execution only while those types still have no record of their own
+      if (typesWithoutOwnRecords != null)
+        plan.setTypesWithoutOwnRecords(typesWithoutOwnRecords.toArray(new String[0]));
       // The planningEpoch re-check happens atomically inside put(), under the same lock as invalidate(), so a DDL
       // racing this call can never be missed the way two separately-locked calls could (#6671).
       context.getDatabase().getExecutionPlanCache().put(statement.getOriginalStatement(), plan, planningEpoch);
+    }
   }
 
   /**
@@ -6382,11 +6388,16 @@ public class SelectExecutionPlanner {
 
     final Collection<DocumentType> subTypes = typez.getSubTypes();
 
+    // the middle types a sub type recorded are not read from their sub types alone when a sibling gives the index up
+    final int recordedBefore = typesWithoutOwnRecords == null ? 0 : typesWithoutOwnRecords.size();
     final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
     for (final DocumentType subType : subTypes) {
       final List<ExecutionStepInternal> subSteps = subTypeIndexSteps(subType, subTypes.size(), filterBuckets, info, context);
-      if (subSteps == null || subSteps.isEmpty())
+      if (subSteps == null || subSteps.isEmpty()) {
+        if (typesWithoutOwnRecords != null)
+          typesWithoutOwnRecords.subList(recordedBefore, typesWithoutOwnRecords.size()).clear();
         return false;
+      }
 
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
           fetchLimit() != null ? fetchLimit().getValue(context) : 0);
@@ -6395,9 +6406,22 @@ public class SelectExecutionPlanner {
     }
     if (!subTypePlans.isEmpty()) {
       plan.chain(new ParallelExecStep(subTypePlans, context));
+      noOwnRecords(typez);
       return true;
     }
     return false;
+  }
+
+  /**
+   * Records that the plan reads {@code type} from its sub types alone, which holds only while the type has no record of its own:
+   * the plan is still cached, and a copy taken from the cache is checked for it (issue #14905).
+   */
+  private void noOwnRecords(final DocumentType type) {
+    if (typesWithoutOwnRecords == null)
+      typesWithoutOwnRecords = new ArrayList<>(2);
+    final String name = type.getName();
+    if (!typesWithoutOwnRecords.contains(name))
+      typesWithoutOwnRecords.add(name);
   }
 
   /**
@@ -6449,6 +6473,7 @@ public class SelectExecutionPlanner {
       }
       if (!subTypePlans.isEmpty()) {
         result.add(new ParallelExecStep(subTypePlans, context));
+        noOwnRecords(typez);
       }
     }
     return result.isEmpty() ? null : result;
