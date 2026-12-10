@@ -239,6 +239,18 @@ class BackupSettingsTest {
     assertThatThrownBy(fileUrl::validateSettings).isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining(".partial");
 
+    final BackupSettings trailingSeparator = new BackupSettings();
+    trailingSeparator.file = "weekly.partial" + File.separator;
+    trailingSeparator.databaseName = "test";
+    assertThatThrownBy(trailingSeparator::validateSettings).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(".partial");
+
+    final BackupSettings fileUrlTrailingSeparator = new BackupSettings();
+    fileUrlTrailingSeparator.file = "file://backups/weekly.partial" + File.separator;
+    fileUrlTrailingSeparator.databaseName = "test";
+    assertThatThrownBy(fileUrlTrailingSeparator::validateSettings).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(".partial");
+
     final BackupSettings inTheMiddle = new BackupSettings();
     inTheMiddle.directory = "backups" + File.separator;
     inTheMiddle.file = "weekly.partial.zip";
