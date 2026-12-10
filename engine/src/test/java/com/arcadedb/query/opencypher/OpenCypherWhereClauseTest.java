@@ -324,6 +324,51 @@ public class OpenCypherWhereClauseTest {
     assertThat(rs.hasNext()).isFalse();
   }
 
+  // Issue #13838: a non-string operand is not matched as its text, the match is unknown (null) as for STARTS WITH / ENDS WITH /
+  // CONTAINS, so a regex does not select rows over a number or a boolean column that Neo4j does not select.
+  @Test
+  void regexOverANonStringOperandIsNull() {
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (:RegexProbe {id: 1, num: 42, flt: 4.5, flag: true, txt: 'abc'})"));
+
+    final ResultSet rs = database.query("opencypher", "MATCH (n:RegexProbe) RETURN n.num =~ '4.*' AS num, n.flt =~ '4.*' AS flt, "
+        + "n.flag =~ 't.*' AS flag, n.txt =~ 'a.*' AS match, n.txt =~ 'z.*' AS miss, n.num STARTS WITH '4' AS sibling");
+    assertThat(rs.hasNext()).isTrue();
+    final Result row = rs.next();
+    assertThat(row.<Object>getProperty("num")).isNull();
+    assertThat(row.<Object>getProperty("flt")).isNull();
+    assertThat(row.<Object>getProperty("flag")).isNull();
+    // the control: a stored String is matched as before
+    assertThat(row.<Boolean>getProperty("match")).isTrue();
+    assertThat(row.<Boolean>getProperty("miss")).isFalse();
+    assertThat(row.<Object>getProperty("sibling")).isNull();
+    assertThat(rs.hasNext()).isFalse();
+  }
+
+  @Test
+  void regexOverANonStringOperandExcludesTheRowInWhere() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:RegexProbe {id: 1, num: 42, txt: 'abc'})"));
+
+    assertThat(database.query("opencypher", "MATCH (n:RegexProbe) WHERE n.num =~ '4.*' RETURN count(n) AS c").next()
+        .<Long>getProperty("c")).isEqualTo(0L);
+    assertThat(database.query("opencypher", "MATCH (n:RegexProbe) WHERE n.txt =~ 'a.*' RETURN count(n) AS c").next()
+        .<Long>getProperty("c")).isEqualTo(1L);
+    // NOT of an unknown stays unknown: the row is still excluded
+    assertThat(database.query("opencypher", "MATCH (n:RegexProbe) WHERE NOT (n.num =~ '4.*') RETURN count(n) AS c").next()
+        .<Long>getProperty("c")).isEqualTo(0L);
+  }
+
+  @Test
+  void regexOverANonStringLiteralOrParameterIsNull() {
+    assertThat(database.query("opencypher", "RETURN 42 =~ '4.*' AS v").next().<Object>getProperty("v")).isNull();
+    assertThat(database.query("opencypher", "RETURN true =~ 't.*' AS v").next().<Object>getProperty("v")).isNull();
+    assertThat(database.query("opencypher", "RETURN [1, 2] =~ '.*' AS v").next().<Object>getProperty("v")).isNull();
+    assertThat(database.query("opencypher", "RETURN $value =~ '4.*' AS v", Map.of("value", 42)).next().<Object>getProperty("v"))
+        .isNull();
+    // a non-string pattern is unknown too, as StringMatchExpression answers it
+    assertThat(database.query("opencypher", "RETURN 'abc' =~ 42 AS v").next().<Object>getProperty("v")).isNull();
+  }
+
   // Issue #5282: a WHERE predicate that is null on a row must exclude it (same as false in filtering).
   @Test
   void regexNullPatternExcludesRowsInWhere() {
