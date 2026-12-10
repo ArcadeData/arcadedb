@@ -1123,7 +1123,8 @@ public class OrientDBImporter {
    * Turns an embedded document of the export (an object with `@class` and no `@rid`) into an embedded document of that type,
    * wherever it is: in a property, a list, a map or another embedded document. An object with `@type` but no `@class` is an
    * embedded document without a class, which becomes a map without the metadata of the export. Lists and maps are converted in
-   * place: they are the parser's own. The owner is the vertex, the document or the edge being created.
+   * place: they are the parser's own, and a batch is written by the one thread that parsed it. The owner is the vertex, the document
+   * or the edge being created.
    */
   private Object toEmbedded(final Document owner, final String propertyName, final Object value) {
     if (value instanceof Map<?, ?> map) {
@@ -1236,7 +1237,9 @@ public class OrientDBImporter {
     final boolean edgeContainsLinks = containsLinks(properties, false, false);
 
     // THE PROPERTIES ARE SET ON THE EDGE BEFORE ITS ONE SAVE, BECAUSE AN EMBEDDED DOCUMENT OF THE EXPORT IS BUILT ON ITS OWNER: PASSED
-    // AS VALUES, THE OBJECT OF THE EXPORT WAS READ AS AN EMBEDDED DOCUMENT OF TYPE 'd' AND FAILED THE IMPORT (issue #14896)
+    // AS VALUES, THE OBJECT OF THE EXPORT WAS READ AS AN EMBEDDED DOCUMENT OF TYPE 'd' AND FAILED THE IMPORT (issue #14896). THIS IS
+    // THE ENGINE'S OWN ENTRY POINT FOR PROPERTIES THAT NEED THE EDGE TO BE BUILT, AND THE SAME GraphEngine.createEdge() Vertex.newEdge()
+    // ENDS IN: SAME LISTENERS, SAME INDEX UPDATES, BOTH SIDES OF A BIDIRECTIONAL TYPE WIRED
     final MutableEdge edge = ((DatabaseInternal) database).getGraphEngine().newEdgeInitializedReportingVeto(sourceVertex, className,
         newIn, newEdge -> {
           for (final Map.Entry<String, Object> property : properties.entrySet()) {

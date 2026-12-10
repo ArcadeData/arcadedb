@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -37,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.map;
 
 /**
  * Issue #14896. The OrientDB import re-points every LINK of the export to the new RID of its target, wherever the link is: in
@@ -67,6 +69,7 @@ class Issue14896OrientDBImporterLinksTest {
       "@fieldTypes":"in_Knows=g,out_Knows=g"}""",
       "{\"@type\":\"d\",\"@rid\":\"#5:0\",\"@version\":1,\"@class\":\"Knows\",\"out\":\"#9:0\",\"in\":\"#9:1\",\"eref\":\"#9:1\","
           + "\"meta\":" + EMB + ",\"metas\":[" + EMB + "],\"plain\":{\"@type\":\"d\",\"@version\":0,\"n\":\"v\"},"
+          + "\"ex\":{\"@type\":\"d\",\"@version\":0,\"@class\":\"OUser\",\"name\":\"u\"},"
           + "\"@fieldTypes\":\"out=x,in=x,eref=x\"}",
       """
       {"@type":"d","@rid":"#5:1","@version":1,"@class":"Knows","out":"#9:1","in":"#9:0","prev":"#5:0",\
@@ -85,7 +88,15 @@ class Issue14896OrientDBImporterLinksTest {
       {"@type":"d","@rid":"#13:6","@version":1,"@class":"Doc","k":"dangling",\
       "e":{"@type":"d","@version":0,"@class":"Emb","ref":"#9:77","s":"#9:88","@fieldTypes":"ref=x"}}""",
       """
-      {"@type":"d","@rid":"#13:7","@version":1,"@class":"Doc","k":"linklist","ll":["#9:1"],"@fieldTypes":"ll=z"}""");
+      {"@type":"d","@rid":"#13:7","@version":1,"@class":"Doc","k":"linklist","ll":["#9:1"],"@fieldTypes":"ll=z"}""",
+      // AN EDGE THAT IS NOT IMPORTED, BECAUSE ITS DESTINATION VERTEX IS NOT IN THE EXPORT, AND A LINK TO IT
+      """
+      {"@type":"d","@rid":"#5:2","@version":1,"@class":"Knows","out":"#9:0","in":"#9:99","@fieldTypes":"out=x,in=x"}""",
+      """
+      {"@type":"d","@rid":"#13:8","@version":1,"@class":"Doc","k":"skippededge","l":"#5:2","@fieldTypes":"l=x"}""",
+      """
+      {"@type":"d","@rid":"#13:9","@version":1,"@class":"Doc","k":"excluded",\
+      "ex":{"@type":"d","@version":0,"@class":"OUser","name":"u"}}""");
 
   @TempDir
   Path tempDir;
@@ -142,9 +153,7 @@ class Issue14896OrientDBImporterLinksTest {
 
   @Test
   void anEmbeddedDocumentWithoutAClassIsAMapWithoutTheExportMetadata() {
-    final Map<String, Object> classless = (Map<String, Object>) doc("classless").get("c");
-    assertThat(classless.keySet()).containsExactly("ref");
-    assertThat(classless.get("ref")).isEqualTo(p1);
+    assertThat(doc("classless").get("c")).asInstanceOf(map(String.class, Object.class)).containsExactly(Map.entry("ref", p1));
   }
 
   @Test
@@ -168,7 +177,31 @@ class Issue14896OrientDBImporterLinksTest {
     assertEmbeddedLinksTo(first.get("meta"), p1);
     assertEmbeddedLinksTo(((List<?>) first.get("metas")).getFirst(), p1);
     // WITHOUT A CLASS IT IS A MAP WITHOUT THE EXPORT METADATA, AS IN A DOCUMENT
-    assertThat((Map<String, Object>) first.get("plain")).isEqualTo(Map.of("n", "v"));
+    assertThat(first.get("plain")).asInstanceOf(map(String.class, Object.class)).containsExactly(Map.entry("n", "v"));
+  }
+
+  @Test
+  void anEdgeIsWiredOnBothItsVerticesAsTheOneVertexNewEdgeCreates() {
+    final Edge first = edgeFrom(p0);
+    assertThat(p0.asVertex().getEdges(Vertex.DIRECTION.OUT, "Knows")).extracting(Edge::getIdentity)
+        .containsExactly(first.getIdentity());
+    assertThat(p1.asVertex().getEdges(Vertex.DIRECTION.IN, "Knows")).extracting(Edge::getIdentity)
+        .containsExactly(first.getIdentity());
+  }
+
+  @Test
+  void anEmbeddedDocumentOfAnExcludedClassIsLeftOut() {
+    assertThat(doc("excluded").has("ex")).isFalse();
+    assertThat(edgeFrom(p0).has("ex")).isFalse();
+  }
+
+  @Test
+  void aLinkToAnEdgeThatWasNotImportedBecomesNull() {
+    // THE EDGE #5:2 NAMES A DESTINATION VERTEX THAT IS NOT IN THE EXPORT: ONLY THE EDGE TO p1 LEAVES p0
+    assertThat(p0.asVertex().countEdges(Vertex.DIRECTION.OUT, "Knows")).isEqualTo(1);
+    final Document linking = doc("skippededge");
+    assertThat(linking.has("l")).isTrue();
+    assertThat(linking.get("l")).isNull();
   }
 
   @Test
