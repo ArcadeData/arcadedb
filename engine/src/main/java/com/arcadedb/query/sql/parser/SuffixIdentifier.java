@@ -36,6 +36,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -601,6 +602,11 @@ public class SuffixIdentifier extends SimpleNode {
         map.remove(identifier.getStringValue());
       } else if (currentValue instanceof JSONObject json) {
         json.remove(identifier.getStringValue());
+      } else if (currentValue instanceof Collection<?> items) {
+        // REMOVE l.x, REMOVE l[0,1].x: the field goes from every item, as SELECT l.x reads it from every item (issue #14848). An
+        // item that is itself a collection is walked the same way, as SELECT l.x walks it; a scalar item is refused below
+        for (final Object item : items)
+          applyRemove(item, context);
       } else
         // A value that is not a MAP cannot lose a property: the removal was dropped in silence while the statement
         // answered "count: 1". It is refused cleanly now, like the write that cannot land (issue #14041).
