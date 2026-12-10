@@ -18,9 +18,13 @@
  */
 package com.arcadedb.function.sql.graph;
 
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.function.sql.math.SQLFunctionMathAbstract;
 
 import java.util.Collections;
@@ -49,6 +53,28 @@ public abstract class SQLFunctionPathFinder extends SQLFunctionMathAbstract {
 
   public SQLFunctionPathFinder(final String iName) {
     super(iName);
+  }
+
+  /**
+   * The vertex a path function's {@code sourceVertex} or {@code destinationVertex} argument stands for, shared by every SQL path
+   * function so they cannot disagree on it (issue #14892): a vertex, a RID, a result row that carries a vertex ({@code $current},
+   * {@code first((SELECT ...))}), or a collection of exactly one of those (a subquery). A string is the name of a property of
+   * {@code record} when one is given. Anything else is refused.
+   */
+  static Vertex toVertex(final Object param, final Document record, final String name) {
+    Object value = param;
+    if (MultiValue.isMultiValue(value)) {
+      if (MultiValue.getSize(value) > 1)
+        throw new IllegalArgumentException("Only one " + name + " is allowed");
+      value = MultiValue.getFirstValue(value);
+    }
+    if (value instanceof Result result && result.isElement())
+      value = result.getElement().get();
+    if (record != null && value instanceof String field)
+      value = record.get(field);
+    if (value instanceof Identifiable identifiable && identifiable.getRecord() instanceof Vertex vertex)
+      return vertex;
+    throw new IllegalArgumentException("The " + name + " must be a vertex record");
   }
 
   protected LinkedList<Vertex> execute(final CommandContext ctx) {

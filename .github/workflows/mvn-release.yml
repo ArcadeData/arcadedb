@@ -487,6 +487,9 @@ jobs:
       NS: ${{ vars.DOCKER_NAMESPACE || 'arcadedata' }}
     outputs:
       digest: ${{ steps.image.outputs.digest }}
+      # Passed on for `tag`, which cannot need `resume` itself: `resume` is skipped on a normal run, and a job that needs
+      # a skipped job is skipped too unless its `if:` says otherwise, which check-release-signing.py forbids for `tag`.
+      sha: ${{ needs.resume.outputs.sha }}
     steps:
       # Same guard as in `preflight`, repeated because "Re-run failed jobs" re-reads the variable: if it was deleted
       # between the run and the re-run, the rehearsal would push to arcadedata/arcadedb.
@@ -570,8 +573,9 @@ jobs:
   # checkout, only pinned actions and cosign against the registry. The whole workflow is a release (manual dispatch
   # only, rehearsals refused in ArcadeData/arcadedb), so the job needs no release gate of its own.
   sign-image:
+    # No job-level `if:` (check-release-signing.py refuses one): the implicit success() already skips this job unless
+    # `docker` succeeded.
     needs: docker
-    if: ${{ !cancelled() && needs.docker.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -663,8 +667,9 @@ jobs:
   # and commits too, on the fork (rehearsals are refused in ArcadeData/arcadedb), so the fork's GitHub release can be
   # created from a real tag and run the rest of the chain.
   tag:
-    needs: [sign-image, resume]
-    if: ${{ !cancelled() && needs.sign-image.result == 'success' }}
+    # No `if:` with a status function (check-release-signing.py refuses it): the implicit success() runs the job only when
+    # `sign-image` and `docker` both succeeded. `docker` is listed for its `sha` output, so `resume` is not a need.
+    needs: [sign-image, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -674,7 +679,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ needs.resume.outputs.sha }}
+          ref: ${{ needs.docker.outputs.sha }}
 
       - name: Set up JDK 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
