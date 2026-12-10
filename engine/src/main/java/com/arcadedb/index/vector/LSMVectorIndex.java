@@ -258,6 +258,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
   static final int DEFAULT_SEARCH_BEAM_FLOOR = 100;
 
   /**
+   * The answer of a walk over at most this many vectors is completed by an exact scan when neither the query nor the index metadata
+   * sets {@code efSearch} (issue #14272). The walk is approximate, and no beam of it is a guarantee: it can leave unmet the members
+   * of a set of vectors that tie on score (80 exact copies of the query among 2,000 vectors lost up to 9 of the copies from the
+   * top-k to farther vectors, and a beam as wide as the graph still lost one). A scan of this many vectors costs a few milliseconds.
+   * A query or an index that sets {@code efSearch} has chosen its own trade-off and keeps the walk alone.
+   */
+  static final int EXACT_SCAN_MAX_VECTORS = 5_000;
+
+  /**
    * The {@code threshold} and {@code rerankFloor} of a k-NN walk (issue #14506). JVector admits a node into the answer only when its
    * score is at least the threshold, and re-ranks only the candidates whose approximate score is at least the floor (it drops the
    * others). Its similarity is in [0, 1] for EUCLIDEAN and COSINE, so 0 accepts everything there, but DOT_PRODUCT scores
@@ -10850,6 +10859,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
           logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
               budget.answerableMembers());
           metrics.incrementBruteForceScans();
+          bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
+        } else if (efSearch <= 0 && !metadata.efSearchConfigured && ordinalMap.length <= EXACT_SCAN_MAX_VECTORS
+            && !(allowedRIDs instanceof PredicateRidSet)) {
+          // The answer is full, but the walk may have left out a row nearer than one it kept (issue #14272). Not counted as a
+          // shortfall scan: nothing was short. A predicate is not scanned: it decides its members one record at a time, and the
+          // scan would load every record of the index to evaluate it
           bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
 
