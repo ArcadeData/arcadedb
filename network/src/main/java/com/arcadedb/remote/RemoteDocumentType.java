@@ -333,15 +333,35 @@ public class RemoteDocumentType implements DocumentType {
     return TypeHierarchy.anySuperType(this, s -> s.existsProperty(propertyName));
   }
 
+  /**
+   * As {@code LocalDocumentType.isSubTypeOf}: a type is a sub type of itself, of a type above it at any depth, and the names compare
+   * without regard to case. An alias the client knows of, here or above, matches like the name.
+   */
   @Override
   public boolean isSubTypeOf(final String type) {
-    if (parentTypes != null) {
-      if (parentTypes.contains(type))
-        return true;
+    if (type == null)
+      return false;
+    if (isOrIsAliasedAs(this, type))
+      return true;
+    return TypeHierarchy.anySuperType(this, s -> isOrIsAliasedAs(s, type));
+  }
 
-      return TypeHierarchy.anySuperType(this, s -> s.getName().equals(type));
+  private static boolean isOrIsAliasedAs(final DocumentType candidate, final String type) {
+    if (type.equalsIgnoreCase(candidate.getName()))
+      return true;
+    if (candidate instanceof RemoteDocumentType remote) {
+      final Set<String> aliases = remote.aliases;
+      if (!aliases.isEmpty())
+        for (final String alias : aliases)
+          if (type.equalsIgnoreCase(alias))
+            return true;
     }
     return false;
+  }
+
+  /** Whether {@code candidate} is a type below this one, at any depth. */
+  private boolean isBelow(final DocumentType candidate) {
+    return !name.equals(candidate.getName()) && TypeHierarchy.anySuperType(candidate, s -> name.equals(s.getName()));
   }
 
   @Override
@@ -354,21 +374,42 @@ public class RemoteDocumentType implements DocumentType {
     return properties.get(propertyName);
   }
 
+  /** As {@code LocalDocumentType.isSuperTypeOf}: a type is a super type of itself, and a name no type has is no sub type: false, not an exception. */
   @Override
   public boolean isSuperTypeOf(final String type) {
-    return remoteDatabase.getSchema().getType(type).isSubTypeOf(name);
+    if (type == null)
+      return false;
+    if (name.equalsIgnoreCase(type))
+      return true;
+    // the names of the types below, compared ignoring case as LocalDocumentType does. A scan of the cached types and not
+    // getTypeOrNull(): that one reloads the whole schema (two server round trips) for every name it does not hold verbatim
+    for (final DocumentType candidate : remoteDatabase.getSchema().getTypes())
+      if (type.equalsIgnoreCase(candidate.getName()) && isBelow(candidate))
+        return true;
+    return false;
   }
 
+  /**
+   * As {@code LocalDocumentType.getBuckets}: the polymorphic buckets of a type are its own and the ones of every type BELOW it, the
+   * buckets a record of this type can live in. (This used to add the buckets of the types above, which hold records that are not
+   * instances of this type.) The server tells a type its parents only, so the sub types are the types of the schema that list this one
+   * above them.
+   */
   @Override
   public List<Bucket> getBuckets(final boolean polymorphic) {
-    if (!polymorphic)
-      return buckets.stream().map(bucketName -> getSchema().getBucketByName(bucketName)).collect(Collectors.toList());
-
-    final List<Bucket> result = new ArrayList<>();
-    result.addAll(buckets.stream().map(bucketName -> getSchema().getBucketByName(bucketName)).collect(Collectors.toList()));
-    // each type above once, whatever the number of paths that lead up to it
-    for (final DocumentType superType : TypeHierarchy.allSuperTypes(this))
-      result.addAll(superType.getBuckets(false));
+    final Schema schema = getSchema();
+    final Collection<String> names;
+    if (polymorphic) {
+      final Set<String> all = new LinkedHashSet<>(buckets);
+      for (final DocumentType type : schema.getTypes())
+        if (isBelow(type))
+          all.addAll(((RemoteDocumentType) type).buckets);
+      names = all;
+    } else
+      names = buckets;
+    final List<Bucket> result = new ArrayList<>(names.size());
+    for (final String bucketName : names)
+      result.add(schema.getBucketByName(bucketName));
     return result;
   }
 
@@ -572,8 +613,9 @@ public class RemoteDocumentType implements DocumentType {
       return getPropertyNames();
 
     final Set<String> allProperties = new HashSet<>(getPropertyNames());
-    for (final String parentName : parentTypes)
-      allProperties.addAll(getSchema().getType(parentName).getPropertyNames());
+    // the whole hierarchy, as getPolymorphicProperties() and existsPolymorphicProperty() read it: not only the direct parents
+    for (final DocumentType superType : TypeHierarchy.allSuperTypes(this))
+      allProperties.addAll(superType.getPropertyNames());
     return allProperties;
   }
 

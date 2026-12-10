@@ -25,7 +25,9 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDate;
+import java.time.Period;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
@@ -168,6 +170,18 @@ class SQLMethodConvertTargetClassTest extends TestHelper {
     assertThat(convert("x", "java.lang.Object")).isEqualTo("x");
     assertThat(convert("x", "java.lang.CharSequence")).isEqualTo("x");
     assertThat(convert(1, "java.lang.Number")).isEqualTo(1);
+  }
+
+  /**
+   * java.time.Duration and Period are in the type table because a DURATION is written from them (issue #13935), but the
+   * conversion has no case that produces either: accepted as a target, it answered the value unconverted.
+   */
+  @Test
+  void aClassADurationIsOnlyWrittenFromIsNoTarget() {
+    assertRefused(Duration.class.getName());
+    assertRefused(Period.class.getName());
+    assertThat(convert(Duration.ofSeconds(5), Duration.class.getName())).isEqualTo(Duration.ofSeconds(5));
+    assertThat(convert(Period.ofDays(5), Period.class.getName())).isEqualTo(Period.ofDays(5));
   }
 
   @Test
