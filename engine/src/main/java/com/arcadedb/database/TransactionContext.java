@@ -1038,6 +1038,21 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Adds to {@code target} the identity of every vertex this transaction created, has not deleted since and has not committed
+   * yet, in creation order (issue #14803). Costs one pass over the records the transaction created.
+   */
+  public void collectCreatedVertexIds(final List<RID> target) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    for (int i = 0; i < newRecords.size(); i++) {
+      final RID rid = newRecords.getIdentity(i);
+      if (rid == null || rid.getPosition() < 0 || isDeletedInTransaction(rid))
+        continue;
+      if (schema.getTypeByBucketId(rid.getBucketId()) instanceof VertexType)
+        target.add(rid);
+    }
+  }
+
+  /**
    * Whether this transaction keeps a copy of {@code rid} of its own, written or read, which a read of the record through it answers
    * instead of the newest committed state (issue #13396). Unlike {@link #getRecordFromCache(RID)} it records no read.
    */
