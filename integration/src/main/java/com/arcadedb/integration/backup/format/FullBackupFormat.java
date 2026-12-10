@@ -104,7 +104,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * complete archives of the hour were deleted. No reader of a backup directory matches this suffix: they all look for
    * {@code *-backup-*.zip}.
    */
-  static final String PARTIAL_SUFFIX = ".partial";
+  public static final String PARTIAL_SUFFIX = ".partial";
 
   private interface BackupCallback {
     void backup(BackupArchiveWriter archive) throws Exception;
