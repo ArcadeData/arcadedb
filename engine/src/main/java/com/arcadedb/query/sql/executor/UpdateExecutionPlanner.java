@@ -61,8 +61,10 @@ public class UpdateExecutionPlanner {
   public final    Batch                  batch;
   public final    Timeout                timeout;
   private final   DmlSourcePlanKey       sourcePlanKey;
+  private final   boolean                answerCappedAtProfiledQuota;
 
   public UpdateExecutionPlanner(final UpdateStatement oUpdateStatement) {
+    this.answerCappedAtProfiledQuota = oUpdateStatement.isAnswerCappedAtProfiledQuota();
 
     this.sourcePlanKey = oUpdateStatement.getSourcePlanKey();
     this.target = oUpdateStatement.getTarget().copy();
@@ -89,6 +91,9 @@ public class UpdateExecutionPlanner {
       UpsertStep.refuseEdgeType(target, context);
     final int limitValue = limit != null ? limit.getValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it writes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
     // RETURN BEFORE/AFTER answers a row per record, all of them held before the first one is served
     if (returnBefore || returnAfter)
       result.limitAnswer(context);
