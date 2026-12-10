@@ -422,6 +422,8 @@ final class VariableScopeValidator {
       for (final RelationshipPattern rel : path.getRelationships())
         if (rel.hasProperties())
           checkPropertyValuesScope(rel.getProperties(), scope);
+      // A node repeated with labels or properties in the path itself is refused whatever the scope (issue #14824)
+      VariableBindingValidator.checkNoRepeatRedefinedInPath(path, "CREATE");
       if (declaresNew && namesAreKnown(scope))
         VariableBindingValidator.checkCreateRebinding(path, scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
@@ -454,6 +456,8 @@ final class VariableScopeValidator {
       final Set<String> shadowed, final boolean declaresNew) {
     if (mergeClause == null)
       return;
+    // A node repeated with labels or properties in the path itself is refused whatever the scope (issue #14824)
+    VariableBindingValidator.checkNoRepeatRedefinedInPath(mergeClause.getPathPattern(), "MERGE");
     if (declaresNew && namesAreKnown(scope))
       VariableBindingValidator.checkMergeRebinding(mergeClause.getPathPattern(), scope);
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
