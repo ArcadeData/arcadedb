@@ -317,7 +317,8 @@ final class MatchStepBuilder {
         // may answer, not only the one it found first (issue #13574)
         final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
         final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
-            FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, relationshipVariable, boundVariables, matchVariables), context);
+            FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, relationshipVariable, boundVariables, matchVariables,
+                matchClause, statement), context);
         if (currentStep != null) {
           shortestStep.setPrevious(currentStep);
         }
