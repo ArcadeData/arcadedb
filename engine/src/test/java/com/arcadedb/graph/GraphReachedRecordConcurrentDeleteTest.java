@@ -396,10 +396,10 @@ class GraphReachedRecordConcurrentDeleteTest extends TestHelper {
       assertThat(deletePublished.await(WAIT_S, TimeUnit.SECONDS)).as("the delete was published").isTrue();
 
       // The first commit runs while the delete is published but not yet recorded. With the bucket locked it cannot get past the lock
-      // until the delete is released; without it, it commits in this window. The window is only how long the fixed commit is left
-      // waiting before the delete is released: it decides nothing about the fixed commit, which is refused whenever it gets the lock
+      // until the delete is released; without it, it commits in this window. The delete is released only once the commit has either
+      // finished (the lock is missing) or is parked inside commit() (waiting for the lock), never on a timed guess
       commitFirst.countDown();
-      first.join(500);
+      awaitFinishedOrParkedInCommit(first);
     } finally {
       releaseDelete.countDown();
       first.join(TimeUnit.SECONDS.toMillis(WAIT_S));
@@ -413,6 +413,21 @@ class GraphReachedRecordConcurrentDeleteTest extends TestHelper {
     assertThat(firstFailure.get()).as("a commit that names a vertex whose delete is being recorded is refused")
         .isInstanceOf(ConcurrentModificationException.class);
     assertThat(count()).as("the transaction wrote nothing").isZero();
+  }
+
+  /**
+   * Waits until the thread has ended or is parked inside a commit(), which is where it waits for a bucket lock held by another
+   * thread. The bound only keeps a hang from lasting forever: no assertion rests on it.
+   */
+  private static void awaitFinishedOrParkedInCommit(final Thread thread) throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_S);
+    while (thread.isAlive() && System.nanoTime() < deadline) {
+      if (thread.getState() != Thread.State.RUNNABLE)
+        for (final StackTraceElement frame : thread.getStackTrace())
+          if (frame.getMethodName().equals("commit"))
+            return;
+      Thread.sleep(1);
+    }
   }
 
   /** Names the vertex as the transaction's write would, and writes something of its own so there is a commit to refuse. */
