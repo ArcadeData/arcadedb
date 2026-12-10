@@ -29,6 +29,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
 import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
@@ -536,7 +537,11 @@ class VectorPrefilterTest {
 
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.setValue(0f);
       try {
-        final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, allowed);
+        // The pre-filter plan scores every allowed vector; a filtered walk with a beam of K can step past one of only six
+        // allowed nodes and answer the next one instead. A beam as wide as the graph makes the walk reach all six, so the
+        // comparison is between the two plans' scoring, not the walk's recall. The scores are the same PQ function either way.
+        final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, VERTICES, 0, allowed,
+            WorkGuard.forCommandDeadline(null));
         assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
             .isEqualTo(ridsIn(graphWalked));
         assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));

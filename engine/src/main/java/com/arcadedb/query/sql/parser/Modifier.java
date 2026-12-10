@@ -22,7 +22,6 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.ImmutableEmbeddedDocument;
-import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.CorrelatedSubQueryCache;
@@ -176,20 +175,12 @@ public class Modifier extends SimpleNode {
    * then pay for the condition once per record (issue #12344).
    */
   private boolean matchesCondition(final Object item, final FilterVerdictCache verdicts, final CommandContext context) {
-    final RID rid = verdicts != null ? FilterVerdictCache.keyOf(item) : null;
-    if (rid == null)
-      return Boolean.TRUE.equals(condition.evaluate(item, context));
-
-    final Boolean cached = verdicts.lookup(condition, rid);
-    if (cached != null)
-      return cached;
-
-    final boolean verdict = Boolean.TRUE.equals(condition.evaluate(item, context));
-    verdicts.store(condition, rid, verdict);
-    return verdict;
+    if (item instanceof Identifiable identifiable && !(item instanceof Result))
+      return FilterVerdictCache.matches(condition, identifiable, verdicts, context);
+    return Boolean.TRUE.equals(condition.evaluate(item, context));
   }
 
-  /** Computed once per node: whether {@link FilterVerdictCache#isCacheable(OrBlock)} admits the condition. */
+  /** Computed once per node: whether {@link FilterVerdictCache#isCacheable(BooleanExpression)} admits the condition. */
   private boolean isConditionCacheable() {
     Boolean cacheable = conditionCacheable;
     if (cacheable == null) {

@@ -97,10 +97,19 @@ public class MethodCall extends SimpleNode {
       final Iterable<Identifiable> iPossibleResults) {
     final List<Object> paramValues = new ArrayList<Object>();
     Object val = context.getVariable("current");
+    // Asked what the call reads with no record (issue #13423), its arguments are read from no row: not from the implicit $current (in a
+    // sub-query, the row of the enclosing statement), not from a receiver that is a record, and before a null receiver ends the call,
+    // since evaluated per record they are read from the record. Only arguments read it, so a call with none pays nothing for the question
+    final boolean probing = !params.isEmpty() && SuffixIdentifier.probesEveryRead(context);
+    if (probing) {
+      val = null;
+      for (final Expression expr : params)
+        paramValues.add(expr.execute((Identifiable) null, context));
+    }
     if (val == null && targetObjects == null) {
       return null;
     }
-    for (final Expression expr : params) {
+    for (final Expression expr : probing ? List.<Expression>of() : params) {
       if (val instanceof Identifiable identifiable) {
         paramValues.add(expr.execute(identifiable, context));
       } else if (val instanceof Result result) {
