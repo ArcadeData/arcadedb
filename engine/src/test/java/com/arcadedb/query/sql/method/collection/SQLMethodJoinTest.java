@@ -18,8 +18,12 @@
  */
 package com.arcadedb.query.sql.method.collection;
 
+import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.SQLMethod;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
@@ -27,7 +31,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SQLMethodJoinTest {
 
@@ -102,4 +106,63 @@ class SQLMethodJoinTest {
     void joinAnIteratorReceiver() {
         assertThat(method.execute(List.of("a", "b").iterator(), null, null, new Object[] { "|" })).isEqualTo("a|b");
     }
+
+  /**
+   * Regression test for #12083: {@code join()} without a separator was refused at parse time ("expects 1 argument but
+   * got 0") although the documented default separator is {@code ','}.
+   */
+  @Nested
+  class DefaultSeparator extends TestHelper {
+
+    // Regression: #12083
+    @Test
+    void listWithoutSeparatorUsesComma() {
+      assertThat(single("SELECT [1,2,3].join() AS r")).isEqualTo("1,2,3");
+    }
+
+    // Regression: #12083
+    @Test
+    void arrayWithoutSeparatorUsesComma() {
+      assertThat(single("SELECT 'a,b,c'.split(',').join() AS r")).isEqualTo("a,b,c");
+    }
+
+    // Regression: #12083
+    @Test
+    void scalarReceiverWithoutSeparator() {
+      assertThat(single("SELECT 'abc'.join() AS r")).isEqualTo("abc");
+    }
+
+    // Regression: #12083
+    @Test
+    void nullReceiverWithoutSeparator() {
+      assertThat(single("SELECT null.join() AS r")).isNull();
+    }
+
+    // Regression: #12083
+    @Test
+    void explicitSeparatorUnchanged() {
+      assertThat(single("SELECT [1,2,3].join(',') AS r")).isEqualTo("1,2,3");
+      assertThat(single("SELECT [1,2,3].join('|') AS r")).isEqualTo("1|2|3");
+    }
+
+    // Regression: #12083
+    @Test
+    void nullSeparatorFallsBackToComma() {
+      assertThat(single("SELECT [1,2,3].join(null) AS r")).isEqualTo("1,2,3");
+    }
+
+    // Regression: #12083
+    @Test
+    void twoArgumentsStillRefused() {
+      assertThatThrownBy(() -> single("SELECT [1,2,3].join(',', '|') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("join");
+    }
+
+    private Object single(final String query) {
+      try (final ResultSet rs = database.query("sql", query)) {
+        return rs.next().getProperty("r");
+      }
+    }
+  }
 }

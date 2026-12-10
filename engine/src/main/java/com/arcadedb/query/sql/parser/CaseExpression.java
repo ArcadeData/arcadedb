@@ -20,8 +20,10 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -155,18 +157,36 @@ public class CaseExpression extends MathExpression {
       return true;
 
     for (final CaseAlternative alternative : alternatives) {
-      if (alternative.isSimpleForm()) {
-        // Simple form uses WhereClause - check if it contains aggregates
-        // For simplicity, assume WHERE clauses don't contain aggregates in CASE
-      } else {
-        if (alternative.getWhenExpression().isAggregate(ctx))
-          return true;
-      }
+      if (alternative.isSimpleForm() ? alternative.getWhenCondition().isAggregate(ctx) : alternative.getWhenExpression().isAggregate(ctx))
+        return true;
       if (alternative.getThenExpression().isAggregate(ctx))
         return true;
     }
 
     return elseExpression != null && elseExpression.isAggregate(ctx);
+  }
+
+  /**
+   * The CASE evaluated after the aggregation, every branch that reads an aggregate replaced by its split. The inherited split
+   * walks {@code childExpressions}, which a CASE never fills, and answered an empty expression (issue #14846).
+   */
+  @Override
+  public SimpleNode splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (!isAggregate(context))
+      return this;
+
+    final List<CaseAlternative> splitAlternatives = new ArrayList<>(alternatives.size());
+    for (final CaseAlternative alternative : alternatives) {
+      final Expression then = alternative.getThenExpression().splitForAggregation(aggregateSplit, context);
+      splitAlternatives.add(alternative.isSimpleForm() ?
+          new CaseAlternative(alternative.getWhenCondition().splitForAggregation(aggregateSplit, context), then) :
+          new CaseAlternative(alternative.getWhenExpression().splitForAggregation(aggregateSplit, context), then));
+    }
+    final Expression splitElse = elseExpression == null ? null : elseExpression.splitForAggregation(aggregateSplit, context);
+
+    return caseExpression == null ?
+        new CaseExpression(splitAlternatives, splitElse) :
+        new CaseExpression(caseExpression.splitForAggregation(aggregateSplit, context), splitAlternatives, splitElse);
   }
 
   @Override
@@ -218,6 +238,27 @@ public class CaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the branches sit outside childExpressions, so the inherited walker would answer for an empty list
+    if (caseExpression != null && !caseExpression.isIndexKeyResolvable(context))
+      return false;
+
+    for (final CaseAlternative alternative : alternatives) {
+      if (alternative.isSimpleForm())
+        return false;
+      if (alternative.getWhenExpression() == null || !alternative.getWhenExpression().isIndexKeyResolvable(context))
+        return false;
+      if (alternative.getThenExpression() == null || !alternative.getThenExpression().isIndexKeyResolvable(context))
+        return false;
+    }
+
+    return elseExpression == null || elseExpression.isIndexKeyResolvable(context);
+  }
+
+  /**
    * Same reason as above: the branches sit outside {@code childExpressions}, so the inherited walker would report
    * a CASE built entirely of literals as non-literal. A simple-form WHEN is a {@link WhereClause} and cannot be
    * read as a constant, so only the extended form can qualify.
@@ -242,14 +283,13 @@ public class CaseExpression extends MathExpression {
   }
 
   /**
-   * Check if two values are equal, handling nulls properly.
+   * Check if two values are equal, handling nulls properly. Two non-null values compare as {@code =} does, so a
+   * {@code count(*)} (a long) matches {@code WHEN 2} (an integer) (issue #14846).
    */
   private boolean valuesEqual(final Object a, final Object b) {
     if (a == null && b == null)
       return true;
-    if (a == null || b == null)
-      return false;
-    return a.equals(b);
+    return QueryOperatorEquals.equals(a, b);
   }
 
   /**

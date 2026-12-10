@@ -224,7 +224,7 @@ public final class SortedIndexBuildRecoveryMarker {
     try {
       if (Files.size(schemaPath) == 0L)
         return null;
-      final JSONObject root = new JSONObject(Files.readString(schemaPath, StandardCharsets.UTF_8));
+      final JSONObject root = LocalSchema.parseSchemaJSON(Files.readString(schemaPath, StandardCharsets.UTF_8));
       final JSONObject types = root.getJSONObject("types", null);
       final JSONObject type = types != null ? types.getJSONObject(typeName, null) : null;
       final JSONObject indexes = type != null ? type.getJSONObject("indexes", null) : null;
