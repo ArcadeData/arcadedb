@@ -86,6 +86,17 @@ public class SubQueryCollector {
     return addStatement(alias, stm);
   }
 
+  /**
+   * Marks the alias of a sub-query the planner computes in a per-record LET for a reason the collector cannot see: it reads a
+   * variable of the statement's per-record LET (issue #13179). Like the alias of a {@code $parent} sub-query, it has no value
+   * before the row is fetched, so it must not count as early calculated: an index lookup of {@code id IN (SELECT ... $a)} ran
+   * with it before any row set it and found nothing, and an aggregate would be combined with it after the rows are gone
+   * (issue #13378). The alias is a key of {@link #getSubQueries()}, so call this only once the map is no longer looked up.
+   */
+  public static void computedPerRecord(final Identifier alias) {
+    alias.internalAlias = false;
+  }
+
   public Map<Identifier, Statement> getSubQueries() {
     return subQueries;
   }
