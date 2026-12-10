@@ -1834,6 +1834,10 @@ public class SelectExecutionPlanner {
 
     //split for aggregate projections
     final AggregateProjectionSplit result = new AggregateProjectionSplit();
+    // CARRIED $ COLUMNS (#14875) BY THEIR ORIGINAL ALIAS, SO A GROUP BY NAMING THAT ALIAS STILL GROUPS ON THE PROJECTED COLUMN, AND BY
+    // THE TEXT OF THEIR EXPRESSION, SO A GROUP BY ON THE SAME $ VARIABLE GROUPS ON THE CARRIED COLUMN INSTEAD OF EVALUATING IT TWICE
+    Map<String, Identifier> carriedAliases = null;
+    Map<String, Identifier> carriedKeys = null;
     for (final ProjectionItem item : info.projection.getItems()) {
       result.reset();
       if (isAggregate(item, context)) {
@@ -1846,10 +1850,31 @@ public class SelectExecutionPlanner {
         aggregate.getItems().addAll(result.getAggregate());
         preAggregate.getItems().addAll(result.getPreAggregate());
       } else {
+        final Identifier alias = item.getProjectionAlias();
+        if (info.groupBy != null && alias.getStringValue().startsWith("$")) {
+          // A $ COLUMN READ BACK BY NAME AFTER THE AGGREGATION RESOLVES TO THE CONTEXT VARIABLE BEFORE THE ROW: A LET KEY ANSWERED THE
+          // LAST RECORD'S VALUE FOR EVERY GROUP. CARRY IT UNDER A GENERATED ALIAS AND NAME IT BACK ONLY IN THE FINAL PROJECTION (#14875)
+          isSplitted = true;
+          final Identifier carried = new Identifier(GeneratedAlias.PREFIX + "LET_KEY$$$_" + preAggregate.getItems().size());
+          final ProjectionItem preItem = item.copy();
+          preItem.setAlias(carried);
+          preAggregate.getItems().add(preItem);
+          aggregate.getItems().add(projectionFromAlias(carried));
+          postAggregate.getItems().add(new ProjectionItem(new Expression(carried), alias, null));
+          if (carriedAliases == null)
+            carriedAliases = new HashMap<>();
+          carriedAliases.putIfAbsent(alias.getStringValue(), carried);
+          if (item.nestedProjection == null && item.getExpression() != null && item.getExpression().isBaseIdentifier()) {
+            if (carriedKeys == null)
+              carriedKeys = new HashMap<>();
+            carriedKeys.putIfAbsent(item.getExpression().toString(), carried);
+          }
+          continue;
+        }
         preAggregate.getItems().add(item);
         //also push the alias forward in the chain
         final ProjectionItem aggItem = new ProjectionItem();
-        aggItem.setExpression(new Expression(item.getProjectionAlias()));
+        aggItem.setExpression(new Expression(alias));
         aggregate.getItems().add(aggItem);
         postAggregate.getItems().add(aggItem);
       }
@@ -1868,7 +1893,7 @@ public class SelectExecutionPlanner {
       }
       info.projection = postAggregate;
 
-      addGroupByExpressionsToProjections(info, context);
+      addGroupByExpressionsToProjections(info, context, carriedAliases, carriedKeys);
     } else
       handleGroupByNoSplit(info, context);
   }
@@ -1907,7 +1932,8 @@ public class SelectExecutionPlanner {
    * if GROUP BY is performed on an expression that is not explicitly in the pre-aggregate projections, then that expression has to
    * be put in the pre-aggregate (only here, in subsequent steps it's removed)
    */
-  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context) {
+  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context,
+      final Map<String, Identifier> carriedAliases, final Map<String, Identifier> carriedKeys) {
     if (info.groupBy == null || info.groupBy.getItems() == null || info.groupBy.getItems().size() == 0) {
       return;
     }
@@ -1918,7 +1944,16 @@ public class SelectExecutionPlanner {
         throw new CommandExecutionException("Cannot group by an aggregate function");
       }
       boolean found = false;
-      if (info.preAggregateProjection != null) {
+      // A PROJECTION ALIAS WINS OVER THE EXPRESSION OF A CARRIED COLUMN, AS IT DID BEFORE THE $ COLUMNS WERE CARRIED (#14875): FIRST
+      // THE ORIGINAL ALIAS OF A CARRIED COLUMN, THEN THE ALIASES STILL IN THE PRE-AGGREGATE PROJECTION, ONLY THEN THE CARRIED EXPRESSION
+      if (carriedAliases != null && exp.isBaseIdentifier()) {
+        final Identifier carried = carriedAliases.get(exp.getDefaultAlias().getStringValue());
+        if (carried != null) {
+          found = true;
+          newGroupBy.getItems().add(new Expression(carried));
+        }
+      }
+      if (!found && info.preAggregateProjection != null) {
         for (final String alias : info.preAggregateProjection.getAllAliases()) {
           //if it's a simple identifier and it's the same as one of the projections in the query,
           //then the projection itself is used for GROUP BY without recalculating; in all the other cases, it is evaluated separately
@@ -1927,6 +1962,13 @@ public class SelectExecutionPlanner {
             newGroupBy.getItems().add(exp);
             break;
           }
+        }
+      }
+      if (!found && carriedKeys != null && exp.isBaseIdentifier()) {
+        final Identifier carried = carriedKeys.get(exp.toString());
+        if (carried != null) {
+          found = true;
+          newGroupBy.getItems().add(new Expression(carried));
         }
       }
       if (!found) {
