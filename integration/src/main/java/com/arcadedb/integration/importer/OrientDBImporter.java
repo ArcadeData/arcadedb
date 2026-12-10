@@ -32,7 +32,9 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.Index;
@@ -1111,7 +1113,9 @@ public class OrientDBImporter {
       for (final Object item : list)
         if (containsLinks(item))
           found = true;
-    }
+    } else if (value instanceof EmbeddedDocument embedded)
+      // A BATCH THAT IS RETRIED FINDS THE EMBEDDED DOCUMENTS ITS FIRST ATTEMPT PUT IN THE PARSER'S LISTS AND MAPS (toEmbedded())
+      found = containsLinks(embedded.propertiesAsMap());
     return found;
   }
 
@@ -1119,7 +1123,7 @@ public class OrientDBImporter {
    * Turns an embedded document of the export (an object with `@class` and no `@rid`) into an embedded document of that type,
    * wherever it is: in a property, a list, a map or another embedded document. An object with `@type` but no `@class` is an
    * embedded document without a class, which becomes a map without the metadata of the export. Lists and maps are converted in
-   * place: they are the parser's own.
+   * place: they are the parser's own. The owner is the vertex, the document or the edge being created.
    */
   private Object toEmbedded(final Document owner, final String propertyName, final Object value) {
     if (value instanceof Map<?, ?> map) {
@@ -1228,7 +1232,26 @@ public class OrientDBImporter {
 
     final Vertex sourceVertex = (Vertex) database.lookupByRID(newOut, false);
 
-    final RID edgeRID = sourceVertex.newEdge(className, newIn, properties).getIdentity();
+    // BEFORE THE PROPERTIES ARE CONVERTED: THE CONVERSION REPLACES THE EMBEDDED DOCUMENTS OF THE PARSER'S LISTS AND MAPS IN PLACE
+    final boolean edgeContainsLinks = containsLinks(properties, false, false);
+
+    // THE PROPERTIES ARE SET ON THE EDGE BEFORE ITS ONE SAVE, BECAUSE AN EMBEDDED DOCUMENT OF THE EXPORT IS BUILT ON ITS OWNER: PASSED
+    // AS VALUES, THE OBJECT OF THE EXPORT WAS READ AS AN EMBEDDED DOCUMENT OF TYPE 'd' AND FAILED THE IMPORT (issue #14896)
+    final MutableEdge edge = ((DatabaseInternal) database).getGraphEngine().newEdgeInitializedReportingVeto(sourceVertex, className,
+        newIn, newEdge -> {
+          for (final Map.Entry<String, Object> property : properties.entrySet()) {
+            final Object value = property.getValue();
+            final Object converted = toEmbedded(newEdge, property.getKey(), value);
+            // AN EMBEDDED DOCUMENT OF AN EXCLUDED CLASS IS LEFT OUT, AS IN A VERTEX OR A DOCUMENT
+            if (converted != null || value == null)
+              newEdge.set(property.getKey(), converted);
+          }
+        });
+    if (edge == null)
+      // WHAT Vertex.newEdge() RAISES FOR AN EDGE A LISTENER REFUSED
+      throw RecordVetoedException.ofCreateEdge(className, sourceVertex, newIn);
+
+    final RID edgeRID = edge.getIdentity();
 
     // A LINK TO THIS EDGE NEEDS ITS NEW RID. ONLY THE EDGES SOMETHING LINKS TO ARE MAPPED: MAPPING THEM ALL WOULD GROW THE MAP OF
     // THE VERTICES, WHICH EVERY EDGE OF THIS PASS LOOKS UP TWICE
@@ -1238,7 +1261,7 @@ public class OrientDBImporter {
         compressedRecordsRidMap.put(originalRID, edgeRID);
     }
 
-    if (containsLinks(properties, false, false)) {
+    if (edgeContainsLinks) {
       documentsWithLinksToUpdate.add(edgeRID);
       context.documentsWithLinksToUpdate.set(documentsWithLinksToUpdate.size());
     }

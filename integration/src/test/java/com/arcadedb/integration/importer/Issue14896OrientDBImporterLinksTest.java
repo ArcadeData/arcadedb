@@ -65,9 +65,9 @@ class Issue14896OrientDBImporterLinksTest {
       """
       {"@type":"d","@rid":"#9:1","@version":1,"@class":"Person","name":"p1","in_Knows":["#5:0"],"out_Knows":["#5:1"],\
       "@fieldTypes":"in_Knows=g,out_Knows=g"}""",
-      """
-      {"@type":"d","@rid":"#5:0","@version":1,"@class":"Knows","out":"#9:0","in":"#9:1","eref":"#9:1",\
-      "@fieldTypes":"out=x,in=x,eref=x"}""",
+      "{\"@type\":\"d\",\"@rid\":\"#5:0\",\"@version\":1,\"@class\":\"Knows\",\"out\":\"#9:0\",\"in\":\"#9:1\",\"eref\":\"#9:1\","
+          + "\"meta\":" + EMB + ",\"metas\":[" + EMB + "],\"plain\":{\"@type\":\"d\",\"@version\":0,\"n\":\"v\"},"
+          + "\"@fieldTypes\":\"out=x,in=x,eref=x\"}",
       """
       {"@type":"d","@rid":"#5:1","@version":1,"@class":"Knows","out":"#9:1","in":"#9:0","prev":"#5:0",\
       "@fieldTypes":"out=x,in=x,prev=x"}""",
@@ -160,6 +160,15 @@ class Issue14896OrientDBImporterLinksTest {
     assertThat(first.get("eref")).isEqualTo(p1);
     // A LINK FROM AN EDGE TO AN EDGE: THE TARGET IS NOT KNOWN UNTIL THE EDGE PASS
     assertThat(edgeFrom(p1).get("prev")).isEqualTo(first.getIdentity());
+  }
+
+  @Test
+  void anEmbeddedDocumentOfAnEdgeIsAnEmbeddedDocumentOfItsType() {
+    final Edge first = edgeFrom(p0);
+    assertEmbeddedLinksTo(first.get("meta"), p1);
+    assertEmbeddedLinksTo(((List<?>) first.get("metas")).getFirst(), p1);
+    // WITHOUT A CLASS IT IS A MAP WITHOUT THE EXPORT METADATA, AS IN A DOCUMENT
+    assertThat((Map<String, Object>) first.get("plain")).isEqualTo(Map.of("n", "v"));
   }
 
   @Test
