@@ -43,6 +43,8 @@ public class UpdateRemoveNestedPathTest extends TestHelper {
     database.transaction(() -> {
       database.command("sql", "CREATE DOCUMENT TYPE E");
       database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.el LIST OF E");
+      database.command("sql", "CREATE PROPERTY E.arr ARRAY_OF_LONGS");
     });
   }
 
@@ -106,15 +108,124 @@ public class UpdateRemoveNestedPathTest extends TestHelper {
     assertThat(l.get(2).containsKey("x")).isFalse();
   }
 
+  @Test
+  void removeMapKeyByIndexInsideEmbedded() {
+    insertEmbedded(6);
+
+    database.command("sql", "UPDATE T REMOVE e.m['a'] WHERE k = 6");
+
+    final Map<String, Object> m = embedded(6).getMap("m");
+    assertThat(m.containsKey("a")).isFalse();
+    assertThat(m.get("b")).isEqualTo(2);
+  }
+
+  @Test
+  void removeMapKeyTwoEmbeddedLevelsDown() {
+    insert("INSERT INTO T CONTENT {\"k\":7,\"e\":{\"@type\":\"E\",\"f\":{\"@type\":\"E\",\"m\":{\"a\":1,\"b\":2}}}}");
+
+    database.command("sql", "UPDATE T REMOVE e.f.m.a WHERE k = 7");
+
+    final Map<String, Object> m = embedded(7).getEmbedded("f").getMap("m");
+    assertThat(m.containsKey("a")).isFalse();
+    assertThat(m.get("b")).isEqualTo(2);
+  }
+
+  @Test
+  void removeFieldOfListItemsMatchingACondition() {
+    insertList(8);
+
+    database.command("sql", "UPDATE T REMOVE l[x = 1].y WHERE k = 8");
+
+    final List<Map<String, Object>> l = list(8);
+    assertThat(l.get(0).containsKey("y")).isFalse();
+    assertThat(l.get(0).get("x")).isEqualTo(1);
+    assertThat(l.get(1).get("x")).isEqualTo(3);
+  }
+
+  @Test
+  void returnBeforeKeepsTheImageBeforeTheRemoval() {
+    insertEmbedded(9);
+
+    final ResultSet rs = database.command("sql", "UPDATE T REMOVE e.l[0].x RETURN BEFORE WHERE k = 9");
+    final Result before = rs.next();
+    final Object beforeEmbedded = before.getProperty("e");
+    final List<Map<String, Object>> beforeList = (List<Map<String, Object>>) (beforeEmbedded instanceof Document doc ?
+        doc.getList("l") :
+        ((Map<String, Object>) beforeEmbedded).get("l"));
+    assertThat(beforeList.get(0).get("x")).isEqualTo(1);
+
+    final List<Map<String, Object>> after = embedded(9).getList("l");
+    assertThat(after.get(0).containsKey("x")).isFalse();
+  }
+
+  @Test
+  void removeFieldOfEveryEmbeddedListItem() {
+    insertEmbeddedList(12);
+
+    database.command("sql", "UPDATE T REMOVE el.x WHERE k = 12");
+
+    final List<?> l = reread(12).getList("el");
+    assertThat(l).hasSize(3);
+    for (final Object item : l)
+      assertThat(((Document) item).has("x")).isFalse();
+    assertThat(((Document) l.get(0)).getInteger("y")).isEqualTo(2);
+  }
+
+  @Test
+  void removeFieldOfSelectedEmbeddedListItems() {
+    insertEmbeddedList(13);
+
+    database.command("sql", "UPDATE T REMOVE el[0,1].x WHERE k = 13");
+
+    final List<?> l = reread(13).getList("el");
+    assertThat(((Document) l.get(0)).has("x")).isFalse();
+    assertThat(((Document) l.get(0)).getInteger("y")).isEqualTo(2);
+    assertThat(((Document) l.get(1)).has("x")).isFalse();
+    assertThat(((Document) l.get(2)).getInteger("x")).isEqualTo(5);
+  }
+
+  @Test
+  void removeMapKeyOfEmbeddedListItem() {
+    insertEmbeddedList(14);
+
+    database.command("sql", "UPDATE T REMOVE el[0].m.a WHERE k = 14");
+
+    final List<?> l = reread(14).getList("el");
+    final Map<String, Object> m = ((Document) l.get(0)).getMap("m");
+    assertThat(m.containsKey("a")).isFalse();
+    assertThat(m.get("b")).isEqualTo(2);
+    assertThat(((Document) l.get(0)).getInteger("x")).isEqualTo(1);
+  }
+
+  @Test
+  void removeArrayItemInsideEmbedded() {
+    insert("INSERT INTO T CONTENT {\"k\":15,\"e\":{\"@type\":\"E\",\"arr\":[1,2,3]}}");
+
+    database.command("sql", "UPDATE T REMOVE e.arr[0] WHERE k = 15");
+
+    final long[] arr = (long[]) embedded(15).get("arr");
+    assertThat(arr).containsExactly(2L, 3L);
+  }
+
+  private void insertEmbeddedList(final int k) {
+    insert("INSERT INTO T SET k = " + k + ", el =[{'@type':'E','x':1,'y':2,'m':{'a':1,'b':2}},"
+        + "{'@type':'E','x':3,'y':2,'m':{'a':1,'b':2}},{'@type':'E','x':5,'y':2}]");
+  }
+
   private void insertEmbedded(final int k) {
-    database.command("sql",
-        "INSERT INTO T CONTENT {\"k\":" + k + ",\"e\":{\"@type\":\"E\",\"l\":[{\"x\":1,\"y\":2},{\"x\":3}],\"m\":{\"a\":1,\"b\":2}}}");
-    database.commit();
-    database.begin();
+    insert("INSERT INTO T CONTENT {\"k\":" + k + ",\"e\":{\"@type\":\"E\",\"l\":[{\"x\":1,\"y\":2},{\"x\":3}],\"m\":{\"a\":1,\"b\":2}}}");
   }
 
   private void insertList(final int k) {
-    database.command("sql", "INSERT INTO T CONTENT {\"k\":" + k + ",\"l\":[{\"x\":1,\"y\":2},{\"x\":3},{\"x\":5}]}");
+    insert("INSERT INTO T CONTENT {\"k\":" + k + ",\"l\":[{\"x\":1,\"y\":2},{\"x\":3},{\"x\":5}]}");
+  }
+
+  /**
+   * Commits the insert: the UPDATE must read the record back from storage, where its embedded documents are immutable and hand out
+   * a new list or map on every read. In the transaction that inserted it, the record still holds the mutable ones.
+   */
+  private void insert(final String sql) {
+    database.command("sql", sql);
     database.commit();
     database.begin();
   }
@@ -128,6 +239,7 @@ public class UpdateRemoveNestedPathTest extends TestHelper {
   }
 
   private Document reread(final int k) {
+    // a fresh transaction reads what the update stored, not what it holds in memory
     database.commit();
     database.begin();
     return database.query("sql", "SELECT FROM T WHERE k = ?", k).next().toElement().asDocument();
