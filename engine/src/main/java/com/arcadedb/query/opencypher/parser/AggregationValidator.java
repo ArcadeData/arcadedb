@@ -21,6 +21,8 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.opencypher.rewriter.ProjectedOrderByNormalizer;
+
 import java.util.*;
 
 /**
@@ -62,6 +64,23 @@ final class AggregationValidator {
           final WithClause withClause = entry.getTypedClause();
           if (withClause.getWhereClause() != null)
             checkAggregationInWhere(withClause.getWhereClause());
+        } else if (entry.getType() == ClauseEntry.ClauseType.UNWIND) {
+          // The list of an UNWIND is evaluated once per incoming row, with no group to fold: UNWIND collect(n.id) AS m answered
+          // no row and UNWIND [count(*)] AS x answered 1 for every row. Neo4j refuses it (issue #14327)
+          final UnwindClause unwindClause = entry.getTypedClause();
+          if (unwindClause.getListExpression() != null && unwindClause.getListExpression().containsAggregation())
+            throw new CommandParsingException(
+                "InvalidAggregation: Aggregation functions are not allowed in UNWIND, project the aggregate in a WITH before it");
+        } else if (entry.getType() == ClauseEntry.ClauseType.CALL) {
+          // The arguments of a procedure call are evaluated once per incoming row, with no group to fold, and the WHERE after
+          // its YIELD filters rows as the one of a MATCH does. Neo4j refuses an aggregate in both (TCK Call1 [16], issue #14304)
+          final CallClause callClause = entry.getTypedClause();
+          if (callClause.getArguments() != null)
+            for (final Expression argument : callClause.getArguments())
+              if (argument != null && argument.containsAggregation())
+                throw new CommandParsingException(
+                    "InvalidAggregation: Procedure call cannot take an aggregating function as argument, please add a 'WITH' to your statement");
+          checkAggregationInWhere(callClause.getYieldWhere());
         }
       }
     }
@@ -90,49 +109,42 @@ final class AggregationValidator {
 
     // Check for ambiguous aggregation in ORDER BY for aggregating RETURN
     if (statement.getReturnClause() != null && statement.getReturnClause().hasAggregations()
-        && statement.getOrderByClause() != null) {
-      final GroupingScope groupingVars = collectGroupingScope(statement.getReturnClause().getReturnItems(), true);
-      for (final OrderByClause.OrderByItem item : statement.getOrderByClause().getItems()) {
-        final Expression expr = item.getExpressionAST();
-        if (expr != null && expr.containsAggregation())
-          checkMixedAggregation(expr, groupingVars);
-      }
-    }
+        && statement.getOrderByClause() != null)
+      checkAggregatingOrderBy(statement.getOrderByClause(), statement.getReturnClause().getReturnItems());
 
     // Check for ambiguous aggregation in ORDER BY for aggregating WITH
-    for (final WithClause withClause : statement.getWithClauses()) {
-      if (withClause.hasAggregations() && withClause.getOrderByClause() != null) {
-        final GroupingScope groupingVars = collectGroupingScope(withClause.getItems(), true);
-        // Collect projected names and expression texts for non-projected aggregation check
-        final Set<String> projectedNames = new HashSet<>();
-        for (final ReturnClause.ReturnItem projItem : withClause.getItems()) {
-          projectedNames.add(projItem.getOutputName());
-          if (projItem.getAlias() != null)
-            projectedNames.add(projItem.getAlias());
-          // Also add the expression text so ORDER BY sum(x) matches WITH sum(x) AS s
-          if (projItem.getExpression() != null) {
-            final String exprText = projItem.getExpression().getText();
-            if (exprText != null)
-              projectedNames.add(exprText);
-          }
-        }
-        for (final OrderByClause.OrderByItem item : withClause.getOrderByClause().getItems()) {
-          final Expression expr = item.getExpressionAST();
-          if (expr == null)
-            continue;
-          // Check for non-projected aggregation function in ORDER BY
-          if (expr instanceof FunctionCallExpression && ((FunctionCallExpression) expr).isAggregation()) {
-            final String exprText = expr.getText();
-            if (exprText != null && !projectedNames.contains(exprText))
-              throw new CommandSemanticException("UndefinedVariable: Aggregation in ORDER BY is not projected");
-          }
-          if (expr.containsAggregation())
-            checkMixedAggregation(expr, groupingVars);
-        }
-      }
+    for (final WithClause withClause : statement.getWithClauses())
+      if (withClause.hasAggregations() && withClause.getOrderByClause() != null)
+        checkAggregatingOrderBy(withClause.getOrderByClause(), withClause.getItems());
+  }
+
+  /**
+   * The ORDER BY of an aggregating projection: a key that holds an aggregate may mix it only with grouping keys, and each of its
+   * aggregates must be computed by an item of the projection on its own, as Neo4j requires ("If an aggregation expression is used
+   * in order by, it also needs to be a projection item on its own"). After the projection such an aggregate has no group value
+   * to sort on: it used to be accepted after a RETURN, and after a WITH unless it was the whole key, and sorted nothing (issue
+   * #14543). Function names match whatever their case: {@code ORDER BY COUNT(*) + 0} reads the projected {@code count(*)}.
+   */
+  private static void checkAggregatingOrderBy(final OrderByClause orderBy, final List<ReturnClause.ReturnItem> items) {
+    final GroupingScope groupingVars = collectGroupingScope(items, true);
+    for (final OrderByClause.OrderByItem item : orderBy.getItems()) {
+      final Expression expr = item.getExpressionAST();
+      if (expr == null || !expr.containsAggregation())
+        continue;
+      checkMixedAggregation(expr, groupingVars);
+      if (ProjectedOrderByNormalizer.hasUnresolvedAggregate(expr, items))
+        throw new CommandSemanticException("UndefinedVariable: Aggregation in ORDER BY is not projected: '" + expr.getText()
+            + "'. An aggregation used in ORDER BY must also be a projection item on its own");
     }
   }
 
+  /**
+   * Walks a projected expression for the two shapes an aggregate cannot take: nested in another aggregate, and inside an
+   * expression that runs once per element of a list (a comprehension, a list predicate, the body of a reduce), where it has
+   * no group to fold. The walk names the precise refusal for the shapes it descends into; the nesting itself is decided by
+   * {@link Expression#containsAggregation()} on the arguments of the aggregate, which every expression node implements, so a
+   * node the walk does not list cannot hide an aggregate from it (issue #13019).
+   */
   private static void checkNestedAggregation(final Expression expr, final boolean insideAggregation) {
     if (expr == null)
       return;
@@ -145,8 +157,13 @@ final class AggregationValidator {
         // Check for non-deterministic functions inside aggregation (e.g., count(rand()))
         for (final Expression arg : func.getArguments())
           checkNonConstantInAggregation(arg);
-        for (final Expression arg : func.getArguments())
+        for (final Expression arg : func.getArguments()) {
           checkNestedAggregation(arg, true);
+          // whatever position the walk does not descend into: {a: count(x)}.a, x IN [count(x)], ... (issue #13019). It runs after
+          // the walk of the argument, so a shape the walk knows is refused with its own, more precise, message first
+          if (arg != null && arg.containsAggregation())
+            throw new CommandParsingException("NestedAggregation: Nested aggregation functions are not allowed");
+        }
         return;
       }
       for (final Expression arg : func.getArguments())
@@ -158,17 +175,26 @@ final class AggregationValidator {
       checkNestedAggregation(((TernaryLogicalExpression) expr).getLeft(), insideAggregation);
       if (((TernaryLogicalExpression) expr).getRight() != null)
         checkNestedAggregation(((TernaryLogicalExpression) expr).getRight(), insideAggregation);
-    } else if (expr instanceof BooleanWrapperExpression) {
-      final BooleanExpression boolExpr = ((BooleanWrapperExpression) expr).getBooleanExpression();
-      checkNestedAggregationInBoolean(boolExpr, insideAggregation);
+    } else if (expr instanceof BooleanWrapperExpression wrapper) {
+      // every operand of a comparison, AND/OR/NOT, IN, IS NULL, STARTS WITH, =~, a label check... (issue #13019)
+      BooleanWrapperExpression.forEachOperand(wrapper.getBooleanExpression(), operand -> checkNestedAggregation(operand, insideAggregation));
+    } else if (expr instanceof ComparisonExpressionWrapper wrapper) {
+      checkNestedAggregation(wrapper.getComparison().getLeft(), insideAggregation);
+      checkNestedAggregation(wrapper.getComparison().getRight(), insideAggregation);
     } else if (expr instanceof ListExpression) {
       for (final Expression elem : ((ListExpression) expr).getElements())
         checkNestedAggregation(elem, insideAggregation);
     } else if (expr instanceof ListComprehensionExpression) {
       final ListComprehensionExpression lce = (ListComprehensionExpression) expr;
       checkNestedAggregation(lce.getListExpression(), insideAggregation);
-      if (lce.getMapExpression() != null)
-        checkAggregationInListComprehension(lce.getMapExpression());
+      // the filter runs once per element as much as the projection does (issue #13019)
+      checkAggregationInListComprehension(lce.getWhereExpression());
+      checkAggregationInListComprehension(lce.getMapExpression());
+    } else if (expr instanceof ListPredicateExpression predicate) {
+      // all/any/none/single: the list is evaluated once per group, the WHERE once per element of it (issue #13019)
+      checkNestedAggregation(predicate.getListExpression(), insideAggregation);
+      if (predicate.getWhereExpression() != null && predicate.getWhereExpression().containsAggregation())
+        throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in list predicates");
     } else if (expr instanceof PatternComprehensionExpression pce) {
       // The projection of a pattern comprehension runs once per match of the pattern, inside one outer row: an aggregate
       // there has no group to fold, as in a list comprehension (issue #12316)
@@ -183,9 +209,31 @@ final class AggregationValidator {
         if (element.isKeyExpression())
           checkNestedAggregation(element.getExpression(), insideAggregation);
     } else if (expr instanceof ReduceExpression reduce) {
+      // the initial value and the list of a reduce are evaluated once per group, so an aggregate there is legal; the body runs once
+      // per element of the list, inside one outer row: an aggregate there has no group to fold, as in a list comprehension
+      // (issue #13019)
       checkNestedAggregation(reduce.getInitialValue(), insideAggregation);
       checkNestedAggregation(reduce.getListExpression(), insideAggregation);
-      checkNestedAggregation(reduce.getReduceExpression(), insideAggregation);
+      checkAggregationInReduce(reduce.getReduceExpression());
+    } else if (expr instanceof AllReduceExpression allReduce) {
+      // the initial value and the list of an allReduce are evaluated once per group, so an aggregate there is legal; the body and
+      // the predicate run once per element of the list, inside one outer row, as in a reduce (issue #13019)
+      checkNestedAggregation(allReduce.getInitialValue(), insideAggregation);
+      checkNestedAggregation(allReduce.getListExpression(), insideAggregation);
+      checkAggregationInReduce(allReduce.getReduceExpression());
+      checkAggregationInReduce(allReduce.getPredicateExpression());
+    } else if (expr instanceof ChainedPropertyAccessExpression access) {
+      // the base of a property access can be an expression: the '.a' of '{a: count(n.x)}.a' hides the aggregate from the walk
+      // (issue #13019)
+      checkNestedAggregation(access.getBaseExpression(), insideAggregation);
+    } else if (expr instanceof ListIndexExpression index) {
+      // the list and the index of an index access can hold an aggregate: '[1, 2][count(n.x) - 1]' (issue #13019)
+      checkNestedAggregation(index.getListExpression(), insideAggregation);
+      checkNestedAggregation(index.getIndexExpression(), insideAggregation);
+    } else if (expr instanceof ListSliceExpression slice) {
+      checkNestedAggregation(slice.getListExpression(), insideAggregation);
+      checkNestedAggregation(slice.getFromExpression(), insideAggregation);
+      checkNestedAggregation(slice.getToExpression(), insideAggregation);
     } else if (expr instanceof CaseExpression) {
       final CaseExpression caseExpr = (CaseExpression) expr;
       if (caseExpr.getCaseExpression() != null)
@@ -196,17 +244,6 @@ final class AggregationValidator {
       }
       if (caseExpr.getElseExpression() != null)
         checkNestedAggregation(caseExpr.getElseExpression(), insideAggregation);
-    }
-  }
-
-  private static void checkNestedAggregationInBoolean(final BooleanExpression boolExpr, final boolean insideAggregation) {
-    if (boolExpr instanceof ComparisonExpression) {
-      checkNestedAggregation(((ComparisonExpression) boolExpr).getLeft(), insideAggregation);
-      checkNestedAggregation(((ComparisonExpression) boolExpr).getRight(), insideAggregation);
-    } else if (boolExpr instanceof LogicalExpression) {
-      checkNestedAggregationInBoolean(((LogicalExpression) boolExpr).getLeft(), insideAggregation);
-      if (((LogicalExpression) boolExpr).getRight() != null)
-        checkNestedAggregationInBoolean(((LogicalExpression) boolExpr).getRight(), insideAggregation);
     }
   }
 
@@ -225,6 +262,15 @@ final class AggregationValidator {
       throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in list comprehensions");
   }
 
+  /**
+   * The body of a reduce() runs once per element of its list, inside one outer row: an aggregate there has no group to fold, as
+   * in a list comprehension (issue #13019).
+   */
+  private static void checkAggregationInReduce(final Expression expr) {
+    if (expr != null && expr.containsAggregation())
+      throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in reduce expressions");
+  }
+
   private static void checkAggregationInWhere(final WhereClause whereClause) {
     if (whereClause == null || whereClause.getConditionExpression() == null)
       return;
@@ -240,55 +286,19 @@ final class AggregationValidator {
       }
   }
 
+  /**
+   * Every operand of the condition, through AND/OR/NOT: a comparison, IN, IS NULL (count(x) IS NOT NULL is as much an
+   * aggregate in a WHERE as count(x) > 0, issue #10559), STARTS WITH, =~, IS NORMALIZED, IS TYPED, a label check, a coerced
+   * value.
+   */
   private static void checkAggregationInBooleanExpression(final BooleanExpression boolExpr) {
-    if (boolExpr == null)
-      return;
-
-    if (boolExpr instanceof LogicalExpression) {
-      final LogicalExpression logExpr = (LogicalExpression) boolExpr;
-      checkAggregationInBooleanExpression(logExpr.getLeft());
-      if (logExpr.getRight() != null)
-        checkAggregationInBooleanExpression(logExpr.getRight());
-    } else if (boolExpr instanceof ComparisonExpression) {
-      final ComparisonExpression comp = (ComparisonExpression) boolExpr;
-      checkAggregationInExpression(comp.getLeft());
-      checkAggregationInExpression(comp.getRight());
-    } else if (boolExpr instanceof InExpression) {
-      final InExpression inExpr = (InExpression) boolExpr;
-      checkAggregationInExpression(inExpr.getExpression());
-      for (final Expression elem : inExpr.getList())
-        checkAggregationInExpression(elem);
-    } else if (boolExpr instanceof IsNullExpression isNull) {
-      // count(x) IS NOT NULL is as much an aggregate in a WHERE as count(x) > 0 (issue #10559)
-      checkAggregationInExpression(isNull.getExpression());
-    } else if (boolExpr instanceof RegexExpression regex) {
-      checkAggregationInExpression(regex.getExpression());
-      checkAggregationInExpression(regex.getPattern());
-    } else if (boolExpr instanceof StringMatchExpression match) {
-      checkAggregationInExpression(match.getExpression());
-      checkAggregationInExpression(match.getPattern());
-    } else if (boolExpr instanceof IsNormalizedExpression normalized) {
-      checkAggregationInExpression(normalized.getValueExpression());
-    } else if (boolExpr instanceof IsTypedExpression typed) {
-      checkAggregationInExpression(typed.getValueExpression());
-    } else if (boolExpr instanceof BooleanCoercionExpression coercion) {
-      checkAggregationInExpression(coercion.getExpression());
-    }
+    BooleanWrapperExpression.forEachOperand(boolExpr, AggregationValidator::checkAggregationInExpression);
   }
 
+  /** Any aggregate in any position: {@code [count(x)][0]} as much as {@code count(x)} (issue #13019). */
   private static void checkAggregationInOrderBy(final Expression expr) {
-    if (expr == null)
-      return;
-
-    if (expr instanceof FunctionCallExpression) {
-      if (((FunctionCallExpression) expr).isAggregation())
-        throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in ORDER BY after RETURN");
-      for (final Expression arg : ((FunctionCallExpression) expr).getArguments())
-        checkAggregationInOrderBy(arg);
-    } else if (expr instanceof ArithmeticExpression) {
-      checkAggregationInOrderBy(((ArithmeticExpression) expr).getLeft());
-      checkAggregationInOrderBy(((ArithmeticExpression) expr).getRight());
-    }
+    if (expr != null && expr.containsAggregation())
+      throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in ORDER BY after RETURN");
   }
 
   /**
@@ -591,18 +601,9 @@ final class AggregationValidator {
     }
   }
 
+  /** Any aggregate in any position: {@code {a: count(x)}.a > 0} as much as {@code count(x) > 0} (issue #13019). */
   private static void checkAggregationInExpression(final Expression expr) {
-    if (expr == null)
-      return;
-
-    if (expr instanceof FunctionCallExpression) {
-      if (((FunctionCallExpression) expr).isAggregation())
-        throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in WHERE");
-      for (final Expression arg : ((FunctionCallExpression) expr).getArguments())
-        checkAggregationInExpression(arg);
-    } else if (expr instanceof ArithmeticExpression) {
-      checkAggregationInExpression(((ArithmeticExpression) expr).getLeft());
-      checkAggregationInExpression(((ArithmeticExpression) expr).getRight());
-    }
+    if (expr != null && expr.containsAggregation())
+      throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in WHERE");
   }
 }

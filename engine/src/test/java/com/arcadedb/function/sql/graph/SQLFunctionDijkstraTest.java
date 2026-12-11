@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -122,6 +123,216 @@ public class SQLFunctionDijkstraTest {
           .isInstanceOf(CommandSQLParsingException.class)
           .hasMessageContaining("whoops")
           .hasMessageContaining("dijkstra");
+    });
+  }
+
+  /*
+   * Test case for issue #1941: dijkstra function does not accept documented arguments
+   * https://github.com/ArcadeData/arcadedb/issues/1941
+   */
+  // Regression: #1941
+  @Test
+  void dijkstraWithVertexVariables() throws Exception {
+    TestHelper.executeInNewDatabase("SQLFunctionDijkstraScriptTest", db -> {
+      // Setup schema
+      db.transaction(() -> {
+        db.getSchema().createVertexType("V");
+        db.getSchema().createEdgeType("E");
+        db.getSchema().getType("E").createProperty("distance", Long.class);
+      });
+
+      // Execute the script as in the issue report
+      String script = """
+        LET $src = (INSERT INTO V);
+        LET $dst = (INSERT INTO V);
+        CREATE EDGE E FROM $src TO $dst SET distance = 1;
+        CREATE EDGE E FROM $src TO $dst SET distance = 10;
+
+        LET $src = (SELECT FROM V LIMIT 1);
+        LET $dst = (SELECT FROM V LIMIT 1 SKIP 1);
+        SELECT dijkstra($src, $dst, 'distance') as path FROM V LIMIT 1;
+        """;
+
+      ResultSet result = db.command("sqlscript", script);
+
+      // Get to the last result (the SELECT query result)
+      Object path = null;
+      while (result.hasNext()) {
+        var r = result.next();
+        if (r.getPropertyNames().contains("path")) {
+          path = r.getProperty("path");
+        }
+      }
+
+      assertThat(path).as("Path should not be null").isNotNull();
+    });
+  }
+
+  // Regression: #1941
+  @Test
+  void dijkstraWithRIDs() throws Exception {
+    TestHelper.executeInNewDatabase("SQLFunctionDijkstraScriptTestRID", db -> {
+      // Setup schema
+      db.transaction(() -> {
+        db.getSchema().createVertexType("V");
+        db.getSchema().createEdgeType("E");
+        db.getSchema().getType("E").createProperty("distance", Long.class);
+      });
+
+      // Test with RID extraction as in the issue report
+      String script = """
+        LET $src = (INSERT INTO V);
+        LET $dst = (INSERT INTO V);
+        CREATE EDGE E FROM $src TO $dst SET distance = 1;
+        CREATE EDGE E FROM $src TO $dst SET distance = 10;
+
+        LET $src = (SELECT FROM V LIMIT 1);
+        LET $dst = (SELECT FROM V LIMIT 1 SKIP 1);
+        SELECT dijkstra($src.@rid, $dst.@rid, 'distance') as path FROM V LIMIT 1;
+        """;
+
+      ResultSet result = db.command("sqlscript", script);
+
+      // Get to the last result (the SELECT query result)
+      Object path = null;
+      while (result.hasNext()) {
+        var r = result.next();
+        if (r.getPropertyNames().contains("path")) {
+          path = r.getProperty("path");
+        }
+      }
+
+      assertThat(path).as("Path should not be null").isNotNull();
+    });
+  }
+
+  // Regression: #1941
+  @Test
+  void astarWithVertexVariables() throws Exception {
+    TestHelper.executeInNewDatabase("SQLFunctionDijkstraScriptTestAstar", db -> {
+      // Setup schema
+      db.transaction(() -> {
+        db.getSchema().createVertexType("V");
+        db.getSchema().createEdgeType("E");
+        db.getSchema().getType("E").createProperty("distance", Long.class);
+      });
+
+      // Test astar with vertex variables - should also work since dijkstra calls astar
+      String script = """
+        LET $src = (INSERT INTO V);
+        LET $dst = (INSERT INTO V);
+        CREATE EDGE E FROM $src TO $dst SET distance = 1;
+        CREATE EDGE E FROM $src TO $dst SET distance = 10;
+
+        LET $src = (SELECT FROM V LIMIT 1);
+        LET $dst = (SELECT FROM V LIMIT 1 SKIP 1);
+        SELECT astar($src, $dst, 'distance') as path FROM V LIMIT 1;
+        """;
+
+      ResultSet result = db.command("sqlscript", script);
+
+      // Get to the last result (the SELECT query result)
+      Object path = null;
+      while (result.hasNext()) {
+        var r = result.next();
+        if (r.getPropertyNames().contains("path")) {
+          path = r.getProperty("path");
+        }
+      }
+
+      assertThat(path).as("Path should not be null").isNotNull();
+    });
+  }
+
+  // Regression: #1941
+  @Test
+  void dijkstraReturnsListOfRIDs() throws Exception {
+    TestHelper.executeInNewDatabase("SQLFunctionDijkstraReturnsRIDs", db -> {
+      // Setup schema
+      db.transaction(() -> {
+        db.getSchema().createVertexType("V");
+        db.getSchema().createEdgeType("E");
+        db.getSchema().getType("E").createProperty("distance", Long.class);
+      });
+
+      String script = """
+        LET $src = (INSERT INTO V);
+        LET $dst = (INSERT INTO V);
+        CREATE EDGE E FROM $src TO $dst SET distance = 1;
+
+        LET $src = (SELECT FROM V LIMIT 1);
+        LET $dst = (SELECT FROM V LIMIT 1 SKIP 1);
+        SELECT dijkstra($src, $dst, 'distance') as path FROM V LIMIT 1;
+        """;
+
+      ResultSet result = db.command("sqlscript", script);
+
+      // Get to the last result (the SELECT query result)
+      Object path = null;
+      while (result.hasNext()) {
+        var r = result.next();
+        if (r.getPropertyNames().contains("path")) {
+          path = r.getProperty("path");
+        }
+      }
+
+      assertThat(path).as("Path should not be null").isNotNull();
+      assertThat(path).as("Path should be a List").isInstanceOf(List.class);
+
+      @SuppressWarnings("unchecked")
+      List<Object> pathList = (List<Object>) path;
+      assertThat(pathList).hasSize(2);
+
+      // Verify all elements are RIDs, not Vertices
+      for (Object element : pathList) {
+        assertThat(element).as("Path element should be a RID").isInstanceOf(RID.class);
+      }
+    });
+  }
+
+  // Regression: #1941
+  @Test
+  void astarReturnsListOfRIDs() throws Exception {
+    TestHelper.executeInNewDatabase("SQLFunctionAstarReturnsRIDs", db -> {
+      // Setup schema
+      db.transaction(() -> {
+        db.getSchema().createVertexType("V");
+        db.getSchema().createEdgeType("E");
+        db.getSchema().getType("E").createProperty("distance", Long.class);
+      });
+
+      String script = """
+        LET $src = (INSERT INTO V);
+        LET $dst = (INSERT INTO V);
+        CREATE EDGE E FROM $src TO $dst SET distance = 1;
+
+        LET $src = (SELECT FROM V LIMIT 1);
+        LET $dst = (SELECT FROM V LIMIT 1 SKIP 1);
+        SELECT astar($src, $dst, 'distance') as path FROM V LIMIT 1;
+        """;
+
+      ResultSet result = db.command("sqlscript", script);
+
+      // Get to the last result (the SELECT query result)
+      Object path = null;
+      while (result.hasNext()) {
+        var r = result.next();
+        if (r.getPropertyNames().contains("path")) {
+          path = r.getProperty("path");
+        }
+      }
+
+      assertThat(path).as("Path should not be null").isNotNull();
+      assertThat(path).as("Path should be a List").isInstanceOf(List.class);
+
+      @SuppressWarnings("unchecked")
+      List<Object> pathList = (List<Object>) path;
+      assertThat(pathList).hasSize(2);
+
+      // Verify all elements are RIDs, not Vertices
+      for (Object element : pathList) {
+        assertThat(element).as("Path element should be a RID").isInstanceOf(RID.class);
+      }
     });
   }
 }
