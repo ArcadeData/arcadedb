@@ -385,7 +385,7 @@ class MatchPatternRegressionTest extends TestHelper {
     // only P3 has no outgoing K
     assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K') RETURN x.id AS x")).containsExactly(3L);
     assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}-K-> RETURN x.id AS x")).containsExactly(3L);
-    // only P1 reaches P3 in two hops (1->2->3)
+    // only P1 reaches P3 in two hops (1->2->3), so the NOT drops P1 and keeps the others
     assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K').out('K'){where: (id = 3)} RETURN x.id AS x")).containsExactly(0L, 2L,
         3L);
   }
