@@ -20,7 +20,11 @@ package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -57,6 +61,53 @@ class PropertyNameValidationTest extends TestHelper {
     assertThatThrownBy(() -> type.getProperty("p").rename("@rid")).isInstanceOf(SchemaException.class)
         .hasMessageContaining("record metadata");
     assertThat(type.getPropertyNames()).containsExactly("p");
+  }
+
+  @Test
+  void sqlRenameToAMetadataNameIsRefused() {
+    database.command("sql", "CREATE VERTEX TYPE V").close();
+    database.command("sql", "CREATE PROPERTY V.p STRING").close();
+    for (final String name : new String[] { "@rid", "@type", "@cat", "@in", "@out", "@props", "@this" })
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY V.p NAME `" + name + "`")).hasMessageContaining("record metadata");
+    assertThat(database.getSchema().getType("V").getPropertyNames()).containsExactly("p");
+  }
+
+  @Test
+  void renameOfAMissingPropertyReportsItIsMissing() {
+    final DocumentType type = database.getSchema().createVertexType("V");
+    assertThatThrownBy(() -> type.renameProperty("missing", "@rid")).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("does not exist");
+  }
+
+  /**
+   * A schema an earlier release wrote, with a property declared under a metadata name, still opens with it, and the property can be
+   * renamed away, dropped, and its type copied.
+   */
+  @Test
+  void aSchemaThatAlreadyDeclaresAMetadataNameStillOpens() throws Exception {
+    database.getSchema().createDocumentType("D").createProperty("p", Type.STRING);
+    database.close();
+
+    final Path schemaFile = Path.of(getDatabasePath(), LocalSchema.SCHEMA_FILE_NAME);
+    final JSONObject schemaJson = new JSONObject(Files.readString(schemaFile));
+    final JSONObject properties = schemaJson.getJSONObject("types").getJSONObject("D").getJSONObject("properties");
+    properties.put("@rid", new JSONObject(properties.getJSONObject("p").toString()));
+    properties.put("@type", new JSONObject(properties.getJSONObject("p").toString()));
+    Files.writeString(schemaFile, schemaJson.toString());
+
+    database = factory.open();
+
+    final DocumentType type = database.getSchema().getType("D");
+    assertThat(type.getPropertyNames()).containsExactlyInAnyOrder("p", "@rid", "@type");
+
+    // renaming it to itself is a no-op, and the copy of the type leaves the metadata names behind
+    assertThat(type.renameProperty("@rid", "@rid").getName()).isEqualTo("@rid");
+    database.getSchema().copyType("D", "DCopy", LocalDocumentType.class, 1, 65_536, 1_000);
+    assertThat(database.getSchema().getType("DCopy").getPropertyNames()).containsExactly("p");
+
+    type.renameProperty("@rid", "legacyRid");
+    database.command("sql", "DROP PROPERTY D.`@type`").close();
+    assertThat(type.getPropertyNames()).containsExactlyInAnyOrder("p", "legacyRid");
   }
 
   @Test

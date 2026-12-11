@@ -1831,18 +1831,33 @@ public class LocalDocumentType implements DocumentType {
    * {@code @}-prefixed or not, is an ordinary property. The load of {@code schema.json} is not refused: a database an earlier release
    * let declare such a property still opens with it.
    *
-   * @param action what was asked, for the message: "create the property 'x' in type 'T'"
+   * @param propertyName the name asked for
+   * @param renamedFrom  the current name of the property a rename moves to {@code propertyName}, null for a creation. Only used to
+   *                     build the message, which is built only on a refusal
    */
-  private void checkPropertyNameDeclarable(final String propertyName, final String action) {
+  private void checkPropertyNameDeclarable(final String propertyName, final String renamedFrom) {
     if (schema.isReadingFromFile())
       return;
     if (propertyName == null || propertyName.isEmpty())
-      throw new SchemaException("Cannot " + action + " because a property needs a name");
-    // an edge re-points itself on @in / @out, and the UNIQUE declaration of an edge type indexes them as properties
-    final boolean endpointOfEdge = this instanceof LocalEdgeType && (Property.IN_PROPERTY.equals(propertyName) || Property.OUT_PROPERTY.equals(propertyName));
-    if (MutableDocument.isReservedName(propertyName) && !endpointOfEdge)
-      throw new SchemaException("Cannot " + action + " because '" + propertyName
+      throw new SchemaException(describeDeclaration(propertyName, renamedFrom) + " because a property needs a name");
+    if (isReservedPropertyName(propertyName))
+      throw new SchemaException(describeDeclaration(propertyName, renamedFrom) + " because '" + propertyName
           + "' is a name of the record metadata: no record can hold a property under it");
+  }
+
+  /**
+   * Whether no record of this type can hold a value under {@code propertyName}: a record metadata name, except the {@code @in} and
+   * {@code @out} of an edge type, which an edge re-points itself on and the UNIQUE declaration of an edge type indexes as properties.
+   */
+  private boolean isReservedPropertyName(final String propertyName) {
+    return MutableDocument.isReservedName(propertyName) && !(this instanceof LocalEdgeType && (Property.IN_PROPERTY.equals(propertyName)
+        || Property.OUT_PROPERTY.equals(propertyName)));
+  }
+
+  private String describeDeclaration(final String propertyName, final String renamedFrom) {
+    return renamedFrom == null ?
+        "Cannot create the property '" + propertyName + "' in type '" + name + "'" :
+        "Cannot rename the property '" + renamedFrom + "' in type '" + name + "' to '" + propertyName + "'";
   }
 
   /**
@@ -1870,7 +1885,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public LocalProperty createProperty(final String propertyName, final Type propertyType, final String ofType) {
     checkForSchemaMutation();
-    checkPropertyNameDeclarable(propertyName, "create the property '" + propertyName + "' in type '" + name + "'");
+    checkPropertyNameDeclarable(propertyName, null);
 
     if (propertyType == null)
       // Refused before anything changes: a property with a null type cannot be serialized, so once in the map it made
@@ -2387,8 +2402,6 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public Property renameProperty(final String propertyName, final String newPropertyName) {
     checkForSchemaMutation();
-    checkPropertyNameDeclarable(newPropertyName,
-        "rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName + "'");
 
     return recordFileChanges(() -> {
       final LocalProperty property = (LocalProperty) properties.get(propertyName);
@@ -2397,6 +2410,9 @@ public class LocalDocumentType implements DocumentType {
 
       if (propertyName.equals(newPropertyName))
         return property;
+
+      // only the new name: a property an earlier release let declare under a metadata name can still be renamed away (issue #14467)
+      checkPropertyNameDeclarable(newPropertyName, propertyName);
 
       if (this instanceof LocalTimeSeriesType tsType && tsType.isDeclaredColumn(propertyName))
         throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name
