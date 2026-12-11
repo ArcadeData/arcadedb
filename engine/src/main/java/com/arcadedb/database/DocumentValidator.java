@@ -484,8 +484,10 @@ public class DocumentValidator {
   /**
    * Checks the value a record ALREADY HOLDS for a property against constraints that are about to be declared, and throws
    * a {@link ValidationException} naming the property and the value when it does not satisfy them (#9112). The value is
-   * first read the way the write path would read it, so the string {@code '12'} stored before an INTEGER declaration is
-   * a legal INTEGER, while {@code 'abc'} or {@code true} is not.
+   * first read the way the write path would read it, so an INTEGER stored before a LONG declaration is a legal LONG, while
+   * {@code 'abc'} or {@code true} is not under an INTEGER one. A value that reads as the declared type but is not of it in the
+   * way a scan compares it, a text under any type but STRING or a number under a BOOLEAN, is refused too: the record would keep
+   * it as it is and an index on the property would disagree with a scan (issues #10204, #14795).
    * <p>
    * Existence (MANDATORY / NOTNULL) is not part of this: it has its own rule, {@link #unmetExistenceConstraint}.
    * A LIST, MAP, EMBEDDED or LINK declaration (with or without {@code OF}) holds the stored value to exactly the check the save path
@@ -502,10 +504,9 @@ public class DocumentValidator {
     // text, while a scan compares the stored number, date or boolean natively, and the two disagree on ranges and order
     // (issue #10204)
     if (type == Type.STRING && constraints.checkType() && !(stored instanceof String)) {
-      final String text = String.valueOf(stored);
       final String property = Identifier.quote(p.getName());
       throwValidationException(document.getType(), p, ValidationException.Kind.TYPE, "is declared as STRING but a stored value is a " + stored.getClass()
-          .getSimpleName() + ", not a string: " + (text.length() > 100 ? text.substring(0, 100) + "..." : text)
+          .getSimpleName() + ", not a string: " + truncatedValue(stored)
           + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
           + property + " = " + property + ".asString())");
     }
@@ -525,7 +526,7 @@ public class DocumentValidator {
       if (!readable) {
         if (constraints.checkType())
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
-              "is declared as " + type + " but a stored value cannot be read as such: " + stored);
+              "is declared as " + type + " but a stored value cannot be read as such: " + truncatedValue(stored));
         return;
       }
       if (converted instanceof Number narrowed && stored instanceof Number original && isIntegralType(type)
@@ -535,6 +536,17 @@ public class DocumentValidator {
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
               "is declared as " + type + " but a stored value does not fit it without loss: " + stored);
         return;
+      }
+      if (constraints.checkType() && (stored instanceof String || type == Type.BOOLEAN && !(stored instanceof Boolean))) {
+        // Readable is not enough: the record keeps the text (or the number under a BOOLEAN), an index on the property keys the
+        // converted value while a scan compares the stored one, and the two disagree on equality, ranges and order. The mirror of
+        // the STRING refusal above (issues #10204, #14795)
+        final String property = Identifier.quote(p.getName());
+        throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
+            "is declared as " + type + " but a stored value is a " + stored.getClass().getSimpleName()
+                + ", which an index on it would not compare as a scan does: " + truncatedValue(stored)
+                + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
+                + property + " = " + property + ".convert('" + type + "'))");
       }
       value = converted;
     }
@@ -565,6 +577,15 @@ public class DocumentValidator {
 
     if (constraints.max() != null)
       validateMaxValue(document, p, value, constraints.max());
+  }
+
+  /**
+   * The text form of a stored value for a refusal message, capped at 100 characters: the value can be a multi-MB text, which would
+   * otherwise be copied whole into the exception and the log
+   */
+  private static String truncatedValue(final Object stored) {
+    final String text = String.valueOf(stored);
+    return text.length() > 100 ? text.substring(0, 100) + "..." : text;
   }
 
   /** NaN and the infinities have no integral value at all, so they never survive a narrowing */

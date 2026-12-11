@@ -879,7 +879,13 @@ class CypherTypedConstraintTest {
       assertThat(property("L", "p").getType()).isEqualTo(Type.STRING);
       assertThat(onlyRow("SHOW CONSTRAINTS").get("name")).isEqualTo("t");
 
+      // a text that reads as an INTEGER is refused too: an index on the restored property would disagree with a scan (#14795)
       command("MATCH (n:L) SET n.p = '12'");
+      assertThatThrownBy(() -> command("DROP CONSTRAINT t")).cause().isInstanceOf(SchemaException.class)
+          .hasMessageContaining("cannot be restored");
+      assertThat(property("L", "p").getType()).isEqualTo(Type.STRING);
+
+      command("MATCH (n:L) REMOVE n.p");
       command("DROP CONSTRAINT t");
       assertThat(property("L", "p").getType()).isEqualTo(Type.INTEGER);
     }
@@ -1340,6 +1346,30 @@ class CypherTypedConstraintTest {
           "Mixed.p IS :: INTEGER");
       assertThat(database.getSchema().getType("Mixed").getPropertyIfExists("p")).isNull();
       assertThat(names("SHOW CONSTRAINTS WHERE 'Mixed' IN labelsOrTypes")).isEmpty();
+    }
+
+    /**
+     * Issue #14795: a text that reads as the declared type stays a text, so an index on the property would disagree with a scan.
+     * Refused like a value of another kind, whether the constraint declares the property or retypes a declared one, and the
+     * declaration the retype replaced is put back.
+     */
+    @Test
+    void aTypeConstraintOverANumericTextIsRefused() {
+      command("CREATE (:Digits {p: '5'})");
+      assertThatThrownBy(() -> command("CREATE CONSTRAINT FOR (n:Digits) REQUIRE n.p IS :: INTEGER"))
+          .hasStackTraceContaining("Digits.p");
+      assertThat(database.getSchema().getType("Digits").getPropertyIfExists("p")).isNull();
+      assertThat(names("SHOW CONSTRAINTS WHERE 'Digits' IN labelsOrTypes")).isEmpty();
+
+      database.command("sql", "CREATE VERTEX TYPE Retyped");
+      database.command("sql", "CREATE PROPERTY Retyped.p STRING");
+      command("CREATE (:Retyped {p: '5'})");
+      // the STRING declaration SQL made is listed as a type constraint of its own: the refused retype leaves it as it was
+      final List<Object> before = names("SHOW CONSTRAINTS WHERE 'Retyped' IN labelsOrTypes");
+      assertThatThrownBy(() -> command("CREATE CONSTRAINT FOR (n:Retyped) REQUIRE n.p IS :: INTEGER"))
+          .hasStackTraceContaining("Retyped.p");
+      assertThat(property("Retyped", "p").getType()).isEqualTo(Type.STRING);
+      assertThat(names("SHOW CONSTRAINTS WHERE 'Retyped' IN labelsOrTypes")).isEqualTo(before);
     }
 
     @Test
