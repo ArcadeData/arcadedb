@@ -22,6 +22,8 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
@@ -32,6 +34,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -275,8 +278,8 @@ public class AlterTypeStatement extends DDLStatement {
 
     // The names the items refer to are looked up BEFORE the first one is applied: an item that names a super type or a bucket that does
     // not exist used to be refused after the items in front of it had changed the type (a rename, a custom value, a link to a super
-    // type), and the statement was refused and half done
-    checkNamedTypesAndBucketsExist(context);
+    // type), and the statement was refused and half done (issue #14335)
+    checkItemsResolve(context.getDatabase().getSchema(), type);
 
     // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
     // the statement held one property rather than a list (issue #7920).
@@ -354,30 +357,137 @@ public class AlterTypeStatement extends DDLStatement {
   }
 
   /**
+   * Refuses, with the exception the item would give and before the first item changes anything, an item that names a type or a
+   * bucket the statement would not find when it reaches that item (issue #14335). Changes nothing.
+   * <p>
+   * The names are resolved against the state the items IN FRONT of each one leave, not against the schema as it stands, because
+   * that is what {@link #applyItem} resolves them against: a {@code NAME} gives the old name up and moves the type's own buckets
+   * named after it under the new name ({@code T_1} becomes {@code Z_1}), a {@code BUCKET +} creates or attaches a bucket, a
+   * {@code BUCKET -} detaches one and an {@code ALIASES} replaces the aliases. So {@code NAME Z, BUCKET -Z_1} and
+   * {@code BUCKET +b, BUCKET -b} still run, while {@code NAME Z, BUCKET -T_1} and {@code NAME Z, SUPERTYPE +T} are refused here
+   * instead of after the rename was applied and published.
+   * <p>
+   * Only the refusals that depend on names are anticipated. Those that depend on the rest of the schema or on the stored records
+   * (a super type that would close a cycle, store another kind of record or clash on a property, a bucket another type owns, an
+   * index or a view the rename would conflict with) still come from the item itself, after the items in front of it.
+   */
+  private void checkItemsResolve(final Schema schema, final DocumentType type) {
+    String typeName = type.getName();
+    // The names the type answers to, its aliases included, as the items in front leave them
+    final Set<String> ownNames = new HashSet<>(type.getAliases());
+    ownNames.add(typeName);
+    // The type's own buckets, and the bucket names the items in front made appear or disappear in the schema
+    final Set<String> ownBuckets = new HashSet<>();
+    for (final Bucket bucket : type.getBuckets(false))
+      ownBuckets.add(bucket.getName());
+    final Set<String> bucketsAdded = new HashSet<>();
+    final Set<String> bucketsReleased = new HashSet<>();
+
+    for (final Item item : items) {
+      if (item.property == null)
+        continue; // CUSTOM names nothing
+
+      switch (item.property.toLowerCase(Locale.ENGLISH)) {
+      case "name" -> {
+        final String newName = item.identifierValue.getStringValue();
+        if (resolvesType(schema, type, ownNames, newName))
+          throw new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "Type with name '" + newName + "' already exists");
+
+        // LocalDocumentType.checkBucketRenameTargets, over the projected bucket names: every target is checked before any moves
+        final Map<String, String> renamedBuckets = new HashMap<>();
+        for (final String bucketName : ownBuckets) {
+          final String target = LocalSchema.rebaseComponentName(bucketName, typeName, newName, schema.getEncoding());
+          if (target == null)
+            continue; // attached under a name of its own: it does not follow the type name
+          if (resolvesBucket(schema, bucketsAdded, bucketsReleased, target))
+            throw new AlreadyExistsException(AlreadyExistsException.Kind.BUCKET,
+                "Cannot rename type '" + typeName + "' to '" + newName + "': its bucket '" + bucketName + "' would be named '" + target
+                    + "', which is the name of an existing bucket");
+          renamedBuckets.put(bucketName, target);
+        }
+        for (final Map.Entry<String, String> renamed : renamedBuckets.entrySet()) {
+          ownBuckets.remove(renamed.getKey());
+          bucketsAdded.remove(renamed.getKey());
+          bucketsReleased.add(renamed.getKey());
+        }
+        for (final String target : renamedBuckets.values()) {
+          ownBuckets.add(target);
+          bucketsReleased.remove(target);
+          bucketsAdded.add(target);
+        }
+
+        ownNames.remove(typeName);
+        ownNames.add(newName);
+        typeName = newName;
+      }
+      case "bucket" -> {
+        // The parser fills both lists together, one sign per bucket name
+        for (int i = 0; i < item.identifierListValue.size(); i++) {
+          final Identifier named = item.identifierListValue.get(i);
+          if (named == null)
+            continue;
+          final String bucketName = named.getStringValue();
+          final Boolean add = item.identifierListAddRemove.get(i);
+          if (Boolean.TRUE.equals(add)) {
+            // Created when missing, then attached
+            bucketsAdded.add(bucketName);
+            bucketsReleased.remove(bucketName);
+            ownBuckets.add(bucketName);
+          } else if (Boolean.FALSE.equals(add)) {
+            if (!ownBuckets.contains(bucketName)) {
+              // The messages of LocalSchema.getBucketByName and LocalDocumentType.removeBucketInternal
+              if (!resolvesBucket(schema, bucketsAdded, bucketsReleased, bucketName))
+                throw new SchemaException("Bucket with name '" + bucketName + "' was not found");
+              throw new SchemaException("Cannot remove the bucket '" + bucketName + "' to the type '" + typeName
+                  + "', because the bucket is not associated to the type '" + typeName + "'");
+            }
+            // Detached, not dropped: the bucket keeps its name in the schema
+            ownBuckets.remove(bucketName);
+          }
+        }
+      }
+      case "supertype" -> {
+        for (final Identifier named : item.identifierListValue)
+          if (named != null && !resolvesType(schema, type, ownNames, named.getStringValue()))
+            // The message of LocalSchema.getType, which doSetSuperType resolves the name with
+            throw new SchemaException("Type with name '" + named.getStringValue() + "' was not found");
+      }
+      case "aliases" -> {
+        ownNames.clear();
+        ownNames.add(typeName);
+        for (final Identifier alias : item.identifierListValue)
+          if (alias != null)
+            ownNames.add(alias.getStringValue());
+      }
+      default -> {
+        // names nothing the items in front can change
+      }
+      }
+    }
+  }
+
+  /**
+   * Whether {@code name} names a type once the items in front ran: one of the names the altered type answers to then, or a name of
+   * another type. A name the altered type gave up (its old name, a replaced alias) no longer resolves.
+   */
+  private static boolean resolvesType(final Schema schema, final DocumentType type, final Set<String> ownNames, final String name) {
+    if (ownNames.contains(name))
+      return true;
+    final DocumentType holder = schema.getTypeOrNull(name);
+    // Identity, not equals(): LocalDocumentType compares names
+    return holder != null && holder != type;
+  }
+
+  private static boolean resolvesBucket(final Schema schema, final Set<String> added, final Set<String> released, final String name) {
+    return added.contains(name) || (!released.contains(name) && schema.existsBucket(name));
+  }
+
+  /**
    * Applies one {@code alterTypeItem} to {@code type}, recording what it did on {@code result}.
    * <p>
    * {@code type} is the live schema object, so an item that follows a {@code NAME} rename in the same statement
    * operates on the renamed type rather than on a stale lookup of the name the statement was written with.
    */
-  /** Refuses, with the exception the item would give, a super type or a bucket to remove that does not exist. Changes nothing. */
-  private void checkNamedTypesAndBucketsExist(final CommandContext context) {
-    final Schema schema = context.getDatabase().getSchema();
-    for (final Item item : items) {
-      if (item.property == null || item.identifierListValue == null)
-        continue;
-      final String property = item.property.toLowerCase(Locale.ENGLISH);
-      for (int i = 0; i < item.identifierListValue.size(); i++) {
-        final Identifier named = item.identifierListValue.get(i);
-        if (named == null)
-          continue;
-        if (property.equals("supertype"))
-          schema.getType(named.getStringValue()); // refuses a type that does not exist
-        if (property.equals("bucket") && Boolean.FALSE.equals(item.identifierListAddRemove.get(i)))
-          schema.getBucketByName(named.getStringValue());
-      }
-    }
-  }
-
   private void applyItem(final CommandContext context, final DocumentType type, final Item item,
       final ResultInternal result) {
     if (item.property == null) {
