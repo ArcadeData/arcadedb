@@ -1661,7 +1661,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * A record of a type with partitioned bucket selection goes only to the bucket its partition key maps to (issue #14697). The
    * pruned lookups and the UNIQUE index of the type find a key only in that bucket, so a record in another one is missed by a lookup
    * and lets a duplicate key in. Checked once the before-create listeners and the defaults have set the key. Refused rather than
-   * routed: the caller named the bucket, and a record created in another one than asked would hide the mistake.
+   * routed: the caller named the bucket, and a record created in another one than asked would hide the mistake. The bucket the
+   * async executor picks by itself for a create that names none is not a named one: it is routed again here, never checked
+   * (see {@code DatabaseAsyncCreateRecord}).
    */
   private void checkPartitionBucket(final Document doc, final Bucket bucket) {
     final DocumentType type = doc.getType();

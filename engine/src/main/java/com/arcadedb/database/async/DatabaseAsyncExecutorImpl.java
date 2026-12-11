@@ -31,6 +31,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.WALFile;
@@ -2071,8 +2072,11 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       final Bucket bucket = type.getBucketIdByRecord(record, false);
       final int slot = getSlot(bucket.getFileId());
 
-      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback), true,
-          backPressurePercentage);
+      // The caller named no bucket: on a partitioned type the one picked here only chooses the worker, because the key it hashed
+      // can still be set by a DEFAULT or a before-create listener, and the record is routed again once they ran (issue #14697).
+      // Other strategies keep the bucket picked here, so each worker keeps writing its own buckets
+      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback,
+          type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy), true, backPressurePercentage);
 
     } else
       throw new IllegalArgumentException("Cannot create a new record because it is already persistent");
