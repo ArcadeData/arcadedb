@@ -110,21 +110,23 @@ public class MatchFilter extends SimpleNode {
    * written as an identifier or as a string literal ({@code types: ['A', 'B']}); a value that is not a list is one name.
    */
   public List<String> getTypeNames(final CommandContext context) {
-    for (final MatchFilterItem item : items) {
-      if (item.typeNames == null)
-        continue;
-      // THE PARSER WRAPS AN ARRAY LITERAL IN A BaseExpression (SEE SQLASTBuilder.visitArrayLit)
-      MathExpression value = item.typeNames.mathExpression;
-      if (value instanceof BaseExpression base && base.expression != null && base.modifier == null)
-        value = base.expression.mathExpression;
-      if (!(value instanceof ArrayLiteralExpression array))
-        return List.of(listedTypeName(item.typeNames, context));
-      final List<String> names = new ArrayList<>(array.items.size());
-      for (final Expression element : array.items)
-        names.add(listedTypeName(element, context));
-      return names;
-    }
+    for (final MatchFilterItem item : items)
+      if (item.typeNames != null)
+        return listedTypeNames(item.typeNames, context);
     return null;
+  }
+
+  private static List<String> listedTypeNames(final Expression typeNames, final CommandContext context) {
+    // THE PARSER WRAPS AN ARRAY LITERAL IN A BaseExpression (SEE SQLASTBuilder.visitArrayLit)
+    MathExpression value = typeNames.mathExpression;
+    if (value instanceof BaseExpression base && base.expression != null && base.modifier == null)
+      value = base.expression.mathExpression;
+    if (!(value instanceof ArrayLiteralExpression array))
+      return List.of(listedTypeName(typeNames, context));
+    final List<String> names = new ArrayList<>(array.items.size());
+    for (final Expression element : array.items)
+      names.add(listedTypeName(element, context));
+    return names;
   }
 
   private static String listedTypeName(final Expression element, final CommandContext context) {
