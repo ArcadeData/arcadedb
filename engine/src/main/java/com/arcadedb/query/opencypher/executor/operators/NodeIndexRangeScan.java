@@ -54,6 +54,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.BinaryTypes;
 
+import java.math.BigInteger;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1245,6 +1246,11 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       final long limit = indexKeyType == Type.DOUBLE ? 1L << 53 : 1L << 24;
       final long value = ((Number) bound).longValue();
       return value <= limit && value >= -limit;
+    }
+    // and so is a BigInteger past the same limits; longValue() keeps the low 64 bits only, so it is read once the value fits
+    if (bound instanceof BigInteger integer && (indexKeyType == Type.DOUBLE || indexKeyType == Type.FLOAT)) {
+      final long limit = indexKeyType == Type.DOUBLE ? 1L << 53 : 1L << 24;
+      return integer.bitLength() <= 63 && integer.longValue() <= limit && integer.longValue() >= -limit;
     }
     return true;
   }

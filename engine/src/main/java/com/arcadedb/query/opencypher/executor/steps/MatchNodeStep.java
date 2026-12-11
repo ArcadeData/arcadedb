@@ -1870,6 +1870,13 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (rangeSeekDeclined)
       return null;
     final boolean readOnly = Boolean.TRUE.equals(context.getVariable(READ_ONLY_STATEMENT_KEY));
+    if (!readOnly && followsCallInTransactions()) {
+      // The candidates of a statement that writes are a snapshot, which is brought up to what the batches before this step
+      // committed by reading its records again (issue #14803). The vertices of a range are not that snapshot: one a batch moves
+      // into the range was never in it. The walk, whose snapshot holds every vertex of the label, answers
+      rangeSeekDeclined = true;
+      return null;
+    }
 
     TypeIndex bestIndex = null;
     String bestProperty = null;
@@ -1994,6 +2001,17 @@ public class MatchNodeStep extends AbstractExecutionStep {
     return seek;
   }
 
+  /** Whether a {@code CALL { } IN TRANSACTIONS} runs before this step, whose batches commit between two rows of it. */
+  private boolean followsCallInTransactions() {
+    ExecutionStepInternal step = prev;
+    while (step != null) {
+      if (step instanceof SubqueryStep subquery && subquery.isInTransactions())
+        return true;
+      step = step instanceof AbstractExecutionStep chained ? chained.getPrev() : null;
+    }
+    return false;
+  }
+
   /** How the profile names a range seek: after the type that DECLARES the index (issue #7021), with the column read of a composite key. */
   private static String rangeSeekName(final TypeIndex index, final String property) {
     final List<String> indexProperties = index.getPropertyNames();
@@ -2035,7 +2053,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       } finally {
         cursor.close();
       }
-      result = more ? serveLargeRange(type, index, bounds, readOnly, dependsOnTheRow) : found.iterator();
+      result = more ? serveLargeRange(type, index, label, bounds, readOnly, dependsOnTheRow) : found.iterator();
     } catch (final IndexException e) {
       closeRangeFetcher();
       return null;
@@ -2056,10 +2074,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   /** The records of a range of more entries than are read whole, in physical order, or null when the walk of the label serves it better. */
-  private Iterator<Identifiable> serveLargeRange(final DocumentType type, final TypeIndex index,
+  private Iterator<Identifiable> serveLargeRange(final DocumentType type, final TypeIndex index, final String label,
       final NodeIndexRangeScan.KeyBounds bounds, final boolean readOnly, final boolean dependsOnTheRow) {
     // A chained MATCH opens a range per input row: the one before is done with
     closeRangeFetcher();
+    // An index declared on a supertype holds the vertices of the sibling types too. They are left out by the bucket of their
+    // address, before they are counted or loaded: the share is taken of the label, and loading one asks for a permission the
+    // statement does not need
+    final Schema schema = Labels.isInheritedIndex(index, label) ? context.getDatabase().getSchema() : null;
     // Read per execution: the walk the range gives way to reads the buckets of the label and of its subtypes
     final long threshold = PhysicalOrderRidFetcher.scanThreshold(context.getDatabase(), type.getBucketIds(true), 1);
     final PhysicalOrderRidFetcher fetcher = new PhysicalOrderRidFetcher(() -> {
@@ -2069,7 +2091,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         public Object next() {
           while (pass.hasNext()) {
             final Identifiable entry = pass.next();
-            if (entry != null)
+            if (entry != null && (schema == null || Labels.carriesLabel(schema, entry, label)))
               return entry.getIdentity();
           }
           return null;

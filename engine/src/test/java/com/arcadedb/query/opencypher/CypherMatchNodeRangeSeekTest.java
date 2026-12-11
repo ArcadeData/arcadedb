@@ -31,6 +31,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -413,9 +414,11 @@ class CypherMatchNodeRangeSeekTest {
   @Test
   void aFloatingPointBoundOfAnotherTypeThanTheKeyAnswersAsTheWalk() {
     final Map<String, List<Object>> stored = new LinkedHashMap<>();
-    stored.put("FLOAT", List.of(0.1f, 0.5f, Math.nextUp(0.1f), Math.nextDown(0.1f), Math.nextDown(0.5f), Math.nextUp(0.5f)));
+    stored.put("FLOAT", List.of(0.1f, 0.5f, Math.nextUp(0.1f), Math.nextDown(0.1f), Math.nextDown(0.5f), Math.nextUp(0.5f),
+        16777216f, 16777218f));
     stored.put("DOUBLE", List.of(0.1d, 0.0999999999d, 0.1000000001d, (double) 0.1f, 0.5d, Math.nextUp(0.5d), Math.nextDown(0.5d),
-        Math.nextUp(0.1d), Math.nextDown(0.1d), (double) Math.nextUp(0.1f), (double) Math.nextDown(0.1f)));
+        Math.nextUp(0.1d), Math.nextDown(0.1d), (double) Math.nextUp(0.1f), (double) Math.nextDown(0.1f), 9007199254740992d,
+        9007199254740994d));
     stored.put("DECIMAL", List.of(new BigDecimal("0.1"), new BigDecimal("1"), new BigDecimal("0.5"),
         new BigDecimal("0.50000000000000000001"), new BigDecimal("0.49999999999999999999")));
     for (final Map.Entry<String, List<Object>> entry : stored.entrySet())
@@ -435,7 +438,10 @@ class CypherMatchNodeRangeSeekTest {
     final List<Object> operands = List.of(0.1d, 0.1f, 0.5d, 0.5f, (double) 0.1f, 0.0999999999d, 0.1000000001d, Math.nextUp(0.1d),
         Math.nextDown(0.1d), Math.nextUp(0.1f), Math.nextDown(0.1f), new BigDecimal("0.5"), new BigDecimal("0.1"),
         new BigDecimal("0.1000000000000000001"), new BigDecimal("0.0999999999999999999"), new BigDecimal(0.1d), new BigDecimal(0.1f),
-        Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 1);
+        Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 1,
+        // integers a DOUBLE (2^53) or a FLOAT (2^24) key rounds, which the comparison of the values reads exactly
+        (1L << 53) + 1, (1 << 24) + 1, BigInteger.valueOf((1L << 53) + 1), BigInteger.valueOf((1 << 24) + 1), BigInteger.TWO.pow(70),
+        BigInteger.TWO.pow(70).negate());
     final List<String> differences = new ArrayList<>();
     for (final String property : stored.keySet())
       for (final Object operand : operands)
@@ -539,6 +545,64 @@ class CypherMatchNodeRangeSeekTest {
           .close());
     assertThat(run("MATCH (n:P) WHERE n.city = 'newer' RETURN n.id AS id", Map.of()))
         .isEqualTo(run("MATCH (n:N) WHERE n.city = 'newer' RETURN n.id AS id", Map.of()));
+  }
+
+  /**
+   * The snapshot a statement that writes replays to every row is brought up to what the batches of a CALL IN TRANSACTIONS before
+   * the MATCH committed by reading its records again (issue #14803). The vertices of a range are not that snapshot: one a batch
+   * moves into the range was never in it. Such a statement keeps the walk of the label.
+   */
+  @Test
+  void aRangeAfterCommittedBatchesHoldsTheVerticesTheyMovedIntoIt() {
+    for (final String type : new String[] { "I_Item", "N_Item" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type).close();
+      database.command("sql", "CREATE PROPERTY " + type + ".id INTEGER").close();
+      database.command("sql", "CREATE PROPERTY " + type + ".score INTEGER").close();
+      if (type.equals("I_Item"))
+        database.command("sql", "CREATE INDEX ON " + type + " (score) NOTUNIQUE").close();
+      database.transaction(() -> {
+        database.newVertex(type).set("id", 1).set("score", 12).save();
+        database.newVertex(type).set("id", 2).set("score", 0).save();
+        database.newVertex(type).set("id", 3).set("score", 18).save();
+      });
+
+      // the second batch moves vertex 2 into the range and vertex 3 out of it
+      final List<String> ids = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", "UNWIND [1, 2] AS k CALL (k) { MATCH (t:" + type
+          + ") WHERE k = 2 AND t.id > 1 SET t.score = t.score + 15 } IN TRANSACTIONS OF 1 ROW MATCH (n:" + type
+          + ") WHERE n.score >= 10 AND n.score <= 20 RETURN k * 10 + n.id AS id")) {
+        while (rs.hasNext())
+          ids.add(String.valueOf(rs.next().<Object>getProperty("id")));
+      }
+      Collections.sort(ids);
+      assertThat(ids).as(type).containsExactly("11", "13", "21", "22");
+    }
+  }
+
+  /**
+   * An index declared on a supertype holds the vertices of every subtype. A range of it that is too large to read whole loads its
+   * records by address: those of the label only, or a user who may read the label and not its sibling would be refused, and the
+   * share of the label the range holds would count the vertices of the sibling.
+   */
+  @Test
+  void aLargeRangeOfAnInheritedIndexLoadsTheVerticesOfTheLabelOnly() {
+    createNumbered();
+    final List<String> statements = List.of(
+        // 280 entries, 140 of them of Sub: more than are read whole
+        "WITH 100 AS lo MATCH (n:Sub) WHERE n.id > lo AND n.id <= 380 RETURN n.id AS id",
+        // 500 entries, more than the share of Sub a walk is worth, but 250 of Sub
+        "WITH 100 AS lo MATCH (n:Sub) WHERE n.id > lo AND n.id <= 600 RETURN n.id AS id");
+    final List<String> expected = new ArrayList<>();
+    for (final String statement : statements) {
+      expected.add(run(statement, Map.of()));
+      assertThat(profile(statement, Map.of())).as(statement).contains("[index: Base[id], range");
+    }
+    assertThat(expected.getFirst()).startsWith("rows [102, 104, ").endsWith(", 380]");
+
+    // the buckets of Base itself, not those of Sub
+    deny("Base");
+    for (int i = 0; i < statements.size(); i++)
+      assertThat(run(statements.get(i), Map.of())).as(statements.get(i)).isEqualTo(expected.get(i));
   }
 
   @Test
