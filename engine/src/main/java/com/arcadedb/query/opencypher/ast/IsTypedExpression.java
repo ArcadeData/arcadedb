@@ -121,7 +121,7 @@ public class IsTypedExpression implements BooleanExpression {
       case "ANY" -> true;
       case "BOOLEAN" -> value instanceof Boolean;
       // GQL signed-integer subtype hierarchy: a Java Byte is also INT16/INT32/INTEGER,
-      // but a Java Long is not INT8. INT (without suffix) aliases INT32 per Cypher 25.
+      // but a Java Long is not INT8. INT (without suffix) is INTEGER, as in Neo4j, and never reaches here: canonical() reduces it.
       case "INT8" -> value instanceof Byte;
       case "INT16" -> value instanceof Byte || value instanceof Short;
       case "INT32" -> value instanceof Byte || value instanceof Short || value instanceof Integer;

@@ -79,6 +79,36 @@ public class ParallelExecStep extends AbstractExecutionStep {
     };
   }
 
+  /**
+   * Closes every branch, the one being read included: a branch holds the index cursor of its scan, and one stopped short of
+   * exhaustion by a LIMIT, or by a result set closed early, would otherwise keep it until the garbage collector reached it
+   * (the same hole #5662 closed in {@link SubQueryStep}). Idempotent, as {@link ExecutionStepInternal#close()} requires.
+   * A branch that fails to close strands neither the others nor the previous step: every one is released, then the first
+   * failure is thrown.
+   */
+  @Override
+  public void close() {
+    RuntimeException error = null;
+    for (final InternalExecutionPlan plan : subExecutionPlans) {
+      try {
+        plan.close();
+      } catch (final RuntimeException e) {
+        if (error == null)
+          error = e;
+      }
+    }
+
+    try {
+      super.close();
+    } catch (final RuntimeException e) {
+      if (error == null)
+        error = e;
+    }
+
+    if (error != null)
+      throw error;
+  }
+
   void fetchNext(final CommandContext context, final int nRecords) {
     do {
       if (current >= subExecutionPlans.size()) {
@@ -98,11 +128,11 @@ public class ParallelExecStep extends AbstractExecutionStep {
    * ({@link GetValueFromIndexEntryStep#skipUnloaded}), and the rows of one that loads its records anyway (the scan for the records
    * whose key the index does not hold) are read and discarded here, as the SKIP would discard them.
    *
-   * @param typeName the type the rows must be an instance of, as the FILTER ITEMS BY TYPE after this step checks, or null
+   * @param typeFilter the FILTER ITEMS BY TYPE after this step, whose decision a row passed over must have, or null
    *
    * @return the rows passed over: fewer than {@code n} when the sub-plans ran out, or when an index entry needs its record
    */
-  int skipUnloaded(final CommandContext context, final int n, final String typeName) {
+  int skipUnloaded(final CommandContext context, final int n, final FilterByTypeStep typeFilter) {
     if (prev != null)
       return 0;
 
@@ -113,7 +143,7 @@ public class ParallelExecStep extends AbstractExecutionStep {
       // index read the hand-off knows, and then the rows are read and discarded below
       if (!steps.isEmpty() && steps.getLast().getClass() == GetValueFromIndexEntryStep.class) {
         final GetValueFromIndexEntryStep values = (GetValueFromIndexEntryStep) steps.getLast();
-        skipped += values.skipUnloaded(context, n - skipped, typeName);
+        skipped += values.skipUnloaded(context, n - skipped, typeFilter);
         if (!values.skipRanOut())
           break;
         current++;
@@ -125,7 +155,7 @@ public class ParallelExecStep extends AbstractExecutionStep {
         }
         while (skipped < n && rows.hasNext()) {
           final Result row = rows.next();
-          if (typeName == null || FilterByTypeStep.isInstanceOf(row, typeName))
+          if (typeFilter == null || typeFilter.accepts(row))
             ++skipped;
         }
         // a page can carry more rows than it was asked for: they are served first

@@ -54,7 +54,7 @@ import java.util.function.LongConsumer;
  * its declared type (epoch counts at the declared precision for a date), or, for a property its type does not declare, the raw value.
  * <p>
  * The collectors of several declaring types (and of scanned buckets) are merged as {@code min()} and {@code max()} merge partial values
- * (numbers cast to a common class with {@link Type#castComparableNumber}, ordered by {@link BinaryComparator}), sums folded exactly
+ * (numbers cast to a common class with {@link Type#castOrderableNumber}, ordered by {@link BinaryComparator}), sums folded exactly
  * ({@link NumericSum#merge}). What SQL refuses makes the facet {@code unavailable}: a value that is no number and no date
  * ({@value #NOT_A_NUMBER_OR_DATE}), numbers and dates in one facet ({@value #MIXED_KINDS}).
  * <p>
@@ -433,7 +433,7 @@ public final class StatsFacetCollector implements FacetCollector {
 
   /**
    * Folds {@code candidate} into the min (or max) {@code current} as {@code min()} and {@code max()} fold a row into their running value:
-   * two numbers cast to a common class first ({@link Type#castComparableNumber}), the result in that class, a tie keeps the current
+   * two numbers cast to a common class first ({@link Type#castOrderableNumber}), the result in that class, a tie keeps the current
    * one.
    *
    * @throws IllegalArgumentException for two values SQL does not compare (a number and a date)
@@ -444,9 +444,9 @@ public final class StatsFacetCollector implements FacetCollector {
     if (current == null)
       return candidate;
     if (current instanceof Number left && candidate instanceof Number right) {
-      // a pair the cast leaves as it is skips it: the cast allocates a pair for every value folded (#13009)
-      if (!Type.castComparableNumberIsIdentity(left, right)) {
-        final Number[] cast = Type.castComparableNumber(left, right);
+      // a pair of one class skips the cast: it allocates a pair for every value folded (#13009), and the order needs none
+      if (left.getClass() != right.getClass()) {
+        final Number[] cast = Type.castOrderableNumber(left, right);
         current = cast[0];
         candidate = cast[1];
       }

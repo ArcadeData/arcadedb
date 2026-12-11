@@ -21,8 +21,8 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DeletedEntityException;
-import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Vertex;
@@ -86,12 +86,14 @@ final class WritePatternChecks {
    */
   static void checkMergePropertyValue(final String key, final Object value) {
     if (value == null)
-      throw new InvalidArgumentException(CypherSemanticValidator.NULL_MERGE_PROPERTY + " (property `" + key + "`)");
+      // A client error, reported as Neo.ClientError.Statement.SemanticError as in Neo4j, not as an argument error (issue #13844)
+      throw new CommandSemanticException(CypherSemanticValidator.NULL_MERGE_PROPERTY + " (property `" + key + "`)");
     // NaN equals nothing either, so the MERGE could never find what it creates: Neo4j refuses it the same way (issue #14825)
     if (value instanceof Double d && d.isNaN() || value instanceof Float f && f.isNaN())
-      throw new InvalidArgumentException("Cannot merge the following node or relationship because of NaN property value for '" + key + "'");
+      throw new CommandSemanticException("Cannot merge the following node or relationship because of NaN property value for '" + key + "'");
     // A list or map holding a null equals nothing under = either, so it would create on every run: Neo4j refuses it too (issue #14963)
     if (InlineProperties.holdsNull(value, false))
-      throw new InvalidArgumentException("Cannot merge the following node or relationship because the property value for '" + key + "' holds a null");
+      throw new CommandSemanticException(
+          "Cannot merge the following node or relationship because the property value for '" + key + "' holds a null");
   }
 }
