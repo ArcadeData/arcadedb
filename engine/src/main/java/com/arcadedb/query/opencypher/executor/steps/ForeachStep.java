@@ -133,6 +133,8 @@ public class ForeachStep extends AbstractExecutionStep {
   private final SelectionPredicates bodySelection;
   // SET WHEN THIS STEP ENDS THE STATEMENT: NOTHING READS ITS ROWS, SO IT DOES NOT HOLD THEM UNTIL EVERY ROW HAS WRITTEN
   private boolean streamsRows = false;
+  // SET WHEN NO CLAUSE AFTER THIS ONE READS WHAT IT WRITES BUT ONE OF THEM WRITES TOO: A ROW IS WRITTEN WHEN IT IS TAKEN
+  private boolean oneRowAtATime = false;
 
   // THE ROWS MATERIALIZED, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591). ON
   // THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
@@ -182,6 +184,8 @@ public class ForeachStep extends AbstractExecutionStep {
           return true;
         if (finished)
           return false;
+        if (oneRowAtATime)
+          return inputHasNext();
         fetchMore(nRecords);
         return bufferIndex < buffer.size();
       }
@@ -190,6 +194,9 @@ public class ForeachStep extends AbstractExecutionStep {
       public Result next() {
         if (!hasNext())
           throw new NoSuchElementException();
+        if (bufferIndex >= buffer.size())
+          // one row at a time: the body runs when the row is taken, not when the step after asks whether there is one
+          fetchMore(nRecords);
         final Result result = buffer.get(bufferIndex++);
         // A record this row holds may have been replaced after it was buffered: by a later row of the same batch, or by a
         // label write of a step downstream that consumed the rows served before it (a CALL body). Served with the live
@@ -219,10 +226,15 @@ public class ForeachStep extends AbstractExecutionStep {
         return materializedInput != null ? materializedInput.get(materializedIndex++) : prevResults.next();
       }
 
-      private void fetchMore(final int n) {
-        buffer.clear();
-        bufferIndex = 0;
+      private boolean inputHasNext() {
+        openInput();
+        if (hasMoreInput())
+          return true;
+        finished = true;
+        return false;
+      }
 
+      private void openInput() {
         if (prevResults == null) {
           if (hasPrevious)
             prevResults = prev.syncPull(context, nRecords);
@@ -251,13 +263,19 @@ public class ForeachStep extends AbstractExecutionStep {
               cost += System.nanoTime() - eagerBegin;
           }
         }
+      }
+
+      private void fetchMore(final int n) {
+        buffer.clear();
+        bufferIndex = 0;
+        openInput();
 
         // The body runs for every row before the first one is handed out (see eagerExecution). The drain is one region the
         // statement-level deadline check cannot reach, and a row whose list is empty never reaches the per-element check
         final boolean drains = eagerExecution && !streamsRows;
         final WorkGuard guard = drains ? WorkGuard.forCommandDeadline(context) : null;
         try {
-          while ((drains || buffer.size() < n) && hasMoreInput()) {
+          while ((drains || buffer.size() < (oneRowAtATime ? 1 : n)) && hasMoreInput()) {
             if (guard != null)
               guard.check();
             final Result inputRow = nextInput();
@@ -296,7 +314,8 @@ public class ForeachStep extends AbstractExecutionStep {
         if (drains)
           WrittenCopy.resolveRows(context, buffer);
 
-        if (!hasMoreInput()) {
+        // One row at a time does not look ahead: asking the input for the next row could run a write of the step before it
+        if (!oneRowAtATime && !hasMoreInput()) {
           finished = true;
           // EVERY INPUT ROW WAS PROCESSED: THE MATERIALIZED INPUT IS NOT NEEDED ANYMORE (THE UPSTREAM IS DRAINED)
           if (materializedInput != null) {
@@ -608,6 +627,16 @@ public class ForeachStep extends AbstractExecutionStep {
   /** Called when this step ends the statement: nothing reads its rows, so it does not hold them until every row has written. */
   public void streamRows() {
     streamsRows = true;
+  }
+
+  /**
+   * Called when no clause after this one reads what the body writes but one of them writes too: the rows are handed out one at a
+   * time as the body runs for them, so the body of a row and the writes the clauses after it make for that row run before the next
+   * row, in the order of the rows, as in Neo4j (issue #14476).
+   */
+  public void streamRowsOneAtATime() {
+    streamsRows = true;
+    oneRowAtATime = true;
   }
 
   private void releaseHeap() {

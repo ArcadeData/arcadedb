@@ -32,6 +32,14 @@ public class PNumber extends SimpleNode {
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
+    // A literal past the range of its type parses to an infinity, whose String.valueOf() is the word "Infinity": the
+    // grammar reads it back as an identifier, a property reference whose value is null (issue #11507)
+    final String overflowing = overflowingLiteral(value);
+    if (overflowing != null) {
+      builder.append(overflowing);
+      return;
+    }
+
     final String rendered = String.valueOf(value);
     builder.append(rendered);
     // A BigDecimal of scale 0 renders as a plain integer, which re-lexes as an INTEGER_LITERAL (and overflows a long),
@@ -39,12 +47,23 @@ public class PNumber extends SimpleNode {
     if (value instanceof BigDecimal && !hasFloatingPointMarker(rendered))
       builder.append(".0");
     // A suffix-less literal re-parses as a double, so a Float has to carry its suffix or rendering and re-parsing the
-    // same statement (EXPLAIN, the statement cache key, a rewritten sub-query) would change its type. NaN and the
-    // infinities are left alone, as InputParameter does: an `F`-suffixed literal past the float range overflows to
-    // Infinity, and "InfinityF" is a spelling the grammar cannot lex, so it would render worse than it reads
-    // (issue #7609).
+    // same statement (EXPLAIN, the statement cache key, a rewritten sub-query) would change its type. NaN is left
+    // alone: no literal parses to it, and "NaNF" would be a second spelling the grammar cannot lex (issue #7609).
     if (value instanceof Float float1 && Float.isFinite(float1))
       builder.append('F');
+  }
+
+  /**
+   * The literal an infinite {@link Double} or {@link Float} renders as: a magnitude past the range of its type, which the
+   * grammar lexes as a floating point literal and parses back to the same infinity of the same type ({@code 1e999} is a
+   * double, {@code 1e999F} a float). Null for any other value.
+   */
+  static String overflowingLiteral(final Object value) {
+    if (value instanceof Double d && d.isInfinite())
+      return d > 0 ? "1e999" : "-1e999";
+    if (value instanceof Float f && f.isInfinite())
+      return f > 0 ? "1e999F" : "-1e999F";
+    return null;
   }
 
   /** BigDecimal.toString() writes its exponent with an uppercase E */

@@ -479,6 +479,16 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Runs a schema change that renames component files, from the first file it moves to the publication of the renames, or
+   * their undoing. A type rename moves its files before the {@link #recordFileChanges} frame that publishes them, so a
+   * replicated database marks its copy for the whole run (issue #14585): a node that dies in between restarts with files
+   * under names the cluster never heard of. Nothing to mark on an embedded database.
+   */
+  default void runFileRenames(final Runnable renames) {
+    renames.run();
+  }
+
+  /**
    * Asks the node that owns the schema to create a type that a statement running here needs and this node may not create itself
    * (issue #10067). A replica runs a write in the transaction its client opened rather than forwarding it (issue #10040), and a
    * statement that names a label no type exists for yet creates that type while it executes: a schema change only the leader may

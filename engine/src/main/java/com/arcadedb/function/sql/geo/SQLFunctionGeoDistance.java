@@ -128,7 +128,11 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
     return number.doubleValue();
   }
 
-  private static double inUnit(final double kilometers, final String unit) {
+  /**
+   * A distance in kilometers converted to the unit named ("m", "km", "mi" or "nmi", in any case). Cypher's {@code distance()}
+   * converts the meters of two geographic points with it too, so both languages accept and refuse the same units.
+   */
+  public static double inUnit(final double kilometers, final String unit) {
     return switch (unit.toLowerCase(Locale.ROOT)) {
       case "km" -> kilometers;
       case "m" -> kilometers * 1000;

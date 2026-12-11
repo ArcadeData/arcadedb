@@ -83,10 +83,13 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
     return max;
   }
 
+  /**
+   * One argument aggregates across rows, several compare the arguments of one row, whatever the argument mentions: a textual
+   * {@code $current} test made {@code max($current.k)} answer one row per record (#14871). A LET or a WHERE is no aggregation:
+   * {@code FunctionCall.execute} feeds the call its one per-row value, so it still answers that value per record.
+   */
   public boolean aggregateResults() {
-    // LET definitions (contain $current) does not require results aggregation
-    return configuredParameters != null && ((configuredParameters.length == 1) && !configuredParameters[0].toString()
-        .contains("$current"));
+    return configuredParameters != null && configuredParameters.length == 1;
   }
 
   /** Folds one row's max into the cross-row one. */
