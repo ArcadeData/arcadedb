@@ -402,6 +402,15 @@ class MatchPatternRegressionTest extends TestHelper {
         .containsExactly(0L, 2L);
   }
 
+  /** Regression test for issue #14857: the default alias an alias-less NOT origin now gets keeps the existing refusal. */
+  @Test
+  void notPatternOriginWithoutAliasIsStillRefused() {
+    notPatternGraph();
+    assertThatThrownBy(() -> notIds("MATCH {type: P, as: x}, NOT {}.out('K'){as: x} RETURN x.id AS x"))
+        .isInstanceOf(CommandExecutionException.class)
+        .hasMessageContaining("The first alias in a NOT expression has to be present in the positive pattern");
+  }
+
   private List<Long> notIds(final String query) {
     final List<Long> out = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", query)) {

@@ -1719,6 +1719,8 @@ public class MatchExecutionPlanner {
   /**
    * assigns default aliases to pattern nodes that do not have an explicit alias
    *
+   * @param counter the first free default alias number, so that two lists numbered one after the other never share an alias
+   *
    * @return the next free counter value
    */
   private int assignDefaultAliases(final List<MatchExpression> matchExpressions, int counter) {
