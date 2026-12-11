@@ -699,12 +699,26 @@ public class PageManager extends LockContext {
    */
   public int[] flushAndSyncWithoutWAL(final DatabaseInternal database, final int fileId, final int totalPages,
       final long maxWaitMillis) {
+    return flushAndSyncWithoutWAL(database, fileId, 0, totalPages, maxWaitMillis);
+  }
+
+  /**
+   * {@link #flushAndSyncWithoutWAL(DatabaseInternal, int, int, long)} for a writer that wrote only the pages from
+   * {@code fromPage} on and already made the ones before durable (issue #14462: an incremental LSM compaction round appends
+   * its series to a compacted file whose earlier pages a previous round forced): the queue lookup of every page before it
+   * is skipped, so the cost of a round does not grow with the size of the file. The whole file is still forced.
+   *
+   * @param fromPage   the first page of the file to look at
+   * @param totalPages the end of the pages to look at, {@code [fromPage, totalPages)}
+   */
+  public int[] flushAndSyncWithoutWAL(final DatabaseInternal database, final int fileId, final int fromPage,
+      final int totalPages, final long maxWaitMillis) {
     final PageManagerFlushThread thread = flushThread;
 
     int[] notOnDisk = new int[0];
     int count = 0;
     if (thread != null) {
-      for (int pageNumber = 0; pageNumber < totalPages; ++pageNumber)
+      for (int pageNumber = Math.max(0, fromPage); pageNumber < totalPages; ++pageNumber)
         if (thread.getCachedPageFromMutablePageInQueue(new PageId(database, fileId, pageNumber)) != null) {
           if (count == notOnDisk.length)
             notOnDisk = Arrays.copyOf(notOnDisk, Math.max(16, count * 2));
@@ -717,9 +731,10 @@ public class PageManager extends LockContext {
 
     if (!database.getFileManager().syncFile(fileId)) {
       // WRITTEN BUT NOT FORCED: NONE OF THE PAGES OF THE FILE CAN BE TAKEN FOR DURABLE
-      notOnDisk = new int[totalPages];
-      for (int pageNumber = 0; pageNumber < totalPages; ++pageNumber)
-        notOnDisk[pageNumber] = pageNumber;
+      final int first = Math.max(0, fromPage);
+      notOnDisk = new int[Math.max(0, totalPages - first)];
+      for (int i = 0; i < notOnDisk.length; ++i)
+        notOnDisk[i] = first + i;
       return notOnDisk;
     }
 

@@ -18,8 +18,10 @@
  */
 package com.arcadedb.query.opencypher.optimizer;
 
+import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -156,6 +158,19 @@ public class AnchorSelector {
    * @return anchor selection with cost estimate
    */
   private AnchorSelection evaluateNode(final LogicalNode node, final LogicalPlan plan) {
+    // A node the WHERE clause pins by id is fetched by RID: one lookup per id, whatever the label holds (issue #12134). One id reads
+    // one record at most, which nothing else beats. A list is compared with the other access paths by the records each reads: a
+    // unique key the WHERE clause also pins finds one record where the list may name thousands
+    final AnchorSelection byId = evaluateIdSeek(node, plan);
+    if (byId != null && byId.getEstimatedCardinality() <= 1)
+      return byId;
+    final AnchorSelection other = evaluateNodeAccess(node, plan);
+    if (byId == null)
+      return other;
+    return other != null && other.useIndex() && other.getEstimatedCardinality() < byId.getEstimatedCardinality() ? other : byId;
+  }
+
+  private AnchorSelection evaluateNodeAccess(final LogicalNode node, final LogicalPlan plan) {
     // A label disjunction with no per-root index (issue #6397) is served by NodeByLabelDisjunctionScan, which
     // visits every type any alternative accepts. Costing it here from the first label alone described a scan
     // that never runs (issue #6363), so the estimate is summed over exactly the types that scan will walk.
@@ -195,6 +210,10 @@ public class AnchorSelector {
     // side and reverse-traversing (which silently returns empty over unidirectional edges or a GAV).
     final Map<String, InListOperand> inListPredicates = extractInListPredicates(variable, plan);
 
+    // `<constant> IN var.list` and ANY(x IN var.list WHERE x = <constant>) over a list property indexed BY ITEM: the constant is one
+    // key of the index, as an equality's is (issue #13115)
+    final Map<String, Object> membershipPredicates = extractListMembershipPredicates(variable, plan);
+
     // An OR whose every disjunct is an equality or IN-list on an indexed property is a union of index seeks (issue #8723).
     // Over one property that is the IN-list seek above; over several it is a seek per property, tried further down. The
     // whole WHERE is still evaluated above the anchor, so a seek that finds a superset of the matching rows is safe.
@@ -210,11 +229,12 @@ public class AnchorSelector {
     // (issue #10775). Returning the first indexed property found made a non-unique index beat a UNIQUE one on the same
     // node depending on the property names, an equality on any index beat an IN-list on a unique one, and an equality
     // with no index at all kept an indexed range from being used. Candidates are tried in a fixed order - equality,
-    // IN-list, range, OR of seeks - each in the order the query writes them, and only a strictly cheaper one replaces
-    // the best so far, so a tie is decided by that order.
+    // IN-list, list membership, range, OR of seeks - each in the order the query writes them, and only a strictly cheaper one
+    // replaces the best so far, so a tie is decided by that order.
     AnchorSelection best = null;
 
-    if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()) {
+    if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()
+        || !membershipPredicates.isEmpty()) {
       final List<IndexStatistics> indexes = statisticsProvider.getIndexesForType(label);
 
       for (final Map.Entry<String, Object> property : allPredicates.entrySet()) {
@@ -281,6 +301,24 @@ public class AnchorSelector {
         ));
       }
 
+      // List membership over a BY ITEM index: the value is one item key, so one seek of it finds the records that hold the item. The
+      // WHERE stays above the anchor and runs on each record the seek yields (issue #13115)
+      for (final Map.Entry<String, Object> membership : membershipPredicates.entrySet()) {
+        final String propertyName = membership.getKey();
+        final IndexStatistics indexStats = findByItemIndex(indexes, propertyName);
+        if (indexStats == null || !statisticsProvider.isByItemKeyExact(label, propertyName))
+          continue;
+
+        final Object value = membership.getValue();
+        final double selectivity = seekSelectivity(indexStats, 1, typeCount);
+        final long estimatedRows = resolvesOneRow(indexStats, 1) ? 1 : Math.max(1L, (long) (typeCount * selectivity));
+        // The index is named by its own first property ("aliases by item"), which is what the cost model finds it under
+        final double cost = costModel.estimateIndexSeekCost(label, indexStats.getPropertyNames().getFirst(), selectivity);
+
+        best = cheaper(best, new AnchorSelection(variable, node, true, indexStats, propertyName, value,
+            Collections.singletonList(value), cost, estimatedRows));
+      }
+
       for (final Map.Entry<String, List<RangePredicate>> rangeEntry : rangePredicates.entrySet())
         best = cheaper(best, tryRangeScan(node, label, typeCount, indexes, rangeEntry.getKey(), rangeEntry.getValue()));
 
@@ -327,6 +365,21 @@ public class AnchorSelector {
     );
   }
 
+  /** The lookup by id of {@code node}, or null when no conjunct of the WHERE clause pins it by id (issue #12134). */
+  private AnchorSelection evaluateIdSeek(final LogicalNode node, final LogicalPlan plan) {
+    if (plan.getWhereFilters() == null)
+      return null;
+    for (final WhereClause whereClause : plan.getWhereFilters()) {
+      final InListValues ids = IdSeekValues.find(whereClause.getConditionExpression(), node.getVariable());
+      if (ids != null) {
+        // A list parameter is costed as a handful of ids: still far below any seek of an index
+        final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+        return new AnchorSelection(node.getVariable(), node, ids, rows * CostModel.INDEX_LOOKUP_COST_PER_ROW, rows);
+      }
+    }
+    return null;
+  }
+
   /** Whether one seek finds one row at most: a unique index whose every key column is bound */
   private static boolean resolvesOneRow(final IndexStatistics index, final int keyValueCount) {
     return index.isUnique() && keyValueCount == index.getPropertyNames().size();
@@ -357,8 +410,10 @@ public class AnchorSelector {
    */
   private AnchorSelection tryRangeScan(final LogicalNode node, final String label, final long typeCount,
       final List<IndexStatistics> indexes, final String propertyName, final List<RangePredicate> predicates) {
-    // A hash index cannot be read in key order, so it never serves a range (issue #8835)
-    final IndexStatistics indexStats = findOrderedIndexForProperty(indexes, propertyName);
+    // A hash index cannot be read in key order, so it never serves a range (issue #8835). A range with no bound is
+    // n.p IS NOT NULL, which only an index holding exactly the records whose p is not null answers (issue #12285)
+    final IndexStatistics indexStats = predicates.isEmpty() ? findIsNotNullIndex(indexes, propertyName) :
+        findOrderedIndexForProperty(indexes, propertyName);
 
     // A case-insensitive index holds its keys case-folded, so no bound of the statement is a range of it: 'AZ' bumped
     // to 'A[' and folded is 'a[', which sorts below 'azb' (issue #8666), and c.s < 'a' is a range of the folded keys
@@ -575,10 +630,21 @@ public class AnchorSelector {
   /**
    * Returns true if an inline property value is something the seek operator can turn into a key without a row: a literal, a
    * parameter or a part of one ({@code $data.uuid}, issue #11480), see {@link RowIndependentValues#isParameterDerived}. An
-   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter.
+   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter, and so does a null: an
+   * equality with null is never true, no seek starts from it and the anchor selection cannot hold it (issue #14047).
    */
   private static boolean isStaticallySeekable(final Object value) {
-    return RowIndependentValues.isSeekable(value);
+    return !isNullLiteral(value) && RowIndependentValues.isSeekable(value);
+  }
+
+  /**
+   * Whether {@code value} is the null literal, held raw (an inline map entry) or as a {@link LiteralExpression} wrapping it. No seek
+   * starts from it: an equality with null is never true, null is a member of no list, and the anchor selection cannot hold it as a
+   * key (issue #14047). The one test every equality and membership seek value goes through, so the inline-map and the WHERE paths
+   * cannot disagree on it.
+   */
+  private static boolean isNullLiteral(final Object value) {
+    return value == null || value instanceof LiteralExpression literal && literal.getValue() == null;
   }
 
   /**
@@ -646,6 +712,15 @@ public class AnchorSelector {
   /** Same as {@link #findIndexForProperty(List, String, boolean)}, skipping the indexes that cannot be read in key order (a hash index). */
   private IndexStatistics findOrderedIndexForProperty(final List<IndexStatistics> indexes, final String propertyName) {
     return findIndexForProperty(indexes, propertyName, true);
+  }
+
+  /** The index whose whole iteration is {@code n.propertyName IS NOT NULL}, or null (issue #12285). */
+  private static IndexStatistics findIsNotNullIndex(final List<IndexStatistics> indexes, final String propertyName) {
+    if (indexes != null)
+      for (final IndexStatistics index : indexes)
+        if (index.answersIsNotNull() && index.getPropertyNames().size() == 1 && index.getPropertyNames().getFirst().equals(propertyName))
+          return index;
+    return null;
   }
 
   /**
@@ -798,6 +873,9 @@ public class AnchorSelector {
    * a value only a row can give, a computed one - is left to the Filter, see {@link RowIndependentValues#isParameterDerived}.
    */
   private static void putSeekValue(final Map<String, Object> predicates, final String property, final Expression value) {
+    // an equality with a literal null is never true, so no seek starts from it: the WHERE above the anchor still decides every row
+    if (isNullLiteral(value))
+      return;
     if (value instanceof LiteralExpression literal)
       predicates.putIfAbsent(property, literal.getValue());
     else if (RowIndependentValues.isParameterDerived(value))
@@ -863,6 +941,73 @@ public class AnchorSelector {
 
       predicates.putIfAbsent(propAccess.getPropertyName(), operand);
     }
+  }
+
+  /** The single-property index over {@code propertyName} keyed by item, or null: its key is one item of the list, not the list. */
+  private static IndexStatistics findByItemIndex(final List<IndexStatistics> indexes, final String propertyName) {
+    if (indexes == null)
+      return null;
+    final String byItem = propertyName + ColumnarIndex.BY_ITEM_SUFFIX;
+    for (final IndexStatistics index : indexes)
+      if (index.getPropertyNames().size() == 1 && index.getPropertyNames().getFirst().equals(byItem))
+        return index;
+    return null;
+  }
+
+  /**
+   * The list properties of {@code variable} a WHERE conjunct tests for one constant item, by property (issue #13115): a literal or a
+   * parameter {@code IN variable.property}, and {@code ANY(x IN variable.property WHERE x = <constant>)}, the same test written as a
+   * list predicate. Only the top-level AND chain is read, so a predicate that is not always applied (under OR, XOR or NOT) is never
+   * taken for one. The value is kept as {@link #putSeekValue} keeps it, and a null literal is left out: null is a member of no
+   * list, and the scan says so.
+   */
+  private Map<String, Object> extractListMembershipPredicates(final String variable, final LogicalPlan plan) {
+    final Map<String, Object> predicates = new LinkedHashMap<>();
+    if (plan.getWhereFilters() != null)
+      for (final WhereClause whereClause : plan.getWhereFilters())
+        collectListMembership(variable, whereClause.getConditionExpression(), predicates);
+    return predicates;
+  }
+
+  private void collectListMembership(final String variable, final BooleanExpression expression, final Map<String, Object> predicates) {
+    if (expression instanceof BooleanWrapperExpression wrapper)
+      collectListMembership(variable, wrapper.getBooleanExpression(), predicates);
+    else if (expression instanceof LogicalExpression logical) {
+      if (logical.getOperator() == LogicalExpression.Operator.AND) {
+        collectListMembership(variable, logical.getLeft(), predicates);
+        collectListMembership(variable, logical.getRight(), predicates);
+      }
+    } else if (expression instanceof InExpression in) {
+      // x IN var.list: the right side is the property itself, one expression (a list literal or a parameter there is the IN-list seek)
+      if (in.getList() != null && in.getList().size() == 1 && in.getList().getFirst() instanceof PropertyAccessExpression list
+          && list.getVariableName().equals(variable))
+        putSeekValue(predicates, list.getPropertyName(), in.getExpression());
+    } else if (expression instanceof BooleanCoercionExpression coercion
+        && coercion.getExpression() instanceof ListPredicateExpression any
+        && any.getPredicateType() == ListPredicateExpression.PredicateType.ANY
+        && any.getListExpression() instanceof PropertyAccessExpression list && list.getVariableName().equals(variable)) {
+      // ANY(x IN var.list WHERE x = <constant>), the constant on either side of the equality
+      final ComparisonExpression equality = equalityOf(any.getWhereExpression());
+      if (equality == null)
+        return;
+      if (isItemVariable(equality.getLeft(), any.getVariable()))
+        putSeekValue(predicates, list.getPropertyName(), equality.getRight());
+      else if (isItemVariable(equality.getRight(), any.getVariable()))
+        putSeekValue(predicates, list.getPropertyName(), equality.getLeft());
+    }
+  }
+
+  private static ComparisonExpression equalityOf(final Expression expression) {
+    final ComparisonExpression comparison = switch (expression) {
+      case ComparisonExpressionWrapper wrapper -> wrapper.getComparison();
+      case BooleanWrapperExpression wrapper when wrapper.getBooleanExpression() instanceof ComparisonExpression inner -> inner;
+      case null, default -> null;
+    };
+    return comparison != null && comparison.getOperator() == ComparisonExpression.Operator.EQUALS ? comparison : null;
+  }
+
+  private static boolean isItemVariable(final Expression expression, final String itemVariable) {
+    return expression instanceof VariableExpression variable && variable.getVariableName().equals(itemVariable);
   }
 
   /**
@@ -1284,6 +1429,13 @@ public class AnchorSelector {
         predicates.computeIfAbsent(propAccess.getPropertyName(), k -> new ArrayList<>())
             .addAll(RangePredicate.forPrefix(propAccess.getPropertyName(), parameter.getParameterName(), true));
     }
+
+    // n.p IS NOT NULL is the whole of an index that holds one entry for every record whose p is not null and none for the
+    // others: a range with no bound (issue #12285). tryRangeScan accepts it only on such an index; the condition stays in the
+    // WHERE above the anchor like every range predicate.
+    if (expression instanceof IsNullExpression isNull && isNull.isNot()
+        && isNull.getExpression() instanceof PropertyAccessExpression propAccess && propAccess.getVariableName().equals(variable))
+      predicates.computeIfAbsent(propAccess.getPropertyName(), k -> new ArrayList<>());
 
     // Handle AND expressions - both sides may contain range predicates
     if (expression instanceof LogicalExpression) {
