@@ -42,6 +42,7 @@ import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.IndexBuilder;
@@ -56,8 +57,10 @@ import com.arcadedb.utility.RWLockContext;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -103,6 +106,16 @@ public class HashIndex implements IndexInternal {
   // same kind of array for the same reason: HashIndexBucket has no collation concept of its own, so folding must
   // happen here, in convertKeys(), on both the write and the lookup side.
   private boolean[]                            caseInsensitiveKeys;
+  // Whether every entry is under the key LSMTreeIndexAbstract#convertKey gives (issue #14794): true for an index this build created
+  // or rebuilt, whose schema entry carries LSMTreeIndex#CANONICAL_KEYS; false for one a load finds without it, which an older build
+  // wrote and which may hold a floating point number or a list of a property whose values keep their own types under its Java text
+  // ("2.0"). Such an index keeps converting its keys as that build did, so that its writes and its lookups agree with what it holds,
+  // until a REBUILD INDEX writes every entry again (replaceBucket). Flipped under the write lock with the bucket, hence volatile
+  private volatile boolean                     canonicalKeys;
+  // A REBUILD INDEX made the keys canonical and the schema session that ships the marker has yet to run (takeCanonicalKeysChange)
+  private volatile boolean                     canonicalKeysChangePending;
+  // The warning that an index with legacy keys answers apart a number its canonical key would not was logged already
+  private volatile boolean                     legacyKeysWarned;
 
   // ─── FACTORY HANDLERS ────────────────────────────────────
 
@@ -168,6 +181,7 @@ public class HashIndex implements IndexInternal {
     try {
       this.name = name;
       this.metadata = new IndexMetadata(null, null, -1);
+      this.canonicalKeys = true;
       this.bucket = new HashIndexBucket(this, database, name, unique, filePath, mode, keyTypes, pageSize, nullStrategy,
           layoutVersion);
     } catch (final IOException e) {
@@ -524,7 +538,36 @@ public class HashIndex implements IndexInternal {
     if (collationsJSON != null)
       metadata.collations = collationsJSON.toListOfStrings();
 
+    // #14794: the entry an older build wrote has no marker, and its entries may still spell a key as that build did
+    canonicalKeys = indexJSON.getBoolean(LSMTreeIndex.CANONICAL_KEYS, false);
     updateCaseInsensitiveKeys();
+  }
+
+  /**
+   * Whether every entry of this index is under its canonical key (issue #14794): false for an index whose schema entry an older build
+   * wrote, until a {@code REBUILD INDEX}.
+   */
+  public boolean hasCanonicalKeys() {
+    return canonicalKeys;
+  }
+
+  /**
+   * Records that every entry of this index is under its canonical key: the next schema save persists it
+   * ({@link LSMTreeIndex#CANONICAL_KEYS}).
+   */
+  public void markKeysCanonical() {
+    canonicalKeys = true;
+  }
+
+  /**
+   * Whether a rebuild in place made the keys of this index canonical since the last call, which clears it: the caller then ships the
+   * marker in a schema session (see {@code InPlaceRebuildStrategy.HashStrategy#afterBucketIndexRebuilt}).
+   */
+  public boolean takeCanonicalKeysChange() {
+    if (!canonicalKeysChangePending)
+      return false;
+    canonicalKeysChangePending = false;
+    return true;
   }
 
   /**
@@ -707,11 +750,12 @@ public class HashIndex implements IndexInternal {
   /**
    * Writes into {@code shadow}, in the caller's transaction, the entry a write of this index stores for {@code keys}, the indexed
    * values of the record {@code rid}: the same key conversion and null strategy, and a key another record of the shadow holds is
-   * refused on a UNIQUE index as a commit refuses it.
+   * refused on a UNIQUE index as a commit refuses it. Always under the canonical key, even for an index that still holds legacy keys
+   * (issue #14794): the shadow is the file it holds once {@link #replaceBucket} made its keys canonical.
    */
   public void putIntoShadow(final HashIndexBucket shadow, final Object[] keys, final RID rid) {
     checkForNulls(keys);
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertKeys(keys, true);
     final boolean nullKey = LSMTreeIndexAbstract.isKeyNull(convertedKeys);
     if (nullKey && bucket.nullStrategy == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP)
       return;
@@ -750,8 +794,12 @@ public class HashIndex implements IndexInternal {
       swapHook.accept(SwapPhase.BEFORE_SWAP);
 
     final HashIndexBucket previous = bucket;
+    final boolean previousCanonicalKeys = canonicalKeys;
+    // the new file holds every entry under its canonical key (putIntoShadow): the keys are converted so from now on, and the save that
+    // names the new file carries the marker (issue #14794)
     lock.executeInWriteLock(() -> {
       bucket = newBucket;
+      canonicalKeys = true;
       return null;
     });
     final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
@@ -763,12 +811,15 @@ public class HashIndex implements IndexInternal {
       // caller still holds the commit locks), so what a restart reopens is what the index holds. The caller drops the new file
       lock.executeInWriteLock(() -> {
         bucket = previous;
+        canonicalKeys = previousCanonicalKeys;
         return null;
       });
       schema.removeMigratedFileId(previous.getFileId(), newBucket.getFileId());
       throw new IndexException("Cannot rebuild hash index '" + name + "' in place: the schema naming its new file could not be saved",
           e);
     }
+    if (!previousCanonicalKeys)
+      canonicalKeysChangePending = true;
 
     if (swapHook != null)
       swapHook.accept(SwapPhase.AFTER_SWAP);
@@ -828,6 +879,8 @@ public class HashIndex implements IndexInternal {
     json.put("unique", isUnique());
     if (metadata.hasAnyCaseInsensitive())
       json.put("collations", metadata.collations);
+    if (canonicalKeys)
+      json.put(LSMTreeIndex.CANONICAL_KEYS, true);
     return json;
   }
 
@@ -908,10 +961,21 @@ public class HashIndex implements IndexInternal {
    * Applied to the STORED key and not only to the hash, unlike the LSM index: here the bytes on the page ARE the
    * equality test. An index created before this was applied therefore has to be rebuilt to answer for both
    * spellings - and the rebuild surfaces whatever duplicates the constraint had been letting through.
+   * <p>
+   * A floating point number or a list on a STRING key of a property whose values keep their own types is converted to the canonical
+   * key the LSM_TREE index gives it ({@link LSMTreeIndexAbstract#convertKey}): 2.0 is stored under "2" (issue #14794). Unlike the rule
+   * above, this one is not applied to an index a build before #14794 wrote, which stored such a key under its Java text ("2.0"): while
+   * {@link #canonicalKeys} is false the index keeps converting its keys as that build did ({@link #legacyConvertKey}), so its writes,
+   * lookups, removals and uniqueness check agree with what it holds, until a REBUILD INDEX writes every entry under its canonical key.
    */
   private Object[] convertKeys(final Object[] keys) {
+    return convertKeys(keys, canonicalKeys);
+  }
+
+  private Object[] convertKeys(final Object[] keys, final boolean canonical) {
     if (keys != null) {
       final byte[] keyTypes = bucket.declaredKeyTypes;
+      final IndexMetadata meta = metadata;
       final Object[] convertedKeys = new Object[keys.length];
       for (int i = 0; i < keys.length; ++i) {
         if (keys[i] == null)
@@ -922,8 +986,11 @@ public class HashIndex implements IndexInternal {
         // and the build carries on; refusing it would make one heterogeneous record fail CREATE INDEX outright -
         // and, since build() rethrows, would also fail an ordinary INSERT that used to index a null key and
         // continue (issue #8090, which made convert() itself strict). Every other mismatch still fails the build.
-        convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(
-            Type.convertIndexKeyOrNull(getDatabase(), keys[i], BinaryTypes.getClassFromType(keyTypes[i])));
+        // The same conversion as the LSM_TREE index: on a STRING key of a property whose values keep their own types, 2 and
+        // 2.0 are one key (issue #14794)
+        convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(canonical ?
+            LSMTreeIndexAbstract.convertKey(getDatabase(), keys[i], keyTypes[i], meta.typeName, meta.propertyNames, i) :
+            legacyConvertKey(keys[i], keyTypes[i], meta, i));
 
         // Fold CI-collated String components the same way LSMTreeIndexAbstract#convertKeysToDeclaredTypes does, so
         // writes and lookups agree on the same key: HashIndexBucket has no collation concept of its own (#7766).
@@ -939,6 +1006,30 @@ public class HashIndex implements IndexInternal {
   @Override
   public Object[] convertLookupKeys(final Object[] keys) {
     return convertKeys(keys);
+  }
+
+  /**
+   * One key converted as a build before #14794 did, for an index such a build wrote. The first time it differs from the canonical key, a
+   * warning says the index answers 2 and 2.0 apart until it is rebuilt; after that the check is not made again.
+   */
+  private Object legacyConvertKey(final Object key, final byte keyType, final IndexMetadata meta, final int keyIndex) {
+    final Object converted = Type.convertIndexKeyOrNull(getDatabase(), key, BinaryTypes.getClassFromType(keyType));
+    if (!legacyKeysWarned && keyType == BinaryTypes.TYPE_STRING && (key instanceof Double || key instanceof Float
+        || key instanceof BigDecimal || key instanceof Collection || key.getClass().isArray()) && !Objects.equals(converted,
+        LSMTreeIndexAbstract.convertKey(getDatabase(), key, keyType, meta.typeName, meta.propertyNames, keyIndex))) {
+      legacyKeysWarned = true;
+      // one warning for the type index, not one per bucket index: the siblings are told it was logged
+      final TypeIndex owner = typeIndex;
+      if (owner != null)
+        for (final IndexInternal sibling : owner.getIndexesOnBuckets())
+          if (sibling instanceof HashIndex hashSibling)
+            hashSibling.legacyKeysWarned = true;
+      LogManager.instance().log(this, Level.WARNING,
+          "Hash index '%s' was written by an older version, which keyed a floating point number or a list of a property whose values "
+              + "keep their own types apart from the same integer number (2.0 apart from 2): run REBUILD INDEX `%s` to key them as one",
+          name, owner != null ? owner.getName() : name);
+    }
+    return converted;
   }
 
   /**

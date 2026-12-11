@@ -87,7 +87,8 @@ public class SQLFunctionVectorDequantizeInt8 extends SQLFunctionVectorAbstract {
       final Object quantizedObj = params[0];
       if (quantizedObj == null)
         return null;
-      if (!(quantizedObj instanceof QuantizationResult qr))
+      final QuantizationResult qr = QuantizationResult.of(quantizedObj);
+      if (qr == null)
         throw new CommandSQLParsingException(
             "Single-argument form expects the result of vector.quantizeInt8(), found: " + quantizedObj.getClass()
                 .getSimpleName() + ". Otherwise call vector.dequantizeInt8(<bytes>, <min>, <max>).");
@@ -108,7 +109,8 @@ public class SQLFunctionVectorDequantizeInt8 extends SQLFunctionVectorAbstract {
     // Scalars that conflict with the embedded values would dequantize to a wrong scale and are almost
     // certainly a caller mistake, so they are rejected loudly rather than silently ignored. This runs before
     // the scalar null-guard below, otherwise (result, null, null) would wrongly short-circuit to null.
-    if (quantizedObj instanceof QuantizationResult qr) {
+    final QuantizationResult qr = QuantizationResult.of(quantizedObj);
+    if (qr != null) {
       if (conflictsWithEmbedded(minObj, qr.min()))
         throw new CommandSQLParsingException("Explicit min (" + minObj + ") conflicts with the result's embedded min ("
             + qr.min() + "); omit min/max when passing a vector.quantizeInt8() result.");

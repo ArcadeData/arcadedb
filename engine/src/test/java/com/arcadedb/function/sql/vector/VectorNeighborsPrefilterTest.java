@@ -49,6 +49,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -1395,6 +1396,162 @@ class VectorNeighborsPrefilterTest {
       assertThat(first.get("pid")).isInstanceOf(Integer.class);
     }
 
+    /**
+     * Issue #14881: a commit deleted a ranked record after the search made its row, and an insert took its RID before the row was read.
+     * The read loaded the inserted record, and the row answered its properties next to the distance of the record ranked. It answers no
+     * property now, as for a delete, and the {@code record} key does not hand the other record on.
+     */
+    @Test
+    void aRecordThatTookTheRidOfARankedOneIsNotAnsweredForIt() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      // the vector of the record created last, so the nearest row is of the last slot of the page, the one the next insert takes
+      final List<Result> rows = rows("SELECT expand(vectorNeighbors('Doc[vector]', ?, 10))", vectorOfPid(29));
+      assertThat(rows).hasSize(10);
+      final Result replacedRow = rows.getFirst();
+      final RID ranked = replacedRow.getProperty("@rid");
+      assertThat(replacedRow.<Float>getProperty("distance")).isEqualTo(0.0f);
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      // self-check: the insert took the RID of the record the search ranked
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      assertThat(replacedRow.<Object>getProperty("pid")).isNull();
+      assertThat(replacedRow.<Object>getProperty("vector")).isNull();
+      assertThat(replacedRow.<Object>getProperty(ScoredRecordRow.RECORD)).isNull();
+      assertThat(replacedRow.<RID>getProperty("@rid")).isEqualTo(ranked);
+      // the other rows read their own records
+      assertThat(rows.subList(1, 10)).allSatisfy(r -> assertThat(r.<Integer>getProperty("pid")).isNotNull().isNotEqualTo(1_000));
+    }
+
+    /** Issue #14881: the same, read through the eager copy that {@code SELECT *} and the JSON of a row take. */
+    @Test
+    void aRecordThatTookTheRidOfARankedOneIsNotCopiedIntoTheRow() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      // the record key is an entry of the copy for a replaced record, so a copy of the row keeps answering null for it
+      assertThat(first.keySet()).containsExactlyInAnyOrder("@rid", "@type", "distance", ScoredRecordRow.RECORD);
+      assertThat(first.get("pid")).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+      assertThat(new LinkedHashMap<>(first)).containsEntry(ScoredRecordRow.RECORD, null);
+    }
+
+    /**
+     * Issue #14881: a row whose eager copy was built once the replacement was found (here by {@code size()}) answered the record key
+     * with the record that took the RID, and handed it on again through {@code remove}.
+     */
+    @Test
+    void theRecordKeyOfAReplacedRowAnswersNullOnceTheRowIsCopied() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      // the first read is the eager copy
+      assertThat(first.size()).isEqualTo(4);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+      assertThat(first.containsKey(ScoredRecordRow.RECORD)).isTrue();
+      assertThat(first.remove(ScoredRecordRow.RECORD)).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+    }
+
+    /**
+     * Issue #14881: an update that gave the ranked record another vector since the search makes the distance of the row that of no
+     * vector the record has: the row answers no property, as for a record that took the RID.
+     */
+    @Test
+    void aRowWhoseRecordAnUpdateGaveAnotherVectorAnswersNoProperty() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+      final int[] idsBefore = indexOf().liveVectorIdsOf(ranked);
+
+      database.transaction(() -> ranked.asDocument().modify().set("vector", vectorOfPid(0)).save());
+      // self-check: the update gave the record a vector of another id
+      assertThat(indexOf().liveVectorIdsOf(ranked)).isNotEmpty().isNotEqualTo(idsBefore);
+
+      assertThat(first.get("pid")).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+    }
+
+    /**
+     * The check of issue #14881 compares ids of one numbering only: a rebuild that published the locations anew between the row and
+     * its read leaves the row answering its record.
+     */
+    @Test
+    void aRowReadsItsRecordAfterARebuildPublishedTheLocationsAnew() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      assertThat(isUnread(first)).isTrue();
+      final Object numbering = indexOf().vectorIdNumbering();
+
+      indexOf().buildVectorGraphNow();
+      // self-check: the rebuild published a new location index
+      assertThat(indexOf().vectorIdNumbering()).isNotSameAs(numbering);
+
+      assertThat(first.get("pid")).isEqualTo(29);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNotNull();
+    }
+
+    /**
+     * The check of issue #14881 does not mistake a compaction for a replacement: it renumbers every vector id (issue #5870), so the ids
+     * the row was made with are not the ones its record has afterwards.
+     */
+    @Test
+    void aRowReadsItsRecordAfterACompactionRenumberedTheIds() throws Exception {
+      createDocs(30, "", 0);
+      // the records holding the lowest ids go, so the compaction gives every other record a lower one
+      database.transaction(() -> database.command("sql", "DELETE FROM Doc WHERE pid < 5"));
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+      final int[] idsBefore = indexOf().liveVectorIdsOf(ranked);
+
+      indexOf().scheduleCompaction();
+      assertThat(indexOf().compact()).isTrue();
+      // self-check: the compaction renumbered the record's vector
+      assertThat(indexOf().liveVectorIdsOf(ranked)).isNotEqualTo(idsBefore);
+
+      assertThat(first.get("pid")).isEqualTo(29);
+    }
+
+    /** The check of issue #14881 does not mistake an update of the record that kept its vector for a replacement. */
+    @Test
+    void aRowReadsAnUpdateOfItsRecordThatKeptTheVector() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().modify().set("payload", "updated").save());
+
+      assertThat(first.get("payload")).isEqualTo("updated");
+      assertThat(first.get("pid")).isEqualTo(29);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNotNull();
+    }
+
     /** A delete through the API takes the vector out of the index in its own commit: the deferred row never sees it. */
     @Test
     void aCommittedDeleteCostsNoAnswerRow() {
@@ -1483,6 +1640,15 @@ class VectorNeighborsPrefilterTest {
       final float[] v = new float[DIMENSIONS];
       for (int i = 0; i < DIMENSIONS; i++)
         v[i] = random.nextFloat();
+      return v;
+    }
+
+    /** The vector {@link #createDocs} gives the record of {@code pid}. */
+    private static float[] vectorOfPid(final int pid) {
+      final Random random = new Random(42);
+      float[] v = null;
+      for (int i = 0; i <= pid; i++)
+        v = query(random);
       return v;
     }
   }

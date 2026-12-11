@@ -34,6 +34,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.IndexMetadata;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeHierarchy;
@@ -478,7 +479,8 @@ public class TruncateTypeStatement extends DDLStatement {
    */
   private void truncateInOwnTransaction(final Database db, final Schema schema, final DocumentType typez) {
     // Capture index definitions BEFORE truncating records: the drop below is a committed schema change and the
-    // definitions are all that is left to rebuild from.
+    // definitions are all that is left to rebuild from. An index a super type covers is not among them (see
+    // collectIndexDefinitions): it stays where it is, and is maintained by the deletes.
     final List<IndexDefinition> indexDefs = collectIndexDefinitions(typez, polymorphic);
 
     // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
@@ -574,6 +576,9 @@ public class TruncateTypeStatement extends DDLStatement {
    * its records, re-introducing the #4352 tombstone hazard for exactly the type this method exists to protect.
    * This gap predates {@link #collectTruncationScope}, but that method's own full-depth walk is what first
    * makes a deep, lightweight-mixed hierarchy reach this code path at all, so it is fixed alongside it here.
+   * <p>
+   * An index that a super type covers (see {@link #isCoveredBySuperType}) is NOT collected: it is neither dropped nor rebuilt, and the
+   * deletes maintain it, as they do the indexes a type inherits and as a truncate inside a transaction of the caller does (issue #14324).
    */
   private static List<IndexDefinition> collectIndexDefinitions(final DocumentType typez, final boolean polymorphic) {
     final List<IndexDefinition> defs = new ArrayList<>();
@@ -587,8 +592,29 @@ public class TruncateTypeStatement extends DDLStatement {
 
   private static void collectIndexDefinitions(final DocumentType type, final Set<String> seen, final List<IndexDefinition> defs) {
     for (final TypeIndex index : type.getAllIndexes(false))
-      if (seen.add(index.getName()))
+      if (seen.add(index.getName()) && !isCoveredBySuperType(type, index))
         defs.add(IndexDefinition.from(index));
+  }
+
+  /**
+   * Whether the create path would refuse to build {@code index}, an index {@code type} declares, again once it is dropped: a super type
+   * of {@code type} holds an index of the same family on the same properties. The index is then there because it was created before
+   * {@code type} was linked to the super type (creating it afterwards is refused, and linking does not remove it), and the rebuild of
+   * the truncate fails with {@code EquivalentIndexException}, or with "Drop it first if the definition has to change" when the two
+   * definitions differ, after every record was deleted: the index, and the UNIQUE constraint it may carry, is gone for good.
+   * <p>
+   * This is the very lookup the create path makes ({@code TypeIndexBuilder.findIndexOnProperties}, which asks the type and then each
+   * type above it for the index of the family), so the answer cannot drift from the refusal. The FAMILY decides, not the kind and not
+   * the uniqueness: every key index (LSM_TREE, HASH, ...) is one family, as the create path keeps one key index per property set,
+   * whereas FULL_TEXT and COLUMNAR are told apart, and an index of another family coexists with the inherited one and is rebuilt as
+   * before. It does not matter whether the covering index belongs to the scope of a POLYMORPHIC truncate and is dropped and rebuilt
+   * itself: the index of the sub type stays either way, and the rebuilt one finds it already there as it did before the truncate.
+   */
+  private static boolean isCoveredBySuperType(final DocumentType type, final TypeIndex index) {
+    final List<String> properties = index.getPropertyNames();
+    final Schema.INDEX_TYPE family = index.getType();
+    return TypeHierarchy.anySuperType(type,
+        superType -> superType instanceof LocalDocumentType local && local.getIndexByProperties(properties, family) != null);
   }
 
   private static final class IndexDefinition {
