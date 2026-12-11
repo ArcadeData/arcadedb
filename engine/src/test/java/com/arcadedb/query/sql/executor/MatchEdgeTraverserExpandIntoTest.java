@@ -55,8 +55,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MatchEdgeTraverserExpandIntoTest extends TestHelper {
 
   /**
-   * Records the direction/edge types of the last {@link #isConnectedTo} call and answers a fixed "connected"
-   * verdict, so a test can assert both what the traverser asked and what it did with the answer.
+   * Records the direction/edge types of the last {@link #countEdgesBetween} call and answers a fixed "connected"
+   * verdict (one edge, or none), so a test can assert both what the traverser asked and what it did with the answer.
    */
   private static final class RecordingProvider implements GraphTraversalProvider {
     private final Map<RID, Integer> ridToId = new HashMap<>();
@@ -66,7 +66,7 @@ class MatchEdgeTraverserExpandIntoTest extends TestHelper {
 
     Vertex.DIRECTION lastDirection;
     String[]         lastEdgeTypes;
-    int              isConnectedToCalls;
+    int              countEdgesBetweenCalls;
 
     private int idFor(final RID rid) {
       return ridToId.computeIfAbsent(rid, r -> {
@@ -123,10 +123,15 @@ class MatchEdgeTraverserExpandIntoTest extends TestHelper {
 
     @Override
     public boolean isConnectedTo(final int nodeA, final int nodeB, final Vertex.DIRECTION direction, final String... edgeTypes) {
-      isConnectedToCalls++;
+      return countEdgesBetween(nodeA, nodeB, direction, edgeTypes) > 0;
+    }
+
+    @Override
+    public long countEdgesBetween(final int nodeA, final int nodeB, final Vertex.DIRECTION direction, final String... edgeTypes) {
+      countEdgesBetweenCalls++;
       lastDirection = direction;
       lastEdgeTypes = edgeTypes;
-      return connected;
+      return connected ? 1 : 0;
     }
 
     @Override
@@ -292,7 +297,7 @@ class MatchEdgeTraverserExpandIntoTest extends TestHelper {
     context.setDatabase(database);
 
     traverser.hasNext(context);
-    assertThat(provider.isConnectedToCalls).isZero();
+    assertThat(provider.countEdgesBetweenCalls).isZero();
   }
 
   @Test
@@ -367,7 +372,7 @@ class MatchEdgeTraverserExpandIntoTest extends TestHelper {
     context.setDatabase(database);
 
     traverser.hasNext(context);
-    assertThat(provider.isConnectedToCalls).isZero();
+    assertThat(provider.countEdgesBetweenCalls).isZero();
   }
 
   @Test
@@ -391,6 +396,6 @@ class MatchEdgeTraverserExpandIntoTest extends TestHelper {
     context.setDatabase(database);
 
     traverser.hasNext(context);
-    assertThat(provider.isConnectedToCalls).isZero();
+    assertThat(provider.countEdgesBetweenCalls).isZero();
   }
 }

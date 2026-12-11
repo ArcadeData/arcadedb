@@ -20,7 +20,6 @@ package com.arcadedb.query.sql;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.OperationType;
@@ -66,11 +65,11 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
     final int rowCap = ResultRowCapScope.take();
     final List<Statement> statements = parseScript(query, database);
     for (final Statement statement : statements)
-      if (!statement.isIdempotent())
+      if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkParametersBound(statements, parameters);
 
-    final BasicCommandContext context = new BasicCommandContext();
+    final BasicCommandContext context = new BasicCommandContext().setReadOnly(true);
     context.setDatabase(database.getWrappedDatabaseInstance());
     context.setInputParameters(parameters);
     return executeInternal(statements, context, rowCap);
@@ -82,11 +81,11 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
     final int rowCap = ResultRowCapScope.take();
     final List<Statement> statements = parseScript(query, database);
     for (final Statement statement : statements)
-      if (!statement.isIdempotent())
+      if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkPositionalParameterCount(statements, parameters == null ? 0 : parameters.length);
 
-    final BasicCommandContext context = new BasicCommandContext();
+    final BasicCommandContext context = new BasicCommandContext().setReadOnly(true);
     context.setDatabase(database.getWrappedDatabaseInstance());
     context.setInputParameters(parameters);
     return executeInternal(statements, context, rowCap);
@@ -123,9 +122,15 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   @Override
   public AnalyzedQuery analyze(final String query) {
     final List<Statement> statements = parseScript(query, database);
+    // What the library functions called by the script do besides reading: their bodies are not in the statements
+    final EnumSet<OperationType> libraryWrites = EnumSet.noneOf(OperationType.class);
+    for (final Statement s : statements)
+      libraryWrites.addAll(libraryFunctionWrites(s));
     return new AnalyzedQuery() {
       @Override
       public boolean isIdempotent() {
+        if (!libraryWrites.isEmpty())
+          return false;
         for (Statement s : statements)
           if (!s.isIdempotent())
             return false;
@@ -134,6 +139,8 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
 
       @Override
       public boolean isDDL() {
+        if (libraryWrites.contains(OperationType.SCHEMA))
+          return true;
         for (Statement s : statements)
           if (s.isDDL())
             return true;
@@ -150,7 +157,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
        */
       @Override
       public Set<OperationType> getOperationTypes() {
-        final EnumSet<OperationType> all = EnumSet.noneOf(OperationType.class);
+        final EnumSet<OperationType> all = EnumSet.copyOf(libraryWrites);
         for (final Statement s : statements)
           all.addAll(s.getOperationTypes());
         // getOperationTypes() is documented to return a non-empty set. A script with zero statements is vacuously
@@ -228,6 +235,30 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   }
 
   /**
+   * BREAK leaves the innermost FOREACH or WHILE: one that is in none (at the top of the script, of an IF or of a COMMIT RETRY ... ELSE
+   * block outside any loop) is the script's mistake (issue #14409). Every statement that holds a body of statements is walked here.
+   */
+  private static void refuseBreakOutsideALoop(final List<Statement> statements, final boolean inLoop) {
+    if (statements == null)
+      return;
+
+    for (final Statement statement : statements) {
+      if (statement instanceof BreakStatement) {
+        if (!inLoop)
+          throw new CommandSQLParsingException("Found BREAK statement outside of a FOREACH or WHILE loop");
+      } else if (statement instanceof IfStatement ifStatement) {
+        refuseBreakOutsideALoop(ifStatement.statements, inLoop);
+        refuseBreakOutsideALoop(ifStatement.elseStatements, inLoop);
+      } else if (statement instanceof ForEachBlock forEach)
+        refuseBreakOutsideALoop(forEach.statements, true);
+      else if (statement instanceof WhileBlock whileBlock)
+        refuseBreakOutsideALoop(whileBlock.statements, true);
+      else if (statement instanceof CommitStatement commit)
+        refuseBreakOutsideALoop(commit.getElseStatements(), inLoop);
+    }
+  }
+
+  /**
    * Plans the statements of a closed {@code BEGIN ...} block one after the other and answers the empty list the next block collects
    * into. Issue #8633: the block is planned, so it must not be planned again by the next one.
    */
@@ -244,6 +275,8 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
    *               script and is not an answer to the caller
    */
   private ResultSet executeInternal(final List<Statement> statements, final CommandContext scriptContext, final int rowCap) {
+    refuseBreakOutsideALoop(statements, false);
+
     final ScriptExecutionPlan plan = new ScriptExecutionPlan(scriptContext);
 
     plan.setStatements(statements);
@@ -275,8 +308,9 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
 
             if (commitStatement.getRetry() != null) {
               int nRetries = commitStatement.getRetry().getValue().intValue();
+              // the script asks for a retry count no loop can run: refused as the statement mistake it is (issue #12809)
               if (nRetries <= 0)
-                throw new CommandExecutionException("Invalid retry number " + nRetries);
+                throw new CommandSQLParsingException("Invalid retry number " + nRetries);
 
               final RetryStep step = new RetryStep(lastRetryBlock, nRetries, commitStatement.getElseStatements(),
                   commitStatement.getElseFail(),
@@ -300,7 +334,10 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
       }
 
       if (stm instanceof LetStatement letStatement) {
-        scriptContext.declareScriptVariable(letStatement.getVariableName().getStringValue());
+        // every variable a LET assigns is declared, not only the first one: `LET $a = 1, $b = 2` declares both
+        // (issue #14045)
+        for (final String varName : letStatement.getVariableNames())
+          scriptContext.declareScriptVariable(varName);
       }
     }
 

@@ -37,6 +37,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.NumberUtils;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -171,6 +172,38 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
     if (value < Byte.MIN_VALUE || value > Byte.MAX_VALUE)
       throw new CommandSQLParsingException("Quantized elements must be integers in [-128, 127], found: " + element);
     return (byte) value;
+  }
+
+  /**
+   * The bytes of a quantization result map, as a stored record reads them back ({@code byte[]}) or as a client sends them (a
+   * list or an array of numbers, each checked by {@link #toInt8Code(Object)}).
+   */
+  protected static byte[] resultBytes(final Map<?, ?> result, final String key, final String functionName) {
+    final Object value = result.get(key);
+    if (value instanceof byte[] bytes)
+      return bytes;
+    if (value instanceof List<?> list) {
+      final byte[] bytes = new byte[list.size()];
+      for (int i = 0; i < bytes.length; i++)
+        bytes[i] = toInt8Code(list.get(i));
+      return bytes;
+    }
+    if (value != null && value.getClass().isArray()) {
+      // Any other array, e.g. the long[] an HTTP parameter brings
+      final byte[] bytes = new byte[Array.getLength(value)];
+      for (int i = 0; i < bytes.length; i++)
+        bytes[i] = toInt8Code(Array.get(value, i));
+      return bytes;
+    }
+    throw new CommandSQLParsingException("A " + functionName + "() result needs an array of bytes under '" + key + "', found: " + value);
+  }
+
+  /** A finite number of a quantization result map, which a stored record or a client may hold as any numeric type. */
+  protected static float resultFloat(final Map<?, ?> result, final String key, final String functionName) {
+    if (result.get(key) instanceof Number number && Float.isFinite(number.floatValue()))
+      return number.floatValue();
+    throw new CommandSQLParsingException(
+        "A " + functionName + "() result needs a finite number under '" + key + "', found: " + result.get(key));
   }
 
   /**
