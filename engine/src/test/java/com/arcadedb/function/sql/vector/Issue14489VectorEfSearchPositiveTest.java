@@ -105,6 +105,17 @@ class Issue14489VectorEfSearchPositiveTest extends TestHelper {
         .hasStackTraceContaining("db.index.vector.queryRelationships() efSearch must be >= 1, got " + efSearch);
   }
 
+  @Test
+  void cypherQueryRelationshipsOptionErrorsNameTheProcedureCalled() {
+    // a value FunctionOptions refuses, and an option it does not know, both name queryRelationships, not queryNodes
+    assertThatThrownBy(() -> count("opencypher",
+        "CALL db.index.vector.queryRelationships('Rel[v]', 1, [1.0, 0.0], {efSearch: 1.5}) YIELD relationship RETURN relationship"))
+        .hasStackTraceContaining("'db.index.vector.queryRelationships'");
+    assertThatThrownBy(() -> count("opencypher",
+        "CALL db.index.vector.queryRelationships('Rel[v]', 1, [1.0, 0.0], {efSerach: 16}) YIELD relationship RETURN relationship"))
+        .hasStackTraceContaining("'db.index.vector.queryRelationships'");
+  }
+
   /**
    * A k of 0 answers no rows without searching, but an invalid {@code efSearch} given with it is still a caller mistake: the
    * options are checked before the zero answer.

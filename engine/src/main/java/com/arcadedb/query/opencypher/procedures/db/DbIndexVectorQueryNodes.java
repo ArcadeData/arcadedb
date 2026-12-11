@@ -140,7 +140,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
     return search(args[0].toString(), args[1], args[2], args.length > 3 ? args[3] : null, null, context,
-        "db.index.vector.queryNodes()").stream();
+        DISPLAY_NAME + "()").stream();
   }
 
   /**
@@ -241,14 +241,16 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
     if (!(options instanceof Map<?, ?> map))
       throw new CommandSQLParsingException(
           caller + ": options must be a map such as {where: {tenant: $tenant}}, got " + options.getClass().getSimpleName());
-    final FunctionOptions opts = new FunctionOptions(DISPLAY_NAME, map, OPTIONS);
+    // the messages of FunctionOptions and of the pre-filter quote a bare function name: 'db.index.vector.queryRelationships'
+    final String procedure = caller.endsWith("()") ? caller.substring(0, caller.length() - 2) : caller;
+    final FunctionOptions opts = new FunctionOptions(procedure, map, OPTIONS);
     // -1 is the internal "unset" sentinel, so an explicit value below 1 is refused rather than read as the default (#14489)
     final int efSearch = SQLFunctionVectorAbstract.readEfSearch(opts, caller);
     // 0 is meaningful (the quantized scores alone), so only a negative value given explicitly is refused, as vector.neighbors does
     final int rerank = opts.getInt("rerank", -1);
     if (opts.get("rerank") != null && rerank < 0)
       throw new CommandSQLParsingException(caller + " rerank must be >= 0, got " + rerank);
-    final Set<RID> allowedRIDs = SQLFunctionVectorAbstract.parsePreFilter(opts.getList("filter"), opts.get("where"), DISPLAY_NAME,
+    final Set<RID> allowedRIDs = SQLFunctionVectorAbstract.parsePreFilter(opts.getList("filter"), opts.get("where"), procedure,
         context);
     return new SearchOptions(allowedRIDs, efSearch, rerank);
   }
