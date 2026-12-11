@@ -108,6 +108,18 @@ public class SubqueryExpression extends BaseExpression {
     return statement.refersToParent() || super.refersToParent();
   }
 
+  /**
+   * Once lifted, the operand is the LET variable it reads plus its modifier, so it is as early calculated as they are. The
+   * alias of a global LET is (one value per execution), the alias of a per-record LET is not ({@code $parent}, or a variable of
+   * the statement's per-record LET, see {@code SubQueryCollector}). The inherited answer looked only at fields this node leaves
+   * null, so {@code sum(id) * (SELECT max(id) AS m FROM U)[0].m} was refused as a mix of an aggregate and a per-record value
+   * (issue #13378). Not lifted, the statement runs where it is read, which is never early.
+   */
+  @Override
+  public boolean isEarlyCalculated(final CommandContext context) {
+    return liftedValue != null && liftedValue.isEarlyCalculated(context) && (modifier == null || modifier.isEarlyCalculated(context));
+  }
+
   private Object executeSubquery(final CommandContext context) {
     final ResultSet rs = statement.execute(context.getDatabase(), context.getInputParameters(), context);
 

@@ -25,7 +25,6 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
-import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -34,20 +33,15 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
-import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
-import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LoadCSVClause;
-import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
-import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
-import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
@@ -59,6 +53,7 @@ import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
+import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
@@ -87,8 +82,10 @@ import com.arcadedb.query.opencypher.executor.steps.ProductCountStep;
 import com.arcadedb.query.opencypher.executor.steps.ProjectReturnStep;
 import com.arcadedb.query.opencypher.executor.steps.PropagateChainOp;
 import com.arcadedb.query.opencypher.executor.steps.RemoveStep;
+import com.arcadedb.query.opencypher.executor.steps.SeededBindingsStep;
 import com.arcadedb.query.opencypher.executor.steps.SetStep;
 import com.arcadedb.query.opencypher.executor.steps.SkipStep;
+import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.executor.steps.UnionStep;
 import com.arcadedb.query.opencypher.executor.steps.UnwindStep;
 import com.arcadedb.query.opencypher.executor.steps.VariableProjectionStep;
@@ -103,6 +100,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.IndexSelectionRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
@@ -169,7 +167,7 @@ public class CypherExecutionPlan {
       MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class,
       OptionalMatchStep.class, FilterPropertiesStep.class, UnwindStep.class, WithStep.class, ProjectReturnStep.class,
       VariableProjectionStep.class, AggregationStep.class, GroupByAggregationStep.class, OrderByStep.class, SkipStep.class,
-      LimitStep.class, FinalProjectionStep.class);
+      LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class);
 
   /**
    * How much smaller than its label an index seek's estimated rows must be for a count to be left to the ordinary plan rather than
@@ -210,6 +208,24 @@ public class CypherExecutionPlan {
    * (issue #11680). Set before the folded plan is published.
    */
   private CypherExecutionPlan pipelinePlan = this;
+  /**
+   * Whether the names of the seed row are global to this body, as the variables a {@code CALL (x) { }} scope clause imports and the
+   * outer variables of an {@code EXISTS { }}, {@code COUNT { }} or {@code COLLECT { }} body are: a {@code WITH} of the body that
+   * does not list them leaves them readable (issue #14315). An old-style importing {@code WITH} is a projection of its own and is
+   * not global.
+   */
+  private boolean seedGlobalToBody;
+
+  /**
+   * Marks the plan of a body whose seed names are global to it (see {@link #seedGlobalToBody}), before it is run. The plan of a
+   * {@code CALL (x) { }} body and of an {@code EXISTS { }}, {@code COUNT { }} or {@code COLLECT { }} body is.
+   *
+   * @return this plan
+   */
+  public CypherExecutionPlan withSeedGlobalToBody(final boolean global) {
+    this.seedGlobalToBody = global;
+    return this;
+  }
 
   /**
    * The step chain the last seeded run of this body built, kept to run the next outer row of the same statement execution on
@@ -229,6 +245,16 @@ public class CypherExecutionPlan {
    * the records a write of the body targets (issue #12593). Null for a statement of its own.
    */
   private SelectionPredicates enclosingSelection;
+  /**
+   * For a UNION body whose branches import different outer variables: the enclosing predicates branch {@code i} sees, in place of
+   * {@link #enclosingSelection} (issue #14991). Null otherwise.
+   */
+  private SelectionPredicates[] branchEnclosingSelections;
+
+  /** Marks {@link #declaredColumns} as read and found unknown before the run. */
+  private static final Object NO_DECLARED_COLUMNS = new Object();
+  /** The columns the statement declares, read once (see {@link #declaredColumns()}): null until then. */
+  private volatile Object declaredColumns;
 
   // UNION support
   private final List<CypherExecutionPlan> unionSubqueryPlans;
@@ -392,6 +418,25 @@ public class CypherExecutionPlan {
   }
 
   /**
+   * The columns this statement declares, in order, by the rule Bolt and HTTP announce them with ({@link ReturnScope#declaredColumns}):
+   * its RETURN items, or the fields a standalone CALL yields. {@code null} when they are not known before it runs (a write with no
+   * RETURN, a {@code RETURN *} over a scope only the run knows, a CALL of a procedure not known without an explicit YIELD) and for a
+   * {@code UNION}, whose branches answer for themselves. Read from the statement once, on the first call: a plan a cache keeps
+   * and runs again does not walk the statement on every run.
+   */
+  @SuppressWarnings("unchecked")
+  public List<String> declaredColumns() {
+    Object columns = declaredColumns;
+    if (columns == null) {
+      final List<String> declared =
+          statement == null || statement instanceof UnionStatement ? null : ReturnScope.declaredColumns(statement);
+      columns = declared != null ? List.copyOf(declared) : NO_DECLARED_COLUMNS;
+      declaredColumns = columns;
+    }
+    return columns == NO_DECLARED_COLUMNS ? null : (List<String>) columns;
+  }
+
+  /**
    * The LIMIT this statement declares on the rows it answers, evaluated against its parameters, or 0 when it declares none
    * or it cannot be evaluated here (the execution reports that error itself). A {@code UNION} answers at most the sum of the
    * LIMITs of its branches, and is unbounded when one branch is.
@@ -504,6 +549,7 @@ public class CypherExecutionPlan {
     // transaction's copies of the records they hold (issue #12565)
     context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
     installCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
@@ -579,6 +625,9 @@ public class CypherExecutionPlan {
           if (answer != null)
             answer.keep(row);
         }
+        // A DELETE that deletes its nodes once its input is used up applies the deletes of the rows a LIMIT left unread. On the
+        // success path only: a failed statement is not read again for deletes its rollback discards (issue #13673)
+        DeleteStep.completeDelayedDeletes(context);
         // A row produced before a later row's label write still holds what that write deleted: answered with the live
         // records instead (issue #10614)
         if (answer != null)
@@ -736,6 +785,14 @@ public class CypherExecutionPlan {
     this.enclosingSelection = enclosing;
   }
 
+  /**
+   * {@link #setEnclosingSelection}, for a UNION body whose branches see different outer variables: branch {@code i} checks its
+   * writes against {@code perBranch[i]}, the enclosing predicates on the variables that branch imports (issue #14991).
+   */
+  public void setBranchEnclosingSelections(final SelectionPredicates[] perBranch) {
+    this.branchEnclosingSelections = perBranch;
+  }
+
   SelectionPredicates getEnclosingSelection() {
     return enclosingSelection;
   }
@@ -746,19 +803,34 @@ public class CypherExecutionPlan {
    * and not a batch of a hundred (issue #11082).
    */
   public ResultSet executeWithSeedRow(final Result seedRow, final CommandContext outerContext, final int batchSize) {
+    return executeWithSeedRows(seedRow, null, outerContext, batchSize);
+  }
+
+  /**
+   * {@link #executeWithSeedRow(Result, CommandContext, int)} for a UNION body whose branches each see their own outer
+   * variables: branch {@code i} runs seeded with {@code branchSeedRows[i]}. A {@code CALL { }} with implicit scope imports
+   * into a branch only what that branch's own importing {@code WITH} names (issue #14991).
+   */
+  public ResultSet executeWithBranchSeedRows(final Result[] branchSeedRows, final CommandContext outerContext, final int batchSize) {
+    return executeWithSeedRows(branchSeedRows[0], branchSeedRows, outerContext, batchSize);
+  }
+
+  private ResultSet executeWithSeedRows(final Result seedRow, final Result[] branchSeedRows, final CommandContext outerContext,
+      final int batchSize) {
     // Handle UNION inside CALL subqueries: execute each branch with the seed row
     if (statement instanceof UnionStatement unionStmt) {
-      List<CypherExecutionPlan> branchPlans = seededBranchPlans;
-      if (branchPlans == null) {
-        branchPlans = new ArrayList<>();
-        for (final CypherStatement branch : unionStmt.getQueries()) {
-          final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branch, parameters, configuration, null,
-              expressionEvaluator);
-          branchPlan.setEnclosingSelection(enclosingSelection);
-          branchPlans.add(branchPlan);
+      if (seededBranchPlans == null) {
+        final List<CypherStatement> branches = unionStmt.getQueries();
+        final List<CypherExecutionPlan> plans = new ArrayList<>(branches.size());
+        for (int i = 0; i < branches.size(); i++) {
+          final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
+              expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody);
+          branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
+          plans.add(branchPlan);
         }
-        seededBranchPlans = branchPlans;
+        seededBranchPlans = plans;
       }
+      final List<CypherExecutionPlan> branchPlans = seededBranchPlans;
 
       final boolean removeDuplicates = !unionStmt.isAllUnionAll();
       final BasicCommandContext ctx = new BasicCommandContext();
@@ -780,9 +852,11 @@ public class CypherExecutionPlan {
         LabelReplacements.inherit(ctx, outerContext);
         // A write in the body of a CALL reaches the copies of lists and maps the outer clauses indexed (issue #11754)
         HeldCollectionRefresher.inherit(ctx, outerContext);
+        // ...and the nodes and relationships the statement created, which its outer clauses may still write (issue #14551)
+        CreatedReadonlyRecords.inherit(ctx, outerContext);
       }
       final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates,
-          branchPlan -> branchPlan.executeWithSeedRow(seedRow, outerContext, batchSize), ctx);
+          i -> branchPlans.get(i).executeWithSeedRow(branchSeedRows == null ? seedRow : branchSeedRows[i], outerContext, batchSize), ctx);
       return unionStep.syncPull(ctx, batchSize);
     }
 
@@ -802,6 +876,7 @@ public class CypherExecutionPlan {
     // The seed row comes from the enclosing statement: it holds only current records when that statement does (issue #12565)
     context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
     // Only share the outer statistics accumulator for a write CALL body: getStatistics() lazily
     // allocates, so sharing it unconditionally would allocate a QueryStatistics even for a
     // fully read-only CALL, violating the "read queries allocate nothing" constraint.
@@ -815,12 +890,16 @@ public class CypherExecutionPlan {
       // ...and so does the refresher of the lists and maps the statement holds: a write in the body has to reach the copies
       // the outer clauses indexed (issue #11754)
       HeldCollectionRefresher.inherit(context, outerContext);
+      // ...and the record of what the statement created, which the body and the outer clauses write alike (issue #14551)
+      CreatedReadonlyRecords.inherit(context, outerContext);
     }
     inheritCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
     inheritGraphViewPins(context, outerContext);
     SubqueryPlans.install(context, outerContext, statement);
+    // A CALL { ... } IN TRANSACTIONS in a body that a batch runs is not the statement's outermost one (issue #13872)
+    SubqueryStep.inheritInsideBatch(context, outerContext);
 
     final SeedRowStep seedStep = new SeedRowStep(context);
     seedStep.seed(seedRow);
@@ -830,7 +909,8 @@ public class CypherExecutionPlan {
     final SeedCorrelation correlation = seedCorrelationOf(seedRow);
     final AbstractExecutionStep rootStep;
     if (clausesInOrder != null && !clausesInOrder.isEmpty())
-      rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames);
+      rootStep = stepBuilder.buildExecutionStepsWithOrder(context, clausesInOrder, seedStep, correlation, seedNames,
+          seedGlobalToBody ? seedStep::currentSeed : null);
     else
       rootStep = seedStep; // Fallback: just return the seed
 
@@ -893,6 +973,11 @@ public class CypherExecutionPlan {
     void seed(final Result row) {
       this.seedRow = row;
       this.consumed = false;
+    }
+
+    /** The outer row this run of the chain is for. */
+    Result currentSeed() {
+      return seedRow;
     }
 
     @Override
@@ -1188,6 +1273,17 @@ public class CypherExecutionPlan {
   }
 
   /**
+   * Hands the context the configuration the command was given, which for a command a server runs is the server's own: a database
+   * the server opens inherits none of it, so a step that reads a server setting (LOAD CSV, the directories local files may be
+   * read from) finds it nowhere else. A command given none leaves the context with the defaults, which read the process-wide
+   * values.
+   */
+  private void bindConfiguration(final BasicCommandContext context) {
+    if (configuration != null)
+      context.setConfiguration(configuration);
+  }
+
+  /**
    * Makes the functions of {@code factory} resolvable by a {@link FunctionCallExpression} evaluated against {@code context}.
    * Every context an expression is evaluated against needs it, not only an execution plan's: a logical expression calls
    * {@link FunctionCallExpression#evaluate} directly (issue #9940, the condition of a conditional query).
@@ -1471,6 +1567,7 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     setupFunctionResolver(context);
+    bindConfiguration(context);
     installCommandDeadline(context, null);
     context.setProfiling(true);
     context.openGraphViewPins();
@@ -1524,6 +1621,8 @@ public class CypherExecutionPlan {
               if (keepRows)
                 results.keep(row);
             }
+            // as execute() does: the deletes a LIMIT left to a delayed DELETE, on the success path only (issue #13673)
+            DeleteStep.completeDelayedDeletes(context);
             redirectHeldRows(context, results);
           } finally {
             // The run is drained: no binding of a record a label write replaced is left to resolve (issue #12336)
@@ -1835,7 +1934,10 @@ public class CypherExecutionPlan {
       final PhysicalOperator root = physicalPlan.getRootOperator();
       if (root instanceof NodeByLabelScan scan)
         return scan.planParallelRows(ctx, filters);
-      return root instanceof NodeIndexRangeScan rangeScan ? rangeScan.planParallelRows(ctx, filters) : null;
+      // A range read to decide and then served sequentially hands this step the rows that serve it, so the range is read
+      // once (issue #13761); close() closes them whether or not they were pulled
+      return root instanceof NodeIndexRangeScan rangeScan ?
+          rangeScan.planParallelRows(ctx, filters, skipInScan, rows -> operatorResults = rows) : null;
     }
   }
 
@@ -2332,7 +2434,7 @@ public class CypherExecutionPlan {
    * <p>
    * <b>This is a wider shape than the one the ordinary push-down accepts</b>, which is a {@code RETURN} of exactly one
    * count item. {@code RETURN *} and a projection of several non-aggregating items are both accepted here, and both
-   * are outside what {@code CypherUncorrelatedSubqueryCountPushDownIssue5686Test} asserts
+   * are outside what {@code CypherCountPushDownRegressionTest.UncorrelatedSubqueryCountPushDown} asserts
    * {@link CypherReferencedVariables} models - that tie is about the other entry point and does not carry over to
    * this one. What makes the widening safe is that no projection can add or drop a row, so the row count is the match
    * count whatever the body names - the seed row included, since a seeded body's projection cannot change how many
@@ -2511,6 +2613,14 @@ public class CypherExecutionPlan {
     // a lookup by id finds one record at most
     if (node.getVariable() != null && extractIdFilter(where, node.getVariable()) != null)
       return true;
+    // so does one of a single hop's target, which the pipeline then starts from, or of its relationship (issue #12134)
+    if (path.getRelationshipCount() == 1) {
+      final String target = path.getLastNode().getVariable();
+      final String relationship = path.getRelationship(0).getVariable();
+      if ((target != null && extractIdFilter(where, target) != null) || (relationship != null
+          && extractIdFilter(where, relationship) != null))
+        return true;
+    }
     // only a single static label lets the node step seek an index (MatchNodeStep.computeVertexIterator)
     if (node.hasDynamicLabels() || !node.hasLabels() || node.getLabels().size() != 1)
       return false;
@@ -2544,6 +2654,9 @@ public class CypherExecutionPlan {
     // a TEXT index search is costed at a fixed share of the label, and its candidates are known only once its trigrams are read
     if (anchor == null || !anchor.useIndex() || anchor.isTextSearch() || anchor.getNode() == null)
       return false;
+    // a lookup by id finds one record per id at most
+    if (anchor.isIdSeek())
+      return true;
     final LogicalNode node = anchor.getNode();
     final long labelVertices = statistics.getMatchingVertexCardinality(node.getLabels(), node.isLabelDisjunction());
     if (!anchor.isRangeScan()) {
@@ -2699,104 +2812,13 @@ public class CypherExecutionPlan {
     return false;
   }
 
-  String extractIdFilter(final WhereClause whereClause, final String variable) {
-    if (whereClause == null || whereClause.getConditionExpression() == null)
-      return null;
-
-    final BooleanExpression condition = whereClause.getConditionExpression();
-
-    // Try to extract ID filter from the condition expression
-    // The condition may be an AND expression containing multiple predicates
-    // We need to find the one that matches: ID(variable) = value
-    return extractIdFilterFromExpression(condition, variable);
-  }
-
   /**
-   * Recursively extracts ID filter from a boolean expression.
+   * The ids the WHERE clause pins {@code variable} to - {@code id(v) = x}, {@code elementId(v) = x} or the {@code IN} of either over
+   * literals and parameters - for the node step to fetch by RID instead of scanning (issues #3216, #12134), or null.
    */
-  private String extractIdFilterFromExpression(final BooleanExpression expr, final String variable) {
-    if (expr == null)
+  static InListValues extractIdFilter(final WhereClause whereClause, final String variable) {
+    if (whereClause == null)
       return null;
-
-    // Check if this is a comparison expression (ID(var) = value)
-    if (expr instanceof ComparisonExpression) {
-      final ComparisonExpression compExpr = (ComparisonExpression) expr;
-
-      // Check if left side is ID(variable) or elementId(variable)
-      final Expression left = compExpr.getLeft();
-      if (left instanceof FunctionCallExpression) {
-        final FunctionCallExpression funcExpr = (FunctionCallExpression) left;
-        final String funcName = funcExpr.getFunctionName();
-        if (("id".equalsIgnoreCase(funcName) || "elementid".equalsIgnoreCase(funcName))
-            && funcExpr.getArguments().size() == 1) {
-          final Expression arg = funcExpr.getArguments().get(0);
-          if (arg instanceof VariableExpression) {
-            final VariableExpression varExpr = (VariableExpression) arg;
-            if (variable.equals(varExpr.getVariableName())) {
-              // Found ID(variable) - extract the value from right side
-              final Expression right = compExpr.getRight();
-              return evaluateIdValue(right);
-            }
-          }
-        }
-      }
-    }
-
-    // Check if this is a logical AND expression - recursively search both sides
-    if (expr instanceof LogicalExpression) {
-      final LogicalExpression logExpr = (LogicalExpression) expr;
-      if (logExpr.getOperator() == LogicalExpression.Operator.AND) {
-        final String leftResult = extractIdFilterFromExpression(logExpr.getLeft(), variable);
-        if (leftResult != null)
-          return leftResult;
-        return extractIdFilterFromExpression(logExpr.getRight(), variable);
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * Evaluates an expression to extract the ID value (literal or parameter).
-   */
-  private String evaluateIdValue(final Expression expr) {
-    if (expr == null)
-      return null;
-
-    // Handle literal values: strings already have the RID format; numeric literals come from id()
-    // (Long-encoded RID, issue #4183) and must be decoded back to a #bucketId:offset string so the
-    // downstream MatchNodeStep can resolve the record via newRID.
-    if (expr instanceof LiteralExpression) {
-      final LiteralExpression litExpr = (LiteralExpression) expr;
-      final Object value = litExpr.getValue();
-      return toRidString(value);
-    }
-
-    // Handle parameter references
-    if (expr instanceof ParameterExpression) {
-      final ParameterExpression paramExpr = (ParameterExpression) expr;
-      final String paramName = paramExpr.getParameterName();
-      if (parameters != null && parameters.containsKey(paramName)) {
-        final Object value = parameters.get(paramName);
-        return toRidString(value);
-      }
-    }
-
-    // Handle property access for UNWIND scenarios (e.g., row.source_id)
-    if (expr instanceof PropertyAccessExpression) {
-      // Can't evaluate at plan time - would need runtime context
-      // This is handled differently via parameter substitution
-      return null;
-    }
-
-    return null;
-  }
-
-  private static String toRidString(final Object value) {
-    if (value == null)
-      return null;
-    if (value instanceof Number number)
-      return IdFunction.decodeLongToRidString(number.longValue());
-    return value.toString();
+    return IdSeekValues.find(whereClause.getConditionExpression(), variable);
   }
 }
