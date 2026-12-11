@@ -85,8 +85,9 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
   }
 
   /**
-   * One argument aggregates across rows, several compare the arguments of one row. Whether the argument mentions
-   * {@code $current} does not matter (#14871): a LET expression calls an unconfigured instance, which never aggregates.
+   * One argument aggregates across rows, several compare the arguments of one row, whatever the argument mentions: a textual
+   * {@code $current} test made {@code min($current.k)} answer one row per record (#14871). A LET or a WHERE is no aggregation:
+   * {@code FunctionCall.execute} feeds the call its one per-row value, so it still answers that value per record.
    */
   public boolean aggregateResults() {
     return configuredParameters != null && configuredParameters.length == 1;

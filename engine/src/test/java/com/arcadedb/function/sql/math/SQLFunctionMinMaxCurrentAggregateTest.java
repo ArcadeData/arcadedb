@@ -39,7 +39,7 @@ class SQLFunctionMinMaxCurrentAggregateTest extends TestHelper {
     database.transaction(() -> {
       database.command("sql", "CREATE DOCUMENT TYPE P");
       database.command("sql", "CREATE DOCUMENT TYPE C");
-      database.command("sql", "INSERT INTO P CONTENT [{\"k\":1,\"a\":5},{\"k\":2,\"a\":1},{\"k\":3,\"a\":7}]");
+      database.command("sql", "INSERT INTO P CONTENT [{\"k\":1,\"a\":5,\"g\":\"a\"},{\"k\":2,\"a\":1,\"g\":\"a\"},{\"k\":3,\"a\":7,\"g\":\"b\"}]");
       database.command("sql", "INSERT INTO C CONTENT [{\"pk\":1},{\"pk\":1},{\"pk\":3}]");
     });
   }
@@ -60,6 +60,18 @@ class SQLFunctionMinMaxCurrentAggregateTest extends TestHelper {
         .containsExactly(2L);
     assertThat(column("SELECT min((SELECT count(*) AS n FROM C WHERE pk = $parent.$current.k)[0].n) AS m FROM P", "m"))
         .containsExactly(0L);
+  }
+
+  @Test
+  void groupByAggregatesPerGroup() {
+    assertThat(column("SELECT g, max($current.k) AS m FROM P GROUP BY g ORDER BY g", "m")).containsExactly(2L, 3L);
+    assertThat(column("SELECT g, min($current.k) AS m FROM P GROUP BY g ORDER BY g", "m")).containsExactly(1L, 3L);
+  }
+
+  @Test
+  void whereStaysPerRecord() {
+    assertThat(column("SELECT k FROM P WHERE min($current.a) > 4 ORDER BY k", "k")).containsExactly(1L, 3L);
+    assertThat(column("SELECT k FROM P WHERE max($current.a) < 6 ORDER BY k", "k")).containsExactly(1L, 2L);
   }
 
   @Test
