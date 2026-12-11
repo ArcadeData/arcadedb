@@ -732,7 +732,9 @@ class CypherBuiltInFunctionsTest extends TestHelper {
   @Test
   void dateFormatNumericOverflowIsAnError() {
     final StatelessFunction fn = CypherFunctionRegistry.get("date.format");
-    assertThatThrownBy(() -> fn.execute(new Object[] { Long.MAX_VALUE, "d", "yyyy-MM-dd" }, null)).isInstanceOf(ArithmeticException.class);
+    // a count too large for its unit is the caller's mistake, not a raw ArithmeticException (a server fault, issue #14882)
+    assertThatThrownBy(() -> fn.execute(new Object[] { Long.MAX_VALUE, "d", "yyyy-MM-dd" }, null)).isInstanceOf(
+        IllegalArgumentException.class).hasCauseInstanceOf(ArithmeticException.class);
   }
 
   @Test
