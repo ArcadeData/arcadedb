@@ -55,6 +55,9 @@ public class ConvertFromJsonList extends AbstractConvertFunction {
       return null;
 
     final String json = args[0].toString();
+    // an empty text and the JSON literal null are "no value", as in APOC (issue #13985); a blank text and any other literal are still refused
+    if (json.isEmpty() || "null".equals(json.strip()))
+      return null;
     try {
       return new JSONArray(json).toList();
     } catch (final JSONException e) {

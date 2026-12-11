@@ -18,6 +18,7 @@
  */
 package com.arcadedb.index;
 
+import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryTypes;
 import org.junit.jupiter.api.Test;
 
@@ -98,5 +99,71 @@ class FloatingKeyBoundTest {
     final float roundedFloat = (float) (TWO_24 + 1);
     assertThat(FloatingKeyBound.below(BinaryTypes.TYPE_FLOAT, TWO_24 + 1)).isEqualTo(Math.nextDown(roundedFloat)).isInstanceOf(Float.class);
     assertThat(FloatingKeyBound.above(BinaryTypes.TYPE_FLOAT, TWO_24 + 1)).isEqualTo(Math.nextUp(roundedFloat)).isInstanceOf(Float.class);
+  }
+
+  @Test
+  void aDecimalKeyIsWidenable() {
+    assertThat(FloatingKeyBound.isWidenable(BinaryTypes.TYPE_DECIMAL)).isTrue();
+    assertThat(FloatingKeyBound.isWidenable(BinaryTypes.TYPE_DOUBLE)).isTrue();
+    assertThat(FloatingKeyBound.isWidenable(BinaryTypes.TYPE_FLOAT)).isTrue();
+    assertThat(FloatingKeyBound.isWidenable(BinaryTypes.TYPE_LONG)).isFalse();
+    assertThat(FloatingKeyBound.isFloating(BinaryTypes.TYPE_DECIMAL)).as("a decimal is no floating key").isFalse();
+  }
+
+  @Test
+  void aFiniteDoubleOrFloatBoundIsLossyForADecimalKeyAndNothingElseIs() {
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, 0.3d)).isTrue();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, 0.1f)).isTrue();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, Double.MAX_VALUE)).isTrue();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, Double.NaN)).isFalse();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, Double.POSITIVE_INFINITY)).isFalse();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, Float.NEGATIVE_INFINITY)).isFalse();
+    // an integer or a decimal is the exact key
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, 5)).isFalse();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, TWO_53 + 1)).isFalse();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, new BigDecimal("0.3"))).isFalse();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, new BigDecimal("0.30000000000000001"))).isFalse();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, "0.3")).isFalse();
+    assertThat(FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, null)).isFalse();
+  }
+
+  @Test
+  void theWidenedBoundsOfADecimalKeyAreTheExactDecimalsOfTheNeighbouringDoubles() {
+    assertThat(FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, 0.3d)).isEqualTo(new BigDecimal(Math.nextDown(0.3d)));
+    assertThat(FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, 0.3d)).isEqualTo(new BigDecimal(Math.nextUp(0.3d)));
+    assertThat(FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, 0.1f)).isEqualTo(new BigDecimal(Math.nextDown(0.1f)));
+    assertThat(FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, 0.1f)).isEqualTo(new BigDecimal(Math.nextUp(0.1f)));
+    assertThat(FloatingKeyBound.rounded(BinaryTypes.TYPE_DECIMAL, 0.3d)).isEqualTo(new BigDecimal("0.3"));
+    // every decimal of at most 17 digits that narrows to the bound lies between them
+    final BigDecimal below = (BigDecimal) FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, 0.3d);
+    final BigDecimal above = (BigDecimal) FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, 0.3d);
+    for (final String narrowing : new String[] { "0.29999999999999999", "0.3", "0.30000000000000001" }) {
+      final BigDecimal decimal = new BigDecimal(narrowing);
+      assertThat(decimal.doubleValue()).as(narrowing).isEqualTo(0.3d);
+      assertThat(decimal).as(narrowing).isStrictlyBetween(below, above);
+    }
+  }
+
+  @Test
+  void aBoundNextToTheGreatestFiniteValueHasADecimalNeighbourToo() {
+    // the neighbour of the greatest double is an infinity, which has no decimal
+    assertThat((BigDecimal) FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, Double.MAX_VALUE)).isGreaterThan(new BigDecimal(Double.MAX_VALUE));
+    assertThat((BigDecimal) FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, -Double.MAX_VALUE)).isLessThan(new BigDecimal(-Double.MAX_VALUE));
+    assertThat((BigDecimal) FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, Float.MAX_VALUE)).isGreaterThan(new BigDecimal(Float.MAX_VALUE));
+    assertThat((BigDecimal) FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, Double.MAX_VALUE)).isLessThan(new BigDecimal(Double.MAX_VALUE));
+  }
+
+  @Test
+  void aKeyIsWidenedOnlyInTheDecimalSlotsThatHoldAFloatingBound() {
+    final Type[] keyTypes = { Type.DECIMAL, Type.INTEGER, Type.DECIMAL };
+    final Object[] key = { 0.3d, 7, new BigDecimal("0.5") };
+    assertThat(FloatingKeyBound.hasLossyDecimal(keyTypes, key)).isTrue();
+    assertThat(FloatingKeyBound.hasLossyDecimal(keyTypes, new Object[] { new BigDecimal("0.3"), 7 })).isFalse();
+    assertThat(FloatingKeyBound.hasLossyDecimal(new Type[] { Type.DOUBLE }, new Object[] { 0.3d })).isFalse();
+    assertThat(FloatingKeyBound.hasLossyDecimal(null, key)).isFalse();
+
+    final Object[] widened = FloatingKeyBound.widenedDecimals(keyTypes, key, true);
+    assertThat(widened).containsExactly(new BigDecimal(Math.nextUp(0.3d)), 7, new BigDecimal("0.5"));
+    assertThat(key[0]).as("a copy").isEqualTo(0.3d);
   }
 }
