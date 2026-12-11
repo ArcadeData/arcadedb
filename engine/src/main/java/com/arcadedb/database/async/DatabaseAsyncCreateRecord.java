@@ -31,9 +31,9 @@ public class DatabaseAsyncCreateRecord extends DatabaseAsyncAbstractTask {
   public final NewRecordCallback onOkCallback;
   public final ErrorCallback     onErrorCallback;
   /**
-   * True when the executor picked {@link #bucket} only to choose the worker, before the defaults and the before-create listeners
-   * ran, and the record must be routed again by the bucket selection of its type once they did (issue #14697: a partition key set
-   * by a DEFAULT or a listener maps to another bucket than the empty key the executor saw).
+   * True when the caller named no bucket and the executor picked {@link #bucket} to choose the worker, before the before-create
+   * listeners ran, so the record is routed again by the bucket selection of its type once they did (issue #14697: a partition key a
+   * listener sets maps to another bucket than the key the executor saw).
    */
   private final boolean          routeOnCreate;
 

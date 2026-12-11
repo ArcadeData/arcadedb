@@ -1657,26 +1657,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     createRecordReportingVeto(record, null);
   }
 
-  /**
-   * A record of a type with partitioned bucket selection goes only to the bucket its partition key maps to (issue #14697). The
-   * pruned lookups and the UNIQUE index of the type find a key only in that bucket, so a record in another one is missed by a lookup
-   * and lets a duplicate key in. Checked once the before-create listeners and the defaults have set the key. Refused rather than
-   * routed: the caller named the bucket, and a record created in another one than asked would hide the mistake. The bucket the
-   * async executor picks by itself for a create that names none is not a named one: it is routed again here, never checked
-   * (see {@code DatabaseAsyncCreateRecord}).
-   */
-  private void checkPartitionBucket(final Document doc, final Bucket bucket) {
-    final DocumentType type = doc.getType();
-    if (type == null || !(type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy partitioned))
-      return;
-    final Bucket expected = type.getBucketIdByRecord(doc, false);
-    if (expected.getFileId() != bucket.getFileId())
-      throw new IllegalArgumentException(
-          "Cannot create a record of type '" + type.getName() + "' in bucket '" + bucket.getName() + "': the type selects buckets by the partition key "
-              + partitioned.getProperties() + ", and the record's partition key maps to bucket '" + expected.getName()
-              + "'. Omit the bucket, or name bucket '" + expected.getName() + "'");
-  }
-
   @Override
   public RecordEvents getEvents() {
     return events;
@@ -1773,8 +1753,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       else {
         // an internal bucket was refused above, where the bucket was looked up the first time
         bucket = (LocalBucket) schema.getBucketByName(bucketName);
+        // A record of a partitioned type goes only to the bucket its partition key maps to (issue #14697). Checked once the defaults
+        // and the before-create listeners have set the key. The bucket the async executor picks by itself for a create that names
+        // none is not a named one: it reaches this method as no bucket and is routed above (see DatabaseAsyncCreateRecord)
         if (record instanceof Document doc)
-          checkPartitionBucket(doc, bucket);
+          PartitionedBucketSelectionStrategy.checkNamedBucket(doc, bucket);
       }
 
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));

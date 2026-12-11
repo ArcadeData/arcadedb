@@ -33,6 +33,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.database.RecordInternal;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.Bucket;
@@ -3881,10 +3882,18 @@ public class GraphEngine {
         if (!oldIdentity.equals(edge.getOut()))
           inEdges.add(edge.asEdge(true));
 
+      final MutableVertex newVertex = (MutableVertex) db.newVertex(typeName).set(properties);
+      if (bucketName != null && db.getSchema().getTypeByBucketName(bucketName) != null) {
+        // A BUCKET OF A PARTITIONED TYPE THE KEY DOES NOT MAP TO IS REFUSED BEFORE THE VERTEX IS DELETED (issue #14697): IN A
+        // TRANSACTION OF THE CALLER THE CATCH BELOW ROLLS NOTHING BACK, SO A CALLER THAT CATCHES THE REFUSAL AND COMMITS WOULD LOSE
+        // THE VERTEX AND ITS EDGES. THE DEFAULTS ARE APPLIED FIRST, AS THE CREATE APPLIES THEM, SINCE ONE CAN SET THE KEY
+        newVertex.getType().applyDefaultValues(newVertex);
+        PartitionedBucketSelectionStrategy.checkNamedBucket(newVertex, db.getSchema().getBucketByName(bucketName));
+      }
+
       // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS
       vertex.delete();
 
-      final MutableVertex newVertex = (MutableVertex) db.newVertex(typeName).set(properties);
       if (bucketName != null)
         newVertex.save(bucketName);
       else

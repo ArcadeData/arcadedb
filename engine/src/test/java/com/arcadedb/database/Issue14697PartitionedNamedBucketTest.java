@@ -21,10 +21,13 @@ package com.arcadedb.database;
 import com.arcadedb.TestHelper;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -90,6 +93,34 @@ class Issue14697PartitionedNamedBucketTest extends TestHelper {
     assertThat(database.countType("VT", false)).isEqualTo(1);
   }
 
+  /**
+   * The Java move runs in the caller's transaction and deletes the vertex before it creates the copy. The refusal is decided before
+   * the delete, so a caller that catches it and commits still has the vertex and its edges. The edge type is not partitioned: an
+   * edge of a partitioned type cannot be given its key after the create, which is how a move rebuilds an edge with properties.
+   */
+  @Test
+  void aRefusedJavaMoveInTheCallersTransactionLeavesTheVertexAndItsEdges() {
+    database.command("sql", "CREATE EDGE TYPE L");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("VT").set("k", 50).save();
+      final MutableVertex b = database.newVertex("VT").set("k", 1).save();
+      a.newEdge("L", b).set("w", 7).save();
+    });
+
+    database.transaction(() -> {
+      final Vertex vertex = database.query("sql", "SELECT FROM VT WHERE k = 50").next().getVertex().orElseThrow();
+      final Throwable thrown = catchThrowable(() -> vertex.moveToBucket("VT_0"));
+      assertThat(thrown).isInstanceOf(IllegalArgumentException.class);
+      assertThat(thrown.getMessage()).contains("maps to bucket 'VT_2'");
+    });
+
+    assertThat(countByKey("VT", 50)).isEqualTo(1);
+    assertThat(database.countType("L", false)).isEqualTo(1);
+    try (final ResultSet rs = database.query("sql", "SELECT out('L').k AS ks FROM VT WHERE k = 50")) {
+      assertThat(rs.next().<List<Integer>>getProperty("ks")).containsExactly(1);
+    }
+  }
+
   @Test
   void anEdgeOfAPartitionedTypeIsRefusedInAnotherBucketAndAcceptedInItsOwn() {
     database.transaction(() -> {
@@ -135,8 +166,7 @@ class Issue14697PartitionedNamedBucketTest extends TestHelper {
   }
 
   /**
-   * The async executor picks a bucket by itself, before the defaults and the before-create listeners run, only to pick the worker:
-   * the caller named no bucket. A record whose key a DEFAULT sets is routed again by the key it holds once it is created, so it
+   * The async executor picks a bucket by itself to pick the worker: the caller named no bucket. A record whose key a DEFAULT sets
    * lands in its partition bucket instead of being refused (or, before the fix, being stored in the bucket of the empty key).
    */
   @Test
@@ -151,6 +181,28 @@ class Issue14697PartitionedNamedBucketTest extends TestHelper {
     assertThat(created.get()).isNotNull();
     assertThat(database.getSchema().getBucketById(created.get().getBucketId()).getName()).isEqualTo("TD_2");
     assertThat(countByKey("TD", 50)).isEqualTo(1);
+  }
+
+  /**
+   * The key a DEFAULT sets is applied before the worker is chosen, so the create runs on the worker of the bucket it lands in. An
+   * async update of the record submitted from the create's callback is routed by the new RID to that same worker, after the create
+   * in its batch, and finds the record.
+   */
+  @Test
+  void anAsyncUpdateChainedFromTheCreateOfADefaultKeyedRecordFindsIt() {
+    final AtomicReference<Throwable> error = new AtomicReference<>();
+    final AtomicReference<RID> updated = new AtomicReference<>();
+
+    database.async().createRecord(database.newDocument("TD"),
+        record -> database.async().updateRecord(((MutableDocument) record).set("x", 1), rec -> updated.set(rec.getIdentity()),
+            error::set), error::set);
+    // twice: the update is queued by the create's callback, possibly behind the marker of the first wait
+    database.async().waitCompletion();
+    database.async().waitCompletion();
+
+    assertThat(error.get()).isNull();
+    assertThat(updated.get()).isNotNull();
+    assertThat(database.getSchema().getBucketById(updated.get().getBucketId()).getName()).isEqualTo("TD_2");
   }
 
   /**

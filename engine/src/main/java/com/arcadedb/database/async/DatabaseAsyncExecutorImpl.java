@@ -2069,19 +2069,25 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
     if (record.getIdentity() == null) {
       // NEW
+      final boolean partitioned = type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy;
+      if (partitioned)
+        // The key a DEFAULT sets is part of the record's partition key (issue #14697). Applied here, as the create would apply it
+        // (only on the properties the record does not carry, so the create applies nothing more), it picks the worker of the bucket
+        // the record lands in, and an async update or delete of the record chained from the create's callback, routed by the new
+        // RID, runs on that same worker after the create
+        type.applyDefaultValues(record);
+
       final Bucket bucket = type.getBucketIdByRecord(record, false);
       final int slot = getSlot(bucket.getFileId());
 
-      // The caller named no bucket: on a partitioned type the one picked here only chooses the worker, because the key it hashed
-      // can still be set by a DEFAULT or a before-create listener, and the record is routed again once they ran (issue #14697).
-      // Other strategies keep the bucket picked here, so each worker keeps writing its own buckets. A routed record can land in a
-      // bucket another worker writes too, which only a key set after this point causes: bucket ownership by slot is an affinity, not
-      // an invariant (async transactions and commands write any bucket already). Concurrent inserts into one bucket take different
-      // insert slots, the commit merges them per slot, and a batch that still conflicts is replayed by commitBatch
-      // (AsyncBatchCommitRetryTest). The key is not known any earlier: a DEFAULT can be an expression, so evaluating it here would
-      // not give the value the record is stored with
-      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback,
-          type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy), true, backPressurePercentage);
+      // The caller named no bucket: on a partitioned type the record is routed again by its key once the before-create listeners
+      // ran, since one can still set the key (issue #14697). Other strategies keep the bucket picked here, so each worker keeps
+      // writing its own buckets. Only a key a listener sets moves a record to another bucket than the one picked here, possibly one
+      // another worker writes too: bucket ownership by slot is an affinity, not an invariant (async transactions and commands write
+      // any bucket already). Concurrent inserts into one bucket take different insert slots, the commit merges them per slot, and a
+      // batch that still conflicts is replayed by commitBatch (AsyncBatchCommitRetryTest)
+      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback, partitioned), true,
+          backPressurePercentage);
 
     } else
       throw new IllegalArgumentException("Cannot create a new record because it is already persistent");
