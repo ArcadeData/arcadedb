@@ -111,7 +111,8 @@ public class ContainsAllCondition extends BooleanExpression {
     return false;
   }
 
-  private static boolean containsItem(final Collection<?> collection, final Object item, final ContainsLookup lookup, final Database database) {
+  private static boolean containsItem(final Collection<?> collection, final Object item, final ContainsLookup lookup,
+      final Database database) {
     final Boolean found = lookup != null ? lookup.contains(item) : null;
     return found != null ? found : containsItem(collection, item, database);
   }

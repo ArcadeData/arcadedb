@@ -36,8 +36,11 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
 public class QueryOperatorEquals {
+  private static final BiPredicate<Object, Object> NO_DATABASE_ELEMENT_RULE = (left, right) -> elementsEqual(null, left, right);
+
   public static boolean equals(final Object left, final Object right) {
     return equals(left, right, null);
   }
@@ -93,9 +96,9 @@ public class QueryOperatorEquals {
     // a byte[] (a BINARY scalar), not only a java.util.List: a Set fell past a List-only arm to the conversion below and was compared
     // with the comparator's element rule (issue #10736)
     if (isSequence(left) && isSequence(right))
-      return sequencesEqual(left, right);
+      return sequencesEqual(database, left, right);
     if (left instanceof Map<?, ?> map && right instanceof Map<?, ?> map1)
-      return BinaryComparator.mapsEqual(map, map1, QueryOperatorEquals::elementsEqual);
+      return BinaryComparator.mapsEqual(map, map1, elementRule(database));
 
     if (left.getClass().equals(right.getClass()))
       // SAME TYPE, NO CONVERSION
@@ -161,7 +164,7 @@ public class QueryOperatorEquals {
       // A conversion into a collection (a value into the list it is compared with) is compared by the collection arms above, so
       // the comparator's own element rule is never reached with a pair of collections (issue #10736)
       if ((isSequence(left) && isSequence(right)) || (left instanceof Map && right instanceof Map))
-        return equals(left, right);
+        return equals(database, left, right, null);
       return BinaryComparator.equals(left, right);
     } catch (final Exception ignore) {
       return false;
@@ -187,25 +190,33 @@ public class QueryOperatorEquals {
    * any other pair is compared in iteration order, a set against a list in the order the set iterates, as when it was converted into
    * a list before (issue #10736).
    */
-  private static boolean sequencesEqual(final Object left, final Object right) {
+  private static boolean sequencesEqual(final Database database, final Object left, final Object right) {
     if (left instanceof Set<?> set && right instanceof Set<?> set1)
-      return BinaryComparator.setsEqual(set, set1, QueryOperatorEquals::elementsEqual);
-    return BinaryComparator.listsEqual(asCollection(left), asCollection(right), QueryOperatorEquals::elementsEqual);
+      return BinaryComparator.setsEqual(set, set1, elementRule(database));
+    return BinaryComparator.listsEqual(asCollection(left), asCollection(right), elementRule(database));
   }
 
   private static Collection<?> asCollection(final Object value) {
     return value instanceof Collection<?> collection ? collection : CollectionUtils.arrayToList(value);
   }
 
+  /**
+   * The element rule of two lists or maps compared in {@code database}: an element that is a string against a DATE or a DATETIME
+   * is read in the database's format, as it is outside a list (issue #14885). Without a database, the shared rule.
+   */
+  private static BiPredicate<Object, Object> elementRule(final Database database) {
+    return database == null ? NO_DATABASE_ELEMENT_RULE : (left, right) -> elementsEqual(database, left, right);
+  }
+
   /** A pair of elements of two lists or maps: {@code =} itself, except that {@code null} is equal to {@code null} as it is in a list. */
-  private static boolean elementsEqual(final Object left, final Object right) {
+  private static boolean elementsEqual(final Database database, final Object left, final Object right) {
     if (left == null || right == null)
       return left == null && right == null;
     // Two strings, or two numbers of one class, are most of the elements of a list: nothing above converts them, so they are
     // compared as the same-class arm of equals() would, without the checks for a Calendar, a Date subclass and a collection
     if (left.getClass() == right.getClass() && (left instanceof String || left instanceof Number))
       return BinaryComparator.equals(left, right);
-    return equals(left, right);
+    return equals(database, left, right, null);
   }
 
   // "=" semantics, tried both ways like the list form of IN (the other side is converted to the class of the column, or the column to
