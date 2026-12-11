@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -116,6 +118,34 @@ class Issue14779ScriptPlansEachStatementWhenReachedTest extends TestHelper {
   @Test
   void aLetIsStillReadByTheStatementsAfterIt() {
     assertThat(column("LET $v = 1; SELECT k FROM T WHERE k = $v;", "k")).containsExactly(1);
+  }
+
+  @Test
+  void everyVariableOfAMultiVariableLetIsReadAsAScriptVariable() {
+    // Every variable of the LET is read by the statements after it, not only the first one (issue #14045)
+    assertThat(column("LET $a = 0, $b = 1; SELECT k FROM T WHERE k = $b;", "k")).containsExactly(1);
+    assertThat(column("LET $a = 1, $b = 2; INSERT INTO T SET k = $b; SELECT k FROM T ORDER BY k;", "k")).containsExactly(1, 2);
+  }
+
+  @Test
+  void aStatementWhoseTargetIsARecordHeldByAVariable() {
+    // Planned when the script reaches it, the UPDATE finds the record in $d already and targets it by its RID
+    database.transaction(() -> {
+      final Identifiable record;
+      try (final ResultSet rs = database.query("sql", "SELECT FROM T WHERE k = 1")) {
+        record = rs.next().toElement();
+      }
+      database.command("sqlscript", "LET $d = :d; UPDATE $d SET z = 3;", Map.of("d", record)).close();
+    });
+    assertThat(column("SELECT z FROM T WHERE k = 1", "z")).containsExactly(3);
+  }
+
+  @Test
+  void aLetInsideACommitRetryBlockIsReadInsideTheBlockAndItsValueIsKeptAsBefore() {
+    assertThat(column("BEGIN; LET $v = 1; INSERT INTO T SET k = $v + 10; COMMIT RETRY 3; SELECT k FROM T WHERE k = 11;", "k"))
+        .containsExactly(11);
+    // A variable the script declared before the block is assigned by the LET inside it, and read after it
+    assertThat(column("LET $v = 0; BEGIN; LET $v = 7; COMMIT RETRY 3; RETURN $v;", "value")).containsExactly(7);
   }
 
   @Test
