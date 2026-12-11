@@ -153,11 +153,10 @@ class FetchFromIndexStepResetTest extends TestHelper {
           .isNotEmpty();
 
       final List<TrackingCursor> trackers = new ArrayList<>();
-      for (int i = 0; i < step.nextCursors.size(); i++) {
-        final TrackingCursor tracker = new TrackingCursor(step.nextCursors.get(i));
-        trackers.add(tracker);
-        step.nextCursors.set(i, tracker);
-      }
+      for (final IndexCursor pending : step.nextCursors)
+        trackers.add(new TrackingCursor(pending));
+      step.nextCursors.clear();
+      step.nextCursors.addAll(trackers);
 
       step.reset();
 

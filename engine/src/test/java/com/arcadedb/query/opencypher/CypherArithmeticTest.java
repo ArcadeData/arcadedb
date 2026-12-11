@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 
@@ -616,6 +617,46 @@ class CypherArithmeticTest {
       assertThat(cypher("j", "7.0")).as("scan").isEqualTo(0);
       assertThat(cypher("i", "abc")).as("indexed, not a number").isEqualTo(0);
       assertThat(database.query("sql", "SELECT FROM V WHERE i = ?", "7.0").stream().count()).as("sql indexed").isEqualTo(0);
+    }
+  }
+
+  /**
+   * Issue #13857: arithmetic on a stored value of the wrong type is refused as a {@link TypeMismatchException} (Bolt: TypeError, as
+   * in Neo4j), not as an argument error. Arithmetic on numbers is untouched.
+   */
+  @Nested
+  class Issue13857ArithmeticTypeError extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:Item {b: true, s: 'ab', l: [1], d: date('2020-01-01'), i: 3, f: 1.5})")
+          .close());
+    }
+
+    @Test
+    void everyOperatorRefusesABooleanAsATypeMismatch() {
+      for (final String expression : new String[] { "n.b + 1", "1 - n.b", "n.b * 2", "n.b / 2", "n.b % 2", "n.b ^ 2", "-n.b" })
+        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(TypeMismatchException.class)
+            .hasMessageContaining("Arithmetic operations require numeric operands");
+    }
+
+    @Test
+    void aStringAListAndADateAreRefusedAsATypeMismatch() {
+      for (final String expression : new String[] { "n.s - 1", "n.s * 2", "n.l - 1", "n.l * 2", "n.d + 1", "n.d * 2" })
+        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(TypeMismatchException.class)
+            .hasMessageContaining("Arithmetic operations require numeric operands");
+    }
+
+    @Test
+    void numbersAndConcatenationStillAnswer() {
+      assertThat(((Number) value("n.i * 2 + n.f")).doubleValue()).isEqualTo(7.5);
+      assertThat(value("n.s + n.i")).isEqualTo("ab3");
+      assertThat(value("n.d + duration({days: 1})")).hasToString("2020-01-02");
+    }
+
+    private Object value(final String expression) {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:Item) RETURN " + expression + " AS v")) {
+        return rs.next().getProperty("v");
+      }
     }
   }
 }
