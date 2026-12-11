@@ -39,10 +39,13 @@ public class ContainsKeyOperator extends SimpleNode implements BinaryCompareOper
     if (left instanceof Map<?, ?> map) {
       if (lookup(map, right))
         return true;
-      // THE TEXT THE OPERAND IS COMPARED AS WITH A STRING KEY, OR NULL WHEN THAT IS NOT ONE FIXED TEXT
+      // THE TEXT THE OPERAND IS COMPARED AS WITH A STRING KEY, OR NULL WHEN THAT IS NOT ONE FIXED TEXT. A STRING OPERAND IS ITS OWN
+      // TEXT, WHICH THE LOOKUP ABOVE ALREADY ASKED FOR
       final String rightAsString = asStringKey(right);
-      if (rightAsString != null && rightAsString != right && lookup(map, rightAsString))
+      if (rightAsString != null && !(right instanceof String) && lookup(map, rightAsString))
         return true;
+      // A MISS STILL WALKS THE KEYS, DELIBERATELY: A KEY OF ANOTHER CLASS CAN ONLY BE FOUND BY COMPARING IT. THE WALK PAYS ONE
+      // instanceof PER STRING KEY, NO CONVERSION AND NO ALLOCATION
       return containsKey(map.keySet(), right, rightAsString != null);
     }
 
