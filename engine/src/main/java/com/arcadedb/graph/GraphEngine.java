@@ -353,7 +353,9 @@ public class GraphEngine {
     if (!edgeType.isUnique())
       return;
 
-    final EdgeLinkedList outEdges = getEdgeHeadChunk(fromVertex, Vertex.DIRECTION.OUT);
+    // Read the edge-list head from the instance this transaction holds; see getMostUpdatedVertex. SQL CREATE EDGE hands over the
+    // FROM vertex it loaded before the edges it created for the previous TO vertices (#14809)
+    final EdgeLinkedList outEdges = getEdgeHeadChunk(getMostUpdatedVertex(fromVertex), Vertex.DIRECTION.OUT);
     if (outEdges == null)
       return;
 
