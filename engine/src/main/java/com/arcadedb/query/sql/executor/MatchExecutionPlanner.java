@@ -143,7 +143,7 @@ public class MatchExecutionPlanner {
     splitDisjointPatterns(context);
     final String scoreAlias = scoreAlias(context);
 
-    final SelectExecutionPlan result = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
+    final SelectExecutionPlan result = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
     final Map<String, Long> estimatedRootEntries = estimateRootEntries(aliasTypes, aliasBuckets, aliasRids, aliasFilters, context);
     // A NODE WHOSE where: READS ANOTHER ALIAS THROUGH $matched CANNOT BE PREFETCHED: THE PREFETCH RUNS BEFORE ANY ALIAS IS
     // BOUND, SO THE PREDICATE WOULD BE FALSE FOR EVERY CANDIDATE AND THE STATEMENT WOULD SILENTLY ANSWER NOTHING (ISSUE #7434)
@@ -222,7 +222,7 @@ public class MatchExecutionPlanner {
       // a negative SKIP is refused by the step, as on the projection branch below (issue #12683)
       if (this.skip != null)
         result.chain(new SkipExecutionStep(skip, context));
-      if (this.limit != null && limit.getValue(context) >= 0) {
+      if (this.limit != null && limit.getPlanningValue(context) >= 0) {
         result.chain(new LimitExecutionStep(limit, context));
       }
     } else {
@@ -375,7 +375,7 @@ public class MatchExecutionPlanner {
    */
   private InternalExecutionPlan createPlanForPattern(final Pattern pattern, final CommandContext context,
       final Map<String, Long> estimatedRootEntries, final Set<String> prefetchedAliases, final boolean correlated) {
-    final SelectExecutionPlan plan = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
+    final SelectExecutionPlan plan = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
     final Map<Integer, List<PatternNode>> loneStarts = new HashMap<>();
     final List<EdgeTraversal> sortedEdges = getTopologicalSortedSchedule(estimatedRootEntries, pattern,
         context.getDatabase().getSchema(), loneStarts);

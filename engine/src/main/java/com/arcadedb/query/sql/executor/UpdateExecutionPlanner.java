@@ -89,7 +89,7 @@ public class UpdateExecutionPlanner {
     refuseTimeSeriesTarget(target, context, "UPDATE");
     if (upsert)
       UpsertStep.refuseEdgeType(target, context);
-    final int limitValue = limit != null ? limit.getValue(context) : 0;
+    final int limitValue = limit != null ? limit.getPlanningValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
     // A statement of a script: the quota of the user caps the rows it answers, not the records it writes (issue #12888)
     if (answerCappedAtProfiledQuota)
