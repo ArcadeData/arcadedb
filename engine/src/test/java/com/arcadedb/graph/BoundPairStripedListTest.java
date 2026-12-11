@@ -39,7 +39,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code EXISTS { (hub)-[:R]->(leaf) }} paid the hub's stripe count once per row.
  * <p>
  * The cost tests compare a hub striped over 2 stripes with one striped over 32: before the fix the probe loaded one
- * chain head per stripe, 30 more pages on the wider hub; after it the two read the same pages.
+ * chain head per stripe, 30 more pages on the wider hub; after it the two read the same pages. The 2 pages of slack in
+ * their assertions are for where the two hubs' records and chunks happen to fall, never for a stripe: widening it would
+ * hide the defect it is there to catch, so a red run means something reads more, not that the bound is tight.
  */
 class BoundPairStripedListTest extends TestHelper {
   private static final int DEGREE = 2_000;
@@ -54,6 +56,23 @@ class BoundPairStripedListTest extends TestHelper {
       final long widePages = probePages(wide[0], direction, wide[1], 1);
       assertThat(widePages).as("%s: pages read probing a hub over 32 stripes, against %d over 2 stripes", direction, narrowPages)
           .isLessThanOrEqualTo(narrowPages + 2);
+    }
+  }
+
+  /**
+   * Two striped hubs: the race steps both lists before the walk reads one. It used to step each whole list, opening the head
+   * of every stripe of both; it now counts the neighbour's stripe of each generation, what the walk reads, so the cost does
+   * not grow with the stripe count of either hub.
+   */
+  @Test
+  void probeCostBetweenTwoStripedHubsDoesNotGrowWithTheStripeCount() {
+    final RID[] narrow = twoStripedHubs("P2", 2);
+    final RID[] wide = twoStripedHubs("P32", 32);
+    for (final Vertex.DIRECTION direction : new Vertex.DIRECTION[] { Vertex.DIRECTION.OUT, Vertex.DIRECTION.BOTH }) {
+      final long narrowPages = probePages(narrow[0], direction, narrow[1], 1);
+      final long widePages = probePages(wide[0], direction, wide[1], 1);
+      assertThat(widePages).as("%s: pages read probing between two hubs over 32 stripes, against %d over 2 stripes", direction,
+          narrowPages).isLessThanOrEqualTo(narrowPages + 2);
     }
   }
 
@@ -168,6 +187,42 @@ class BoundPairStripedListTest extends TestHelper {
     database.transaction(() -> {
       final EdgeLinkedList out = engine().getEdgeHeadChunk((VertexInternal) ends[0].asVertex(), Vertex.DIRECTION.OUT);
       assertThat(out).as("the hub must be a promoted super-node").isInstanceOf(StripedEdgeList.class);
+    });
+    return ends;
+  }
+
+  /**
+   * Two hubs of vertex type {@code type} promoted over {@code stripes} stripes on both sides, joined by one edge written
+   * after the promotion. Returns the source and the target of that edge.
+   */
+  private RID[] twoStripedHubs(final String type, final int stripes) {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 100);
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_STRIPES, stripes);
+    if (!database.getSchema().existsType("N"))
+      database.command("sql", "CREATE VERTEX TYPE N");
+    if (!database.getSchema().existsType("T"))
+      database.command("sql", "CREATE EDGE TYPE T");
+    database.command("sql", "CREATE VERTEX TYPE " + type);
+    final RID[] ends = new RID[2];
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex(type).save();
+      final MutableVertex b = database.newVertex(type).save();
+      for (int i = 0; i < DEGREE; i++) {
+        final MutableVertex filler = database.newVertex("N").save();
+        a.newEdge("T", filler);
+        filler.newEdge("T", a);
+        b.newEdge("T", filler);
+        filler.newEdge("T", b);
+      }
+      a.newEdge("T", b);
+      ends[0] = a.getIdentity();
+      ends[1] = b.getIdentity();
+    });
+    database.transaction(() -> {
+      for (final RID end : ends)
+        for (final Vertex.DIRECTION d : new Vertex.DIRECTION[] { Vertex.DIRECTION.OUT, Vertex.DIRECTION.IN })
+          assertThat(engine().getEdgeHeadChunk((VertexInternal) end.asVertex(), d)).as("%s %s must be striped", end, d)
+              .isInstanceOf(StripedEdgeList.class);
     });
     return ends;
   }

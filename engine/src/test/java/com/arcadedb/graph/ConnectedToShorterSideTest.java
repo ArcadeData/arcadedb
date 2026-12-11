@@ -26,6 +26,8 @@ import com.arcadedb.engine.PageManager;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.function.BiConsumer;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -38,7 +40,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * self loop, a unidirectional type (stored on its source only, so only the named end can answer) and a striped list.
  */
 class ConnectedToShorterSideTest extends TestHelper {
-  private static final int FILLERS = 200;
+  private static final int FILLERS       = 200;
+  // EVERY LIST OF THE PAIR STAYS SHORTER THAN THE 64 ENTRIES OF THE HEAD START (GraphEngine.BOUND_PAIR_HEAD_START)
+  private static final int SHORT_FILLERS = 12;
 
   @Test
   void answersAsTheWalkOfTheNamedEnd() {
@@ -55,6 +59,43 @@ class ConnectedToShorterSideTest extends TestHelper {
   @Test
   void answersAsTheWalkOfTheNamedEndWithAUnidirectionalType() {
     assertSameAsWalk(buildPair(FILLERS, true));
+  }
+
+  /** Every list shorter than the head start: the probe answers from the entries it steps there, type filter included. */
+  @Test
+  void answersAsTheWalkOfTheNamedEndOnListsShorterThanTheHeadStart() {
+    assertSameAsWalk(buildPair(SHORT_FILLERS, false));
+  }
+
+  /**
+   * A list shorter than the head start is read once, as before the race: the head start steps the entries the walk of the
+   * named end would read, so it answers on the way rather than stepping the list and walking it again. The probe for a
+   * vertex the list does not hold reads the whole list, the worst case; it costs the page lookups of the plain walk.
+   */
+  @Test
+  void aListShorterThanTheHeadStartIsReadOnce() {
+    // ONE CLASSIC CHAIN, SPREAD OVER SEVERAL CHUNKS: A SECOND WALK WOULD LOOK EVERY ONE OF THEM UP AGAIN
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 0);
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    final RID[] ends = new RID[2];
+    database.transaction(() -> {
+      final MutableVertex leaf = database.newVertex("N").save();
+      final MutableVertex stranger = database.newVertex("N").save();
+      for (int i = 0; i < 60; i++)
+        leaf.newEdge("T", database.newVertex("N").save());
+      stranger.newEdge("T", database.newVertex("N").save());
+      ends[0] = leaf.getIdentity();
+      ends[1] = stranger.getIdentity();
+    });
+
+    final long walk = pagesOf(ends, (leaf, stranger) -> assertThat(
+        engine().getEdgeHeadChunk(leaf, Vertex.DIRECTION.OUT).containsVertex(stranger.getIdentity(), null)).isFalse());
+    final long probe = pagesOf(ends,
+        (leaf, stranger) -> assertThat(engine().isVertexConnectedTo(leaf, stranger, Vertex.DIRECTION.OUT, "T")).isFalse());
+    assertThat(walk).as("the premise: the list spans more than one chunk").isGreaterThan(2);
+    assertThat(probe).as("page lookups of the probe of a short list, against %d for the plain walk of it", walk)
+        .isLessThanOrEqualTo(walk);
   }
 
   /** Inside the transaction that writes it, the edge just added is found from either end. */
@@ -90,6 +131,8 @@ class ConnectedToShorterSideTest extends TestHelper {
     for (final Vertex.DIRECTION direction : new Vertex.DIRECTION[] { Vertex.DIRECTION.OUT, Vertex.DIRECTION.BOTH }) {
       final long smallPages = probePages(small, direction);
       final long largePages = probePages(large, direction);
+      // +2: THE TWO HUBS' RECORDS AND HEAD CHUNKS NEED NOT FALL ON PAGES LOOKED UP THE SAME NUMBER OF TIMES. THE DEFECT COST
+      // ABOUT 30 PAGES HERE, SO THE SLACK NEVER HIDES IT: DO NOT WIDEN IT TO MAKE A RUN GREEN, FIND WHAT READS MORE
       assertThat(largePages).as("%s: pages read probing a 32,000-edge hub, against %d for a 2,000-edge one", direction,
           smallPages).isLessThanOrEqualTo(smallPages + 2);
     }
@@ -224,6 +267,25 @@ class ConnectedToShorterSideTest extends TestHelper {
         final VertexInternal leaf = (VertexInternal) ends[1].asVertex();
         final PageManager.PPageManagerStats before = pageManager.getStats();
         assertThat(engine().isVertexConnectedTo(hub, leaf, direction, "T")).isTrue();
+        final PageManager.PPageManagerStats after = pageManager.getStats();
+        if (r == 1)
+          pages[0] = after.cacheHits + after.cacheMiss - before.cacheHits - before.cacheMiss;
+      });
+    }
+    return pages[0];
+  }
+
+  /** The page-cache lookups of {@code probe} on the two vertices of {@code ends}, after a warm-up run of it. */
+  private long pagesOf(final RID[] ends, final BiConsumer<VertexInternal, VertexInternal> probe) {
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final long[] pages = new long[1];
+    for (int round = 0; round < 2; round++) {
+      final int r = round;
+      database.transaction(() -> {
+        final VertexInternal first = (VertexInternal) ends[0].asVertex();
+        final VertexInternal second = (VertexInternal) ends[1].asVertex();
+        final PageManager.PPageManagerStats before = pageManager.getStats();
+        probe.accept(first, second);
         final PageManager.PPageManagerStats after = pageManager.getStats();
         if (r == 1)
           pages[0] = after.cacheHits + after.cacheMiss - before.cacheHits - before.cacheMiss;
