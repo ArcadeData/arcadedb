@@ -52,6 +52,8 @@ public class SQLMethodReplace extends AbstractSQLMethod {
       return null;
 
     // The one replace of the engine (issue #10485): an empty search puts the replacement between characters, never inside a pair
-    return CypherFunctionHelper.replaceLiteral(SQLMethodAsString.toText(value), params[0].toString(), params[1].toString());
+    // The search and the replacement are read as the receiver is: a BINARY argument is its text, not "[B@..." (issue #14950)
+    return CypherFunctionHelper.replaceLiteral(SQLMethodAsString.toText(value), SQLMethodAsString.toText(params[0]),
+        SQLMethodAsString.toText(params[1]));
   }
 }

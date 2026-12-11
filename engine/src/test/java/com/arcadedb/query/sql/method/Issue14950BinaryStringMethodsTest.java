@@ -24,6 +24,8 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -103,6 +105,37 @@ class Issue14950BinaryStringMethodsTest extends TestHelper {
     assertThat((Object) row.getProperty("r5")).isEqualTo("xabc");
     assertThat((Object) row.getProperty("r6")).isEqualTo("abcx");
     assertThat((Object) row.getProperty("r7")).isEqualTo("abc|7");
+  }
+
+  /** The text ARGUMENT of a string method is read as the receiver is: 'xabcx'.indexOf(b) searched for "[B@...". */
+  @Test
+  void textArgumentsReadTheValueAsAsStringDoes() {
+    final Result row = row("SELECT 'xabcx'.indexOf(b) AS r1, 'xabcxabc'.lastIndexOf(b) AS r2, 'xabcx'.replace(b, '-') AS r3,"
+        + " 'x-x'.replace('-', b) AS r4, '1abc2'.split(b) AS r5, 'abcx'.trimPrefix(b) AS r6, 'xabc'.trimSuffix(b) AS r7,"
+        + " 'x[1.5, 2.5]'.trimSuffix(v) AS r8, 'x[1234567890123456, 2]y'.indexOf(l) AS r9 FROM X");
+    assertThat((Object) row.getProperty("r1")).isEqualTo(1);
+    assertThat((Object) row.getProperty("r2")).isEqualTo(5);
+    assertThat((Object) row.getProperty("r3")).isEqualTo("x-x");
+    assertThat((Object) row.getProperty("r4")).isEqualTo("xabcx");
+    assertThat(row.<List<String>>getProperty("r5")).containsExactly("1", "2");
+    assertThat((Object) row.getProperty("r6")).isEqualTo("x");
+    assertThat((Object) row.getProperty("r7")).isEqualTo("x");
+    assertThat((Object) row.getProperty("r8")).isEqualTo("x");
+    assertThat((Object) row.getProperty("r9")).isEqualTo(1);
+  }
+
+  /** concat() aggregated over several rows reads both the value and the delimiter as text. */
+  @Test
+  void concatOverSeveralRowsReadsValueAndDelimiterAsText() {
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO X SET b = decode('YWJj', 'base64')");
+      database.command("sql", "INSERT INTO X SET b = decode('YWJj', 'base64')");
+    });
+    // decode('LA==', 'base64') is the one byte ','
+    final Result row = row("SELECT concat(b, '-') AS r1, concat(b, decode('LA==', 'base64')) AS r2, concat(b) AS r3 FROM X");
+    assertThat((Object) row.getProperty("r1")).isEqualTo("abc-abc-abc");
+    assertThat((Object) row.getProperty("r2")).isEqualTo("abc,abc,abc");
+    assertThat((Object) row.getProperty("r3")).isEqualTo("abcabcabc");
   }
 
   /** A receiver that is not an array keeps its type: format() still sees a number. */

@@ -41,7 +41,8 @@ public class SQLMethodTrimPrefix extends AbstractSQLMethod {
       return value;
 
     final String strval = SQLMethodAsString.toText(value);
-    final String prefix = params[0].toString();
+    // The prefix is read as the receiver is: a BINARY argument is its text, not "[B@..." (issue #14950)
+    final String prefix = SQLMethodAsString.toText(params[0]);
 
     if (strval.startsWith(prefix))
       return strval.substring(prefix.length());

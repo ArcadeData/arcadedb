@@ -41,7 +41,8 @@ public class SQLMethodTrimSuffix extends AbstractSQLMethod {
       return value;
 
     final String strval = SQLMethodAsString.toText(value);
-    final String suffix = params[0].toString();
+    // The suffix is read as the receiver is: a BINARY argument is its text, not "[B@..." (issue #14950)
+    final String suffix = SQLMethodAsString.toText(params[0]);
 
     if (strval.endsWith(suffix))
       return strval.substring(0,strval.length() - suffix.length());

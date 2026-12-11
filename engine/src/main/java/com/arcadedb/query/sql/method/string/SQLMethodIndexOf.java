@@ -41,7 +41,8 @@ public class SQLMethodIndexOf extends AbstractSQLMethod {
     if (value == null || params[0] == null)
       return null;
 
-    final String toFind = params[0].toString();
+    // The text searched for is read as the receiver is: a BINARY argument is its text, not "[B@..." (issue #14950)
+    final String toFind = SQLMethodAsString.toText(params[0]);
     final int startIndex = params.length > 1 ? indexArgument(params[1], "from-index") : 0;
 
     // The result and the start index count Unicode code points, and a match never begins or ends inside a surrogate pair (issue #10248)
