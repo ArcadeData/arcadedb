@@ -371,7 +371,9 @@ public class AlterTypeStatement extends DDLStatement {
    * index or a view the rename would conflict with) still come from the item itself, after the items in front of it.
    */
   private void checkItemsResolve(final Schema schema, final DocumentType type) {
+    // Not final: the name the type has once the NAME items in front ran
     String typeName = type.getName();
+    // Exact-match sets, as the schema's own type and bucket maps are: names are case-sensitive.
     // The names the type answers to, its aliases included, as the items in front leave them
     final Set<String> ownNames = new HashSet<>(type.getAliases());
     ownNames.add(typeName);
@@ -486,6 +488,9 @@ public class AlterTypeStatement extends DDLStatement {
    * <p>
    * {@code type} is the live schema object, so an item that follows a {@code NAME} rename in the same statement
    * operates on the renamed type rather than on a stale lookup of the name the statement was written with.
+   * <p>
+   * {@link #checkItemsResolve} anticipates, before the first item runs, every refusal of a name this method can give: an item that
+   * starts resolving a name differently here, or changes which names a later item can see, has to be followed there too.
    */
   private void applyItem(final CommandContext context, final DocumentType type, final Item item,
       final ResultInternal result) {

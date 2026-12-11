@@ -179,6 +179,36 @@ class AlterTypeRefusedItemLeavesNothingTest extends TestHelper {
   }
 
   @Test
+  void aRenameWhoseBucketWouldTakeTheNameOfAnExistingBucketLeavesNoCustomValue() {
+    database.command("sql", "CREATE VERTEX TYPE T").close();
+    database.command("sql", "CREATE BUCKET Z_0").close();
+
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE T CUSTOM k = 1, NAME Z")).isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("Z_0");
+
+    final DocumentType t = database.getSchema().getType("T");
+    assertThat(t.getCustomKeys()).isEmpty();
+    assertThat(t.getBuckets(false)).extracting(Bucket::getName).containsExactly("T_0");
+    assertThat(database.getSchema().existsType("Z")).isFalse();
+  }
+
+  /** A super type named by one of the type's own aliases is the type itself, which the item accepts and ignores. */
+  @Test
+  void aSuperTypeNamedByAnAliasOfTheTypeItselfIsNotRefused() {
+    database.command("sql", "CREATE VERTEX TYPE T").close();
+    database.command("sql", "ALTER TYPE T ALIASES Ta").close();
+
+    database.command("sql", "ALTER TYPE T CUSTOM k = 1, SUPERTYPE +Ta").close();
+    // An alias the statement itself gives, in front of the item that names it
+    database.command("sql", "ALTER TYPE T ALIASES Tb, SUPERTYPE +Tb").close();
+
+    final DocumentType t = database.getSchema().getType("T");
+    assertThat(t.getCustomValue("k")).isEqualTo(1);
+    assertThat(t.getAliases()).containsExactly("Tb");
+    assertThat(t.getSuperTypes()).isEmpty();
+  }
+
+  @Test
   void aSuperTypeNamedByAnAliasTheStatementGaveUpLeavesTheTypeAlone() {
     database.command("sql", "CREATE VERTEX TYPE T").close();
     database.command("sql", "CREATE VERTEX TYPE U").close();
