@@ -18,6 +18,7 @@
  */
 package com.arcadedb.serializer;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -1288,6 +1289,69 @@ class JsonTemporalSerializationTest {
     void theDefaultPatternStillShowsTheColumnPrecision() {
       final JSONObject json = render(Type.DATETIME, LocalDateTime.of(2020, 1, 2, 10, 30));
       assertThat(json.getString("date")).isEqualTo("2020-01-02 10:30:00.000");
+    }
+
+    @Test
+    void quotedLettersAndEscapedQuotesAreNotFields() {
+      // the 'S' is a literal, not a fraction to widen, and the s of 'it''s' is a literal too: '' is a quote inside a literal
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd'S'HH:mm:ss 'it''s'");
+      final JSONObject json = render(Type.DATETIME, LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_000_000));
+      assertThat(json.getString("date")).isEqualTo("2020-01-02S10:30:00.123 it's");
+      assertThat(json.getJSONArray("inList").getString(0)).isEqualTo("2020-01-02S10:30:00.123 it's");
+    }
+
+    @Test
+    void quotedLettersAndEscapedQuotesRenderAWholeSecondAsWrittenAndReadBack() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd'S'HH:mm:ss 'it''s'");
+      final LocalDateTime value = LocalDateTime.of(2020, 1, 2, 10, 30);
+      final JSONObject json = render(Type.DATETIME, value);
+      assertThat(json.getString("date")).isEqualTo("2020-01-02S10:30:00 it's");
+
+      database.transaction(() -> database.command("sql", "INSERT INTO V1 SET city = 'copy', date = ?", json.getString("date")));
+      try (final ResultSet rs = database.query("sql", "SELECT date FROM V1 WHERE city = 'copy'")) {
+        assertThat(rs.next().<Object>getProperty("date")).isEqualTo(value);
+      }
+    }
+
+    @Test
+    void aNanoOfSecondFieldIsNotGivenASecondFraction() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd HH:mm:ss.nnnnnnnnn");
+      final JSONObject json = render(Type.DATETIME_NANOS, LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_456_789));
+      assertThat(json.getString("date")).isEqualTo("2020-01-02 10:30:00.123456789");
+    }
+
+    @Test
+    void aJavaUtilDateFollowsTheSameRules() {
+      database.command("sql", "ALTER DATABASE `arcadedb.dateTimeImplementation` 'java.util.Date'");
+      try {
+        database.getSchema().setDateTimeFormat("yyyy-MM-dd HH:mm:ss GG");
+        database.transaction(() -> {
+          database.getSchema().createDocumentType("V1").createProperty("date", Type.DATETIME);
+          database.newDocument("V1").set("city", "whole").set("date", LocalDateTime.of(2020, 1, 2, 10, 30)).save();
+          database.newDocument("V1").set("city", "millis").set("date", LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_000_000)).save();
+        });
+        try (final ResultSet rs = database.query("sql", "SELECT date FROM V1 WHERE city = 'whole'")) {
+          final Result row = rs.next();
+          assertThat(row.<Object>getProperty("date")).isInstanceOf(Date.class);
+          assertThat(new JsonSerializer(database).serializeResult(database, row).getString("date")).isEqualTo("2020-01-02 10:30:00 AD");
+        }
+        try (final ResultSet rs = database.query("sql", "SELECT date FROM V1 WHERE city = 'millis'")) {
+          assertThat(new JsonSerializer(database).serializeResult(database, rs.next()).getString("date"))
+              .isEqualTo("2020-01-02 10:30:00.123 AD");
+        }
+      } finally {
+        database.command("sql", "ALTER DATABASE `arcadedb.dateTimeImplementation` 'java.time.LocalDateTime'");
+      }
+    }
+
+    @Test
+    void alterDatabaseReportsTheSchemaDefaultWhenNoFormatWasSet() {
+      try (final ResultSet rs = database.command("sql", "ALTER DATABASE `arcadedb.dateTimeFormat` 'dd/MM/yyyy HH:mm:ss'")) {
+        assertThat(rs.next().<Object>getProperty("oldValue")).isEqualTo(GlobalConfiguration.DATE_TIME_FORMAT.getDefValue());
+      }
+      try (final ResultSet rs = database.command("sql", "ALTER DATABASE `arcadedb.dateFormat` 'dd/MM/yyyy'")) {
+        assertThat(rs.next().<Object>getProperty("oldValue")).isEqualTo(GlobalConfiguration.DATE_FORMAT.getDefValue());
+      }
     }
 
     @Test

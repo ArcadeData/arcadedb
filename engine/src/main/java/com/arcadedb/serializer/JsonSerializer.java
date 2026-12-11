@@ -83,6 +83,9 @@ public class JsonSerializer {
   // the per-column @props hint is omitted for them; lossy types (LONG, FLOAT, SHORT, BYTE, DECIMAL, temporals, ...) keep it.
   private static final Set<Type> JSON_ROUND_TRIP_FAITHFUL_TYPES = EnumSet.of(Type.BOOLEAN, Type.INTEGER, Type.DOUBLE,
       Type.STRING);
+  // The compiled default, not the runtime value of the setting: only this exact shape is read back with a fraction it does not
+  // spell, by the built-in SQL-timestamp fallback of DateUtils (issue #14883)
+  private static final String    DEFAULT_DATE_TIME_FORMAT = (String) GlobalConfiguration.DATE_TIME_FORMAT.getDefValue();
 
   private boolean  useCollectionSize         = false;
   private boolean  includeVertexEdges        = true;
@@ -1201,13 +1204,13 @@ public class JsonSerializer {
       return DateUtils.format(value, baseDateFormat, "UTC");
 
     if (value instanceof Date date) {
+      final long millisOfSecond = Math.floorMod(date.getTime(), 1000L);
       final ChronoUnit precision = propertyType != null
           ? DateUtils.getPrecisionFromType(propertyType)
-          : DateUtils.getPrecision((int) (Math.floorMod(date.getTime(), 1000L) * 1_000_000L));
-      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision, Math.floorMod(date.getTime(), 1000L) != 0),
-          "UTC");
+          : DateUtils.getPrecision((int) (millisOfSecond * 1_000_000L));
+      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision, millisOfSecond != 0), "UTC");
     }
-    if (!(value instanceof Temporal))
+    if (!(value instanceof Temporal temporal))
       return value;
     final ChronoUnit precision;
     if (propertyType != null && (propertyType == Type.DATETIME_SECOND || propertyType == Type.DATETIME
@@ -1220,8 +1223,7 @@ public class JsonSerializer {
         return value;
       }
     }
-    final boolean hasFraction = value instanceof Temporal temporal && temporal.isSupported(ChronoField.NANO_OF_SECOND)
-        && temporal.get(ChronoField.NANO_OF_SECOND) != 0;
+    final boolean hasFraction = temporal.isSupported(ChronoField.NANO_OF_SECOND) && temporal.get(ChronoField.NANO_OF_SECOND) != 0;
     final String format = expandFormatToPrecision(baseDateTimeFormat, precision, hasFraction);
     if (format.equals(baseDateTimeFormat) && precision == ChronoUnit.SECONDS)
       // No expansion needed and no fractional digits to render: let JSONObject's existing
@@ -1242,11 +1244,10 @@ public class JsonSerializer {
    *   <li>any other pattern with a seconds field: the fraction follows the seconds only when the value has one
    *   ({@code valueHasFraction}). No parser reads a fraction the user's pattern does not have, so a whole second renders exactly in
    *   that pattern and reads back, as it does inside a list;</li>
-   *   <li>no seconds field: the pattern is the user's and is left alone.</li>
+   *   <li>no seconds field, or a sub-second field spelled with {@code n} (nano-of-second) or {@code N} (nano-of-day) rather than
+   *   {@code S}: the pattern is the user's and is left alone. A {@code .SSS} after the seconds would print the fraction twice.</li>
    * </ul>
    */
-  private static final String DEFAULT_DATE_TIME_FORMAT = (String) GlobalConfiguration.DATE_TIME_FORMAT.getDefValue();
-
   private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision, final boolean valueHasFraction) {
     final int needed;
     if (precision == ChronoUnit.MILLIS)
@@ -1264,16 +1265,21 @@ public class JsonSerializer {
     int fractionEnd = -1;
     int fractionLength = 0;
     int secondsEnd = -1;
+    boolean nanoField = false;
     boolean quoted = false;
     for (int i = 0; i < baseFormat.length(); i++) {
       final char c = baseFormat.charAt(i);
       if (c == '\'')
         quoted = !quoted;
-      else if (!quoted && c == 'S') {
+      else if (quoted)
+        continue;
+      else if (c == 'S') {
         fractionLength = i == fractionEnd ? fractionLength + 1 : 1;
         fractionEnd = i + 1;
-      } else if (!quoted && c == 's')
+      } else if (c == 's')
         secondsEnd = i + 1;
+      else if (c == 'n' || c == 'N')
+        nanoField = true;
     }
 
     final int insertAt;
@@ -1283,7 +1289,7 @@ public class JsonSerializer {
         return baseFormat;
       insertAt = fractionEnd;
       insert = "S".repeat(needed - fractionLength);
-    } else if (secondsEnd > 0 && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
+    } else if (secondsEnd > 0 && !nanoField && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
       insertAt = secondsEnd;
       insert = "." + "S".repeat(needed);
     } else
