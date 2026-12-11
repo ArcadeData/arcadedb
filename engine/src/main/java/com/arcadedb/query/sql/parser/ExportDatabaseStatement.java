@@ -124,7 +124,9 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
 
         // THE DUMP HOLDS THE DATABASE AS COMMITTED, NEVER THE CALLER'S PENDING CHANGES, SO IT IS WRITTEN OUTSIDE THE CALLER'S
         // TRANSACTION, WHICH STAYS AS IT WAS (issue #11781 did the same for BACKUP DATABASE). IT USED TO ROLL THAT TRANSACTION BACK
-        // FIRST: THE WRITES MADE BEFORE THE STATEMENT WERE LOST AND THE NEXT STATEMENT FAILED WITH "Transaction not begun"
+        // FIRST: THE WRITES MADE BEFORE THE STATEMENT WERE LOST AND THE NEXT STATEMENT FAILED WITH "Transaction not begun".
+        // ONLY THE STATEMENT IS COVERED: Exporter CALLED DIRECTLY FROM JAVA ON A THREAD WITH A TRANSACTION OPEN STILL ENDS IT.
+        // THE METHOD IS LOOKED UP HERE, NOT INSIDE THE LAMBDA, FOR THE SAME native-image REASON AS IN BackupDatabaseStatement
         final Method exportDatabase = clazz.getMethod("exportDatabase");
         final Map<String, Object> exportResult;
         try {
