@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * #14979: {@code UPDATE ... SET l[i] = v} and {@code SET m.k = v} on a {@code LIST OF <T>} / {@code MAP OF <T>} property wrote the
@@ -130,6 +131,21 @@ class Issue14979NestedSetTypedCollectionTest extends TestHelper {
       database.command("sql", "UPDATE V SET free.a = '2021-03-04' WHERE tag = 'nested'");
     });
     assertThat(load("nested").getMap("free").get("a")).isEqualTo("2021-03-04");
+  }
+
+  @Test
+  void inconvertibleElementIsRefusedAndTheRecordIsLeftAsItWas() {
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE V SET li[0] = 'abc' WHERE tag = 'nested'")))
+        .hasMessageContaining("property 'li'").rootCause().hasMessageContaining("abc");
+    assertThat(load("nested").getList("li")).containsExactly(1);
+  }
+
+  @Test
+  void aModifierThatWritesNoElementIsNotConverted() {
+    // a property name on a List is no element of it: refused by the target, as before, not by the element conversion
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE V SET li.x = 'abc' WHERE tag = 'nested'")))
+        .hasMessageContaining("Unexpected value");
+    assertThat(load("nested").getList("li")).containsExactly(1);
   }
 
   private Document load(final String tag) {
