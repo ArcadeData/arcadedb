@@ -26,8 +26,6 @@ import com.arcadedb.schema.Type;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -84,7 +82,7 @@ public class CsvBatchRecordStream implements BatchRecordStream {
    *               {@code null} reads every column as undeclared
    */
   public CsvBatchRecordStream(final InputStream input, final Schema schema) {
-    this.reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8), 65536);
+    this.reader = BatchInput.strictUtf8Reader(input);
     this.record = new BatchRecord();
     this.schema = schema;
   }
@@ -100,6 +98,7 @@ public class CsvBatchRecordStream implements BatchRecordStream {
         return false;
 
       lineNumber++;
+      BatchInput.requireValidUtf8(line, lineNumber);
 
       if (line.isBlank()) {
         linesSkipped++;

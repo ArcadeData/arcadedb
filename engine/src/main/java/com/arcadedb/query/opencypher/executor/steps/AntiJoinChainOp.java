@@ -567,8 +567,12 @@ public final class AntiJoinChainOp implements CountOp {
       for (final RID m : SelfLoops.connectedVertexRIDs(c, cToM, edgeTypes[1])) {
         if (!buckets[1].contains(m.getBucketId()) || (mFilter != null && !mFilter.acceptsRid(m)))
           continue;
+        // the adjacency of c named it: one a commit deleted since then has no path left (issue #14615)
+        final Vertex mVertex = CSRCountUtils.lookupVertexOrNull(db, m);
+        if (mVertex == null)
+          continue;
         long t1 = 0;
-        for (final RID a : SelfLoops.connectedVertexRIDs(m.asVertex(), mToTags, edgeTypes[0]))
+        for (final RID a : SelfLoops.connectedVertexRIDs(mVertex, mToTags, edgeTypes[0]))
           if (buckets[0].contains(a.getBucketId()) && !targets.contains(a) && (t1Filter == null || t1Filter.acceptsRid(a)))
             t1++;
         total += t1 * t2;
@@ -917,6 +921,15 @@ public final class AntiJoinChainOp implements CountOp {
         frontier = nextFrontier;
       }
 
+      // Case B asks each frontier vertex whether it reaches the anchor, so it holds the anchor once: one a commit deleted since the
+      // scan has no path left
+      Vertex anchorVertex = null;
+      if (!anchorIsSource && frontier.length > 0) {
+        anchorVertex = CSRCountUtils.lookupVertexOrNull(db, anchorRid);
+        if (anchorVertex == null)
+          continue;
+      }
+
       // Apply anti-join, inequality, and compute tail count
       for (final RID target : frontier) {
         // Inequality check
@@ -929,8 +942,10 @@ public final class AntiJoinChainOp implements CountOp {
           if (antiJoinSet.contains(target))
             continue;
         } else {
-          // Case B: anchor is anti-join target — check if frontier node has edge to anchor
-          if (target.asVertex().isConnectedTo(anchorRid.asVertex(), antiJoinDirection, antiJoinEdgeType))
+          // Case B: anchor is anti-join target — check if frontier node has edge to anchor. A frontier vertex deleted by a commit
+          // since the neighbour maps were built is no path
+          final Vertex targetVertex = CSRCountUtils.lookupVertexOrNull(db, target);
+          if (targetVertex == null || targetVertex.isConnectedTo(anchorVertex, antiJoinDirection, antiJoinEdgeType))
             continue;
         }
 
@@ -979,7 +994,10 @@ public final class AntiJoinChainOp implements CountOp {
         }
       }
       // OLTP fallback
-      final Vertex v = (Vertex) db.lookupByRID(vertexRid, true);
+      final Vertex v = CSRCountUtils.lookupVertexOrNull(db, vertexRid);
+      // deleted by a commit since the scan: it has no neighbour left to map
+      if (v == null)
+        continue;
       for (final RID rid : SelfLoops.connectedVertexRIDs(v, direction, edgeType)) {
         if ((targetBuckets == null || targetBuckets.contains(rid.getBucketId()))
             && (targetFilter == null || targetFilter.acceptsRid(rid)))
@@ -1018,9 +1036,11 @@ public final class AntiJoinChainOp implements CountOp {
         final int nodeId = gavProvider != null && targetBuckets[h] == null && targetFilter == null ? gavProvider.getNodeId(vertexRid) : -1;
         if (nodeId >= 0)
           degree = CSRCountUtils.hopDegree(gavProvider, nodeId, directions[h], edgeTypes[h]);
-        else
-          degree = targetDegree((Vertex) db.lookupByRID(vertexRid, true), directions[h], edgeTypes[h], targetBuckets[h],
-              targetFilter);
+        else {
+          // deleted by a commit since the scan: it has no edge left to count, so no path goes through it
+          final Vertex vertex = CSRCountUtils.lookupVertexOrNull(db, vertexRid);
+          degree = vertex != null ? targetDegree(vertex, directions[h], edgeTypes[h], targetBuckets[h], targetFilter) : 0;
+        }
         if (degree == 0) {
           tailCount = 0;
           break;
@@ -1095,7 +1115,10 @@ public final class AntiJoinChainOp implements CountOp {
         continue;
       if (targetFilter != null && !targetFilter.acceptsRid(neighborRid))
         continue;
-      count += countPathsRec(neighborRid.asVertex(), hopIndex + 1, db, sourceRid, antiJoinSet, hopBuckets, filters);
+      // the adjacency named it: one a commit deleted since then has no path left (issue #14615)
+      final Vertex neighbor = CSRCountUtils.lookupVertexOrNull(db, neighborRid);
+      if (neighbor != null)
+        count += countPathsRec(neighbor, hopIndex + 1, db, sourceRid, antiJoinSet, hopBuckets, filters);
     }
     return count;
   }
