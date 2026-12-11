@@ -29,7 +29,8 @@ import static org.assertj.core.api.Assertions.within;
  * A MULTIPOLYGON with a longitude past 180 is read cut at the antimeridian. When one of its polygons lies beyond the cut and touches it
  * (an island written as 180 .. 190) and another one lies before it, the part cut away at 180 is a polygon and a line, a
  * GEOMETRYCOLLECTION that {@code Geometry.union} refuses, so the whole shape was refused as unreadable ("Cannot parse geometry ... Bad
- * X value 190.0").
+ * X value 190.0"). A GEOMETRYCOLLECTION is cut member by member, so a polygon in it touching the cut leaves no line at 180 either,
+ * and a line touching the cut leaves no point on it.
  */
 class GeoAntimeridianTouchingPartsTest extends TestHelper {
   /** A box at 170 .. 175, and one of 10 degrees east of the antimeridian written as 180 .. 190. */
@@ -54,6 +55,34 @@ class GeoAntimeridianTouchingPartsTest extends TestHelper {
     assertThat(value("SELECT geo.within('POINT (170 64)', ?) AS v", shape)).isEqualTo(true);
     assertThat(value("SELECT geo.within('POINT (-179.5 65.5)', ?) AS v", shape)).isEqualTo(true);
     assertThat(value("SELECT geo.within('POINT (-178.5 66.9)', ?) AS v", shape)).isEqualTo(false);
+  }
+
+  @Test
+  void aGeometryCollectionOfPolygonsLeavesNoLineOnTheCut() {
+    final String collection = "GEOMETRYCOLLECTION (POLYGON ((170 0, 175 0, 175 10, 170 10, 170 0)), POLYGON ((180 0, 190 0, 190 10, 180 10, 180 0)))";
+    assertThat(value("SELECT geo.within('POINT (172 5)', ?) AS v", collection)).isEqualTo(true);
+    assertThat(value("SELECT geo.within('POINT (-175 5)', ?) AS v", collection)).isEqualTo(true);
+    assertThat(value("SELECT geo.within('POINT (178 5)', ?) AS v", collection)).isEqualTo(false);
+    // the line the second polygon leaves at x = 180 is not a member of the shape read
+    assertThat(value("SELECT geo.equals(?, ?) AS v", collection, SPLIT)).isEqualTo(true);
+  }
+
+  @Test
+  void aMixedGeometryCollectionHoldsEachMemberToItsOwnDimension() {
+    // a triangle, not a box: geo.equals refuses a collection holding a box written within [-180, 180] (#15440)
+    final String touching = "GEOMETRYCOLLECTION (POINT (0 5), LINESTRING (180 20, 190 25), POLYGON ((180 0, 190 0, 190 10, 180 0)))";
+    final String split = "GEOMETRYCOLLECTION (POINT (0 5), LINESTRING (-180 20, -170 25), POLYGON ((-180 0, -170 0, -170 10, -180 0)))";
+    assertThat(value("SELECT geo.within('POINT (-172 2)', ?) AS v", touching)).isEqualTo(true);
+    assertThat(value("SELECT geo.intersects('POINT (0 5)', ?) AS v", touching)).isEqualTo(true);
+    assertThat(value("SELECT geo.equals(?, ?) AS v", touching, split)).isEqualTo(true);
+  }
+
+  @Test
+  void lineStringsTouchingTheCutFromBeyondLeaveNoPointOnIt() {
+    assertThat(value("SELECT geo.equals(?, ?) AS v", "LINESTRING (180 0, 190 5)", "LINESTRING (-180 0, -170 5)")).isEqualTo(true);
+    assertThat(value("SELECT geo.equals(?, ?) AS v", "MULTILINESTRING ((170 0, 175 5), (180 0, 190 5))",
+        "MULTILINESTRING ((170 0, 175 5), (-180 0, -170 5))")).isEqualTo(true);
+    assertThat(value("SELECT geo.equals(?, ?) AS v", "MULTIPOINT ((170 0), (190 5))", "MULTIPOINT ((170 0), (-170 5))")).isEqualTo(true);
   }
 
   @Test

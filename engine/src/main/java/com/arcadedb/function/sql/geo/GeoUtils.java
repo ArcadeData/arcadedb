@@ -188,18 +188,11 @@ public class GeoUtils {
 
     try {
       final GeometryFactory factory = geometry.getFactory();
-      // a collection of mixed shapes keeps whatever the cut leaves of each member, any other shape only the parts that are what it is
-      final boolean mixed = geometry.getClass() == GeometryCollection.class;
       final List<Geometry> parts = new ArrayList<>(3);
-      for (int shift = -360; shift <= 360; shift += 360) {
+      for (int shift = -360; shift <= 360; shift += 360)
         // the part that lands inside [-180, 180] once moved by 'shift'
-        Geometry part = geometry.intersection(factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)));
-        if (!mixed)
-          part = sameDimension(part, geometry.getDimension(), factory);
-        if (part.isEmpty())
-          continue;
-        parts.add(AffineTransformation.translationInstance(shift, 0).transform(part));
-      }
+        addPartInStrip(geometry, factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)),
+            AffineTransformation.translationInstance(shift, 0), factory, parts);
       // the union of a list takes geometries of every dimension, Geometry.union refuses a collection
       final Geometry result = parts.isEmpty() ? null : UnaryUnionOp.union(parts);
       return result == null ? null : SPATIAL_CONTEXT.getShapeFactory().makeShapeFromGeometry(result);
@@ -209,6 +202,23 @@ public class GeoUtils {
           e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * Adds to {@code parts} what lies of {@code geometry} inside {@code strip}, moved by {@code move}. A GEOMETRYCOLLECTION is cut
+   * member by member, so each member is held to its own dimension: a polygon of a collection that touches the cut from beyond
+   * leaves no line at the antimeridian, as it leaves none in a MULTIPOLYGON.
+   */
+  private static void addPartInStrip(final Geometry geometry, final Geometry strip, final AffineTransformation move,
+      final GeometryFactory factory, final List<Geometry> parts) {
+    if (geometry.getClass() == GeometryCollection.class) {
+      for (int i = 0; i < geometry.getNumGeometries(); i++)
+        addPartInStrip(geometry.getGeometryN(i), strip, move, factory, parts);
+      return;
+    }
+    final Geometry part = sameDimension(geometry.intersection(strip), geometry.getDimension(), factory);
+    if (!part.isEmpty())
+      parts.add(move.transform(part));
   }
 
   /**
