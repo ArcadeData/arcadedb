@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema.trigger;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -37,7 +38,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 class TriggerUpdateOwnRecordTest extends TestHelper {
   @Override
   protected void beginTest() {
-    database.getConfiguration().setValue("arcadedb.userCodeMaxNesting", 20);
+    database.getConfiguration().setValue(GlobalConfiguration.USER_CODE_MAX_NESTING, 20);
     database.command("sql", "CREATE DOCUMENT TYPE T").close();
   }
 
