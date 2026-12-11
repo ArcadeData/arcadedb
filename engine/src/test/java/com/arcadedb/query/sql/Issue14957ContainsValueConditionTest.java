@@ -19,11 +19,15 @@
 package com.arcadedb.query.sql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.parser.Statement;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -53,6 +57,40 @@ class Issue14957ContainsValueConditionTest extends TestHelper {
     assertThat(ids("m CONTAINSVALUE ('x')")).containsExactly(1);
     assertThat(ids("m CONTAINSVALUE (true)")).containsExactly(3);
     assertThat(ids("m CONTAINSVALUE 'x'")).containsExactly(1);
+  }
+
+  /** A map value that is a link is the record it points to, the shape whose verdicts are remembered (issue #13963). */
+  @Test
+  void conditionReadsTheRecordAMapValueLinksTo() {
+    database.command("sql", "CREATE DOCUMENT TYPE Target");
+    database.command("sql", "CREATE DOCUMENT TYPE M");
+    database.command("sql", "CREATE PROPERTY M.m MAP");
+    database.transaction(() -> {
+      final RID red = database.newDocument("Target").set("name", "red").save().getIdentity();
+      final RID blue = database.newDocument("Target").set("name", "blue").save().getIdentity();
+      database.newDocument("M").set("id", 1, "m", Map.of("a", red)).save();
+      database.newDocument("M").set("id", 2, "m", Map.of("a", blue)).save();
+      database.newDocument("M").set("id", 3, "m", Map.of("a", red, "b", blue)).save();
+    });
+
+    assertThat(ids("m CONTAINSVALUE (name = 'red')")).containsExactly(1, 3);
+    assertThat(ids("m CONTAINSVALUE (name = 'blue')")).containsExactly(2, 3);
+    assertThat(ids("m CONTAINSVALUE (name = 'green')")).isEmpty();
+    assertThat(ids("NOT (m CONTAINSVALUE (name = 'red'))")).containsExactly(2);
+    assertThat(idsFromSubquery("m CONTAINSVALUE (name = 'red')")).containsExactly(1, 3);
+  }
+
+  /** The text a statement prints (plans, the statement cache key, a forwarded command) parses back to the condition form. */
+  @Test
+  void conditionFormSurvivesPrintingAndParsingBack() {
+    createRecords(false);
+    final String sql = "SELECT id FROM M WHERE m CONTAINSVALUE (@this = 'x') ORDER BY id";
+    final Statement statement = ((DatabaseInternal) database).getStatementCache().get(sql);
+    final String printed = statement.toString();
+
+    assertThat(printed).contains("CONTAINSVALUE (");
+    assertThat(collect(database.query("sql", printed))).containsExactly(1);
+    assertThat(collect(database.query("sql", statement.copy().toString()))).containsExactly(1);
   }
 
   private void assertConditionForms() {
