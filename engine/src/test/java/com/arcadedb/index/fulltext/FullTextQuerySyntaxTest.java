@@ -19,6 +19,7 @@
 package com.arcadedb.index.fulltext;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -28,13 +29,33 @@ import org.apache.lucene.analysis.LowerCaseFilter;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.analysis.core.WhitespaceTokenizer;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.analysis.standard.StandardTokenizer;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.queryparser.classic.QueryParser;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -460,5 +481,404 @@ class FullTextQuerySyntaxTest extends TestHelper {
         values.add(rs.next().getProperty(property));
     }
     return values;
+  }
+
+  /*
+   * Issue #12165: a phrase matches its terms at the positions the query gives them, within the slop, as Lucene's PhraseQuery does,
+   * and a fuzzy term counts a transposition of two adjacent characters as one edit, as Lucene's FuzzyQuery does by default. The
+   * expected answers are the ones Lucene 10.6 gives on the same documents with the same analyzer.
+   */
+  private void createPhraseDocs() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 3");
+      database.command("sql", "CREATE PROPERTY Doc.k INTEGER");
+      database.command("sql", "CREATE PROPERTY Doc.t STRING");
+      database.command("sql", "CREATE INDEX ON Doc (t) FULL_TEXT");
+      insert("Doc", 1, "machine learning");
+      insert("Doc", 2, "learning machine");
+      insert("Doc", 3, "machine one two three learning");
+      insert("Doc", 4, "learning about machine learning");
+      insert("Doc", 5, "machine machine learning");
+      insert("Doc", 6, "the form");
+      insert("Doc", 7, "tigre");
+
+      database.command("sql", "CREATE DOCUMENT TYPE En");
+      database.command("sql", "CREATE PROPERTY En.k INTEGER");
+      database.command("sql", "CREATE PROPERTY En.t STRING");
+      database.command("sql",
+          "CREATE INDEX ON En (t) FULL_TEXT METADATA {\"analyzer\": \"org.apache.lucene.analysis.en.EnglishAnalyzer\"}");
+      insert("En", 1, "machine of learning");
+      insert("En", 2, "machine learning");
+      insert("En", 3, "machines of the learning");
+
+      database.command("sql", "CREATE DOCUMENT TYPE Article");
+      database.command("sql", "CREATE PROPERTY Article.k INTEGER");
+      database.command("sql", "CREATE PROPERTY Article.title STRING");
+      database.command("sql", "CREATE PROPERTY Article.body STRING");
+      database.command("sql", "CREATE INDEX ON Article (title, body) FULL_TEXT");
+      database.command("sql", "INSERT INTO Article SET k = 1, title = 'machine', body = 'learning'");
+      database.command("sql", "INSERT INTO Article SET k = 2, title = 'notes', body = 'machine learning'");
+    });
+  }
+
+  // Regression: #12165
+  @Test
+  void aPhraseMatchesItsTermsInOrderAndAdjacent() {
+    createPhraseDocs();
+    assertThat(search("Doc", "\"machine learning\"").keySet()).containsExactlyInAnyOrder(1, 4, 5);
+    assertThat(search("Doc", "\"learning machine\"").keySet()).containsExactly(2);
+    assertThat(search("Doc", "\"machine machine\"").keySet()).containsExactly(5);
+  }
+
+  // Regression: #12165
+  @Test
+  void theSlopBoundsHowFarTheTermsMayMove() {
+    createPhraseDocs();
+    assertThat(search("Doc", "\"machine learning\"~1").keySet()).containsExactlyInAnyOrder(1, 4, 5);
+    assertThat(search("Doc", "\"machine learning\"~2").keySet()).containsExactlyInAnyOrder(1, 2, 4, 5);
+    assertThat(search("Doc", "\"machine learning\"~3").keySet()).containsExactlyInAnyOrder(1, 2, 3, 4, 5);
+    assertThat(search("Doc", "\"learning machine\"~2").keySet()).containsExactlyInAnyOrder(1, 2, 4, 5);
+    // a term repeated in the phrase needs as many occurrences
+    assertThat(search("Doc", "\"machine machine\"~1").keySet()).containsExactly(5);
+    assertThat(search("Doc", "\"learning learning\"~3").keySet()).containsExactly(4);
+  }
+
+  // Regression: #12165
+  /**
+   * A phrase repeating one term many times, with a large slop, over a record holding the term as often: placing the repeated term
+   * must not try every order of its positions (review of #12180). The timeout is a hang detector only.
+   */
+  @Test
+  @Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void aPhraseRepeatingATermIsPlacedWithoutTryingEveryOrder() {
+    createPhraseDocs();
+    final String machines = "machine ".repeat(12);
+    database.transaction(() -> {
+      insert("Doc", 20, machines + "filler ".repeat(200) + "learning");
+      insert("Doc", 21, machines + "learning");
+    });
+    // the twelve terms and learning fit within the slop in record 21 only: in record 20 learning is 200 positions away
+    assertThat(search("Doc", "\"" + machines + "learning\"~100").keySet()).containsExactly(21);
+    assertThat(search("Doc", "\"" + machines + "learning\"").keySet()).containsExactly(21);
+    // repeated terms around another one, as Lucene 10.6 answers them on the same records
+    assertThat(search("Doc", "\"machine learning machine\"~2").keySet()).containsExactlyInAnyOrder(5, 21);
+    assertThat(search("Doc", "\"machine machine machine\"~3").keySet()).containsExactlyInAnyOrder(20, 21);
+    assertThat(search("Doc", "\"machine machine\"~1").keySet()).containsExactlyInAnyOrder(5, 20, 21);
+  }
+
+  // Regression: #12165
+  @Test
+  void aStopWordKeepsItsPlaceInThePhrase() {
+    createPhraseDocs();
+    assertThat(search("En", "\"machine of learning\"").keySet()).containsExactly(1);
+    assertThat(search("En", "\"machine the learning\"").keySet()).containsExactly(1);
+    assertThat(search("En", "\"machine learning\"").keySet()).containsExactly(2);
+    assertThat(search("En", "\"machine learning\"~1").keySet()).containsExactlyInAnyOrder(1, 2);
+    assertThat(search("En", "\"machines learning\"").keySet()).containsExactly(2);
+  }
+
+  // Regression: #12165
+  @Test
+  void aPhraseDoesNotSpanTwoProperties() {
+    createPhraseDocs();
+    assertThat(searchIndex("Article", "Article[title,body]", "\"machine learning\"").keySet()).containsExactly(2);
+    assertThat(searchIndex("Article", "Article[title,body]", "body:\"machine learning\"").keySet()).containsExactly(2);
+    assertThat(searchIndex("Article", "Article[title,body]", "title:\"machine learning\"").keySet()).isEmpty();
+  }
+
+  // Regression: #12165
+  @Test
+  void aFuzzyTermCountsATranspositionAsOneEdit() {
+    createPhraseDocs();
+    assertThat(search("Doc", "from~1").keySet()).containsExactly(6);
+    assertThat(search("Doc", "teh~1").keySet()).containsExactly(6);
+    assertThat(search("Doc", "tiger~1").keySet()).containsExactly(7);
+    // two transpositions are two edits
+    assertThat(search("Doc", "mahcien~1").keySet()).isEmpty();
+    assertThat(search("Doc", "mahcien~2").keySet()).containsExactlyInAnyOrder(1, 2, 3, 4, 5);
+  }
+
+  // Regression: #12165
+  @Test
+  void thePerRecordEvaluationAgreesWithTheIndex() {
+    createPhraseDocs();
+    final String rids = database.query("sql", "SELECT @rid AS rid FROM Doc").stream()
+        .map(r -> r.getProperty("rid").toString()).collect(Collectors.joining(", ", "[", "]"));
+    for (final String query : List.of("\"machine learning\"", "\"learning machine\"~2", "machine \"learning machine\"", "from~1"))
+      assertThat(search(rids, query)).as(query).isEqualTo(search("Doc", query));
+  }
+
+  // Regression: #12165
+  @Test
+  void aPhraseSeesTheRecordsOfTheOpenTransaction() {
+    createPhraseDocs();
+    database.transaction(() -> {
+      insert("Doc", 8, "deep machine learning");
+      database.command("sql", "UPDATE Doc SET t = 'learning, then machine' WHERE k = 1");
+      assertThat(search("Doc", "\"machine learning\"").keySet()).containsExactlyInAnyOrder(4, 5, 8);
+    });
+  }
+
+  // Regression: #12165
+  @Test
+  void fuzzyDistanceWithTranspositionsCountsASwapAsOneEdit() {
+    createPhraseDocs();
+    assertThat(FullTextQueryExecutor.fuzzyDistance("from", "form", true, 2)).isEqualTo(1);
+    assertThat(FullTextQueryExecutor.fuzzyDistance("abcd", "abcd", true, 2)).isZero();
+    assertThat(FullTextQueryExecutor.fuzzyDistance("kitten", "sitting", true, 3)).isEqualTo(3);
+  }
+
+  // Regression: #12165
+  @Test
+  void fuzzyDistanceWithoutTranspositionsCountsASwapAsTwoEdits() {
+    createPhraseDocs();
+    assertThat(FullTextQueryExecutor.fuzzyDistance("from", "form", false, 2)).isEqualTo(2);
+    assertThat(FullTextQueryExecutor.fuzzyDistance("from", "form", false, 1)).isEqualTo(2);
+    assertThat(FullTextQueryExecutor.fuzzyDistance("kitten", "sitting", false, 3)).isEqualTo(3);
+  }
+
+  // Regression: #12165
+  @Test
+  void fuzzyDistanceCountsCodePoints() {
+    createPhraseDocs();
+    // a surrogate pair is one character, so replacing it is one edit
+    assertThat(FullTextQueryExecutor.fuzzyDistance("a😀b", "a😁b", true, 2)).isEqualTo(1);
+    assertThat(FullTextQueryExecutor.fuzzyDistance("a😀b", "ab", true, 2)).isEqualTo(1);
+  }
+
+  // Regression: #12165
+  @Test
+  void fuzzyDistanceGivesUpWhenTheLengthsDifferByMoreThanTheMaximum() {
+    createPhraseDocs();
+    assertThat(FullTextQueryExecutor.fuzzyDistance("a", "abcd", true, 1)).isEqualTo(2);
+    assertThat(FullTextQueryExecutor.fuzzyDistance("abcdef", "a", false, 2)).isEqualTo(3);
+  }
+
+  // Regression: #12165
+  @Test
+  void tokenPositionsOfAListAreSeparatedByTheAnalyzerGap() {
+    createPhraseDocs();
+    final int gap = 100;
+    final Analyzer analyzer = new Analyzer() {
+      @Override
+      protected TokenStreamComponents createComponents(final String fieldName) {
+        final Tokenizer tokenizer = new StandardTokenizer();
+        return new TokenStreamComponents(tokenizer, new LowerCaseFilter(tokenizer));
+      }
+
+      @Override
+      public int getPositionIncrementGap(final String fieldName) {
+        return gap;
+      }
+    };
+    final Set<String> wanted = Set.of("machine", "learning", "deep");
+    // one element: adjacent tokens
+    Map<String, int[]> positions = LSMTreeFullTextIndex.tokenPositions(analyzer, "machine learning", wanted);
+    assertThat(positionsOf(positions, "machine")).containsExactly(0);
+    assertThat(positionsOf(positions, "learning")).containsExactly(1);
+
+    // two elements: the second sequence starts one gap after the first one ended, so a phrase does not cross them
+    positions = LSMTreeFullTextIndex.tokenPositions(analyzer, List.of("machine", "learning deep machine"), wanted);
+    assertThat(positionsOf(positions, "machine")).containsExactly(0, gap + 3);
+    assertThat(positionsOf(positions, "learning")).containsExactly(gap + 1);
+    assertThat(positionsOf(positions, "deep")).containsExactly(gap + 2);
+
+    // an array behaves as a list, a null element is skipped without a gap
+    positions = LSMTreeFullTextIndex.tokenPositions(analyzer, new Object[] { "machine", null, "learning" }, wanted);
+    assertThat(positionsOf(positions, "machine")).containsExactly(0);
+    assertThat(positionsOf(positions, "learning")).containsExactly(gap + 1);
+  }
+
+  private static int[] positionsOf(final Map<String, int[]> positions, final String token) {
+    final int[] list = positions.get(token);
+    assertThat(list).as(token).isNotNull();
+    return Arrays.copyOfRange(list, 1, 1 + list[0]);
+  }
+
+  private void insert(final String type, final int k, final String text) {
+    database.command("sql", "INSERT INTO " + type + " SET k = ?, t = ?", k, text);
+  }
+
+  private Map<Integer, Float> search(final String target, final String query) {
+    return searchIndex(target, target.startsWith("[") ? "Doc[t]" : target + "[t]", query);
+  }
+
+  private Map<Integer, Float> searchIndex(final String target, final String index, final String query) {
+    final ResultSet rs = database.query("sql",
+        "SELECT k, $score AS s FROM " + target + " WHERE SEARCH_INDEX('" + index + "', :q) = true", Map.of("q", query));
+    final Map<Integer, Float> scores = new HashMap<>();
+    while (rs.hasNext()) {
+      final Result row = rs.next();
+      scores.put(row.<Integer>getProperty("k"), ((Number) row.getProperty("s")).floatValue());
+    }
+    return scores;
+  }
+
+  /*
+   * Issue #12474: a prohibited clause beside optional ones ({@code foo -bar}) answers the records matching the optional clauses less
+   * the prohibited ones, as Lucene does, in every bucket: a bucket where no optional clause matched answered all its records but the
+   * prohibited ones. A prohibited clause excludes from the group it is written in, not from the whole query, so
+   * {@code (foo -bar) baz} answers a record holding {@code bar baz}, as Lucene does. The expected answers are the ones Lucene gives
+   * on the same documents with the same analyzer and parser.
+   * <p>
+   * Every query is run through each path the search takes: a BM25 index over several buckets (bucket-local matching, type-wide
+   * scoring), a BM25 index over one bucket, a CLASSIC index over several buckets, and the per-record evaluation of a RID list.
+   */
+  // Inserted in this order into 4 buckets taken in turn: every record holding foo lands in the first bucket, so the 3 others hold
+  // none
+  private static final String[] TEXTS = { "foo", "bar", "baz", "qux", "foo bar", "bar baz", "baz qux", "other0", "foo baz", "other1",
+      "other2", "other3", "foo bar baz", "other4", "other5", "other6", "other7" };
+
+  /** The types, each with a full-text index on {@code t}: BM25 over 4 buckets, BM25 over 1 bucket, CLASSIC over 4 buckets. */
+  private static final List<String> TYPES = List.of("Multi", "Single", "Classic");
+
+  /** Queries with a prohibited clause, answered by Lucene as by ArcadeDB. */
+  private static final List<String> QUERIES = List.of(//
+      "foo -bar",//
+      "nomatch -bar",//
+      "foo -nomatch",//
+      "(foo -bar) baz",//
+      "baz (foo -bar)",//
+      "foo baz -bar",//
+      "+foo -bar",//
+      "+foo +baz -bar",//
+      "foo AND NOT bar",//
+      "foo OR baz NOT bar",//
+      "(foo -bar) (baz -qux)",//
+      "+(foo -bar) +baz",//
+      "foo -(bar -baz)",//
+      "foo -(bar baz)",//
+      "foo* -bar",//
+      "fo~1 -bar",//
+      "\"foo bar\" -baz",//
+      "other* -other3",//
+      "qux -(baz -foo)");
+
+  private void createProhibitedClauseTypes() {
+    database.transaction(() -> {
+      createType("Multi", 4, "");
+      createType("Single", 1, "");
+      createType("Classic", 4, " METADATA {\"similarity\": \"CLASSIC\"}");
+      for (final String type : TYPES)
+        for (int k = 0; k < TEXTS.length; k++)
+          database.command("sql", "INSERT INTO " + type + " SET k = ?, t = ?", k, TEXTS[k]);
+    });
+  }
+
+  // Regression: #12474
+  @Test
+  void aProhibitedClauseBesideOptionalOnesAnswersOnlyTheirMatches() {
+    createProhibitedClauseTypes();
+    // the case of the issue: 'foo -bar' answered every record of a bucket holding no foo, less bar. Buckets holding no foo exist
+    for (final String type : List.of("Multi", "Classic"))
+      assertThat(database.query("sql", "SELECT @rid AS rid FROM " + type + " WHERE t LIKE '%foo%'").stream()
+          .map(r -> r.<RID>getProperty("rid").getBucketId()).collect(Collectors.toSet())).as(type).hasSize(1);
+    for (final String type : TYPES) {
+      assertThat(searchProhibited(type, "foo -bar").keySet()).as(type).containsExactlyInAnyOrder(0, 8);
+      assertThat(searchProhibited(type, "nomatch -bar").keySet()).as(type).isEmpty();
+    }
+  }
+
+  // Regression: #12474
+  @Test
+  void everyPathAnswersAsLucene() throws Exception {
+    createProhibitedClauseTypes();
+    final Map<String, Set<Integer>> lucene = lucene(QUERIES);
+    for (final String query : QUERIES)
+      for (final String type : TYPES)
+        assertThat(searchProhibited(type, query).keySet()).as(type + ": " + query).isEqualTo(lucene.get(query));
+  }
+
+  // Regression: #12474
+  @Test
+  void aProhibitedClauseExcludesFromItsOwnGroupOnly() {
+    createProhibitedClauseTypes();
+    // bar baz (5) and foo bar baz (12) match baz: the -bar of the other group does not exclude them
+    for (final String type : TYPES)
+      assertThat(searchProhibited(type, "(foo -bar) baz").keySet()).as(type).containsExactlyInAnyOrder(0, 2, 5, 6, 8, 12);
+  }
+
+  // Regression: #12474
+  @Test
+  void thePerRecordEvaluationAgreesWithTheIndexProhibited() {
+    createProhibitedClauseTypes();
+    for (final String type : List.of("Multi", "Single")) {
+      final String rids = database.query("sql", "SELECT @rid AS rid FROM " + type).stream()
+          .map(r -> r.getProperty("rid").toString()).collect(Collectors.joining(", ", "[", "]"));
+      for (final String query : QUERIES)
+        assertThat(searchIndexProhibited(rids, type + "[t]", query)).as(type + ": " + query).isEqualTo(searchProhibited(type, query));
+    }
+  }
+
+  // Regression: #12474
+  /**
+   * A query made only of prohibited clauses answers every record but their matches, where Lucene answers nothing: an ArcadeDB
+   * extension, kept, and a group made only of prohibited clauses is that complement too.
+   */
+  @Test
+  void aPurelyProhibitedQueryStillAnswersTheComplement() {
+    createProhibitedClauseTypes();
+    final Set<Integer> all = new HashSet<>();
+    for (int k = 0; k < TEXTS.length; k++)
+      all.add(k);
+    final Set<Integer> withoutBar = new HashSet<>(all);
+    withoutBar.removeAll(Set.of(1, 4, 5, 12));
+    for (final String type : TYPES) {
+      assertThat(searchProhibited(type, "-bar").keySet()).as(type).isEqualTo(withoutBar);
+      assertThat(searchProhibited(type, "-nomatch").keySet()).as(type).isEqualTo(all);
+      // a group of prohibited clauses, required beside a positive clause: foo less bar
+      assertThat(searchProhibited(type, "+foo +(-bar)").keySet()).as(type).containsExactlyInAnyOrder(0, 8);
+      // a prohibited group of prohibited clauses is a double negation: foo and bar
+      assertThat(searchProhibited(type, "foo -(-bar)").keySet()).as(type).containsExactlyInAnyOrder(4, 12);
+    }
+  }
+
+  private void createType(final String type, final int buckets, final String metadata) {
+    database.command("sql", "CREATE DOCUMENT TYPE " + type + " BUCKETS " + buckets);
+    database.command("sql", "CREATE PROPERTY " + type + ".k INTEGER");
+    database.command("sql", "CREATE PROPERTY " + type + ".t STRING");
+    database.command("sql", "CREATE INDEX ON " + type + " (t) FULL_TEXT" + metadata);
+  }
+
+  private Map<Integer, Float> searchProhibited(final String type, final String query) {
+    return searchIndexProhibited(type, type + "[t]", query);
+  }
+
+  private Map<Integer, Float> searchIndexProhibited(final String target, final String index, final String query) {
+    final Map<Integer, Float> scores = new HashMap<>();
+    try (final ResultSet rs = database.query("sql",
+        "SELECT k, $score AS s FROM " + target + " WHERE SEARCH_INDEX('" + index + "', :q) = true", Map.of("q", query))) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        scores.put(row.<Integer>getProperty("k"), ((Number) row.getProperty("s")).floatValue());
+      }
+    }
+    return scores;
+  }
+
+  /** What Lucene answers for each query, on the same texts, with the same analyzer and the same parser. */
+  private static Map<String, Set<Integer>> lucene(final List<String> queries) throws Exception {
+    final Map<String, Set<Integer>> answers = new HashMap<>();
+    try (final ByteBuffersDirectory directory = new ByteBuffersDirectory(); final StandardAnalyzer analyzer = new StandardAnalyzer()) {
+      try (final IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig(analyzer))) {
+        for (int k = 0; k < TEXTS.length; k++) {
+          final Document document = new Document();
+          document.add(new StoredField("k", k));
+          document.add(new TextField("t", TEXTS[k], Field.Store.NO));
+          writer.addDocument(document);
+        }
+      }
+      try (final DirectoryReader reader = DirectoryReader.open(directory)) {
+        final IndexSearcher searcher = new IndexSearcher(reader);
+        final StoredFields storedFields = searcher.storedFields();
+        for (final String query : queries) {
+          final Set<Integer> keys = new HashSet<>();
+          for (final ScoreDoc hit : searcher.search(new QueryParser("t", analyzer).parse(query), 1000).scoreDocs)
+            keys.add(storedFields.document(hit.doc).getField("k").numericValue().intValue());
+          answers.put(query, keys);
+        }
+      }
+    }
+    return answers;
   }
 }

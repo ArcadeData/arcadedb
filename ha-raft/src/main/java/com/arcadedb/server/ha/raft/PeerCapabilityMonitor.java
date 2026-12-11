@@ -134,6 +134,12 @@ final class PeerCapabilityMonitor {
       // Never let the scheduled task die, for the reason refreshPeerCapabilities gives for its own catch
       LogManager.instance().log(ha, Level.WARNING, "Could not run the owed security seed again: %s", e.getMessage());
     }
+    try {
+      ha.askAgainIfSecurityUnconfirmed();
+    } catch (final Exception e) {
+      LogManager.instance().log(ha, Level.WARNING, "Could not ask the leader to confirm the security documents: %s",
+          e.getMessage());
+    }
   }
 
   /** Whether the capability refresh is running, so a test can pin that a role change does not end it (#7549). */

@@ -133,6 +133,10 @@ public final class VectorSearch {
     final Document document;
     if (embeddedRecord instanceof final Document candidate) {
       document = candidate;
+    } else if (embeddedRecord == null && row.hasProperty("record")) {
+      // The row of vector.neighbors found its record replaced by one that took its RID since the search (issue #14881): looked up
+      // by RID it would answer the other record's properties under this row's distance, so it is skipped like the other stale hits
+      return;
     } else {
       try {
         final Object loaded = database.lookupByRID(rid, true);
