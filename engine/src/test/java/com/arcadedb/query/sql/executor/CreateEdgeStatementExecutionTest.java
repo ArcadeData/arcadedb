@@ -28,6 +28,8 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -408,13 +410,20 @@ public class CreateEdgeStatementExecutionTest extends TestHelper {
   /**
    * Issue #14809: a TO vertex named several times gets one edge, also when the FROM vertex had no outgoing edge before the
    * statement. The first edge created the vertex's first edge-list chunk, which the FROM vertex the statement loaded before it
-   * did not see, so every repeat got an edge of its own (or a DuplicatedKeyException with a UNIQUE (@out, @in) index).
+   * did not see, so every repeat got an edge of its own (or a DuplicatedKeyException with a UNIQUE (@out, @in) index). Each
+   * case runs in a database of its own, so the FROM vertex has no outgoing edge at all before the statement: one that already
+   * has one is the case that always worked. The vertices are committed first, so the statement loads them from their records.
    */
-  @Test
-  void createEdgeIfNotExistsWithRepeatedToVertex() {
+  @ParameterizedTest
+  @ValueSource(strings = { "RECORD", "UNIQUE_INDEX", "LIGHTWEIGHT" })
+  void createEdgeIfNotExistsWithRepeatedToVertex(final String edgeKind) {
+    endAutoStartedTransaction();
     database.getSchema().createVertexType("RepV");
-    database.getSchema().createEdgeType("RepE");
-    database.getSchema().createEdgeType("RepU").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "@out", "@in");
+    switch (edgeKind) {
+      case "RECORD" -> database.getSchema().createEdgeType("RepE");
+      case "UNIQUE_INDEX" -> database.getSchema().createEdgeType("RepE").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "@out", "@in");
+      default -> database.getSchema().buildEdgeType().withName("RepE").withLightweight(true).create();
+    }
 
     final String[] rids = new String[2];
     database.transaction(() -> {
@@ -422,14 +431,18 @@ public class CreateEdgeStatementExecutionTest extends TestHelper {
       rids[1] = database.newVertex("RepV").save().getIdentity().toString();
     });
 
-    for (final String edgeType : new String[] { "RepE", "RepU" }) {
-      final List<Result> rows = new ArrayList<>();
-      database.transaction(() -> rows.addAll(database.command("sql",
-          "CREATE EDGE " + edgeType + " FROM " + rids[0] + " TO [" + rids[1] + ", " + rids[1] + ", " + rids[1] + "] IF NOT EXISTS")
-          .stream().toList()));
-      assertThat(rows).as(edgeType).hasSize(3);
-      assertThat(rows.stream().map(Result::getIdentity).distinct().count()).as(edgeType).isEqualTo(1);
-      assertThat(database.countType(edgeType, false)).as(edgeType).isEqualTo(1);
+    final List<Result> rows = new ArrayList<>();
+    database.transaction(() -> rows.addAll(database.command("sql",
+        "CREATE EDGE RepE FROM " + rids[0] + " TO [" + rids[1] + ", " + rids[1] + ", " + rids[1] + "] IF NOT EXISTS").stream().toList()));
+
+    assertThat(rows).hasSize(3);
+    assertThat(database.query("sql", "SELECT out('RepE').size() AS n FROM " + rids[0]).next().<Number>getProperty("n").intValue())
+        .isEqualTo(1);
+    assertThat(database.query("sql", "SELECT in('RepE').size() AS n FROM " + rids[1]).next().<Number>getProperty("n").intValue())
+        .isEqualTo(1);
+    if (!"LIGHTWEIGHT".equals(edgeKind)) {
+      assertThat(rows.stream().map(Result::getIdentity).distinct().count()).isEqualTo(1);
+      assertThat(database.countType("RepE", false)).isEqualTo(1);
     }
   }
 
@@ -439,6 +452,7 @@ public class CreateEdgeStatementExecutionTest extends TestHelper {
    */
   @Test
   void createLightweightUniqueEdgeWithRepeatedToVertex() {
+    endAutoStartedTransaction();
     database.getSchema().createVertexType("RepLV");
     database.getSchema().buildEdgeType().withName("RepL").withLightweight(true).withUnique(true).create();
 
@@ -459,5 +473,16 @@ public class CreateEdgeStatementExecutionTest extends TestHelper {
         .isEqualTo(0);
     assertThat(database.query("sql", "SELECT out('RepL').size() AS n FROM " + rids[2]).next().<Number>getProperty("n").intValue())
         .isEqualTo(1);
+  }
+
+  /**
+   * This class runs every test inside one transaction it begins itself ({@code autoStartTx}), where the vertices a test creates
+   * are the very instances the statement later reads and modifies, so a stale handle can never be observed. The #14809 tests
+   * commit it, so that each {@code database.transaction(...)} they run is a transaction of its own that loads the FROM vertex
+   * from the committed record.
+   */
+  private void endAutoStartedTransaction() {
+    if (database.isTransactionActive())
+      database.commit();
   }
 }
