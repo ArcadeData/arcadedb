@@ -3994,6 +3994,8 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     // An OFF view marked STALE by a commit kept no delta of what it missed: no merge can bring it up to date, so a view that leaves
     // OFF while STALE would stay STALE and unserved, whatever it is committed after, until an explicit REBUILD
     if (newMode != UpdateMode.OFF && status == Status.STALE) {
+      LogManager.instance().log(this, Level.INFO, "GraphAnalyticalView '%s': update mode switched to %s while STALE; rebuilding", name,
+          newMode);
       followUpRebuildPending = true;
       rebuildAfterPublication();
     }
