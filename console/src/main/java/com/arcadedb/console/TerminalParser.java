@@ -27,7 +27,8 @@ import java.util.Locale;
 
 /**
  * Splits the text typed on the console (or read from a script) into the single commands to execute. The separator is the
- * semicolon, but a semicolon found inside a string, a line comment or a block comment is part of the text, not a separator.
+ * semicolon, but a semicolon found inside a string, a back-tick quoted name, a line comment or a block comment is part of the
+ * text, not a separator.
  * Comments are dropped while splitting, so they never reach the query engine (issue #5457).
  * <p>
  * The line comment marker depends on the language in use: SQL uses `--`, while Cypher, Gremlin and Mongo use `//`. This matters
@@ -50,23 +51,34 @@ import java.util.Locale;
  * The words this parser produces are handed to the query engine, and the engine, not the console, owns string-literal
  * escaping: consuming one level here made `insert into Doc set p = 'C:\Users\bob'` store `C:Usersbob`, and made any `.sql`
  * script using backslash escaping impossible to replay with `load` (issue #6827). The one place where shell-like unescaping
- * is genuinely wanted is the value of the console's own {@code SET} command, which unescapes it there.
+ * is genuinely wanted is the value of the console's own {@code SET} command, which unescapes it there. The one exception is a
+ * back-tick quoted name with any language but SQL: Cypher writes a back-tick of the name as a doubled back-tick and reads a
+ * backslash in it as a plain character, so there the backslash does not stop the back-tick after it from closing the name.
  */
 public class TerminalParser extends DefaultParser {
   private static final String SQL_LINE_COMMENT   = "--";
   private static final String OTHER_LINE_COMMENT = "//";
 
-  private String  lineComment           = SQL_LINE_COMMENT;
-  private boolean lineCommentNeedsBlank = true;
-  private boolean scriptBlocks          = true;
-  private boolean blockCommentOpen      = false;
-  private int     unbalancedBraceOffset = -1;
+  private String  lineComment                = SQL_LINE_COMMENT;
+  private boolean lineCommentNeedsBlank      = true;
+  private boolean scriptBlocks               = true;
+  private boolean backTickEscapedByBackslash = true;
+  private boolean blockCommentOpen           = false;
+  private int     unbalancedBraceOffset      = -1;
 
   public TerminalParser() {
     // THE BACK-TICK QUOTES AN IDENTIFIER IN SQL AND IN CYPHER, AND WHAT IS INSIDE IT IS NAME, NOT SYNTAX: A ';', A QUOTE CHARACTER, A
     // COMMENT MARKER OR A BRACE IN A `QUOTED NAME` MUST NOT SPLIT THE STATEMENT, HIDE THE REST OF THE LINE OR MAKE THE FOLLOWING
-    // STATEMENTS PART OF A STRING. THE DEFAULT QUOTE CHARACTERS OF THE PARSER ARE ONLY ' AND "
+    // STATEMENTS PART OF A STRING. THE DEFAULT QUOTE CHARACTERS OF THE PARSER ARE ONLY ' AND " (ISSUE #14435)
     setQuoteChars(new char[] { '\'', '"', '`' });
+  }
+
+  /**
+   * Returns true if a backslash escapes the back-tick that follows it inside a back-tick quoted name, i.e. if the language in use
+   * is SQL. {@link ConsoleCredentials} needs it to find the statements of a line the same way this parser does.
+   */
+  public boolean isBackTickEscapedByBackslash() {
+    return backTickEscapedByBackslash;
   }
 
   /**
@@ -98,6 +110,9 @@ public class TerminalParser extends DefaultParser {
     // IF/FOREACH/WHILE BLOCKS ARE SQL SCRIPT: WITH THE OTHER LANGUAGES A BRACE PAIR (A CYPHER `CALL { ... }` SUBQUERY, A MAP
     // LITERAL) IS ALWAYS PART OF A LONGER STATEMENT (ISSUE #8246)
     scriptBlocks = sql;
+    // THE SQL LEXER ESCAPES A BACK-TICK OF A QUOTED NAME WITH A BACKSLASH (QUOTED_IDENTIFIER), CYPHER ONLY WITH A DOUBLED BACK-TICK
+    // (ESCAPED_SYMBOLIC_NAME): THERE A BACKSLASH IS A CHARACTER OF THE NAME, AND THE BACK-TICK AFTER IT CLOSES THE NAME (ISSUE #14435)
+    backTickEscapedByBackslash = sql;
   }
 
   @Override
@@ -216,7 +231,7 @@ public class TerminalParser extends DefaultParser {
         quoteStart = i;
         current.append(c);
       } else if (quoteStart >= 0) {
-        if (line.charAt(quoteStart) == c && !this.isEscaped(line, i)) {
+        if (line.charAt(quoteStart) == c && ((c == '`' && !backTickEscapedByBackslash) || !this.isEscaped(line, i))) {
           current.append(c);
           quoteStart = -1;
           if (rawWordCursor >= 0 && rawWordLength < 0) {
