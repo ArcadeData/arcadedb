@@ -22,6 +22,8 @@ import com.arcadedb.index.vector.LSMVectorIndexGraphFile;
 import com.arcadedb.index.vector.LSMVectorIndexGraphManifest;
 import com.arcadedb.index.vector.LSMVectorIndexOrdinalMapFile;
 import com.arcadedb.index.vector.LSMVectorIndexPQFile;
+import com.arcadedb.index.vector.LSMVectorIndexSegmentFile;
+import com.arcadedb.index.vector.LSMVectorIndexSegmentList;
 import com.arcadedb.schema.LocalSchema;
 
 /**
@@ -94,14 +96,18 @@ public final class NodeLocalFiles {
   /**
    * True when {@code fileName} is an LSM vector index's node-locally built graph or one of the files derived from it:
    * the {@code .vecgraph} component, the {@code .vecgraphfp} manifest, the {@code .vecordmap} ordinal map and the
-   * {@code .vecpq} product quantization (issue #9751). Matched by the final extension, which is how every one of their
-   * writers names them ({@code <base>.<ext>}); a write in flight ends in {@code .tmp} instead and is not matched here.
+   * {@code .vecpq} product quantization (issue #9751), and the delta segment {@code .vecseg}, {@code .vecsegord} and
+   * {@code .vecsegs} files (issue #13954). Matched by the final extension, which is how every one of their writers names them
+   * ({@code <base>.<ext>}); a write in flight ends in {@code .tmp} instead and is not matched here.
    */
   public static boolean isVectorGraphFileName(final String fileName) {
     return endsWithExtension(fileName, LSMVectorIndexGraphFile.FILE_EXT)
         || endsWithExtension(fileName, LSMVectorIndexGraphManifest.FILE_EXT)
         || endsWithExtension(fileName, LSMVectorIndexOrdinalMapFile.FILE_EXT)
-        || endsWithExtension(fileName, LSMVectorIndexPQFile.FILE_EXT);
+        || endsWithExtension(fileName, LSMVectorIndexPQFile.FILE_EXT)
+        || endsWithExtension(fileName, LSMVectorIndexSegmentFile.GRAPH_EXT)
+        || endsWithExtension(fileName, LSMVectorIndexSegmentFile.IDS_EXT)
+        || endsWithExtension(fileName, LSMVectorIndexSegmentList.FILE_EXT);
   }
 
   /**

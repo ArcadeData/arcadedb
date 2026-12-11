@@ -111,7 +111,8 @@ public class DDLExecutionPlan implements InternalExecutionPlan {
    * DELETE FUNCTION) and for the openCypher schema statements, which the plan above does not wrap (issue #15233).
    */
   public static void reportSchemaChangeSince(final DatabaseInternal database, final long changesBefore) {
-    if (database == null || database.getSchema().getEmbedded().getSaveRequests() == changesBefore)
+    // A database closed or killed by the statement has no schema to ask, and asking would replace the failure that closed it
+    if (database == null || !database.isOpen() || database.getSchema().getEmbedded().getSaveRequests() == changesBefore)
       return;
 
     final DatabaseContext.DatabaseContextTL threadContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());

@@ -133,6 +133,12 @@ class VectorIndexReplayUndo implements IndexReplayConclusion {
    */
   private boolean undone;
 
+  /**
+   * Set when a delta segment cut left this replay's vectors in the buffer because it had not concluded (issue #13954): its
+   * conclusion then asks for the cut again.
+   */
+  volatile boolean heldBackACut;
+
   VectorIndexReplayUndo(final LSMVectorIndex index, final VectorLocationIndex locationsAtReplay) {
     this.index = index;
     this.locationsAtReplay = locationsAtReplay;
@@ -228,6 +234,7 @@ class VectorIndexReplayUndo implements IndexReplayConclusion {
     } finally {
       // After the vectors are taken back: a search that no longer finds a record marked finds its vector gone
       index.putsConcluded(putRids, putCount, bulkPut);
+      index.replayConcluded(this);
     }
   }
 
@@ -238,5 +245,6 @@ class VectorIndexReplayUndo implements IndexReplayConclusion {
   @Override
   public void publishIndexReplay() {
     index.putsConcluded(putRids, putCount, bulkPut);
+    index.replayConcluded(this);
   }
 }

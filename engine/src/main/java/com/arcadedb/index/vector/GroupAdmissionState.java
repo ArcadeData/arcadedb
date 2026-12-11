@@ -106,6 +106,20 @@ public final class GroupAdmissionState {
   }
 
   /**
+   * Whether {@link #admit(Object)} would keep a candidate with the given group key, without admitting it.
+   */
+  public boolean wouldAdmit(final Object groupKey) {
+    if (groupKey == UNRESOLVED)
+      return false;
+    if (onlyGroups != null && !onlyGroups.contains(groupKey))
+      return false;
+    final int existing = perGroup.getOrDefault(groupKey, 0);
+    if (existing == 0 && perGroup.size() >= limit)
+      return false;
+    return existing < groupSize;
+  }
+
+  /**
    * Returns {@code true} when {@code limit} groups have all reached {@code groupSize}, signalling the caller to break
    * out of its scoring loop. O(1).
    */

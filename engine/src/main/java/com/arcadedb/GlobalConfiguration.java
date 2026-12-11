@@ -1656,6 +1656,30 @@ public enum GlobalConfiguration {
       behaviour and is unbounded.""",
       Integer.class, 0),
 
+  VECTOR_INDEX_SEGMENT_SIZE("arcadedb.vectorIndex.segmentSize", SCOPE.DATABASE,
+      """
+      Number of buffered vectors (written since the last full graph rebuild) at which they are drained into a small \
+      immutable on-disk delta segment instead of waiting for the next full rebuild. A segment is a JVector graph \
+      searched at full precision next to the main graph, so the delta buffer stays bounded under a sustained ingest \
+      and a query no longer scans an ever-growing buffer linearly. 0 disables delta segments (the buffer then only \
+      drains through a full rebuild, the behavior before issue #13954).""",
+      Integer.class, 20_000),
+
+  VECTOR_INDEX_MAX_SEGMENTS("arcadedb.vectorIndex.maxSegments", SCOPE.DATABASE,
+      """
+      Maximum number of delta segments an LSM vector index keeps. Past it, the smallest segments are merged into one \
+      on the segment build pool until half as many are left (a cost proportional to the merged segments, not to the \
+      index); a full graph rebuild drops every segment its new graph covers. Every segment is searched on every query, \
+      so this bounds the per-query fan-out: a lower value favors query latency, a higher one favors ingest throughput \
+      (issue #13954).""",
+      Integer.class, 8),
+
+  VECTOR_INDEX_SEGMENT_BUILD_THREADS("arcadedb.vectorIndex.segmentBuildThreads", SCOPE.JVM,
+      """
+      Number of threads of the dedicated pool that builds delta segments, shared by all the vector indexes of the \
+      JVM. Segment builds never use the graph rebuild semaphore nor the JDK common pool (issue #13954).""",
+      Integer.class, 1),
+
   VECTOR_INDEX_DELTA_CACHE_MAX_HEAP_PERCENT("arcadedb.vectorIndex.deltaCacheMaxHeapPercent", SCOPE.DATABASE,
       """
       Share of the JVM heap ceiling (percentage) the automatically sized delta payload caches of ALL the vector \
