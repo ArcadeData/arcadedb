@@ -33,6 +33,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * {@code LIGHTWEIGHT} and {@code UNIQUE} declared on the edge type, through both the schema API and SQL.
@@ -431,6 +432,204 @@ class LightweightEdgeTypeTest extends TestHelper {
 
   private long count(final String sql) {
     try (final ResultSet rs = database.query("sql", sql)) {
+      return ((Number) rs.next().getProperty("c")).longValue();
+    }
+  }
+
+  /*
+   * Issue #12871: a property write on an edge of a {@code LIGHTWEIGHT} type is refused on every path with the same
+   * {@link IllegalArgumentException} openCypher {@code CREATE} raises, the type the HTTP layer answers 400 for (the exception or
+   * its direct cause), and an empty {@code CONTENT} map, which describes no property, creates the edge as openCypher
+   * {@code CREATE (a)-[:K {}]->(b)} and the batch loader already do.
+   */
+  private static final String REFUSAL = "is declared LIGHTWEIGHT, so its edges cannot have properties";
+
+  private void createLightweightK() {
+    database.command("sql", "create vertex type P").close();
+    database.command("sql", "create edge type K lightweight").close();
+    database.transaction(() -> {
+      database.command("sql", "create vertex P set k = 1").close();
+      database.command("sql", "create vertex P set k = 2").close();
+    });
+  }
+
+  // Regression: #12871
+  @Test
+  void anEmptyContentCreatesTheEdge() {
+    createLightweightK();
+    database.transaction(() -> database.command("sql", "create edge K from (select from P where k = 1) to (select from P where k = 2) content {}")
+        .close());
+
+    assertThat(edgeCount()).isEqualTo(1);
+  }
+
+  // Regression: #12871
+  @Test
+  void anEmptyContentParameterCreatesTheEdge() {
+    createLightweightK();
+    database.transaction(() -> database.command("sql",
+        "create edge K from (select from P where k = 1) to (select from P where k = 2) content :props", Map.of("props", Map.of()))
+        .close());
+
+    assertThat(edgeCount()).isEqualTo(1);
+  }
+
+  // Regression: #12871
+  @Test
+  void aContentOfMetadataOnlyCreatesTheEdge() {
+    createLightweightK();
+    // metadata names are skipped by every record's content, so this content writes nothing, like an empty one
+    database.transaction(() -> database.command("sql",
+        "create edge K from (select from P where k = 1) to (select from P where k = 2) content {\"@type\": \"K\", \"@cat\": \"e\"}")
+        .close());
+
+    assertThat(edgeCount()).isEqualTo(1);
+  }
+
+  // Regression: #12871
+  @Test
+  void aContentThatRepointsTheEdgeIsRefused() {
+    createLightweightK();
+    database.transaction(() -> {
+      final MutableEdge created = database.lookupByRID(vertex(1), true).asVertex().modify().newEdge("K", vertex(2));
+      assertTheRefusal(catchThrowable(() -> created.fromMap(Map.of("@in", vertex(1)))));
+      assertTheRefusal(catchThrowable(() -> created.set(Map.of("@type", "K", "x", 1))));
+    });
+  }
+
+  // Regression: #12871
+  @Test
+  void aNullContentWritesNothing() {
+    createLightweightK();
+    database.transaction(() -> {
+      final MutableEdge created = database.lookupByRID(vertex(1), true).asVertex().modify().newEdge("K", vertex(2));
+      assertThat(created.set((Map<String, Object>) null)).isSameAs(created);
+      assertThat(created.fromMap(null)).isSameAs(created);
+      assertThat(created.fromJSON(null)).isSameAs(created);
+      created.merge(null);
+    });
+    assertThat(edgeCount()).isEqualTo(1);
+  }
+
+  // Regression: #12871
+  @Test
+  void aContentWithAPropertyIsRefused() {
+    createLightweightK();
+    assertRefused("sql", "create edge K from (select from P where k = 1) to (select from P where k = 2) content {\"x\": 1}");
+    assertThat(edgeCount()).isZero();
+  }
+
+  // Regression: #12871
+  @Test
+  void aContentParameterWithAPropertyIsRefused() {
+    createLightweightK();
+    final Throwable thrown = catchThrowable(() -> database.transaction(() -> database.command("sql",
+        "create edge K from (select from P where k = 1) to (select from P where k = 2) content :props",
+        Map.of("props", Map.of("x", 1))).close()));
+
+    assertTheRefusal(thrown);
+    assertThat(edgeCount()).isZero();
+  }
+
+  // Regression: #12871
+  @Test
+  void aCreateEdgeSetIsRefused() {
+    createLightweightK();
+    assertRefused("sql", "create edge K from (select from P where k = 1) to (select from P where k = 2) set x = 1");
+    assertThat(edgeCount()).isZero();
+  }
+
+  // Regression: #12871
+  @Test
+  void anUpdateSetIsRefused() {
+    createLightweightK();
+    createEdge();
+    assertRefused("sql", "update K set x = 1");
+  }
+
+  // Regression: #12871
+  @Test
+  void aCypherSetPropertyIsRefused() {
+    createLightweightK();
+    createEdge();
+    assertRefused("opencypher", "MATCH (:P {k: 1})-[r:K]->() SET r.x = 5");
+  }
+
+  // Regression: #12871
+  @Test
+  void aCypherSetMergeMapIsRefused() {
+    createLightweightK();
+    createEdge();
+    assertRefused("opencypher", "MATCH (:P {k: 1})-[r:K]->() SET r += {y: 1}");
+  }
+
+  // Regression: #12871
+  @Test
+  void aCypherSetReplaceMapIsRefused() {
+    createLightweightK();
+    createEdge();
+    assertRefused("opencypher", "MATCH (:P {k: 1})-[r:K]->() SET r = {y: 1}");
+  }
+
+  // Regression: #12871
+  @Test
+  void aCypherSetOnTheEdgeJustCreatedIsRefused() {
+    createLightweightK();
+    assertRefused("opencypher", "MATCH (a:P {k: 1}), (b:P {k: 2}) CREATE (a)-[r:K]->(b) SET r.x = 1");
+    assertThat(edgeCount()).isZero();
+  }
+
+  // Regression: #12871
+  @Test
+  void theEdgeItselfRefusesAPropertyWithTheSameException() {
+    createLightweightK();
+    database.transaction(() -> {
+      final MutableEdge created = database.lookupByRID(vertex(1), true).asVertex().modify().newEdge("K", vertex(2));
+      assertTheRefusal(catchThrowable(() -> created.set("x", 1)));
+      assertTheRefusal(catchThrowable(() -> created.fromMap(Map.of("x", 1))));
+
+      // an empty map describes no property, as for GraphEngine.newEdge
+      assertThat(created.fromMap(Map.of())).isSameAs(created);
+      assertThat(created.set(Map.of())).isSameAs(created);
+      created.merge(Map.of());
+    });
+
+    database.transaction(() -> {
+      final Edge persisted = database.lookupByRID(vertex(1), true).asVertex().getEdges(Vertex.DIRECTION.OUT, "K").iterator().next();
+      assertTheRefusal(catchThrowable(persisted::modify));
+    });
+  }
+
+  private void assertRefused(final String language, final String statement) {
+    assertTheRefusal(catchThrowable(() -> database.transaction(() -> database.command(language, statement).close())));
+  }
+
+  /**
+   * The refusal, as the HTTP layer reads it: the thrown exception or its direct cause is the {@link IllegalArgumentException}
+   * that names the type.
+   */
+  private static void assertTheRefusal(final Throwable thrown) {
+    assertThat(thrown).as("the statement must be refused").isNotNull();
+    final Throwable refusal = thrown instanceof IllegalArgumentException ? thrown : thrown.getCause();
+    assertThat(refusal).as("refused with %s", thrown).isInstanceOf(IllegalArgumentException.class);
+    assertThat(refusal.getMessage()).contains("Edge type 'K' " + REFUSAL);
+  }
+
+  private void createEdge() {
+    database.transaction(
+        () -> database.command("sql", "create edge K from (select from P where k = 1) to (select from P where k = 2)").close());
+    assertThat(edgeCount()).isEqualTo(1);
+  }
+
+  private RID vertex(final int k) {
+    try (final ResultSet rs = database.query("sql", "select from P where k = ?", k)) {
+      return rs.next().getIdentity().get();
+    }
+  }
+
+  private long edgeCount() {
+    // count(), not count(*): the latter answers from the cached bucket counter, and this is the ground truth of the assertions
+    try (final ResultSet rs = database.query("sql", "select count() as c from K")) {
       return ((Number) rs.next().getProperty("c")).longValue();
     }
   }

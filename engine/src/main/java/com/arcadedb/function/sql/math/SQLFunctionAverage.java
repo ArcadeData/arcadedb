@@ -21,11 +21,11 @@ package com.arcadedb.function.sql.math;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.SQLAggregatedFunction;
+import com.arcadedb.query.sql.parser.MathExpression.Operator;
 import com.arcadedb.schema.Type;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
-import java.math.RoundingMode;
 
 /**
  * Compute the average value for a field. Uses the context to save the last average number. When different Number class are used,
@@ -35,12 +35,6 @@ import java.math.RoundingMode;
  */
 public class SQLFunctionAverage extends SQLAggregatedFunction {
   public static final String NAME = "avg";
-
-  /**
-   * Scale used when averaging {@link BigDecimal} values, so the result keeps fractional digits instead of inheriting the
-   * dividend scale (which would truncate to an integer).
-   */
-  private static final int BIG_DECIMAL_SCALE = 10;
 
   // THE CROSS-ROW TOTAL, UNBOXED WHILE THE INPUTS ARE Double, Long OR Integer (#9496)
   private final NumericSum sum          = new NumericSum();
@@ -161,13 +155,13 @@ public class SQLFunctionAverage extends SQLAggregatedFunction {
     if (iSum == null || iTotal == 0)
       return null;
 
-    // BIGDECIMAL KEEPS FULL PRECISION: USE AN EXPLICIT SCALE, OTHERWISE divide() INHERITS THE DIVIDEND SCALE AND TRUNCATES
-    // (e.g. new BigDecimal("10").divide(BigDecimal(3)) -> 3 instead of 3.3333333333).
     if (iSum instanceof BigDecimal decimal) {
       // A long SUM THAT OVERFLOWED WAS WIDENED TO BigDecimal: THE INPUTS WERE NOT DECIMALS, SO THE MEAN IS A DOUBLE LIKE FOR ANY OTHER INTEGRAL INPUT
       if (!iDecimalInput)
         return decimal.divide(new BigDecimal(iTotal), MathContext.DECIMAL128).doubleValue();
-      return decimal.divide(new BigDecimal(iTotal), BIG_DECIMAL_SCALE, RoundingMode.HALF_UP);
+      // THE DECIMAL MEAN IS sum / count AS THE / OPERATOR DIVIDES IT: EXACT WHEN THE QUOTIENT TERMINATES, OTHERWISE ROUNDED AT
+      // DECIMAL128. A FIXED SCALE OF 10 ROUNDED THE MEAN OF A SINGLE 1E-12 TO 0E-10 (#14933)
+      return Operator.SLASH.apply(decimal, BigDecimal.valueOf(iTotal));
     }
 
     // ALL OTHER NUMERIC TYPES AVERAGE AS A DOUBLE SO INTEGER/LONG SUMS ARE NOT TRUNCATED (e.g. avg(1, 2) -> 1.5).

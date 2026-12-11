@@ -19,6 +19,9 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.sql.parser.FieldMatchPathItem;
+import com.arcadedb.query.sql.parser.MultiMatchPathItem;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,8 +33,24 @@ import java.util.NoSuchElementException;
 public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
   public static final Result EMPTY_OPTIONAL = new ResultInternal((Database) null);
 
+  // A NESTED PATH .(...) OR A FIELD HOP .l HAS NO METHOD: ITS CANDIDATES COME FROM THE TRAVERSER MatchStep PICKS FOR IT (ISSUE #14869)
+  private final MatchEdgeTraverser pathTraverser;
+
   public OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge) {
     super(lastUpstreamRecord, edge);
+    if (item instanceof MultiMatchPathItem)
+      pathTraverser = new MatchMultiEdgeTraverser(lastUpstreamRecord, edge);
+    else if (item instanceof FieldMatchPathItem)
+      pathTraverser = new MatchFieldTraverser(lastUpstreamRecord, edge);
+    else
+      pathTraverser = null;
+  }
+
+  @Override
+  protected Iterable<ResultInternal> traversePatternEdge(final Identifiable startingPoint, final CommandContext iCommandContext) {
+    if (pathTraverser != null)
+      return pathTraverser.traversePatternEdge(startingPoint, iCommandContext);
+    return super.traversePatternEdge(startingPoint, iCommandContext);
   }
 
   protected void init(final CommandContext context) {
@@ -68,7 +87,10 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     for (final String prop : sourceRecord.getPropertyNames()) {
       result.setProperty(prop, sourceRecord.getProperty(prop));
     }
+    MatchBindMatchedStep.copyScore(sourceRecord, result);
     result.setProperty(endPointAlias, next.getElement().map(x -> toResult(x)).orElse(null));
+    if (endpointBindsScore())
+      MatchBindMatchedStep.copyScore(next, result);
     return result;
   }
 
