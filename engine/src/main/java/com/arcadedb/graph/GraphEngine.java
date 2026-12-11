@@ -118,6 +118,9 @@ public class GraphEngine {
   // shorterFarEnd(): A SHORT LIST ANSWERS WITHOUT LOADING THE OTHER VERTEX OR ITS LIST (ISSUE #11699)
   private static final int              BOUND_PAIR_HEAD_START = 64;
 
+  // THE EDGE LISTS OF A VERTEX THAT HAS NONE IN A DIRECTION, SEE edgeListsOf()
+  private static final EdgeLinkedList[] NO_EDGE_LISTS = new EdgeLinkedList[0];
+
   // THE ENTRIES OF A VERTEX WITH NO EDGE LIST IN A DIRECTION
   private static final EdgeEntryRIDIterator NO_ENTRIES = new EdgeEntryRIDIterator() {
     @Override
@@ -159,13 +162,22 @@ public class GraphEngine {
   private static final EdgeWriteListener[] NO_EDGE_WRITE_LISTENERS = new EdgeWriteListener[0];
   private static final Object[]            NO_PROPERTIES           = new Object[0];
 
-  private final    DatabaseInternal    database;
+  private final    LocalDatabase       database;
   // COPY-ON-WRITE: READ ON EVERY LIGHTWEIGHT EDGE CREATED, WRITTEN ONLY WHEN A GRAPH ANALYTICAL VIEW STARTS OR STOPS
   // TRACKING CHANGES
   private volatile EdgeWriteListener[] edgeWriteListeners = NO_EDGE_WRITE_LISTENERS;
 
-  public GraphEngine(final DatabaseInternal database) {
+  // The graph engine of one LocalDatabase, which is the only one that builds it: the removal of an edge-list record is a method of that class
+  public GraphEngine(final LocalDatabase database) {
     this.database = database;
+  }
+
+  /**
+   * Deletes a record that stores an edge list - a segment, a stripe directory - when the vertex or the list that owns it goes. The one
+   * way to remove such a record: a caller that names it by its RID is refused by the database.
+   */
+  public void deleteEdgeListRecord(final Record record) {
+    database.deleteEdgeListRecord(record);
   }
 
   /** Internal: public only because the graph analytical views live in another package. */
@@ -341,7 +353,9 @@ public class GraphEngine {
     if (!edgeType.isUnique())
       return;
 
-    final EdgeLinkedList outEdges = getEdgeHeadChunk(fromVertex, Vertex.DIRECTION.OUT);
+    // Read the edge-list head from the instance this transaction holds; see getMostUpdatedVertex. SQL CREATE EDGE hands over the
+    // FROM vertex it loaded before the edges it created for the previous TO vertices (#14809)
+    final EdgeLinkedList outEdges = getEdgeHeadChunk(getMostUpdatedVertex(fromVertex), Vertex.DIRECTION.OUT);
     if (outEdges == null)
       return;
 
@@ -516,9 +530,7 @@ public class GraphEngine {
       // The storage shape is a property of the type, not of the call: on a LIGHTWEIGHT type every edge is stored
       // inside the two vertices, so there is no record to create, save or place in a bucket.
       if (describesProperties(edgeProperties))
-        throw new IllegalArgumentException("Edge type '" + type.getName()
-            + "' is declared LIGHTWEIGHT, so its edges cannot have properties. Use a regular edge type if the edge "
-            + "needs to carry data");
+        throw lightweightEdgeCannotHaveProperties(type.getName());
       if (bucketName != null)
         throw new IllegalArgumentException("Edge type '" + type.getName()
             + "' is declared LIGHTWEIGHT, so its edges have no record and cannot be targeted at bucket '" + bucketName
@@ -2039,7 +2051,7 @@ public class GraphEngine {
     ((RecordEventsRegistry) database.getEvents()).onAfterDelete(edge);
     ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
 
-    edge.updateIdentity(newEdge.getIdentity(), newOut, newIn);
+    edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
   }
 
   /**
@@ -2845,12 +2857,20 @@ public class GraphEngine {
    * (server, replicated) still sees the delete go through its own pipeline - exactly what {@code Record.delete()}
    * did when this was a plain {@code edge.delete()}.
    *
-   * @return false when a failure tolerated under {@code force} stopped the delete, true when the delete went through, was
-   * vetoed by a listener (which was asked), or found the edge already gone
+   * <p>
+   * A before-delete listener that refuses the edge refuses the vertex delete as well (issue #14696): the vertex record cannot go
+   * while an edge record still points to it. The edges deleted before the refused one cannot be skipped silently, so the refusal
+   * is thrown, in both modes, and the transaction takes them back (see {@code LocalDatabase.deleteRecordNoLock}).
+   *
+   * @return false when a failure tolerated under {@code force} stopped the delete, true when the delete went through or found
+   * the edge already gone
+   *
+   * @throws RecordVetoedException when a before-delete listener refused the delete of the edge
    */
   private boolean deleteEdgeOfDeletedVertex(final Edge edge, final VertexInternal vertex, final boolean force) {
     try {
-      ((DatabaseInternal) edge.getDatabase()).deleteEdgeSkippingEndpoint(edge, vertex.getIdentity(), null);
+      if (!((DatabaseInternal) edge.getDatabase()).deleteEdgeSkippingEndpoint(edge, vertex.getIdentity(), null))
+        throw RecordVetoedException.ofDeleteVertexEdge(vertex.getIdentity(), edge.getIdentity());
       return true;
     } catch (final RecordNotFoundException e) {
       // ALREADY DELETED, IGNORE IT
@@ -3121,6 +3141,18 @@ public class GraphEngine {
    * walks alone first so that the common short list answers without loading the far vertex or its list at all. Every
    * entry counts, whatever its type: the type filter of the walk that follows reads them all the same.
    * <p>
+   * A striped list is not stepped at first (issue #13147): opening its iterator loads the head chunk of every stripe, a cost of
+   * the whole super-node before the first entry is read, paid per probe. A list is striped only once it is past the promotion
+   * threshold (an append that fills a chunk promotes it, {@code EdgeLinkedList.tryPromoteToSuperNode}), so an unstriped list is
+   * expected to be the shorter and, when exactly one of the two ends is striped, only that one is stepped, up to the threshold
+   * (never less than the head start): if it runs out first it is the shorter and no stripe was opened, only the head record of
+   * each list was read. That is a heuristic and not a guarantee: a bulk load through {@link GraphBatch} never promotes, nor does a
+   * database with promotion off or one whose stripe pool is not ready, so a classic list can be far longer than a striped one. The
+   * bound is what keeps such a list from being walked on the strength of the layout alone: an unstriped list that reaches it is not
+   * known to be the shorter, the striped one is opened and the two are raced from the same position, as before. A wrong guess
+   * therefore costs at most the bound, not the degree of the longer end, which is all the race was there to guarantee. Two striped
+   * ends, or none, are raced as ever.
+   * <p>
    * The far vertex is read again through the database rather than taken from the caller's handle: a handle loaded before
    * another transaction appended to its list would hide the newest edges, and a MERGE deciding on that would create a
    * second one (issues #6461, #7174). A far vertex that cannot be read leaves the walk on {@code source}, and so does a
@@ -3135,13 +3167,19 @@ public class GraphEngine {
         || IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), edgeTypes))
       return null;
 
-    final Iterator<RID> nearEntries = entriesOf(source, direction);
-    if (nearEntries == null)
+    final EdgeLinkedList[] nearLists = edgeListsOf(source, direction);
+    if (nearLists == null)
       return null;
-    for (int i = 0; i < BOUND_PAIR_HEAD_START; i++) {
-      if (!nearEntries.hasNext())
+
+    // A STRIPED NEAR LIST IS NOT OPENED YET: ITS ITERATOR LOADS EVERY STRIPE HEAD, SEE ABOVE (#13147)
+    final boolean nearStriped = anyStriped(nearLists);
+    Iterator<RID> nearEntries = null;
+    if (!nearStriped) {
+      nearEntries = entriesOf(nearLists);
+      if (nearEntries == null)
         return null;
-      nearEntries.next();
+      if (!skipEntries(nearEntries, BOUND_PAIR_HEAD_START))
+        return null;
     }
 
     final VertexInternal far;
@@ -3153,9 +3191,50 @@ public class GraphEngine {
       return null;
     }
 
-    final Iterator<RID> farEntries = entriesOf(far, mirror(direction));
-    if (farEntries == null)
+    final EdgeLinkedList[] farLists = edgeListsOf(far, mirror(direction));
+    if (farLists == null)
       return null;
+
+    Iterator<RID> farEntries = null;
+    if (nearStriped != anyStriped(farLists)) {
+      // EXACTLY ONE STRIPED END: THE UNSTRIPED ONE IS THE SHORTER UNLESS IT REACHES THE BOUND, AND THEN NO STRIPE WAS OPENED (#13147)
+      final int bound = Math.max(BOUND_PAIR_HEAD_START,
+          database.getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD));
+      if (nearStriped) {
+        farEntries = entriesOf(farLists);
+        if (farEntries == null)
+          return null;
+        if (!skipEntries(farEntries, bound))
+          return far;
+
+        // THE FAR LIST HAS `bound` ENTRIES, NOT KNOWN TO BE THE SHORTER: THE RACE OF TWO ENDS AT THE SAME POSITION DECIDES
+        nearEntries = entriesOf(nearLists);
+        if (nearEntries == null)
+          return null;
+        if (!skipEntries(nearEntries, bound))
+          return null;
+      } else {
+        if (!skipEntries(nearEntries, bound - BOUND_PAIR_HEAD_START))
+          return null;
+
+        farEntries = entriesOf(farLists);
+        if (farEntries == null)
+          return null;
+        if (!skipEntries(farEntries, bound))
+          return far;
+      }
+    }
+
+    if (nearEntries == null) {
+      nearEntries = entriesOf(nearLists);
+      if (nearEntries == null)
+        return null;
+    }
+    if (farEntries == null) {
+      farEntries = entriesOf(farLists);
+      if (farEntries == null)
+        return null;
+    }
     while (true) {
       if (!nearEntries.hasNext())
         return null;
@@ -3164,6 +3243,16 @@ public class GraphEngine {
         return far;
       farEntries.next();
     }
+  }
+
+  /** Steps {@code entries} {@code count} times: false when it runs out first, so it holds fewer than {@code count} entries. */
+  private static boolean skipEntries(final Iterator<RID> entries, final int count) {
+    for (int i = 0; i < count; i++) {
+      if (!entries.hasNext())
+        return false;
+      entries.next();
+    }
+    return true;
   }
 
   /**
@@ -3194,26 +3283,65 @@ public class GraphEngine {
    * stripe of one, whose head the vertex names cannot be loaded, which is not the same answer as a vertex with no list.
    */
   private Iterator<RID> entriesOf(final VertexInternal vertex, final Vertex.DIRECTION direction) {
-    if (direction != Vertex.DIRECTION.BOTH)
-      return entriesOfList(vertex, direction);
-    final Iterator<RID> outEntries = entriesOfList(vertex, Vertex.DIRECTION.OUT);
-    if (outEntries == null)
-      return null;
-    final Iterator<RID> inEntries = entriesOfList(vertex, Vertex.DIRECTION.IN);
-    if (inEntries == null)
-      return null;
+    if (direction != Vertex.DIRECTION.BOTH) {
+      // ONE LIST: NO ARRAY TO ALLOCATE, THIS RUNS PER ROW OF hasMoreEdgeEntriesThan
+      final EdgeLinkedList edges = getEdgeHeadChunk(vertex, direction);
+      if (edges != null)
+        return edges.wholeEntryRidIterator();
+      return hasNoEdgeList(vertex, direction) ? Collections.emptyIterator() : null;
+    }
+    final EdgeLinkedList[] lists = edgeListsOf(vertex, direction);
+    return lists != null ? entriesOf(lists) : null;
+  }
+
+  /** {@link #entriesOf(VertexInternal, Vertex.DIRECTION)} of lists already read: null when a stripe of one cannot be loaded. */
+  private static Iterator<RID> entriesOf(final EdgeLinkedList[] lists) {
+    if (lists.length == 0)
+      return Collections.emptyIterator();
+    if (lists.length == 1)
+      return lists[0].wholeEntryRidIterator();
+
     final MultiIterator<RID> both = new MultiIterator<>();
-    both.addIterator(outEntries);
-    both.addIterator(inEntries);
+    for (final EdgeLinkedList list : lists) {
+      final Iterator<RID> entries = list.wholeEntryRidIterator();
+      if (entries == null)
+        return null;
+      both.addIterator(entries);
+    }
     return both;
   }
 
-  /** {@link #entriesOf} in {@link Vertex.DIRECTION#OUT} or {@link Vertex.DIRECTION#IN}. */
-  private Iterator<RID> entriesOfList(final VertexInternal vertex, final Vertex.DIRECTION direction) {
-    final EdgeLinkedList edges = getEdgeHeadChunk(vertex, direction);
-    if (edges != null)
-      return edges.wholeEntryRidIterator();
-    return hasNoEdgeList(vertex, direction) ? Collections.emptyIterator() : null;
+  /**
+   * The edge list(s) of {@code vertex} in {@code direction}: none for a direction in which it has no list, the outgoing one first
+   * under {@link Vertex.DIRECTION#BOTH}. Null when a list, whose head the vertex names, cannot be loaded.
+   */
+  private EdgeLinkedList[] edgeListsOf(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    if (direction != Vertex.DIRECTION.BOTH) {
+      final EdgeLinkedList edges = getEdgeHeadChunk(vertex, direction);
+      if (edges != null)
+        return new EdgeLinkedList[] { edges };
+      return hasNoEdgeList(vertex, direction) ? NO_EDGE_LISTS : null;
+    }
+
+    final EdgeLinkedList[] out = edgeListsOf(vertex, Vertex.DIRECTION.OUT);
+    if (out == null)
+      return null;
+    final EdgeLinkedList[] in = edgeListsOf(vertex, Vertex.DIRECTION.IN);
+    if (in == null)
+      return null;
+    if (out.length == 0)
+      return in;
+    if (in.length == 0)
+      return out;
+    return new EdgeLinkedList[] { out[0], in[0] };
+  }
+
+  /** Whether one of the lists is in the striped super-node layout, which opening loads the head chunk of every stripe of. */
+  private static boolean anyStriped(final EdgeLinkedList[] lists) {
+    for (final EdgeLinkedList list : lists)
+      if (list instanceof StripedEdgeList)
+        return true;
+    return false;
   }
 
   /** Whether {@code vertex} names no head chunk in {@code direction}: false too when the vertex itself cannot be read. */
@@ -3586,6 +3714,16 @@ public class GraphEngine {
   }
 
   /**
+   * The refusal of a property on an edge of a type declared LIGHTWEIGHT, whatever path writes it: the edge is stored inside
+   * its two vertices and has nowhere to keep one. An {@link IllegalArgumentException}, because the statement asks for something
+   * the type rules out, which is a caller mistake (400 over HTTP) on every path alike (issue #12871).
+   */
+  public static IllegalArgumentException lightweightEdgeCannotHaveProperties(final String edgeTypeName) {
+    return new IllegalArgumentException("Edge type '" + edgeTypeName
+        + "' is declared LIGHTWEIGHT, so its edges cannot have properties. Use a regular edge type if the edge needs to carry data");
+  }
+
+  /**
    * The refusal of a unidirectional edge on an edge type declared bidirectional. The type is what the caller has to
    * change or pick differently, so the message names what it is rather than what it is not (issue #8625).
    */
@@ -3849,8 +3987,29 @@ public class GraphEngine {
    * the create refuses (issue #11206).
    */
   protected RID moveToBucket(final Vertex vertex, final String bucketName) {
+    return moveTo(vertex, typeOfMoveToBucket(vertex, bucketName), bucketName);
+  }
+
+  /** The type a vertex becomes when it is moved to the bucket: the type that owns the bucket, its own when no type does (#11206). */
+  public String typeOfMoveToBucket(final Vertex vertex, final String bucketName) {
     final DocumentType owner = vertex.getDatabase().getSchema().getTypeByBucketName(bucketName);
-    return moveTo(vertex, owner != null ? owner.getName() : vertex.getTypeName(), bucketName);
+    return owner != null ? owner.getName() : vertex.getTypeName();
+  }
+
+  /**
+   * As {@link Vertex#moveToType} and {@link Vertex#moveToBucket}, for a vertex that becomes {@code replacement}: the record of the
+   * target type, not saved yet, that the caller built from the vertex and gave the values of the statement (#14552). The vertex is
+   * deleted and the replacement saved in its place, in {@code bucketName} or in a bucket the type picks when it is null, and the
+   * edges follow it. The values were converted and are validated by the target type alone, as an insert of them is.
+   *
+   * @return the identity of the moved vertex
+   */
+  public RID moveTo(final Vertex vertex, final MutableVertex replacement, final String bucketName) {
+    return moveTo(vertex, replacement, replacement.getTypeName(), bucketName);
+  }
+
+  protected RID moveTo(final Vertex vertex, final String typeName, final String bucketName) {
+    return moveTo(vertex, null, typeName, bucketName);
   }
 
   // newLightEdge() is deprecated in favour of declaring LIGHTWEIGHT on the edge type, but this method must
@@ -3858,8 +4017,15 @@ public class GraphEngine {
   // a database written before the flag existed can hold lightweight edges on a type that declares nothing.
   // Routing those through newEdge() would silently materialise a record and change the storage of edges the
   // caller only asked to move. Do not "fix" this warning by switching to newEdge().
+  /**
+   * A delete or a create a listener or a trigger refuses raises {@link RecordVetoedException} (issue #14975). The move rolls back the
+   * transaction it opened itself; in the caller's transaction the delete already applied stays until the caller rolls back (a
+   * statement's savepoint does it for MOVE VERTEX), so a caller that catches the refusal must not commit as if nothing happened.
+   *
+   * @param replacement the record the vertex becomes, or null to build it from the properties the vertex holds
+   */
   @SuppressWarnings("deprecation")
-  protected RID moveTo(final Vertex vertex, final String typeName, final String bucketName) {
+  private RID moveTo(final Vertex vertex, final MutableVertex replacement, final String typeName, final String bucketName) {
     final Database db = vertex.getDatabase();
     boolean moveTx = !db.isTransactionActive();
     try {
@@ -3868,7 +4034,7 @@ public class GraphEngine {
 
       // SAVE OLD VERTEX PROPERTIES AND EDGES
       final RID oldIdentity = vertex.getIdentity();
-      final Map<String, Object> properties = vertex.propertiesAsMap();
+      final Map<String, Object> properties = replacement == null ? vertex.propertiesAsMap() : null;
       final List<Edge> outEdges = new ArrayList<>();
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
         outEdges.add(edge.asEdge(true));
@@ -3881,14 +4047,14 @@ public class GraphEngine {
         if (!oldIdentity.equals(edge.getOut()))
           inEdges.add(edge.asEdge(true));
 
-      // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS
-      vertex.delete();
+      // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS. A STEP A LISTENER OR A TRIGGER REFUSES FAILS THE MOVE
+      // (ISSUE #14975): A REFUSED DELETE WOULD OTHERWISE LEAVE THE ORIGINAL BESIDE ITS COPY, A REFUSED CREATE WOULD LOSE THE VERTEX
+      if (!((DatabaseInternal) db).deleteRecordReportingVeto(vertex))
+        throw RecordVetoedException.ofDelete(oldIdentity);
 
-      final MutableVertex newVertex = (MutableVertex) db.newVertex(typeName).set(properties);
-      if (bucketName != null)
-        newVertex.save(bucketName);
-      else
-        newVertex.save();
+      final MutableVertex newVertex = replacement != null ? replacement : (MutableVertex) db.newVertex(typeName).set(properties);
+      if (!newVertex.saveReportingVeto(bucketName))
+        throw RecordVetoedException.ofCreate(typeName);
       final RID newIdentity = newVertex.getIdentity();
 
       for (Edge oe : outEdges) {

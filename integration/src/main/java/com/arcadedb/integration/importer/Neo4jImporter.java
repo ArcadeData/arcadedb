@@ -35,6 +35,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
+import com.arcadedb.utility.LongHashSet;
 import com.arcadedb.utility.Pair;
 
 import java.io.BufferedReader;
@@ -72,8 +73,9 @@ import java.util.zip.GZIPInputStream;
  * and edges are buffered in flat primitive arrays then flushed sorted by vertex for sequential I/O.
  * <br>
  * ID mapping uses a primitive {@link LongLongMap} when Neo4j IDs are canonical decimal numbers (the common case with APOC
- * exports), falling back to a {@code HashMap<String, Long>} for any other ID, {@code "01"} included. The primitive map
- * uses ~24 bytes/entry vs ~156 bytes/entry for a {@code HashMap<String, RID>}, saving ~85% RAM on large imports.
+ * exports), falling back to a {@link CompactStringLongMap} for any other ID, {@code "01"} included. The primitive map
+ * uses ~24 bytes/entry and the compact one ~30 bytes plus the characters of the id, vs ~156 bytes/entry for a
+ * {@code HashMap<String, RID>}.
  * <br>
  * Neo4j is a registered mark of Neo4j, Inc.
  *
@@ -100,6 +102,9 @@ public class Neo4jImporter {
   private              long                           beginTimeEdgesCreation;
   private              boolean                        error                    = false;
   private final        ImporterContext                context;
+  // THE LINES ALREADY COUNTED IN context.errors: THE FILE IS READ THREE TIMES, SO A BAD LINE IS MET IN EVERY PASS, AND ONE THAT ONLY A
+  // LATER PASS FAILS ON (A NODE WITH NO id IS READ BY THE VERTEX PASS ONLY) MUST STILL BE COUNTED
+  private final        LongHashSet                    errorLines               = new LongHashSet();
   private final        Map<String, Map<String, Type>> schemaProperties         = new HashMap<>();
   // Optional fractional seconds, zone offset and bracketed zone region id, so ISO-8601 values Neo4j
   // actually emits for LocalDateTime/OffsetDateTime/ZonedDateTime properties (e.g.
@@ -136,7 +141,7 @@ public class Neo4jImporter {
   // Neo4j ID -> packed ArcadeDB RID mapping, populated during vertex pass.
   // Uses primitive LongLongMap for numeric IDs (common case), falls back to HashMap for non-numeric IDs.
   private              LongLongMap                    numericIdMap;
-  private              Map<String, Long>              stringIdMap;
+  private              CompactStringLongMap           stringIdMap;
   private              boolean                        useNumericIds            = true;
 
   public Neo4jImporter(final InputStream inputStream, final String... args) {
@@ -189,6 +194,7 @@ public class Neo4jImporter {
 
     try {
       context.startedOn = System.currentTimeMillis();
+      errorLines.clear();
 
       // PARSE THE FILE THE 1ST TIME TO CREATE THE SCHEMA AND CACHE EDGES IN RAM
       log("- Creation of the schema: types, properties and indexes");
@@ -612,7 +618,7 @@ public class Neo4jImporter {
           final String startId = start.getString("id");
           final long fromPacked = getId(startId);
           if (fromPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), startId);
+            log("- cannot create relationship with id '%s' in line %d. Vertex id '%s' not found. Skip it.", json.getString("id", ""), lineNumber.get(), startId);
             // THE EDGE IS DROPPED: skippedEdges, THE COUNTER THE CSV ROUTE REPORTS THE SAME CASE IN (ISSUE #12047)
             context.skippedEdges.incrementAndGet();
             return null;
@@ -622,7 +628,7 @@ public class Neo4jImporter {
           final String endId = end.getString("id");
           final long toPacked = getId(endId);
           if (toPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), endId);
+            log("- cannot create relationship with id '%s' in line %d. Vertex id '%s' not found. Skip it.", json.getString("id", ""), lineNumber.get(), endId);
             context.skippedEdges.incrementAndGet();
             return null;
           }
@@ -725,8 +731,8 @@ public class Neo4jImporter {
       final long numericId = CanonicalNumber.parseLong(id);
       return numericId == CanonicalNumber.NOT_CANONICAL_LONG ? LongLongMap.EMPTY : numericIdMap.get(numericId);
     }
-    final Long packed = stringIdMap.get(id);
-    return packed != null ? packed : LongLongMap.EMPTY;
+    // CompactStringLongMap.MISSING IS LongLongMap.EMPTY: BOTH ARE Long.MIN_VALUE
+    return stringIdMap.get(id);
   }
 
   /**
@@ -736,36 +742,44 @@ public class Neo4jImporter {
   private void migrateToStringMode() {
     log("- Neo4j ID that is not the canonical form of a number detected, switching to string-based ID mapping");
     useNumericIds = false;
-    stringIdMap = new HashMap<>(numericIdMap.size() * 2);
+    stringIdMap = new CompactStringLongMap(numericIdMap.size() * 2);
     numericIdMap.forEach((key, value) -> stringIdMap.put(Long.toString(key), value));
     numericIdMap = null;
   }
 
   // Bit layout for packing RID (bucketId, position) into a single long.
-  // Default: 10 bits for bucket (max 1,023) and 54 bits for position (max ~18 quadrillion).
+  // Default: 10 bits for bucket (max 1,023) and 53 bits for position (max ~9 quadrillion).
   // Adjustable via -bucketBits <n> to support databases with more buckets at the cost of position range.
+  // The sign bit is never used: a packed RID is never negative, so it can never be LongLongMap.EMPTY (Long.MIN_VALUE),
+  // which getId() answers for "not found". Using all 64 bits made the first record of bucket 512 pack to exactly that
+  // value, and every relationship of that vertex was skipped as "vertex not found" (found while working on #15210).
   private              int  bucketBits  = 10;
   private              int  maxBucketId;
   private              long posMask;
 
   private void initPackingConstants() {
     maxBucketId = (1 << bucketBits) - 1;
-    posMask = (1L << (64 - bucketBits)) - 1;
+    posMask = (1L << (63 - bucketBits)) - 1;
   }
 
-  /** Packs a RID (bucketId, position) into a single long. */
-  private long packRID(final RID rid) {
+  /** Packs a RID (bucketId, position) into a single non-negative long. */
+  long packRID(final RID rid) {
     final int bucketId = rid.getBucketId();
     if (bucketId > maxBucketId)
       throw new IllegalStateException(
           "Bucket ID " + bucketId + " exceeds the " + bucketBits + "-bit maximum (" + maxBucketId
               + "). Use -bucketBits <n> to increase (e.g. -bucketBits 16 supports up to 65,535 buckets).");
-    return ((long) bucketId << (64 - bucketBits)) | (rid.getPosition() & posMask);
+    // A POSITION PAST THE MASK USED TO BE TRUNCATED SILENTLY, AND THE RELATIONSHIPS OF THE VERTEX WENT TO ANOTHER RECORD
+    if (rid.getPosition() > posMask)
+      throw new IllegalStateException(
+          "Position " + rid.getPosition() + " of " + rid + " exceeds the " + (63 - bucketBits) + "-bit maximum (" + posMask
+              + "). Use -bucketBits <n> to decrease the bits of the bucket id.");
+    return ((long) bucketId << (63 - bucketBits)) | rid.getPosition();
   }
 
   /** Unpacks a long back into a RID. */
-  private RID unpackRID(final long packed) {
-    return new RID((int) (packed >>> (64 - bucketBits)), packed & posMask);
+  RID unpackRID(final long packed) {
+    return new RID((int) (packed >>> (63 - bucketBits)), packed & posMask);
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -870,11 +884,11 @@ public class Neo4jImporter {
                 callback.call(json);
               else {
                 log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-                context.errors.incrementAndGet();
+                countLineError(lineNumber);
               }
             } catch (final JSONException e) {
               log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           }
         }
@@ -902,6 +916,12 @@ public class Neo4jImporter {
     }
   }
 
+  /** Counts the bad line once, whichever pass meets it first. */
+  private void countLineError(final long lineNumber) {
+    if (errorLines.add(lineNumber))
+      context.errors.incrementAndGet();
+  }
+
   /**
    * Simplified file reader for vertex/edge passes that use GraphBatch.
    * GraphBatch handles its own transaction management, so this method just reads and dispatches.
@@ -921,11 +941,11 @@ public class Neo4jImporter {
               callback.call(json);
             else {
               log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           } catch (final JSONException e) {
             log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-            context.errors.incrementAndGet();
+            countLineError(lineNumber);
           }
         }
       }
@@ -964,7 +984,7 @@ public class Neo4jImporter {
    * fixed {@code .fileId.pageSize.vVersion.ext} tail, so dots, accents and colons round-trip. Only four classes of
    * label are refused, and each of them for a reason that cannot be encoded away.
    */
-  private static String validateLabel(final String label) {
+  static String validateLabel(final String label) {
     if (label == null)
       return null;
 
@@ -1103,6 +1123,27 @@ public class Neo4jImporter {
         size++;
       keys[i] = key;
       values[i] = value;
+    }
+
+    /**
+     * Stores {@code value} for {@code key} unless the map already holds the key.
+     *
+     * @return the value already held for {@code key}, or {@link #EMPTY} when this call stored it
+     */
+    long putIfAbsent(final long key, final long value) {
+      if (key == EMPTY)
+        throw new IllegalArgumentException("Key cannot be Long.MIN_VALUE (reserved as EMPTY sentinel)");
+      int i = index(key);
+      while (keys[i] != EMPTY) {
+        if (keys[i] == key)
+          return values[i];
+        i = (i + 1) & mask;
+      }
+      keys[i] = key;
+      values[i] = value;
+      if (++size >= threshold)
+        resize();
+      return EMPTY;
     }
 
     long get(final long key) {

@@ -22,7 +22,9 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -88,6 +90,156 @@ class BoltWebSocketInputStreamTest {
     final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(new ByteArrayInputStream(out.toByteArray()), MAX_FRAME_SIZE);
 
     assertThatThrownBy(() -> stream.read()).isInstanceOf(IOException.class).hasMessageContaining("too large");
+  }
+
+  /**
+   * A header that declares a length inside the cap is not a reason to size a buffer for it: the payload is taken off the
+   * stream in bounded pieces, so a peer that declares much and sends little is held to what it sent. The underlying stream
+   * is asked for at most one piece at a time, which is what a buffer sized from the declared length would not do.
+   */
+  @Test
+  void aDeclaredLengthIsReadInBoundedPiecesAsTheBytesArrive() {
+    final int declared = 8 * 1024 * 1024;
+    final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.write(0x82); // FIN + binary opcode
+    out.write(127); // unmasked + 64-bit length marker
+    for (int shift = 56; shift >= 0; shift -= 8)
+      out.write((int) (((long) declared >>> shift) & 0xFF));
+    out.writeBytes(new byte[200]); // what the peer sends of it, then nothing
+
+    final LargestReadStream source = new LargestReadStream(out.toByteArray());
+    final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(source, 16 * 1024 * 1024);
+
+    assertThatThrownBy(() -> stream.read(new byte[16], 0, 16)).isInstanceOf(EOFException.class);
+    assertThat(source.largestRead).as("bytes asked of the stream in one read").isLessThanOrEqualTo(64 * 1024);
+  }
+
+  /** The same for the first fragment of a message and for the continuations that follow it. */
+  @Test
+  void aDeclaredLengthOfAFragmentIsReadInBoundedPiecesAsTheBytesArrive() {
+    final int declared = 8 * 1024 * 1024;
+    final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.writeBytes(maskedFrame(false, 0x2, "first".getBytes()));
+    out.write(0x00); // FIN=0 continuation
+    out.write(0x80 | 127); // masked + 64-bit length marker
+    for (int shift = 56; shift >= 0; shift -= 8)
+      out.write((int) (((long) declared >>> shift) & 0xFF));
+    out.writeBytes(new byte[] { 1, 2, 3, 4 }); // mask key
+    out.writeBytes(new byte[200]); // what the peer sends of it, then nothing
+
+    final LargestReadStream source = new LargestReadStream(out.toByteArray());
+    final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(source, 16 * 1024 * 1024);
+
+    assertThatThrownBy(() -> stream.read(new byte[16], 0, 16)).isInstanceOf(EOFException.class);
+    assertThat(source.largestRead).as("bytes asked of the stream in one read").isLessThanOrEqualTo(64 * 1024);
+  }
+
+  /** A payload read in pieces and in growing buffers arrives whole and in order, whichever the multiple of the piece size. */
+  @Test
+  void aLargeFrameIsDeliveredWholeAndInOrder() throws Exception {
+    for (final int size : new int[] { 1, BoltWebSocketInputStream.READ_PIECE_SIZE - 1, BoltWebSocketInputStream.READ_PIECE_SIZE,
+        BoltWebSocketInputStream.READ_PIECE_SIZE + 1, 3 * BoltWebSocketInputStream.READ_PIECE_SIZE,
+        3 * BoltWebSocketInputStream.READ_PIECE_SIZE + 7, 10 * BoltWebSocketInputStream.READ_PIECE_SIZE + 123 }) {
+      final byte[] payload = new byte[size];
+      for (int i = 0; i < size; i++)
+        payload[i] = (byte) (i * 31 + 7);
+
+      final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(new ByteArrayInputStream(maskedFrame(payload)), 1024 * 1024);
+
+      assertThat(readFully(stream, size)).as("a payload of %d bytes", size).isEqualTo(payload);
+    }
+  }
+
+  @Test
+  void aLargeFragmentedMessageIsDeliveredWholeAndInOrder() throws Exception {
+    final int size = 5 * BoltWebSocketInputStream.READ_PIECE_SIZE + 11;
+    final byte[] message = new byte[size];
+    for (int i = 0; i < size; i++)
+      message[i] = (byte) (i * 17 + 3);
+    final int cut1 = 100;
+    final int cut2 = 2 * BoltWebSocketInputStream.READ_PIECE_SIZE + 5;
+
+    final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(new ByteArrayInputStream(concat(
+        maskedFrame(false, 0x2, Arrays.copyOfRange(message, 0, cut1)),
+        maskedFrame(false, 0x0, Arrays.copyOfRange(message, cut1, cut2)),
+        maskedFrame(true, 0x0, Arrays.copyOfRange(message, cut2, size)))), 1024 * 1024);
+
+    assertThat(readFully(stream, size)).isEqualTo(message);
+  }
+
+  /** The limit of a connection that has not authenticated is the smaller one, and it is the configured one when it has. */
+  @Test
+  void aFrameOverThePreAuthenticationLimitIsRefusedUntilTheConnectionAuthenticates() throws Exception {
+    final int size = BoltChunkedInput.PRE_AUTH_MAX_MESSAGE_SIZE + 1;
+
+    final BoltWebSocketInputStream notAuthenticated = new BoltWebSocketInputStream(new ByteArrayInputStream(maskedFrame(new byte[size])),
+        16 * 1024 * 1024);
+    notAuthenticated.setPreAuthentication(true);
+    assertThatThrownBy(notAuthenticated::read).isInstanceOf(IOException.class).hasMessageContaining("too large");
+
+    final BoltWebSocketInputStream authenticated = new BoltWebSocketInputStream(new ByteArrayInputStream(maskedFrame(new byte[size])),
+        16 * 1024 * 1024);
+    authenticated.setPreAuthentication(true);
+    authenticated.setPreAuthentication(false);
+    assertThat(readFully(authenticated, size)).hasSize(size);
+  }
+
+  /** The declared length is refused from the header, before any of the payload is read. */
+  @Test
+  void aDeclaredLengthOverThePreAuthenticationLimitIsRefusedFromTheHeader() {
+    final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.write(0x82); // FIN + binary opcode
+    out.write(127); // unmasked + 64-bit length marker
+    for (int shift = 56; shift >= 0; shift -= 8)
+      out.write((int) (((long) 8 * 1024 * 1024 >>> shift) & 0xFF));
+
+    final LargestReadStream source = new LargestReadStream(out.toByteArray());
+    final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(source, 16 * 1024 * 1024);
+    stream.setPreAuthentication(true);
+
+    assertThatThrownBy(stream::read).isInstanceOf(IOException.class).hasMessageContaining("too large");
+    assertThat(source.largestRead).as("bytes asked of the stream in one read").isLessThanOrEqualTo(8);
+  }
+
+  /** The fragments of a message add up against the limit, however small each one is. */
+  @Test
+  void fragmentsThatAddUpOverThePreAuthenticationLimitAreRefused() throws Exception {
+    final byte[] fragment = new byte[512 * 1024];
+    final ByteArrayOutputStream frames = new ByteArrayOutputStream();
+    frames.writeBytes(maskedFrame(false, 0x2, fragment));
+    for (int sent = fragment.length; sent <= BoltChunkedInput.PRE_AUTH_MAX_MESSAGE_SIZE; sent += fragment.length)
+      frames.writeBytes(maskedFrame(false, 0x0, fragment));
+    frames.writeBytes(maskedFrame(true, 0x0, fragment));
+
+    final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(new ByteArrayInputStream(frames.toByteArray()), 16 * 1024 * 1024);
+    stream.setPreAuthentication(true);
+
+    assertThatThrownBy(stream::read).isInstanceOf(IOException.class).hasMessageContaining("fragmented message too large");
+  }
+
+  /** A configured limit below the one of a connection that has not authenticated is the limit, authenticated or not. */
+  @Test
+  void aConfiguredLimitBelowThePreAuthenticationLimitStillApplies() {
+    final BoltWebSocketInputStream stream = new BoltWebSocketInputStream(
+        new ByteArrayInputStream(maskedFrame(new byte[(int) MAX_FRAME_SIZE + 1])), MAX_FRAME_SIZE);
+    stream.setPreAuthentication(true);
+
+    assertThatThrownBy(stream::read).isInstanceOf(IOException.class).hasMessageContaining("too large");
+  }
+
+  /** Records the most that was asked of it in one {@code read(byte[], int, int)}. */
+  private static final class LargestReadStream extends ByteArrayInputStream {
+    int largestRead;
+
+    LargestReadStream(final byte[] bytes) {
+      super(bytes);
+    }
+
+    @Override
+    public synchronized int read(final byte[] b, final int off, final int len) {
+      largestRead = Math.max(largestRead, len);
+      return super.read(b, off, len);
+    }
   }
 
   @Test
