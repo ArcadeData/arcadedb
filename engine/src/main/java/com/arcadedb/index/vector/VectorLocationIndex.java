@@ -218,6 +218,8 @@ public class VectorLocationIndex {
   // LAST in a mutation, after the tombstone set and the locations: the reader reads it before the deleted count and the
   // locations, so a change it did not see in the generation moves the generation after the read.
   private volatile long    removalGeneration;
+  // What replaced this generation, null while it is the current one (issue #15392). See Succession.
+  private volatile Succession succession;
 
   /**
    * One {@value #CHUNK_SIZE}-id slice of the location arrays. The arrays are final and full size, so a chunk is
@@ -1157,8 +1159,6 @@ public class VectorLocationIndex {
       return position >= 0 ? position : -1;
     }
   }
-
-  private volatile Succession succession;
 
   /**
    * Names the generation that replaces this one. Called before the successor is published, with the write lock of the index
