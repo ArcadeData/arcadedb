@@ -137,8 +137,7 @@ public class OrBlock extends BooleanExpression {
   /**
    * Evaluates the condition on one item of a collection, as the square bracket filter {@code l[<condition>]} reads it: a record,
    * a result or a map is the current record, and any other value (a string, a number, a nested list, null) is {@code @this}, as
-   * {@code CONTAINS (<condition>)} reads a list item. Before, any other value answered false, so {@code l[@this = 'x']} kept no
-   * item of a list of plain values (issue #14967).
+   * {@code CONTAINS (<condition>)} reads a list item.
    */
   public Boolean evaluate(final Object currentRecord, final CommandContext context) {
     if (currentRecord instanceof Result result) {

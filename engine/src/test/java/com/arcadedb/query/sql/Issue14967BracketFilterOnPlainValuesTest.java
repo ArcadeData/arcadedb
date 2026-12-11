@@ -70,6 +70,11 @@ class Issue14967BracketFilterOnPlainValuesTest extends TestHelper {
   void filtersInWhereAndInUpdate() {
     try (final ResultSet rs = database.query("sql", "SELECT id FROM M WHERE l[@this = 'y'].size() = 1")) {
       assertThat(rs.hasNext()).isTrue();
+      assertThat(rs.next().<Integer>getProperty("id")).isEqualTo(1);
+      assertThat(rs.hasNext()).isFalse();
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT id FROM M WHERE l[@this = 'z'].size() > 0")) {
+      assertThat(rs.hasNext()).isFalse();
     }
     database.transaction(() -> database.command("sql", "UPDATE M REMOVE l = l[@this = 'x']"));
     assertThat(value("SELECT l AS r FROM M")).isEqualTo(List.of("y"));
@@ -80,6 +85,11 @@ class Issue14967BracketFilterOnPlainValuesTest extends TestHelper {
     assertThat(value("SELECT d[n = 1].n AS r FROM M")).isEqualTo(List.of(1));
     assertThat(value("SELECT mix[n = 1].size() AS r FROM M")).isEqualTo(1);
     assertThat(value("SELECT mix[@this = 'x'] AS r FROM M")).isEqualTo(List.of("x"));
+    // a plain item has no property, so a condition on a property reads null there, as CONTAINS (<condition>) reads it
+    assertThat(value("SELECT mix[n IS NULL] AS r FROM M")).isEqualTo(List.of("x"));
+    try (final ResultSet rs = database.query("sql", "SELECT id FROM M WHERE l CONTAINS (n IS NULL)")) {
+      assertThat(rs.hasNext()).isTrue();
+    }
     assertThat(value("SELECT l[0] AS r FROM M")).isEqualTo("x");
     assertThat(value("SELECT l[0..1] AS r FROM M")).isEqualTo(List.of("x"));
     assertThat(value("SELECT m['k'] AS r FROM M")).isEqualTo("v");
