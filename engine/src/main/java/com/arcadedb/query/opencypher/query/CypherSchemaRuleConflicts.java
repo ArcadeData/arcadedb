@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
@@ -102,6 +103,38 @@ final class CypherSchemaRuleConflicts {
     return new EquivalentIndexException(message, AlreadyExistsException.Kind.CONSTRAINT, underAnotherName);
   }
 
+  /**
+   * Refuses a schema that lists a label, a relationship type or a property more than once ({@code FOR (n:A|A)},
+   * {@code ON (n.q, n.q)}, {@code ON EACH [n.s, n.s]}, {@code REQUIRE (n.q, n.q) IS UNIQUE | NODE KEY}), with the text of
+   * Neo4j's RepeatedLabelInSchema / RepeatedRelationshipTypeInSchema / RepeatedPropertyInCompositeSchema (issue #13952). The
+   * lists are a few names long, so the pairs are compared in place rather than through a set.
+   */
+  static void requireNoRepeatedComponent(final CypherDDLStatement ddl) {
+    final String component;
+    if (hasRepeated(ddl.getLabelNames()))
+      component = ddl.isForRelationship() ? "relationship type" : "label";
+    else if (hasRepeated(ddl.getPropertyNames()))
+      component = "property";
+    else
+      return;
+    throw new CommandSemanticException(
+        (ddl.getKind() == CypherDDLStatement.Kind.CREATE_CONSTRAINT ? "Constraint" : "Index") + " on " + schemaPattern(ddl.isForRelationship(),
+            ddl.getLabelNames(), ddl.getPropertyNames()) + " includes a " + component + " more than once.");
+  }
+
+  private static boolean hasRepeated(final List<String> names) {
+    if (names == null)
+      return false;
+    final int size = names.size();
+    for (int i = 1; i < size; i++) {
+      final String name = names.get(i);
+      for (int j = 0; j < i; j++)
+        if (name.equals(names.get(j)))
+          return true;
+    }
+    return false;
+  }
+
   /** {@code (:Label {a, b})} for a node, {@code ()-[:TYPE {a, b}]-()} for a relationship, as Neo4j writes a schema. */
   static String schemaPattern(final boolean relationship, final List<String> labels, final List<String> properties) {
     final String tokens = ":" + String.join(relationship ? "|" : ":", labels) + " {" + String.join(", ", properties) + "}";
@@ -138,15 +171,23 @@ final class CypherSchemaRuleConflicts {
     if (labels.size() != 1 || !schema.existsIndex(name))
       return false;
     final Index index = schema.getIndexByName(name);
-    return !index.isUnique() && labels.getFirst().equals(index.getTypeName()) && ddl.getPropertyNames().equals(index.getPropertyNames())
-        && index.getType() == indexType(ddl.getIndexKind())
-        && (index.getType() != Schema.INDEX_TYPE.FULL_TEXT || TextTrigramAnalyzer.isTextIndex(index) == (ddl.getIndexKind() == IndexKind.TEXT))
-        && schema.getType(index.getTypeName()) instanceof EdgeType == ddl.isForRelationship();
+    if (index.isUnique() || !labels.getFirst().equals(index.getTypeName()) || !ddl.getPropertyNames().equals(index.getPropertyNames()))
+      return false;
+    if (index.getType() != indexType(ddl.getIndexKind()))
+      return false;
+    if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && TextTrigramAnalyzer.isTextIndex(index) != (ddl.getIndexKind() == IndexKind.TEXT))
+      return false;
+    // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type (issue #14107), in both
+    // directions: a range request is not answered by a point index of the same name, nor a point request by a range one
+    if (index.getType() == Schema.INDEX_TYPE.LSM_TREE
+        && !CypherIndexKinds.isOfKind(schema.getType(index.getTypeName()), name, ddl.getIndexKind()))
+      return false;
+    return schema.getType(index.getTypeName()) instanceof EdgeType == ddl.isForRelationship();
   }
 
   private static Schema.INDEX_TYPE indexType(final IndexKind kind) {
     return switch (kind) {
-      case RANGE -> Schema.INDEX_TYPE.LSM_TREE;
+      case RANGE, POINT -> Schema.INDEX_TYPE.LSM_TREE;
       case FULLTEXT, TEXT -> Schema.INDEX_TYPE.FULL_TEXT;
       case VECTOR -> Schema.INDEX_TYPE.LSM_VECTOR;
     };

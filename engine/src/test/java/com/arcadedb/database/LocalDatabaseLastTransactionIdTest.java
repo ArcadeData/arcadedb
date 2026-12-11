@@ -58,6 +58,34 @@ class LocalDatabaseLastTransactionIdTest extends TestHelper {
     }
   }
 
+  /**
+   * The counter is the freshness certificate of what is kept beside the database (a Graph Analytical View's persisted CSR), so a
+   * commit that is not logged must move it too: a counter that stood still lets a file written before that commit pass for
+   * current at the next open.
+   */
+  @Test
+  void advancesAcrossACommitMadeWithoutTheWal() {
+    final LocalDatabase db = (LocalDatabase) database;
+    db.transaction(() -> db.getSchema().createDocumentType("LastTxIdNoWalType"));
+
+    final long before = db.getLastTransactionId();
+    db.setUseWAL(false);
+    try {
+      db.transaction(() -> db.newDocument("LastTxIdNoWalType").set("name", "row").save());
+    } finally {
+      db.setUseWAL(true);
+    }
+    final long afterUnlogged = db.getLastTransactionId();
+    assertThat(afterUnlogged).as("a commit made with the WAL off must take a transaction id").isGreaterThan(before);
+
+    // a logged commit still follows on, and a read-only transaction takes none
+    db.transaction(() -> db.newDocument("LastTxIdNoWalType").set("name", "logged").save());
+    final long afterLogged = db.getLastTransactionId();
+    assertThat(afterLogged).isGreaterThan(afterUnlogged);
+    db.transaction(() -> db.query("sql", "SELECT FROM LastTxIdNoWalType").close());
+    assertThat(db.getLastTransactionId()).isEqualTo(afterLogged);
+  }
+
   @Test
   void survivesReopen() {
     final LocalDatabase db = (LocalDatabase) database;
