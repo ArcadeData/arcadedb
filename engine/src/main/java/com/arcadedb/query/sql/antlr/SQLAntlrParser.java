@@ -92,21 +92,45 @@ public record SQLAntlrParser(Database database) {
    * @throws CommandSQLParsingException if the SQL is invalid
    */
   public ParsedTree parseWithTree(final String sqlText) throws CommandSQLParsingException {
+    return parseWithTree(sqlText, null);
+  }
+
+  /**
+   * Parses a single SQL statement like {@link #parseWithTree(String)}, from the tokens a lexer already produced for this very
+   * text, so a text the caller had to lex to look at is not lexed twice (issue #13239). The stream is bounded in its nesting depth
+   * exactly as one this parser lexes itself.
+   *
+   * @param sqlText the SQL text
+   * @param lexed   the token stream of {@code sqlText}, filled and read to its end without a lexer error, or null to lex the text
+   *
+   * @return The parsed Statement object and its parse tree
+   * @throws CommandSQLParsingException if the SQL is invalid
+   */
+  public ParsedTree parseWithTree(final String sqlText, final CommonTokenStream lexed) throws CommandSQLParsingException {
     try {
-      // Create lexer
-      final CharStream input = CharStreams.fromString(sqlText);
-      final SQLLexer lexer = new SQLLexer(input);
-
-      // Remove the default error listener (prints to stderr) and install ours before any token is
-      // pulled from the lexer - tokenize() below fills the whole stream eagerly, so the listener must
-      // already be in place or a lexer-level error (e.g. a malformed string escape) is only logged,
-      // never thrown, and the query silently falls through to parsing a mangled token stream.
       final SQLErrorListener errorListener = new SQLErrorListener(sqlText);
-      lexer.removeErrorListeners();
-      lexer.addErrorListener(errorListener);
 
-      // Create token stream
-      final CommonTokenStream tokens = tokenize(lexer);
+      final CommonTokenStream tokens;
+      if (lexed != null) {
+        // read from the start, whoever has read it before
+        lexed.seek(0);
+        checkExpressionDepth(lexed);
+        tokens = lexed;
+      } else {
+        // Create lexer
+        final CharStream input = CharStreams.fromString(sqlText);
+        final SQLLexer lexer = new SQLLexer(input);
+
+        // Remove the default error listener (prints to stderr) and install ours before any token is
+        // pulled from the lexer - tokenize() below fills the whole stream eagerly, so the listener must
+        // already be in place or a lexer-level error (e.g. a malformed string escape) is only logged,
+        // never thrown, and the query silently falls through to parsing a mangled token stream.
+        lexer.removeErrorListeners();
+        lexer.addErrorListener(errorListener);
+
+        // Create token stream
+        tokens = tokenize(lexer);
+      }
 
       // Create parser
       final SQLParser parser = new SQLParser(tokens);

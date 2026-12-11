@@ -93,12 +93,16 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
       return copySourceWith(endPointAlias, null, context);
     }
 
-    final Document candidate = downstream.next().getElement().orElse(null);
+    final ResultInternal next = downstream.next();
+    final Document candidate = next.getElement().orElse(null);
     if (prevValue != null ? !equals(prevValue, candidate) : !reachedByOtherHops(endPointAlias, candidate, context))
       return null;
 
     emitted = true;
-    return copySourceWith(endPointAlias, toResult(candidate), context);
+    final ResultInternal result = copySourceWith(endPointAlias, toResult(candidate), context);
+    if (endpointBindsScore())
+      MatchBindMatchedStep.copyScore(next, result);
+    return result;
   }
 
   public static boolean isEmptyOptional(final Object elem) {
@@ -113,6 +117,7 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     final ResultInternal result = new ResultInternal(context.getDatabase());
     for (final String prop : sourceRecord.getPropertyNames())
       result.setProperty(prop, sourceRecord.getProperty(prop));
+    MatchBindMatchedStep.copyScore(sourceRecord, result);
     result.setProperty(endPointAlias, value);
     return result;
   }

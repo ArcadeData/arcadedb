@@ -89,7 +89,7 @@ class Issue14869MatchOptionalNestedPathTest extends TestHelper {
     final List<String> plain = rows("MATCH {type:X, as:x}.out('K'){type:Y, as:y, optional:true} RETURN count(*) as c");
     assertThat(rows("MATCH {type:X, as:x}.(out('K')){type:Y, as:y, optional:true} RETURN count(*) as c")).isEqualTo(plain);
     assertThat(rows("MATCH {type:X, as:x}.l{type:Y, as:y, optional:true} RETURN count(*) as c")).isEqualTo(plain);
-    assertThat(plain.equals(List.of("2"))).isTrue();
+    assertThat(plain).containsExactly("2");
   }
 
   private List<String> rows(final String match) {
