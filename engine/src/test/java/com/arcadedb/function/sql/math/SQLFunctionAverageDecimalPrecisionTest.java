@@ -19,8 +19,11 @@
 package com.arcadedb.function.sql.math;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.parser.MathExpression.Operator;
+import com.arcadedb.utility.NumberUtils;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -29,6 +32,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for issue #14933: avg() over DECIMAL values divided at a fixed scale of 10, so the mean of a single 1E-12
@@ -82,5 +86,19 @@ class SQLFunctionAverageDecimalPrecisionTest extends TestHelper {
     // A MONEY COLUMN KEEPS ITS SCALE
     assertThat(new SQLFunctionAverage().execute(null, null, null, new Object[] { new BigDecimal("1.50"), new BigDecimal("2.50") }, null))
         .hasToString("2.00");
+  }
+
+  @Test
+  void sumWithScaleOutOfRangeIsRefusedAsSlashRefusesIt() {
+    // A SUM WHOSE SCALE IS FURTHER FROM THE COUNT'S THAN THE / OPERATOR ALIGNS IS REFUSED BY avg() TOO, INSTEAD OF BEING
+    // DIVIDED AT A FIXED SCALE, WHICH WRITES OUT EVERY DIGIT OF A HUGE NUMBER
+    final BigDecimal huge = BigDecimal.ONE.scaleByPowerOfTen(NumberUtils.MAX_DECIMAL_SCALE_SPREAD + 1);
+    assertThatThrownBy(() -> Operator.SLASH.apply(huge, BigDecimal.valueOf(2))).isInstanceOf(ArithmeticErrorException.class);
+    assertThatThrownBy(() -> new SQLFunctionAverage().execute(null, null, null, new Object[] { huge, huge }, null))
+        .isInstanceOf(ArithmeticErrorException.class);
+
+    // AT THE BOUND THE MEAN IS STILL EXACT
+    final BigDecimal atBound = BigDecimal.ONE.scaleByPowerOfTen(NumberUtils.MAX_DECIMAL_SCALE_SPREAD);
+    assertThat(new SQLFunctionAverage().execute(null, null, null, new Object[] { atBound, atBound }, null)).isEqualTo(atBound);
   }
 }
