@@ -22,7 +22,6 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -349,8 +348,6 @@ public final class SetClauseApplier {
 
   /** Refuses the null entries of a property map written to a record of {@code type} that are NOTNULL properties (#13227). */
   static void requireNullsAllowed(final DocumentType type, final Map<String, Object> map, final Document record) {
-    if (map == null)
-      return;
     for (final Map.Entry<String, Object> entry : map.entrySet())
       if (entry.getValue() == null)
         DocumentValidator.requireNullAllowed(type, entry.getKey(), record);
@@ -405,6 +402,12 @@ public final class SetClauseApplier {
         break;
       case REPLACE_MAP:
       case MERGE_MAP:
+        // A null target (an OPTIONAL MATCH that found nothing) writes nothing, and its right-hand side is not read: a null map
+        // is refused only when there is a record to write it to, as in Neo4j (issue #13595)
+        if (result.getProperty(item.getVariable()) == null) {
+          values[i] = null;
+          break;
+        }
         if (reload)
           reloadTarget(item.getVariable(), result, writtenDocs);
         // Materialise the properties HERE, not at write time: an entity right-hand side evaluates to the live record,
@@ -456,15 +459,17 @@ public final class SetClauseApplier {
    * a scalar or a path in that variable is refused with the type error Neo4j raises, before any item of its SET (or REMOVE) clause
    * is written, as {@code SET (expr).p} is since #11693, instead of being skipped as if the write had happened.
    * A null (an OPTIONAL MATCH that found nothing), a record that a DELETE of the statement replaced with its marker (refused
-   * where it is read, #5795) and what the row holds as a record identity or a result row are left to the write.
+   * where it is read, #5795) and a result row are left to the write. A link - the record identity a LINK property, or a list of
+   * them, holds ({@code WITH b.mentor AS m SET m.name = ...}) - is no node and no relationship either: it is refused as the same
+   * link is as an expression target, instead of being skipped (issue #13595).
    *
    * @param label true for a label write, which only a node takes
    */
   static void requireGraphElement(final Object bound, final boolean label) {
     if (bound == null || bound instanceof Result || bound instanceof DeletedEntityMarker)
       return;
-    // an unresolved record identity is left to the write; a record is a node or a relationship, and only a node takes a label
-    if (bound instanceof Document ? !label || bound instanceof Vertex : bound instanceof Identifiable)
+    // a record is a node or a relationship, and only a node takes a label
+    if (bound instanceof Document && (!label || bound instanceof Vertex))
       return;
     throw new TypeMismatchException("TypeError: Type mismatch: expected " + (label ? "Node" : "Node or Relationship") + " but was "
         + CypherFunctionHelper.cypherTypeName(bound));
@@ -830,9 +835,7 @@ public final class SetClauseApplier {
 
   private void applyReplaceMap(final SetClause.SetItem item, final Result result,
       final Map<RID, MutableDocument> writtenDocs, final Map<String, Object> map) {
-    if (map == null)
-      return;
-
+    // a null target, the only one left without a map (see evaluateRightHandSides), writes nothing
     final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
     if (doc == null)
       return;
@@ -877,9 +880,7 @@ public final class SetClauseApplier {
 
   private void applyMergeMap(final SetClause.SetItem item, final Result result,
       final Map<RID, MutableDocument> writtenDocs, final Map<String, Object> map) {
-    if (map == null)
-      return;
-
+    // a null target, the only one left without a map (see evaluateRightHandSides), writes nothing
     final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
     if (doc == null)
       return;
@@ -1030,15 +1031,15 @@ public final class SetClauseApplier {
    * <p>
    * Cypher accepts a map literal, a node or a relationship there - copying every property off another entity is the
    * documented way to clone one - so anything else is a type error rather than a discarded write (issue #6832). A
-   * null right-hand side stays a no-op, which is what the two callers get back as a null map. {@link NewNodeSetFolding}
-   * resolves a folded map item through here too, so a folded and an applied write accept and refuse the same values.
+   * null right-hand side is one of them: it used to be a silent no-op, which Neo4j refuses as it refuses any value that is
+   * not a map (issue #13595). {@link NewNodeSetFolding} resolves a folded map item through here too, so a folded and an
+   * applied write accept and refuse the same values.
+   *
+   * @return the properties, never null
    */
   @SuppressWarnings("unchecked")
   static Map<String, Object> toPropertyMap(final Object value, final String operator,
       final Expression valueExpression) {
-    if (value == null)
-      return null;
-
     final Map<String, Object> source;
     if (value instanceof Map)
       source = (Map<String, Object>) value;
@@ -1046,7 +1047,7 @@ public final class SetClauseApplier {
       source = sourceDoc.propertiesAsMap();
     else
       throw new IllegalArgumentException("TypeError: InvalidArgumentType - the right-hand side of '" + operator
-          + "' must be a map, a node or a relationship, but was " + value.getClass().getSimpleName());
+          + "' must be a map, a node or a relationship, but was " + (value == null ? "NULL" : value.getClass().getSimpleName()));
 
     // Always a copy, never the map itself. A MutableDocument hands out a live view of its own properties, and the
     // replace form clears the target before reading this map, so "SET a = a" would otherwise read a map it has just
