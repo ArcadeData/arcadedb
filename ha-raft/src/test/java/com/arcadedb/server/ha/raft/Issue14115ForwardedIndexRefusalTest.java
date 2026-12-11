@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.index.IndexBuildRefusedException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -41,5 +42,22 @@ class Issue14115ForwardedIndexRefusalTest {
 
     assertThat(rebuilt).isInstanceOf(IndexBuildRefusedException.class).isNotInstanceOf(TransactionException.class)
         .hasMessageContaining("Full text index can only be defined on STRING properties");
+  }
+
+  /**
+   * The null key a {@code NULL_STRATEGY ERROR} index refuses on a write went out as a {@code java.lang.IllegalArgumentException},
+   * which the follower rebuilt and answered 400. With a type of its own it has to be rebuilt as that type, still an
+   * {@link IllegalArgumentException}: fallen to the {@link TransactionException}, the follower would answer 500 what the leader
+   * answers 400.
+   */
+  @Test
+  void aNullKeyRefusedOnAForwardedWriteIsRebuiltAsTheIllegalArgumentItIs() {
+    final String body = new JSONObject().put("error", "Cannot execute command").put("exception", NullIndexKeyException.class.getName())
+        .put("detail", "Indexed key N[a] cannot be NULL ([null])").toString();
+
+    final RuntimeException rebuilt = RaftReplicatedDatabase.reconstructLeaderException(400, body, null);
+
+    assertThat(rebuilt).isInstanceOf(NullIndexKeyException.class).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("cannot be NULL");
   }
 }

@@ -40,6 +40,7 @@ import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexBuildRefusedException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.serializer.json.JSONObject;
@@ -527,13 +528,18 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
         database.command("sql", "INSERT INTO Issue14115D SET s = 'b'");
       });
 
+      // the property type is refused before the build, as the IllegalArgumentException it is (issue #12809); the analyzer and the
+      // null key are met by the build, which says it was refused
+      final String refusedBeforeTheBuild = IllegalArgumentException.class.getName();
+      final String refusedByTheBuild = IndexBuildRefusedException.class.getName();
       for (final String[] refusal : new String[][] {
-          { "CREATE INDEX ON Issue14115D (n) FULL_TEXT", "can only be defined on STRING" },
-          { "CREATE INDEX ON Issue14115D (n) GEOSPATIAL", "can only be defined on STRING" },
-          { "CREATE INDEX ON Issue14115D (s) FULL_TEXT METADATA {\"analyzer\": \"Nope\"}", "Cannot instantiate analyzer: Nope" },
-          { "CREATE INDEX ON Issue14115D (n) NOTUNIQUE NULL_STRATEGY ERROR", "cannot be NULL" } }) {
+          { "CREATE INDEX ON Issue14115D (n) FULL_TEXT", "can only be defined on STRING", refusedBeforeTheBuild },
+          { "CREATE INDEX ON Issue14115D (n) GEOSPATIAL", "can only be defined on STRING", refusedBeforeTheBuild },
+          { "CREATE INDEX ON Issue14115D (s) FULL_TEXT METADATA {\"analyzer\": \"Nope\"}", "Cannot instantiate analyzer: Nope",
+              refusedByTheBuild },
+          { "CREATE INDEX ON Issue14115D (n) NOTUNIQUE NULL_STRATEGY ERROR", "cannot be NULL", refusedByTheBuild } }) {
         final JSONObject answer = post("sql", refusal[0], 400);
-        assertThat(answer.getString("exception", "")).as(refusal[0]).isEqualTo(IndexBuildRefusedException.class.getName());
+        assertThat(answer.getString("exception", "")).as(refusal[0]).isEqualTo(refusal[2]);
         assertThat(answer.getString("detail", "")).as(refusal[0]).contains(refusal[1]);
       }
 
@@ -541,6 +547,14 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       assertThat(database.getSchema().getType("Issue14115D").getAllIndexes(false)).isEmpty();
       database.command("sql", "CREATE INDEX ON Issue14115D (s) FULL_TEXT").close();
       assertThat(database.getSchema().getType("Issue14115D").getAllIndexes(false)).hasSize(1);
+
+      // the write that meets the same null key keeps its 400, under the name of the refusal it now has
+      database.command("sql", "CREATE DOCUMENT TYPE Issue14102W");
+      database.command("sql", "CREATE PROPERTY Issue14102W.n INTEGER");
+      database.command("sql", "CREATE INDEX ON Issue14102W (n) NOTUNIQUE NULL_STRATEGY ERROR").close();
+      final JSONObject write = post("sql", "INSERT INTO Issue14102W SET s = 'b'", 400);
+      assertThat(write.getString("exception", "")).isEqualTo(NullIndexKeyException.class.getName());
+      assertThat(write.getString("detail", "")).contains("cannot be NULL");
     }
 
     @Test

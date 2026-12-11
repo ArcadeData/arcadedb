@@ -19,16 +19,21 @@
 package com.arcadedb.index;
 
 /**
- * An index build refused for what the caller asked or what the stored records hold, as opposed to one that failed: a definition the
- * index type does not accept ({@code FULL_TEXT} or {@code GEOSPATIAL} over a property that is not a STRING, an analyzer class that does
- * not exist), or a record whose key a {@code NULL_STRATEGY ERROR} index refuses. The refusal is an {@link IllegalArgumentException} at
- * the bottom of the build's cause chain, under the {@link IndexException} that says which index was being built.
+ * An index build refused for what the caller asked or what the stored records hold, as opposed to one that failed: a definition
+ * the index factory does not accept (an {@link InvalidIndexDefinitionException}: a full-text analyzer class that does not exist),
+ * or a record whose key a {@code NULL_STRATEGY ERROR} index refuses (a {@link NullIndexKeyException}). The refusal is in the
+ * build's cause chain, under this exception, which says which index was being built.
  * <p>
  * An {@link IndexException}, so every caller that catches the build's failure keeps catching it, and the cause chain is the build's
  * own. It exists because a build that failed (a tokenizer, a page that cannot be written) is a server fault and a build that was
  * refused is not, and the HTTP classifier tells them apart by type: it answers this one {@code 400}.
  */
 public class IndexBuildRefusedException extends IndexException {
+  /** The refusal as it is rebuilt from an answer on the wire, which carries its message only. */
+  public IndexBuildRefusedException(final String s) {
+    super(s);
+  }
+
   public IndexBuildRefusedException(final String s, final Throwable e) {
     super(s, e);
   }

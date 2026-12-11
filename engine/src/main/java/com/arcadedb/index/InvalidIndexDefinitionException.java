@@ -19,8 +19,13 @@
 package com.arcadedb.index;
 
 /**
- * A definition an index type refuses: a property type it cannot index, a unique full-text or geospatial index, a reserved property name, an analyzer class that does not exist. An {@link IllegalArgumentException}, as it was, so every
- * caller keeps catching it; the type lets an index build tell a refusal of what the caller wrote from a failure of the build.
+ * A definition an index factory refuses while it creates the index, for something only the factory can check: an analyzer class
+ * that does not exist or is no analyzer. The checks that need nothing but the statement (a property type the index cannot hold, a
+ * unique full-text or geospatial index, a reserved property name) run before the build and stay the plain
+ * {@link IllegalArgumentException} they are (issue #12809).
+ * <p>
+ * An {@link IllegalArgumentException}, so every caller keeps catching it; the type lets an index build tell a refusal of what the
+ * caller wrote from a failure of the build, wherever it sits in the cause chain.
  */
 public class InvalidIndexDefinitionException extends IllegalArgumentException {
   public InvalidIndexDefinitionException(final String message) {
