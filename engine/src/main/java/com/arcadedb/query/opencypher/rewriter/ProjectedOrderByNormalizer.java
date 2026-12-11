@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.rewriter;
 
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.MapProjectionExpression;
 import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
@@ -172,6 +173,12 @@ public class ProjectedOrderByNormalizer {
   private static ProjectedExpressionSubstituter newSubstituter(final List<ReturnClause.ReturnItem> items) {
     final Map<String, String> outputNameByExpressionText = new HashMap<>();
     final Map<String, String> outputNameByVariable = new HashMap<>();
+    collectOutputNames(items, outputNameByExpressionText, outputNameByVariable);
+    return new ProjectedExpressionSubstituter(outputNameByExpressionText, outputNameByVariable);
+  }
+
+  private static void collectOutputNames(final List<ReturnClause.ReturnItem> items, final Map<String, String> outputNameByExpressionText,
+      final Map<String, String> outputNameByVariable) {
     final Set<String> outputNames = new HashSet<>();
     for (final ReturnClause.ReturnItem item : items)
       outputNames.add(item.getOutputName());
@@ -192,8 +199,66 @@ public class ProjectedOrderByNormalizer {
       if (expression instanceof VariableExpression)
         outputNameByVariable.putIfAbsent(((VariableExpression) expression).getVariableName(), item.getOutputName());
     }
+  }
 
-    return new ProjectedExpressionSubstituter(outputNameByExpressionText, outputNameByVariable);
+  /**
+   * Builds a substituter for an ORDER BY key of an aggregating projection that contains an aggregate (issue #14543): each
+   * aggregate reads the column of the item that computes the same aggregate on its own, whatever the case its function name is
+   * spelled in, and the rest of the key resolves as any key of a collapsing projection does. After the projection an aggregate
+   * has no group value to evaluate, so {@code RETURN k, count(*) AS c ORDER BY count(*) + 0} sorted every row on the same value;
+   * it sorts on {@code c + 0}. An aggregate no item computes on its own is left as written, which
+   * {@link #hasUnresolvedAggregate} reports.
+   * <p>
+   * Applied at execution and by the validator, never to the parsed ORDER BY: the validator checks the key as written for an
+   * ambiguous mix of an aggregate and a value that is not a grouping key, and resolving the projected parts first would hide it.
+   */
+  public static ProjectedExpressionSubstituter newAggregateKeySubstituter(final List<ReturnClause.ReturnItem> items) {
+    final Map<String, String> outputNameByAggregate = new HashMap<>();
+    for (final ReturnClause.ReturnItem item : items)
+      if (!item.isStar() && item.getExpression() instanceof FunctionCallExpression call && call.isAggregation())
+        outputNameByAggregate.putIfAbsent(aggregateKey(call), item.getOutputName());
+
+    final Map<String, String> outputNameByExpressionText = new HashMap<>();
+    final Map<String, String> outputNameByVariable = new HashMap<>();
+    collectOutputNames(items, outputNameByExpressionText, outputNameByVariable);
+    return new ProjectedExpressionSubstituter(outputNameByExpressionText, outputNameByVariable) {
+      @Override
+      public Object rewrite(final Object expression) {
+        if (expression instanceof FunctionCallExpression call && call.isAggregation()) {
+          final String outputName = outputNameByAggregate.get(aggregateKey(call));
+          // the arguments of an aggregate read the rows before the projection: they are never resolved against its columns
+          return outputName != null ? new VariableExpression(outputName) : call;
+        }
+        return super.rewrite(expression);
+      }
+    };
+  }
+
+  /**
+   * Whether an ORDER BY key of an aggregating projection holds an aggregate that no item of the projection computes on its own,
+   * once resolved by {@link #newAggregateKeySubstituter}. Neo4j refuses such a key ("If an aggregation expression is used in
+   * order by, it also needs to be a projection item on its own"), and there is no group value to sort it on (issue #14543).
+   */
+  public static boolean hasUnresolvedAggregate(final Expression key, final List<ReturnClause.ReturnItem> items) {
+    if (key == null || !key.containsAggregation())
+      return false;
+    final Object resolved = newAggregateKeySubstituter(items).rewrite(key);
+    return !(resolved instanceof Expression expression) || expression.containsAggregation();
+  }
+
+  /**
+   * The identity of an aggregate call: its function name in lower case, DISTINCT and its arguments. Cypher function names are
+   * case-insensitive, so {@code COUNT(*)} and {@code count(*)} are one aggregate, while their texts differ (issue #14543).
+   */
+  private static String aggregateKey(final FunctionCallExpression call) {
+    final StringBuilder key = new StringBuilder(call.getFunctionName()).append(call.isDistinct() ? "(DISTINCT " : "(");
+    final List<Expression> arguments = call.getArguments();
+    for (int i = 0; i < arguments.size(); i++) {
+      if (i > 0)
+        key.append(", ");
+      key.append(arguments.get(i).getText());
+    }
+    return key.append(')').toString();
   }
 
   private static boolean readsAnotherOutput(final Expression expression, final String ownOutputName, final Set<String> outputNames) {
@@ -252,17 +317,6 @@ public class ProjectedOrderByNormalizer {
         outputNameByExpressionText.putIfAbsent(text, item.getOutputName());
     }
     return new ProjectedExpressionSubstituter(outputNameByExpressionText, Map.of());
-  }
-
-  /**
-   * The output column of a projection keeping its input rows that holds the value of the whole ORDER BY expression, or null
-   * (issue #12368). As {@link #findProjectedOutputName}, and null also when the expression mentions a name another item's output
-   * shadows: after {@code RETURN n.y AS n, n.x AS x} the variable {@code n} of {@code ORDER BY n.x} is the column {@code n}, so
-   * the key is not the value the projection computed from the variable {@code n}.
-   */
-  public static String findPlainProjectedOutputName(final List<ReturnClause.ReturnItem> items, final String orderByExpressionText) {
-    final String outputName = findProjectedOutputName(items, orderByExpressionText);
-    return outputName == null || mentionsAny(orderByExpressionText, shadowingOutputNames(items)) ? null : outputName;
   }
 
   /**
@@ -325,6 +379,12 @@ public class ProjectedOrderByNormalizer {
   /**
    * Returns the output column name of the projected item whose expression is the same as the given
    * ORDER BY expression text, or null when no item projects it.
+   * <p>
+   * It serves a collapsing projection (DISTINCT, aggregation) and a projection keeping its input rows alike (issue #12368): a key
+   * that repeats a whole projected expression is that projected value, also when the expression mentions a name another item's
+   * output shadows (issue #13806). After {@code RETURN n.age AS n} the column {@code n} holds the age, so {@code ORDER BY n.age}
+   * is read from it, as the reference implementation does. Only a key that does not repeat a projected expression as a whole
+   * reads the shadowing column as written ({@code ORDER BY n.age + 0} reads a property of the age, and is refused).
    */
   public static String findProjectedOutputName(final List<ReturnClause.ReturnItem> items, final String orderByExpressionText) {
     if (orderByExpressionText == null)
