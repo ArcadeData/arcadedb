@@ -345,4 +345,49 @@ class SQLGeoIndexedQueryTest extends TestHelper {
     assertThat(names).hasSize(1);
     assertThat(names).containsExactly("LeftBox");
   }
+
+  /**
+   * Regression: #13423. A search shape read from the record is a different shape for each record: the indexed fetch resolved it
+   * with no record and answered no rows, or the candidates of the shape a missing record resolves to. Such a call is evaluated per
+   * record, and a constant shape keeps the index.
+   */
+  @Test
+  void searchShapeReadFromTheRecordIsEvaluatedPerRecord() {
+    database.command("sql", "CREATE DOCUMENT TYPE Location11");
+    database.command("sql", "CREATE PROPERTY Location11.name STRING");
+    database.command("sql", "CREATE PROPERTY Location11.coords STRING");
+    database.command("sql", "CREATE INDEX ON Location11 (coords) GEOSPATIAL");
+
+    final String aroundMilan = "POLYGON ((8 44, 10 44, 10 46, 8 46, 8 44))";
+    database.transaction(() -> {
+      // Rome lies in its own area, Milan does not
+      database.command("sql", "INSERT INTO Location11 SET name = 'Rome', coords = 'POINT (12.5 41.9)',"
+          + " area = 'POLYGON ((10 38, 16 38, 16 44, 10 44, 10 38))'");
+      database.command("sql", "INSERT INTO Location11 SET name = 'Milan', coords = 'POINT (9.2 45.5)',"
+          + " area = 'POLYGON ((20 38, 25 38, 25 42, 20 42, 20 38))'");
+    });
+
+    for (final String shape : new String[] { "area", "geo.geomFromText(area)", "ifnull(area, '" + aroundMilan + "')" }) {
+      final String sql = "SELECT name FROM Location11 WHERE geo.within(coords, " + shape + ") = true";
+      final List<String> names = new ArrayList<>();
+      try (final ResultSet result = database.query("sql", sql)) {
+        while (result.hasNext())
+          names.add(result.next().getProperty("name"));
+      }
+      assertThat(names).as(sql).containsExactly("Rome");
+      try (final ResultSet result = database.query("sql", "EXPLAIN " + sql)) {
+        assertThat(result.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(sql).doesNotContain("FETCH FROM INDEXED FUNCTION");
+      }
+    }
+
+    // a constant shape is still answered by the index
+    final String sql = "SELECT name FROM Location11 WHERE geo.within(coords, '" + aroundMilan + "') = true";
+    try (final ResultSet result = database.query("sql", "EXPLAIN " + sql)) {
+      assertThat(result.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).contains("FETCH FROM INDEXED FUNCTION");
+    }
+    try (final ResultSet result = database.query("sql", sql)) {
+      assertThat(result.next().<String>getProperty("name")).isEqualTo("Milan");
+      assertThat(result.hasNext()).isFalse();
+    }
+  }
 }

@@ -60,6 +60,8 @@ public class BasicCommandContext implements CommandContext {
    * every record they hold (issue #12565). False, the safe answer, unless the command's planner sets it.
    */
   protected          boolean              currentRecordsOnly      = false;
+  /** Whether the statement runs for a query, which only reads. See {@link #isReadOnly()}. */
+  protected          boolean              readOnly                = false;
   /**
    * {@link Long#MIN_VALUE} means "not resolved yet" for the two fields below.
    * <p>
@@ -566,13 +568,22 @@ public class BasicCommandContext implements CommandContext {
    * A bare row (no record, no value, no property) does not count: it is the row a SELECT without a target runs its projection on,
    * so {@code SELECT expand(vector.neighbors(..., { filter: (SELECT ...) }))} would otherwise scan its filter on one thread
    * though there is nothing a worker could read concurrently (issue #12537). A real row further up the chain still counts.
+   * <p>
+   * A partial MATCH row bound as {@code $matched}, on this context or above it, counts too: the root of a node that reads another alias
+   * of the pattern is fetched for every row (a correlated level of a {@link CartesianProductStep}, a {@link MatchJoinRootStep}), and the
+   * workers of a parallel scan read the records of that row concurrently with each other and with the thread that holds it, which
+   * answered rows of other candidates or none (issue #13415).
    */
   @Override
   public boolean isUnderEnclosingRow() {
+    if (variables != null && variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
+      return true;
     for (CommandContext ancestor = parent; ancestor != null; ancestor = ancestor.getParent())
       if (ancestor instanceof BasicCommandContext basic && basic.variables != null) {
         final Object current = basic.variables.get("current");
         if (current != null && !(current instanceof ResultInternal row && row.isBare()))
+          return true;
+        if (basic.variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
           return true;
       }
     return false;
@@ -668,6 +679,17 @@ public class BasicCommandContext implements CommandContext {
   }
 
   @Override
+  public boolean isReadOnly() {
+    return readOnly || (parent != null && parent.isReadOnly());
+  }
+
+  /** Marks the statement that runs in this context as one of a query. A context nested in this one is marked by it. */
+  public BasicCommandContext setReadOnly(final boolean readOnly) {
+    this.readOnly = readOnly;
+    return this;
+  }
+
+  @Override
   public CommandContext copy() {
     return copyInto(new BasicCommandContext());
   }
@@ -688,6 +710,7 @@ public class BasicCommandContext implements CommandContext {
     copy.child = child;
     copy.profiling = profiling;
     copy.currentRecordsOnly = currentRecordsOnly;
+    copy.readOnly = readOnly;
     // The deadline is the command's, not the context's: a parallel bucket-scan worker that gets its own copy
     // must share the budget rather than restart it. Resolved here rather than copied as-is, because copying an
     // unresolved deadline is the same thing as not copying one - every worker would then read the clock for

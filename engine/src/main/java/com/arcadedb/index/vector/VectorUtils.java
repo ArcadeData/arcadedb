@@ -478,7 +478,14 @@ public final class VectorUtils {
     for (int i = 1; i < upper; i++)
       if (keys[i] > lower)
         lower = keys[i];
-    return (fromSortableKey(lower) + upperValue) / 2.0f;
+    final float lowerValue = fromSortableKey(lower);
+    final float sum = lowerValue + upperValue;
+    // Two large finite values of one sign overflow their sum, and the mean of two finite numbers was answered as an
+    // infinity, which no element reaches: every bit of the BINARY code came out clear. Halve first, only then, so every
+    // other input keeps the bits it always had.
+    if (Float.isInfinite(sum) && Float.isFinite(lowerValue) && Float.isFinite(upperValue))
+      return lowerValue / 2.0f + upperValue / 2.0f;
+    return sum / 2.0f;
   }
 
   /**
@@ -554,7 +561,20 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static float magnitude(final float[] vector) {
-    return (float) Math.sqrt(sumOfSquares(vector));
+    return (float) magnitudeAsDouble(vector);
+  }
+
+  /**
+   * Calculates the magnitude (L2 norm) of a float vector without narrowing it to a float (issue #13608): the magnitude of a float
+   * vector can be beyond Float.MAX_VALUE, and is otherwise more precise than its float rounding. The double sum of float squares
+   * can neither overflow nor underflow, so no scaling is needed.
+   *
+   * @param vector the vector
+   *
+   * @return the magnitude
+   */
+  public static double magnitudeAsDouble(final float[] vector) {
+    return Math.sqrt(sumOfSquares(vector));
   }
 
   /**
@@ -588,7 +608,7 @@ public final class VectorUtils {
     // The magnitude stays in double, and each component is divided by it (issue #12853): narrowed to a float, a magnitude beyond
     // Float.MAX_VALUE turned every component into 0, and one below ~2.9e-39 has a float reciprocal of Infinity. The double sum of
     // float squares can neither overflow nor underflow, so no scaling is needed here.
-    final double mag = Math.sqrt(sumOfSquares(vector));
+    final double mag = magnitudeAsDouble(vector);
     if (mag == 0.0)
       return vector;
 
