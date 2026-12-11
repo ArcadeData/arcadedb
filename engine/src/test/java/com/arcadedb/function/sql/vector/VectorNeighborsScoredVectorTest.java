@@ -350,6 +350,25 @@ class VectorNeighborsScoredVectorTest extends TestHelper {
         .as("the source that says it was replaced first").contains(REPLACEMENT).doesNotContainNull();
   }
 
+  /** An original stale row, not a copy of it, gives way to a later source that carries the record now at the RID. */
+  @Test
+  void fuseKeepsTheRecordALaterSourceCarriesForAnOriginalStaleRow() {
+    createDocs(30);
+    indexOf().buildVectorGraphNow();
+
+    final List<ScoredRecordRow> stale = neighbours(vectorOfPid(29));
+    replaceRecordAt(stale.getFirst().getRecord().getIdentity());
+    final List<ScoredRecordRow> current = neighbours(vectorOfPid(0));
+    assertThat(pidsOf(current)).contains(REPLACEMENT);
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    assertThat(pidsOf(new SQLFunctionVectorFuse().execute(null, null, null, new Object[] { current, stale, Map.of("limit", 30) }, context)))
+        .as("the source that carries the record first").contains(REPLACEMENT).doesNotContainNull();
+    assertThat(pidsOf(new SQLFunctionVectorFuse().execute(null, null, null, new Object[] { stale, current, Map.of("limit", 30) }, context)))
+        .as("the original stale row first").contains(REPLACEMENT).doesNotContainNull();
+  }
+
   /** The functions keep a record whose update kept its vector, and read the update. */
   @Test
   void theFunctionsOverNeighbourRowsKeepARecordThatKeptItsVector() {

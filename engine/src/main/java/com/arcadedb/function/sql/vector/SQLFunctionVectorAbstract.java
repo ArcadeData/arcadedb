@@ -409,7 +409,7 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   }
 
   /** Whether the record the row of a vector search carries, read by now, is the one the search ranked (issue #15392). */
-  private static boolean carriesTheRankedRecord(final Object row) {
+  protected static boolean carriesTheRankedRecord(final Object row) {
     if (row instanceof ScoreOverrideRow override)
       return carriesTheRankedRecord(override.getSource());
     return !(row instanceof ScoredRecordRow scored) || scored.isTheRankedRecord();

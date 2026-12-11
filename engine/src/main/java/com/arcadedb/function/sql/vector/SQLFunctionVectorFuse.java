@@ -274,7 +274,8 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
    */
   private static void rememberCarried(final Object row, final RID rid, final Map<RID, Object> carried) {
     final Object held = carried.get(rid);
-    if (held == null ? carriesRecord(row, rid) : saysItsRecordWasReplaced(held) && heldRecord(row, rid) != null)
+    if (held == null ? carriesRecord(row, rid)
+        : (saysItsRecordWasReplaced(held) || !carriesTheRankedRecord(held)) && heldRecord(row, rid) != null)
       carried.put(rid, row);
   }
 
