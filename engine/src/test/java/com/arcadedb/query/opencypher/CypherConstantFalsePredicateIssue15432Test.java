@@ -234,6 +234,15 @@ class CypherConstantFalsePredicateIssue15432Test extends TestHelper {
   }
 
   @Test
+  void anUnknownLabelWithFalseAnswersEmptyAsItDoesWithoutTheConstant() {
+    // A label the schema does not have matches nothing, with or without the constant: the plan neither raises nor invents a type
+    assertThat(count("MATCH (a:NoSuchLabel) RETURN count(*) AS c")).isZero();
+    assertThat(count("MATCH (a:NoSuchLabel) WHERE false RETURN count(*) AS c")).isZero();
+    assertThat(count("MATCH (a:NoSuchLabel) WHERE false MATCH (w:Session) RETURN count(*) AS c")).isZero();
+    assertThat(count("UNWIND [1, 2] AS i MATCH (a:NoSuchLabel) WHERE 1 = 2 RETURN count(*) AS c")).isZero();
+  }
+
+  @Test
   void explainShowsThatNothingIsScanned() {
     try (final ResultSet rs = database.query("opencypher",
         "EXPLAIN MATCH (a:Session) WHERE false MATCH (w:Session) WHERE (w.state < 5) RETURN 0 AS c")) {
