@@ -132,12 +132,16 @@ final class ConstantCallOperand {
     return MathExpression.extractScalarFromResultSet(rows);
   }
 
-  /** A sub-query with no modifier, also inside parentheses of its own: {@code (SELECT ...)}, {@code ((SELECT ...))}. */
-  private static boolean isBareSubquery(Expression expression) {
-    while (expression != null && expression.mathExpression instanceof BaseExpression base && base.modifier == null) {
+  /**
+   * A sub-query with no modifier, also inside parentheses of its own: {@code (SELECT ...)}, {@code ((SELECT ...))}. Such an operand
+   * is never an index key, because only this class reads its one row as the value: the index step would look the list of rows up.
+   */
+  static boolean isBareSubquery(final Expression expression) {
+    Expression current = expression;
+    while (current != null && current.mathExpression instanceof BaseExpression base && base.modifier == null) {
       if (base instanceof SubqueryExpression)
         return true;
-      expression = base.expression;
+      current = base.expression;
     }
     return false;
   }

@@ -296,6 +296,10 @@ public class BetweenCondition extends BooleanExpression {
 
     if (!second.isEarlyCalculated(info.getContext()) || !third.isEarlyCalculated(info.getContext()))
       return false;
+    // A bare sub-query bound is compared as the value of its one row (issue #14903), which the index step, evaluating the bound as
+    // it is, would not see: left to the scan, as n >= (SELECT ...) is (a sub-query is no index key of a BinaryCondition)
+    if (ConstantCallOperand.isBareSubquery(second) || ConstantCallOperand.isBareSubquery(third))
+      return false;
     // Bounds of a range over a CI index are lower-cased behind the user's back: only lower-case literals keep its meaning
     return !matchesLowerCaseField
         || BinaryCondition.isLowerCaseLiteral(second, info.getContext()) && BinaryCondition.isLowerCaseLiteral(third, info.getContext());
