@@ -165,9 +165,8 @@ public class UpdateItem extends SimpleNode {
       // A missing property must always be written, even when the new value is null: getProperty() returns null both
       // for an absent property and for a present-but-null one, so without the hasProperty() guard `set x = null` on a
       // record without x would be wrongly skipped, leaving x undefined instead of defined-with-null.
-      // The comparison is CypherValues.equalValues, as the openCypher SET uses (#12981): an INTEGER and a FLOAT are two
-      // values, so SET x = 1.0 over a stored 1 is written (#14808), while for a property declared with a type the new
-      // value is compared in the form the write stores it (SET price = 1 over a DOUBLE column is no change).
+      // An INTEGER and a FLOAT are two values, as in the openCypher SET (#12981, #14808); a declared property's new value
+      // is compared in the form the write stores it (SET price = 1 over a DOUBLE 1.0 is no change).
       if (!doc.hasProperty(propName) || !CypherValues.equalValues(doc.getProperty(propName),
           CypherValues.asStored(doc.toElement(), propName, newValue)))
         doc.setProperty(propName, newValue);

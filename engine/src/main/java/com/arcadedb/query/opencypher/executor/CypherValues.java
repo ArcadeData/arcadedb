@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -154,16 +155,19 @@ public final class CypherValues {
           continue;
         }
         if (element instanceof Map<?, ?> map)
-          throw new InvalidPropertyTypeException(refusal(map, propertyName, valueOrigin, true));
-        if (element instanceof List)
+          throw new InvalidPropertyTypeException(refusal("a map " + describeKeys(map), propertyName, valueOrigin, true));
+        if (element instanceof List || element instanceof TraversalPath)
           validatePropertyValue(element, propertyName, valueOrigin, true);
       }
     } else if (value instanceof Map<?, ?> map) {
       if (isPointShaped(map))
         validatePointEntries(map, propertyName, valueOrigin, insideList);
       else
-        throw new InvalidPropertyTypeException(refusal(map, propertyName, valueOrigin, insideList));
-    }
+        throw new InvalidPropertyTypeException(refusal("a map " + describeKeys(map), propertyName, valueOrigin, insideList));
+    } else if (value instanceof TraversalPath)
+      // The record serializer has no type for a path and silently drops it (or stores null in a list), so a write
+      // that "succeeds" would lose the value: refuse it here like a map, as Neo4j does
+      throw new InvalidPropertyTypeException(refusal("a path", propertyName, valueOrigin, insideList));
   }
 
   /**
@@ -175,14 +179,14 @@ public final class CypherValues {
    * travels to a client and into the server log, and the keys are enough to identify which value was refused
    * without copying the data itself into either place. The list is capped for the same reason.
    */
-  private static String refusal(final Map<?, ?> map, final String propertyName, final Object valueOrigin,
+  private static String refusal(final String refusedValue, final String propertyName, final Object valueOrigin,
       final boolean insideList) {
     // No capacity hint: the finished length swings between roughly 120 and 300 characters depending on which
     // origin clause applies, so any single guess is wrong most of the time, and this runs only on the way to
     // throwing.
     final StringBuilder message = new StringBuilder();
     message.append("TypeError: InvalidPropertyType - Property values can only be of primitive types or arrays thereof. ")
-        .append("Encountered a map ").append(describeKeys(map));
+        .append("Encountered ").append(refusedValue);
     if (insideList)
       message.append(" inside the list");
     message.append(" assigned to ");

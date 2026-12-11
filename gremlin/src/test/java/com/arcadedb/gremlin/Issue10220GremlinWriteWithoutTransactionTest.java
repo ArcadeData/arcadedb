@@ -313,9 +313,9 @@ class Issue10220GremlinWriteWithoutTransactionTest {
   }
 
   /**
-   * The analysis that tells a write from a read runs a terminated traversal used as an argument, as the script is built. That read goes
-   * through the generic {@code GraphStep}, which opens the transaction of the AUTO model: nothing may be left of it, or the statement
-   * nests above a transaction nobody owns and the next write of the thread joins it, which is the reported symptom again.
+   * A terminated traversal used as an argument runs while the statement is evaluated. Its read goes through the generic
+   * {@code GraphStep}, which opens the transaction of the AUTO model: nothing may be left of it, by the execution or by the analysis
+   * before it, or the next write of the thread joins it, which is the reported symptom again.
    */
   @Test
   void aNestedReadOfTheAnalysisLeavesNoTransactionBehind() throws Exception {
