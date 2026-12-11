@@ -3722,23 +3722,30 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   }
 
   /**
-   * The value of an integer token read by a clause that takes a count or an id (BUCKETS, PAGESIZE, COMMIT RETRY, bucket:N ...). Those
-   * are plain decimal numbers, as {@code Issue12082SqlOctalLiteralTest} pins: a leading 0 is not octal, and a hexadecimal literal or an
-   * {@code L} suffix, which the lexer's {@code INTEGER_LITERAL} accepts for the expressions, are refused. They used to reach
-   * {@code Integer.parseInt} and came out as "Error parsing SQL: For input string: "0x10"". A value that does not fit is refused
-   * too, naming the literal.
+   * The value of an integer token read by a clause that takes a count, an id or an interval (BUCKETS, PAGESIZE, COMMIT RETRY,
+   * bucket:N, REFRESH EVERY, RETENTION ...). Those are plain decimal numbers, as
+   * {@code Issue12082SqlOctalLiteralTest} pins: a leading 0 is not octal, and a hexadecimal literal or an {@code L} suffix, which the
+   * lexer's {@code INTEGER_LITERAL} accepts for the expressions, are refused. They used to reach {@code Integer.parseInt} and came
+   * out as "Error parsing SQL: For input string: "0x10"" (issue #14838). A value that does not fit is refused too, naming the
+   * literal.
    */
   static int parseIntegerClause(final String text) {
     final long value = parseLongClause(text);
-    if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE)
+    if (value > Integer.MAX_VALUE)
       throw new CommandSQLParsingException("Integer out of range: " + text);
     return (int) value;
   }
 
+  /**
+   * As {@link #parseIntegerClause(String)}, for the clauses that take a long. The text is the one of an {@code INTEGER_LITERAL}
+   * token, which carries no sign: digits, or {@code 0x} and hexadecimal digits, with an optional {@code L} suffix.
+   */
   static long parseLongClause(final String text) {
-    final String digits = text.startsWith("-") ? text.substring(1) : text;
-    if (digits.length() > 1 && (digits.charAt(1) == 'x' || digits.charAt(1) == 'X') || text.endsWith("L") || text.endsWith("l"))
-      throw new CommandSQLParsingException("A count or an id takes a decimal number, got: " + text);
+    final int length = text.length();
+    final char last = length == 0 ? 0 : text.charAt(length - 1);
+    if ((length > 1 && (text.charAt(1) == 'x' || text.charAt(1) == 'X')) || last == 'L' || last == 'l')
+      throw new CommandSQLParsingException(
+          "A decimal number is expected here (neither hexadecimal nor with the L suffix), got: " + text);
     try {
       return Long.parseLong(text);
     } catch (final NumberFormatException e) {
@@ -7418,7 +7425,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
           for (int j = i + 1; j < bodyCtx.children.size(); j++) {
             if (bodyCtx.children.get(j) instanceof TerminalNode tn2
                 && tn2.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
-              retentionValue = Long.parseLong(tn2.getText());
+              retentionValue = parseLongClause(tn2.getText());
               break;
             }
           }
@@ -7443,7 +7450,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
           for (int j = i + 1; j < bodyCtx.children.size(); j++) {
             if (bodyCtx.children.get(j) instanceof TerminalNode tn2
                 && tn2.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
-              compactionValue = Long.parseLong(tn2.getText());
+              compactionValue = parseLongClause(tn2.getText());
               break;
             }
           }
@@ -7493,11 +7500,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       final List<SQLParser.DownsamplingTierClauseContext> tierCtxs) {
     final List<DownsamplingTier> tiers = new ArrayList<>(tierCtxs.size());
     for (final SQLParser.DownsamplingTierClauseContext tierCtx : tierCtxs) {
-      final long afterMs = Math.multiplyExact(Long.parseLong(tierCtx.INTEGER_LITERAL(0).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(0)));
-      final long granMs = Math.multiplyExact(Long.parseLong(tierCtx.INTEGER_LITERAL(1).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(1)));
+      final long afterMs = Math.multiplyExact(parseLongClause(tierCtx.INTEGER_LITERAL(0).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(0)));
+      final long granMs = Math.multiplyExact(parseLongClause(tierCtx.INTEGER_LITERAL(1).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(1)));
       long offsetMs = 0L;
       if (tierCtx.OFFSET() != null) {
-        offsetMs = Math.multiplyExact(Long.parseLong(tierCtx.INTEGER_LITERAL(2).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(2)));
+        offsetMs = Math.multiplyExact(parseLongClause(tierCtx.INTEGER_LITERAL(2).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(2)));
         if (tierCtx.MINUS() != null)
           offsetMs = -offsetMs;
       }
