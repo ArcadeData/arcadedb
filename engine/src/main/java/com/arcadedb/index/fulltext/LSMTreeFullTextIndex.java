@@ -2326,7 +2326,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    */
   static IndexCursor searchMoreLikeThis(final List<LSMTreeFullTextIndex> bucketIndexes, final Set<RID> sourceRids,
       final MoreLikeThisConfig config, final WorkGuard guard) {
-    // Once on entry, then every 1024 postings: a walk can be shorter than the interval
+    // Once on entry and once per term and bucket looked up, then every 1024 postings: a walk can be shorter than the interval
     guard.check();
     if (sourceRids == null)
       throw new IllegalArgumentException("sourceRids cannot be null");
@@ -2354,7 +2354,9 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     for (final String term : termFreqs.keySet()) {
       final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
       int docCount = 0;
-      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        // Once per lookup: a term no bucket holds has no posting to tick on, and the sources can hold many of them
+        guard.check();
         try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
           while (termCursor.hasNext()) {
             guard.checkPeriodically(++ticks);
@@ -2363,15 +2365,13 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
               docCount++;
           }
         }
+      }
       docFreqs.put(term, docCount);
     }
 
     // The documents of the same buckets the frequencies above count, so every df is at most N. The live record count is exact,
     // unlike the max-df proxy used once, which understated the IDF of a term shared by many documents
-    long documents = 0L;
-    for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
-      documents += ftIndex.getBucketDocumentCount();
-    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, documents));
+    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, FullTextSearch.documentsOf(bucketIndexes)));
 
     // Step 4: Select top terms using MoreLikeThisQueryBuilder
     final List<String> topTerms = new MoreLikeThisQueryBuilder(config).selectTopTerms(termFreqs, docFreqs, totalDocs);
@@ -2382,7 +2382,8 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     final Map<RID, Integer> scoreMap = new HashMap<>();
     for (final String term : topTerms) {
       final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
-      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        guard.check();
         try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
           while (termCursor.hasNext()) {
             guard.checkPeriodically(++ticks);
@@ -2391,6 +2392,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
               scoreMap.merge(rid, 1, Integer::sum);
           }
         }
+      }
     }
 
     // Step 6: Exclude source documents if configured

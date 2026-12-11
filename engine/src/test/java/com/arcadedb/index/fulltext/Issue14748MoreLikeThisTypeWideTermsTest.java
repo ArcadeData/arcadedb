@@ -15,10 +15,17 @@
  */
 package com.arcadedb.index.fulltext;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -28,8 +35,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for #14748: SEARCH_INDEX_MORE and SEARCH_FIELDS_MORE selected their terms once per bucket, from that bucket's
@@ -39,6 +48,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 class Issue14748MoreLikeThisTypeWideTermsTest extends TestHelper {
   private static final String[] OPTIONS = { "{}", "{minTermFreq: 1}", "{minTermFreq: 1, minDocFreq: 1, maxQueryTerms: 1}",
       "{minTermFreq: 1, minDocFreq: 1, maxQueryTerms: 2}", "{minTermFreq: 1, minDocFreq: 3}" };
+
+  @Override
+  protected void beginTest() {
+    // The functions are evaluated as the filter of the scan, and a type of 4 buckets is scanned in parallel, where the $score a
+    // worker sets does not reach the projection (#15442): that is another defect than the one tested here
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
+  }
 
   @Test
   void theTermsAreSelectedFromTheDocumentFrequenciesOfTheWholeIndex() {
@@ -100,6 +116,40 @@ class Issue14748MoreLikeThisTypeWideTermsTest extends TestHelper {
     }
     // the comparison is not between two empty answers
     assertThat(similar(one, "SEARCH_INDEX_MORE('" + one + "[t]', [" + sourceOf(one) + "], {minTermFreq: 1})")).isNotEmpty();
+  }
+
+  /**
+   * The terms are looked up in every bucket by one call, so the statement is checked at each lookup and not only on entry and every
+   * 1024 postings: a statement terminated once the sources are read stops at the next lookup instead of answering. One match only,
+   * so the check made before the matches are sorted is not what stops it.
+   */
+  @Test
+  void aStatementTerminatedAfterTheSourcesAreReadStopsAtTheNextLookup() {
+    final String type = create(4, List.of("alpha beta", "alpha"));
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName(type + "[t]");
+    final Set<RID> sources = Set.of(new RID(sourceOf(type)));
+    final MoreLikeThisConfig config = new MoreLikeThisConfig().setMinTermFreq(1).setMinDocFreq(1);
+
+    final AtomicReference<RunningQuery> statement = new AtomicReference<>();
+    final AfterRecordReadListener terminateOnRead = record -> {
+      final RunningQuery running = statement.getAndSet(null);
+      if (running != null)
+        running.terminate("root");
+      return record;
+    };
+
+    database.getSchema().getType(type).getEvents().registerListener(terminateOnRead);
+    try (final RunningQuery query = new RunningQueryRegistry().register(database.getName(), "admin", "test", null, null,
+        RunningQuery.Client.NONE)) {
+      final WorkGuard guard = WorkGuard.forCommandDeadline(null);
+      statement.set(query);
+      assertThatThrownBy(() -> FullTextSearch.searchMoreLikeThis(index, sources, config, guard)).isInstanceOf(
+          QueryTerminatedException.class);
+      // the statement was terminated by the read of the source, after the check on entry
+      assertThat(statement.get()).isNull();
+    } finally {
+      database.getSchema().getType(type).getEvents().unregisterListener(terminateOnRead);
+    }
   }
 
   private String create(final int buckets, final List<String> texts) {

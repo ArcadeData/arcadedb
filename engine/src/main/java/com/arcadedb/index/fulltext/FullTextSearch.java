@@ -613,7 +613,7 @@ public class FullTextSearch {
         BM25Scorer.lengthNormalizer(first.getTypeWideAverageDocumentLength()), documentFrequencies);
   }
 
-  private static long documentsOf(final List<LSMTreeFullTextIndex> bucketIndexes) {
+  static long documentsOf(final List<LSMTreeFullTextIndex> bucketIndexes) {
     long documents = 0L;
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
       documents += ftIndex.getBucketDocumentCount();
