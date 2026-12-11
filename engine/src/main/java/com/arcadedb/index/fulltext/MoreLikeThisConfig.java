@@ -72,12 +72,9 @@ public class MoreLikeThisConfig {
     if (json.has("minDocFreq")) {
       config.setMinDocFreq(json.getInt("minDocFreq"));
     }
-    if (json.has("maxDocFreqPercent")) {
-      final Object value = json.get("maxDocFreqPercent");
-      if (value instanceof Number) {
-        config.setMaxDocFreqPercent(((Number) value).floatValue());
-      }
-    }
+    // null means no limit; any other value is read as a number like the other options, never silently ignored
+    if (!json.isNull("maxDocFreqPercent"))
+      config.setMaxDocFreqPercent(json.getFloat("maxDocFreqPercent"));
     if (json.has("maxQueryTerms")) {
       config.setMaxQueryTerms(json.getInt("maxQueryTerms"));
     }
@@ -97,6 +94,7 @@ public class MoreLikeThisConfig {
       config.setMaxSourceDocs(json.getInt("maxSourceDocs"));
     }
 
+    config.checkWordLenRange();
     return config;
   }
 
@@ -111,7 +109,8 @@ public class MoreLikeThisConfig {
 
     config.setMinTermFreq(opts.getInt("minTermFreq", config.minTermFreq));
     config.setMinDocFreq(opts.getInt("minDocFreq", config.minDocFreq));
-    if (opts.containsKey("maxDocFreqPercent"))
+    // null means no limit, as the default: reading it as 0 would refuse it as out of range
+    if (opts.get("maxDocFreqPercent") != null)
       config.setMaxDocFreqPercent((float) opts.getDouble("maxDocFreqPercent", 0d));
     config.setMaxQueryTerms(opts.getInt("maxQueryTerms", config.maxQueryTerms));
     config.setMinWordLen(opts.getInt("minWordLen", config.minWordLen));
@@ -120,6 +119,7 @@ public class MoreLikeThisConfig {
     config.excludeSource = opts.getBoolean("excludeSource", config.excludeSource);
     config.setMaxSourceDocs(opts.getInt("maxSourceDocs", config.maxSourceDocs));
 
+    config.checkWordLenRange();
     return config;
   }
 
@@ -258,6 +258,17 @@ public class MoreLikeThisConfig {
     checkAtLeast("maxSourceDocs", maxSourceDocs, 1);
     this.maxSourceDocs = maxSourceDocs;
     return this;
+  }
+
+  /**
+   * A minimum word length above the maximum lets no term through, so the query would silently answer nothing. Checked once every
+   * option is applied, not in the setters, so the setters can still be chained in any order.
+   */
+  private void checkWordLenRange() {
+    if (maxWordLen > 0 && minWordLen > maxWordLen)
+      throw new IllegalArgumentException(
+          "More Like This option 'minWordLen' (" + minWordLen + ") must not be greater than 'maxWordLen' (" + maxWordLen
+              + ") when 'maxWordLen' is set (0 means no maximum)");
   }
 
   private static void checkAtLeast(final String option, final int value, final int min) {

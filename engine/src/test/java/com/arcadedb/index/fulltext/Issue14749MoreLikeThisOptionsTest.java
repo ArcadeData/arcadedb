@@ -19,10 +19,12 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -106,6 +108,43 @@ class Issue14749MoreLikeThisOptionsTest extends TestHelper {
     assertThat(config.getMaxDocFreqPercent()).isEqualTo(1.0f);
     assertThat(new MoreLikeThisConfig().setMaxDocFreqPercent(null).getMaxDocFreqPercent()).isNull();
     assertThat(similar("{minTermFreq: 0, minDocFreq: 0, maxQueryTerms: 1, maxDocFreqPercent: 1.0}")).containsExactly(1);
+  }
+
+  @Test
+  void aWordLengthRangeNoTermCanFitIsRefused() {
+    final String message = "'minWordLen' (6) must not be greater than 'maxWordLen' (3)";
+    assertThatThrownBy(() -> MoreLikeThisConfig.fromOptions(
+        new FunctionOptions("test", Map.of("minWordLen", 6, "maxWordLen", 3), MoreLikeThisConfig.OPTION_KEYS)))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
+    assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject().put("minWordLen", 6).put("maxWordLen", 3)))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(message);
+    assertThatThrownBy(() -> similar("{minTermFreq: 1, minDocFreq: 1, minWordLen: 6, maxWordLen: 3}")).hasStackTraceContaining(message);
+
+    // maxWordLen 0 means no maximum, and a range of one length is a valid range
+    assertThat(MoreLikeThisConfig.fromJSON(new JSONObject().put("minWordLen", 6).put("maxWordLen", 0)).getMinWordLen()).isEqualTo(6);
+    assertThat(similar("{minTermFreq: 1, minDocFreq: 1, minWordLen: 5, maxWordLen: 5}")).containsExactly(1);
+    // the setters can still be chained in any order: the pair is checked once every option is applied
+    assertThat(new MoreLikeThisConfig().setMaxWordLen(3).setMinWordLen(6).setMaxWordLen(8).getMinWordLen()).isEqualTo(6);
+  }
+
+  @Test
+  void aNullMaxDocFreqPercentMeansNoLimit() {
+    final Map<String, Object> options = new HashMap<>();
+    options.put("maxDocFreqPercent", null);
+    assertThat(MoreLikeThisConfig.fromOptions(new FunctionOptions("test", options, MoreLikeThisConfig.OPTION_KEYS))
+        .getMaxDocFreqPercent()).isNull();
+    assertThat(MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxDocFreqPercent\": null}")).getMaxDocFreqPercent()).isNull();
+    assertThat(similar("{minTermFreq: 1, minDocFreq: 1, maxDocFreqPercent: null}")).containsExactly(1);
+  }
+
+  @Test
+  void theJsonFormReadsMaxDocFreqPercentLikeTheMapForm() {
+    // a string holding a number is read as the number, as the map form and the other JSON options do, never silently ignored
+    assertThat(MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxDocFreqPercent\": \"0.5\"}")).getMaxDocFreqPercent()).isEqualTo(0.5f);
+    assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxDocFreqPercent\": \"7\"}")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("'maxDocFreqPercent' must be a fraction");
+    assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxDocFreqPercent\": \"half\"}")))
+        .isInstanceOf(JSONException.class).hasMessageContaining("maxDocFreqPercent");
   }
 
   private void refused(final String option, final Number value, final String message) {
