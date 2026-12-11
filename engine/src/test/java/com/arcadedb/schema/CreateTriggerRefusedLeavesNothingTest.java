@@ -19,6 +19,9 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.Record;
+import com.arcadedb.schema.trigger.JavaTrigger;
 import com.arcadedb.schema.trigger.TriggerExecutionException;
 import org.junit.jupiter.api.Test;
 
@@ -49,5 +52,36 @@ class CreateTriggerRefusedLeavesNothingTest extends TestHelper {
     reopenDatabase();
     assertThat(database.getSchema().existsTrigger("tg")).isTrue();
     assertThat(database.getSchema().getTrigger("tg").getActionType()).isEqualTo(Trigger.ActionType.SQL);
+  }
+
+  /**
+   * A class that is found but cannot be initialized (a static initializer that throws, or a dependency missing from the classpath)
+   * is refused with an {@link Error}, not with a {@link RuntimeException}: it must leave nothing behind either.
+   */
+  @Test
+  void aJavaTriggerWhoseClassFailsToInitializeIsNotLeftInTheSchema() {
+    database.command("sql", "CREATE DOCUMENT TYPE T").close();
+
+    assertThatThrownBy(() -> database.command("sql",
+        "CREATE TRIGGER tg AFTER CREATE ON TYPE T EXECUTE JAVA '" + FailingInitializerTrigger.class.getName() + "'"))
+        .isInstanceOf(Throwable.class);
+
+    assertThat(database.getSchema().existsTrigger("tg")).isFalse();
+    assertThat(database.getSchema().getTriggersForType("T")).isEmpty();
+
+    database.command("sql", "CREATE TRIGGER tg AFTER CREATE ON TYPE T EXECUTE SQL 'SELECT 1'").close();
+    assertThat(database.getSchema().existsTrigger("tg")).isTrue();
+  }
+
+  public static class FailingInitializerTrigger implements JavaTrigger {
+    static {
+      if (Boolean.parseBoolean("true"))
+        throw new IllegalStateException("static initializer refused");
+    }
+
+    @Override
+    public boolean execute(final Database database, final Record record, final Record oldRecord) {
+      return true;
+    }
   }
 }
