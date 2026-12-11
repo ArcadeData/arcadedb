@@ -50,6 +50,7 @@ import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
+import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
@@ -65,6 +66,7 @@ import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
 import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionScan;
+import com.arcadedb.query.opencypher.executor.operators.NoRowsOperator;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
@@ -89,6 +91,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.OptimizationRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
@@ -232,6 +235,11 @@ public class CypherOptimizer {
     // pipeline, as it always was: said here rather than left to the anchor selection refusing an empty plan
     if (logicalPlan.getNodes().isEmpty())
       return null;
+
+    // 1c. A conjunct of the WHERE that no row can satisfy (WHERE false, WHERE 1 = 2) leaves the whole pattern with nothing to match:
+    // no scan, expansion or join is planned for it, nor read when the plan runs (issue #15432)
+    if (hasUnsatisfiableConjunct(logicalPlan))
+      return noRowsPlan(logicalPlan);
 
     // 2. Collect runtime statistics
     final List<String> typeNames = extractTypeNames(logicalPlan);
@@ -759,6 +767,38 @@ public class CypherOptimizer {
         variables.add(relationship.getPathVariable());
     }
     return variables;
+  }
+
+  /**
+   * Whether a conjunct of the WHERE of a MATCH clause is made of literals alone and is not true: {@code WHERE false}, {@code WHERE null},
+   * {@code WHERE 1 = 2} (issue #15432). The clauses this optimizer plans are mandatory MATCH clauses joined by what they bind, so a
+   * conjunct no row satisfies leaves nothing to the rest of the statement, whichever MATCH clause it was written in.
+   * <p>
+   * Decided here only for what the text of the statement decides, since the plan is kept by the text and run with other parameters. A
+   * predicate that reads a parameter or calls a function is decided by the {@link FilterOperator}, once per execution.
+   */
+  private boolean hasUnsatisfiableConjunct(final LogicalPlan logicalPlan) {
+    BasicCommandContext context = null;
+    for (final BooleanExpression condition : whereConditions(logicalPlan)) {
+      if (context == null) {
+        context = new BasicCommandContext();
+        context.setDatabase(database);
+      }
+      if (RowIndependentPredicates.hasConjunctThatNeverHolds(condition, context))
+        return true;
+    }
+    return false;
+  }
+
+  /** The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan. */
+  private static PhysicalPlan noRowsPlan(final LogicalPlan logicalPlan) {
+    final List<String> labels = new ArrayList<>();
+    for (final LogicalNode node : logicalPlan.getPatternNodes().values())
+      labels.addAll(node.getLabels());
+
+    final LogicalNode first = logicalPlan.getPatternNodes().values().iterator().next();
+    return new PhysicalPlan(logicalPlan, new AnchorSelection(first.getVariable(), first, 0, 0),
+        new NoRowsOperator("the WHERE has a conjunct no row satisfies", labels), 0, 0);
   }
 
   private static List<BooleanExpression> whereConditions(final LogicalPlan logicalPlan) {
