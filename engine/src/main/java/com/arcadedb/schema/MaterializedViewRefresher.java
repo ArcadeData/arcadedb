@@ -23,6 +23,9 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -82,7 +85,7 @@ public class MaterializedViewRefresher {
         break;
       }
 
-    final RecordIdentities moved = recordsOfSubtree(database, subType, true, cap);
+    final RecordIdentities moved = recordsOfSubtree(database, subType, cap);
     if (moved != null && moved.size() == 0)
       return;
 
@@ -92,17 +95,37 @@ public class MaterializedViewRefresher {
   /**
    * The REFRESH INCREMENTAL views that lose rows when {@code type} is dropped (issue #14691): the ones that read a super type of
    * {@code type}, when {@code type} has records of its own. Empty when there is nothing to do. Asked before the drop, while the
-   * type is still linked to its super types and its buckets can be read. The records of its sub types stay: the drop links the
-   * sub types to its super types.
+   * type is still linked to its super types. The records of its sub types stay: the drop links the sub types to its super types.
    */
   static List<MaterializedViewImpl> viewsLosingRowsOnDrop(final LocalSchema schema, final DocumentType type) {
     if (type.getSuperTypes().isEmpty())
       return List.of();
     final List<MaterializedViewImpl> affected = incrementalViewsReadingTypeOrAbove(schema, type);
-    if (affected.isEmpty())
+    if (affected.isEmpty() || mayHoldRecords((DatabaseInternal) schema.getDatabase(), type))
       return affected;
-    final RecordIdentities own = recordsOfSubtree(schema.getDatabase(), type, false, 1);
-    return own != null && own.size() == 0 ? List.of() : affected;
+    return List.of();
+  }
+
+  /**
+   * Whether the buckets of {@code type} itself (not of its sub types) may hold a record, which the drop deletes with them. Decided
+   * from the committed record counters plus the delta of the caller's transaction, NOT from a scan through that transaction: under
+   * REPEATABLE_READ a page of the type it pinned while the type was empty does not show a record another transaction committed
+   * since, and the drop deletes that record too. O(1) per bucket. An unknown counter (-1), or one that drifted below zero, answers
+   * {@code true}: the full pass it costs is always correct.
+   */
+  private static boolean mayHoldRecords(final DatabaseInternal database, final DocumentType type) {
+    final TransactionContext transaction = database.getTransactionIfExists();
+    for (final Bucket bucket : type.getBuckets(false)) {
+      if (!(bucket instanceof LocalBucket localBucket))
+        return true;
+      final long committed = localBucket.getCachedRecordCount();
+      if (committed < 0)
+        return true;
+      final long delta = transaction != null ? transaction.getBucketRecordDelta(localBucket.getFileId()) : 0;
+      if (committed + delta != 0)
+        return true;
+    }
+    return false;
   }
 
   /**
@@ -153,15 +176,14 @@ public class MaterializedViewRefresher {
   }
 
   /**
-   * The records of {@code type}, and of the types below it when {@code polymorphic}, up to {@code cap}; {@code null} when there are more, or when they cannot be
+   * The records of {@code type} and the types below it, up to {@code cap}; {@code null} when there are more, or when they cannot be
    * read (the caller then owes a full pass, which makes no assumption about what moved).
    */
-  private static RecordIdentities recordsOfSubtree(final Database database, final DocumentType type, final boolean polymorphic,
-      final int cap) {
+  private static RecordIdentities recordsOfSubtree(final Database database, final DocumentType type, final int cap) {
     final RecordIdentities records = new RecordIdentities(Math.min(cap, 16));
     try {
       // The scan needs a transaction: the caller's when it has one, a read-only one of its own otherwise
-      database.transaction(() -> database.scanType(type.getName(), polymorphic, record -> {
+      database.transaction(() -> database.scanType(type.getName(), true, record -> {
         records.add(record.getIdentity());
         return records.size() <= cap;
       }));

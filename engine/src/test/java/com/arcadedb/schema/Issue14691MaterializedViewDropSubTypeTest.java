@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -26,6 +27,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -91,6 +93,49 @@ class Issue14691MaterializedViewDropSubTypeTest extends TestHelper {
 
     assertThat(database.getSchema().getMaterializedView("M").getRefreshCount()).isEqualTo(refreshes);
     assertViewMatchesQuery("M", List.of(1, 2, 3));
+  }
+
+  /**
+   * The drop runs in a REPEATABLE_READ transaction that read C while it was empty, and another transaction then committed a record
+   * of C. The drop deletes that record, so the view has to lose its row: whether C has records is a question about what the drop
+   * deletes, not about the snapshot of the caller, whose pinned page of C does not show the record.
+   */
+  @Test
+  void dropInARepeatableReadTransactionThatReadTheTypeEmpty() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P BUCKETS 1");
+    write("INSERT INTO P SET k = 1");
+    // A page of C exists but holds no live record, so the scan below pins it
+    write("INSERT INTO C SET k = 0");
+    write("DELETE FROM C");
+    database.command("sql", "CREATE MATERIALIZED VIEW M AS SELECT k FROM P REFRESH INCREMENTAL");
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM C")) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread writer = new Thread(() -> {
+        try {
+          write("INSERT INTO C SET k = 2");
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
+      writer.start();
+      writer.join();
+      assertThat(failure.get()).isNull();
+
+      database.command("sql", "DROP TYPE C");
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    assertViewMatchesQuery("M", List.of(1));
   }
 
   /** P <- C <- D: the records of D stay in P and in the view; only those of C go. */
