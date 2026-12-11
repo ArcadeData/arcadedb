@@ -2771,12 +2771,12 @@ public class SelectExecutionPlanner {
     final boolean inFetchPlan = plan.steps.isEmpty();
     final SelectExecutionPlan target = inFetchPlan ? info.fetchExecutionPlan : plan;
     final List<LetItem> items = info.perRecordLetClause.getItems();
-    for (int i = 0; i < items.size(); i++) {
-      final LetItem item = items.get(i);
-      // AN ITEM THAT READS A LATER ONE READS NULL, NOT THE VALUE THE PREVIOUS ROW LEFT IN THE CONTEXT (ISSUE #14724)
-      for (final Identifier later : laterItemsReadBy(items, i, info))
-        target.chain(new LetExpressionStep(later, nullExpression(), context));
+    // A VARIABLE AN ITEM READS BEFORE A LATER ITEM ASSIGNS IT READS NULL ON EVERY ROW, NOT THE VALUE THE PREVIOUS ROW LEFT IN THE
+    // CONTEXT SHARED BY THE ROWS (ISSUE #14724): ONE RESET PER SUCH VARIABLE, AT THE HEAD OF THE ROW'S CHAIN
+    for (final Identifier forward : forwardReferences(items, info))
+      target.chain(new LetExpressionStep(forward, nullExpression(), context));
 
+    for (final LetItem item : items) {
       final Identifier varName = inFetchPlan ? item.getVarName().copy() : item.getVarName();
       if (item.getExpression() != null)
         target.chain(new LetExpressionStep(varName, inFetchPlan ? item.getExpression().copy() : item.getExpression(), context));
@@ -2786,29 +2786,32 @@ public class SelectExecutionPlanner {
   }
 
   /**
-   * The variables of the items after {@code items[index]} that this item reads (forward references), but not one a global LET
-   * or an item up to this one also defines: that one already holds this row's value. Read from the rendered item, so the answer
-   * can only be too generous, which costs one more step setting a variable to null before an item that does not read it.
+   * The variables of the per-record LET that an item reads before a later item assigns them (forward references), each once,
+   * but not one a global LET or an earlier item (or the reading item itself) also assigns: that one already holds this row's
+   * value when it is read. Read from the rendered item, as {@link #readsAPerRecordLet} does, so the answer can only be too
+   * generous, which costs one step per row setting to null a variable that is assigned later anyway. Plan time only.
    */
-  private static List<Identifier> laterItemsReadBy(final List<LetItem> items, final int index, final QueryPlanningInfo info) {
-    final LetItem item = items.get(index);
-    final String rendered = String.valueOf(item.getExpression() != null ? item.getExpression() : item.getQuery());
-    final List<String> names = variableNamesIn(rendered);
-    if (names.isEmpty())
-      return Collections.emptyList();
-    // A SUBQUERY CAN READ THE VARIABLE WITHOUT ITS SIGIL, AS $parent.a
-    final boolean readsParent = names.contains("parent");
-
+  private static List<Identifier> forwardReferences(final List<LetItem> items, final QueryPlanningInfo info) {
     List<Identifier> result = null;
-    for (int j = index + 1; j < items.size(); j++) {
-      final Identifier later = items.get(j).getVarName();
-      final String name = withoutSigil(later.getStringValue());
-      if ((names.contains(name) || readsParent && mentionsWord(rendered, name)) && !declaresVariable(info.globalLetClause,
-          later.getStringValue()) && !declaredUpTo(items, index, name)) {
-        if (result == null)
-          result = new ArrayList<>(2);
-        if (!result.contains(later))
-          result.add(later);
+    for (int index = 0; index < items.size() - 1; index++) {
+      final LetItem item = items.get(index);
+      final String rendered = String.valueOf(item.getExpression() != null ? item.getExpression() : item.getQuery());
+      final List<String> names = variableNamesIn(rendered);
+      if (names.isEmpty())
+        continue;
+      // A SUBQUERY CAN READ THE VARIABLE WITHOUT ITS SIGIL, AS $parent.a
+      final boolean readsParent = names.contains("parent");
+
+      for (int j = index + 1; j < items.size(); j++) {
+        final Identifier later = items.get(j).getVarName();
+        final String name = withoutSigil(later.getStringValue());
+        if ((names.contains(name) || readsParent && mentionsWord(rendered, name)) && !declaresVariable(info.globalLetClause,
+            later.getStringValue()) && !declaredUpTo(items, index, name)) {
+          if (result == null)
+            result = new ArrayList<>(2);
+          if (!result.contains(later))
+            result.add(later);
+        }
       }
     }
     return result == null ? Collections.emptyList() : result;

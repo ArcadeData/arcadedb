@@ -171,6 +171,33 @@ class Issue14723LetEvaluationOrderTest extends TestHelper {
         .containsExactly(null, null, null, null);
   }
 
+  @Test
+  void forwardReferenceReadByTwoItemsIsResetOncePerRow() {
+    final String query = "SELECT k, $b AS b, $c AS c FROM P LET $b = $a, $c = $a, $a = k, $q = (SELECT $parent.$current.k AS m) ORDER BY k";
+
+    assertThat(column(query, "b")).containsExactly(null, null, null, null);
+    assertThat(column(query, "c")).containsExactly(null, null, null, null);
+    assertThat(occurrences(explain(query), "$a = (null)")).isEqualTo(1);
+  }
+
+  @Test
+  void variableAssignedByAnEarlierItemIsReadWithThisRowsValue() {
+    // $b READS THE $a OF THE FIRST ITEM, ALREADY ASSIGNED FOR THIS ROW: NOT A FORWARD REFERENCE, SO NO RESET
+    final String query = "SELECT k, $b AS b, $a AS a FROM P LET $a = k, $b = $a, $a = k * 10, $q = (SELECT $parent.$current.k AS m) ORDER BY k";
+
+    assertThat(ints(query, "b")).containsExactly(1, 2, 3, 4);
+    assertThat(ints(query, "a")).containsExactly(10, 20, 30, 40);
+    assertThat(explain(query)).doesNotContain("= (null)");
+  }
+
+  @Test
+  void noForwardReferenceAddsNoStep() {
+    final String query = "SELECT k, $b AS b FROM P LET $a = k, $b = $a + 1, $q = (SELECT $parent.$a AS x) ORDER BY k";
+
+    assertThat(ints(query, "b")).containsExactly(2, 3, 4, 5);
+    assertThat(explain(query)).doesNotContain("= (null)");
+  }
+
   private List<Result> rows(final String query) {
     final List<Result> rows = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", query)) {
