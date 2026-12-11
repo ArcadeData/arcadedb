@@ -23,10 +23,13 @@ import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CollectExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.DeleteClause;
+import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
@@ -2334,6 +2337,50 @@ public final class CypherEagernessAnalyzer {
           && (!(row instanceof Map) || row instanceof Identifiable))
         return false;
     return true;
+  }
+
+  /**
+   * True when a SET evaluates a value that reads the graph (an {@code EXISTS} / {@code COUNT} / {@code COLLECT} subquery, a
+   * pattern predicate or a pattern comprehension) behind a write no barrier has drained. The clause before the SET runs for
+   * every row first, so the value sees what that clause wrote for all of them: folded into the CREATE or MERGE before it the
+   * value saw only the nodes of the earlier rows, and streamed behind it only those of the first pull batches (issue #14943).
+   */
+  public boolean needsBarrierForGraphReads(final SetClause setClause) {
+    if (!writePending || setClause == null)
+      return false;
+    for (final SetClause.SetItem item : setClause.getItems())
+      if (readsGraph(item.getValueExpression()))
+        return true;
+    return false;
+  }
+
+  /**
+   * True when evaluating {@code expression} reads the graph: it holds an {@code EXISTS} / {@code COUNT} / {@code COLLECT}
+   * subquery, a pattern predicate, a pattern comprehension or a shortest path. Such a value depends on which records exist
+   * when it runs, so it is not the same before a node's first save as after it (issue #14943).
+   */
+  public static boolean readsGraph(final Expression expression) {
+    if (expression == null)
+      return false;
+    final GraphReadDetector detector = new GraphReadDetector();
+    CypherExpressionWalker.walk(expression, detector);
+    return detector.reads;
+  }
+
+  /** Whether a walk met a graph read: a pattern, or a subquery expression whatever its body. */
+  private static final class GraphReadDetector implements CypherExpressionWalker.Visitor {
+    private boolean reads = false;
+
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof ExistsExpression || expression instanceof CountExpression || expression instanceof CollectExpression)
+        reads = true;
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      reads = true;
+    }
   }
 
   /** True when a SET writes a key a clause ahead of it read for another row, see {@link #observeClause}. */

@@ -27,6 +27,7 @@ import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
@@ -48,9 +49,10 @@ import java.util.function.Predicate;
  * offsets. That costs as much as the create itself for the small vertices a loader writes.
  * <p>
  * Only the shape that is the same wherever it runs is folded: {@code SET n.property = value}, {@code SET n = map} and
- * {@code SET n += map} items on a node the clause creates, whose value reads none of the variables the clause creates.
- * The items write only the new nodes, so a value that reads none of them is the same whichever items run before it (issue
- * #12832) and before the node's first save as after it. A dynamic key or an expression target keeps the
+ * {@code SET n += map} items on a node the clause creates, whose value reads none of the variables the clause creates and
+ * does not read the graph (no subquery, no pattern, issue #14943). The items write only the new nodes, so a value that reads
+ * none of them is the same whichever items run before it (issue #12832) and before the node's first save as after it. A
+ * dynamic key or an expression target keeps the
  * {@link SetClauseApplier} path.
  * <p>
  * A static label ({@code SET n:Extra}) on the node a MERGE creates is folded too, into the type the node is created with
@@ -102,6 +104,10 @@ final class NewNodeSetFolding {
       }
       }
       if (CypherReferencedVariables.of(item.getValueExpression()).referencesAny(unreadable))
+        return false;
+      // A value that reads the graph (a subquery, a pattern) sees which records exist when it runs: folded, it runs before the
+      // node of its own row is saved and misses it (issue #14943)
+      if (CypherEagernessAnalyzer.readsGraph(item.getValueExpression()))
         return false;
     }
     return true;
