@@ -75,11 +75,11 @@ public class SQLMethodPrecision extends AbstractSQLMethod {
       // a date holds no time, so a unit of a day or less leaves it as it is (issue #14882)
       return targetPrecision.compareTo(DAYS) <= 0 ? localDate : truncate(localDate.atStartOfDay(), targetPrecision).toLocalDate();
     else if (value instanceof Date date)
-      return targetPrecision == MILLIS ? value : truncate(LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC), targetPrecision);
+      // from the epoch milliseconds, not Date.toInstant(): java.sql.Date and java.sql.Time refuse that one with an
+      // UnsupportedOperationException, a server fault for the caller's value
+      return targetPrecision == MILLIS ? value : truncateEpochMillis(date.getTime(), targetPrecision);
     else if (value instanceof Calendar calendar)
-      return targetPrecision == MILLIS ?
-          calendar :
-          truncate(LocalDateTime.ofInstant(calendar.toInstant(), ZoneOffset.UTC), targetPrecision);
+      return targetPrecision == MILLIS ? calendar : truncateEpochMillis(calendar.getTimeInMillis(), targetPrecision);
 
     // a value that holds no time is the caller's receiver, not a server fault (issue #12020)
     throw new TypeMismatchException("precision() expects a date or a datetime, but received " + value.getClass().getSimpleName() + " "
@@ -90,6 +90,10 @@ public class SQLMethodPrecision extends AbstractSQLMethod {
    * {@link LocalDateTime#truncatedTo} refuses a unit longer than a day (issue #14882): a week starts on Monday, as the ISO week
    * {@code date.field(t, 'week')} counts, a month on its first day and a year on January 1st.
    */
+  private static LocalDateTime truncateEpochMillis(final long epochMillis, final ChronoUnit unit) {
+    return truncate(LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneOffset.UTC), unit);
+  }
+
   private static LocalDateTime truncate(final LocalDateTime value, final ChronoUnit unit) {
     return switch (unit) {
       case WEEKS -> value.truncatedTo(DAYS).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
