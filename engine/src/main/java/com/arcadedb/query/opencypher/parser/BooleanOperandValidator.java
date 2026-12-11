@@ -31,20 +31,6 @@ import com.arcadedb.query.opencypher.ast.*;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class BooleanOperandValidator {
-  private BooleanOperandValidator() {
-  }
-
-  /**
-   * Checks the operands of AND, OR, XOR and NOT in every expression of the statement, wherever it is written: a projection, a WHERE,
-   * an ORDER BY, an UNWIND, a SET, a pattern, a subquery body. The check used to start from the RETURN and WITH items and the WHERE
-   * conditions only, so {@code ORDER BY NOT [10]} and {@code UNWIND [NOT [10]]} ran as list truthiness (issue #14913).
-   */
-  static void validateBooleanOperandTypes(final CypherStatement statement) {
-    CypherExpressionWalker.walk(statement, OPERAND_CHECK);
-    if (statement.getWhereClause() != null)
-      checkBooleanOperandInBooleanExpression(statement.getWhereClause().getConditionExpression());
-  }
-
   /**
    * Checks every operand of AND, OR, XOR and NOT it reaches, at any depth: in a function argument, a list or map element, a CASE, a
    * comprehension. The walk used to descend into four shapes only, and into none but the operators in a WHERE condition, so
@@ -69,6 +55,20 @@ final class BooleanOperandValidator {
       }
     }
   };
+
+  private BooleanOperandValidator() {
+  }
+
+  /**
+   * Checks the operands of AND, OR, XOR and NOT in every expression of the statement, wherever it is written: a projection, a WHERE,
+   * an ORDER BY, an UNWIND, a SET, a pattern, a subquery body. The check used to start from the RETURN and WITH items and the WHERE
+   * conditions only, so {@code ORDER BY NOT [10]} and {@code UNWIND [NOT [10]]} ran as list truthiness (issue #14913).
+   */
+  static void validateBooleanOperandTypes(final CypherStatement statement) {
+    CypherExpressionWalker.walk(statement, OPERAND_CHECK);
+    if (statement.getWhereClause() != null)
+      checkBooleanOperandInBooleanExpression(statement.getWhereClause().getConditionExpression());
+  }
 
   /**
    * The operand check of a WHERE (or FILTER) condition, run on the condition as parsed, BEFORE the rewriters simplify it: the
