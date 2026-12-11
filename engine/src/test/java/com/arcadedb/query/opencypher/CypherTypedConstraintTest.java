@@ -23,6 +23,8 @@ import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.Result;
@@ -50,6 +52,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Cypher constraints: property type constraints, declared types and string patterns, constraint names and DROP CONSTRAINT.
@@ -954,8 +957,10 @@ class CypherTypedConstraintTest {
       final Map<String, Object> row = onlyRow("SHOW CONSTRAINTS");
       assertThat(row.get("name")).isEqualTo("constraint_L_p_key");
       assertThat(row.get("type")).isEqualTo("NODE_KEY");
-      final String index = (String) row.get("ownedIndex");
-      assertThat(index).isNotNull();
+      // the index is listed under the constraint's name (#13724); the name the storage gives it is the schema's
+      assertThat(row.get("ownedIndex")).isEqualTo("constraint_L_p_key");
+      final String index = database.getSchema().getType("L").getAllIndexes(false).iterator().next().getName();
+      assertThat(index).isNotEqualTo("constraint_L_p_key");
 
       command("DROP CONSTRAINT `" + index + "`");
 
@@ -1032,11 +1037,14 @@ class CypherTypedConstraintTest {
 
       final List<Map<String, Object>> indexes = rows("SHOW INDEXES YIELD name, type, properties, owningConstraint, state ORDER BY name");
       assertThat(indexes).hasSize(2);
-      assertThat(indexes.get(0).get("properties")).isEqualTo(List.of("a"));
-      assertThat(indexes.get(0).get("owningConstraint")).isEqualTo("u");
-      assertThat(indexes.get(0).get("state")).isEqualTo("ONLINE");
-      assertThat(indexes.get(1).get("properties")).isEqualTo(List.of("b"));
-      assertThat(indexes.get(1).get("owningConstraint")).isNull();
+      // the constraint's index is listed under the constraint's name (#13724), `u`, after the plain one's `L[b]`
+      assertThat(indexes.get(0).get("name")).isEqualTo("L[b]");
+      assertThat(indexes.get(0).get("properties")).isEqualTo(List.of("b"));
+      assertThat(indexes.get(0).get("owningConstraint")).isNull();
+      assertThat(indexes.get(1).get("name")).isEqualTo("u");
+      assertThat(indexes.get(1).get("properties")).isEqualTo(List.of("a"));
+      assertThat(indexes.get(1).get("owningConstraint")).isEqualTo("u");
+      assertThat(indexes.get(1).get("state")).isEqualTo("ONLINE");
       assertThat(names("SHOW RANGE INDEXES")).hasSize(2);
       assertThat(names("SHOW FULLTEXT INDEXES")).isEmpty();
     }
@@ -1863,6 +1871,94 @@ class CypherTypedConstraintTest {
           names.add(rs.next().getProperty("name"));
       }
       return names;
+    }
+  }
+
+  /**
+   * Regression test for issue #14109: a property type constraint refused because of the declaration the property already has (an
+   * attribute written in the old type's terms, an element type, vector bounds that say another dimension) was raised as a plain
+   * {@link CommandExecutionException}, which no {@link ErrorCategory} rule classifies, so HTTP answered 500 and Bolt UnknownError
+   * for a well-formed statement refused for what the database holds. It is an {@link ObjectInUseException} now, which keeps it a
+   * {@link CommandExecutionException} and classifies it {@link ErrorCategory#VALIDATION}.
+   */
+  @Nested
+  class Issue14109TypedConstraintRefusalIsAClientError extends TestHelper {
+
+    @Test
+    void anAttributeTheNewTypeCannotCarryIsRefusedAsObjectInUse() {
+      database.command("sql", "CREATE VERTEX TYPE B");
+      database.command("sql", "CREATE PROPERTY B.code STRING (regexp '[A-Z]+', max 4)");
+
+      final Throwable refusal = refusalOf("CREATE CONSTRAINT FOR (n:B) REQUIRE n.code IS :: INTEGER");
+      assertThat(refusal).isInstanceOf(ObjectInUseException.class)
+          .hasMessageContaining("REGEXP '[A-Z]+'")
+          .hasMessageContaining("MAX '4'");
+      assertThat(ErrorCategory.of(refusal)).isEqualTo(ErrorCategory.VALIDATION);
+
+      final Property p = database.getSchema().getType("B").getProperty("code");
+      assertThat(p.getType()).isEqualTo(Type.STRING);
+      assertThat(p.getRegexp()).isEqualTo("[A-Z]+");
+      assertThat(p.getMax()).isEqualTo("4");
+    }
+
+    @Test
+    void anElementTypeOnATypeWithoutElementsIsRefusedAsObjectInUse() {
+      database.command("sql", "CREATE VERTEX TYPE L");
+      database.command("sql", "CREATE PROPERTY L.tags LIST OF STRING");
+
+      final Throwable refusal = refusalOf("CREATE CONSTRAINT FOR (n:L) REQUIRE n.tags IS :: STRING");
+      assertThat(refusal).isInstanceOf(ObjectInUseException.class).hasMessageContaining("OF 'STRING'");
+      assertThat(ErrorCategory.of(refusal)).isEqualTo(ErrorCategory.VALIDATION);
+
+      final Property p = database.getSchema().getType("L").getProperty("tags");
+      assertThat(p.getType()).isEqualTo(Type.LIST);
+      assertThat(p.getOfType()).isEqualTo("STRING");
+    }
+
+    @Test
+    void aDefaultTheNewTypeCannotHoldIsRefusedAsObjectInUse() {
+      database.command("sql", "CREATE VERTEX TYPE D");
+      database.command("sql", "CREATE PROPERTY D.code STRING (default 'AAA')");
+
+      final Throwable refusal = refusalOf("CREATE CONSTRAINT FOR (n:D) REQUIRE n.code IS :: INTEGER");
+      assertThat(refusal).isInstanceOf(ObjectInUseException.class).hasMessageContaining("DEFAULT `'AAA'`");
+      // the schema's own refusal of the literal rides along as the cause and decides the category: a client error either way
+      assertThat(ErrorCategory.of(refusal)).isNotEqualTo(ErrorCategory.SERVER);
+
+      final Property p = database.getSchema().getType("D").getProperty("code");
+      assertThat(p.getType()).isEqualTo(Type.STRING);
+      assertThat(p.getDefaultValue()).isEqualTo("AAA");
+    }
+
+    @Test
+    void vectorBoundsThatSayAnotherDimensionAreRefusedAsObjectInUse() {
+      database.command("sql", "CREATE VERTEX TYPE V");
+      database.command("sql", "CREATE PROPERTY V.e ARRAY_OF_FLOATS (min 1, max 2)");
+
+      final Throwable refusal = refusalOf("CREATE CONSTRAINT FOR (n:V) REQUIRE n.e IS :: VECTOR<FLOAT32>(3)");
+      assertThat(refusal).isInstanceOf(ObjectInUseException.class).hasMessageContaining("MIN 1 and MAX 2");
+      assertThat(ErrorCategory.of(refusal)).isEqualTo(ErrorCategory.VALIDATION);
+
+      final Property p = database.getSchema().getType("V").getProperty("e");
+      assertThat(p.getMin()).isEqualTo("1");
+      assertThat(p.getMax()).isEqualTo("2");
+    }
+
+    @Test
+    void aStoredValueTheTypeRefusesKeepsItsValidationRefusal() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:C {a: 1})"));
+
+      final Throwable refusal = refusalOf("CREATE CONSTRAINT FOR (n:C) REQUIRE n.a IS :: STRING");
+      assertThat(ErrorCategory.of(refusal)).isEqualTo(ErrorCategory.VALIDATION);
+      final Throwable decided = ErrorCategory.classifiedCause(refusal);
+      assertThat(decided).isInstanceOf(ValidationException.class).hasMessageContaining("holds 1 (INTEGER)");
+      assertThat(((ValidationException) decided).getKind()).isEqualTo(ValidationException.Kind.TYPE);
+    }
+
+    private Throwable refusalOf(final String statement) {
+      final Throwable refusal = catchThrowable(() -> database.command("opencypher", statement));
+      assertThat(refusal).as(statement).isInstanceOf(CommandExecutionException.class);
+      return refusal;
     }
   }
 }

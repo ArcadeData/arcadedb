@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.IndexException;
@@ -44,6 +45,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntFunction;
@@ -56,11 +58,16 @@ public class Statement extends SimpleNode {
    */
   protected static final int STALE_INDEX_PLAN_MAX_ATTEMPTS = 3;
 
+  /** The variable a sub-query reads the enclosing query through. */
+  static final String PARENT_VARIABLE = "$parent";
+
   // Only for internal use!!! (caching)
   public Statement originalStatement;
   public String    originalStatementAsString;
   public Limit     limit   = null;
   public Timeout   timeout = null;
+  // See isAnswerCappedAtProfiledQuota(): only ever set on a statement a script parsed for one execution
+  private boolean  answerCappedAtProfiledQuota;
   // Only for internal use: memo of CorrelatedSubQueryCache#isCacheable(this), null until first asked. The answer is a
   // reflective walk of this (immutable once parsed) tree, and the same parsed instance is handed out by the statement
   // cache to every execution of the same text, so it is computed once rather than on every execution.
@@ -337,8 +344,65 @@ public class Statement extends SimpleNode {
     throw new UnsupportedOperationException("IMPLEMENT copy() ON " + getClass().getSimpleName());
   }
 
+  /**
+   * Whether this statement, used as a sub-query, reads the record of the enclosing query ({@code $parent}): the planner asks it
+   * of every statement between parentheses in a projection, a WHERE or a LET, to run it once or once per row.
+   * <p>
+   * Only the kinds whose plan runs when its rows are pulled answer: SELECT, MATCH, TRAVERSE, the statements that wrap one of
+   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull (an INSERT that
+   * reads nothing of the outer row runs once, one that does runs for each row, issue #15255). The plan of every
+   * other kind (UPDATE, DELETE, MOVE VERTEX, DDL, script statements) only runs through its own {@code executeInternal()}:
+   * pulled as a sub-query it answers no row and writes nothing, so such a statement is refused here, with an error that says
+   * what a sub-query takes, rather than accepted and silently skipped. It used to end in a bare
+   * {@code UnsupportedOperationException("Implement XStatement.refersToParent()")}.
+   */
   public boolean refersToParent() {
-    throw new UnsupportedOperationException("Implement " + getClass().getSimpleName() + ".refersToParent()");
+    throw new CommandExecutionException(
+        "This statement cannot be used as a sub-query, only SELECT, MATCH, TRAVERSE, INSERT, CREATE VERTEX and CREATE EDGE can: " + this);
+  }
+
+  /**
+   * The answer to {@link #refersToParent()} for the kinds that do not walk their own parts: correlated when the rendered text
+   * names the {@code $parent} variable outside a string literal.
+   * <p>
+   * The text is the authority rather than a walk of the parts, because the walk is only as complete as its least complete
+   * node (an array selector, an UPDATE item and an INSERT body answer nothing), and the two mistakes do not cost the same: a
+   * reference that is missed plans the statement as a global LET, where it runs once without the outer row, while one that
+   * is seen where there is none only runs the statement once per row. A reference inside a sub-query of the statement counts
+   * as well, as it does for a SELECT ({@code SubqueryExpression.refersToParent()}, issue #12714): how far up it reads depends
+   * on the contexts between, which the text does not tell. It is asked while planning, never per record.
+   */
+  protected boolean namesParentVariable() {
+    return namesParentVariable(toString());
+  }
+
+  /**
+   * True when {@code text}, a rendered statement, names the {@code $parent} variable. A quoted string literal is skipped, so
+   * {@code SET note = 'see $parent'} names nothing, and so are a back-quoted identifier, which is a property name
+   * ({@code SET `see $parent` = 1}), and a longer variable that only starts with it ({@code $parentId}).
+   * A literal left open means the text was not read the way the parser reads it: the answer is then the cautious one.
+   */
+  static boolean namesParentVariable(final String text) {
+    final int length = text.length();
+    char quote = 0;
+    for (int i = 0; i < length; i++) {
+      final char c = text.charAt(i);
+      if (quote == '\'' || quote == '"') {
+        if (c == '\\')
+          i++;
+        else if (c == quote)
+          quote = 0;
+      } else if (c == '`')
+        quote = quote == '`' ? 0 : '`';
+      else if (quote == 0 && (c == '\'' || c == '"'))
+        quote = c;
+      else if (quote == 0 && c == '$' && text.regionMatches(true, i, PARENT_VARIABLE, 0, PARENT_VARIABLE.length())) {
+        final int end = i + PARENT_VARIABLE.length();
+        if (end == length || !Character.isJavaIdentifierPart(text.charAt(end)))
+          return true;
+      }
+    }
+    return (quote == '\'' || quote == '"') && text.toLowerCase(Locale.ROOT).contains(PARENT_VARIABLE);
   }
 
   /**
@@ -748,6 +812,9 @@ public class Statement extends SimpleNode {
    * @param params the parameters bound to this execution, keyed as {@link InputParameter#getValue(Map)} reads them; may be null
    */
   protected long tighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    // A STATEMENT THAT WRITES RECORDS WRITES EVERY RECORD IT MATCHES AND ANSWERS THE QUOTA OF ROWS (SEE takesProfiledLimit)
+    if (!takesProfiledLimit())
+      return -1L;
     // A STATEMENT RUN AS A PART OF ONE ALREADY CAPPED - THE BODY OF A FUNCTION AN openCypher STATEMENT CALLS - READS EVERY ROW
     // IT MATCHES: THE OUTER STATEMENT CAPS WHAT IT ANSWERS (ISSUE #12888)
     if (ProfiledLimitScope.isActive())
@@ -757,6 +824,25 @@ public class Statement extends SimpleNode {
       return -1L;
     final Number own = ownLimit(params);
     return own == null || own.longValue() < 0 || own.longValue() > profiled ? profiled : -1L;
+  }
+
+  /**
+   * Whether the {@code resultSetLimit} of the current user's groups is written into this statement's LIMIT. A statement that reads
+   * answers the quota and nothing else, as a LIMIT does. One that writes records (UPDATE, DELETE) does not take it: the quota
+   * does not limit writes, it caps the rows the statement answers (issue #12888), which its plan does once the records are written.
+   */
+  protected boolean takesProfiledLimit() {
+    return true;
+  }
+
+  /**
+   * Whether the plan of this statement caps the rows it answers at the {@code resultSetLimit} of the current user's groups: a
+   * statement of a script that writes records, which {@link #applyTighterProfiledLimit} marks where it gives a statement that
+   * reads its LIMIT. Never set on a statement the statement cache shares: the one the query engine executes caps its plan when
+   * it executes, and one nested in another statement (a LET clause, a subquery) is not capped, as a nested SELECT is not.
+   */
+  public final boolean isAnswerCappedAtProfiledQuota() {
+    return answerCappedAtProfiledQuota;
   }
 
   /** The value of this statement's LIMIT for an execution bound to {@code params}, or null when it has none or it is unknown. */
@@ -828,6 +914,11 @@ public class Statement extends SimpleNode {
    * @param params the parameters bound to this execution, which a {@code LIMIT :n} or {@code LIMIT ?} reads; may be null
    */
   public final void applyTighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    if (!takesProfiledLimit()) {
+      // A STATEMENT THAT WRITES: ITS PLAN CAPS THE ROWS IT ANSWERS ONCE EVERY RECORD IS WRITTEN
+      answerCappedAtProfiledQuota = true;
+      return;
+    }
     final long profiledLimit = tighterProfiledLimit(database, params);
     if (profiledLimit > -1)
       setLimit(new Limit().setValue(NumberUtils.saturateToInt(profiledLimit)));
