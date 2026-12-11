@@ -123,7 +123,8 @@ public class SuffixIdentifier extends SimpleNode {
   private static boolean isContextVariable(final String name) {
     // THE FIRST CHARACTER FIRST: THIS RUNS FOR EVERY PROPERTY AN EXPRESSION READS, AND A PROPERTY NAME RARELY STARTS WITH
     // EITHER: THE startsWith() OF THE 16-CHARACTER SUB-QUERY PREFIX RUNS ONLY FOR A NAME THAT COULD BE ONE (ISSUE #9496)
-    return isDollarName(name) || !name.isEmpty() && name.charAt(0) == '_' && SubQueryCollector.isGeneratedAlias(name);
+    return isDollarName(name) || name != null && !name.isEmpty() && name.charAt(0) == '_' && SubQueryCollector.isGeneratedAlias(
+        name);
   }
 
   private static boolean isDollarName(final String name) {

@@ -215,8 +215,12 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
     return filtered;
   }
 
+  /**
+   * {@code a + b} capped at {@link Integer#MAX_VALUE}, for a {@code b} that is a count (never negative). Computed in int, with no
+   * narrowing conversion that the census of {@code WholeNumberArgumentsTest} would have to review.
+   */
   private static int saturatedAdd(final int a, final int b) {
-    return (int) Math.min(Integer.MAX_VALUE, (long) a + b);
+    return a > Integer.MAX_VALUE - b ? Integer.MAX_VALUE : a + b;
   }
 
   public String getSyntax() {
