@@ -54,7 +54,7 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
         for (Object subitem : MultiValue.getMultiValueIterable(item)) {
           if (subitem instanceof Number subNumber && min instanceof Number minNumber &&//
               !subitem.getClass().equals(min.getClass())) {
-            final Number[] converted = Type.castComparableNumber(subNumber, minNumber);
+            final Number[] converted = Type.castOrderableNumber(subNumber, minNumber);
             subitem = converted[0];
             min = converted[1];
           }
@@ -64,7 +64,7 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
       } else {
         if (item instanceof Number number && min instanceof Number number1 &&//
             !item.getClass().equals(min.getClass())) {
-          final Number[] converted = Type.castComparableNumber(number, number1);
+          final Number[] converted = Type.castOrderableNumber(number, number1);
           item = converted[0];
           min = converted[1];
         }
@@ -99,8 +99,8 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
       // FIRST TIME
       context = min;
     else {
-      if (context instanceof Number number && min instanceof Number number1 && !Type.castComparableNumberIsIdentity(number, number1)) {
-        final Number[] casted = Type.castComparableNumber(number, number1);
+      if (context instanceof Number number && min instanceof Number number1 && number.getClass() != number1.getClass()) {
+        final Number[] casted = Type.castOrderableNumber(number, number1);
         context = casted[0];
         min = casted[1];
       }
