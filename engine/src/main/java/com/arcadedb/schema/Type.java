@@ -383,6 +383,38 @@ public enum Type {
   }
 
   /**
+   * The value a DATE property holds once {@code value} is written into it, as reading it back answers it: its day, in the class
+   * the database materialises a DATE as ({@code LocalDate} when there is no database, the default of
+   * {@code arcadedb.dateImplementation}). A number, and a text that is an integral number, is read as a DATE property reads it
+   * (a count of epoch days, or the milliseconds of a day, see {@link DateUtils#dateNumberToEpochDays(long)}), anything else as
+   * {@link #convert} reads it into a {@code LocalDate}. This is a conversion asked for, not a write, so a value that is no date,
+   * or a day the configured class cannot hold, answers {@code null} instead of refusing (issue #14884: SQL
+   * {@code convert('date')} converted to {@code java.util.Date}, an instant, so it kept the time of day and read a number as
+   * epoch milliseconds, and never equalled the DATE property written the same value).
+   */
+  public static Object convertToDateValueOrNull(final Database database, final Object value) {
+    try {
+      final long days;
+      if (value instanceof Number number)
+        days = DateUtils.dateNumberToEpochDays(DateUtils.numberToEpochUnits(number));
+      else if (value instanceof String text && FileUtils.isLong(text))
+        days = DateUtils.dateNumberToEpochDays(Long.parseLong(text));
+      else if (convert(database, value, LocalDate.class) instanceof LocalDate day)
+        days = day.toEpochDay();
+      else
+        return null;
+
+      final Class<?> dateImplementation = database instanceof DatabaseInternal ? DATE.getJavaImplementation(database) : LocalDate.class;
+      // a Date or a Calendar holds the milliseconds of the day's UTC midnight in a long
+      if ((dateImplementation == Date.class || dateImplementation == Calendar.class) && Math.abs(days) > DateUtils.MAX_DATE_DAY_COUNT)
+        return null;
+      return DateUtils.date(database, days, dateImplementation);
+    } catch (final IllegalArgumentException | DateTimeException e) {
+      return null;
+    }
+  }
+
+  /**
    * True when {@code property} is a DATE column: a number written into it is a count of epoch days (or the milliseconds of a UTC
    * midnight) whatever Java class the DATE is held as, not the epoch milliseconds a {@code java.util.Date}, {@code Calendar} or
    * {@code LocalDateTime} target reads for a DATETIME (issue #10910).
