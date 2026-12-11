@@ -75,6 +75,18 @@ class Issue14675ScriptLimitVariableTest extends TestHelper {
     assertThat(keys("SELECT k FROM T WHERE u = true")).hasSize(2);
   }
 
+  /** A DELETE whose WHERE holds a $parent sub-query reads its records first, bounded by the LIMIT it reads while planned. */
+  @Test
+  void limitFromLetOnDeleteWithCorrelatedSubQuery() {
+    database.transaction(() -> {
+      try (final ResultSet deleted = database.command("sqlscript",
+          "LET y = 1; DELETE FROM T WHERE (SELECT count(*) AS c FROM T WHERE k < $parent.$current.k).c[0] < 2 LIMIT $y")) {
+        assertThat(deleted.next().<Number>getProperty("count").intValue()).isEqualTo(1);
+      }
+    });
+    assertThat(keys("SELECT k FROM T")).hasSize(3);
+  }
+
   @Test
   void limitFromLetWithFilter() {
     assertThat(keys("LET y = 2; SELECT k FROM T WHERE k > 1 LIMIT $y")).hasSize(2);
