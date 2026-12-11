@@ -23,7 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.MutableDocument;
-import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.database.Record;
 import com.arcadedb.utility.CoarseClock;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Iterator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -82,11 +83,14 @@ class PageManagerDisposalThrottleTest {
     });
   }
 
+  /**
+   * Reads every page of the type on the calling thread. Not a {@code SELECT}: that is a parallel scan, whose page reads run on the
+   * scan producer pool, and a reader whose units the producers took waits on a channel rather than on the eviction monitor.
+   */
   private void scan() {
-    try (final ResultSet rs = db.query("sql", "SELECT FROM Item")) {
-      while (rs.hasNext())
-        rs.next();
-    }
+    final Iterator<Record> it = db.iterateType("Item", false);
+    while (it.hasNext())
+      it.next();
   }
 
   private long evictionRuns() {

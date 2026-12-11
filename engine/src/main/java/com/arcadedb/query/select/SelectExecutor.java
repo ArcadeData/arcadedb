@@ -125,8 +125,9 @@ public class SelectExecutor {
     public final String  property;
     public final boolean order;
     /**
-     * True when the index iterates in an order other than that of the values: it holds folded keys (COLLATE ci, #8937), or the
-     * text of a property that is not declared STRING (#14484). It never satisfies an ORDER BY.
+     * True when the index iterates in an order other than that of the values: it holds folded keys (COLLATE ci, #8937), the
+     * text of a property that is not declared STRING (#14484), or DURATION keys, ordered by component and not by length
+     * (#14253). It never satisfies an ORDER BY.
      */
     public final boolean keysOrderOtherThanValues;
 
@@ -844,7 +845,9 @@ public class SelectExecutor {
    * Whether a probe of {@code index} returns only records the where-tree keeps. A folded (COLLATE ci) index answers
    * {@code 'Smith'} with every record whose value differs from it only in case, and {@code evaluateWhere()} discards the
    * extras: a cap on the candidates pulled would then stop on records about to be discarded, before reaching the ones
-   * that match (issue #9613). Whether the query sorts is irrelevant: the defect is in which candidates are pulled.
+   * that match (issue #9613). Whether the query sorts is irrelevant: the defect is in which candidates are pulled. A DURATION
+   * index answers an equality probe exactly (its keys are equal exactly when the durations are), only its ORDER differs from
+   * the values', so it is not {@link SelectExecutionPlanner#keysOrderOtherThanValues(Index)} that applies here (issue #14253).
    */
   private static boolean answersExactly(final Index index) {
     return !SelectExecutionPlanner.holdsFoldedKeys(index);
@@ -1143,7 +1146,8 @@ public class SelectExecutor {
         // A COLLATE ci index holds lower-cased keys: a range over it is not the case sensitive range the leaf asks for and
         // loses rows no residual filter can bring back, so the scan answers it (#9302). A HASH index answers by key only and
         // refuses a range, which is a scan as well (#12677). So does an index that keys the text of an undeclared property: its
-        // range is the range of the text of the bound, which reads 12 below 7 (#14484)
+        // range is the range of the text of the bound, which reads 12 below 7 (#14484), and a DURATION index, which orders its keys
+        // by component, not by length (#14253)
         if (propertyIndex != null && RANGE_OPERATORS.contains(node.operator)
             && (!propertyIndex.supportsOrderedIterations() || SelectExecutionPlanner.keysOrderOtherThanValues(propertyIndex)))
           propertyIndex = null;

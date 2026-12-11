@@ -177,6 +177,44 @@ class SQLFunctionVectorRecommendTest extends TestHelper {
     assertThat(seen).isGreaterThanOrEqualTo(1);
   }
 
+  /**
+   * Issue #14911: under {@code groupBy} the example must not hold a slot of its own group, and {@code k} counts groups, as it
+   * does in {@code vector.neighbors}. The answer is the grouped search over every record except the examples. Around A:
+   * A(x) 0, B(x) .0051, C(y) .0464, D(x) .1016, E(z) .2929, F(y) 1.0.
+   */
+  @Test
+  void groupByExcludesExamplesBeforeGroupingAndCountsGroups() {
+    final Map<String, RID> rids = new HashMap<>();
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE Grouped");
+      database.command("sql", "CREATE PROPERTY Grouped.name STRING");
+      database.command("sql", "CREATE PROPERTY Grouped.g STRING");
+      database.command("sql", "CREATE PROPERTY Grouped.v ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON Grouped (v) LSM_VECTOR METADATA { dimensions: 2, similarity: 'COSINE' }");
+    });
+    database.transaction(() -> {
+      final Object[][] rows = { { "A", "x", new float[] { 1.0f, 0.0f } }, { "B", "x", new float[] { 0.99f, 0.1f } },
+          { "C", "y", new float[] { 0.95f, 0.3f } }, { "D", "x", new float[] { 0.9f, 0.44f } },
+          { "E", "z", new float[] { 0.7f, 0.7f } }, { "F", "y", new float[] { 0.0f, 1.0f } } };
+      for (final Object[] row : rows)
+        rids.put((String) row[0],
+            database.newVertex("Grouped").set("name", row[0]).set("g", row[1]).set("v", row[2]).save().getIdentity());
+    });
+    final List<RID> a = List.of(rids.get("A"));
+
+    // groupSize 1: B is the nearest record that is not an example, so its group x is in the answer
+    assertThat(recommendGrouped(a, 2, 1)).containsExactly("B", "C");
+    // k counts groups: two groups of two, not two rows
+    assertThat(recommendGrouped(a, 2, 2)).containsExactly("B", "C", "D", "F");
+    assertThat(recommendGrouped(a, 1, 2)).containsExactly("B", "D");
+    // two examples in group x: both member slots they hold are made up, so D still answers for x
+    assertThat(recommendGrouped(List.of(rids.get("A"), rids.get("B")), 2, 1)).containsExactly("C", "D");
+    // groupSize is still checked, although the inner search is asked for more members per group
+    assertThatThrownBy(() -> recommendGrouped(a, 2, 0))
+        .isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("groupSize must be >= 1");
+  }
+
   // --- helpers ---
 
   private RID insert(final String name, final float[] embedding) {
@@ -193,6 +231,17 @@ class SQLFunctionVectorRecommendTest extends TestHelper {
       names.add(row.getProperty("name"));
     }
     rs.close();
+    return names;
+  }
+
+  private List<String> recommendGrouped(final List<RID> positives, final int k, final int groupSize) {
+    final List<String> names = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql",
+        "SELECT name FROM (SELECT expand(`vector.recommend`('Grouped[v]', ?, [], " + k + ", { groupBy: 'g', groupSize: " + groupSize
+            + " })))", positives)) {
+      while (rs.hasNext())
+        names.add(rs.next().getProperty("name"));
+    }
     return names;
   }
 }

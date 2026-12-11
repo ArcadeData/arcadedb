@@ -73,6 +73,15 @@ public abstract class AbstractTextFunction implements StatelessFunction {
   }
 
   /**
+   * Reads an argument the function declares as a STRING: {@code null} stays {@code null}, and a value of any other type is a type
+   * mismatch, as Neo4j with APOC refuses it, instead of being written as text (issue #13812): {@code capitalize(false)} answered
+   * {@code 'False'}, so a number or an id meant to be text was turned into text instead of being reported.
+   */
+  protected String requireString(final Object arg) {
+    return CypherFunctionHelper.requireStringArgument(arg, getName());
+  }
+
+  /**
    * The characters of a string, one {@code int} each: a character outside the BMP is one element, not the two UTF-16 units of its
    * surrogate pair. A lone surrogate is a character of its own.
    */

@@ -32,8 +32,12 @@ import io.grpc.StatusRuntimeException;
  * bytes, which is cheaper to take and within a small factor of it.
  * <p>
  * One budget covers one outgoing message (a unary response, a streamed batch, a materialized result), created where the message
- * starts and handed down the recursion. It is single-threaded and keeps no state besides its counter, so charging a value is a
- * subtraction and a comparison.
+ * starts and handed down the recursion. Besides its counter it keeps how deep the value being encoded sits in that message, so
+ * that a value nested deeper than a client reads is refused as well (issue #14141). Charging a value is a subtraction and a
+ * comparison, opening a container an addition and a comparison.
+ * <p>
+ * A budget belongs to one message and to the one thread that encodes it: the counter and the depth are plain fields, and the depth
+ * is only right while every {@link #descend} is undone by its {@link #ascend}. Never share one between messages or threads.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -41,10 +45,43 @@ final class GrpcEncodingBudget {
   /** Approximate wire bytes of one value: its tag, its length prefix and a small payload. */
   static final int VALUE_COST = 8;
 
+  /**
+   * How many messages a protobuf decoder lets one open inside another: {@code CodedInputStream} refuses a message nested deeper with
+   * "Protocol message had too many levels of nesting", and the gRPC marshaller of the Java client reads with that limit, as the
+   * Python and C++ ones do. It is the lowest default among the protobuf runtimes (Go reads deeper), so it is the one a response
+   * has to fit. A value encoded deeper is a response those clients cannot read, which they report as a failure to read the
+   * message ({@code CANCELLED: Failed to read message}) with nothing about the value that caused it (issue #14141).
+   */
+  static final int MAX_MESSAGE_DEPTH          = 100;
+  /**
+   * How deep the value of a record's property sits in an {@code ExecuteQueryResponse}: QueryResult, GrpcRecord, the entry of the
+   * property, its GrpcValue. The deepest any response places the value of a record (a search hit sits as deep), so it is where a
+   * budget starts.
+   */
+  static final int EXECUTE_QUERY_VALUE_DEPTH  = 4;
+  /**
+   * How deep the value of a facet bucket sits in the response or the batch that carries the facets: GrpcFacets, the entry of the
+   * facet, GrpcFacetResult, GrpcFacetBucket, its GrpcValue. One deeper than the value of a row, so a facet value counted from
+   * {@link #EXECUTE_QUERY_VALUE_DEPTH} went out one level past what a client reads. The values a GrpcFacetResult holds itself
+   * (min, max, sum, avg, after) sit one level less deep and are counted from here too: refused one level early, never unreadable.
+   */
+  static final int FACET_VALUE_DEPTH          = 5;
+  /**
+   * How deep the value of a record's property sits in a response that holds its records itself (the QueryResult of StreamQuery,
+   * ExecuteCommandResponse, LookupByRidResponse): GrpcRecord, the entry of the property, its GrpcValue.
+   */
+  static final int RECORD_VALUE_DEPTH         = 3;
+  /** What a list holds sits two messages deeper than the list: the GrpcList and the GrpcValue of the element. */
+  static final int LIST_LEVELS                = 2;
+  /** What a map holds sits three messages deeper than the map: the GrpcMap (or GrpcEmbedded), its entry and the GrpcValue. */
+  static final int MAP_LEVELS                 = 3;
+
   private static final long MEGABYTE = 1024L * 1024L;
 
   private final long limitBytes;
   private       long remaining;
+  /** How deep the GrpcValue being encoded sits in the outgoing message, the message itself being level 0. */
+  private       int  depth = EXECUTE_QUERY_VALUE_DEPTH;
 
   GrpcEncodingBudget(final long limitBytes) {
     this.limitBytes = limitBytes;
@@ -66,8 +103,22 @@ final class GrpcEncodingBudget {
     return ofMegabytes(((Number) GlobalConfiguration.GRPC_MAX_MESSAGE_SIZE.getDefValue()).intValue());
   }
 
-  /** Charges one value. */
+  /**
+   * Tells the budget how deep the values it is handed first sit in the message they go out in, when that is not
+   * {@link #EXECUTE_QUERY_VALUE_DEPTH}. Answers this budget.
+   */
+  GrpcEncodingBudget valuesAt(final int valueDepth) {
+    depth = valueDepth;
+    return this;
+  }
+
+  /**
+   * Charges one value, and refuses it when its GrpcValue would sit deeper than a client reads. Both encoders call it once for every
+   * value they encode, so this is where every value meets the depth limit.
+   */
   void chargeValue() {
+    if (depth > MAX_MESSAGE_DEPTH)
+      throw tooDeep();
     charge(VALUE_COST);
   }
 
@@ -78,15 +129,63 @@ final class GrpcEncodingBudget {
       throw exceeded();
   }
 
-  /** Charges the text or the bytes a scalar carries; a scalar of any other kind is covered by {@link #chargeValue()}. */
+  /**
+   * Charges the text or the bytes a scalar carries; a scalar of any other kind is covered by {@link #chargeValue()}. A scalar that
+   * is a message of its own (a timestamp, a decimal, a link) is refused when that message would sit deeper than a client reads.
+   */
   GrpcValue chargeScalar(final GrpcValue encoded) {
     switch (encoded.getKindCase()) {
     case STRING_VALUE -> charge(encoded.getStringValue().length());
     case BYTES_VALUE -> charge(encoded.getBytesValue().size());
+    case TIMESTAMP_VALUE, LINK_VALUE, DECIMAL_VALUE, FLOAT_ARRAY_VALUE, DOUBLE_ARRAY_VALUE -> openMessage();
     default -> {
     }
     }
     return encoded;
+  }
+
+  /**
+   * The depth check of a value an encoder builds by hand instead of through its {@code toGrpcValue} (the link a record is sent as,
+   * the {@code @rid} and {@code @type} of a record sent as a map, a packed array): refuses it when it, or the message it carries,
+   * would sit deeper than a client reads. Charges nothing.
+   */
+  GrpcValue placed(final GrpcValue value) {
+    final int messages = switch (value.getKindCase()) {
+      case TIMESTAMP_VALUE, LINK_VALUE, DECIMAL_VALUE, FLOAT_ARRAY_VALUE, DOUBLE_ARRAY_VALUE, LIST_VALUE, MAP_VALUE, EMBEDDED_VALUE -> 1;
+      default -> 0;
+    };
+    if (depth + messages > MAX_MESSAGE_DEPTH)
+      throw tooDeep();
+    return value;
+  }
+
+  /** Refuses the message the value being encoded carries (one level below its GrpcValue) when a client could not read it. */
+  private void openMessage() {
+    if (depth >= MAX_MESSAGE_DEPTH)
+      throw tooDeep();
+  }
+
+  /**
+   * Opens the container the value being encoded is, in the encoder arm that writes it: {@code levels} is how many messages deeper
+   * than the container its elements sit, {@link #LIST_LEVELS} or {@link #MAP_LEVELS}. Refuses the container itself when its message
+   * would sit deeper than a client reads; each element is then refused or not at its own depth, by {@link #chargeValue()}, so an
+   * empty container at the last level is still sent. Paired with {@link #ascend} in a {@code finally}: the count follows what the
+   * encoder writes rather than the Java class of the value, so a row that is sent as its record, a record sent as a link and a
+   * path sent as a map are each counted once, as written.
+   */
+  void descend(final int levels) {
+    openMessage();
+    depth += levels;
+  }
+
+  void ascend(final int levels) {
+    depth -= levels;
+  }
+
+  private static StatusRuntimeException tooDeep() {
+    return Status.RESOURCE_EXHAUSTED.withDescription("A value is nested too deeply to encode: a gRPC message carries at most " + MAX_MESSAGE_DEPTH
+        + " levels of nested messages (about " + (MAX_MESSAGE_DEPTH - EXECUTE_QUERY_VALUE_DEPTH) / MAP_LEVELS
+        + " levels of maps, embedded documents or rows) and a client could not read it; select a part of the value, or read it over HTTP").asRuntimeException();
   }
 
   private StatusRuntimeException exceeded() {

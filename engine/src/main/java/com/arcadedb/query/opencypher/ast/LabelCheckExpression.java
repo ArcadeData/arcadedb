@@ -18,6 +18,9 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VirtualEdge;
@@ -132,7 +135,7 @@ public class LabelCheckExpression implements BooleanExpression {
         return predicate.matchesVertexType(vertex.getType(), result, context);
       if (value instanceof Edge edge)
         return predicate.matchesEdgeType(edge.getType(), result, context);
-      return false;
+      return notAnEntity(value);
     }
 
     if (operator == LabelOperator.OR && !dynamicLabels.isEmpty())
@@ -157,7 +160,20 @@ public class LabelCheckExpression implements BooleanExpression {
       return Labels.matches(edge.getType(), labels, operator == LabelOperator.OR);
     }
 
-    return false;
+    return notAnEntity(value);
+  }
+
+  /**
+   * The answer for a non-null value that is not a node or a relationship. A number, a string, a list, a map or a path has no
+   * label: the predicate is a type error, as in Neo4j, never false. Answering false hid malformed text, such as
+   * {@code [1 : null, 3]} for {@code [1, null, 3]}, which evaluated to {@code [false, 3]} (issue #14208). A record of another
+   * kind, or a result row, keeps the false it always answered.
+   */
+  private static Object notAnEntity(final Object value) {
+    if (value instanceof Identifiable || value instanceof Result)
+      return false;
+    throw new TypeMismatchException(
+        "TypeError: Type mismatch: expected Node or Relationship but was " + CypherFunctionHelper.cypherTypeName(value));
   }
 
   /**
@@ -167,7 +183,7 @@ public class LabelCheckExpression implements BooleanExpression {
    */
   private Object evaluateDisjunctionWithDynamicLabels(final Object value, final Result result, final CommandContext context) {
     if (!(value instanceof Vertex) && !(value instanceof Edge))
-      return false;
+      return notAnEntity(value);
 
     boolean matched = false;
     for (final String label : labels)
