@@ -65,6 +65,20 @@ class CypherIsListPrimitiveArrayIssue15009Test extends TestHelper {
         .containsExactly(true, true);
   }
 
+  /** An empty primitive array is an empty list, and an object array still checks every element, nulls included. */
+  @Test
+  void emptyPrimitiveAndObjectArraysAreLists() {
+    final Map<String, Object> params = Map.of("e", new long[0], "o", new Long[] { 1L, null }, "s", new String[] { "a", "b" });
+    final Result r = row("RETURN $e IS :: LIST<INTEGER NOT NULL> AS empty, $o IS :: LIST<INTEGER> AS nullable, "
+        + "$o IS :: LIST<INTEGER NOT NULL> AS nonNull, $s IS :: LIST<STRING> AS strings, $s IS :: LIST<INTEGER> AS stringsAsInts",
+        params);
+    assertThat(r.<Boolean>getProperty("empty")).isTrue();
+    assertThat(r.<Boolean>getProperty("nullable")).isTrue();
+    assertThat(r.<Boolean>getProperty("nonNull")).isFalse();
+    assertThat(r.<Boolean>getProperty("strings")).isTrue();
+    assertThat(r.<Boolean>getProperty("stringsAsInts")).isFalse();
+  }
+
   /** An ARRAY_OF_* property answers IS :: LIST the way valueType() names it, and stays a VECTOR (#10862). */
   @Test
   void anArrayPropertyIsAListAndAVector() {
