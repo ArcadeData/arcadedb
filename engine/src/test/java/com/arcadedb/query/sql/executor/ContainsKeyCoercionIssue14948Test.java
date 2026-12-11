@@ -46,7 +46,7 @@ class ContainsKeyCoercionIssue14948Test extends TestHelper {
     database.transaction(() -> {
       database.command("sql", "INSERT INTO Indexed SET m = {'1': 'x', 'k': 'y'}");
       database.command("sql", "INSERT INTO Scanned SET m = {'1': 'x', 'k': 'y'}");
-      database.command("sql", "INSERT INTO Holder SET e = {'@type': 'Inner', 'a': 1}");
+      database.command("sql", "INSERT INTO Holder SET name = 'n', e = {'@type': 'Inner', 'a': 1}");
     });
   }
 
@@ -84,6 +84,28 @@ class ContainsKeyCoercionIssue14948Test extends TestHelper {
     // a sub-query row hands the embedded document on as it is
     assertThat(count("SELECT FROM (SELECT e FROM Holder) WHERE e CONTAINSKEY 'a'")).isEqualTo(1);
     assertThat(count("SELECT FROM (SELECT e FROM Holder) WHERE e CONTAINSVALUE 1")).isEqualTo(1);
+  }
+
+  @Test
+  void thisRecordIsReadAsTheMapOfItsProperties() {
+    assertThat(count("SELECT FROM Holder WHERE @this CONTAINSKEY 'name'")).isEqualTo(1);
+    assertThat(count("SELECT FROM Holder WHERE @this.keys() CONTAINS 'name'")).isEqualTo(1);
+    assertThat(count("SELECT FROM Holder WHERE @this CONTAINSKEY 'missing'")).isZero();
+    // the metadata is no property, as keys() does not list it
+    assertThat(count("SELECT FROM Holder WHERE @this CONTAINSKEY '@type'")).isZero();
+    assertThat(count("SELECT FROM Holder WHERE @this.keys() CONTAINS '@type'")).isZero();
+
+    assertThat(count("SELECT FROM Holder WHERE @this CONTAINSVALUE 'n'")).isEqualTo(1);
+    assertThat(count("SELECT FROM Holder WHERE @this.values() CONTAINS 'n'")).isEqualTo(1);
+    assertThat(count("SELECT FROM Holder WHERE @this CONTAINSVALUE 'Holder'")).isZero();
+  }
+
+  @Test
+  void numberOperandOnAnEmbeddedDocumentFindsThePropertyNamedByItsText() {
+    database.transaction(() -> database.command("sql", "INSERT INTO Holder SET name = 'm', e = {'@type': 'Inner', '7': 1}"));
+    assertThat(count("SELECT FROM Holder WHERE e CONTAINSKEY 7")).isEqualTo(1);
+    assertThat(count("SELECT FROM Holder WHERE e.keys() CONTAINS 7")).isEqualTo(1);
+    assertThat(count("SELECT FROM Holder WHERE e CONTAINSKEY 8")).isZero();
   }
 
   private void assertAgree(final Object operand, final long expected) {

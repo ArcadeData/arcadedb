@@ -36,24 +36,67 @@ public class ContainsKeyOperator extends SimpleNode implements BinaryCompareOper
     if (left == null || right == null)
       return false;
 
-    if (left instanceof Map<?, ?> map)
-      return map.containsKey(right) || containsKey(map.keySet(), right);
+    if (left instanceof Map<?, ?> map) {
+      if (lookup(map, right))
+        return true;
+      // THE TEXT THE OPERAND IS COMPARED AS WITH A STRING KEY, OR NULL WHEN THAT IS NOT ONE FIXED TEXT
+      final String rightAsString = asStringKey(right);
+      if (rightAsString != null && rightAsString != right && lookup(map, rightAsString))
+        return true;
+      return containsKey(map.keySet(), right, rightAsString != null);
+    }
 
     // A DOCUMENT (AN EMBEDDED ONE, OR @this) IS THE MAP OF ITS PROPERTIES, AS keys() READS IT (ISSUE #14948)
-    if (left instanceof Document document)
-      return containsKey(document.getPropertyNames(), right);
+    if (left instanceof Document document) {
+      final String rightAsString = asStringKey(right);
+      if (rightAsString != null)
+        // PROPERTY NAMES ARE STRINGS: ONE LOOKUP BY NAME ANSWERS WHAT THE WALK OVER THE NAMES WOULD
+        return document.has(rightAsString);
+      return containsKey(document.getPropertyNames(), right, false);
+    }
     return false;
+  }
+
+  /**
+   * {@link Map#containsKey}, false where the map refuses a key of that class (a sorted map passed as a parameter compares its keys
+   * with the operand and throws {@link ClassCastException} for one of another class): the walk over the keys still answers it.
+   */
+  private static boolean lookup(final Map<?, ?> map, final Object key) {
+    try {
+      return map.containsKey(key);
+    } catch (final ClassCastException ignore) {
+      return false;
+    }
+  }
+
+  /**
+   * The text {@code =} compares {@code right} as against a STRING key, when that does not depend on the key: a string is compared
+   * as it is, a number or a boolean as its text ({@code QueryOperatorEquals} converts the operand to the class of the key, and the
+   * conversion of a number or a boolean to a string is its {@code toString()}). Null for any other operand (a date, a record, a
+   * collection...), whose comparison has rules of its own and goes through {@code QueryOperatorEquals} key by key.
+   */
+  private static String asStringKey(final Object right) {
+    if (right instanceof String string)
+      return string;
+    if (right instanceof Number || right instanceof Boolean)
+      return right.toString();
+    return null;
   }
 
   /**
    * Compares the keys the way {@code =} compares values, so {@code 1} finds the STRING key {@code '1'} as the BY KEY index (which
    * converts the operand to the key type) and {@code map.keys() CONTAINS 1} do (issue #14948); {@link Map#containsKey} answered by
-   * plain {@code equals()}.
+   * plain {@code equals()}. With {@code stringKeysChecked} the STRING keys were already answered by a lookup of the operand's text,
+   * so only the keys of another class (a map built through the API or passed as a parameter) are compared: no conversion and no
+   * allocation per key on the commonest miss, a MAP property whose keys are all strings.
    */
-  private static boolean containsKey(final Collection<?> keys, final Object right) {
-    for (final Object key : keys)
-      if (key != null && QueryOperatorEquals.equals(key, right))
+  private static boolean containsKey(final Collection<?> keys, final Object right, final boolean stringKeysChecked) {
+    for (final Object key : keys) {
+      if (key == null || (stringKeysChecked && key instanceof String))
+        continue;
+      if (QueryOperatorEquals.equals(key, right))
         return true;
+    }
     return false;
   }
 
