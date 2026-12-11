@@ -419,11 +419,11 @@ public class SelectExecutor {
         staleSkipped[0]++;
         continue;
       }
-      // #15392: THE RECORD JUST READ TOOK THE RID SINCE THE SEARCH SCORED THE VECTOR OF THE ONE IT RANKED: THE DISTANCE IS THAT
-      // OF ANOTHER RECORD, SO IT IS A CANDIDATE LOST, AS A DELETED ONE. ASKED AFTER THE READ
+      // The record just read took the RID since the search scored the vector of the one it ranked: the distance is that of
+      // another record, so it is a candidate lost, as a deleted one (issue #15392). Asked after the read
       if (LSMVectorIndex.followRankedRecord(neighbor) == null) {
         staleSkipped[0]++;
-        // THE RECORD THAT IS THERE HAS A VECTOR OF ITS OWN: A NEW PASS RANKS IT BY THAT ONE
+        // the record that is there has a vector of its own: a new pass ranks it by that one
         if (LSMVectorIndex.canBeRankedAgain(neighbor))
           saturated[0] = true;
         continue;

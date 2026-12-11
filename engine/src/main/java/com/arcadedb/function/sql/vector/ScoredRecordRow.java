@@ -20,11 +20,10 @@ package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.vector.LSMVectorIndex;
-
-import com.arcadedb.database.RID;
 import com.arcadedb.utility.Pair;
 
 import java.util.AbstractMap;
