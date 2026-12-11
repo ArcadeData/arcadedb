@@ -19,7 +19,9 @@
 package com.arcadedb.index.sparsevector;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.TypeIndex;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -58,6 +60,38 @@ class Issue14526SparseWriteRefusalTest extends TestHelper {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining(message);
     assertThat(database.countType("S", false)).isZero();
+  }
+
+  /**
+   * A row stored before its properties were declared keeps what it was given, and the index built over it meets that value
+   * in the conversions of {@code put}: a dimension that is not a whole number (#10789), an element that is not a number. Each
+   * is the caller's data too, and {@code put} refuses it as such, under the wrapper the index builder puts on every failure.
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "[0, 2.5] | [1.0, 1.0] | whole number",
+      "[0, 'a'] | [1.0, 1.0] | indices must be numbers",
+      "[0, 1]   | [1.0, 'b'] | weights must be numbers" })
+  void anIndexBuiltOverAnInvalidStoredRowIsRefusedAsTheCallersMistake(final String t, final String w, final String message) {
+    database.command("sql", "CREATE DOCUMENT TYPE R");
+    database.transaction(() -> database.command("sql", "INSERT INTO R SET t = " + t + ", w = " + w));
+    database.command("sql", "CREATE PROPERTY R.t ARRAY_OF_INTEGERS");
+    database.command("sql", "CREATE PROPERTY R.w ARRAY_OF_FLOATS");
+    assertThatThrownBy(() -> database.command("sql", "CREATE INDEX ON R (t, w) LSM_SPARSE_VECTOR"))
+        .hasRootCauseInstanceOf(IllegalArgumentException.class)
+        .rootCause()
+        .hasMessageContaining(message);
+  }
+
+  @Test
+  void aNullBoxedWeightIsRefusedAsTheCallersMistakeNotANullPointer() {
+    final LSMSparseVectorIndex index = (LSMSparseVectorIndex) ((TypeIndex) database.getSchema().getIndexByName("S[t,w]"))
+        .getIndexesOnBuckets()[0];
+    final RID rid = new RID(index.getAssociatedBucketId(), 0L);
+    database.transaction(() -> assertThatThrownBy(
+        () -> index.put(new Object[] { new int[] { 1 }, new Float[] { null } }, new RID[] { rid }))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("weights must be numbers"));
   }
 
   @Test
