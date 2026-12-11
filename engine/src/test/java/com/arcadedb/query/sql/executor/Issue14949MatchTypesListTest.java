@@ -125,6 +125,51 @@ class Issue14949MatchTypesListTest extends TestHelper {
   }
 
   @Test
+  void aNotPatternWithASingleTypeListOrNoAliasIsRestricted() {
+    // a list of one type on a NOT item is planned as type: is
+    assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}, NOT {as: a}.out('J'){types: [Q], as: b} RETURN a.k AS a")).isEmpty();
+    assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}, NOT {as: a}.out('K'){types: [Q], as: b} RETURN a.k AS a"))
+        .containsExactly("1");
+    // the NOT node takes a default alias
+    assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}, NOT {as: a}.out('J'){types: [Many, Q]} RETURN a.k AS a")).isEmpty();
+    assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}, NOT {as: a}.out('K'){types: [Many, Q]} RETURN a.k AS a"))
+        .containsExactly("1");
+  }
+
+  @Test
+  void aSingleTypeListAndANarrowerTypeOnTheSameAliasIntersect() {
+    assertThat(rows("MATCH {types: [P], as: x}, {as: x, type: S} RETURN x.k AS k")).containsExactly("4");
+    assertThat(rows("MATCH {type: S, as: x}, {as: x, types: [P]} RETURN x.k AS k")).containsExactly("4");
+    assertThat(rows("MATCH {types: [P], as: x}, {as: x, types: [S]} RETURN x.k AS k")).containsExactly("4");
+    assertThat(rows("MATCH {types: [Q], as: x}, {as: x, type: S} RETURN x.k AS k")).isEmpty();
+  }
+
+  @Test
+  void theSameStatementAnswersTheSameWhenItRunsAgain() {
+    // the planner rewrites the item on its own copy of the statement: a cached statement keeps its list
+    for (int i = 0; i < 3; i++) {
+      assertThat(rows("MATCH {types: [P, Q], as: x} RETURN x.k AS k")).containsExactly("1", "2", "4");
+      assertThat(rows("MATCH {types: [Q], as: x} RETURN x.k AS k")).containsExactly("2");
+      assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}.out(){types: [Q, R], as: b} RETURN b.k AS b")).containsExactly("2", "3");
+    }
+  }
+
+  @Test
+  void twoTypesWhoseNamesDifferOnlyByCaseAreBothListed() {
+    // explicit bucket names: the default ones would differ only by case too, which a case-insensitive file system cannot hold
+    database.getSchema().buildVertexType().withName("Cased").withBuckets(List.of(database.getSchema().createBucket("casedUpper")))
+        .create();
+    database.getSchema().buildVertexType().withName("cased").withBuckets(List.of(database.getSchema().createBucket("casedLower")))
+        .create();
+    database.transaction(() -> {
+      database.newVertex("Cased").set("k", 500).save();
+      database.newVertex("cased").set("k", 501).save();
+    });
+    assertThat(rows("MATCH {types: [Cased, cased], as: x} RETURN x.k AS k")).containsExactly("500", "501");
+    assertThat(rows("MATCH {types: [Cased, cased, Q], as: x} RETURN x.k AS k")).containsExactly("2", "500", "501");
+  }
+
+  @Test
   void anOptionalAndARecursiveTargetAreRestricted() {
     assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}.out('K'){types: [Many, Q], as: b, optional: true} RETURN a.k AS a, b.k AS b"))
         .containsExactly("1,null");

@@ -128,7 +128,10 @@ public class MatchFilter extends SimpleNode {
   }
 
   private static String listedTypeName(final Expression element, final CommandContext context) {
-    if (element.mathExpression instanceof BaseExpression base && base.string != null && base.modifier == null)
+    // BaseExpression.string ALWAYS KEEPS THE LITERAL WITH ITS TWO DELIMITERS (THE PARSER STORES THE TOKEN AS WRITTEN, THE String
+    // CONSTRUCTOR ADDS THEM), SO THE NAME IS WHAT IS BETWEEN THEM. THE LENGTH IS CHECKED ANYWAY: A SHORTER VALUE IS NOT A NAME
+    if (element.mathExpression instanceof BaseExpression base && base.string != null && base.string.length() >= 2
+        && base.modifier == null)
       return BaseExpression.decode(base.string.substring(1, base.string.length() - 1));
     return typeNameOf(element, context);
   }

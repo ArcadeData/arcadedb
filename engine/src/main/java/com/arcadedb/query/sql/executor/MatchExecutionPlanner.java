@@ -63,6 +63,7 @@ import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.Unwind;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
@@ -1653,12 +1654,13 @@ public class MatchExecutionPlanner {
         throw new SchemaException("Type '" + name + "' not defined");
       listed.add(schema.getType(name));
     }
-    // A LISTED TYPE UNDER ANOTHER LISTED TYPE ADDS NOTHING
+    // A LISTED TYPE UNDER ANOTHER LISTED TYPE ADDS NOTHING. BY IDENTITY, NOT BY NAME: isSubTypeOf(String) COMPARES NAMES IGNORING THE CASE,
+    // SO TWO TYPES WHOSE NAMES DIFFER ONLY BY CASE WOULD EACH COUNT AS COVERED BY THE OTHER AND LEAVE AN EMPTY LIST, WHICH MATCHES NOTHING
     final List<String> types = new ArrayList<>(listed.size());
     for (final DocumentType type : listed) {
       boolean covered = types.contains(type.getName());
       for (final DocumentType other : listed)
-        covered |= other != type && !other.getName().equals(type.getName()) && type.isSubTypeOf(other.getName());
+        covered |= other != type && type instanceof LocalDocumentType local && local.inheritsFrom(other);
       if (!covered)
         types.add(type.getName());
     }
