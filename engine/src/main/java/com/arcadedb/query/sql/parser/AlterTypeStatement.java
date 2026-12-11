@@ -21,7 +21,6 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
@@ -494,7 +493,7 @@ public class AlterTypeStatement extends DDLStatement {
       // The CUSTOM arm: no named property, a key/value pair instead.
       Object value = null;
       if (item.customValue != null)
-        value = item.customValue.execute((Identifiable) null, context);
+        value = PropertyAttributeValues.evaluateConstant(item.customValue, context);
 
       type.setCustomValue(item.customKey.getStringValue(), value);
       result.setProperty("custom", item.customKey.getStringValue() + "=" + value);
