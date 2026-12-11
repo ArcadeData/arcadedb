@@ -194,10 +194,10 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
             throw new ConcurrentModificationException("injected refusal");
           }
         });
-        // TransactionTimedOut, not the transient conflict a driver would run again
+        // the timeout code (issue #13717), not the transient conflict a driver would run again
         assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(ClientException.class)
             .satisfies(e -> assertThat(((Neo4jException) e).code())
-                .isEqualTo("Neo.ClientError.Transaction.TransactionTimedOut"));
+                .isEqualTo(BoltErrorCodes.TRANSACTION_TIMED_OUT_ERROR));
         assertThat(refused.get()).as("the statement ran once, no retry past the deadline").isEqualTo(1);
       }
       FailPoints.disarmAll();

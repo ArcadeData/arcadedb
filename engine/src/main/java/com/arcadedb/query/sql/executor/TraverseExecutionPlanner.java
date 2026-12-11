@@ -160,7 +160,7 @@ public class TraverseExecutionPlanner {
       item.setIdentifier(new Identifier(string));
       handleClassAsTarget(result, from, context);
     } else if (paramValue instanceof Identifiable identifiable) {
-      final RID orid = identifiable.getIdentity();
+      final RID orid = SelectExecutionPlanner.savedIdentity(identifiable);
       final Rid rid = new Rid();
       final PInteger bucket = new PInteger();
       bucket.setValue(orid.getBucketId());
@@ -175,7 +175,7 @@ public class TraverseExecutionPlanner {
       //try list of RIDs
       final List<Rid> rids = new ArrayList<>();
       for (final Object x : iterable) {
-        final RID orid = SelectExecutionPlanner.collectionTargetElement(x, paramValue, context).getIdentity();
+        final RID orid = SelectExecutionPlanner.savedIdentity(SelectExecutionPlanner.collectionTargetElement(x, paramValue, context));
 
         final Rid rid = new Rid();
         final PInteger bucket = new PInteger();
