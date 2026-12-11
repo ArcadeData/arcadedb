@@ -57,20 +57,24 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
   private static final EdgeTraversal[] NO_HOPS = new EdgeTraversal[0];
 
   // A NESTED PATH .(...) OR A FIELD HOP .l HAS NO METHOD: ITS CANDIDATES COME FROM THE TRAVERSER MatchStep PICKS FOR IT (ISSUE #14869)
-  private final MatchEdgeTraverser pathTraverser;
+  private final MatchEdgeTraverser     pathTraverser;
   /** The other hops into the same optional node. */
-  private final EdgeTraversal[]    otherHops;
+  private final EdgeTraversal[]        otherHops;
 
   /** The row is given on as it is, once: the node is set already, or another hop into it cannot be walked yet. */
-  private boolean                  passThrough;
+  private       boolean                passThrough;
   /** Whether a row was given: when no candidate was, one row with the node {@code null} is. */
-  private boolean                  emitted;
-  private Result                   nextRow;
-  private ResultInternal           candidate;
+  private       boolean                emitted;
+  private       Result                 nextRow;
+  private       ResultInternal         candidate;
   /** The rows still to give for {@link #candidate}. */
-  private long                     copiesLeft;
-  /** Per other hop, how many times it reaches each vertex: walked on the first candidate of this hop, null before. */
-  private Map<Object, Integer>[]   reachedByOtherHops;
+  private       long                   copiesLeft;
+  /**
+   * Per other hop, how many times it reaches each vertex: walked on the first candidate of this hop, null before. The cost is one
+   * walk of each other hop per source row, and a map as large as its fan-out, against one walk per CANDIDATE of this hop for a
+   * check of each candidate on its own. A hop into an optional node reached by one hop only allocates nothing.
+   */
+  private       Map<Object, Integer>[] reachedByOtherHops;
 
   public OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge) {
     this(lastUpstreamRecord, edge, otherHopsInto(edge));
@@ -169,10 +173,15 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
       copiesLeft = timesReachedByOtherHops(candidate.getElement().orElse(null), context);
     }
 
+    nextRow = nextCopyOfCandidate(context);
+    return true;
+  }
+
+  /** One of the rows still to give for {@link #candidate}: one per combination of edges that reaches it. */
+  private ResultInternal nextCopyOfCandidate(final CommandContext context) {
     --copiesLeft;
     emitted = true;
-    nextRow = extendSource(candidate, context);
-    return true;
+    return extendSource(candidate, context);
   }
 
   /** The source row with the node bound to {@code reached}, or to {@code null}. */
