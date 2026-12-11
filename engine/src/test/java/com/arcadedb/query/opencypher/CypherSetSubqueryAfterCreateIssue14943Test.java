@@ -67,6 +67,14 @@ class CypherSetSubqueryAfterCreateIssue14943Test extends TestHelper {
   }
 
   @Test
+  void createSetPatternComprehensionSeesEveryCreatedNode() {
+    write("CREATE (:A14943 {i: 0})");
+    write("MATCH (a:A14943) UNWIND range(1, $n) AS i CREATE (a)-[:R14943]->(c:C14943 {i: i}) "
+        + "SET c.b = size([(a)-[:R14943]->(x) | x.i])");
+    assertStored("min(c.b)", "max(c.b)", ROWS, ROWS);
+  }
+
+  @Test
   void mergeSetCountSeesEveryMergedNode() {
     write("UNWIND range(1, $n) AS i MERGE (c:C14943 {i: i}) SET c.b = COUNT { MATCH (x:C14943) }");
     assertStored("min(c.b)", "max(c.b)", ROWS, ROWS);
@@ -90,6 +98,34 @@ class CypherSetSubqueryAfterCreateIssue14943Test extends TestHelper {
     write("UNWIND range(1, $n) AS i CREATE (:A14943 {i: i})");
     write("MATCH (a:A14943) MERGE (c:C14943 {i: a.i}) SET c.b = COUNT { MATCH (x:C14943) }");
     assertStored("min(c.b)", "max(c.b)", ROWS, ROWS);
+  }
+
+  /**
+   * ON CREATE SET belongs to the MERGE of its own row and runs once that row's node exists, so the subquery sees the node of
+   * the row and of every row before it (1..n), never only the earlier ones (0..n-1) as when it was folded into the first save.
+   */
+  @Test
+  void mergeOnCreateSetCountSeesTheNodeOfItsOwnRow() {
+    write("UNWIND range(1, $n) AS i MERGE (c:C14943 {i: i}) ON CREATE SET c.b = COUNT { MATCH (x:C14943) }");
+    assertStored("min(c.b)", "max(c.b)", 1, ROWS);
+    try (final ResultSet rs = database.query("opencypher", "MATCH (c:C14943) WHERE c.b <> c.i RETURN count(c) AS n")) {
+      assertThat(((Number) rs.next().getProperty("n")).intValue()).isZero();
+    }
+  }
+
+  @Test
+  void mergeOnCreateSetExistsSeesTheNodeOfItsOwnRow() {
+    write("UNWIND range(1, $n) AS i MERGE (c:C14943 {i: i}) ON CREATE SET c.b = EXISTS { MATCH (x:C14943 {i: i}) }");
+    try (final ResultSet rs = database.query("opencypher", "MATCH (c:C14943) WHERE c.b = true RETURN count(c) AS n")) {
+      assertThat(((Number) rs.next().getProperty("n")).intValue()).isEqualTo(ROWS);
+    }
+  }
+
+  /** The body of a FOREACH runs element by element: the SET of each element sees the node that element created. */
+  @Test
+  void foreachCreateSetCountSeesTheNodeOfItsOwnElement() {
+    write("FOREACH (i IN range(1, $n) | CREATE (c:C14943 {i: i}) SET c.b = COUNT { MATCH (x:C14943) })");
+    assertStored("min(c.b)", "max(c.b)", 1, ROWS);
   }
 
   @Test

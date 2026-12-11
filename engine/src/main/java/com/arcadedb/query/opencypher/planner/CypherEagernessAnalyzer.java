@@ -2348,13 +2348,23 @@ public final class CypherEagernessAnalyzer {
   public boolean needsBarrierForGraphReads(final SetClause setClause) {
     if (!writePending || setClause == null)
       return false;
-    final GraphReadDetector detector = new GraphReadDetector();
-    for (final SetClause.SetItem item : setClause.getItems()) {
-      CypherExpressionWalker.walk(item.getValueExpression(), detector);
-      if (detector.reads)
+    for (final SetClause.SetItem item : setClause.getItems())
+      if (readsGraph(item.getValueExpression()))
         return true;
-    }
     return false;
+  }
+
+  /**
+   * True when evaluating {@code expression} reads the graph: it holds an {@code EXISTS} / {@code COUNT} / {@code COLLECT}
+   * subquery, a pattern predicate, a pattern comprehension or a shortest path. Such a value depends on which records exist
+   * when it runs, so it is not the same before a node's first save as after it (issue #14943).
+   */
+  public static boolean readsGraph(final Expression expression) {
+    if (expression == null)
+      return false;
+    final GraphReadDetector detector = new GraphReadDetector();
+    CypherExpressionWalker.walk(expression, detector);
+    return detector.reads;
   }
 
   /** Whether a walk met a graph read: a pattern, or a subquery expression whatever its body. */
