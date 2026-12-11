@@ -83,7 +83,7 @@ public class UpdateExecutionPlanner {
     refuseTimeSeriesTarget(target, context, "UPDATE");
     if (upsert)
       UpsertStep.refuseEdgeType(target, context);
-    final int limitValue = limit != null ? limit.getValue(context) : 0;
+    final int limitValue = limit != null ? limit.getPlanningValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
     // RETURN BEFORE/AFTER answers a row per record, all of them held before the first one is served
     if (returnBefore || returnAfter)

@@ -65,7 +65,7 @@ public class TraverseExecutionPlanner {
   }
 
   public InternalExecutionPlan createExecutionPlan(final CommandContext context) {
-    final SelectExecutionPlan result = new SelectExecutionPlan(context, limit != null ? limit.getValue(context) : 0);
+    final SelectExecutionPlan result = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
 
     handleFetchFromTarget(result, context);
 

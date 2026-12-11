@@ -41,11 +41,38 @@ class Issue14675ScriptLimitVariableTest extends TestHelper {
       database.command("sql", "CREATE DOCUMENT TYPE I");
       database.command("sql", "CREATE PROPERTY I.k INTEGER");
       database.command("sql", "CREATE INDEX ON I (k) NOTUNIQUE");
+      database.command("sql", "CREATE VERTEX TYPE V");
       for (int k = 1; k <= 4; k++) {
         database.command("sql", "INSERT INTO T SET k = ?", k);
         database.command("sql", "INSERT INTO I SET k = ?", k);
+        database.command("sql", "CREATE VERTEX V SET k = ?", k);
       }
     });
+  }
+
+  /**
+   * The other statements a script plans before its LET statements run read their LIMIT while they are planned too: MATCH, TRAVERSE
+   * and UPDATE refused {@code LIMIT $y} the same way.
+   */
+  @Test
+  void limitFromLetOnMatch() {
+    assertThat(keys("LET y = 2; MATCH {type: V, as: v, where: (k > 1)} RETURN v.k AS k LIMIT $y")).hasSize(2);
+    assertThat(keys("LET y = 2; MATCH {type: V, as: v, where: (k > 1)} RETURN $elements LIMIT $y")).hasSize(2);
+  }
+
+  @Test
+  void limitFromLetOnTraverse() {
+    assertThat(keys("LET y = 2; TRAVERSE out() FROM (SELECT FROM V WHERE k > 1) LIMIT $y")).hasSize(2);
+  }
+
+  @Test
+  void limitFromLetOnUpdate() {
+    database.transaction(() -> {
+      try (final ResultSet updated = database.command("sqlscript", "LET y = 2; UPDATE T SET u = true WHERE k > 1 LIMIT $y")) {
+        assertThat(updated.next().<Number>getProperty("count").intValue()).isEqualTo(2);
+      }
+    });
+    assertThat(keys("SELECT k FROM T WHERE u = true")).hasSize(2);
   }
 
   @Test

@@ -394,18 +394,11 @@ public class SelectExecutionPlanner {
 
   /**
    * The LIMIT a fetch sub-plan may stop at, as a number: 0 (no limit) when there is none, or when its value is known only at run
-   * time. A script plans each statement before its LET statements run, so {@code LIMIT $y} reads null here (issue #14675). The
-   * LIMIT step reads the value again when the statement runs.
+   * time (see {@link Limit#getPlanningValue(CommandContext)}, issue #14675).
    */
   private int fetchLimitValue(final CommandContext context) {
     final Limit limit = fetchLimit();
-    if (limit == null)
-      return 0;
-    try {
-      return limit.getValue(context);
-    } catch (final Exception e) {
-      return 0;
-    }
+    return limit != null ? limit.getPlanningValue(context) : 0;
   }
 
   /**
@@ -448,18 +441,8 @@ public class SelectExecutionPlanner {
 
     init(context);
 
-    // Try to get the limit value for the execution plan
-    // If it depends on runtime context (e.g., LET variables), use 0 for now
-    int limitValue = 0;
-    try {
-      if (statement.getLimit() != null)
-        limitValue = statement.getLimit().getValue(context);
-    } catch (final Exception e) {
-      // Limit value depends on runtime context, use 0 for now
-      limitValue = 0;
-    }
-
-    final SelectExecutionPlan selectExecutionPlan = new SelectExecutionPlan(context, limitValue);
+    final Limit limit = statement.getLimit();
+    final SelectExecutionPlan selectExecutionPlan = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
 
     // A statement whose own text proves that it cannot return a row is answered without touching the storage. This is
     // read off the clauses as the statement wrote them, before optimizeQuery() rearranges them into index searches.
