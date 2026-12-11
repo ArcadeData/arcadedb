@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Identifiable;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -95,6 +96,24 @@ class Issue14743InSubqueryIndexListRowTest extends TestHelper {
   }
 
   @Test
+  void nullFirstColumnMatchesNothing() {
+    // the scan reads a row whose first column is null as no value at all: it must not look the null key up and return the
+    // records without x
+    assertEveryType("x in (select s from Q where tag = 'nul')");
+    assertEveryType("x in (select s, l from Q where tag = 'nul')");
+  }
+
+  @Test
+  void indexTargetReadsTheRowLikeTheTypeTarget() {
+    // `select from index:` takes another path (FetchFromIndexStep.processInCondition) that must read the rows the same way
+    assertThat(indexKeys("key in (select l from Q where tag = 'list')")).containsExactlyInAnyOrder(1, 2);
+    assertThat(indexKeys("key in (select l, s from Q where tag = 'list')")).containsExactlyInAnyOrder(1, 2);
+    assertThat(indexKeys("key in (select l from Q where tag in ['list', 'scalar'])")).containsExactlyInAnyOrder(1, 2, 3);
+    assertThat(indexKeys("key in (select s from Q where tag = 'nul')")).isEmpty();
+    assertThat(indexKeys("key in (select l from Q where tag = 'nul')")).containsExactly(2);
+  }
+
+  @Test
   void repeatedValueReturnsTheRecordOnce() {
     assertEveryType("x in (select l from Q where tag in ['dup', 'five'])", 2);
     for (final String type : TYPES)
@@ -125,8 +144,9 @@ class Issue14743InSubqueryIndexListRowTest extends TestHelper {
 
   @Test
   void byItemIndexOnListProperty() {
+    // a BY ITEM index declines an IN whose values are not known to be items when the plan is made (#15219), so this pins only
+    // that the answer is the one of the type without an index
     final String condition = "t in (select l from Q where tag = 'list')";
-    assertThat(plan("LB", condition)).contains("FETCH FROM INDEX");
     assertThat(keys("LB", condition)).isEqualTo(keys("LN", condition)).containsExactly(1, 2);
   }
 
@@ -143,6 +163,15 @@ class Issue14743InSubqueryIndexListRowTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", "select k from " + type + " where " + condition + " order by k")) {
       while (rs.hasNext())
         keys.add(rs.next().getProperty("k"));
+    }
+    return keys;
+  }
+
+  private List<Integer> indexKeys(final String condition) {
+    final List<Integer> keys = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "select from index:`I[x]` where " + condition)) {
+      while (rs.hasNext())
+        keys.add(rs.next().<Identifiable>getProperty("rid").asDocument().getInteger("k"));
     }
     return keys;
   }

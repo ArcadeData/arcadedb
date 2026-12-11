@@ -692,52 +692,59 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final EqualsCompareOperator equals = new EqualsCompareOperator();
     if (MultiValue.isMultiValue(rightValue)) {
       customIterator = new MultiIterator<>();
-      for (final Object item : MultiValue.getMultiValueIterable(rightValue)) {
-        final IndexCursor localCursor = createCursor(equals, unwrapSubQueryResult(item), context);
-        if (localCursor == null)
-          // This IN-list item has no defined ordering against the index's declared key type (e.g. a non-numeric
-          // String item against a numeric column): it matches no indexed row, consistent with the other operators
-          // (#5900). Skip it rather than adding a cursor-less sub-iterator that NPEs on the first hasNext()/close().
-          continue;
-        customCursors.add(localCursor);
-
-        customIterator.addIterator(new Iterator<Map.Entry>() {
-          @Override
-          public boolean hasNext() {
-            return localCursor.hasNext();
-          }
-
-          @Override
-          public Map.Entry next() {
-            if (!localCursor.hasNext()) {
-              throw new NoSuchElementException();
-            }
-            final Identifiable value = localCursor.next();
-            return new Map.Entry() {
-
-              @Override
-              public Object getKey() {
-                return item;
-              }
-
-              @Override
-              public Object getValue() {
-                return value;
-              }
-
-              @Override
-              public Object setValue(final Object value) {
-                return null;
-              }
-            };
-          }
-        });
-      }
+      // A sub-query row is read as the type-target path reads it (issue #14743). The items of a list row are keys of their own on
+      // a single-property index only: on a composite index a list is the key, one item per indexed property
+      final boolean expandItems = index.getPropertyNames().size() == 1;
+      final Consumer<Object> lookUp = key -> addInCursor(equals, key);
+      for (final Object item : MultiValue.getMultiValueIterable(rightValue))
+        forEachInKey(item, expandItems, lookUp);
       customIterator.reset();
     } else {
       cursor = createCursor(equals, unwrapSubQueryResult(rightValue), context);
     }
     fetchNextEntry();
+  }
+
+  private void addInCursor(final EqualsCompareOperator equals, final Object key) {
+    final IndexCursor localCursor = createCursor(equals, key, context);
+    if (localCursor == null)
+      // This IN-list item has no defined ordering against the index's declared key type (e.g. a non-numeric
+      // String item against a numeric column): it matches no indexed row, consistent with the other operators
+      // (#5900). Skip it rather than adding a cursor-less sub-iterator that NPEs on the first hasNext()/close().
+      return;
+    customCursors.add(localCursor);
+
+    customIterator.addIterator(new Iterator<Map.Entry>() {
+      @Override
+      public boolean hasNext() {
+        return localCursor.hasNext();
+      }
+
+      @Override
+      public Map.Entry next() {
+        if (!localCursor.hasNext()) {
+          throw new NoSuchElementException();
+        }
+        final Identifiable value = localCursor.next();
+        return new Map.Entry() {
+
+          @Override
+          public Object getKey() {
+            return key;
+          }
+
+          @Override
+          public Object getValue() {
+            return value;
+          }
+
+          @Override
+          public Object setValue(final Object value) {
+            return null;
+          }
+        };
+      }
+    });
   }
 
   /**
@@ -1598,19 +1605,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       // element count (#6640: a 15,000-value IN() on an indexed property took ~10s here alone).
       final PCollection tail = key.copy();
       tail.getExpressions().removeFirst();
-      for (final Object elemInKey : MultiValue.getMultiValueIterable(value)) {
-        if (slotKind == SLOT_IN && elemInKey instanceof Result row && !row.isElement()) {
-          // A sub-query row is read the way the scan reads it (QueryOperatorEquals.comparesValues): its first column, and each
-          // item of it when it holds a list or an array. A map stays one value (issue #14743)
-          final Object rowValue = firstColumn(row);
-          result.addAll(cartesianProduct(withKey(head, rowValue), tail, slotKinds));
-          if (rowValue instanceof Collection || MultiValue.isSequenceArray(rowValue))
-            for (final Object item : MultiValue.getMultiValueIterable(rowValue))
-              if (item != null)
-                result.addAll(cartesianProduct(withKey(head, item), tail, slotKinds));
-        } else
+      if (slotKind == SLOT_IN) {
+        // A sub-query row of an IN is read the way the scan reads it: its first column and, for a list, each item (issue #14743)
+        final Consumer<Object> lookUp = inKey -> result.addAll(cartesianProduct(withKey(head, inKey), tail, slotKinds));
+        for (final Object elemInKey : MultiValue.getMultiValueIterable(value))
+          forEachInKey(elemInKey, true, lookUp);
+      } else
+        for (final Object elemInKey : MultiValue.getMultiValueIterable(value))
           result.addAll(cartesianProduct(withKey(head, unwrapSubQueryResult(elemInKey)), tail, slotKinds));
-      }
       return result;
     } else {
       final PCollection newHead = new PCollection();
@@ -1637,10 +1639,34 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return newHead;
   }
 
-  /** The value of a sub-query row's first column, or the row itself when it has none. */
-  private static Object firstColumn(final Result row) {
+  /**
+   * Hands {@code action} every index key one value of the right side of an {@code IN} stands for, read the way the scan reads it
+   * ({@code QueryOperatorEquals.comparesValues}), so that the answer does not depend on whether the property is indexed (issue
+   * #14743). A record row of a sub-query is its record (issue #14255). A projection row is the value of its first column, whatever
+   * the other columns hold, and also each non-null item of that value when it is a list or an array and {@code expandItems} is
+   * set: the scan matches a list row item by item. A map stays one value (#14729). A row with no column, or whose first column is
+   * null, matches nothing on the scan and has no key. Any other value (a literal or a parameter item) is its own key.
+   */
+  private static void forEachInKey(final Object value, final boolean expandItems, final Consumer<Object> action) {
+    if (!(value instanceof Result row)) {
+      action.accept(value);
+      return;
+    }
+    if (row.isElement()) {
+      action.accept(row.getElement().get());
+      return;
+    }
     final Set<String> propertyNames = row.getPropertyNames();
-    return propertyNames.isEmpty() ? row : row.getProperty(propertyNames.iterator().next());
+    if (propertyNames.isEmpty())
+      return;
+    final Object first = row.getProperty(propertyNames.iterator().next());
+    if (first == null)
+      return;
+    action.accept(first);
+    if (expandItems && (first instanceof Collection || MultiValue.isSequenceArray(first)))
+      for (final Object item : MultiValue.getMultiValueIterable(first))
+        if (item != null)
+          action.accept(item);
   }
 
   /**
