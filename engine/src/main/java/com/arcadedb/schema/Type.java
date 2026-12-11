@@ -2591,7 +2591,41 @@ public enum Type {
     return left.getClass() == right.getClass() && !(left instanceof BigDecimal);
   }
 
-  public static Number[] castComparableNumber(Number left, Number right) {
+  /**
+   * Moves two numbers to their common class for an equality or an ordering. A pair that lands on {@link BigDecimal} is
+   * stripped of its trailing zeros, so that {@link BigDecimal#equals} (scale-sensitive) agrees with
+   * {@link BigDecimal#compareTo} (#7613). A caller that answers one of the two operands as a value, rather than only
+   * comparing them, uses {@link #castOrderableNumber(Number, Number)} instead.
+   */
+  public static Number[] castComparableNumber(final Number left, final Number right) {
+    final Number[] pair = castOrderableNumber(left, right);
+    if (pair[0] instanceof BigDecimal bigDecimal && pair[1] instanceof BigDecimal bigDecimal1) {
+      // BigDecimal.equals() is scale-sensitive (BigDecimal("5").equals(BigDecimal("5.0")) is false, even though
+      // compareTo() answers 0), so a couple that lands here with different scales makes every equals()-based
+      // caller (QueryOperatorEquals, BinaryComparator.equals()) disagree with the compareTo()-based operators
+      // on the identical pair of values (issue #7613). Stripping both to their canonical scale, the same
+      // treatment normalizeNumberForKey already applies for GROUP BY/DISTINCT keys, makes equals() agree with
+      // compareTo() by construction for every caller at once.
+      pair[0] = bigDecimal.stripTrailingZeros();
+      pair[1] = bigDecimal1.stripTrailingZeros();
+    }
+    return pair;
+  }
+
+  /**
+   * Moves two numbers to their common class, as {@link #castComparableNumber(Number, Number)} does, without stripping a
+   * pair of decimals of their trailing zeros: for a caller that orders the two numbers and answers one of them as a value
+   * (min(), max(), the STATS facet). An operand that stays in its own class comes back as it was given, and one widened to
+   * {@link BigDecimal} keeps the natural scale of its conversion ({@code 200} stays {@code 200}). The strip made the answer
+   * a DECIMAL with a scale no row holds, {@code 200} coming back as {@code 2E+2} (#14932). {@link BigDecimal#compareTo}
+   * ignores the scale, so the order of the pair is the same.
+   *
+   * @param left  the first operand
+   * @param right the second operand
+   *
+   * @return the pair in a common class
+   */
+  public static Number[] castOrderableNumber(Number left, Number right) {
     // CHECK FOR CONVERSION
     if (left instanceof Short) {
       // SHORT
@@ -2824,17 +2858,6 @@ public enum Type {
         left = new BigDecimal(left.intValue());
         right = new BigDecimal(bigInteger1);
       }
-    }
-
-    if (left instanceof BigDecimal bigDecimal && right instanceof BigDecimal bigDecimal1) {
-      // BigDecimal.equals() is scale-sensitive (BigDecimal("5").equals(BigDecimal("5.0")) is false, even though
-      // compareTo() answers 0), so a couple that lands here with different scales makes every equals()-based
-      // caller (QueryOperatorEquals, BinaryComparator.equals()) disagree with the compareTo()-based operators
-      // on the identical pair of values (issue #7613). Stripping both to their canonical scale, the same
-      // treatment normalizeNumberForKey already applies for GROUP BY/DISTINCT keys, makes equals() agree with
-      // compareTo() by construction for every caller at once.
-      left = bigDecimal.stripTrailingZeros();
-      right = bigDecimal1.stripTrailingZeros();
     }
 
     return new Number[] { left, right };

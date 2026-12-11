@@ -170,6 +170,34 @@ class Issue14949MatchTypesListTest extends TestHelper {
   }
 
   @Test
+  void aListWithATypeThatHoldsLightEdgesAnswersThem() {
+    // a light edge keeps no record (issue #14904): the record count of its type is 0 and no bucket holds it
+    database.transaction(() -> {
+      database.command("sql", "CREATE EDGE TYPE LightR LIGHTWEIGHT");
+      database.command("sql", "CREATE EDGE TYPE LightS LIGHTWEIGHT");
+      database.command("sql", "CREATE EDGE TYPE NoEdge");
+      // NOT DECLARED LIGHTWEIGHT, BUT HOLDING A LIGHT EDGE ONLY
+      database.command("sql", "CREATE EDGE TYPE LightP");
+      database.command("sql", "CREATE EDGE LightR FROM (SELECT FROM P WHERE k = 1) TO (SELECT FROM Q)");
+      database.command("sql", "CREATE EDGE LightS FROM (SELECT FROM P WHERE k = 1) TO (SELECT FROM R)");
+      final MutableVertex p = database.query("sql", "SELECT FROM P WHERE k = 1").next().getVertex().get().modify();
+      p.newLightEdge("LightP", database.iterateType("Q", false).next().asVertex());
+    });
+    // as a hop target
+    assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}.outE(){types: [LightR, LightS], as: e}.inV(){as: b} RETURN b.k AS b"))
+        .containsExactly("2", "3");
+    assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}.outE(){types: [LightR, NoEdge], as: e}.inV(){as: b} RETURN b.k AS b"))
+        .containsExactly("2");
+    assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}.outE(){types: [LightP, NoEdge], as: e}.inV(){as: b} RETURN b.k AS b"))
+        .containsExactly("2");
+    // as the root, alone and next to a type whose edges keep a record: K is 1 -> 3
+    assertThat(rows("MATCH {types: [LightR, LightS], as: e} RETURN e.@in.k AS k")).containsExactly("2", "3");
+    assertThat(rows("MATCH {types: [LightR, K], as: e} RETURN e.@in.k AS k")).containsExactly("2", "3");
+    assertThat(rows("MATCH {types: [K, LightS, LightR], as: e, where: (@in.k = 3)} RETURN e.@in.k AS k")).containsExactly("3", "3");
+    assertThat(rows("MATCH {types: [LightR, LightS], as: e}.inV(){as: b} RETURN b.k AS b")).containsExactly("2", "3");
+  }
+
+  @Test
   void anOptionalAndARecursiveTargetAreRestricted() {
     assertThat(rows("MATCH {type: P, as: a, where: (k = 1)}.out('K'){types: [Many, Q], as: b, optional: true} RETURN a.k AS a, b.k AS b"))
         .containsExactly("1,null");

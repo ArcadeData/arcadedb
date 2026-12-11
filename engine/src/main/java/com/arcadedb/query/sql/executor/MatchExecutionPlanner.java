@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -63,6 +64,7 @@ import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.Unwind;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -651,9 +653,18 @@ public class MatchExecutionPlanner {
     // Sort the possible root vertices in order of estimated size, since we want to start with a small vertex set.
     final List<Pair<Long, String>> rootWeights = new ArrayList<>();
     // AN UNKNOWN ESTIMATE IS AN INDEXED FUNCTION: A BETTER ENTRY POINT THAN A SCAN OF A LARGE TYPE, BUT NOT BETTER THAN A RID OR A
-    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908)
+    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908). THE UNKNOWN ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES
+    // IS THE OPPOSITE: ITS FETCH WALKS THE EDGE LISTS OF EVERY VERTEX, SO IT RANKS LAST (ISSUE #14904)
     for (final Map.Entry<String, Long> root : estimatedRootEntries.entrySet()) {
-      rootWeights.add(new Pair<>(root.getValue() < 0 ? threshold : root.getValue(), root.getKey()));
+      final long estimate = root.getValue();
+      final String typeName = aliasTypes.get(root.getKey());
+      // A types: LIST WITH SUCH A TYPE IS FETCHED THE SAME WAY WHEN IT IS THE ROOT (ISSUE #14949)
+      final String[] typeList = typeName == null ? aliasTypeLists.get(root.getKey()) : null;
+      final long weight = estimate >= 0 ?
+          estimate :
+          (typeName != null && EdgeType.holdsLightweightEdges(schema.getType(typeName)))
+              || (typeList != null && holdsLightweightEdges(typeList, schema)) ? Long.MAX_VALUE : threshold;
+      rootWeights.add(new Pair<>(weight, root.getKey()));
     }
     rootWeights.sort(Comparator.comparing(Pair::getFirst));
     preferRootsWalkingFromStoringSides(rootWeights, pattern, schema);
@@ -1456,6 +1467,8 @@ public class MatchExecutionPlanner {
     else {
       final BucketList vertexBuckets = new BucketList();
       final String[] typeList = aliasTypeLists.get(alias);
+      if (typeList != null && holdsLightweightEdges(typeList, context.getDatabase().getSchema()))
+        return createLightEdgeListRootPlan(alias, typeList, filter, context);
       if (typeList != null) {
         // THE BUCKETS OF THE LISTED TYPES AND OF THEIR SUB TYPES, EACH ONCE: A TYPE UNDER TWO LISTED TYPES IS NOT SCANNED TWICE (ISSUE
         // #14949). ponytail: a bucket scan, the where: uses no index of the listed types; a union of one indexed fetch per type if it matters
@@ -1478,6 +1491,80 @@ public class MatchExecutionPlanner {
       }
       fromItem.setBucketList(vertexBuckets);
     }
+    return createRootFetch(alias, fromItem, filter, typeName, bucketName, rid, context);
+  }
+
+  /** Whether a bucket scan of the listed types can miss edges: one of them holds edges that keep no record (issue #14904). */
+  private static boolean holdsLightweightEdges(final String[] typeList, final Schema schema) {
+    for (final String listedType : typeList)
+      if (EdgeType.holdsLightweightEdges(schema.getType(listedType)))
+        return true;
+    return false;
+  }
+
+  /**
+   * The root fetch of a {@code types:} list with a type that holds light edges, which no bucket has (issue #14904): each such type
+   * is fetched as its {@code type:} is, records and light edges together, and the other listed types from their buckets. Every
+   * edge comes out once: a fetch by type leaves out what an earlier one answered, and the bucket scan the buckets the fetches
+   * by type have read.
+   */
+  private InternalExecutionPlan createLightEdgeListRootPlan(final String alias, final String[] typeList, final WhereClause filter,
+      final CommandContext context) {
+    final Schema schema = context.getDatabase().getSchema();
+    final List<InternalExecutionPlan> fetches = new ArrayList<>(typeList.length);
+    final List<String> fetchedByType = new ArrayList<>(typeList.length);
+    final Set<String> scannedBuckets = new LinkedHashSet<>();
+    final Set<String> bucketsFetchedByType = new HashSet<>();
+    for (final String listedType : typeList) {
+      final DocumentType type = schema.getType(listedType);
+      if (!EdgeType.holdsLightweightEdges(type)) {
+        for (final var bucket : type.getBuckets(true))
+          scannedBuckets.add(bucket.getName());
+        continue;
+      }
+      final List<BooleanExpression> conjuncts = new ArrayList<>(fetchedByType.size() + 1);
+      if (filter != null && filter.getBaseExpression() != null)
+        conjuncts.add(filter.getBaseExpression());
+      for (final String earlier : fetchedByType) {
+        final NotBlock notEarlier = new NotBlock();
+        notEarlier.setSub(instanceOf(earlier));
+        notEarlier.setNegate(true);
+        conjuncts.add(notEarlier);
+      }
+      final FromItem fromItem = new FromItem();
+      fromItem.setIdentifier(new Identifier(listedType));
+      fetches.add(createRootFetch(alias, fromItem, conjunctionOf(conjuncts), null, null, null, context));
+      fetchedByType.add(listedType);
+      for (final var bucket : type.getBuckets(true))
+        bucketsFetchedByType.add(bucket.getName());
+    }
+    scannedBuckets.removeAll(bucketsFetchedByType);
+    if (!scannedBuckets.isEmpty()) {
+      final BucketList buckets = new BucketList();
+      for (final String bucket : scannedBuckets)
+        buckets.buckets.add(new Identifier(bucket));
+      final FromItem fromItem = new FromItem();
+      fromItem.setBucketList(buckets);
+      fetches.add(createRootFetch(alias, fromItem, filter, null, null, null, context));
+    }
+    final SelectExecutionPlan union = new SelectExecutionPlan(context, 0);
+    union.chain(new ParallelExecStep(fetches, context));
+    return union;
+  }
+
+  /** {@code @this INSTANCEOF type}. */
+  private static InstanceofCondition instanceOf(final String type) {
+    final RecordAttribute self = new RecordAttribute();
+    self.setName(Property.THIS_PROPERTY);
+    final InstanceofCondition condition = new InstanceofCondition();
+    condition.left = new Expression(self, null);
+    condition.right = new Identifier(type);
+    return condition;
+  }
+
+  /** The fetch of {@link #createRootPlan} from {@code fromItem}, with the {@code where:} and the checks the fetch does not make. */
+  private InternalExecutionPlan createRootFetch(final String alias, final FromItem fromItem, final WhereClause filter,
+      final String typeName, final String bucketName, final Rid rid, final CommandContext context) {
     final FromClause from = new FromClause();
     from.setItem(fromItem);
 
@@ -1674,14 +1761,8 @@ public class MatchExecutionPlanner {
 
     node.items.remove(item);
     final OrBlock anyType = new OrBlock();
-    for (final String type : types) {
-      final RecordAttribute self = new RecordAttribute();
-      self.setName(Property.THIS_PROPERTY);
-      final InstanceofCondition condition = new InstanceofCondition();
-      condition.left = new Expression(self, null);
-      condition.right = new Identifier(type);
-      anyType.getSubBlocks().add(condition);
-    }
+    for (final String type : types)
+      anyType.getSubBlocks().add(instanceOf(type));
     final AndBlock where = new AndBlock();
     final WhereClause written = node.getFilter();
     if (written != null && written.getBaseExpression() != null)
@@ -1886,25 +1967,38 @@ public class MatchExecutionPlanner {
         // A NODE WITH A types: LIST AND NOTHING ELSE IS FETCHED FROM THE BUCKETS OF THE LISTED TYPES (ISSUE #14949)
         final String[] typeList = aliasTypeLists.get(alias);
         if (typeList != null) {
+          // AS FOR A type: (ISSUE #14904): A LISTED TYPE THAT HOLDS LIGHT EDGES HAS NO RECORD COUNT TO TRUST, AND A 0 ON AN EDGE TYPE
+          // IS NOT AN EMPTY TYPE. UNKNOWN, SO THE ALIAS NEITHER EMPTIES THE MATCH NOR IS PREFETCHED
           long count = 0;
-          for (final String listedType : typeList)
+          boolean edges = false;
+          for (final String listedType : typeList) {
+            edges |= schema.getType(listedType).getType() == Edge.RECORD_TYPE;
             count += context.getDatabase().countType(listedType, true);
-          result.put(alias, count);
+          }
+          result.put(alias,
+              holdsLightweightEdges(typeList, schema) || (count == 0L && edges) ? WhereClause.UNKNOWN_ESTIMATE : count);
         }
         continue;
       }
 
       if (typeName != null) {
         final DocumentType oClass = schema.getType(typeName);
-        final long upperBound;
+        long upperBound;
         final WhereClause filter = aliasFilters.get(alias);
+        // A LIGHT EDGE KEEPS NO RECORD, SO NEITHER THE RECORD COUNT NOR A where: ESTIMATE SEES IT: THEIR 0 IS NOT AN EMPTY TYPE,
+        // AND AN ESTIMATE OF 0 EMPTIES THE WHOLE MATCH (ISSUE #14904). THE ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES IS UNKNOWN,
+        // AND SO IS A 0 ON ANY EDGE TYPE: A LIGHT EDGE CAN BE CREATED IN A TYPE NOT DECLARED LIGHTWEIGHT (AS CypherExecutionPlan
+        // .typeIsProvablyEmpty, ISSUE #9389)
+        if (EdgeType.holdsLightweightEdges(oClass))
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         // A FILTER THAT READS $matched CANNOT BE ESTIMATED BEFORE THE ALIASES IT READS ARE BOUND (ISSUE #7434), NOR ONE THAT READS
         // $depth BEFORE A TRAVERSAL GIVES IT A VALUE (ISSUE #10216)
-        if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter)) {
+        else if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter))
           upperBound = filter.estimate(oClass, threshold, context);
-        } else {
+        else
           upperBound = context.getDatabase().countType(oClass.getName(), true);
-        }
+        if (upperBound == 0L && oClass.getType() == Edge.RECORD_TYPE)
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         result.put(alias, upperBound);
       } else if (bucketName != null) {
         final Database db = context.getDatabase();
