@@ -235,6 +235,30 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   }
 
   /**
+   * BREAK leaves the innermost FOREACH or WHILE: one that is in none (at the top of the script, of an IF or of a COMMIT RETRY ... ELSE
+   * block outside any loop) is the script's mistake (issue #14409). Every statement that holds a body of statements is walked here.
+   */
+  private static void refuseBreakOutsideALoop(final List<Statement> statements, final boolean inLoop) {
+    if (statements == null)
+      return;
+
+    for (final Statement statement : statements) {
+      if (statement instanceof BreakStatement) {
+        if (!inLoop)
+          throw new CommandSQLParsingException("Found BREAK statement outside of a FOREACH or WHILE loop");
+      } else if (statement instanceof IfStatement ifStatement) {
+        refuseBreakOutsideALoop(ifStatement.statements, inLoop);
+        refuseBreakOutsideALoop(ifStatement.elseStatements, inLoop);
+      } else if (statement instanceof ForEachBlock forEach)
+        refuseBreakOutsideALoop(forEach.statements, true);
+      else if (statement instanceof WhileBlock whileBlock)
+        refuseBreakOutsideALoop(whileBlock.statements, true);
+      else if (statement instanceof CommitStatement commit)
+        refuseBreakOutsideALoop(commit.getElseStatements(), inLoop);
+    }
+  }
+
+  /**
    * Plans the statements of a closed {@code BEGIN ...} block one after the other and answers the empty list the next block collects
    * into. Issue #8633: the block is planned, so it must not be planned again by the next one.
    */
@@ -251,6 +275,8 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
    *               script and is not an answer to the caller
    */
   private ResultSet executeInternal(final List<Statement> statements, final CommandContext scriptContext, final int rowCap) {
+    refuseBreakOutsideALoop(statements, false);
+
     final ScriptExecutionPlan plan = new ScriptExecutionPlan(scriptContext);
 
     plan.setStatements(statements);
