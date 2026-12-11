@@ -198,8 +198,19 @@ final class FullTextQueryParsers {
     final StringBuilder folded = new StringBuilder(length);
     int literalFrom = 0;
     int i = 0;
+    // a parenthesis is a literal inside a character class: [(?I] is three characters, and the I is folded
+    int classDepth = 0;
+    int firstOfClass = -1;
     while (i < length) {
-      final int end = caseSensitiveSyntaxEnd(regexp, i);
+      final char current = regexp.charAt(i);
+      if (current == '[') {
+        classDepth++;
+        // a ] that comes first in a class, or first after its ^, is a literal and does not close it
+        firstOfClass = i + 1 < length && regexp.charAt(i + 1) == '^' ? i + 2 : i + 1;
+      } else if (current == ']' && classDepth > 0 && i != firstOfClass)
+        classDepth--;
+
+      final int end = current == '(' && classDepth > 0 ? i : caseSensitiveSyntaxEnd(regexp, i);
       if (end == i) {
         i++;
         continue;
@@ -350,7 +361,8 @@ final class FullTextQueryParsers {
   static final class RegexpClause extends TermPatternClause {
     private RegexpClause(final Term term) {
       super(term);
-      // refused while the query is parsed, before any index work
+      // Refused while the query is parsed, before any index work. The compiled pattern is not kept: the executor matches
+      // another one, this text with its literals folded by the analyzer of the field the clause is matched on
       compileRegexp(term.text());
     }
 

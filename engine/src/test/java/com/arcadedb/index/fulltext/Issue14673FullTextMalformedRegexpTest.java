@@ -50,13 +50,7 @@ class Issue14673FullTextMalformedRegexpTest extends TestHelper {
             .isInstanceOf(FullTextQueryParseException.class).hasMessageContaining("regular expression");
 
       // a well-formed pattern still matches
-      final IndexCursor cursor = new FullTextQueryExecutor(ftIndex).search("/alp.a/", -1);
-      int found = 0;
-      while (cursor.hasNext()) {
-        cursor.next();
-        found++;
-      }
-      assertThat(found).isEqualTo(2);
+      assertThat(count(ftIndex, "/alp.a/")).isEqualTo(2);
     });
   }
 
@@ -142,9 +136,89 @@ class Issue14673FullTextMalformedRegexpTest extends TestHelper {
         { "(?<Name>A)\\k<Name>B", "(?<Name>a)\\k<Name>b" },
         { "(?U)A(?iU-x:B)(?:C)(?=D)(?<=E)(?<!F)", "(?U)a(?iU-x:b)(?:c)(?=d)(?<=e)(?<!f)" },
         { "AB\\", "ab\\" },
-        { "", "" } };
+        { "", "" },
+        // two escaped backslashes, then a plain Q
+        { "\\\\\\\\QAB", "\\\\\\\\qab" },
+        // a parenthesis inside a character class opens nothing
+        { "[(?I]A", "[(?i]a" },
+        { "[](?I]A", "[](?i]a" },
+        { "[^](?I]A", "[^](?i]a" },
+        { "[A&&[^B]](?I)C", "[a&&[^b]](?I)c" },
+        { "[A\\]](?I)B", "[a\\]](?I)b" },
+        // a construct the pattern ends in the middle of
+        { "A\\x", "a\\x" },
+        { "A\\x{1F", "a\\x{1F" },
+        { "A\\u00", "a\\u00" },
+        { "A\\p", "a\\p" },
+        { "A\\p{L", "a\\p{L" },
+        { "A\\k<Na", "a\\k<Na" },
+        { "A\\N{", "a\\N{" },
+        { "A\\c", "a\\c" },
+        { "A\\Q", "a\\Q" },
+        { "A(?<Na", "a(?<Na" },
+        { "A(?", "a(?" },
+        { "A(?I", "a(?I" },
+        { "A[", "a[" } };
     for (final String[] regexp : cases)
       assertThat(FullTextQueryParsers.foldRegexpLiterals(regexp[0], String::toLowerCase)).as(regexp[0]).isEqualTo(regexp[1]);
+  }
+
+  /** Whatever the pattern, a query is answered or refused as a query that does not parse: the scan of the pattern raises nothing. */
+  @Test
+  void anUnfinishedConstructIsRefusedAsAnyMalformedPattern() {
+    createDocuments();
+
+    database.transaction(() -> {
+      final LSMTreeFullTextIndex ftIndex = (LSMTreeFullTextIndex) ((TypeIndex) database.getSchema()
+          .getIndexByName("Doc[text]")).getIndexesOnBuckets()[0];
+
+      for (final String pattern : new String[] { "A\\x", "A\\x{1F", "A\\u00", "A\\p", "A\\p{L", "A\\k<Na", "A\\N{", "A\\c", "A(?<Na",
+          "A(?", "A(?I", "A[", "A\\" })
+        assertThatThrownBy(() -> count(ftIndex, "/" + pattern + "/")).as(pattern).isInstanceOf(FullTextQueryParseException.class);
+
+      // well-formed, and matched with their literal text folded
+      assertThat(count(ftIndex, "/A\\Q/")).as("an open quotation").isZero();
+      assertThat(count(ftIndex, "/ALPH[(?A]/")).as("a parenthesis in a class").isEqualTo(2);
+      assertThat(count(ftIndex, "/ALPH[](?A]/")).as("a bracket first in a class").isEqualTo(2);
+      assertThat(count(ftIndex, "/(ALPHA|\\\\\\\\QX)/")).as("escaped backslashes before a Q").isEqualTo(2);
+    });
+  }
+
+  /** An unqualified clause over several fields is expanded into one clause per field, each as written. */
+  @Test
+  void aRegexpOverSeveralFieldsKeepsTheCaseOfItsSyntax() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Article");
+      database.command("sql", "CREATE PROPERTY Article.title STRING");
+      database.command("sql", "CREATE PROPERTY Article.body STRING");
+      database.command("sql", "CREATE INDEX ON Article (title, body) FULL_TEXT");
+      database.command("sql", "INSERT INTO Article SET id = 1, title = 'Alpha', body = 'beta 42'");
+      database.command("sql", "INSERT INTO Article SET id = 2, title = 'Gamma', body = 'alpha delta'");
+      database.command("sql", "INSERT INTO Article SET id = 3, title = '2024', body = '7'");
+    });
+
+    assertThat(articles("/ALP.A/")).isEqualTo(2);
+    assertThat(articles("/\\p{L}+/")).isEqualTo(2);
+    assertThat(articles("/\\D+/")).isEqualTo(2);
+    assertThat(articles("/\\d+/")).isEqualTo(2);
+    assertThat(articles("title:/\\D+/")).isEqualTo(2);
+    assertThat(articles("title:/\\d+/")).isEqualTo(1);
+    assertThat(articles("body:/ALP.A/")).isEqualTo(1);
+
+    assertThatThrownBy(() -> articles("alpha -/[a/")).satisfies(
+        thrown -> assertThat(causes(thrown)).hasAtLeastOneElementOfType(FullTextQueryParseException.class));
+  }
+
+  private int articles(final String query) {
+    int found = 0;
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Article WHERE SEARCH_FIELDS(['title', 'body'], :q) = true",
+        Map.of("q", query))) {
+      while (rs.hasNext()) {
+        rs.next();
+        found++;
+      }
+    }
+    return found;
   }
 
   private static int count(final LSMTreeFullTextIndex ftIndex, final String query) {
