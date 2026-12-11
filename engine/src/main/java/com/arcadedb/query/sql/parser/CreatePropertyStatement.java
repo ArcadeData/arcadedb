@@ -151,6 +151,11 @@ public class CreatePropertyStatement extends DDLStatement {
         // The documentation promises that the creation fails over incompatible stored data (#9112), and the planners trust
         // MANDATORY + NOTNULL to mean that an index on the property holds every record (#8943)
         ExistingRecordsCheck.requireDeclaration(db, typez, internalProp);
+
+        // Inside the compensation too: the property refuses a CUSTOM value only once it exists (one nested deeper than a schema file
+        // can hold), and a refusal after the frame's last undo would close the frame normally and publish the property without it
+        for (final Map.Entry<String, Object> entry : customValues.entrySet())
+          internalProp.setCustomValue(entry.getKey(), entry.getValue());
       } catch (final RuntimeException e) {
         // LEAVE THE SCHEMA AS IT WAS BEFORE THE STATEMENT
         try {
@@ -161,11 +166,8 @@ public class CreatePropertyStatement extends DDLStatement {
         throw e;
       }
 
-      if (!customValues.isEmpty()) {
-        for (final Map.Entry<String, Object> entry : customValues.entrySet())
-          internalProp.setCustomValue(entry.getKey(), entry.getValue());
+      if (!customValues.isEmpty())
         result.setProperty("custom", new LinkedHashMap<>(customValues));
-      }
     });
   }
 
