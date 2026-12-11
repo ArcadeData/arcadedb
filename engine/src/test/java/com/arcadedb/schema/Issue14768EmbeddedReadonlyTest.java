@@ -19,11 +19,15 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.ValidationException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -31,7 +35,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Issue #14768: READONLY was enforced on a record, never on an embedded document: {@code UPDATE P SET a.code = ...} and
  * {@code UPDATE P REMOVE a.code} changed a READONLY property of an embedded document already stored, while MAX on the same type was
- * enforced. An embedded document written as a whole new value is a new document, whose READONLY values are its first ones.
+ * enforced. The same holds for an embedded document held in a LIST or a MAP property, and for one nested in another. An embedded
+ * document written as a whole new value is a new document, whose READONLY values are its first ones.
  */
 class Issue14768EmbeddedReadonlyTest extends TestHelper {
   @BeforeEach
@@ -95,6 +100,80 @@ class Issue14768EmbeddedReadonlyTest extends TestHelper {
     final EmbeddedDocument a = (EmbeddedDocument) database.query("sql", "SELECT FROM P WHERE k = 3").next().getRecord().get().asDocument()
         .get("a");
     assertThat(((EmbeddedDocument) a.get("inner")).getString("z")).isEqualTo("z1");
+  }
+
+  @Test
+  void aReadonlyPropertyOfAStoredListElementIsRefused() {
+    database.command("sql", "CREATE PROPERTY P.l LIST OF Addr");
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P SET k = 4, l = [{\"@type\": \"Addr\", \"code\": \"l1\", \"n\": 1}]"));
+
+    assertThatThrownBy(() -> database.transaction(() -> {
+      final MutableDocument p = record(4).modify();
+      ((EmbeddedDocument) p.getList("l").getFirst()).modify().set("code", "l2");
+      p.save();
+    })).isInstanceOf(ValidationException.class).hasMessageContaining("Addr.code").hasMessageContaining("immutable");
+    assertThat(listElement().getString("code")).isEqualTo("l1");
+
+    database.transaction(() -> {
+      final MutableDocument p = record(4).modify();
+      ((EmbeddedDocument) p.getList("l").getFirst()).modify().set("n", 3);
+      p.save();
+    });
+    assertThat(listElement().getInteger("n")).isEqualTo(3);
+    assertThat(listElement().getString("code")).isEqualTo("l1");
+
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE P REMOVE l[0].code WHERE k = 4")))
+        .isInstanceOf(ValidationException.class).hasMessageContaining("Addr.code").hasMessageContaining("immutable");
+    assertThat(listElement().getString("code")).isEqualTo("l1");
+
+    database.transaction(() -> database.command("sql", "UPDATE P REMOVE l[0].n WHERE k = 4"));
+    assertThat(listElement().has("n")).isFalse();
+    assertThat(listElement().getString("code")).isEqualTo("l1");
+  }
+
+  @Test
+  void aReadonlyPropertyOfAStoredMapValueIsRefused() {
+    database.command("sql", "CREATE PROPERTY P.m MAP OF Addr");
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P SET k = 5, m = {\"x\": {\"@type\": \"Addr\", \"code\": \"m1\", \"n\": 1}}"));
+
+    assertThatThrownBy(() -> database.transaction(() -> {
+      final MutableDocument p = record(5).modify();
+      ((EmbeddedDocument) p.getMap("m").get("x")).modify().set("code", "m2");
+      p.save();
+    })).isInstanceOf(ValidationException.class).hasMessageContaining("Addr.code").hasMessageContaining("immutable");
+    assertThat(mapValue().getString("code")).isEqualTo("m1");
+
+    database.transaction(() -> {
+      final MutableDocument p = record(5).modify();
+      ((EmbeddedDocument) p.getMap("m").get("x")).modify().set("n", 3);
+      p.save();
+    });
+    assertThat(mapValue().getInteger("n")).isEqualTo(3);
+    assertThat(mapValue().getString("code")).isEqualTo("m1");
+
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE P REMOVE m['x'].code WHERE k = 5")))
+        .isInstanceOf(ValidationException.class).hasMessageContaining("Addr.code").hasMessageContaining("immutable");
+    assertThat(mapValue().getString("code")).isEqualTo("m1");
+
+    database.transaction(() -> database.command("sql", "UPDATE P REMOVE m['x'].n WHERE k = 5"));
+    assertThat(mapValue().has("n")).isFalse();
+    assertThat(mapValue().getString("code")).isEqualTo("m1");
+  }
+
+  private Document record(final int k) {
+    return database.query("sql", "SELECT FROM P WHERE k = ?", k).next().getRecord().get().asDocument();
+  }
+
+  private EmbeddedDocument listElement() {
+    final List<?> list = record(4).getList("l");
+    return (EmbeddedDocument) list.getFirst();
+  }
+
+  private EmbeddedDocument mapValue() {
+    final Map<String, Object> map = record(5).getMap("m");
+    return (EmbeddedDocument) map.get("x");
   }
 
   private EmbeddedDocument embedded() {
