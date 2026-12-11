@@ -16423,6 +16423,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private long searchCacheWantEntries(final boolean loadLocations) {
     final long range;
+    // Read on another index's search without its lock: locationsMaterialized is volatile and only ever turns from false to true
+    // once the index is published (it is cleared at load, before), so a true read never makes vectorIndex() load the locations,
+    // and a stale false only prices the index as not loaded. The range is a sizing hint, a racing insert moving it is harmless
     if (loadLocations || locationsMaterialized)
       range = Math.max(nextId.get(), vectorIndex().size());
     else if (hasAnyVectors())

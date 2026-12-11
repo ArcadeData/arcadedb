@@ -1635,6 +1635,8 @@ public enum GlobalConfiguration {
       arcadedb.vectorIndex.searchCacheSize): a type has one vector index per bucket, and past the share the plans of \
       all the indexes are scaled down together, so that every index that holds vectors keeps a cache (issues #12391 and #13260). \
       A cache is never shrunk once it is built: an index that asks later gets what the earlier ones left. \
+      The first cache of a database may take up to 8,192 entries even when the share is smaller; a later one gets a \
+      cache only when the share leaves it at least 1,024 entries. \
       Ignored when the cache size is set explicitly. Values above 90 are clamped to 90: no cache is allowed to \
       plan on the whole heap.""",
       Integer.class, 25),
