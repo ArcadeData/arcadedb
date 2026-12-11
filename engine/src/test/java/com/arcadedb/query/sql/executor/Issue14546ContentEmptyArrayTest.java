@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.SchemaException;
 
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for https://github.com/ArcadeData/arcadedb/issues/14546
@@ -39,7 +41,31 @@ class Issue14546ContentEmptyArrayTest extends TestHelper {
     database.transaction(() -> {
       database.getSchema().createDocumentType("T");
       database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("E");
     });
+  }
+
+  /**
+   * Inserting nothing must not stop telling a target that cannot take a record apart from one that can: the type is resolved
+   * when the first record is created, so an empty array has to resolve it on its own, and fail as a non-empty insert does.
+   */
+  @Test
+  void anEmptyArrayIntoAMissingTypeFailsAsANonEmptyOneDoes() {
+    assertThatThrownBy(() -> command("INSERT INTO Missing CONTENT [{\"a\": 1}]", Map.of())).isInstanceOf(SchemaException.class);
+    assertThatThrownBy(() -> command("INSERT INTO Missing CONTENT []", Map.of())).isInstanceOf(SchemaException.class);
+    assertThatThrownBy(() -> command("INSERT INTO Missing CONTENT :rows", Map.of("rows", List.of()))).isInstanceOf(
+        SchemaException.class);
+  }
+
+  @Test
+  void anEmptyArrayIntoAnEdgeTypeFailsAsANonEmptyOneDoes() {
+    assertThatThrownBy(() -> command("INSERT INTO E CONTENT [{\"a\": 1}]", Map.of())).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Cannot instantiate an edge");
+    assertThatThrownBy(() -> command("INSERT INTO E CONTENT []", Map.of())).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Cannot instantiate an edge");
+    assertThatThrownBy(() -> command("INSERT INTO E CONTENT :rows", Map.of("rows", List.of()))).isInstanceOf(
+        IllegalArgumentException.class).hasMessageContaining("Cannot instantiate an edge");
+    assertThat(count("E")).isZero();
   }
 
   @Test
