@@ -181,9 +181,10 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
         boolean match = true;
         for (int i = 0; i < parameterTypes.length; i++) {
           // A NULL FITS ONLY A REFERENCE PARAMETER: Method.invoke CANNOT UNBOX IT INTO A PRIMITIVE
-          if (params[i] == null ?
-              parameterTypes[i].isPrimitive() :
-              !isAssignable(params[i].getClass(), parameterTypes[i], integralIntoFloat)) {
+          final boolean fits = params[i] == null ?
+              !parameterTypes[i].isPrimitive() :
+              isAssignable(params[i].getClass(), parameterTypes[i], integralIntoFloat);
+          if (!fits) {
             match = false;
             break;
           }
