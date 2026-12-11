@@ -325,9 +325,13 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
           }
         } else
           throw new CommandSQLParsingException("Found COMMIT statement without a BEGIN");
-      } else if (stm instanceof RollbackStatement && nestedTxLevel > 0) {
+      } else if (stm instanceof RollbackStatement) {
         // ISSUE #12797: A ROLLBACK ends the transaction its BEGIN started as a COMMIT does, so the block is planned as it stands.
         // Left open, the count never returned to 0 and every statement from the BEGIN on was dropped without a word
+        if (nestedTxLevel == 0)
+          // ISSUE #14548: with no BEGIN it rolled back the script's own transaction, and the statements after it committed one
+          // by one. Refused, as a COMMIT without a BEGIN is
+          throw new CommandSQLParsingException("Found ROLLBACK statement without a BEGIN");
         nestedTxLevel--;
         if (nestedTxLevel == 0)
           lastRetryBlock = planBlock(plan, lastRetryBlock, scriptContext);

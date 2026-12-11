@@ -762,9 +762,10 @@ class SqlScriptControlFlowTest {
 
     // Regression: #12797
     @Test
-    void aSecondRollbackAfterTheBlockIsClosedRunsDirectly() {
-      // The second ROLLBACK is at depth 0: it is planned as a plain statement, as a ROLLBACK outside any block always was
-      lastValue("BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nROLLBACK;");
+    void aSecondRollbackAfterTheBlockIsClosedIsRefused() {
+      // The second ROLLBACK has no BEGIN left to close: it is refused, as a COMMIT there is (issue #14548)
+      assertThatThrownBy(() -> database.command("sqlscript", "BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nROLLBACK;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
       assertThat(values()).isEmpty();
     }
 
@@ -780,6 +781,56 @@ class SqlScriptControlFlowTest {
           "BEGIN; INSERT INTO T SET v = 1; ROLLBACK; BEGIN; INSERT INTO T SET v = 3; COMMIT RETRY 2;")).isTrue();
       // A write after a ROLLBACK is outside any block even when no retry block follows
       assertThat(script.handlesItsOwnFailures("BEGIN; INSERT INTO T SET v = 1; ROLLBACK; INSERT INTO T SET v = 2;")).isFalse();
+    }
+  }
+
+  /**
+   * Issue #14548: a top-level {@code ROLLBACK} with no {@code BEGIN} was planned as a plain statement, while a {@code COMMIT} there
+   * is refused. It rolled back the script's own transaction, and the statements after it committed one by one, so a statement that
+   * failed later no longer took back the ones before it. It is now refused before any statement runs.
+   */
+  @Nested
+  class RollbackWithoutBegin extends TestHelper {
+
+    @BeforeEach
+    void createSchema() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.a INTEGER (MAX 10)");
+    }
+
+    // Regression: #14548
+    @Test
+    void aRollbackWithoutBeginIsRefusedAndNothingIsStored() {
+      assertThatThrownBy(() -> database.command("sqlscript", "INSERT INTO T SET v = 1;\nROLLBACK;\nINSERT INTO T SET v = 2;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
+      assertThat(database.countType("T", false)).isZero();
+    }
+
+    // Regression: #14548
+    @Test
+    void aLeadingRollbackDoesNotBreakTheScriptAtomicity() {
+      // The statements after the ROLLBACK used to commit one by one: the failing INSERT left the one before it stored
+      assertThatThrownBy(() -> database.command("sqlscript", "ROLLBACK;\nINSERT INTO T SET v = 8;\nINSERT INTO T SET v = 9, a = 99;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
+      assertThatThrownBy(
+          () -> database.command("sqlscript", "INSERT INTO T SET v = 5;\nROLLBACK;\nINSERT INTO T SET v = 6;\nINSERT INTO T SET v = 7, a = 99;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
+      assertThat(database.countType("T", false)).isZero();
+    }
+
+    // Regression: #14548
+    @Test
+    void aCommitWithoutBeginIsStillRefused() {
+      assertThatThrownBy(() -> database.command("sqlscript", "INSERT INTO T SET v = 1;\nCOMMIT;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("COMMIT statement without a BEGIN");
+      assertThat(database.countType("T", false)).isZero();
+    }
+
+    // Regression: #14548
+    @Test
+    void beginRollbackStillWorks() {
+      database.command("sqlscript", "BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nBEGIN;\nINSERT INTO T SET v = 2;\nCOMMIT;").close();
+      assertThat(database.countType("T", false)).isEqualTo(1);
     }
   }
 }
