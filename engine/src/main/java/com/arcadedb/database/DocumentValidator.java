@@ -404,10 +404,9 @@ public class DocumentValidator {
     // text, while a scan compares the stored number, date or boolean natively, and the two disagree on ranges and order
     // (issue #10204)
     if (type == Type.STRING && constraints.checkType() && !(stored instanceof String)) {
-      final String text = String.valueOf(stored);
       final String property = Identifier.quote(p.getName());
       throwValidationException(document.getType(), p, ValidationException.Kind.TYPE, "is declared as STRING but a stored value is a " + stored.getClass()
-          .getSimpleName() + ", not a string: " + (text.length() > 100 ? text.substring(0, 100) + "..." : text)
+          .getSimpleName() + ", not a string: " + truncatedValue(stored)
           + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
           + property + " = " + property + ".asString())");
     }
@@ -427,7 +426,7 @@ public class DocumentValidator {
       if (!readable) {
         if (constraints.checkType())
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
-              "is declared as " + type + " but a stored value cannot be read as such: " + stored);
+              "is declared as " + type + " but a stored value cannot be read as such: " + truncatedValue(stored));
         return;
       }
       if (converted instanceof Number narrowed && stored instanceof Number original && isIntegralType(type)
@@ -444,8 +443,9 @@ public class DocumentValidator {
         // the STRING refusal above (issues #10204, #14795)
         final String property = Identifier.quote(p.getName());
         throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
-            "is declared as " + type + " but a stored value is a " + stored.getClass().getSimpleName() + ", which an index on it would "
-                + "not compare as a scan does: " + stored + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
+            "is declared as " + type + " but a stored value is a " + stored.getClass().getSimpleName()
+                + ", which an index on it would not compare as a scan does: " + truncatedValue(stored)
+                + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
                 + property + " = " + property + ".convert('" + type + "'))");
       }
       value = converted;
@@ -477,6 +477,15 @@ public class DocumentValidator {
 
     if (constraints.max() != null)
       validateMaxValue(document, p, value, constraints.max());
+  }
+
+  /**
+   * The text form of a stored value for a refusal message, capped at 100 characters: the value can be a multi-MB text, which would
+   * otherwise be copied whole into the exception and the log
+   */
+  private static String truncatedValue(final Object stored) {
+    final String text = String.valueOf(stored);
+    return text.length() > 100 ? text.substring(0, 100) + "..." : text;
   }
 
   /** NaN and the infinities have no integral value at all, so they never survive a narrowing */

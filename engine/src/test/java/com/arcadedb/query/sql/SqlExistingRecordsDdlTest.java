@@ -23,6 +23,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
@@ -477,6 +478,59 @@ class SqlExistingRecordsDdlTest {
       assertThatThrownBy(() -> database.command("sql", "ALTER TYPE T SUPERTYPE +S")).isInstanceOf(ValidationException.class)
           .hasMessageContaining("INTEGER");
       assertThat(database.getSchema().getType("T").getSuperTypes()).isEmpty();
+    }
+
+    /** A rename moves the declaration onto the values stored under the new name: texts there are refused the same way. */
+    @Test
+    void renamingOntoStoredTextsIsRefused() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.a INTEGER");
+      insert("T", "a = 1, b = '5'");
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY T.a NAME b")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot rename property 'T.a' to 'b'").hasMessageContaining("String")
+          .hasMessageContaining("convert('INTEGER')");
+      assertThat(hasProperty("T", "a")).isTrue();
+      assertThat(hasProperty("T", "b")).isFalse();
+
+      database.transaction(() -> database.command("sql", "UPDATE T SET b = b.convert('INTEGER')").close());
+      database.command("sql", "ALTER PROPERTY T.a NAME b");
+      assertThat(hasProperty("T", "b")).isTrue();
+    }
+
+    /** The stored value is capped in the message, as the STRING refusal does: a multi-MB text is not copied into the exception. */
+    @Test
+    void theRefusalCapsALongStoredText() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      final String digits = "1".repeat(50) + "." + "0".repeat(10_000);
+      database.transaction(() -> database.command("sql", "INSERT INTO T SET n = ?", digits).close());
+      assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY T.n DOUBLE")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("String").hasMessageContaining("...").hasMessageNotContaining("0".repeat(200));
+      assertThat(hasProperty("T", "n")).isFalse();
+    }
+
+    /**
+     * ALTER PROPERTY ... MIN / MAX / REGEXP does not re-check the declared type, so texts a property kept from before its
+     * declaration are not refused for their class there: they are held to the bound by the value they read as, as before #14795.
+     */
+    @Test
+    void alterPropertyBoundsOverStoredTextsAreUnchanged() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      insert("T", "n = '5'");
+      insert("T", "n = '50'");
+      // declared through the API, which does not scan the stored records: the shape a database written before #14795 can hold
+      database.getSchema().getType("T").createProperty("n", Type.INTEGER);
+
+      database.command("sql", "ALTER PROPERTY T.n MAX 60");
+      assertThat(database.getSchema().getType("T").getProperty("n").getMax()).isEqualTo("60");
+      database.command("sql", "ALTER PROPERTY T.n MIN 1");
+      assertThat(database.getSchema().getType("T").getProperty("n").getMin()).isEqualTo("1");
+      database.command("sql", "ALTER PROPERTY T.n REGEXP '[0-9]+'");
+      assertThat(database.getSchema().getType("T").getProperty("n").getRegexp()).isEqualTo("[0-9]+");
+
+      // a bound the value it reads as violates is still refused, naming the bound and not the class of the value
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY T.n MAX 10")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("MAX 10").hasMessageNotContaining("convert(");
+      assertThat(database.getSchema().getType("T").getProperty("n").getMax()).isEqualTo("60");
     }
 
     private List<Integer> ids(final String sql) {
