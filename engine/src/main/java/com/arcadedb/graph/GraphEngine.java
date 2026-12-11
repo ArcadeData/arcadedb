@@ -3343,7 +3343,11 @@ public class GraphEngine {
     return false;
   }
 
-  /** The edge of the entry a {@link #probedEntriesOf} iterator returned last, decoded from the segment, no record read. */
+  /**
+   * The edge of the entry a {@link #probedEntriesOf} iterator returned last, decoded from the segment, no record read. The cast
+   * holds because every source {@link #probedEntriesOf} adds is an {@link EdgeLinkedList#entryRidIterator}, whose type is
+   * {@link EdgeEntryRIDIterator}: a new kind of source added there has to keep that type.
+   */
   private static RID edgeOfLastEntry(final MultiIterator<RID> entries) {
     return ((EdgeEntryRIDIterator) entries.getLastReturnedSource()).getEdgeRID();
   }
