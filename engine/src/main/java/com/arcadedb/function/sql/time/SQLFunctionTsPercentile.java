@@ -65,7 +65,8 @@ public class SQLFunctionTsPercentile extends SQLAggregatedFunction {
 
     if (!percentileSet && params.length > 1 && params[1] != null) {
       percentile = requireNumeric(params[1], "percentile").doubleValue();
-      if (percentile < 0.0 || percentile > 1.0)
+      // NEGATED SO NaN IS REFUSED TOO: IT USED TO PASS AND ANSWER THE SMALLEST VALUE (ISSUE #14256)
+      if (!(percentile >= 0.0 && percentile <= 1.0))
         throw new IllegalArgumentException("Percentile must be between 0.0 and 1.0, got: " + percentile);
       percentileSet = true;
     }

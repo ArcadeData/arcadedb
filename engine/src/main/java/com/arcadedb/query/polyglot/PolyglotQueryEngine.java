@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandScriptException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.function.polyglot.JavascriptFunctionDefinition;
@@ -35,6 +36,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
+import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 
 import java.time.Duration;
@@ -211,10 +213,48 @@ public class PolyglotQueryEngine implements QueryEngine {
       if (e.getCause() instanceof QueryTerminatedException terminated)
         throw terminated;
       // USE THE UNDERLYING CAUSE BYPASSING THE NOT RELEVANT EXECUTION EXCEPTION
-      throw new CommandExecutionException("Error on executing user code", e.getCause());
+      throw userCodeFailure("Error on executing user code", e.getCause());
     } catch (final Exception e) {
-      throw new CommandExecutionException("Error on executing user code", e);
+      throw userCodeFailure("Error on executing user code", e);
     }
+  }
+
+  /**
+   * The exception that reports a failure of the caller's own script.
+   * <p>
+   * A script that does not compile, and a script that fails while it runs, are the caller's mistake: the same mistake in a
+   * SQL or an openCypher statement is answered 400 by every protocol. The polyglot engine wrapped them in a generic
+   * {@link CommandExecutionException} instead, and every protocol answered a server fault for what the caller wrote
+   * (issue #14073). The {@code /query} route, which has no read-only mode for a script, was already fixed for the same
+   * class of mistake (issue #12904), and the message it answers points the caller at this route.
+   * <p>
+   * Only a failure the <b>guest</b> raised is the script's own: a syntax error, a {@code throw}, a name it does not define.
+   * Everything else keeps the answer it had:
+   * <ul>
+   * <li>a <b>host</b> exception is a Java one, thrown by what the script called - the database API bound to it above all.
+   * A duplicated key, a conflict to retry, a refusal of the security, a page that cannot be read are what they are whoever
+   * issued the statement, and none of them is a mistake in the script. GraalVM does not chain the host exception as the
+   * cause of the polyglot one, so the wrapper carries it as its cause here, where every protocol's classification finds it
+   * (the polyglot exception, which holds the guest stack, rides along as suppressed);</li>
+   * <li>an <b>internal</b> error of the engine, a script that was cancelled or interrupted, and one that exhausted a
+   * resource stay a server fault: nothing the caller wrote is established as wrong, and a retry may well succeed.</li>
+   * </ul>
+   */
+  private static RuntimeException userCodeFailure(final String message, final Throwable cause) {
+    if (!(cause instanceof PolyglotException polyglot))
+      return new CommandExecutionException(message, cause);
+
+    if (polyglot.isHostException()) {
+      final CommandExecutionException failure = new CommandExecutionException(message, polyglot.asHostException());
+      failure.addSuppressed(polyglot);
+      return failure;
+    }
+
+    if (polyglot.isInternalError() || polyglot.isCancelled() || polyglot.isInterrupted() || polyglot.isResourceExhausted()
+        || polyglot.isExit())
+      return new CommandExecutionException(message, cause);
+
+    return new CommandScriptException(message, cause);
   }
 
   @Override
@@ -226,7 +266,7 @@ public class PolyglotQueryEngine implements QueryEngine {
       } catch (final CommandExecutionException e) {
         throw e;
       } catch (final Exception e) {
-        throw new CommandExecutionException("Error on executing user code", e);
+        throw userCodeFailure("Error on executing user code", e);
       }
     }
     return this;
@@ -270,9 +310,9 @@ public class PolyglotQueryEngine implements QueryEngine {
       if (e.getCause() instanceof QueryTerminatedException terminated)
         throw terminated;
       // USE THE UNDERLYING CAUSE BYPASSING THE NOT RELEVANT EXECUTION EXCEPTION
-      throw new CommandExecutionException("Error on executing user code", e.getCause());
+      throw userCodeFailure("Error on executing user code", e.getCause());
     } catch (final Exception e) {
-      throw new CommandExecutionException("Error on analyzing user code", e);
+      throw userCodeFailure("Error on analyzing user code", e);
     }
 
     return ANALYZED_QUERY;
