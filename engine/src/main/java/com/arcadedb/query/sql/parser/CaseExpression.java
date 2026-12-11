@@ -94,7 +94,7 @@ public class CaseExpression extends MathExpression {
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(caseValue, whenValue))
+        if (valuesEqual(context, caseValue, whenValue))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -128,7 +128,7 @@ public class CaseExpression extends MathExpression {
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(caseValue, whenValue))
+        if (valuesEqual(context, caseValue, whenValue))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -286,10 +286,11 @@ public class CaseExpression extends MathExpression {
    * Whether the operand of {@code CASE <expression>} equals the value of a WHEN: the SQL {@code =}, as
    * {@code CASE WHEN <expression> = <value>} reads it. So a {@code count(*)} (a long) matches {@code WHEN 2} (an integer)
    * (issue #14846), and a NULL on either side matches nothing, not even {@code WHEN null}, because {@code = null} is never
-   * true (issue #14588). {@link QueryOperatorEquals#equals(Object, Object)} already answers false for a null operand.
+   * true (issue #14588). {@link QueryOperatorEquals#equals(Object, Object)} already answers false for a null operand. A string
+   * against a DATE or a DATETIME is read in the database's format, as {@code =} reads it (issue #14885).
    */
-  private boolean valuesEqual(final Object a, final Object b) {
-    return QueryOperatorEquals.equals(a, b);
+  private static boolean valuesEqual(final CommandContext context, final Object a, final Object b) {
+    return QueryOperatorEquals.equals(context != null ? context.getDatabase() : null, a, b, null);
   }
 
   /**
