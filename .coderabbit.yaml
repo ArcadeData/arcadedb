@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit does not review the pull requests of these accounts: they open many small pull requests that are not
+# merged (their issues are fixed in groups), so a review of each one is wasted. The same accounts are skipped by every
+# workflow that runs on a pull request (the condition in .github/workflows, pinned by
+# .github/scripts/tests/test-pr-workflow-scripts.js).
+#
+# Entries are the exact GitHub logins: case-sensitive, no wildcards, and the skip is silent. This repository ran on
+# CodeRabbit's defaults before this file (`@coderabbitai configuration` on a PR shows "Layers: defaults"); a repository file
+# replaces the web settings as a whole unless `inheritance` is on, so it stays on to keep any web setting added later.
+# Keep this file to the keys it needs.
+inheritance: true
+reviews:
+  auto_review:
+    ignore_usernames:
+      - shaunpatterson
+      - iklas-titan
+      - ruispereira

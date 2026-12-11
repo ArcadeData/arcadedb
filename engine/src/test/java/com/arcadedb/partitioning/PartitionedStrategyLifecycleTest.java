@@ -19,24 +19,30 @@
 package com.arcadedb.partitioning;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
+import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
-
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.util.Date;
 import java.util.List;
 
 import static com.arcadedb.log.WarningCapture.captureSevere;
 import static com.arcadedb.log.WarningCapture.captureWarnings;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #5637, the two loose ends of the partitioned-strategy series (#5589, #5595, #5603).
@@ -504,4 +510,274 @@ class PartitionedStrategyLifecycleTest extends TestHelper {
     return "target/databases/PartitionedStrategyLifecycleTest";
   }
 
+  /*
+   * Issue #12961: on a type with partitioned bucket selection every update that changed ANY indexed property was refused
+   * ("Cannot modify primary key"). Only a change of the partition key itself must be refused, and as a caller error.
+   */
+  private void createPartitionedAccounts() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE Account BUCKETS 4");
+      database.command("sql", "CREATE PROPERTY Account.id INTEGER");
+      database.command("sql", "CREATE PROPERTY Account.email STRING");
+      database.command("sql", "CREATE PROPERTY Account.region STRING");
+      database.command("sql", "CREATE INDEX ON Account (id) UNIQUE");
+      database.command("sql", "CREATE INDEX ON Account (email) NOTUNIQUE");
+      database.command("sql", "CREATE INDEX ON Account (region, id) NOTUNIQUE");
+      database.command("sql", "ALTER TYPE Account BUCKETSELECTIONSTRATEGY `partitioned('id')`");
+      database.command("sql", "INSERT INTO Account SET id = 1, email = 'a@x', region = 'eu'");
+    });
+  }
+
+  // Regression: #12961
+  @Test
+  void secondaryIndexedPropertiesCanBeUpdated() {
+    createPartitionedAccounts();
+    database.transaction(() -> database.command("sql", "UPDATE Account SET email = 'b@x', region = 'us' WHERE id = 1"));
+    assertEmail("b@x");
+    assertThat(count("SELECT FROM Account WHERE region = 'us' AND id = 1")).isEqualTo(1);
+
+    database.transaction(() -> database.command("sql", "UPDATE Account CONTENT {\"id\": 1, \"email\": \"c@x\"} WHERE id = 1"));
+    assertEmail("c@x");
+
+    database.transaction(() -> database.command("sql", "UPDATE Account MERGE {\"email\": \"d@x\"} WHERE id = 1"));
+    assertEmail("d@x");
+
+    database.transaction(() -> database.command("sql", "UPDATE Account REMOVE email WHERE id = 1"));
+    assertThat(count("SELECT FROM Account WHERE email = 'd@x'")).isZero();
+
+    database.transaction(() -> database.command("opencypher", "MATCH (a:Account {id: 1}) SET a.email = 'e@x'"));
+    assertEmail("e@x");
+
+    database.transaction(() -> database.command("opencypher", "MATCH (a:Account {id: 1}) SET a += {email: 'f@x', id: 1}"));
+    assertEmail("f@x");
+  }
+
+  // Regression: #12961
+  @Test
+  void sameValueWriteOfThePartitionKeyIsAccepted() {
+    createPartitionedAccounts();
+    database.transaction(() -> database.command("sql", "UPDATE Account SET id = 1, email = 'z@x' WHERE id = 1"));
+    assertEmail("z@x");
+  }
+
+  // Regression: #12961
+  @Test
+  void partitionKeyChangeIsRefused() {
+    createPartitionedAccounts();
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE Account SET id = 2 WHERE id = 1")))
+        .isInstanceOf(ValidationException.class).hasMessageContaining("partition key [id]");
+    // openCypher wraps the refusal in a CommandExecutionException; the server classifies it along the cause chain
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("opencypher", "MATCH (a:Account {id: 1}) SET a.id = 3, a.email = 'q@x'")))
+        .hasRootCauseInstanceOf(ValidationException.class);
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE Account REMOVE id WHERE id = 1")))
+        .isInstanceOf(ValidationException.class);
+
+    assertThat(count("SELECT FROM Account WHERE id = 1 AND email = 'a@x'")).isEqualTo(1);
+    assertThat(count("SELECT FROM Account WHERE id <> 1")).isZero();
+  }
+
+  // Regression: #12961
+  /**
+   * A second update of the record in the same transaction diffs against the indexed snapshot the first one left, not against
+   * the committed buffer: the partition key must be read from a baseline that still carries it.
+   */
+  @Test
+  void aRecordUpdatedTwiceInOneTransactionIsAccepted() {
+    createPartitionedAccounts();
+    database.transaction(() -> {
+      database.command("sql", "UPDATE Account SET email = 'b@x' WHERE id = 1");
+      database.command("sql", "UPDATE Account SET email = 'c@x', region = 'us' WHERE id = 1");
+    });
+    assertEmail("c@x");
+    assertThat(count("SELECT FROM Account WHERE email = 'b@x'")).as("the intermediate value left no index entry").isZero();
+    assertThat(count("SELECT FROM Account WHERE region = 'us' AND id = 1")).isEqualTo(1);
+  }
+
+  // Regression: #12961
+  @Test
+  void aPartitionKeyChangeAfterAnIndexedUpdateOfTheSameTransactionIsRefused() {
+    createPartitionedAccounts();
+    assertThatThrownBy(() -> database.transaction(() -> {
+      database.command("sql", "UPDATE Account SET email = 'b@x' WHERE id = 1");
+      database.command("sql", "UPDATE Account SET id = 2 WHERE email = 'b@x'");
+    })).isInstanceOf(ValidationException.class).hasMessageContaining("partition key [id]");
+
+    assertThat(count("SELECT FROM Account WHERE id = 1 AND email = 'a@x'")).isEqualTo(1);
+    assertThat(count("SELECT FROM Account WHERE email = 'b@x'")).isZero();
+  }
+
+  // Regression: #12961
+  /**
+   * Creating an edge rewrites the vertex (its edge-list head), after an update of the vertex in the same transaction left a
+   * snapshot behind: neither is a change of the partition key.
+   */
+  @Test
+  void edgesCanBeCreatedOnARecordUpdatedInTheSameTransaction() {
+    createPartitionedAccounts();
+    database.transaction(() -> {
+      database.command("sql", "CREATE EDGE TYPE Knows");
+      database.command("sql", "INSERT INTO Account SET id = 2, email = 'two@x', region = 'eu'");
+    });
+    database.transaction(() -> {
+      database.command("sql", "UPDATE Account SET email = 'b@x' WHERE id = 1");
+      database.command("sql", "CREATE EDGE Knows FROM (SELECT FROM Account WHERE id = 1) TO (SELECT FROM Account WHERE id = 2)");
+      database.command("sql", "UPDATE Account SET email = 'c@x' WHERE id = 1");
+    });
+    assertEmail("c@x");
+    assertThat(count("SELECT FROM Knows")).isEqualTo(1);
+  }
+
+  // Regression: #12961
+  /**
+   * A partitioned type can outlive its partition index (nothing re-checks it after the assignment). With another index on the
+   * type the partition key is then in no snapshot an index diff builds, so a second update of the record in the transaction
+   * read it as null and refused a key that had not moved.
+   */
+  @Test
+  void aPartitionedTypeWhoseIndexWasDroppedStillAcceptsIndexedUpdates() {
+    createPartitionedAccounts();
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE Orphan BUCKETS 4");
+      database.command("sql", "CREATE PROPERTY Orphan.k INTEGER");
+      database.command("sql", "CREATE PROPERTY Orphan.email STRING");
+      database.command("sql", "CREATE INDEX ON Orphan (k) UNIQUE");
+      database.command("sql", "CREATE INDEX ON Orphan (email) NOTUNIQUE");
+      database.command("sql", "ALTER TYPE Orphan BUCKETSELECTIONSTRATEGY `partitioned('k')`");
+      database.command("sql", "DROP INDEX `Orphan[k]`");
+      database.command("sql", "INSERT INTO Orphan SET k = 7, email = 'a@x'");
+    });
+    assertThat(database.getSchema().getType("Orphan").getBucketSelectionStrategy().getName()).isEqualTo("partitioned");
+
+    database.transaction(() -> {
+      database.command("sql", "UPDATE Orphan SET email = 'b@x' WHERE k = 7");
+      database.command("sql", "UPDATE Orphan SET email = 'c@x' WHERE k = 7");
+    });
+    assertThat(count("SELECT FROM Orphan WHERE email = 'c@x' AND k = 7")).isEqualTo(1);
+    assertThat(count("SELECT FROM Orphan WHERE email = 'b@x'")).isZero();
+
+    // and the key that no index covers any more is still protected, from the committed buffer and from the snapshot
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE Orphan SET k = 8, email = 'd@x' WHERE k = 7")))
+        .isInstanceOf(ValidationException.class).hasMessageContaining("partition key [k]");
+    assertThatThrownBy(() -> database.transaction(() -> {
+      database.command("sql", "UPDATE Orphan SET email = 'e@x' WHERE k = 7");
+      database.command("sql", "UPDATE Orphan SET k = 8 WHERE k = 7");
+    })).isInstanceOf(ValidationException.class).hasMessageContaining("partition key [k]");
+    assertThat(count("SELECT FROM Orphan WHERE email = 'c@x' AND k = 7")).isEqualTo(1);
+  }
+
+  // Regression: #12961
+  /**
+   * An index created inside the transaction that had already written the record is built over its pending state, and leaves the
+   * snapshot the next update diffs against. That snapshot must carry the partition key too, which here no index covers.
+   */
+  @Test
+  void aRecordUpdatedAfterAnIndexBuildInTheSameTransactionKeepsItsPartitionKey() {
+    createPartitionedAccounts();
+    createOrphanedType("Late");
+    database.begin();
+    database.command("sql", "UPDATE Late SET note = 'n1' WHERE k = 7");
+    database.command("sql", "CREATE INDEX ON Late (email) NOTUNIQUE");
+    database.command("sql", "UPDATE Late SET email = 'b@x' WHERE k = 7");
+    database.command("sql", "UPDATE Late SET email = 'c@x' WHERE k = 7");
+    database.commit();
+    assertThat(count("SELECT FROM Late WHERE email = 'c@x' AND k = 7 AND note = 'n1'")).isEqualTo(1);
+    assertThat(count("SELECT FROM Late WHERE email = 'b@x'")).as("the intermediate value left no index entry").isZero();
+
+    createOrphanedType("Late2");
+    database.begin();
+    try {
+      database.command("sql", "UPDATE Late2 SET note = 'n1' WHERE k = 7");
+      database.command("sql", "CREATE INDEX ON Late2 (email) NOTUNIQUE");
+      assertThatThrownBy(() -> database.command("sql", "UPDATE Late2 SET k = 8 WHERE k = 7")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("partition key [k]");
+    } finally {
+      database.rollback();
+    }
+    assertThat(count("SELECT FROM Late2 WHERE k = 7 AND email = 'a@x'")).isEqualTo(1);
+  }
+
+  // Regression: #12961
+  /** Each property of a composite partition key is the key: a change of one of them alone is refused, any other is not. */
+  @Test
+  void aChangeOfOneOfTheCompositePartitionKeyPropertiesIsRefused() {
+    createPartitionedAccounts();
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Shard BUCKETS 4");
+      database.command("sql", "CREATE PROPERTY Shard.tenant STRING");
+      database.command("sql", "CREATE PROPERTY Shard.id INTEGER");
+      database.command("sql", "CREATE PROPERTY Shard.email STRING");
+      database.command("sql", "CREATE INDEX ON Shard (tenant, id) UNIQUE");
+      database.command("sql", "CREATE INDEX ON Shard (email) NOTUNIQUE");
+      database.command("sql", "ALTER TYPE Shard BUCKETSELECTIONSTRATEGY `partitioned('tenant','id')`");
+      database.command("sql", "INSERT INTO Shard SET tenant = 'acme', id = 1, email = 'a@x'");
+    });
+
+    database.transaction(() -> database.command("sql", "UPDATE Shard SET email = 'b@x', tenant = 'acme', id = 1"));
+    assertThat(count("SELECT FROM Shard WHERE tenant = 'acme' AND id = 1 AND email = 'b@x'")).isEqualTo(1);
+
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE Shard SET id = 2")))
+        .isInstanceOf(ValidationException.class).hasMessageContaining("partition key [tenant, id]");
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE Shard SET tenant = 'globex'")))
+        .isInstanceOf(ValidationException.class).hasMessageContaining("partition key [tenant, id]");
+    assertThat(count("SELECT FROM Shard WHERE tenant = 'acme' AND id = 1")).isEqualTo(1);
+  }
+
+  // Regression: #12961
+  /**
+   * A DATETIME read back as a {@link Date} (the opt-in {@code arcadedb.dateTimeImplementation}) is mutable: one mutated in place
+   * after a save must not move the baseline of the next update of the record with it, or the partition key would move unseen.
+   */
+  @Test
+  void aDatePartitionKeyMutatedInPlaceIsRefused() {
+    createPartitionedAccounts();
+    // per database, so nothing leaks to another test: the serializer is the one this database reads and writes with
+    ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(Date.class);
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Tick BUCKETS 4");
+      database.command("sql", "CREATE PROPERTY Tick.ts DATETIME");
+      database.command("sql", "CREATE PROPERTY Tick.email STRING");
+      database.command("sql", "CREATE INDEX ON Tick (ts) UNIQUE");
+      database.command("sql", "CREATE INDEX ON Tick (email) NOTUNIQUE");
+      database.command("sql", "ALTER TYPE Tick BUCKETSELECTIONSTRATEGY `partitioned('ts')`");
+      database.newDocument("Tick").set("ts", new Date(1_000_000L)).set("email", "a@x").save();
+    });
+
+    assertThatThrownBy(() -> database.transaction(() -> {
+      final MutableDocument tick = database.iterateType("Tick", true).next().asDocument().modify();
+      tick.set("email", "b@x").save();
+      ((Date) tick.get("ts")).setTime(2_000_000L);
+      tick.save();
+    })).isInstanceOf(ValidationException.class).hasMessageContaining("partition key [ts]");
+
+    assertThat(count("SELECT FROM Tick WHERE email = 'a@x'")).isEqualTo(1);
+  }
+
+  /** A partitioned type whose partition index was dropped and that has no other index: one record, k = 7. */
+  private void createOrphanedType(final String name) {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE " + name + " BUCKETS 4");
+      database.command("sql", "CREATE PROPERTY " + name + ".k INTEGER");
+      database.command("sql", "CREATE PROPERTY " + name + ".email STRING");
+      database.command("sql", "CREATE PROPERTY " + name + ".note STRING");
+      database.command("sql", "CREATE INDEX ON " + name + " (k) UNIQUE");
+      database.command("sql", "ALTER TYPE " + name + " BUCKETSELECTIONSTRATEGY `partitioned('k')`");
+      database.command("sql", "DROP INDEX `" + name + "[k]`");
+      database.command("sql", "INSERT INTO " + name + " SET k = 7, email = 'a@x'");
+    });
+  }
+
+  private void assertEmail(final String email) {
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Account WHERE email = ?", email)) {
+      assertThat(rs.hasNext()).isTrue();
+      final Result r = rs.next();
+      assertThat((Integer) r.getProperty("id")).isEqualTo(1);
+    }
+  }
+
+  private long count(final String sql) {
+    try (final ResultSet rs = database.query("sql", sql)) {
+      return rs.stream().count();
+    }
+  }
 }
