@@ -773,4 +773,47 @@ class GrpcErrorMapperTest {
     final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(new IllegalStateException("boom"), "op");
     assertThat(sre.getStatus().getDescription()).isEqualTo("op: boom");
   }
+
+  /**
+   * A failure no rule classifies has the same wrapper at its head, so its causes are written after it, as the HTTP 'detail' and a
+   * Bolt FAILURE write them: the head alone only repeated the statement (#14528).
+   */
+  @Test
+  void anUnclassifiedWrapperIsFollowedByItsCauses() {
+    final CommandExecutionException wrapped = new CommandExecutionException("Error executing Cypher command: RETURN 1",
+        new IllegalStateException("boom", new RuntimeException("the reason")));
+
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(wrapped, "ExecuteCommand");
+    assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(sre.getStatus().getDescription()).isEqualTo(
+        "ExecuteCommand: Error executing Cypher command: RETURN 1 -> boom -> the reason");
+
+    final StatusRuntimeException concealed = GrpcErrorMapper.toStatusRuntimeException(wrapped, "ExecuteCommand", null, true);
+    assertThat(concealed.getStatus().getDescription()).isEqualTo("ExecuteCommand: " + GrpcErrorMapper.CONCEALED_DESCRIPTION);
+  }
+
+  /**
+   * A parse failure under an engine's own parsing wrapper is described by the innermost one, as Bolt describes it: the outermost
+   * one, which the status is classified from, only repeats the statement (#14528).
+   */
+  @Test
+  void aParsingFailureIsDescribedByTheInnermostOne() {
+    final CommandParsingException wrapped = new CommandParsingException("Error on parsing script: RETURN x",
+        new CommandExecutionException("statement 1", new CommandSemanticException("Variable `x` not defined")));
+
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(wrapped, "ExecuteCommand");
+    assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(sre.getStatus().getDescription()).isEqualTo("ExecuteCommand: Variable `x` not defined");
+  }
+
+  /** A follower's refusal outranks the category, and keeps its own sentence under a wrapper as well. */
+  @Test
+  void aWrappedRefusalKeepsItsOwnSentence() {
+    final ServerIsNotTheLeaderException refusal = new ServerIsNotTheLeaderException("Server is not the cluster leader", null);
+    final CommandParsingException wrapped = new CommandParsingException("Error on parsing: CREATE VERTEX TYPE V", refusal);
+
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(wrapped, "ExecuteCommand");
+    assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(sre.getStatus().getDescription()).startsWith("ExecuteCommand: Server is not the cluster leader");
+  }
 }
