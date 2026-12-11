@@ -92,11 +92,16 @@ class Issue14729InSubqueryMapRowTest extends TestHelper {
   void binaryRowIsOneValue() {
     database.command("sql", "CREATE DOCUMENT TYPE B");
     database.command("sql", "CREATE PROPERTY B.b BINARY");
-    database.transaction(() -> database.newDocument("B").set("b", new byte[] { 5, 1 }).save());
+    database.transaction(() -> {
+      database.newDocument("B").set("b", new byte[] { 5, 1 }).save();
+      // distinct arrays: an equal content matches, a different content does not
+      database.newDocument("P").set("k", 6).set("x", new byte[] { 5, 1 }).save();
+      database.newDocument("P").set("k", 7).set("x", new byte[] { 5, 2 }).save();
+    });
 
-    assertThat(keys("SELECT k FROM P WHERE x IN (SELECT b FROM B) ORDER BY k")).doesNotContain(1, 2);
-    assertThat(keys("SELECT k FROM P WHERE x = (SELECT b FROM B)[0] ORDER BY k")).doesNotContain(1, 2);
-    assertThat(keys("SELECT k FROM P WHERE x NOT IN (SELECT b FROM B) ORDER BY k")).contains(1, 2);
+    assertThat(keys("SELECT k FROM P WHERE x IN (SELECT b FROM B) ORDER BY k")).contains(6).doesNotContain(1, 2, 7);
+    assertThat(keys("SELECT k FROM P WHERE x = (SELECT b FROM B)[0] ORDER BY k")).contains(6).doesNotContain(1, 2, 7);
+    assertThat(keys("SELECT k FROM P WHERE x NOT IN (SELECT b FROM B) ORDER BY k")).contains(1, 2, 7).doesNotContain(6);
     assertThat(keys("SELECT k FROM I WHERE x IN (SELECT b FROM B) ORDER BY k")).isEmpty();
     assertThat(keys("SELECT k FROM P WHERE x IN (SELECT b FROM B) ORDER BY k")).isEqualTo(
         keys("SELECT k FROM P WHERE x IN ? ORDER BY k", List.of(new byte[] { 5, 1 })));
