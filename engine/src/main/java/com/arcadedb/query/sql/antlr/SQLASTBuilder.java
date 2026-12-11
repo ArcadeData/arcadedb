@@ -1164,12 +1164,12 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       for (int i = 1; i < ctx.matchPathItem().size(); i++) {
         final SQLParser.MatchPathItemContext itemCtx = ctx.matchPathItem(i);
 
-        // Each path item can have a filter and methods
-        if (itemCtx.matchFilter() != null) {
-          final MatchPathItem pathItem = new MatchPathItem();
-          pathItem.setFilter((MatchFilter) visit(itemCtx.matchFilter()));
-          items.add(pathItem);
-        }
+        // A node written after a dot that no method leads to ({as: a}.out('E').{as: b}) joins nothing: the item it would make has no method, and
+        // planning it failed with a NullPointerException
+        if (itemCtx.matchFilter() != null)
+          throw new CommandSQLParsingException(
+              "A MATCH path item has to be a method ('.out()', '-E->', ...) followed by a node: a node written after a dot has nothing to follow: "
+                  + itemCtx.getText());
 
         // Process methods
         if (CollectionUtils.isNotEmpty(itemCtx.matchMethod())) {
@@ -1210,6 +1210,10 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         }
       }
     }
+
+    // THE ORIGIN IS WHAT EVERY LATER STEP OF THE PLANNER STARTS FROM: A PATH THAT BEGINS WITH A METHOD OR AN ARROW ('-E->{as: a}') HAS NONE
+    if (matchExpr.getOrigin() == null)
+      throw new CommandSQLParsingException("A MATCH path has to start with a node, like {as: a}: " + ctx.getText());
 
     matchExpr.setItems(items);
     return matchExpr;
