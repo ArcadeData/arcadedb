@@ -38,9 +38,11 @@ import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.GroupBy;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.query.sql.parser.InstanceofCondition;
 import com.arcadedb.query.sql.parser.Limit;
 import com.arcadedb.query.sql.parser.MatchExpression;
 import com.arcadedb.query.sql.parser.MatchFilter;
+import com.arcadedb.query.sql.parser.MatchFilterItem;
 import com.arcadedb.query.sql.parser.MatchPathItem;
 import com.arcadedb.query.sql.parser.MatchStatement;
 import com.arcadedb.query.sql.parser.MultiMatchPathItem;
@@ -53,6 +55,7 @@ import com.arcadedb.query.sql.parser.ParenthesisBlock;
 import com.arcadedb.query.sql.parser.Pattern;
 import com.arcadedb.query.sql.parser.Projection;
 import com.arcadedb.query.sql.parser.ProjectionItem;
+import com.arcadedb.query.sql.parser.RecordAttribute;
 import com.arcadedb.query.sql.parser.Rid;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.query.sql.parser.SimpleNode;
@@ -62,6 +65,8 @@ import com.arcadedb.query.sql.parser.Unwind;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.Pair;
@@ -104,6 +109,8 @@ public class MatchExecutionPlanner {
   private Map<String, String>      aliasTypes;
   private Map<String, String>      aliasBuckets;
   private Map<String, Rid>         aliasRids;
+  // the types of a types: [A, B] item that is not a single type, see applyTypeLists()
+  private Map<String, String[]>    aliasTypeLists;
   boolean foundOptional = false;
   private static final long threshold = 100;
 
@@ -651,9 +658,12 @@ public class MatchExecutionPlanner {
     for (final Map.Entry<String, Long> root : estimatedRootEntries.entrySet()) {
       final long estimate = root.getValue();
       final String typeName = aliasTypes.get(root.getKey());
+      // A types: LIST WITH SUCH A TYPE IS FETCHED THE SAME WAY WHEN IT IS THE ROOT (ISSUE #14949)
+      final String[] typeList = typeName == null ? aliasTypeLists.get(root.getKey()) : null;
       final long weight = estimate >= 0 ?
           estimate :
-          typeName != null && EdgeType.holdsLightweightEdges(schema.getType(typeName)) ? Long.MAX_VALUE : threshold;
+          (typeName != null && EdgeType.holdsLightweightEdges(schema.getType(typeName)))
+              || (typeList != null && holdsLightweightEdges(typeList, schema)) ? Long.MAX_VALUE : threshold;
       rootWeights.add(new Pair<>(weight, root.getKey()));
     }
     rootWeights.sort(Comparator.comparing(Pair::getFirst));
@@ -1456,11 +1466,24 @@ public class MatchExecutionPlanner {
       fromItem.setBucket(new Bucket(bucketName));
     else {
       final BucketList vertexBuckets = new BucketList();
-      for (final DocumentType type : context.getDatabase().getSchema().getTypes())
-        if (type instanceof VertexType)
-          // var: THE ENGINE BUCKET SHARES ITS SIMPLE NAME WITH THE PARSER NODE IMPORTED ABOVE
-          for (final var bucket : type.getBuckets(false))
-            vertexBuckets.buckets.add(new Identifier(bucket.getName()));
+      final String[] typeList = aliasTypeLists.get(alias);
+      if (typeList != null && holdsLightweightEdges(typeList, context.getDatabase().getSchema()))
+        return createLightEdgeListRootPlan(alias, typeList, filter, context);
+      if (typeList != null) {
+        // THE BUCKETS OF THE LISTED TYPES AND OF THEIR SUB TYPES, EACH ONCE: A TYPE UNDER TWO LISTED TYPES IS NOT SCANNED TWICE (ISSUE
+        // #14949). ponytail: a bucket scan, the where: uses no index of the listed types; a union of one indexed fetch per type if it matters
+        final Set<String> bucketNames = new LinkedHashSet<>();
+        for (final String listedType : typeList)
+          for (final var bucket : context.getDatabase().getSchema().getType(listedType).getBuckets(true))
+            bucketNames.add(bucket.getName());
+        for (final String listedBucket : bucketNames)
+          vertexBuckets.buckets.add(new Identifier(listedBucket));
+      } else
+        for (final DocumentType type : context.getDatabase().getSchema().getTypes())
+          if (type instanceof VertexType)
+            // var: THE ENGINE BUCKET SHARES ITS SIMPLE NAME WITH THE PARSER NODE IMPORTED ABOVE
+            for (final var bucket : type.getBuckets(false))
+              vertexBuckets.buckets.add(new Identifier(bucket.getName()));
       if (vertexBuckets.buckets.isEmpty()) {
         final SelectExecutionPlan nothing = new SelectExecutionPlan(context, 0);
         nothing.chain(new EmptyStep(context));
@@ -1468,6 +1491,80 @@ public class MatchExecutionPlanner {
       }
       fromItem.setBucketList(vertexBuckets);
     }
+    return createRootFetch(alias, fromItem, filter, typeName, bucketName, rid, context);
+  }
+
+  /** Whether a bucket scan of the listed types can miss edges: one of them holds edges that keep no record (issue #14904). */
+  private static boolean holdsLightweightEdges(final String[] typeList, final Schema schema) {
+    for (final String listedType : typeList)
+      if (EdgeType.holdsLightweightEdges(schema.getType(listedType)))
+        return true;
+    return false;
+  }
+
+  /**
+   * The root fetch of a {@code types:} list with a type that holds light edges, which no bucket has (issue #14904): each such type
+   * is fetched as its {@code type:} is, records and light edges together, and the other listed types from their buckets. Every
+   * edge comes out once: a fetch by type leaves out what an earlier one answered, and the bucket scan the buckets the fetches
+   * by type have read.
+   */
+  private InternalExecutionPlan createLightEdgeListRootPlan(final String alias, final String[] typeList, final WhereClause filter,
+      final CommandContext context) {
+    final Schema schema = context.getDatabase().getSchema();
+    final List<InternalExecutionPlan> fetches = new ArrayList<>(typeList.length);
+    final List<String> fetchedByType = new ArrayList<>(typeList.length);
+    final Set<String> scannedBuckets = new LinkedHashSet<>();
+    final Set<String> bucketsFetchedByType = new HashSet<>();
+    for (final String listedType : typeList) {
+      final DocumentType type = schema.getType(listedType);
+      if (!EdgeType.holdsLightweightEdges(type)) {
+        for (final var bucket : type.getBuckets(true))
+          scannedBuckets.add(bucket.getName());
+        continue;
+      }
+      final List<BooleanExpression> conjuncts = new ArrayList<>(fetchedByType.size() + 1);
+      if (filter != null && filter.getBaseExpression() != null)
+        conjuncts.add(filter.getBaseExpression());
+      for (final String earlier : fetchedByType) {
+        final NotBlock notEarlier = new NotBlock();
+        notEarlier.setSub(instanceOf(earlier));
+        notEarlier.setNegate(true);
+        conjuncts.add(notEarlier);
+      }
+      final FromItem fromItem = new FromItem();
+      fromItem.setIdentifier(new Identifier(listedType));
+      fetches.add(createRootFetch(alias, fromItem, conjunctionOf(conjuncts), null, null, null, context));
+      fetchedByType.add(listedType);
+      for (final var bucket : type.getBuckets(true))
+        bucketsFetchedByType.add(bucket.getName());
+    }
+    scannedBuckets.removeAll(bucketsFetchedByType);
+    if (!scannedBuckets.isEmpty()) {
+      final BucketList buckets = new BucketList();
+      for (final String bucket : scannedBuckets)
+        buckets.buckets.add(new Identifier(bucket));
+      final FromItem fromItem = new FromItem();
+      fromItem.setBucketList(buckets);
+      fetches.add(createRootFetch(alias, fromItem, filter, null, null, null, context));
+    }
+    final SelectExecutionPlan union = new SelectExecutionPlan(context, 0);
+    union.chain(new ParallelExecStep(fetches, context));
+    return union;
+  }
+
+  /** {@code @this INSTANCEOF type}. */
+  private static InstanceofCondition instanceOf(final String type) {
+    final RecordAttribute self = new RecordAttribute();
+    self.setName(Property.THIS_PROPERTY);
+    final InstanceofCondition condition = new InstanceofCondition();
+    condition.left = new Expression(self, null);
+    condition.right = new Identifier(type);
+    return condition;
+  }
+
+  /** The fetch of {@link #createRootPlan} from {@code fromItem}, with the {@code where:} and the checks the fetch does not make. */
+  private InternalExecutionPlan createRootFetch(final String alias, final FromItem fromItem, final WhereClause filter,
+      final String typeName, final String bucketName, final Rid rid, final CommandContext context) {
     final FromClause from = new FromClause();
     from.setItem(fromItem);
 
@@ -1561,6 +1658,7 @@ public class MatchExecutionPlanner {
     }
     // ONE COUNTER FOR BOTH LISTS: A NOT NODE MUST NOT REUSE THE DEFAULT ALIAS OF A POSITIVE NODE (ISSUE #14857)
     assignDefaultAliases(this.notMatchExpressions, assignDefaultAliases(this.matchExpressions, 0));
+    applyTypeLists(context);
     pattern = new Pattern();
     for (final MatchExpression expr : this.matchExpressions) {
       // NOT A COPY: rebindFilters() below gives every occurrence of an alias the where: of the others, and it has to reach the items
@@ -1590,6 +1688,91 @@ public class MatchExecutionPlanner {
     this.aliasRids = aliasRids;
 
     rebindFilters();
+  }
+
+  /**
+   * Applies the {@code types: [A, B]} item of every node, which nothing read before issue #14949: the node is a record of one of the
+   * listed types or of one of their sub types, the union of what {@code type: A} and {@code type: B} accept. The names are resolved here,
+   * once per plan, and an unknown one is refused as {@code type:} refuses it.
+   * <p>
+   * A list that comes down to one type ({@code [A]}, or {@code [A, B]} where B extends A) becomes that {@code type:} when no other
+   * occurrence of the alias gives it a type, so it plans as {@code type:} does: index, estimate, GAV fusion. Otherwise the item becomes a
+   * {@code @this INSTANCEOF A OR @this INSTANCEOF B} conjunct of the node's {@code where:}, which every place that filters a node applies
+   * (root fetch, hop target, reverse walk, the other occurrences of the alias, NOT patterns). With a {@code type:} or another
+   * {@code types:} on the same alias the constraints intersect, as rid, type and bucket do. A node with no {@code type:}, {@code bucket:}
+   * or {@code rid:} is fetched from the buckets of the listed types, see {@link #createRootPlan}.
+   * <p>
+   * The origin of a NOT pattern is an alias of the positive pattern: a {@code types:} written on it there is ignored, like its
+   * {@code type:}.
+   */
+  private void applyTypeLists(final CommandContext context) {
+    aliasTypeLists = new HashMap<>();
+    final List<MatchFilter> nodes = new ArrayList<>();
+    for (final MatchExpression expression : matchExpressions) {
+      nodes.add(expression.getOrigin());
+      for (final MatchPathItem item : expression.getItems())
+        nodes.add(item.getFilter());
+    }
+    final Map<String, Integer> typedOccurrences = new HashMap<>();
+    for (final MatchFilter node : nodes)
+      if (node.getTypeName(context) != null || node.getTypeNames(context) != null)
+        typedOccurrences.merge(node.getAlias(), 1, Integer::sum);
+
+    for (final MatchFilter node : nodes)
+      applyTypeList(node, typedOccurrences.getOrDefault(node.getAlias(), 0) == 1 && node.getTypeName(context) == null, true, context);
+    for (final MatchExpression expression : notMatchExpressions)
+      for (final MatchPathItem item : expression.getItems())
+        if (item.getFilter() != null)
+          applyTypeList(item.getFilter(), item.getFilter().getTypeName(context) == null, false, context);
+  }
+
+  private void applyTypeList(final MatchFilter node, final boolean onlyTypedOccurrence, final boolean rootable,
+      final CommandContext context) {
+    final List<String> names = node.getTypeNames(context);
+    if (names == null)
+      return;
+    if (names.isEmpty())
+      throw new CommandSQLParsingException("The types: of MATCH alias '" + node.getAlias() + "' lists no type");
+
+    final Schema schema = context.getDatabase().getSchema();
+    final List<DocumentType> listed = new ArrayList<>(names.size());
+    for (final String name : names) {
+      if (!schema.existsType(name))
+        throw new SchemaException("Type '" + name + "' not defined");
+      listed.add(schema.getType(name));
+    }
+    // A LISTED TYPE UNDER ANOTHER LISTED TYPE ADDS NOTHING. BY IDENTITY, NOT BY NAME: isSubTypeOf(String) COMPARES NAMES IGNORING THE CASE,
+    // SO TWO TYPES WHOSE NAMES DIFFER ONLY BY CASE WOULD EACH COUNT AS COVERED BY THE OTHER AND LEAVE AN EMPTY LIST, WHICH MATCHES NOTHING
+    final List<String> types = new ArrayList<>(listed.size());
+    for (final DocumentType type : listed) {
+      boolean covered = types.contains(type.getName());
+      for (final DocumentType other : listed)
+        covered |= other != type && type instanceof LocalDocumentType local && local.inheritsFrom(other);
+      if (!covered)
+        types.add(type.getName());
+    }
+
+    final MatchFilterItem item = node.items.stream().filter(x -> x.typeNames != null).findFirst().orElseThrow();
+    if (types.size() == 1 && onlyTypedOccurrence) {
+      item.typeNames = null;
+      item.typeName = new Expression(new Identifier(types.getFirst()));
+      return;
+    }
+
+    node.items.remove(item);
+    final OrBlock anyType = new OrBlock();
+    for (final String type : types)
+      anyType.getSubBlocks().add(instanceOf(type));
+    final AndBlock where = new AndBlock();
+    final WhereClause written = node.getFilter();
+    if (written != null && written.getBaseExpression() != null)
+      where.getSubBlocks().add(written.getBaseExpression());
+    where.getSubBlocks().add(types.size() == 1 ? anyType.getSubBlocks().getFirst() : anyType);
+    final WhereClause filter = new WhereClause();
+    filter.setBaseExpression(where);
+    node.setFilter(filter);
+    if (rootable)
+      aliasTypeLists.putIfAbsent(node.getAlias(), types.toArray(new String[0]));
   }
 
   /**
@@ -1781,6 +1964,20 @@ public class MatchExecutionPlanner {
       }
 
       if (typeName == null && bucketName == null) {
+        // A NODE WITH A types: LIST AND NOTHING ELSE IS FETCHED FROM THE BUCKETS OF THE LISTED TYPES (ISSUE #14949)
+        final String[] typeList = aliasTypeLists.get(alias);
+        if (typeList != null) {
+          // AS FOR A type: (ISSUE #14904): A LISTED TYPE THAT HOLDS LIGHT EDGES HAS NO RECORD COUNT TO TRUST, AND A 0 ON AN EDGE TYPE
+          // IS NOT AN EMPTY TYPE. UNKNOWN, SO THE ALIAS NEITHER EMPTIES THE MATCH NOR IS PREFETCHED
+          long count = 0;
+          boolean edges = false;
+          for (final String listedType : typeList) {
+            edges |= schema.getType(listedType).getType() == Edge.RECORD_TYPE;
+            count += context.getDatabase().countType(listedType, true);
+          }
+          result.put(alias,
+              holdsLightweightEdges(typeList, schema) || (count == 0L && edges) ? WhereClause.UNKNOWN_ESTIMATE : count);
+        }
         continue;
       }
 
