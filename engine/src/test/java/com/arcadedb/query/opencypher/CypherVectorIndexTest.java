@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -819,6 +821,38 @@ class CypherVectorIndexTest {
       try (final ResultSet rs = database.query("opencypher", "RETURN size(vector(range(1, 5000), 5000, FLOAT32)) AS s")) {
         assertThat(rs.next().<Number>getProperty("s").intValue()).isEqualTo(5000);
       }
+    }
+
+    @Test
+    void anIntegerStringIsReadAtTheIntegerPrecision() {
+      // read through float, 16777217 (2^24 + 1) became 16777216 and an INTEGER lost every digit past the float mantissa
+      try (final ResultSet rs = database.query("opencypher",
+          "RETURN vector('[16777217, -16777217]', 2, INT32) AS i, vector('[9007199254740993, -9223372036854775808]', 2, INTEGER) AS l, "
+              + "vector('[3.0, 1e2]', 2, INT16) AS s")) {
+        final Result r = rs.next();
+        assertThat((int[]) r.getProperty("i")).containsExactly(16777217, -16777217);
+        assertThat((long[]) r.getProperty("l")).containsExactly(9007199254740993L, Long.MIN_VALUE);
+        assertThat((short[]) r.getProperty("s")).containsExactly((short) 3, (short) 100);
+      }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = { "vector('[-9223372036854775809]', 1, INTEGER)|-9223372036854775809 is out of the range of INTEGER",
+        "vector('[9223372036854775808]', 1, INTEGER)|9223372036854775808 is out of the range of INTEGER",
+        "vector('[16777217]', 1, INT16)|16777217 is out of the range of INT16" })
+    void anIntegerStringPastTheRangeIsRefused(final String call, final String message) {
+      final Throwable error = catchThrowable(() -> database.query("opencypher", "RETURN " + call + " AS v").next());
+      assertThat(CauseChain.contains(error, InvalidArgumentException.class)).isTrue();
+      assertThat(error).hasMessageContaining(message);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "INT8", "INT16", "INT32", "INTEGER", "FLOAT", "FLOAT64", "FLOAT32" })
+    void aStringTokenThatIsNoNumberIsADataError(final String type) {
+      // a raw NumberFormatException used to escape, which is no data error (an HTTP 500 instead of a 400)
+      final Throwable error = catchThrowable(() -> database.query("opencypher", "RETURN vector('[1, abc]', 2, " + type + ") AS v").next());
+      assertThat(CauseChain.contains(error, InvalidArgumentException.class)).isTrue();
+      assertThat(error).hasMessageContaining("must be a number, found: 'abc'");
     }
   }
 }
