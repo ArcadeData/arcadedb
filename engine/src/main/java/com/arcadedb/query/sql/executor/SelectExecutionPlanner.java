@@ -1875,6 +1875,9 @@ public class SelectExecutionPlanner {
           continue;
         }
         preAggregate.getItems().add(item);
+        // AN EXCLUDED ITEM (!secret) IS NEVER WRITTEN: FORWARDING ITS ALIAS WOULD READ IT BACK AS A NULL COLUMN OF THE OUTPUT
+        if (item.exclude)
+          continue;
         //also push the alias forward in the chain
         final ProjectionItem aggItem = new ProjectionItem();
         aggItem.setExpression(new Expression(alias));
@@ -6170,18 +6173,40 @@ public class SelectExecutionPlanner {
     if (projection == null || projection.getItems() == null)
       return name;
 
-    ProjectionItem match = null;
-    for (final ProjectionItem projectionItem : projection.getItems()) {
-      if (projectionItem.isAll() || !name.equals(projectionItem.getProjectionAliasAsString()))
-        continue;
-      if (match != null)
-        // two items under one name: which one the sort sees is not for the index to guess
-        return null;
-      match = projectionItem;
-    }
+    final ProjectionItem match = uniqueItemByAlias(projection, name);
     if (match == null)
       return name;
-    final Expression expression = match.getExpression();
+    if (match == AMBIGUOUS_ITEM)
+      return null;
+    final String resolved = baseIdentifierName(match);
+    if (resolved == null || info.preAggregateProjection == null)
+      return resolved;
+
+    // A projection split for the aggregation (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of the
+    // pre-aggregate projection, not a stored property, and only resolves to one through the item that computes it there
+    final ProjectionItem preMatch = uniqueItemByAlias(info.preAggregateProjection, resolved);
+    return preMatch == null || preMatch == AMBIGUOUS_ITEM ? null : baseIdentifierName(preMatch);
+  }
+
+  /** Answered by {@link #uniqueItemByAlias} for two items under one name: which one the sort sees is not for the index to guess. */
+  private static final ProjectionItem AMBIGUOUS_ITEM = new ProjectionItem();
+
+  private static ProjectionItem uniqueItemByAlias(final Projection projection, final String alias) {
+    if (projection.getItems() == null)
+      return null;
+    ProjectionItem match = null;
+    for (final ProjectionItem projectionItem : projection.getItems()) {
+      if (projectionItem.isAll() || !alias.equals(projectionItem.getProjectionAliasAsString()))
+        continue;
+      if (match != null)
+        return AMBIGUOUS_ITEM;
+      match = projectionItem;
+    }
+    return match;
+  }
+
+  private static String baseIdentifierName(final ProjectionItem item) {
+    final Expression expression = item.getExpression();
     return expression != null && expression.isBaseIdentifier() ? expression.getDefaultAlias().getStringValue() : null;
   }
 

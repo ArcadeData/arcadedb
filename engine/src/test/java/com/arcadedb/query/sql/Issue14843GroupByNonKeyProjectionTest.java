@@ -52,6 +52,66 @@ class Issue14843GroupByNonKeyProjectionTest extends TestHelper {
   }
 
   @Test
+  void computedKeyAndComputedItems() {
+    assertThat(column("SELECT g.toUpperCase() AS u, v AS x FROM T GROUP BY g.toUpperCase() ORDER BY u", "x")).containsExactly(1, 10);
+    assertThat(column("SELECT v AS x FROM T GROUP BY v + 1 ORDER BY x", "x")).containsExactly(1, 10);
+    assertThat(column("SELECT g, v FROM T GROUP BY g ORDER BY v DESC", "v")).containsExactly(10, 1);
+  }
+
+  @Test
+  void plainFieldAliasAsKey() {
+    assertThat(column("SELECT g AS k FROM T GROUP BY k ORDER BY k", "k")).containsExactly("a", "b");
+    assertThat(column("SELECT g AS k, v AS x FROM T GROUP BY k ORDER BY k DESC", "x")).containsExactly(10, 1);
+  }
+
+  @Test
+  void excludedItemIsNotForwardedAsANullColumn() {
+    database.transaction(() -> database.command("sql", "UPDATE T SET secret = 'hidden'"));
+    try (final ResultSet rs = database.query("sql", "SELECT g, v AS x, !secret FROM T GROUP BY g ORDER BY g")) {
+      int rows = 0;
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        assertThat(row.getPropertyNames()).containsExactlyInAnyOrder("g", "x");
+        ++rows;
+      }
+      assertThat(rows).isEqualTo(2);
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT g, v AS x, count(*) AS c, !secret FROM T GROUP BY g ORDER BY g")) {
+      int rows = 0;
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        assertThat(row.getPropertyNames()).containsExactlyInAnyOrder("g", "x", "c");
+        ++rows;
+      }
+      assertThat(rows).isEqualTo(2);
+    }
+  }
+
+  /**
+   * After the split the final projection holds the forwarded alias as a bare identifier: an ORDER BY on that alias must not be
+   * taken for the stored property of the same name and answered by walking an index on it.
+   */
+  @Test
+  void orderByForwardedAliasIsNotAnsweredByAnIndexOnThePropertyOfThatName() {
+    database.command("sql", "CREATE DOCUMENT TYPE D");
+    database.command("sql", "CREATE PROPERTY D.g STRING");
+    database.command("sql", "CREATE PROPERTY D.x INTEGER");
+    database.command("sql", "CREATE INDEX ON D (x) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON D (g) NOTUNIQUE");
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO D CONTENT [{\"g\":\"a\",\"v\":10,\"x\":1},{\"g\":\"b\",\"v\":1,\"x\":2}]"));
+
+    assertThat(column("SELECT g, v AS x FROM D GROUP BY g ORDER BY x", "g")).containsExactly("b", "a");
+    assertThat(column("SELECT g, v AS x FROM D GROUP BY g ORDER BY x LIMIT 1", "g")).containsExactly("b");
+    assertThat(column("SELECT g, v AS x, count(*) AS c FROM D GROUP BY g ORDER BY x", "g")).containsExactly("b", "a");
+    assertThat(column("SELECT g, 0 - v AS x FROM D GROUP BY g ORDER BY x DESC", "g")).containsExactly("b", "a");
+
+    // an alias of a stored property still sorts on that property, through the index or not
+    assertThat(column("SELECT g AS k FROM D GROUP BY k ORDER BY k", "k")).containsExactly("a", "b");
+    assertThat(column("SELECT g AS k, v AS y FROM D GROUP BY k ORDER BY k DESC", "y")).containsExactly(1, 10);
+  }
+
+  @Test
   void sameValueWithAndWithoutAggregate() {
     assertThat(column("SELECT g, v AS x FROM T GROUP BY g ORDER BY g", "x"))
         .isEqualTo(column("SELECT g, v AS x, count(*) AS c FROM T GROUP BY g ORDER BY g", "x"));
