@@ -234,6 +234,28 @@ class SearchCacheFairShareTest extends TestHelper {
   }
 
   /**
+   * A BINARY index with no cache yet is owed two smallest plans, its vectors and its one-bit codes, and the first cache of the
+   * database leaves both out of what it takes, after the fall of the heap reading its own fill causes: 64 dimensions sized first,
+   * a BINARY index of 768 dimensions (3,080 bytes a vector, 104 a code) beside it, a budget of 5,500,000 bytes.
+   */
+  @Test
+  void theFirstCacheLeavesABinaryIndexTheSmallestPlanOfItsVectorsAndOfItsCodes() {
+    final LSMVectorIndex narrow = createBucketIndexes("Narrow", 1, 64)[0];
+    createBucketIndexes("Wide", 1, 768, "BINARY");
+    insert("Wide", 1, 768);
+    final long narrowBytes = FlatVectorCache.bytesPerVector(64);
+    final long owed = SLOTS * (FlatVectorCache.bytesPerVector(768) + BinaryCodeCache.bytesPerCode(768));
+    final int percent = Math.min(((DatabaseInternal) database).getConfiguration()
+        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_SEARCH_CACHE_MAX_HEAP_PERCENT), 90);
+    final long available = availableFor(5_500_000L);
+    final long budget = available / 100 * percent;
+
+    final long entries = narrow.affordableSearchCacheEntries(percent, narrowBytes, available, false);
+    assertThat(entries).as("a cache, and not what leaves the BINARY index less than the smallest plan of its vectors and its codes")
+        .isGreaterThan(SLOTS).isLessThanOrEqualTo((budget - owed) * 100 / (100 + percent) / narrowBytes);
+  }
+
+  /**
    * The first cache is sized, fills, and a collection counts it in the heap reading: the budget the index sized next sees is the
    * percent of what is left, and it must still be owed its smallest plan. Two indexes of 64 and 768 dimensions, the narrow one with
    * ids over a range of 16,384, a budget of 5,500,000 bytes.
@@ -322,11 +344,16 @@ class SearchCacheFairShareTest extends TestHelper {
   }
 
   private LSMVectorIndex[] createBucketIndexes(final String typeName, final int buckets, final int dimensions) {
+    return createBucketIndexes(typeName, buckets, dimensions, null);
+  }
+
+  private LSMVectorIndex[] createBucketIndexes(final String typeName, final int buckets, final int dimensions,
+      final String quantization) {
     database.transaction(() -> {
       database.getSchema().buildDocumentType().withName(typeName).withTotalBuckets(buckets).create()
           .createProperty("embedding", Type.ARRAY_OF_FLOATS);
       database.command("sql", "CREATE INDEX ON " + typeName + " (embedding) LSM_VECTOR METADATA { \"dimensions\": " + dimensions
-          + ", \"similarity\": \"COSINE\" }");
+          + ", \"similarity\": \"COSINE\"" + (quantization != null ? ", \"quantization\": \"" + quantization + "\"" : "") + " }");
     });
     return bucketIndexes(typeName, buckets);
   }

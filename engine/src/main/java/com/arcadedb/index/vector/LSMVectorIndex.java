@@ -229,8 +229,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   // What the shared budget of the automatically sized search caches always grants the database's first cache (issues #5412 and
   // #12391); a later cache needs only MIN_SEARCH_CACHE_SLOTS of what is left (issue #13260). It is a budget figure, no longer
-  // what an index plans on (see MIN_SEARCH_CACHE_SLOTS). At 768 dimensions this is ~25MB, small enough to never matter and large enough that a small
-  // index is fully resident from the first query.
+  // what an index plans on (see MIN_SEARCH_CACHE_SLOTS). At 768 dimensions this is ~25MB, small enough to never matter and
+  // large enough that a small index is fully resident from the first query.
   private static final int MIN_SEARCH_CACHE_SIZE = 8_192;
   // Smallest capacity a search cache is given, whatever the budget would afford (perf, issue #13242): the cache of an
   // index plans on the vector ids that index holds, rounded up to a power of two, and never on MIN_SEARCH_CACHE_SIZE. A type
@@ -16320,7 +16320,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final boolean sizingCodes) {
     final Index[] indexes = getDatabase().getSchema().getIndexes();
     // Scratch space that fairShareBytes sorts in place: the bytes every cache of the database wants, one item per cache (this
-    // method sizes one of them), its own plan at least when it has one
+    // method sizes one of them), its own plan at least when it has one. Allocated per call on purpose: this runs only when a
+    // cache is sized or grown and was not refused in the last second, never on the search path of a cache that covers its range
     final long[] wants = new long[indexes.length * 2];
     int items = 0;
     long othersPlan = 0L;
