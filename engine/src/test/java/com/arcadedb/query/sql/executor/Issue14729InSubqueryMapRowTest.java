@@ -80,9 +80,31 @@ class Issue14729InSubqueryMapRowTest extends TestHelper {
     assertThat(keys("SELECT k FROM P WHERE x IN (SELECT l FROM Q) ORDER BY k")).containsExactly(1, 2, 5);
   }
 
-  private List<Integer> keys(final String sql) {
+  /** {@code =} against one sub-query row compares its first property the same way: a map is one value there too. */
+  @Test
+  void equalityWithAMapRowMatchesOnlyTheMap() {
+    assertThat(keys("SELECT k FROM P WHERE x = (SELECT m FROM Q)[0] ORDER BY k")).containsExactly(3);
+    assertThat(keys("SELECT k FROM P WHERE x <> (SELECT m FROM Q)[0] ORDER BY k")).containsExactly(1, 2, 4, 5);
+  }
+
+  /** A BINARY value is one value too, not a sequence of bytes: a scalar equal to one of its bytes is no match. */
+  @Test
+  void binaryRowIsOneValue() {
+    database.command("sql", "CREATE DOCUMENT TYPE B");
+    database.command("sql", "CREATE PROPERTY B.b BINARY");
+    database.transaction(() -> database.newDocument("B").set("b", new byte[] { 5, 1 }).save());
+
+    assertThat(keys("SELECT k FROM P WHERE x IN (SELECT b FROM B) ORDER BY k")).doesNotContain(1, 2);
+    assertThat(keys("SELECT k FROM P WHERE x = (SELECT b FROM B)[0] ORDER BY k")).doesNotContain(1, 2);
+    assertThat(keys("SELECT k FROM P WHERE x NOT IN (SELECT b FROM B) ORDER BY k")).contains(1, 2);
+    assertThat(keys("SELECT k FROM I WHERE x IN (SELECT b FROM B) ORDER BY k")).isEmpty();
+    assertThat(keys("SELECT k FROM P WHERE x IN (SELECT b FROM B) ORDER BY k")).isEqualTo(
+        keys("SELECT k FROM P WHERE x IN ? ORDER BY k", List.of(new byte[] { 5, 1 })));
+  }
+
+  private List<Integer> keys(final String sql, final Object... args) {
     final List<Integer> out = new ArrayList<>();
-    try (final ResultSet rs = database.query("sql", sql)) {
+    try (final ResultSet rs = database.query("sql", sql, args)) {
       while (rs.hasNext())
         out.add(rs.next().<Number>getProperty("k").intValue());
     }
