@@ -377,20 +377,6 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   }
 
   /**
-   * The record a candidate row already carries, as the current transaction sees it now, or null when the row carries none for
-   * {@code rid} or the transaction has deleted it since. Reusing it spares the reranker functions a lookup of every candidate the
-   * upstream stage has just loaded (issues #10129, #10170); see {@link #heldRecord} for what a row can carry and
-   * {@link #currentState} for why the carried object is not answered as it is.
-   * <p>
-   * A null answer for a deleted record sends the caller to {@link #candidateRecord}'s load, which finds nothing and drops the
-   * candidate: the rare case pays one failed lookup so that the common one stays a pair of hash probes.
-   */
-  protected static Document carriedRecord(final BasicDatabase db, final Object row, final RID rid) {
-    final Document held = heldRecord(row, rid);
-    return held != null ? currentState(db, held) : null;
-  }
-
-  /**
    * The record object a candidate row holds for {@code rid}, or null when it holds none: the record of a {@link ScoredRecordRow}
    * (the output of {@code vector.neighbors}, {@code vector.fuse}, ...), a bare {@link Document}, the {@code record} entry of a map
    * row, or the element of a {@link Result}. The identity check keeps a user property that happens to be called {@code record}
@@ -412,6 +398,38 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
     else
       carried = null;
     return carried instanceof Document document && rid.equals(document.getIdentity()) ? document : null;
+  }
+
+  /**
+   * True when {@code row} carries a record for {@code rid}, or the verdict that the record ranked for it was replaced: what
+   * {@link #candidateRecord} wants the row for. A row that carries neither is only its RID and its score.
+   */
+  protected static boolean carriesRecord(final Object row, final RID rid) {
+    return heldRecord(row, rid) != null || saysItsRecordWasReplaced(row);
+  }
+
+  /** Whether the record the row of a vector search carries, read by now, is the one the search ranked (issue #15392). */
+  private static boolean carriesTheRankedRecord(final Object row) {
+    if (row instanceof ScoreOverrideRow override)
+      return carriesTheRankedRecord(override.getSource());
+    return !(row instanceof ScoredRecordRow scored) || scored.isTheRankedRecord();
+  }
+
+  /**
+   * Whether {@code row} is, or wraps, or was copied from, a row of a vector search that found its record replaced: such a row
+   * answers its {@code record} key with null, as an entry ({@link ScoredRecordRow}, issue #14881).
+   */
+  private static boolean saysItsRecordWasReplaced(final Object row) {
+    if (row instanceof ScoreOverrideRow override)
+      return saysItsRecordWasReplaced(override.getSource());
+    if (row instanceof ScoredRecordRow)
+      // it carries its record, and is asked through carriesTheRankedRecord once the record is read
+      return false;
+    if (row instanceof Map<?, ?> map)
+      return map.get(ScoredRecordRow.RECORD) == null && map.containsKey(ScoredRecordRow.RECORD);
+    if (row instanceof Result result)
+      return !result.isElement() && result.getProperty(ScoredRecordRow.RECORD) == null && result.hasProperty(ScoredRecordRow.RECORD);
+    return false;
   }
 
   /**
@@ -452,13 +470,32 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   }
 
   /**
-   * The record of a candidate row: the one it carries ({@link #carriedRecord}), else the one {@code rid} loads. Null when the
-   * record is gone, or is not a document (an internal record such as an edge segment has no properties to read).
+   * The record of a candidate row: the one it carries, as the current transaction sees it now, else the one {@code rid} loads.
+   * Null when the record is gone, or is not a document (an internal record such as an edge segment has no properties to read).
+   * Reusing the carried record spares the reranker functions a lookup of every candidate the upstream stage has just loaded
+   * (issues #10129, #10170); see {@link #heldRecord} for what a row can carry and {@link #currentState} for why the carried
+   * object is not answered as it is. A carried record the transaction deleted goes to the load, which finds nothing and drops the
+   * candidate: the rare case pays one failed lookup so that the common one stays a pair of hash probes.
+   * <p>
+   * Null as well when the row is of a vector search and its record is no longer the one the search ranked (issue #15392): a
+   * commit deleted it and gave its RID to another record, or gave it another vector, since the search scored it. The score of the
+   * row is then that of no vector the record has, so the candidate is dropped, and never loaded by its RID, which would answer
+   * the other record under that score. {@code vector.neighbors} hands such a record on unread (issue #10973), and a function
+   * that takes it off the row with {@link #heldRecord}, instead of reading it through the row, has to ask here.
+   *
+   * @param row the candidate row, or null to load the record of {@code rid}
    */
   protected static Document candidateRecord(final BasicDatabase db, final Object row, final RID rid) {
-    final Document carried = carriedRecord(db, row, rid);
-    if (carried != null)
-      return carried;
+    final Document held = row != null ? heldRecord(row, rid) : null;
+    if (held != null) {
+      // reads a record handed on unread: the question below is asked after the read
+      final Document current = currentState(db, held);
+      if (current == held && !carriesTheRankedRecord(row))
+        return null;
+      if (current != null)
+        return current;
+    } else if (row != null && saysItsRecordWasReplaced(row))
+      return null;
     try {
       return db.lookupByRID(rid, true) instanceof Document document ? document : null;
     } catch (final RecordNotFoundException e) {

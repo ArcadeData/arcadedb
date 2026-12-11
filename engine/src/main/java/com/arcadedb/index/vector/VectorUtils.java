@@ -937,7 +937,10 @@ public final class VectorUtils {
      * @param staleSkipped incremented once per candidate skipped because its record no longer exists, or because a filter
      *                     of the caller rejected it (the {@code SEARCH} clause, issue #10776): either way the answer is
      *                     short of a candidate the index could replace. Local to the search, no metric reads it
-     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more
+     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more. Also when
+     *                     a candidate was skipped because its record is not the one the index ranked while the index holds a
+     *                     vector for its RID ({@link LSMVectorIndex#canBeRankedAgain}, issue #15392): a new pass ranks the record
+     *                     that is there by the vector it has
      */
     R run(int fetchK, int[] staleSkipped, boolean[] saturated);
   }

@@ -1140,6 +1140,40 @@ public class VectorLocationIndex {
   }
 
   /**
+   * The location index that replaced this one, with what became of its ids (issue #15392): a caller that kept an id of this
+   * generation past the publication of the next one (a search result whose record is read later) follows it to learn what the
+   * id is called now. Reachable from the replaced generation only, so it costs nothing once nobody holds an id of it.
+   *
+   * @param successor      the generation published in place of this one
+   * @param renumberedFrom the ids of this generation that the successor renumbered, ascending, the position of each being its
+   *                       id in the successor (a compaction, issue #5870); null when the successor kept the ids as they were
+   */
+  record Succession(VectorLocationIndex successor, int[] renumberedFrom) {
+    /** The id {@code vectorId} of the replaced generation has in the successor, or -1 when the successor did not take it over. */
+    int idOf(final int vectorId) {
+      if (renumberedFrom == null)
+        return vectorId;
+      final int position = Arrays.binarySearch(renumberedFrom, vectorId);
+      return position >= 0 ? position : -1;
+    }
+  }
+
+  private volatile Succession succession;
+
+  /**
+   * Names the generation that replaces this one. Called before the successor is published, with the write lock of the index
+   * held, so a reader that finds the successor current finds the way to it from here.
+   */
+  void replacedBy(final VectorLocationIndex successor, final int[] renumberedFrom) {
+    succession = new Succession(successor, renumberedFrom);
+  }
+
+  /** What replaced this generation, or null while it is the current one (or was replaced by one that cannot be reached from it). */
+  Succession succession() {
+    return succession;
+  }
+
+  /**
    * Clear all vector locations.
    */
   public void clear() {

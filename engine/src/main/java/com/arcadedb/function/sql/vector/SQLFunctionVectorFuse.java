@@ -133,7 +133,7 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
     // does not provide one; that's fine for RRF but rejected later for DBSF/LINEAR.
     // The records the source rows already carry (the output of `vector.neighbors`, a plain SELECT, ...), so the result rows
     // are built on them instead of loading every fused RID again (issue #10170)
-    final HashMap<RID, Document> carried = new HashMap<>();
+    final HashMap<RID, Object> carried = new HashMap<>();
     final List<List<RidScore>> sources = new ArrayList<>(sourceCount);
     for (int i = 0; i < sourceCount; i++)
       sources.add(materializeSource(NAME, params[i], i, carried));
@@ -183,9 +183,8 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       // A carried record is read as the transaction sees it now: a source row may hold it as it was before a write of the same
       // transaction (issue #10217). Only the winners are checked, the losers of the fusion never are. A null current state
       // means the transaction deleted the record: the load below finds nothing and the candidate is skipped
-      final Document held = carried.get(rs.rid());
-      final Document current = held != null ? currentState(db, held) : null;
-      final Document record = current != null ? current : candidateRecord(db, null, rs.rid());
+      // A record that is no longer the one a vector search ranked for the row is no candidate either (issue #15392)
+      final Document record = candidateRecord(db, carried.get(rs.rid()), rs.rid());
       if (record == null)
         continue;
 
@@ -236,7 +235,7 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
    */
   @SuppressWarnings("unchecked")
   private static List<RidScore> materializeSource(final String functionName, final Object src, final int sourceIdx,
-      final Map<RID, Document> carried) {
+      final Map<RID, Object> carried) {
     if (src == null)
       return Collections.emptyList();
     if (!(src instanceof Iterable<?> iter))
@@ -267,13 +266,13 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
     return out;
   }
 
-  /** Keeps the record {@code row} carries for {@code rid}, the first one seen when several sources carry it. */
-  private static void rememberCarried(final Object row, final RID rid, final Map<RID, Document> carried) {
-    if (carried.containsKey(rid))
-      return;
-    final Document record = heldRecord(row, rid);
-    if (record != null)
-      carried.put(rid, record);
+  /**
+   * Keeps the row that carries the record of {@code rid}, the first one seen when several sources carry it. The row and not its
+   * record: the row of a vector search knows whether the record is still the one it ranked (issue #15392).
+   */
+  private static void rememberCarried(final Object row, final RID rid, final Map<RID, Object> carried) {
+    if (!carried.containsKey(rid) && carriesRecord(row, rid))
+      carried.put(rid, row);
   }
 
   /** Adds {@code contribution} to the fused score of {@code rid}, exactly. */
