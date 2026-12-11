@@ -1159,7 +1159,9 @@ public class DocumentValidator {
       } else if (document.isDirty() && document instanceof EmbeddedDocument && document.getBuffer() != null) {
         // #14768: an embedded document has no identity, but one read from the stored content of its owner keeps that image as its
         // buffer (ImmutableEmbeddedDocument.modify() copies it in), and that image holds the original value. One created now has no
-        // buffer: its values are its first ones, as a record's are on create
+        // buffer: its values are its first ones, as a record's are on create. getBuffer() and not getStoredBuffer() on purpose: when an
+        // after-read listener rewrote the owner (#12579) this image is the listener's content, the same one the current values were
+        // decoded from, so both sides of the comparison are values of one rendering (the stored bytes would differ on every check)
         final Binary stored = document.getBuffer().slice();
         final Document originalDocument = (Document) ((DatabaseInternal) document.getDatabase()).getRecordFactory()
             .newImmutableRecord(document.getDatabase(), document.getType(), null, stored, null);
