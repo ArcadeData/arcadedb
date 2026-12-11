@@ -20,9 +20,17 @@ package com.arcadedb.index.hash;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -100,6 +108,118 @@ class HashIndexCanonicalNumberKeyIssue14794Test extends TestHelper {
         .isInstanceOf(DuplicatedKeyException.class);
     assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 3, l = [2.00]")))
         .isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  @Test
+  void indexThisBuildCreatedKeepsTheCanonicalKeysAcrossARestart() {
+    createType();
+    database.command("sql", "CREATE INDEX ON T (l BY ITEM) NOTUNIQUE_HASH");
+    database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 1, l = [2]"));
+
+    reopenDatabase();
+    for (final HashIndex index : bucketIndexes())
+      assertThat(index.hasCanonicalKeys()).isTrue();
+    database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 2, l = [2.0]"));
+
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2", 1, 2);
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2.0", 1, 2);
+  }
+
+  /**
+   * An index an older build wrote holds 2.0 under "2.0". Until a REBUILD INDEX it keeps converting its keys as that build did, so a
+   * lookup and a removal still find what it holds; the rebuild writes every entry under its canonical key, and says so in the schema.
+   */
+  @Test
+  void indexAnOlderBuildWroteKeepsItsKeysUntilRebuilt() throws IOException {
+    createType();
+    database.command("sql", "CREATE INDEX ON T (l BY ITEM) NOTUNIQUE_HASH");
+    database.close();
+    forgetCanonicalKeys();
+    database = factory.open();
+
+    for (final HashIndex index : bucketIndexes())
+      assertThat(index.hasCanonicalKeys()).isFalse();
+    insertTwoKinds();
+    // stored as the older build stored it
+    assertThat(storedHolders("2.0")).isEqualTo(1);
+
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2.0", 2);
+    // the removal finds the entry under the spelling it was written with: no orphan is left behind
+    database.transaction(() -> database.command("sql", "DELETE FROM T WHERE id = 2"));
+    assertThat(typeIndex().countEntries()).isEqualTo(1L);
+    assertThat(storedHolders("2.0")).isZero();
+    database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 3, l = [2.0]"));
+
+    database.command("sql", "REBUILD INDEX `" + typeIndex().getName() + "`");
+    for (final HashIndex index : bucketIndexes())
+      assertThat(index.hasCanonicalKeys()).isTrue();
+    assertThat(storedHolders("2.0")).isZero();
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2", 1, 3);
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2.0", 1, 3);
+
+    // the rebuild persisted the marker
+    reopenDatabase();
+    for (final HashIndex index : bucketIndexes())
+      assertThat(index.hasCanonicalKeys()).isTrue();
+    database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 4, l = [2.00]"));
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2", 1, 3, 4);
+    assertThat(storedHolders("2.0")).isZero();
+  }
+
+  @Test
+  void uniqueIndexAnOlderBuildWroteStillRefusesTheKeyItHolds() throws IOException {
+    createType();
+    database.command("sql", "CREATE INDEX ON T (l BY ITEM) UNIQUE_HASH");
+    database.close();
+    forgetCanonicalKeys();
+    database = factory.open();
+
+    database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 1, l = [2.0]"));
+    assertThat(storedHolders("2.0")).isEqualTo(1);
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 2, l = [2.0]")))
+        .isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  private TypeIndex typeIndex() {
+    return (TypeIndex) database.getSchema().getType("T").getAllIndexes(false).iterator().next();
+  }
+
+  private List<HashIndex> bucketIndexes() {
+    final List<HashIndex> indexes = new ArrayList<>();
+    for (final IndexInternal index : typeIndex().getIndexesOnBuckets())
+      indexes.add((HashIndex) index);
+    assertThat(indexes).isNotEmpty();
+    return indexes;
+  }
+
+  /** The records the bucket indexes hold under {@code key} exactly as stored, with no conversion. */
+  private int storedHolders(final String key) throws IOException {
+    int holders = 0;
+    for (final HashIndex index : bucketIndexes())
+      holders += index.bucket.get(new Object[] { key }, -1).size();
+    return holders;
+  }
+
+  /**
+   * Rewrites the schema file of the CLOSED database as a build before #14794 left it: no HASH index entry carries the marker of an index
+   * whose keys are all canonical.
+   */
+  private void forgetCanonicalKeys() throws IOException {
+    final File schemaFile = new File(getDatabasePath(), LocalSchema.SCHEMA_FILE_NAME);
+    final JSONObject root = new JSONObject(Files.readString(schemaFile.toPath()));
+    final JSONObject indexes = root.getJSONObject("types").getJSONObject("T").getJSONObject("indexes");
+    int removed = 0;
+    for (final String indexName : indexes.keySet()) {
+      final JSONObject entry = indexes.getJSONObject(indexName);
+      if ("HASH".equals(entry.getString("type", null)) && entry.remove(LSMTreeIndex.CANONICAL_KEYS) != null)
+        ++removed;
+    }
+    // the scan reached the entries the marker is written into
+    assertThat(removed).as("HASH schema entries carrying '%s'", LSMTreeIndex.CANONICAL_KEYS).isPositive();
+    Files.writeString(schemaFile.toPath(), root.toString());
+    final File prev = new File(getDatabasePath(), LocalSchema.SCHEMA_PREV_FILE_NAME);
+    if (prev.exists())
+      Files.writeString(prev.toPath(), root.toString());
   }
 
   private void createType() {
