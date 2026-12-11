@@ -64,6 +64,7 @@ import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
@@ -1024,16 +1025,22 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
+      final TransactionContext committing = current.getLastTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
-        final Binary result = current.getLastTransaction().commit();
+        final Binary result = committing.commit();
         if (result != null) {
           stats.writeTx.incrementAndGet();
           markModified();
         } else
           stats.readTx.incrementAndGet();
       } finally {
-        current.popIfNotLastTransaction();
+        // A COMMIT REFUSED BEFORE IT STARTED (ROLLBACK-ONLY AFTER A STATEMENT THAT COULD NOT BE TAKEN BACK, A TERMINATED QUERY, A NODE
+        // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A
+        // NESTED ONE POPPED HERE WAS DROPPED LIVE: NEVER ROLLED BACK, ITS EXPLICIT LOCKS AND COMPLETION CALLBACKS NEVER RELEASED, AND
+        // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
+        if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
+          current.popIfNotLastTransaction();
         // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). WRITTEN WITH THE INTERRUPT FLAG
         // CLEARED AND HANDED BACK AFTER: A COMMIT CANCELLED IN ITS 2ND PHASE CARRIES THE FLAG OUT (#10416), AND A CHANNEL WRITTEN
         // BY A THREAD WITH THE FLAG SET IS CLOSED UNDER THE WRITE
@@ -1740,8 +1747,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       doc.validate();
 
     // INVOKE EVENT CALLBACKS
-    final int edgeAppend = suspendEdgeAppendForListeners(events.hasBeforeCreateListeners()
-        || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasBeforeCreateListeners());
+    final boolean beforeListened = events.hasBeforeCreateListeners()
+        || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeCreateListeners();
+    final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
     try {
       if (!events.onBeforeCreate(record))
         return false;
@@ -1751,6 +1759,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     } finally {
       resumeEdgeAppendAfterListeners(edgeAppend);
     }
+
+    // #14976: WHAT A BEFORE CREATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO. The validation above stays first, so an invalid record
+    // never reaches the listeners
+    if (beforeListened && record instanceof MutableDocument doc)
+      doc.validate();
 
     boolean success = false;
     final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
@@ -1983,6 +1996,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
                 "Cannot restore record at position " + position + " in bucket '" + bucket.getName()
                     + "': a beforeCreate listener on type '" + doc.getTypeName() + "' vetoed it");
 
+        // #14976: what the listeners wrote is validated too, as createRecordNoLock does
+        if (record instanceof MutableDocument doc && (events.hasBeforeCreateListeners()
+            || ((LocalDocumentType) doc.getType()).hasBeforeCreateListeners()))
+          doc.validate();
+
         final RID restoredRid = restoreRecordInTransaction(record, bucket, position);
         success = true;
         countCreatedRecord(record);
@@ -2126,8 +2144,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       // INVOKE EVENT CALLBACKS
       if (fireEvents) {
-        final int edgeAppend = suspendEdgeAppendForListeners(events.hasBeforeUpdateListeners()
-            || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasBeforeUpdateListeners());
+        final boolean beforeListened = events.hasBeforeUpdateListeners()
+            || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeUpdateListeners();
+        final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
         try {
           if (!events.onBeforeUpdate(record))
             return refusedUpdateOfQueuedRecordDoomsCommit(record);
@@ -2137,6 +2156,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         } finally {
           resumeEdgeAppendAfterListeners(edgeAppend);
         }
+
+        // #14976: WHAT A BEFORE UPDATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO, READONLY against the stored image as above. Only
+        // when a listener that may write the record ran: the capture of a grouped materialized view, which every update of its
+        // source type goes through, only reads it, and a second validation there (in a database that has a trigger on any type)
+        // would double the cost of the update for nothing
+        if (beforeListened && record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record)
+            && (events.hasRecordWritingBeforeUpdateListeners()
+            || ((LocalDocumentType) document.getType()).hasRecordWritingBeforeUpdateListeners()))
+          document.validate();
       }
     } catch (final RuntimeException | Error e) {
       // Whatever refused the update, a validation, a listener, even an Error: the values are on the queued instance, and over-refusing
@@ -2688,6 +2716,20 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         }
       } catch (final RecordNotFoundException e) {
         throw asConcurrentDeleteIfReadHere(record, e);
+      } catch (final RecordVetoedException e) {
+        // A LISTENER REFUSED THE DELETE OF AN EDGE OF THIS VERTEX (issue #14696), so the vertex stays. Its index entries and EXTERNAL
+        // values are already gone, and so are the edges deleted before the refused one, whose entries the vertex's own lists still
+        // hold. The write counter sees only those edges, so it cannot tell whether the delete changed anything: a direct call, which
+        // has no savepoint to take the delete back to, refuses the commit of the transaction, as a refusal on a bucket reached late
+        // does (#9305). A statement is taken back to its savepoint by the layer that runs it when it fails with this; one that goes
+        // on (a function that catches the refusal) or that cannot be taken back exactly is refused its commit when it ends
+        final TransactionContext tx = getTransaction();
+        final StatementSavepoint statement = tx.getActiveStatement();
+        if (statement == null)
+          doomAfterRefusedDelete(record, e);
+        else if (statement.hasChanges())
+          statement.nestedStatementFailed(e);
+        throw e;
       } catch (final SecurityException e) {
         // The up-front check above covers the record's own bucket; this refusal came from a bucket reached only after the
         // delete had started (the edges of a vertex, say), so index entries, external values or links are already gone and
@@ -2728,7 +2770,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return true;
   }
 
-  private void doomAfterRefusedDelete(final Record record, final SecurityException e) {
+  private void doomAfterRefusedDelete(final Record record, final RuntimeException e) {
     getTransaction().setRollbackOnly("delete of " + record.getIdentity() + " was refused after it had started: " + e.getMessage());
   }
 

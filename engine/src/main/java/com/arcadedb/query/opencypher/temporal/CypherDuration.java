@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.temporal;
 
 import com.arcadedb.exception.ArithmeticErrorException;
+import com.arcadedb.schema.Type;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -300,15 +301,13 @@ public class CypherDuration implements CypherTemporalValue {
   }
 
   /**
-   * The whole value of a map field. A floating point number outside the long range has no fraction and so reaches the
-   * integral paths, where {@code longValue()} would saturate at {@code Long.MAX_VALUE} without a word: it overflows instead.
+   * The whole value of a map field. A number outside the long range has no fraction and so reaches the integral paths, where
+   * {@code longValue()} would saturate a floating point one at {@code Long.MAX_VALUE} without a word, and wrap an exact one (a
+   * BIGDECIMAL parameter, a {@code sum()} past the range) to its low 64 bits (issue #14645): it overflows instead.
    */
   private static long longOf(final Number number) {
-    if (number instanceof Double || number instanceof Float) {
-      final double d = number.doubleValue();
-      if (d < -0x1p63 || d >= 0x1p63)
-        throw new ArithmeticException("long overflow: " + number);
-    }
+    if (Type.isBeyondLongRange(number))
+      throw new ArithmeticException("long overflow: " + number);
     return number.longValue();
   }
 
@@ -575,8 +574,17 @@ public class CypherDuration implements CypherTemporalValue {
   }
 
   private long subSecondTotal(final long unitsPerSecond, final long fraction, final String name) {
+    // A negative duration is a negative 'seconds' plus a positive fraction, so 'seconds * unitsPerSecond' alone can pass
+    // Long.MIN_VALUE while the total does not (the duration of exactly Long.MIN_VALUE nanoseconds, issue #13715). Borrowing
+    // one second makes both terms non-positive: then an overflow can only mean the total itself does not fit
+    long wholeSeconds = seconds;
+    long rest = fraction;
+    if (wholeSeconds < 0 && rest > 0) {
+      ++wholeSeconds;
+      rest -= unitsPerSecond;
+    }
     try {
-      return Math.addExact(Math.multiplyExact(seconds, unitsPerSecond), fraction);
+      return Math.addExact(Math.multiplyExact(wholeSeconds, unitsPerSecond), rest);
     } catch (final ArithmeticException e) {
       throw new ArithmeticErrorException("Duration " + this + " does not fit the '" + name + "' accessor");
     }

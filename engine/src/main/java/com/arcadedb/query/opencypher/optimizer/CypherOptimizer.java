@@ -419,7 +419,9 @@ public class CypherOptimizer {
    * (issue #8422). Two anchors qualify:
    * <ul>
    *   <li>a range scan whose index keys, from the first, are the ORDER BY items: its rows come in that order in either
-   *   direction, and a null key never matches the range predicate the scan stands for;</li>
+   *   direction, and a null leading key never matches the range predicate the scan stands for. A null trailing key does, and
+   *   the index sorts it before every value where openCypher sorts it last, so every trailing ORDER BY key must be one no row
+   *   can lack: MANDATORY and NOTNULL, or required by an {@code IS NOT NULL} conjunct of the WHERE (#14775);</li>
    *   <li>a scan of a whole label with an index on the single ORDER BY item, and no predicate but, at most,
    *   {@code IS NOT NULL} on that item (#8724). The vertices with no key sort last ascending and first descending: when
    *   the index holds none, a scan of the label that keeps only them follows the index entries ascending and precedes
@@ -473,7 +475,30 @@ public class CypherOptimizer {
           || !indexProperties.subList(0, orderedProperties.size()).equals(orderedProperties)
           || !rangeScan.getPropertyName().equals(indexProperties.getFirst()))
         return null;
+      // The range keeps the null keys of the leading property out, not those of the others: the composite index sorts a null
+      // component before every value, where openCypher sorts it last ascending and first descending (issue #14775). Only a
+      // trailing property that no row the statement returns can hold null on keeps the index order
+      for (int i = 1; i < orderedProperties.size(); i++) {
+        final String trailing = orderedProperties.get(i);
+        if (!SelectExecutionPlanner.everyRecordHoldsAValue(type, trailing) && !excludesNullKeys(logicalPlan, variable, trailing))
+          return null;
+      }
       rangeScan.setIndexOrder(ascending, NodeIndexRangeScan.NullKeys.NONE);
+      // The scan with no bound is the walk that answers n.p IS NOT NULL (issue #12285): it holds exactly the vertices the filter
+      // above it keeps. Left there, the filter reads every vertex the walk passes over to test a property its index entry says is
+      // set, so a SKIP or a LIMIT loads the rows it drops (issue #11954)
+      if (rangeScan.getPredicates().isEmpty() && logicalPlan.getNodes().get(variable).getProperties().isEmpty()
+          && onlyExcludesNullKeys(logicalPlan, variable, rangeScan.getPropertyName())) {
+        // the filter the scan took, or the one above it: nothing else filters this node
+        if (rootOperator == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+        if (rootOperator instanceof FilterOperator filter && filter.getChild() == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+      }
       return rootOperator;
     }
 
@@ -491,13 +516,12 @@ public class CypherOptimizer {
       return null;
 
     final boolean nullKeysInIndex = index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX;
-    final Property schemaProperty = type.getPolymorphicPropertyIfExists(property);
-    if (schemaProperty == null)
+    if (type.getPolymorphicPropertyIfExists(property) == null)
       return null;
-    // MANDATORY makes the vertex carry the property and NOTNULL its value: NOTNULL alone leaves a vertex that never sets it,
-    // and such a vertex is not in the index either (issue #8701). The constraint is trusted as SQL trusts it: SQL ALTER PROPERTY
+    // MANDATORY makes the vertex carry the property and NOTNULL its value, on the label's type and on every type below it, whose
+    // vertices the label scan reads too (issues #8701, #14765). The constraint is trusted as SQL trusts it: SQL ALTER PROPERTY
     // refuses to add it over vertices that already violate it (#8943), so only the Java schema API can reach that state
-    final boolean everyVertexHasAKey = schemaProperty.isMandatory() && schemaProperty.isNotNull();
+    final boolean everyVertexHasAKey = SelectExecutionPlanner.everyRecordHoldsAValue(type, property);
 
     final NodeIndexRangeScan.NullKeys nullKeys;
     if (everyVertexHasAKey)
@@ -529,6 +553,26 @@ public class CypherOptimizer {
       if (!isNotNullOn(whereClause.getConditionExpression(), variable, property))
         return false;
     return true;
+  }
+
+  /**
+   * Whether a WHERE of the statement holds {@code variable.property IS NOT NULL} as a conjunct, among any others: no row it returns
+   * has a null value there.
+   */
+  private static boolean excludesNullKeys(final LogicalPlan logicalPlan, final String variable, final String property) {
+    for (final WhereClause whereClause : logicalPlan.getWhereFilters())
+      if (hasNotNullConjunct(whereClause.getConditionExpression(), variable, property))
+        return true;
+    return false;
+  }
+
+  private static boolean hasNotNullConjunct(final BooleanExpression expression, final String variable, final String property) {
+    if (expression instanceof BooleanWrapperExpression wrapper)
+      return hasNotNullConjunct(wrapper.getBooleanExpression(), variable, property);
+    if (expression instanceof LogicalExpression logical)
+      return logical.getOperator() == LogicalExpression.Operator.AND && (hasNotNullConjunct(logical.getLeft(), variable, property)
+          || hasNotNullConjunct(logical.getRight(), variable, property));
+    return isNotNullOn(expression, variable, property);
   }
 
   private static boolean isNotNullOn(final BooleanExpression expression, final String variable, final String property) {
@@ -963,8 +1007,9 @@ public class CypherOptimizer {
   }
 
   /**
-   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length, directed, named
-   * relationship whose key, or a leading prefix of it, the {@code WHERE} clause pins with row-independent equalities or
+   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length, named relationship,
+   * directed or not (an undirected one is bound in both orders of its endpoints, issue #13268), whose key, or a leading prefix of
+   * it, the {@code WHERE} clause pins with row-independent equalities or
    * {@code IN}-lists, over every type it names (see {@link EdgeIndexSeedPlanner}). The seek binds both endpoints and checks their
    * labels; the whole {@code WHERE} clause still filters above it, inline node maps included, which the logical plan lowered into it.
    * A relationship no index answers can still start the plan from a scan of its types, see {@link #edgeTypeScanSeedFor} (issue
@@ -983,15 +1028,20 @@ public class CypherOptimizer {
       final String relVar = rel.getVariable();
       if (rel.isVariableLength() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
         continue;
-      if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN)
+      // An undirected hop is sought by the index only (issue #13268), which binds each edge in both orders of its endpoints: the seek
+      // by id and the scan of the types stay for a directed one
+      final boolean undirected = rel.getDirection() == Direction.BOTH;
+      if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN && !undirected)
         continue;
       final RelationshipPattern pattern = rel.getPattern();
       if (pattern != null && (pattern instanceof QuantifiedPathPattern || pattern.hasProperties() || pattern.hasWhereExpression()))
         continue;
+      if (undirected && !rel.hasTypes())
+        continue;
 
       // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134). It is costed against the index
       // of the relationship's type below rather than taken outright: a list of ids can name more edges than a unique key finds
-      final EdgeSeedPlan byId = edgeIdSeedFor(logicalPlan, rel);
+      final EdgeSeedPlan byId = undirected ? null : edgeIdSeedFor(logicalPlan, rel);
       if (byId != null && (best == null || byId.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
         best = byId;
       if (!rel.hasTypes())
@@ -1005,7 +1055,7 @@ public class CypherOptimizer {
       if (seeks == null) {
         // No index answers the predicates: a scan of the types does when the WHERE clause requires a property of the relationship,
         // or when the statement only aggregates properties of it
-        final EdgeSeedPlan scan = edgeTypeScanSeedFor(logicalPlan, rel);
+        final EdgeSeedPlan scan = undirected ? null : edgeTypeScanSeedFor(logicalPlan, rel);
         if (scan != null && (best == null || scan.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
           best = scan;
         continue;
@@ -1023,7 +1073,8 @@ public class CypherOptimizer {
       if (!wholeKeys && !statement.isReadOnly())
         continue;
 
-      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, edgeCount);
+      // An undirected hop answers each edge in both orders of its endpoints
+      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, edgeCount) * (undirected ? 2 : 1);
       // Each key is an index lookup; each edge found is read with its two endpoints, the work of an expansion step
       final double cost = keys * CostModel.INDEX_SEEK_COST
           + rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);

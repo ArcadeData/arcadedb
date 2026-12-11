@@ -31,8 +31,6 @@ concurrency:
 
 jobs:
   security-audit:
-    # Pull requests of the bulk accounts are never built, scanned or reviewed here: they are not merged (their issues are fixed in groups).
-    if: ${{ github.event_name != 'pull_request' && github.event_name != 'pull_request_target' || !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login) }}
     name: "Frontend Security Audit"
     runs-on: ubuntu-latest
     permissions:
@@ -47,7 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: "Setup Node.js"
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Must match the node.version pinned in studio/pom.xml: the "Test Build Process" step below runs
           # the same webpack build Maven runs, and copy-webpack-plugin 14 calls Array.prototype.toSorted,
@@ -162,7 +160,7 @@ jobs:
   dependency-review:
     name: "Dependency Review"
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' && !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login)
+    if: github.event_name == 'pull_request'
     permissions:
       contents: read
       pull-requests: read

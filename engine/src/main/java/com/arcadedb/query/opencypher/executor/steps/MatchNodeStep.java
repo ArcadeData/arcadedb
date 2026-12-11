@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -28,6 +29,7 @@ import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
@@ -58,6 +60,7 @@ import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExecutionStepInternal;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -165,6 +168,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
   // live cursor per row is exactly the mechanism issue #6602 exploits, and the RID list is far lighter than
   // the vertices it names.
   private       List<Identifiable>  cachedFullScanCandidates;
+  // What the batches of the CALL { } IN TRANSACTIONS steps before this one committed since the snapshot above was taken or last
+  // brought up to date: the rows of a batch reach this step once the batch committed, and must see what it committed (issue
+  // #14803). Null when no such step comes before this one, which is every statement without IN TRANSACTIONS
+  private       SubqueryStep.CommittedBatches committedBatchesBefore;
   // The type whose polymorphic index set is held below, compared by identity so a re-resolved type (a
   // schema change mid-query) resolves afresh rather than answering from the old one's indexes.
   private       DocumentType        indexesResolvedForType;
@@ -519,8 +526,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * OPTIMIZATION: Uses ID filter when available to return single vertex.
    */
   private Iterator<Identifiable> getVertexIterator(final Result currentInputResult, final Map<String, Object> rowProperties) {
-    if (cachedFullScanCandidates != null)
+    if (cachedFullScanCandidates != null) {
+      if (committedBatchesBefore != null && committedBatchesBefore.moved())
+        bringSnapshotUpToCommittedBatches();
       return cachedFullScanCandidates.iterator();
+    }
 
     final Iterator<Identifiable> computed = computeVertexIterator(currentInputResult, rowProperties);
 
@@ -540,6 +550,75 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   /**
+   * Brings the snapshot up to what the batches of a {@code CALL { } IN TRANSACTIONS} before this step committed since it was
+   * taken (issue #14803): the rows of a batch reach this step after the batch committed, and replaying the snapshot as it was
+   * answered them with the records of the first batch only, in the state they were scanned in.
+   * <p>
+   * The records it holds are read again, so they carry what the batches wrote and one a batch deleted is gone, and the vertices
+   * the batches created that the pattern's labels can match are added. The type is deliberately not scanned again: a scan also
+   * meets what the clauses after this MATCH wrote for the rows of the batches before, and the MATCH would grow from its own
+   * writes at every batch boundary, which is what the snapshot is there to prevent (issue #6602). It also costs one read per
+   * record the snapshot holds and per vertex created, once per batch, whatever the size of the type.
+   * <p>
+   * A candidate held as a RID (an index answered it) is read per row anyway, and stays a RID.
+   */
+  private void bringSnapshotUpToCommittedBatches() {
+    final Database database = context.getDatabase();
+    // Compacted in place: the snapshot is only ever the ArrayList recordingIterator filled
+    final List<Identifiable> snapshot = cachedFullScanCandidates;
+    int kept = 0;
+    for (int i = 0; i < snapshot.size(); i++) {
+      Identifiable candidate = snapshot.get(i);
+      if (!(candidate instanceof RID))
+        try {
+          candidate = database.lookupByRID(candidate.getIdentity(), true);
+        } catch (final RecordNotFoundException e) {
+          continue;
+        }
+      snapshot.set(kept++, candidate);
+    }
+    if (kept < snapshot.size())
+      snapshot.subList(kept, snapshot.size()).clear();
+
+    final List<RID> created = committedBatchesBefore.createdVertices();
+    if (!created.isEmpty()) {
+      // A scan of the types only meets their records: a vertex of a type the labels do not select is not a candidate, and
+      // is not loaded. The labels are static here, a pattern with dynamic ones is never kept
+      final Schema schema = database.getSchema();
+      final List<String> labels = pattern.getLabels();
+      final boolean disjunction = pattern.isLabelDisjunction();
+      for (int i = 0; i < created.size(); i++) {
+        final RID rid = created.get(i);
+        if (!Labels.matches(schema.getTypeByBucketId(rid.getBucketId()), labels, disjunction))
+          continue;
+        try {
+          snapshot.add(database.lookupByRID(rid, true));
+        } catch (final RecordNotFoundException e) {
+          // Deleted by a later batch
+        }
+      }
+    }
+    committedBatchesBefore.seen();
+  }
+
+  /**
+   * Asks every {@code CALL { } IN TRANSACTIONS} before this step to report the batches it commits from now on: called when the
+   * snapshot is taken, which has seen everything committed until then. A CALL after this step is not asked: what its batches
+   * write is written after this MATCH.
+   */
+  private void watchCommittedBatchesBefore() {
+    ExecutionStepInternal step = prev;
+    while (step != null) {
+      if (step instanceof SubqueryStep subquery && subquery.isInTransactions()) {
+        if (committedBatchesBefore == null)
+          committedBatchesBefore = new SubqueryStep.CommittedBatches();
+        subquery.watchCommittedBatches(committedBatchesBefore);
+      }
+      step = step instanceof AbstractExecutionStep chained ? chained.getPrev() : null;
+    }
+  }
+
+  /**
    * Wraps {@code source} - a freshly computed, row-independent candidate iterator - so it streams lazily
    * exactly like the pre-fix behaviour, while recording every element as the caller consumes it. Only once
    * {@code source} reports {@code hasNext() == false} (fully drained) does the recording get promoted to
@@ -555,8 +634,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
       @Override
       public boolean hasNext() {
         final boolean hasNext = source.hasNext();
-        if (!hasNext && cachedFullScanCandidates == null)
+        if (!hasNext && cachedFullScanCandidates == null) {
           cachedFullScanCandidates = recorded;
+          watchCommittedBatchesBefore();
+        }
         return hasNext;
       }
 
@@ -1087,7 +1168,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
       usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
       return lookupByKey(index, label, propertyNames, propertyValues);
     }
-    final Iterator<Identifiable> seek = prefixSeek(index, label, propertyValues);
+    // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed
+    final Iterator<Identifiable> seek = hasLossyDecimalKey(index, propertyValues) ?
+        rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
+            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), false) :
+        prefixSeek(index, label, propertyValues);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
           + String.join(", ", propertyNames);
@@ -1345,16 +1430,36 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * answer.
    */
   private Iterator<Identifiable> prefixSeek(final TypeIndex index, final String label, final Object[] prefix) {
+    return rangeSeek(index, label, prefix, prefix, false);
+  }
+
+  /**
+   * The records whose key lies between {@code from} and {@code to}, both inclusive, read as {@link #prefixSeek} reads them: the
+   * range of a prefix, or the keys around a DOUBLE or FLOAT value that a DECIMAL key is read loosely against (issue #14700).
+   *
+   * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: the keys
+   *                  around a value are not a range a statement that writes the key can be left to walk, as an entry it moves could
+   *                  be read again past the entries read first. False for a prefix, which streams what is past
+   *                  {@link ConsistentKeyLookup#MAX_ENTRIES} so that a LIMIT stops the read early
+   */
+  private Iterator<Identifiable> rangeSeek(final TypeIndex index, final String label, final Object[] from, final Object[] to,
+      final boolean readWhole) {
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     final List<Identifiable> found = new ArrayList<>();
     IndexCursor rest = null;
     try {
-      final IndexCursor cursor = index.range(true, prefix, true, prefix, true);
+      // The guarded range: past the entries read whole below, the rest streams to a caller that has no scan to fall back on, and
+      // it must raise rather than end early when a concurrent DDL changes the index meanwhile (issue #14062)
+      final IndexCursor cursor = index.rangeForQuery(true, from, true, to, true);
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early
-        while (found.size() < ConsistentKeyLookup.MAX_ENTRIES && cursor.hasNext())
+        // read whole, a range of any length is bounded by the command deadline too
+        final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+        while ((readWhole || found.size() < ConsistentKeyLookup.MAX_ENTRIES) && cursor.hasNext()) {
+          guard.check();
           found.add(cursor.next());
+        }
         if (cursor.hasNext())
           rest = cursor;
       } finally {
@@ -1425,6 +1530,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   /**
+   * Whether {@code key} holds a DOUBLE or FLOAT value in a slot of a DECIMAL key of {@code index}, which reads the keys around it: a
+   * hash index cannot, and keeps the one key the value converts to (issue #14700).
+   */
+  private static boolean hasLossyDecimalKey(final TypeIndex index, final Object[] key) {
+    return FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key) && index.supportsOrderedIterations();
+  }
+
+  /**
    * Seeks {@code index} for the given key and, when the index is inherited from a supertype, filters its
    * cursor down to the records that really carry {@code label} - the step's own label check short-circuits a
    * single-label pattern on the grounds that the iterator already selected the type, which a polymorphic
@@ -1432,6 +1545,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    */
   private Iterator<Identifiable> lookupByKey(final TypeIndex index, final String label, final String[] propertyNames,
       final Object[] propertyValues) {
+    // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, where the index holds each under a key of its own: the keys
+    // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
+    if (hasLossyDecimalKey(index, propertyValues))
+      return rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
+          FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true);
     final Iterator<Identifiable> cursor;
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     try {
@@ -1839,19 +1957,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * (multiple labels, all required).
    */
   private List<String> resolveEffectiveLabels(final Result currentInputResult) {
-    final List<String> staticLabels = pattern.getLabels();
     if (!pattern.hasDynamicLabels())
-      return staticLabels;
-
-    final List<String> result = new ArrayList<>(staticLabels.size() + pattern.getDynamicLabels().size());
-    result.addAll(staticLabels);
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynExpr : pattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(result, evaluator.evaluate(dynExpr, currentInputResult, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && pattern.isLabelDisjunction() ? List.of() : result;
+      return pattern.getLabels();
+    return DynamicNodeLabels.resolveForMatch(pattern, currentInputResult, evaluator, context);
   }
 
   /**

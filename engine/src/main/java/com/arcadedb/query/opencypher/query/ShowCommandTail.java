@@ -73,8 +73,15 @@ public final class ShowCommandTail {
   /** What the rows of a tail are accounted as, in the message of a limit they exceed. */
   private static final String OPERATION      = "SHOW command result";
 
-  /** The rows of a {@code SHOW} command: the column names, and one list of values per row, positionally aligned. */
-  public record Table(List<String> fields, List<List<Object>> rows) {
+  /**
+   * The rows of a {@code SHOW} command: the column names, and one list of values per row, positionally aligned.
+   * {@code defaultFields} are the columns the bare command answers, which a {@code WHERE} with no {@code YIELD} answers too (issue
+   * #13924): {@code fields} when the command has no more columns than those.
+   */
+  public record Table(List<String> fields, List<List<Object>> rows, List<String> defaultFields) {
+    public Table(final List<String> fields, final List<List<Object>> rows) {
+      this(fields, rows, fields);
+    }
   }
 
   private ShowCommandTail() {
@@ -143,6 +150,20 @@ public final class ShowCommandTail {
    */
   public static Table apply(final BasicDatabase database, final String query, final List<String> fields,
       final List<List<Object>> rows, final Map<String, Object> parameters) {
+    return apply(database, query, fields, rows, parameters, fields);
+  }
+
+  /**
+   * {@link #apply(BasicDatabase, String, List, List, Map)} for a command whose default columns are fewer than the ones it can
+   * answer. A tail that starts with {@code WHERE} and has no {@code YIELD} is evaluated over every column of {@code fields}, so the
+   * predicate may read any of them, and answers {@code defaultFields} only, as the bare command does (issue #13924). A {@code YIELD}
+   * chooses its own columns, whatever the defaults are.
+   *
+   * @param defaultFields the columns the bare command answers, a subset of {@code fields} in the order they are answered; null for
+   *                      all of {@code fields}
+   */
+  public static Table apply(final BasicDatabase database, final String query, final List<String> fields,
+      final List<List<Object>> rows, final Map<String, Object> parameters, final List<String> defaultFields) {
     if (database == null || query == null)
       return new Table(fields, rows);
 
@@ -175,7 +196,7 @@ public final class ShowCommandTail {
     while (mentions(tail, rowVariable))
       rowVariable = rowVariable + "_";
 
-    final Rewrite rewrite = rewrite(query, tail, fields, rowsParameter, rowVariable);
+    final Rewrite rewrite = rewrite(query, tail, fields, defaultFields != null ? defaultFields : fields, rowsParameter, rowVariable);
 
     final List<List<Object>> filtered = new ArrayList<>();
     List<String> rowFields = null;
@@ -229,7 +250,7 @@ public final class ShowCommandTail {
   }
 
   private static Rewrite rewrite(final String query, final List<Token> tail, final List<String> fields,
-      final String rowsParameter, final String rowVariable) {
+      final List<String> defaultFields, final String rowsParameter, final String rowVariable) {
     final StringBuilder rewritten = new StringBuilder(query.length() + 64);
     rewritten.append("UNWIND $").append(rowsParameter).append(" AS ").append(rowVariable).append(" WITH ");
 
@@ -240,9 +261,9 @@ public final class ShowCommandTail {
 
     final Token first = tail.getFirst();
     if (first.getType() == Cypher25Lexer.WHERE) {
-      // WHERE alone keeps every column the command declares.
-      rewritten.append(' ').append(textOf(query, tail)).append(" RETURN ").append(backticked(fields));
-      return new Rewrite(rewritten.toString(), fields);
+      // WHERE alone reads every column the command declares and answers the default ones (issue #13924)
+      rewritten.append(' ').append(textOf(query, tail)).append(" RETURN ").append(backticked(defaultFields));
+      return new Rewrite(rewritten.toString(), defaultFields);
     }
 
     // YIELD: its items, ORDER BY, SKIP, LIMIT and WHERE are WITH's, one keyword apart.
@@ -257,13 +278,23 @@ public final class ShowCommandTail {
     }
 
     final List<String> yielded = projectedNames(query, itemsOf(yieldClause), fields);
-    rewritten.append(" RETURN ").append(yielded != null ? backticked(yielded) : "*");
+    if (yielded == null) {
+      // A bare YIELD * projects the columns the command declares, in the order it declares them. The engine
+      // answers the columns of a RETURN * sorted by name, which is what Neo4j does for the variables of a scope,
+      // but the columns of a SHOW command are not the variables of a scope: they are the ones the command
+      // declares, and a client that reads them positionally reads the wrong value under the wrong name when
+      // they are sorted (issue #13861).
+      rewritten.append(" RETURN ").append(backticked(fields));
+      return new Rewrite(rewritten.toString(), fields);
+    }
+    rewritten.append(" RETURN ").append(backticked(yielded));
     return new Rewrite(rewritten.toString(), yielded);
   }
 
   /**
    * The names the projection produces, in order, or null when it is a bare {@code *} - whose columns are whatever
-   * is in scope, which only the engine can say.
+   * is in scope. The {@code YIELD} of a SHOW command projects the columns the command declares instead, in the
+   * order it declares them (issue #13861); a {@code RETURN *} leaves them to the engine.
    */
   private static List<String> projectedNames(final String query, List<Token> items, final List<String> fields) {
     // DISTINCT belongs to the clause, not to the item after it: RETURN DISTINCT name projects a column called

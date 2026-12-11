@@ -27,6 +27,12 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpRequest;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 
@@ -42,6 +48,14 @@ import java.util.logging.Level;
  * identity and the second is a claim with no proof. A blank or absent token attaches NEITHER: the correct request for a cluster
  * configured without one carries no credentials at all, which a server that does not require authentication accepts and one that
  * does refuses.
+ * <p>
+ * <b>The two forms of the principal</b> (issue #13941). A header value is read back as it was written only when it is printable
+ * ASCII: anything else arrives as another string, or cannot be sent at all. A name made of printable ASCII travels as it is in
+ * {@value #FORWARDED_USER_HEADER}, the form every release reads. Any other name a user can be stored under travels in
+ * {@value #FORWARDED_USER_ENCODED_HEADER} as the unpadded Base64url of its UTF-8 bytes, and {@link #forwardedUserOf} gives the
+ * receiving node the name back. A header of its own, rather than a marker inside the first one, is what keeps a cluster safe
+ * while it is upgraded node by node: a node that predates the encoded form does not read that header, finds a token with no
+ * principal and refuses the request, where a marker would have been looked up as a user name. Exactly one of the two is sent.
  * <p>
  * <b>The one other shape</b> is {@link #newRelayRequest}: a forward that relays the CLIENT's own {@code Authorization} header
  * (Basic or an API token) instead of asserting a principal by name, because the leader can check those itself and an API token
@@ -72,6 +86,11 @@ public final class PeerRequest {
   public static final String CLUSTER_TOKEN_HEADER  = "X-ArcadeDB-Cluster-Token";
   /** Names the principal the hop acts for; read by the receiving node only under a valid {@link #CLUSTER_TOKEN_HEADER}. */
   public static final String FORWARDED_USER_HEADER = "X-ArcadeDB-Forwarded-User";
+  /**
+   * Names the principal as {@link #FORWARDED_USER_HEADER} does, for a name that header cannot carry as it is written: the unpadded
+   * Base64url of the UTF-8 bytes of the name. Sent in place of {@link #FORWARDED_USER_HEADER}, never with it.
+   */
+  public static final String FORWARDED_USER_ENCODED_HEADER = "X-ArcadeDB-Forwarded-User-Encoded";
   /** The principal every cluster-internal RPC that acts for the cluster itself, rather than for a caller, names. */
   public static final String FORWARDED_ROOT_USER   = "root";
 
@@ -104,11 +123,15 @@ public final class PeerRequest {
       final String clusterToken, final String forwardedUser) {
     final URI uri = URI.create(url);
     final boolean credentials = carriesCredentials(clusterToken, forwardedUser, url);
+    final String encodedUser = credentials ? encodedFormOf(forwardedUser) : null;
     noticePlainFallback(sslEnabled, credentials, uri, dial, what);
     final HttpRequest.Builder builder = HttpRequest.newBuilder().uri(uri);
     if (credentials) {
       builder.header(CLUSTER_TOKEN_HEADER, clusterToken);
-      builder.header(FORWARDED_USER_HEADER, forwardedUser);
+      if (encodedUser == null)
+        builder.header(FORWARDED_USER_HEADER, forwardedUser);
+      else
+        builder.header(FORWARDED_USER_ENCODED_HEADER, encodedUser);
     }
     return builder;
   }
@@ -154,11 +177,15 @@ public final class PeerRequest {
       throw new IOException("Invalid peer URL: " + url, e);
     }
     final boolean credentials = carriesCredentials(clusterToken, forwardedUser, url);
+    final String encodedUser = credentials ? encodedFormOf(forwardedUser) : null;
     noticePlainFallback(sslEnabled, credentials, uri, dial, what);
     final HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
     if (credentials) {
       connection.setRequestProperty(CLUSTER_TOKEN_HEADER, clusterToken);
-      connection.setRequestProperty(FORWARDED_USER_HEADER, forwardedUser);
+      if (encodedUser == null)
+        connection.setRequestProperty(FORWARDED_USER_HEADER, forwardedUser);
+      else
+        connection.setRequestProperty(FORWARDED_USER_ENCODED_HEADER, encodedUser);
     }
     return connection;
   }
@@ -171,19 +198,73 @@ public final class PeerRequest {
   /**
    * Whether the request carries the pair. A token with no principal is refused rather than sent as half a pair or patched up as
    * root: a dial that relays a caller's identity and lost it must fail, never act with more authority. So is a principal whose
-   * name cannot be written into the header as it is (see {@link UserNameCheck#carriedNameProblem}): this is the one place every
-   * forwarded principal passes through.
+   * name no user can be created under (see {@link UserNameCheck#storedNameProblem}): this is the one place every forwarded
+   * principal passes through. Every name a user can be created under is carried, in one of the two forms of the class note.
    */
   private static boolean carriesCredentials(final String clusterToken, final String forwardedUser, final String url) {
     if (!hasToken(clusterToken))
       return false;
     if (forwardedUser == null || forwardedUser.isBlank())
       throw new IllegalArgumentException("A peer request carrying the cluster token must name the principal it acts for (" + url + ")");
-    final String problem = UserNameCheck.carriedNameProblem(forwardedUser);
+    final String problem = UserNameCheck.storedNameProblem(forwardedUser);
     if (problem != null)
       throw new IllegalArgumentException(
           "The principal a peer request acts for cannot be named in a header: the user name " + problem);
     return true;
+  }
+
+  /**
+   * The value of {@link #FORWARDED_USER_ENCODED_HEADER} for a name {@link #FORWARDED_USER_HEADER} cannot carry as it is written,
+   * or {@code null} for a name that travels as it is. A name that is not well-formed Unicode text (a surrogate with no pair) is
+   * refused: encoding it would put another name on the wire.
+   */
+  private static String encodedFormOf(final String forwardedUser) {
+    if (UserNameCheck.carriedNameProblem(forwardedUser) == null)
+      return null;
+    final ByteBuffer utf8;
+    try {
+      utf8 = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT).encode(CharBuffer.wrap(forwardedUser));
+    } catch (final CharacterCodingException e) {
+      throw new IllegalArgumentException(
+          "The principal a peer request acts for cannot be named in a header: the user name is not well-formed Unicode text");
+    }
+    final byte[] bytes = new byte[utf8.remaining()];
+    utf8.get(bytes);
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+  }
+
+  /**
+   * The principal a peer request names, from the two headers it can be named in: the receiving side of the two forms of the class
+   * note. To be called only for a request whose cluster token has been checked.
+   *
+   * @param plain   the value of {@link #FORWARDED_USER_HEADER}, or {@code null} when the request has none
+   * @param encoded the value of {@link #FORWARDED_USER_ENCODED_HEADER}, or {@code null} when the request has none
+   *
+   * @return the name, or {@code null} when the request names no principal
+   *
+   * @throws IllegalArgumentException when both headers are present, or the encoded one is not the Base64url of well-formed UTF-8
+   *                                  text; the message never quotes a header
+   */
+  public static String forwardedUserOf(final String plain, final String encoded) {
+    if (encoded == null)
+      return plain;
+    if (plain != null)
+      throw new IllegalArgumentException("The principal of a peer request is named twice");
+    final byte[] bytes;
+    try {
+      bytes = Base64.getUrlDecoder().decode(encoded.strip());
+    } catch (final IllegalArgumentException e) {
+      throw new IllegalArgumentException("The encoded principal of a peer request is not Base64url");
+    }
+    if (bytes.length == 0)
+      throw new IllegalArgumentException("The encoded principal of a peer request is empty");
+    try {
+      return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+    } catch (final CharacterCodingException e) {
+      throw new IllegalArgumentException("The encoded principal of a peer request is not UTF-8 text");
+    }
   }
 
   /** Said only when there is a token to leak: a plain dial with no credentials puts no shared secret on the wire. */

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.remote.grpc;
 
+import com.arcadedb.exception.NeedRetryException;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -59,12 +60,17 @@ class RemoteGrpcServerOptionalClientTlsIT extends MutualTlsServerFixture {
   /**
    * OPTIONAL makes the certificate optional, not its verification: a certificate the client does present (an authority named
    * like the trusted one gets past the client's issuer filter) is checked, and refused when it does not chain to the bundle.
+   * Refused with a certificate alert, {@code bad_certificate}, so the client reports a permanent {@link SecurityException}
+   * rather than a failure worth repeating (issue #15221): the server used to answer with the generic {@code internal_error}
+   * alert.
    */
   @Test
   void aPresentedCertificateFromAnAuthorityImpersonatingTheTrustedOneIsRefused() {
     final RemoteGrpcServer server = connect(forgedClient);
-    assertThatThrownBy(server::listDatabases).isInstanceOf(RuntimeException.class)
-        .hasMessageMatching("(?is).*\\b(ssl|tls)\\b.*")
+    assertThatThrownBy(server::listDatabases).isInstanceOf(SecurityException.class)
+        .isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("client certificate").hasMessageContaining("mutual TLS")
         .hasMessageNotContaining("Authentication");
+    assertRefusedAsABadCertificate(server);
   }
 }

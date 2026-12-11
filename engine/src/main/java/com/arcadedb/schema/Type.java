@@ -223,6 +223,9 @@ public enum Type {
     TYPES_BY_USERTYPE.put(OffsetTime.class, OFFSET_TIME);
     TYPES_BY_USERTYPE.put(LocalTime.class, LOCAL_TIME);
     TYPES_BY_USERTYPE.put(CypherDuration.class, DURATION);
+    // What a declared DURATION property converts, and an undeclared one stores as a duration (issue #13935)
+    TYPES_BY_USERTYPE.put(Duration.class, DURATION);
+    TYPES_BY_USERTYPE.put(Period.class, DURATION);
 
     BYTE.castable.add(BOOLEAN);
     SHORT.castable.addAll(Arrays.asList(BOOLEAN, BYTE));
@@ -565,8 +568,71 @@ public enum Type {
     return switch (keyType) {
       case BinaryTypes.TYPE_LIST -> value instanceof Collection || value.getClass().isArray();
       case BinaryTypes.TYPE_MAP -> value instanceof Map;
+      // a LINK is read from a record or a RID, or from the text of a RID
+      case BinaryTypes.TYPE_RID, BinaryTypes.TYPE_COMPRESSED_RID -> value instanceof Identifiable || value instanceof String text && RID.is(text);
+      // a BINARY is also read from a list of numbers, the form a JSON array of bytes arrives in (issue #6061 follow-up)
+      case BinaryTypes.TYPE_BINARY -> value instanceof byte[] || value instanceof Binary
+          || (value instanceof Collection<?> || value instanceof JSONArray) && areNumbers((Iterable<?>) value, false);
+      case BinaryTypes.TYPE_DURATION -> value instanceof CypherDuration || value instanceof Duration || value instanceof Period
+          || value instanceof String text && isDurationText(text);
+      case BinaryTypes.TYPE_ARRAY_OF_SHORTS, BinaryTypes.TYPE_ARRAY_OF_INTEGERS, BinaryTypes.TYPE_ARRAY_OF_LONGS -> canBeNumberArrayKey(value, true);
+      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED, BinaryTypes.TYPE_ARRAY_OF_DOUBLES,
+           BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> canBeNumberArrayKey(value, false);
       default -> true;
     };
+  }
+
+  private static boolean isDurationText(final String text) {
+    try {
+      return CypherDuration.parse(text) != null;
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /**
+   * A primitive numeric array, or an array, a collection or a JSON array of numbers: what {@link #convert} reads an ARRAY_OF_* key
+   * from. A null or non-numeric element is refused, as the conversion refuses it. For an integral key type a fractional element is
+   * refused too: the conversion truncates it (1.5 to 1) and the lookup found a key the same predicate does not match without the
+   * index.
+   */
+  private static boolean canBeNumberArrayKey(final Object value, final boolean integral) {
+    if (value instanceof double[] doubles) {
+      if (integral)
+        for (final double element : doubles)
+          if (element != Math.rint(element))
+            return false;
+      return true;
+    }
+    if (value instanceof float[] floats) {
+      if (integral)
+        for (final float element : floats)
+          if (element != Math.rint(element))
+            return false;
+      return true;
+    }
+    if (value.getClass().isArray()) {
+      final Class<?> component = value.getClass().getComponentType();
+      if (component.isPrimitive())
+        return component != boolean.class && component != char.class;
+      return areNumbers(Arrays.asList((Object[]) value), integral);
+    }
+    return (value instanceof Collection<?> || value instanceof JSONArray) && areNumbers((Iterable<?>) value, integral);
+  }
+
+  private static boolean areNumbers(final Iterable<?> elements, final boolean integral) {
+    for (final Object element : elements)
+      if (!(element instanceof Number number) || integral && !isWholeNumber(number))
+        return false;
+    return true;
+  }
+
+  private static boolean isWholeNumber(final Number number) {
+    if (number instanceof Double || number instanceof Float)
+      return number.doubleValue() == Math.rint(number.doubleValue());
+    if (number instanceof BigDecimal decimal)
+      return decimal.signum() == 0 || decimal.stripTrailingZeros().scale() <= 0;
+    return true;
   }
 
   /**
@@ -1314,8 +1380,9 @@ public enum Type {
           // #11025)
           if (isDateProperty(property))
             return dateNumberToLocalDateTime(DateUtils.numberToEpochUnits(number));
-          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324)
-          return DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number));
+          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324), truncated to the precision the column
+          // declares as every other value is, so the value held in memory is the one the column stores (issue #15235)
+          return truncateToPropertyPrecision(DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number)), property);
         } else if (value instanceof LocalDate date) {
           return truncateToPropertyPrecision(date.atStartOfDay(), property);
         } else if (value instanceof Instant instant) {
@@ -2419,15 +2486,33 @@ public enum Type {
   /**
    * True when one operand is a {@code Float} and the other a {@code Double} or {@code BigDecimal} that narrows to it: the pair
    * {@link #numbersEqual} calls equal and the index, which converts a bound to its FLOAT key, finds together (issue #8882).
-   * The ordering operators ask it first, so a value is never equal to a bound and less than it at once (issue #8919). Allocates
-   * nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below 0.10000000149011612), so this
-   * is for comparing a value with a bound, never for sorting.
+   * The ordering operators ask it first, through {@link #equalsLooserThanOrder}, so a value is never equal to a bound and less than it
+   * at once (issue #8919). Allocates nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below
+   * 0.10000000149011612), so this is for comparing a value with a bound, never for sorting.
    */
   public static boolean floatNarrowsToOperand(final Number left, final Number right) {
     if (left instanceof Float f)
       return narrowsTo(f, right);
     if (right instanceof Float f)
       return narrowsTo(f, left);
+    return false;
+  }
+
+  /**
+   * True when {@link #numbersEqual} calls the two numbers equal although comparing their exact values orders them apart: the pair
+   * {@link #floatNarrowsToOperand} answers, and a DOUBLE against a DECIMAL it equals, which is as loose as the double's ulp for a
+   * decimal of at most {@link #MAX_DOUBLE_DIGITS} digits (see {@link #doubleEqualsDecimal}, issue #14700). The ordering operators and
+   * BETWEEN ask it first, so a value is never equal to a bound and above or below it at once. The same pairs are the ones a DECIMAL
+   * index key has to be found by, see {@code FloatingKeyBound}. The relation is not transitive, so this is for comparing a value with
+   * a bound, never for sorting. Allocates nothing.
+   */
+  public static boolean equalsLooserThanOrder(final Number left, final Number right) {
+    if (floatNarrowsToOperand(left, right))
+      return true;
+    if (left instanceof Double d && right instanceof BigDecimal bd)
+      return doubleEqualsDecimal(d, bd);
+    if (left instanceof BigDecimal bd && right instanceof Double d)
+      return doubleEqualsDecimal(d, bd);
     return false;
   }
 
