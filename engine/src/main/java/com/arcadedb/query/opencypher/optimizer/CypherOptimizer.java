@@ -790,14 +790,19 @@ public class CypherOptimizer {
     return false;
   }
 
-  /** The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan. */
+  /**
+   * The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan. Null, which declines the
+   * statement to the ordinary pipeline, for a pattern that names no node: buildPhysicalPlan() has declined one already, so this is only
+   * a guard for the day it does not.
+   */
   private static PhysicalPlan noRowsPlan(final LogicalPlan logicalPlan) {
+    if (logicalPlan.getPatternNodes().isEmpty())
+      return null;
+
     final List<String> labels = new ArrayList<>();
     for (final LogicalNode node : logicalPlan.getPatternNodes().values())
       labels.addAll(node.getLabels());
 
-    // Never empty here: buildPhysicalPlan() declines a plan with no named node (getNodes()) before it asks for this one, and every named node
-    // is a pattern node as well
     final LogicalNode first = logicalPlan.getPatternNodes().values().iterator().next();
     return new PhysicalPlan(logicalPlan, new AnchorSelection(first.getVariable(), first, 0, 0),
         new NoRowsOperator("the WHERE has a conjunct no row satisfies", labels), 0, 0);

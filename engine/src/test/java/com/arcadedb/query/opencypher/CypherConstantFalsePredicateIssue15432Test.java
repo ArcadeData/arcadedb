@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #15432: a conjunct of the WHERE that is never true - the literal {@code false}, a {@code null}, a comparison of
@@ -136,6 +138,25 @@ class CypherConstantFalsePredicateIssue15432Test extends TestHelper {
     assertThat(count(query, Map.of("on", true))).isEqualTo((long) SESSIONS * 3);
     assertThat(count(query, Map.of("on", false))).isZero();
     assertThat(count(query, Map.of("on", true))).isEqualTo((long) SESSIONS * 3);
+  }
+
+  @Test
+  void aParameterThatIsNotABooleanIsDecidedAsItIsForEveryRow() {
+    // The predicate that reads no row takes the truth rule of the one that does: a text or a number is a type error, a list is true
+    // when it holds an item, so deciding it once changes neither the error nor the answer
+    for (final Object value : new Object[] { "a", 1 }) {
+      assertThatThrownBy(() -> count("MATCH (a:Session) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", value)))
+          .as("row independent, " + value).isInstanceOf(TypeMismatchException.class).hasMessageContaining("expected Boolean");
+      assertThatThrownBy(() -> count("MATCH (a:Session) WHERE $p AND a.id >= 0 MATCH (w:Session) RETURN count(*) AS c", Map.of("p", value)))
+          .as("row dependent, " + value).isInstanceOf(TypeMismatchException.class).hasMessageContaining("expected Boolean");
+    }
+    assertThat(count("MATCH (a:Session) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", List.of(1))))
+        .isEqualTo((long) SESSIONS * SESSIONS);
+    assertThat(count("MATCH (a:Session) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", List.of()))).isZero();
+
+    // An input with no row never evaluates it, so it does not raise
+    database.getSchema().createVertexType("Nobody");
+    assertThat(count("MATCH (a:Nobody) WHERE $p MATCH (w:Session) RETURN count(*) AS c", Map.of("p", "a"))).isZero();
   }
 
   @Test
