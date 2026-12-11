@@ -33,6 +33,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -341,7 +342,10 @@ class PropertyTypeConversionTest {
     void listAndMapOfDatetimeElementsAreNarrowedToTheDeclaredPrecision() {
       final LocalDateTime[] values = { LocalDateTime.of(2024, 1, 1, 10, 0, 0, 987654321),
           LocalDateTime.of(1969, 12, 31, 23, 59, 59, 987654321) };
-      for (final String declared : new String[] { "DATETIME_SECOND", "DATETIME", "DATETIME_MICROS" }) {
+      final String[] declaredTypes = { "DATETIME_SECOND", "DATETIME", "DATETIME_MICROS" };
+      final ChronoUnit[] precisions = { ChronoUnit.SECONDS, ChronoUnit.MILLIS, ChronoUnit.MICROS };
+      for (int d = 0; d < declaredTypes.length; d++) {
+        final String declared = declaredTypes[d];
         for (final String t : new String[] { "S_" + declared, "I_" + declared }) {
           database.command("sql", "CREATE DOCUMENT TYPE " + t);
           database.command("sql", "CREATE PROPERTY " + t + ".s " + declared);
@@ -363,11 +367,23 @@ class PropertyTypeConversionTest {
               rids.add(database.command("sql",
                       "INSERT INTO " + t + " CONTENT {\"s\": \"" + text + "\", \"l\": [\"" + text + "\"], \"m\": {\"k\": \"" + text
                           + "\"}}").next().getIdentity().get());
+              // the same collections written by an UPDATE of a record that exists, as SET and as CONTENT
+              final RID updatedBySet = database.command("sql", "INSERT INTO " + t + " SET s = '" + text + "'").next().getIdentity()
+                  .get();
+              database.command("sql", "UPDATE " + updatedBySet + " SET l = ['" + text + "'], m = {'k': '" + text + "'}").close();
+              rids.add(updatedBySet);
+              final RID updatedByContent = database.command("sql", "INSERT INTO " + t + " SET s = '" + text + "'").next()
+                  .getIdentity().get();
+              database.command("sql",
+                  "UPDATE " + updatedByContent + " CONTENT {\"s\": \"" + text + "\", \"l\": [\"" + text + "\"], \"m\": {\"k\": \""
+                      + text + "\"}}").close();
+              rids.add(updatedByContent);
             }
           });
           reopenDatabase();
 
           final Object scalar = read(rids.getFirst(), "s");
+          assertThat(scalar).as(declared + " scalar " + text).isEqualTo(value.truncatedTo(precisions[d]));
           for (final RID rid : rids) {
             assertThat(read(rid, "s")).as(declared + " scalar " + text).isEqualTo(scalar);
             assertThat(((List<?>) read(rid, "l")).getFirst()).as(declared + " list " + text).isEqualTo(scalar);
@@ -378,8 +394,8 @@ class PropertyTypeConversionTest {
               .next().<Number>getProperty("c").longValue();
           final long index = database.query("sql", "SELECT count(*) AS c FROM I_" + declared + " WHERE l CONTAINS ?", scalar)
               .next().<Number>getProperty("c").longValue();
-          assertThat(scan).as(declared + " scan " + text).isEqualTo(3);
-          assertThat(index).as(declared + " index " + text).isEqualTo(3);
+          assertThat(scan).as(declared + " scan " + text).isEqualTo(5);
+          assertThat(index).as(declared + " index " + text).isEqualTo(5);
 
           database.transaction(() -> {
             database.command("sql", "DELETE FROM S_" + declared).close();
