@@ -37,6 +37,7 @@ import com.arcadedb.query.sql.parser.AlterMaterializedViewStatement;
 import com.arcadedb.query.sql.parser.AlterPropertyStatement;
 import com.arcadedb.query.sql.parser.AlterTimeSeriesTypeStatement;
 import com.arcadedb.query.sql.parser.AlterTypeStatement;
+import com.arcadedb.query.sql.parser.CastExpression;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.ArrayConcatExpression;
 import com.arcadedb.query.sql.parser.ArrayConcatExpressionElement;
@@ -96,6 +97,7 @@ import com.arcadedb.query.sql.parser.DropMaterializedViewStatement;
 import com.arcadedb.query.sql.parser.DropPropertyStatement;
 import com.arcadedb.query.sql.parser.DropTriggerStatement;
 import com.arcadedb.query.sql.parser.DropTypeStatement;
+import com.arcadedb.query.sql.parser.EmptyStatement;
 import com.arcadedb.query.sql.parser.EqualsCompareOperator;
 import com.arcadedb.query.sql.parser.ExplainStatement;
 import com.arcadedb.query.sql.parser.ExportDatabaseStatement;
@@ -493,7 +495,8 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
    */
   @Override
   public Statement visitParse(final SQLParser.ParseContext ctx) {
-    return (Statement) visit(ctx.statement());
+    // A text with no statement in it (empty, ';' or only comments) is an empty statement, which answers no rows
+    return ctx.statement() == null ? new EmptyStatement() : (Statement) visit(ctx.statement());
   }
 
   /**
@@ -2265,12 +2268,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   @Override
   public FromItem visitFromRids(final SQLParser.FromRidsContext ctx) {
     final FromItem fromItem = new FromItem();
-    fromItem.rids = new ArrayList<>();
-
-    for (final SQLParser.RidContext ridCtx : ctx.rid()) {
-      fromItem.rids.add((Rid) visit(ridCtx));
-    }
-
+    fromItem.rids = ridsOf(ctx);
     return fromItem;
   }
 
@@ -2280,13 +2278,21 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   @Override
   public FromItem visitFromRidArray(final SQLParser.FromRidArrayContext ctx) {
     final FromItem fromItem = new FromItem();
-    fromItem.rids = new ArrayList<>();
-
-    for (final SQLParser.RidContext ridCtx : ctx.rid()) {
-      fromItem.rids.add((Rid) visit(ridCtx));
-    }
-
+    fromItem.rids = ridsOf(ctx);
     return fromItem;
+  }
+
+  /**
+   * The RIDs of a FROM list, in order. The list is one pass over the children of the rule, in a list of the size the RIDs and their
+   * commas leave: it is the target of statements with thousands of them, parsed on every execution (issue #13239).
+   */
+  private List<Rid> ridsOf(final ParserRuleContext list) {
+    final int children = list.getChildCount();
+    final List<Rid> rids = new ArrayList<>(children / 2 + 1);
+    for (int i = 0; i < children; i++)
+      if (list.getChild(i) instanceof SQLParser.RidContext rid)
+        rids.add(visitRid(rid));
+    return rids;
   }
 
   /**
@@ -2705,8 +2711,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
           final SQLParser.BaseExpressionContext baseCtx = ((SQLParser.BaseContext) mathCtx).baseExpression();
           if (baseCtx instanceof final SQLParser.ParenthesizedStmtContext parenCtx) {
             if (parenCtx.statement() != null) {
-              // IN (SELECT ...) - extract the subquery
-              condition.rightStatement = (SelectStatement) visit(parenCtx.statement());
+              // IN (SELECT ...), IN (MATCH ...), IN (TRAVERSE ...) - extract the subquery
+              final Object subquery = visit(parenCtx.statement());
+              if (!(subquery instanceof SelectStatement) && !(subquery instanceof MatchStatement) && !(subquery instanceof TraverseStatement))
+                throw new CommandSQLParsingException("The right side of IN takes a list or a SELECT, MATCH or TRAVERSE sub-query, got: " + subquery);
+              condition.rightStatement = (Statement) subquery;
               return condition;
             }
           }
@@ -3421,6 +3430,37 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   @Override
   public MathExpression visitBase(final SQLParser.BaseContext ctx) {
     return (MathExpression) visit(ctx.baseExpression());
+  }
+
+  /**
+   * {@code x::type} (issue #13384): the operand is the whole math expression to the left, which binds looser than the cast.
+   */
+  @Override
+  public MathExpression visitCastSuffix(final SQLParser.CastSuffixContext ctx) {
+    final Expression operand = new Expression();
+    operand.mathExpression = (MathExpression) visit(ctx.mathExpression());
+    // one word, or two as in DOUBLE PRECISION
+    final StringBuilder typeName = new StringBuilder();
+    for (final SQLParser.IdentifierContext word : ctx.identifier()) {
+      if (typeName.length() > 0)
+        typeName.append(' ');
+      typeName.append(word.getText());
+    }
+    return new CastExpression(operand, typeName.toString());
+  }
+
+  /**
+   * {@code CAST(x AS type)}: the first identifier is the function name, the rest (one word, or two as in DOUBLE PRECISION) the type.
+   */
+  @Override
+  public MathExpression visitCastFunction(final SQLParser.CastFunctionContext ctx) {
+    final StringBuilder typeName = new StringBuilder();
+    for (int i = 1; i < ctx.identifier().size(); i++) {
+      if (typeName.length() > 0)
+        typeName.append(' ');
+      typeName.append(ctx.identifier(i).getText());
+    }
+    return new CastExpression((Expression) visit(ctx.expression()), typeName.toString());
   }
 
   /**
@@ -4782,17 +4822,34 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     if (ctx.expression() != null) {
       rid.expression = (Expression) visit(ctx.expression());
       rid.legacy = false;
-    } else {
+    } else if (ctx.bucket != null && ctx.position != null) {
       // Legacy format: #bucket:position or bucket:position (supports negative numbers)
-      final List<SQLParser.IntegerContext> integers = ctx.integer();
-      if (integers.size() == 2) {
-        rid.bucket = (PInteger) visit(integers.get(0));
-        rid.position = (PInteger) visit(integers.get(1));
-        rid.legacy = true;
-      }
+      rid.bucket = ridPart(ctx.bucketSign, ctx.bucket);
+      rid.position = ridPart(ctx.positionSign, ctx.position);
+      rid.legacy = true;
     }
 
     return rid;
+  }
+
+  /**
+   * One of the two numbers of a RID, with its sign if it has one. They are read in decimal, as the RID's own text form
+   * ({@code #12:10}, {@code new RID("#12:010")}) is: a record address, not a numeric literal, so {@code #12:010} is
+   * {@code #12:10} and not the octal {@code #12:8} (issue #12082). Read off the tokens of the RID, because a list of thousands of
+   * them is the FROM target of a statement parsed on every execution (issue #13239).
+   */
+  private static PInteger ridPart(final Token sign, final Token digits) {
+    final PInteger part = new PInteger();
+    final String text = sign == null ? digits.getText() : "-" + digits.getText();
+
+    try {
+      part.setValue(Integer.parseInt(text));
+    } catch (final NumberFormatException e) {
+      // If it's too large for int, try long
+      part.setValue(Long.parseLong(text));
+    }
+
+    return part;
   }
 
   /**
@@ -4913,26 +4970,6 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       pInt.setValue(parseIntegerLiteral(text));
     } catch (final NumberFormatException e) {
       throw new CommandSQLParsingException("Invalid integer: " + text);
-    }
-
-    return pInt;
-  }
-
-  /**
-   * Visit integer (positive or negative integer for RIDs). The parts of a RID are read in decimal, as the RID's own text form
-   * ({@code #12:10}, {@code new RID("#12:010")}) is: a record address, not a numeric literal, so {@code #12:010} is
-   * {@code #12:10} and not the octal {@code #12:8} (issue #12082).
-   */
-  @Override
-  public PInteger visitInteger(final SQLParser.IntegerContext ctx) {
-    final PInteger pInt = new PInteger();
-    final String text = ctx.getText();  // Includes optional MINUS sign
-
-    try {
-      pInt.setValue(Integer.parseInt(text));
-    } catch (final NumberFormatException e) {
-      // If it's too large for int, try long
-      pInt.setValue(Long.parseLong(text));
     }
 
     return pInt;
@@ -7835,21 +7872,32 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     final LetStatement stmt = new LetStatement();
     final SQLParser.LetStatementContext letCtx = ctx.letStatement();
 
-    // Process the first let item
-    final SQLParser.LetItemContext firstItem = letCtx.letItem(0);
-    stmt.variableName = (Identifier) visit(firstItem.identifier());
-
-    if (firstItem.expression() != null) {
-      stmt.expression = (Expression) visit(firstItem.expression());
-    } else if (firstItem.statement() != null) {
-      stmt.statement = (Statement) visit(firstItem.statement());
-    }
-
-    // Note: JavaCC LetStatement only stores one variable
-    // If there are multiple let items, we would need to create multiple LetStatements
-    // For now, matching JavaCC behavior and using only the first item
+    // Every item is built by the one helper, so the first assignment and the ones after it cannot drift apart. The items
+    // after the first one used to be dropped here: in `LET $a = 1, $b = 2` the second variable stayed undefined and every
+    // read of it answered null (issue #14045).
+    final List<SQLParser.LetItemContext> itemContexts = letCtx.letItem();
+    final LetItem first = letStatementItem(itemContexts.get(0));
+    stmt.variableName = first.getVarName();
+    stmt.expression = first.getExpression();
+    stmt.statement = first.getQuery();
+    for (int i = 1; i < itemContexts.size(); i++)
+      stmt.additionalItems.add(letStatementItem(itemContexts.get(i)));
 
     return stmt;
+  }
+
+  /**
+   * One assignment of a LET statement: the variable and what it takes, an expression or a statement. Unlike the item of a
+   * LET clause ({@link #visitLetItem}), a parenthesized statement stays the expression the grammar read it as.
+   */
+  private LetItem letStatementItem(final SQLParser.LetItemContext itemCtx) {
+    final LetItem item = new LetItem();
+    item.setVarName((Identifier) visit(itemCtx.identifier()));
+    if (itemCtx.expression() != null)
+      item.setExpression((Expression) visit(itemCtx.expression()));
+    else if (itemCtx.statement() != null)
+      item.setQuery((Statement) visit(itemCtx.statement()));
+    return item;
   }
 
   /**

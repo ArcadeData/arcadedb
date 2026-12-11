@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
@@ -36,6 +37,9 @@ public class ContainsValueCondition extends BooleanExpression {
   protected ContainsValueOperator operator;
   public BooleanExpression     condition;
   public Expression            expression;
+  // DERIVED FROM condition ON FIRST USE: WHETHER ITS VERDICT ON A RECORD CAN BE REMEMBERED (FilterVerdictCache, ISSUE #13963).
+  // TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean conditionCacheable;
 
   public ContainsValueCondition() {
   }
@@ -45,8 +49,9 @@ public class ContainsValueCondition extends BooleanExpression {
     final Object leftValue = left.execute(currentRecord, context);
     if (leftValue instanceof Map map) {
       if (condition != null) {
+        final FilterVerdictCache verdicts = verdictCache(context);
         for (final Object o : map.values()) {
-          if (matches(o, context)) {
+          if (matches(o, verdicts, context)) {
             return true;
           }
         }
@@ -65,8 +70,9 @@ public class ContainsValueCondition extends BooleanExpression {
     final Object leftValue = left.execute(currentRecord, context);
     if (leftValue instanceof Map map) {
       if (condition != null) {
+        final FilterVerdictCache verdicts = verdictCache(context);
         for (final Object o : map.values()) {
-          if (matches(o, context)) {
+          if (matches(o, verdicts, context)) {
             return true;
           }
         }
@@ -82,11 +88,13 @@ public class ContainsValueCondition extends BooleanExpression {
 
   /**
    * Evaluates the condition on one map value the way {@code CONTAINS (condition)} reads a list item: a record or a map is the
-   * current record, any other value is {@code @this}.
+   * current record, any other value is {@code @this}. The verdict on a record is remembered in {@code verdicts} for the
+   * execution (issue #13963).
    */
-  private boolean matches(final Object value, final CommandContext context) {
+  @SuppressWarnings("unchecked")
+  private boolean matches(final Object value, final FilterVerdictCache verdicts, final CommandContext context) {
     if (value instanceof Identifiable identifiable)
-      return isTrue(condition.evaluate(identifiable, context));
+      return FilterVerdictCache.matches(condition, identifiable, verdicts, context);
     if (value instanceof Result result)
       return isTrue(condition.evaluate(result, context));
     if (value instanceof Map map)
@@ -117,6 +125,16 @@ public class ContainsValueCondition extends BooleanExpression {
     } else {
       expression.toString(params, builder);
     }
+  }
+
+  /** The verdicts of {@code condition} on records, remembered for the execution, or {@code null} when they cannot be. */
+  private FilterVerdictCache verdictCache(final CommandContext context) {
+    Boolean cacheable = conditionCacheable;
+    if (cacheable == null) {
+      cacheable = FilterVerdictCache.isCacheable(condition);
+      conditionCacheable = cacheable;
+    }
+    return cacheable ? FilterVerdictCache.of(context) : null;
   }
 
   @Override

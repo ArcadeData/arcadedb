@@ -45,6 +45,7 @@ import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.schema.Property;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RWLockContext;
 
@@ -62,12 +63,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
@@ -382,8 +386,15 @@ public class RemoteHttpComponent extends RWLockContext {
     this.stickyTransactionServer = server;
   }
 
+  /**
+   * The server the open remote transaction is bound to, or {@code null} outside one. An HTTP session lives on the node that
+   * answered {@code begin}, so every request of the transaction (commands, queries, commit, rollback) has to reach that node
+   * whatever the strategy: under {@code ROUND_ROBIN} a command that was leader-preferred went to the leader while the session was
+   * on the node the client is connected to, and the leader answered "Remote transaction ... not found or expired" (issue #13330).
+   * Set by {@code RemoteDatabase.begin()} and released with the session.
+   */
   private Pair<String, Integer> getStickyPin() {
-    return connectionStrategy == CONNECTION_STRATEGY.STICKY ? stickyTransactionServer : null;
+    return stickyTransactionServer;
   }
 
   Pair<String, Integer> getLeaderServer() {
@@ -439,7 +450,7 @@ public class RemoteHttpComponent extends RWLockContext {
     return getNextReplicaAddress();
   }
 
-  /** The server a raw request ({@link #getUrl(String)}) is routed to: the sticky pin, else the current server. */
+  /** The server a raw request ({@link #getUrl(String)}) is routed to: the server of the open transaction, else the current server. */
   Pair<String, Integer> getRoutedServer() {
     final Pair<String, Integer> pin = getStickyPin();
     return pin != null ? pin : new Pair<>(currentServer, currentPort);
@@ -459,7 +470,7 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   // Routing for query/command traffic. RemoteDatabase.begin/commit/rollback build
-  // their URLs through getUrl() instead - any STICKY routing change must update both paths.
+  // their URLs through getUrl() instead - any transaction pin routing change must update both paths.
   Object httpCommand(final String method,
       final String extendedURL,
       final String operation,
@@ -924,18 +935,28 @@ public class RemoteHttpComponent extends RWLockContext {
    * {@code WHERE fecha = ?} never matched the epoch milliseconds the plain JSON form carried (issue #10908)</li>
    * <li>{@link RID}, and a record that has an identity: {@code {"$rid": "#12:0"}}, a link rather than its text</li>
    * <li>{@link BigDecimal}: {@code {"$decimal": "0.10"}}, rather than a JSON number the server parses as a double</li>
+   * <li>a non-finite {@link Double} or {@link Float} ({@code NaN}, the infinities): {@code {"$double": "NaN"}} or
+   * {@code {"$float": "PosInfinity"}}, with the {@link NonFiniteNumbers} spelling the server writes them with. JSON has no
+   * number for them, and the writer sent {@code null}: the parameter was bound as null, and the value stored was null, with no
+   * error</li>
    * <li>{@code byte[]}: {@code {"$bytes": "<base64>"}}, rather than a list of integers</li>
-   * <li>{@link Date}: {@code {"$datetime": <epoch millis>}}; {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
+   * <li>{@link Date} and {@link Calendar}: {@code {"$datetime": <epoch millis>}}, a {@link Calendar} being the DATETIME the engine
+   * stores it as, rather than the LONG epoch milliseconds the JSON writer sent (issue #13937); {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
    * {@code $localDateTime}, {@code $instant} and {@code $zonedDateTime} with their ISO-8601 text, nanoseconds and zone kept,
    * rather than LONG epoch milliseconds (issue #12187)</li>
    * <li>{@link OffsetDateTime}: {@code $zonedDateTime} with its ISO-8601 offset text, the zone being the fixed offset, so it
    * binds as the {@link ZonedDateTime} of the same instant and offset rather than LONG epoch milliseconds (issue #13181). A
    * predicate binds it exactly as the embedded {@link OffsetDateTime}; an undeclared property stores it as a ZONED_DATETIME
    * that keeps the offset, a declared DATETIME or ZONED_DATETIME property converts it as it converts the embedded value</li>
+   * <li>{@link LocalTime} and {@link OffsetTime}: {@code {"$localTime": "10:15:30"}} and {@code {"$offsetTime": "10:15:30+02:00"}},
+   * their ISO-8601 text with the seconds always spelled, so an undeclared property stores a LOCAL_TIME or an OFFSET_TIME as the
+   * embedded API does, rather than the STRING the plain JSON form was bound as (issue #13937)</li>
    * <li>a document without an identity (an embedded document): a map of its properties, encoded the same way, with its
    * {@code @type}</li>
    * </ul>
-   * Collections and maps are encoded item by item. A server older than a marker sees a map for such a parameter.
+   * Collections, maps and arrays of objects are encoded item by item; a {@code float[]} or {@code double[]} is sent as it is
+   * unless it holds a non-finite element, which is then a marker in the list. A server older than a marker sees a map for such a
+   * parameter.
    * Returns the same map when no parameter needed a marker.
    */
   static Map<String, Object> encodeParameters(final Map<String, Object> params) {
@@ -951,6 +972,10 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   static Object encodeParameter(final Object value) {
+    if (value instanceof Double d && !Double.isFinite(d))
+      return Map.of("$double", NonFiniteNumbers.encode(d));
+    if (value instanceof Float f && !Float.isFinite(f))
+      return Map.of("$float", NonFiniteNumbers.encode(f));
     if (value == null || value instanceof String || value instanceof Number && !(value instanceof BigDecimal) || value instanceof Boolean)
       return value;
     if (value instanceof LocalDate date)
@@ -963,6 +988,8 @@ public class RemoteHttpComponent extends RWLockContext {
       return Map.of("$bytes", Base64.getEncoder().encodeToString(bytes));
     if (value instanceof Date date)
       return Map.of("$datetime", date.getTime());
+    if (value instanceof Calendar calendar)
+      return Map.of("$datetime", calendar.getTimeInMillis());
     if (value instanceof LocalDateTime dateTime)
       return Map.of("$localDateTime", dateTime.toString());
     if (value instanceof Instant instant)
@@ -971,6 +998,10 @@ public class RemoteHttpComponent extends RWLockContext {
       return Map.of("$zonedDateTime", zoned.format(DateTimeFormatter.ISO_ZONED_DATE_TIME));
     if (value instanceof OffsetDateTime offset)
       return Map.of("$zonedDateTime", offset.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+    if (value instanceof LocalTime time)
+      return Map.of("$localTime", DateTimeFormatter.ISO_LOCAL_TIME.format(time));
+    if (value instanceof OffsetTime time)
+      return Map.of("$offsetTime", DateTimeFormatter.ISO_OFFSET_TIME.format(time));
     if (value instanceof Document document) {
       if (document.getIdentity() != null)
         return Map.of("$rid", document.getIdentity().toString());
@@ -1011,6 +1042,44 @@ public class RemoteHttpComponent extends RWLockContext {
           rewritten.put(entry.getKey(), encoded);
       }
       return rewritten != null ? rewritten : value;
+    }
+    if (value instanceof Object[] array) {
+      // The elements of an array of objects are values to encode like the items of a collection: a NaN or an infinity in it is a
+      // marker, as it is alone, and so is every other value JSON cannot carry
+      List<Object> rewritten = null;
+      for (int i = 0; i < array.length; i++) {
+        final Object encoded = encodeParameter(array[i]);
+        if (encoded != array[i] && rewritten == null) {
+          rewritten = new ArrayList<>(array.length);
+          for (int j = 0; j < i; j++)
+            rewritten.add(array[j]);
+        }
+        if (rewritten != null)
+          rewritten.add(encoded);
+      }
+      return rewritten != null ? rewritten : value;
+    }
+    // A primitive array (an embedding) is the value itself unless it holds a number JSON cannot spell: the JSON writer sent null for
+    // that element. Nothing is allocated for an array of finite numbers
+    if (value instanceof float[] floats) {
+      for (int i = 0; i < floats.length; i++)
+        if (!Float.isFinite(floats[i])) {
+          final List<Object> rewritten = new ArrayList<>(floats.length);
+          for (final float f : floats)
+            rewritten.add(Float.isFinite(f) ? (Object) f : Map.of("$float", NonFiniteNumbers.encode(f)));
+          return rewritten;
+        }
+      return value;
+    }
+    if (value instanceof double[] doubles) {
+      for (int i = 0; i < doubles.length; i++)
+        if (!Double.isFinite(doubles[i])) {
+          final List<Object> rewritten = new ArrayList<>(doubles.length);
+          for (final double d : doubles)
+            rewritten.add(Double.isFinite(d) ? (Object) d : Map.of("$double", NonFiniteNumbers.encode(d)));
+          return rewritten;
+        }
+      return value;
     }
     return value;
   }
@@ -1318,8 +1387,8 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   // Routing for raw httpClient.send() callers (RemoteDatabase.begin/commit/rollback).
-  // Regular query/command traffic flows through httpCommand() - any STICKY routing
-  // change must update both paths.
+  // Regular query/command traffic flows through httpCommand() - any transaction pin
+  // routing change must update both paths.
   protected String getUrl(final String command) {
     final Pair<String, Integer> pin = getStickyPin();
     final String host = pin != null ? pin.getFirst() : currentServer;

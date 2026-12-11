@@ -42,6 +42,52 @@ class TerminalParserTest {
     assertThat(split("SELECT 1; SELECT 2")).containsExactly("SELECT 1", " SELECT 2");
   }
 
+  /**
+   * A back-tick quotes an identifier in SQL and in Cypher: what is inside it is part of the name. The splitter used to know
+   * only the two string delimiters, so a name holding a semicolon was cut in two, one holding an apostrophe swallowed the
+   * statements that follow, and one holding a comment marker lost the rest of the line.
+   */
+  @Test
+  void backTickQuotedIdentifierIsNotSplit() {
+    assertThat(split("select `a;b` from T; select 1")).containsExactly("select `a;b` from T", " select 1");
+    assertThat(split("select `it's` from T; select 2; select 3")).containsExactly("select `it's` from T", " select 2", " select 3");
+    assertThat(split("select `a -- b` from T; select 2")).containsExactly("select `a -- b` from T", " select 2");
+    assertThat(split("select `a /* b` from T; select 2")).containsExactly("select `a /* b` from T", " select 2");
+    assertThat(split("select `a{b` from T; select 2")).containsExactly("select `a{b` from T", " select 2");
+    // SQL escapes a back-tick in a quoted identifier with a backslash
+    assertThat(split("select `a\\`;b` from T; select 2")).containsExactly("select `a\\`;b` from T", " select 2");
+  }
+
+  @Test
+  void backTickQuotedNameIsNotSplitInCypher() {
+    parser.setLanguage("cypher");
+    assertThat(split("MATCH (n:`My;Label`) RETURN n; MATCH (m:`it's`) RETURN m"))
+        .containsExactly("MATCH (n:`My;Label`) RETURN n", " MATCH (m:`it's`) RETURN m");
+    // a doubled back-tick is a back-tick of the name
+    assertThat(split("MATCH (n:`a``;b`) RETURN n; RETURN 1")).containsExactly("MATCH (n:`a``;b`) RETURN n", " RETURN 1");
+    // a back-tick or an apostrophe inside a string is part of the string
+    assertThat(split("RETURN 'a`b'; RETURN 2")).containsExactly("RETURN 'a`b'", " RETURN 2");
+  }
+
+  /**
+   * A Cypher name has no backslash escape (`ESCAPED_SYMBOLIC_NAME` of `Cypher25Lexer.g4` only knows the doubled back-tick), so
+   * a backslash right before the closing back-tick is the last character of the name and the back-tick closes it. Reading it
+   * as an escape, as the SQL lexer does, left the name open and folded every following statement into this one.
+   */
+  @Test
+  void backslashDoesNotEscapeTheClosingBackTickInCypher() {
+    parser.setLanguage("cypher");
+    assertThat(split("MATCH (n:`C:\\`) RETURN n; RETURN 1")).containsExactly("MATCH (n:`C:\\`) RETURN n", " RETURN 1");
+    assertThat(split("MATCH (n:`a\\`) RETURN n; MATCH (m:`b\\`) RETURN m; RETURN 1"))
+        .containsExactly("MATCH (n:`a\\`) RETURN n", " MATCH (m:`b\\`) RETURN m", " RETURN 1");
+    // THE BACKSLASH STILL ESCAPES A QUOTE IN A CYPHER STRING
+    assertThat(split("RETURN 'it\\'s;'; RETURN 1")).containsExactly("RETURN 'it\\'s;'", " RETURN 1");
+
+    // BACK TO SQL, WHERE THE BACKSLASH ESCAPES THE BACK-TICK AGAIN
+    parser.setLanguage("sql");
+    assertThat(split("select `a\\`;b` from T; select 2")).containsExactly("select `a\\`;b` from T", " select 2");
+  }
+
   @Test
   void semicolonInsideStringIsNotADelimiter() {
     assertThat(split("SELECT 'a;b'")).containsExactly("SELECT 'a;b'");
