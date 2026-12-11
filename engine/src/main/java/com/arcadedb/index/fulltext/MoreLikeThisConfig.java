@@ -20,6 +20,8 @@ package com.arcadedb.index.fulltext;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -60,42 +62,17 @@ public class MoreLikeThisConfig {
    * @return configuration instance
    */
   public static MoreLikeThisConfig fromJSON(final JSONObject json) {
-    final MoreLikeThisConfig config = new MoreLikeThisConfig();
+    if (json == null)
+      return new MoreLikeThisConfig();
 
-    if (json == null) {
-      return config;
-    }
-
-    if (json.has("minTermFreq")) {
-      config.setMinTermFreq(json.getInt("minTermFreq"));
-    }
-    if (json.has("minDocFreq")) {
-      config.setMinDocFreq(json.getInt("minDocFreq"));
-    }
-    // null means no limit; any other value is read as a number like the other options, never silently ignored
-    if (!json.isNull("maxDocFreqPercent"))
-      config.setMaxDocFreqPercent(json.getFloat("maxDocFreqPercent"));
-    if (json.has("maxQueryTerms")) {
-      config.setMaxQueryTerms(json.getInt("maxQueryTerms"));
-    }
-    if (json.has("minWordLen")) {
-      config.setMinWordLen(json.getInt("minWordLen"));
-    }
-    if (json.has("maxWordLen")) {
-      config.setMaxWordLen(json.getInt("maxWordLen"));
-    }
-    if (json.has("boostByScore")) {
-      config.boostByScore = json.getBoolean("boostByScore");
-    }
-    if (json.has("excludeSource")) {
-      config.excludeSource = json.getBoolean("excludeSource");
-    }
-    if (json.has("maxSourceDocs")) {
-      config.setMaxSourceDocs(json.getInt("maxSourceDocs"));
-    }
-
-    config.checkWordLenRange();
-    return config;
+    // Read through the typed getters of the map form, so a value means the same in both forms: the JSON getters narrowed a number
+    // with intValue() (-0.5 read as 0, -4294967295 as 1, both then passing the range checks) and unwrapped a one-element array.
+    // Keys the configuration does not know are still ignored in this form, as they always were.
+    final Map<String, Object> options = new HashMap<>();
+    for (final String key : OPTION_KEYS)
+      if (json.has(key))
+        options.put(key, json.get(key));
+    return fromOptions(new FunctionOptions("More Like This", options, OPTION_KEYS));
   }
 
   /**

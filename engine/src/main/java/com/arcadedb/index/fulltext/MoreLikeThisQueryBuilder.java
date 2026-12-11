@@ -128,10 +128,11 @@ public class MoreLikeThisQueryBuilder {
     // Filter by maximum document frequency, a fraction of the documents (0.5 = 50%) as documented, not a percentage (issue #14749).
     // Divided in float, the precision of the option: in double 2/100 is above 0.02f, and a term would be dropped at exactly the bound
     final Float maxDocFreqPercent = config.getMaxDocFreqPercent();
-    if (maxDocFreqPercent != null && (float) docFreq / totalDocs > maxDocFreqPercent)
-      return false;
-
-    return true;
+    if (maxDocFreqPercent == null)
+      return true;
+    // a NaN fraction (0 of 0 documents) passes, as it always did
+    final float fraction = (float) docFreq / totalDocs;
+    return Float.isNaN(fraction) || fraction <= maxDocFreqPercent;
   }
 
   /**

@@ -17,9 +17,9 @@ package com.arcadedb.index.fulltext;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -144,7 +144,24 @@ class Issue14749MoreLikeThisOptionsTest extends TestHelper {
     assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxDocFreqPercent\": \"7\"}")))
         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("'maxDocFreqPercent' must be a fraction");
     assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxDocFreqPercent\": \"half\"}")))
-        .isInstanceOf(JSONException.class).hasMessageContaining("maxDocFreqPercent");
+        .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'maxDocFreqPercent'");
+    // an array is no number, even with one element
+    assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxDocFreqPercent\": [0.5]}")))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'maxDocFreqPercent'");
+    assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject("{\"maxQueryTerms\": [5]}")))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'maxQueryTerms'");
+  }
+
+  @Test
+  void theJsonFormRefusesAnIntegerOptionThatIsNotAWholeInt() {
+    // narrowed with intValue(), -0.5 read as 0 and -4294967295 as 1, both passing the range check
+    for (final String json : List.of("{\"minTermFreq\": -0.5}", "{\"maxQueryTerms\": -4294967295}", "{\"maxQueryTerms\": 2.5}"))
+      assertThatThrownBy(() -> MoreLikeThisConfig.fromJSON(new JSONObject(json))).as(json).isInstanceOf(CommandSQLParsingException.class)
+          .hasMessageContaining("must be an integer");
+
+    final MoreLikeThisConfig config = MoreLikeThisConfig.fromJSON(new JSONObject("{\"minTermFreq\": 0, \"maxQueryTerms\": 1, \"other\": 7}"));
+    assertThat(config.getMinTermFreq()).isEqualTo(0);
+    assertThat(config.getMaxQueryTerms()).isEqualTo(1);
   }
 
   private void refused(final String option, final Number value, final String message) {
