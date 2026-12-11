@@ -19,10 +19,13 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -148,6 +151,50 @@ class Issue14697PartitionedNamedBucketTest extends TestHelper {
     assertThat(created.get()).isNotNull();
     assertThat(database.getSchema().getBucketById(created.get().getBucketId()).getName()).isEqualTo("TD_2");
     assertThat(countByKey("TD", 50)).isEqualTo(1);
+  }
+
+  /**
+   * Records whose key a before-create listener sets are all queued on the worker of the empty key's bucket and routed from there
+   * into every bucket, while the other workers write records whose key the caller set into the same buckets. Every record must land
+   * in the bucket its key maps to, none may fail, and the UNIQUE index must hold every key exactly once.
+   */
+  @Test
+  void asyncCreatesRoutedByAListenerKeyLandInTheirBucketsAlongsideTheOtherWorkers() {
+    database.command("sql", "CREATE DOCUMENT TYPE TL BUCKETS 3");
+    database.command("sql", "CREATE PROPERTY TL.k INTEGER");
+    database.command("sql", "CREATE INDEX ON TL (k) UNIQUE");
+    database.command("sql", "ALTER TYPE TL BUCKETSELECTIONSTRATEGY `partitioned('k')`");
+
+    final AtomicInteger listenerKeys = new AtomicInteger(1_000_000);
+    database.getSchema().getType("TL").getEvents().registerListener((BeforeRecordCreateListener) record -> {
+      final MutableDocument doc = (MutableDocument) record;
+      if (doc.get("k") == null)
+        doc.set("k", listenerKeys.getAndIncrement());
+      return true;
+    });
+
+    final int perKind = 1_000;
+    final AtomicReference<Throwable> error = new AtomicReference<>();
+    for (int i = 0; i < perKind; i++) {
+      database.async().createRecord(database.newDocument("TL"), record -> {
+      }, error::set);
+      database.async().createRecord(database.newDocument("TL").set("k", i), record -> {
+      }, error::set);
+    }
+    database.async().waitCompletion();
+
+    assertThat(error.get()).isNull();
+    assertThat(database.countType("TL", false)).isEqualTo(2L * perKind);
+    try (final ResultSet rs = database.query("sql", "SELECT k, @rid AS rid FROM TL")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final int key = row.<Number>getProperty("k").intValue();
+        final RID rid = row.getProperty("rid");
+        assertThat(database.getSchema().getBucketById(rid.getBucketId()).getName()).isEqualTo("TL_" + (key % 3));
+      }
+    }
+    assertThat(countByKey("TL", 1_000_000 + perKind - 1)).isEqualTo(1);
+    assertThat(countByKey("TL", perKind - 1)).isEqualTo(1);
   }
 
   @Test

@@ -2074,7 +2074,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
       // The caller named no bucket: on a partitioned type the one picked here only chooses the worker, because the key it hashed
       // can still be set by a DEFAULT or a before-create listener, and the record is routed again once they ran (issue #14697).
-      // Other strategies keep the bucket picked here, so each worker keeps writing its own buckets
+      // Other strategies keep the bucket picked here, so each worker keeps writing its own buckets. A routed record can land in a
+      // bucket another worker writes too, which only a key set after this point causes: bucket ownership by slot is an affinity, not
+      // an invariant (async transactions and commands write any bucket already). Concurrent inserts into one bucket take different
+      // insert slots, the commit merges them per slot, and a batch that still conflicts is replayed by commitBatch
+      // (AsyncBatchCommitRetryTest). The key is not known any earlier: a DEFAULT can be an expression, so evaluating it here would
+      // not give the value the record is stored with
       scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback,
           type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy), true, backPressurePercentage);
 
