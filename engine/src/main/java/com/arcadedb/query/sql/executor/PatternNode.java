@@ -28,12 +28,19 @@ import java.util.Set;
  */
 public class PatternNode {
   public       String           alias;
-  public final Set<PatternEdge> out        = new LinkedHashSet<>();
-  public final Set<PatternEdge> in         = new LinkedHashSet<>();
-  public       int              centrality = 0;
-  public       boolean          optional   = false;
+  public final Set<PatternEdge> out             = new LinkedHashSet<>();
+  public final Set<PatternEdge> in              = new LinkedHashSet<>();
+  public       int              centrality      = 0;
+  public       boolean          optional        = false;
   // whether the rows keep the $score this node's where: is matched with: true for one node at most (issue #14935)
-  public       boolean          bindsScore = false;
+  public       boolean          bindsScore      = false;
+  // whether the rows keep the $similarity this node's where: is matched with: true for one node at most (issue #15398)
+  public       boolean          bindsSimilarity = false;
+
+  /** Whether the rows keep a variable this node's {@code where:} is matched with, {@code $score} or {@code $similarity}. */
+  public boolean bindsScoring() {
+    return bindsScore || bindsSimilarity;
+  }
 
   public int addEdge(final MatchPathItem item, final PatternNode to) {
     final PatternEdge edge = new PatternEdge();

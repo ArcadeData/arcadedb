@@ -142,6 +142,7 @@ public class MatchExecutionPlanner {
     buildPatterns(context);
     splitDisjointPatterns(context);
     final String scoreAlias = scoreAlias(context);
+    final String similarityAlias = similarityAlias(context);
 
     final SelectExecutionPlan result = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
     final Map<String, Long> estimatedRootEntries = estimateRootEntries(aliasTypes, aliasBuckets, aliasRids, aliasFilters, context);
@@ -166,7 +167,7 @@ public class MatchExecutionPlanner {
       return result;
     }
 
-    addPrefetchSteps(result, aliasesToPrefetch, context, scoreAlias);
+    addPrefetchSteps(result, aliasesToPrefetch, context, scoreAlias, similarityAlias);
 
     if (subPatterns.size() > 1) {
       final CartesianProductStep step = new CartesianProductStep(context);
@@ -196,7 +197,7 @@ public class MatchExecutionPlanner {
       result.chain(new RemoveEmptyOptionalsStep(context));
     }
 
-    result.chain(new MatchBindMatchedStep(context, scoreAlias));
+    result.chain(new MatchBindMatchedStep(context, scoreAlias, similarityAlias));
 
     if (returnElements || returnPaths || returnPatterns || returnPathElements) {
       addReturnStep(result, context);
@@ -1362,9 +1363,10 @@ public class MatchExecutionPlanner {
   }
 
   private void addPrefetchSteps(final SelectExecutionPlan result, final Set<String> aliasesToPrefetch,
-      final CommandContext context, final String scoreAlias) {
+      final CommandContext context, final String scoreAlias, final String similarityAlias) {
     for (final String alias : aliasesToPrefetch)
-      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias, alias.equals(scoreAlias)));
+      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias, alias.equals(scoreAlias),
+          alias.equals(similarityAlias)));
   }
 
   /**
@@ -1385,6 +1387,24 @@ public class MatchExecutionPlanner {
     if (scoreAlias != null)
       pattern.getAliasToNode().get(scoreAlias).bindsScore = true;
     return scoreAlias;
+  }
+
+  /**
+   * The alias whose {@code where:} gives the rows their {@code $similarity} (issue #15398), by the rule of {@link #scoreAlias}: of
+   * the aliases whose {@code where:} sets it (a more-like-this function), the last one the pattern writes, as the last operand of an
+   * AND that sets it gives it in SELECT. It is not always the scoring alias, since a later {@code SEARCH_INDEX} gives
+   * {@code $score} and no {@code $similarity}. Its node is marked; null when no {@code where:} sets one.
+   */
+  private String similarityAlias(final CommandContext context) {
+    String similarityAlias = null;
+    for (final Map.Entry<String, WhereClause> entry : aliasFilters.entrySet()) {
+      final BooleanExpression where = entry.getValue().getBaseExpression();
+      if (where != null && where.setsSimilarity(context))
+        similarityAlias = entry.getKey();
+    }
+    if (similarityAlias != null)
+      pattern.getAliasToNode().get(similarityAlias).bindsSimilarity = true;
+    return similarityAlias;
   }
 
   /**

@@ -50,8 +50,8 @@ public class MatchReverseEdgeTraverser extends MatchEdgeTraverser {
   }
 
   @Override
-  protected boolean endpointBindsScore() {
-    return edge.edge.out.bindsScore;
+  protected PatternNode scoringEndpoint() {
+    return edge.edge.out.bindsScoring() ? edge.edge.out : null;
   }
 
   /**

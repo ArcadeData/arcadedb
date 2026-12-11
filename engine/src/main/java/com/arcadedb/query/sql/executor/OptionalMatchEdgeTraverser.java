@@ -70,7 +70,7 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     }
     MatchBindMatchedStep.copyScore(sourceRecord, result);
     result.setProperty(endPointAlias, next.getElement().map(x -> toResult(x)).orElse(null));
-    if (endpointBindsScore())
+    if (scoringEndpoint() != null)
       MatchBindMatchedStep.copyScore(next, result);
     return result;
   }

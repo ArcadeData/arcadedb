@@ -125,11 +125,11 @@ public class MatchJoinRootStep extends AbstractExecutionStep {
           result.setProperty(prop, currentUpstream.getProperty(prop));
         MatchBindMatchedStep.copyScore(currentUpstream, result);
         result.setProperty(node.alias, candidate);
-        if (node.bindsScore) {
-          // A CORRELATED CANDIDATE WAS JUST EVALUATED, SO THE CONTEXT HOLDS ITS $score. A BUFFERED OR PREFETCHED ONE KEPT ITS OWN, BEING
-          // EVALUATED WITH EVERY OTHER CANDIDATE BEFORE THE FIRST ROW (ISSUE #14935)
+        if (node.bindsScoring()) {
+          // A CORRELATED CANDIDATE WAS JUST EVALUATED, SO THE CONTEXT HOLDS ITS $score AND $similarity. A BUFFERED OR PREFETCHED ONE
+          // KEPT ITS OWN, BEING EVALUATED WITH EVERY OTHER CANDIDATE BEFORE THE FIRST ROW (ISSUES #14935, #15398)
           if (correlatedCandidates != null)
-            MatchBindMatchedStep.keepScore(result, context);
+            MatchBindMatchedStep.keepScore(result, context, node);
           else if (candidate instanceof Result row)
             MatchBindMatchedStep.copyScore(row, result);
         }
@@ -186,15 +186,18 @@ public class MatchJoinRootStep extends AbstractExecutionStep {
     if (buffered == null) {
       heapLimit = OperationHeapLimit.of(context, "MATCH root of " + node.alias + " joined to the rows matched before it");
       final LocalResultSet rows = new LocalResultSet(rootPlan);
-      buffered = node.bindsScore ? heapLimit.materialize(rows, row -> keepScore(row, context)) : heapLimit.materialize(rows);
+      buffered = node.bindsScoring() ? heapLimit.materialize(rows, row -> keepScore(row, context)) : heapLimit.materialize(rows);
     }
     candidates = buffered.iterator();
   }
 
-  /** Keeps in a buffered candidate the {@code $score} it was answered with: the buffer evaluates every candidate before the first row. */
-  private static Result keepScore(final Result row, final CommandContext context) {
+  /**
+   * Keeps in a buffered candidate the {@code $score} and {@code $similarity} it was answered with: the buffer evaluates every
+   * candidate before the first row.
+   */
+  private Result keepScore(final Result row, final CommandContext context) {
     if (row instanceof ResultInternal internal)
-      MatchBindMatchedStep.keepScore(internal, context);
+      MatchBindMatchedStep.keepScore(internal, context, node);
     return row;
   }
 
