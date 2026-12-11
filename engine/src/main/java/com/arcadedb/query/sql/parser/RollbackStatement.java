@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -33,6 +34,11 @@ public class RollbackStatement extends SimpleExecStatement {
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
+    // In a script, a ROLLBACK with no BEGIN of its own rolled back the caller's transaction: the statements before it were lost and
+    // the ones after it ran outside any transaction of the script. Refused as a COMMIT there is (issue #14961). Outside a script it
+    // ends whatever transaction is open, as it always did
+    if (context.getScriptCallerTransactionLevels() >= 0 && CommitStatement.endsNoBeginOfItsOwn(context))
+      throw new CommandSQLParsingException("Found ROLLBACK statement without a BEGIN");
     context.getDatabase().rollback();
     final InternalResultSet result = new InternalResultSet();
     final ResultInternal item = new ResultInternal(context.getDatabase());
