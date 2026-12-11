@@ -52,7 +52,8 @@ public class CommitStatement extends SimpleExecStatement {
   @Override
   public ResultSet executeSimple(final CommandContext context) {
     // A COMMIT inside a loop or an IF is not paired with a BEGIN when the script is parsed, as one at the top level is. Reached with
-    // no transaction open it is the same mistake, so it is refused the same way rather than as a server fault (issue #11893)
+    // no transaction open it is the same mistake, so it is refused the same way rather than as a server fault (issue #11893), and so
+    // it is when only the caller's transactions are open (issue #14961)
     final DatabaseInternal database = context.getDatabase();
     if (endsNoBeginOfItsOwn(context))
       throw new CommandSQLParsingException("Found COMMIT statement without a BEGIN");
