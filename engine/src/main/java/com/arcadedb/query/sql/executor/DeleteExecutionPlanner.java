@@ -51,8 +51,10 @@ public class DeleteExecutionPlanner {
   private final boolean     unsafe;
   private final boolean     deleteVertex;
   private final DmlSourcePlanKey sourcePlanKey;
+  private final boolean     answerCappedAtProfiledQuota;
 
   public DeleteExecutionPlanner(final DeleteStatement stm) {
+    this.answerCappedAtProfiledQuota = stm.isAnswerCappedAtProfiledQuota();
     this.sourcePlanKey = stm.getSourcePlanKey();
     this.fromClause = stm.getFromClause() == null ? null : stm.getFromClause().copy();
     this.whereClause = stm.getWhereClause() == null ? null : stm.getWhereClause().copy();
@@ -66,6 +68,9 @@ public class DeleteExecutionPlanner {
 
   public DeleteExecutionPlan createExecutionPlan(final CommandContext context) {
     final DeleteExecutionPlan result = new DeleteExecutionPlan(context, 0);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it deletes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
 
     if (deleteVertex)
       checkVertexTarget(context);
@@ -265,6 +270,10 @@ public class DeleteExecutionPlanner {
       final FromClause fromClause,
       final WhereClause whereClause) {
     result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, null, sourcePlanKey, context), context, context));
+    // #14870: a $parent sub-query of the WHERE reads the target: the records are chosen before the first one is deleted, or it
+    // sees the deletes of the statement itself
+    if (UpdateExecutionPlanner.holdsCorrelatedSubQuery(whereClause))
+      result.chain(new MaterializeRecordsStep(context, limit != null ? limit.getValue(context) : 0));
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {

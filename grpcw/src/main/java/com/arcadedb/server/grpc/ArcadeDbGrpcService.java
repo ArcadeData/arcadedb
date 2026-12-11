@@ -117,11 +117,15 @@ import java.io.File;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
@@ -149,7 +153,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -288,8 +291,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // Database connection pool
   private final Map<String, Database> databasePool = new ConcurrentHashMap<>();
 
-  // Track highest acknowledged chunk per session for idempotency
+  // Track highest answered chunk (applied or failed) per session for idempotency
   private final Map<String, Long> sessionWatermark = new ConcurrentHashMap<>();
+
+  /** The {@code InsertError} code of the acknowledgement of a replayed chunk that had been answered as failed (issue #15386). */
+  static final String CHUNK_ALREADY_FAILED = "CHUNK_ALREADY_FAILED";
 
   // ArcadeDB server reference (optional, for accessing existing databases)
   private final ArcadeDBServer arcadeServer;
@@ -601,6 +607,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private static boolean isUnknownSuppliedTransaction(final String txId, final TransactionContext txCtx) {
     return txCtx == null && txId != null && !txId.isBlank();
+  }
+
+  /**
+   * True when an ExecuteCommand's inline transaction context asks for a transaction around the call ({@code begin}, or the
+   * {@code commit} or {@code rollback} that ends one). A context with none of them (empty, only the {@code read_only} or
+   * {@code timeout_ms} hint, only {@code database}, or a blank id) asks for nothing and runs like a request without the
+   * field, in the per-call transaction: it used to run in no transaction at all, so a failing script kept its earlier
+   * statements (issue #14925).
+   * <p>
+   * The flags are read by {@link #opensCallTransaction}, the one test of "the client asked for a transaction around the call":
+   * the transaction {@code executeCommandInternal} begins and the one the retry wrapper stays out of are then the same by
+   * construction.
+   */
+  private static boolean asksForCallTransaction(final ExecuteCommandRequest req) {
+    return req.hasTransaction() && opensCallTransaction(req.getTransaction());
   }
 
   /**
@@ -1126,12 +1147,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * attempts, exactly as the HTTP handler does (issue #10942); {@code ABORTED} reaches the client only once they are used up.
    * <p>
    * Re-running is safe for the reason it is safe over HTTP: each failed attempt has rolled its own transaction back before the
-   * exception leaves {@code LocalDatabase.transaction}, so the next one starts from committed state. A command that carries a
-   * transaction in the request, or runs inside one already active, is never retried: the retry would discard work the
-   * client owns.
+   * exception leaves {@code LocalDatabase.transaction}, so the next one starts from committed state. A command whose request
+   * asks for a transaction ({@link #asksForCallTransaction}), or that runs inside one already active, is never retried: the
+   * retry would discard work the client owns.
    */
   private ExecuteCommandResponse executeCommandWithRetries(final ExecuteCommandRequest req, final long t0, final Database db) {
-    if (req.hasTransaction() || db.isTransactionActive())
+    // A commit or rollback flag without begin stays out of the retry wrapper on purpose, like begin: it opens the client-managed
+    // transaction of the call (issue #14203), which the wrapper's own transaction would replace and its retry re-run
+    if (asksForCallTransaction(req) || db.isTransactionActive())
       return executeCommandInternal(req, t0, db, false);
 
     // LocalDatabase.transaction() owns the retry loop: the rollback between attempts and the jittered back-off that keeps
@@ -1180,15 +1203,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): hasTx = %s tx = %s isExternal = %s",
           hasTx, tx, isExternalTransaction);
 
-      // Auto-wrap in a tx if the client didn't send a tx and none is active (only for non-external)
+      // Auto-wrap in a tx if the client didn't ask for one and none is active (only for non-external)
       final boolean activeAtEntry = db.isTransactionActive();
-      final boolean autoWrap = !isExternalTransaction && !hasTx && !activeAtEntry;
+      final boolean callTransaction = asksForCallTransaction(req);
+      final boolean autoWrap = !isExternalTransaction && !callTransaction && !activeAtEntry;
 
       if (isExternalTransaction) {
         // Transaction already started via beginTransaction() - don't begin again
         LogManager.instance().log(this, Level.FINE,
             "executeCommandInternal(): external transaction - tx already active, not beginning");
-      } else if (hasTx && opensCallTransaction(tx)) {
+      } else if (callTransaction) {
         db.begin();
         // The client asked for this transaction and ends it with its own commit/rollback flag: an HA replica runs the
         // statement in it rather than forwarding it, which would commit it on the leader whatever the flag says (#10040)
@@ -1735,6 +1759,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       if (ridStr == null || ridStr.isEmpty())
         throw new IllegalArgumentException("rid is required");
+      // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+      // opening (and rolling back) a transaction for it
+      final RID rid = new RID(ridStr);
 
       // Begin transaction if requested by inline tx flags (not external transaction)
       final boolean hasTx = req.hasTransaction();
@@ -1749,7 +1776,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
 
       // Lookup the record by RID. BaseRecord upgrades the stored identity to a DatabaseRID at construction, so modify()/getPageId() stay correct.
-      var el = db.lookupByRID(new RID(ridStr), true);
+      var el = db.lookupByRID(rid, true);
 
       final var dbRef = db;
       // What the engine answered to the save: false when a BeforeRecordUpdateListener vetoed it (issue #10084)
@@ -1920,6 +1947,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String ridStr = req.getRid();
     if (ridStr == null || ridStr.isBlank())
       throw new IllegalArgumentException("rid is required");
+    // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+    // opening (and rolling back) a transaction for it
+    final RID rid = new RID(ridStr);
 
     final boolean hasTx = req.hasTransaction();
     final boolean beganHere;
@@ -1935,7 +1965,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
 
     try {
-      final var el = db.lookupByRID(new RID(ridStr), false);
+      final var el = db.lookupByRID(rid, false);
       // what the engine answered, which el.delete() throws away: a delete a before-delete listener vetoed was replied as
       // deleted, so the client counted it and returned normally (issue #10230)
       final boolean deleted = ((DatabaseInternal) db).deleteRecordReportingVeto(el);
@@ -3174,7 +3204,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return;
       }
 
-      final InsertOptions opts = defaults(req.getOptions());
+      final InsertOptions opts = defaults(withDatabase(req.getOptions(), req.getDatabase()));
 
       if (txCtx != null) {
         // External transaction — run on the transaction's dedicated thread
@@ -3200,8 +3230,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         }
       } else {
         try (InsertContext ctx = new InsertContext(opts)) {
-          Counts totals = insertRows(ctx, req.getRowsList().iterator(), new Counts());
-          ctx.flushCommit(true);
+          final Counts totals = new Counts();
+          try {
+            insertRows(ctx, req.getRowsList().iterator(), totals);
+            ctx.flushCommit(true);
+          } catch (final QueryTerminatedException e) {
+            throw e;
+          } catch (final Exception e) {
+            // Nothing committed yet: the call stored nothing, and the status says so. A failure after batches (PER_BATCH) or rows
+            // (PER_ROW) were committed is answered as InsertStream answers it, with the counts of what stands: an error status
+            // here told the client nothing about the rows already stored, which a retry of the whole request would insert again
+            if (!ctx.committedAny)
+              throw e;
+            final long notApplied = req.getRowsCount() - totals.received;
+            totals.received += notApplied;
+            recordTransactionFailure(totals, ctx, notApplied, insertError(-1, commitErrorCode(e), e));
+          }
           resp.onNext(ctx.summary(totals, started));
           responded = true;
           resp.onCompleted();
@@ -3293,6 +3337,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // back. Do not insert further rows into the broken transaction; just keep draining the
         // remaining inbound chunks so the stream still reaches onCompleted and delivers the summary.
         if (streamFailed.get()) {
+          // The rows of the chunks that arrive after the failure are received and not applied: counted so, as the rows of the failing
+          // chunk the stream never reached are, or the summary reports fewer rows than the client sent
+          totals.received += c.getRowsCount();
+          totals.failed += c.getRowsCount();
           if (!cancelled.get())
             call.request(1);
           return;
@@ -3317,13 +3365,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // Options may be provided on the first chunk; otherwise use server defaults
             InsertOptions sent = c.hasOptions() ? c.getOptions() : InsertOptions.getDefaultInstance();
 
-            InsertOptions effective = defaults(sent); // your existing default-merging helper
-
             // Issue #6597: InsertChunk.database is documented as REQUIRED on the first chunk,
             // mirroring graphBatchLoad's chunk.getDatabase(). Honour it here, keeping
-            // InsertOptions.database as a fallback for callers that set it there instead.
-            if (!c.getDatabase().isEmpty())
-              effective = effective.toBuilder().setDatabase(c.getDatabase()).build();
+            // InsertOptions.database as a fallback for callers that set it there instead: the one rule
+            // bulkInsert and insertBidirectional follow too (issue #14284).
+            final InsertOptions effective = defaults(withDatabase(sent, c.getDatabase()));
 
             // Issue #6607: honour TransactionContext on the first chunk
             final boolean hasTx = c.hasTransaction();
@@ -3348,6 +3394,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               streamFailed.set(true);
               totals.received += c.getRowsCount();
               totals.err(-1, "UNKNOWN_TRANSACTION", "Unknown or expired transaction id: " + incomingTxId, "");
+              // No row of the refused chunk is applied: the error is the failure of the first, the others are counted here, so
+              // the summary balances as it does for the chunks drained after it (issue #14288)
+              totals.failed += Math.max(c.getRowsCount() - 1, 0);
               if (!cancelled.get())
                 call.request(1);
               return;
@@ -3478,8 +3527,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (failedCtx != null)
             // The rows of the failed transaction, from this chunk and from earlier ones alike, are gone
             recordTransactionFailure(totals, failedCtx, c.getRowsCount() - chunk.received, insertError(-1, commitErrorCode(e), e));
-          else
+          else {
+            // No context: the first chunk could not be opened, so none of its rows is applied. The error is the failure of
+            // the first, the others are counted here (issue #14288)
             totals.err(insertError(-1, commitErrorCode(e), e));
+            totals.failed += Math.max(c.getRowsCount() - chunk.received - 1, 0);
+          }
         } finally {
           bound.close();
           if (entry.isTerminated())
@@ -5183,9 +5236,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final AtomicReference<InsertContext> ref = new AtomicReference<>();
     final AtomicBoolean cancelled = new AtomicBoolean(false);
     final AtomicBoolean started = new AtomicBoolean(false);
-    // Issue #15236: the highest chunk_seq this stream has acknowledged for a chunk it applied or tried, to refuse a sequence
-    // that skips ahead. Per stream, like the session itself
-    final AtomicLong answeredSeq = new AtomicLong();
+    // Issue #15386: the sequences of the chunks this stream answered as failed. Such a chunk spends its sequence (the watermark
+    // moves to it) but its rows were not all applied, so a replay of it must not be answered like the replay of an applied one.
+    // One bit per chunk, only touched on the stream's own executor thread
+    final BitSet failedChunks = new BitSet();
     // Issue #6795: the external TransactionContext resolved from Start.transaction, if any. CHUNK dispatches
     // its insertRows() call onto this transaction's own dedicated executor (mirroring insertStream/bulkInsert),
     // since the ArcadeDB transaction begun there is bound via ThreadLocal to that executor's thread, not to
@@ -5292,7 +5346,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 }
 
                 final Start startMsg = reqMsg.getStart();
-                final InsertOptions opts = defaults(startMsg.getOptions());
+                final InsertOptions sent = startMsg.getOptions();
+                final InsertOptions opts = defaults(withDatabase(sent, startMsg.getDatabase()));
 
                 // Issue #6795: honour Start.transaction, mirroring insertStream/bulkInsert. Before this,
                 // insertBidirectional always began its OWN transaction (getStart().getTransaction() was never
@@ -5303,8 +5358,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 try {
                   txCtx = resolveAuthorizedTransaction(incomingTxId, startMsg.getCredentials(), startMsg.getDatabase(),
                       startMsg.getTransaction().getDatabase());
+                  // The options as the client sent them: "opts" already carries the database of START over theirs, and a
+                  // transaction refuses every database the request names that is not its own (issue #13241)
                   if (txCtx != null)
-                    requireTransactionDatabase(txCtx, opts.getDatabase());
+                    requireTransactionDatabase(txCtx, sent.getDatabase());
                 } catch (final StatusRuntimeException sre) {
                   out.onError(sre);
                   streamExecutor.shutdown();
@@ -5370,24 +5427,33 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   throw Status.INVALID_ARGUMENT.withDescription(
                       "insertBidirectional: chunk_seq must be 1 or more (1, 2, 3, ...), got " + c.getChunkSeq()).asRuntimeException();
 
-                // A sequence that skips ahead of the one due next is refused, as the /ws insert session does (issue #15236): the
-                // watermark follows what is applied, so chunk 3 sent before chunk 2 moved it to 3 and chunk 2 then read as a
-                // replay below it, its rows dropped with a successful-looking acknowledgement. The one due next follows the last
-                // chunk ANSWERED, applied or failed: a failed chunk is acknowledged as failed and the session goes on with the
-                // chunk after it (issue #12130), though the watermark stays below it
-                final long answered = answeredSeq.get();
-                if (c.getChunkSeq() > answered + 1)
-                  throw Status.INVALID_ARGUMENT.withDescription(
-                      "insertBidirectional: chunk " + c.getChunkSeq() + " skips ahead: the session has answered up to chunk " + answered
-                          + " and expects " + (answered + 1) + " next. Chunk sequences must be contiguous from 1").asRuntimeException();
-
-                // idempotent replay guard
+                // The watermark is the last chunk ANSWERED, applied or failed: a failed chunk is acknowledged as failed and the
+                // session goes on with the chunk after it (issue #12130), so it spends its sequence like an applied one. Were it
+                // left below the watermark, the next chunk would move the watermark past it and a replay of it would read as a
+                // replay of an applied chunk, its rows dropped with a successful-looking acknowledgement (issue #15386), or, for a
+                // chunk that failed part way, would apply the rows that had committed a second time (issue #12576)
                 final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
 
-                if (c.getChunkSeq() <= hi) {
+                // A sequence that skips ahead of the one due next is refused, as the /ws insert session does (issue #15236): chunk
+                // 3 sent before chunk 2 moved the watermark to 3 and chunk 2 then read as a replay below it, its rows dropped
+                if (c.getChunkSeq() > hi + 1)
+                  throw Status.INVALID_ARGUMENT.withDescription(
+                      "insertBidirectional: chunk " + c.getChunkSeq() + " skips ahead: the session has answered up to chunk " + hi
+                          + " and expects " + (hi + 1) + " next. Chunk sequences must be contiguous from 1").asRuntimeException();
 
-                  out.onNext(InsertResponse.newBuilder().setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId)
-                      .setChunkSeq(c.getChunkSeq()).setInserted(0).setUpdated(0).setIgnored(0).setFailed(0).build()).build());
+                // idempotent replay guard
+                if (c.getChunkSeq() <= hi) {
+                  // A replay of a chunk that was answered as failed applies nothing either, and says so: its rows were not all
+                  // stored, and the client resends the ones its acknowledgement listed as failed under a new sequence
+                  final BatchAck.Builder replay = BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
+                      .setInserted(0).setUpdated(0).setIgnored(0).setFailed(0);
+                  if (failedChunks.get(Math.toIntExact(c.getChunkSeq())))
+                    replay.setFailed(c.getRowsCount()).addErrors(InsertError.newBuilder().setRowIndex(-1).setCode(CHUNK_ALREADY_FAILED)
+                        .setField("").setMessage("insertBidirectional: chunk " + c.getChunkSeq() + " was already answered as failed, "
+                            + "so its sequence is spent and a replay applies nothing. Resend the rows its acknowledgement lists as "
+                            + "failed under a new chunk_seq").build());
+
+                  out.onNext(InsertResponse.newBuilder().setBatchAck(replay.build()).build());
 
                   call.request(1);
                   return;
@@ -5415,7 +5481,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                     insertRows(ctx, c.getRowsList().iterator(), perChunk);
                   ctx.totals.add(perChunk);
                   sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
-                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
+                  // Applied, but with rows that failed (a duplicate caught at save, a missing key): answered as failed in part, so
+                  // the replay is not a zero-count success either. A chunk whose rows all went in stays a plain replay
+                  if (perChunk.failed > 0)
+                    failedChunks.set(Math.toIntExact(c.getChunkSeq()));
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -5451,9 +5520,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   ctx.totals.received += notApplied;
                   recordTransactionFailure(ctx.totals, ctx, notApplied, error);
                   recordTransactionFailure(perChunk, ctx, notApplied, error);
-                  // intentionally do not advance watermark on failure; client may replay safely. The chunk is answered all the
-                  // same, so the one after it is the next due
-                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
+                  // The chunk is answered all the same, so its sequence is spent: the watermark moves to it and the one after it is
+                  // the next due. A replay of it is not applied (the rows that committed before the failure stand, the others are
+                  // reported failed to be resent under a new sequence) and is answered as a failure, see the replay guard above
+                  sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
+                  failedChunks.set(Math.toIntExact(c.getChunkSeq()));
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -6102,7 +6173,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case TIMESTAMP_VALUE:
         // Issue #4149: an Instant keeps nanosecond precision for DATETIME_MICROS / DATETIME_NANOS. Issue #11956: a timestamp
         // tagged "date" is a LocalDate
-        return dbgDec("fromGrpcValue", v, GrpcTemporalCodec.decodeTimestamp(v.getTimestampValue(), v.getLogicalType()), null);
+        return dbgDec("fromGrpcValue", v, GrpcTypeConverter.decodeTimestamp(v.getTimestampValue(), v.getLogicalType()), null);
       case LINK_VALUE:
         return dbgDec("fromGrpcValue", v, new RID(v.getLinkValue().getRid()), null);
 
@@ -6495,6 +6566,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return dbgEnc(debug, o, budget.chargeScalar(GrpcTypeConverter.toGrpcString(o)));
   }
 
+  /**
+   * The options with the database of the message that carries them: {@code BulkInsertRequest.database} and {@code Start.database}
+   * are documented as the database of the call, as {@code InsertChunk.database} is for InsertStream (issue #6597), which wins over
+   * the one in the options. Both were ignored, so a call that named its database there and not in the options was refused with
+   * "Invalid database name: name is required".
+   */
+  private static InsertOptions withDatabase(final InsertOptions options, final String database) {
+    return database.isEmpty() ? options : options.toBuilder().setDatabase(database).build();
+  }
+
   /** The link a record is sent as, refused when it would sit deeper in the message than a client reads (issue #14141). */
   private static GrpcValue linkTo(final Identifiable record, final GrpcEncodingBudget budget) {
     return budget.placed(
@@ -6552,6 +6633,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // in the transaction this context holds open, which a failed commit or a rollback takes with it. Reset by every commit.
     // The open rows are counted only when the context owns a transaction
     int  inBatch;
+    // Whether a commit of this context has stored rows: after one, a failure leaves a partial load, not nothing
+    boolean committedAny;
     long openInserted;
     long openUpdated;
 
@@ -6773,6 +6856,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     /** Commits the open transaction: its rows stand from here on, whatever becomes of the next one. */
     private void commit() {
       db.commit();
+      if (openInserted + openUpdated > 0)
+        committedAny = true;
       forgetOpenRows();
     }
 
@@ -7481,12 +7566,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (result.isElement()) {
       final Document document = result.toElement();
 
-      if (!builder.getPropertiesMap().containsKey(Property.RID_PROPERTY) && document.getIdentity() != null
+      if (!builder.containsProperties(Property.RID_PROPERTY) && document.getIdentity() != null
           && !isExcluded(excluded, Property.RID_PROPERTY)) {
         builder.putProperties(Property.RID_PROPERTY, toGrpcValue(document.getIdentity(), null, budget));
       }
 
-      if (!builder.getPropertiesMap().containsKey(Property.TYPE_PROPERTY) && document instanceof Document doc
+      if (!builder.containsProperties(Property.TYPE_PROPERTY) && document instanceof Document doc
           && doc.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY)) {
         builder.putProperties(Property.TYPE_PROPERTY, toGrpcValue(doc.getTypeName(), null, budget));
       }
@@ -7494,16 +7579,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // @cat identifies the record's Java shape (document/vertex/edge), matching what JsonSerializer sends over
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
-      if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY) && !isExcluded(excluded, Property.CAT_PROPERTY))
+      if (!builder.containsProperties(Property.CAT_PROPERTY) && !isExcluded(excluded, Property.CAT_PROPERTY))
         builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(document, budget));
     }
 
     // If this is an Edge and @out/@in are not already in properties, add them
     if (result.isElement() && result.getElement().get() instanceof Edge edge) {
-      if (!builder.getPropertiesMap().containsKey(Property.OUT_PROPERTY) && !isExcluded(excluded, Property.OUT_PROPERTY)) {
+      if (!builder.containsProperties(Property.OUT_PROPERTY) && !isExcluded(excluded, Property.OUT_PROPERTY)) {
         builder.putProperties(Property.OUT_PROPERTY, toGrpcValue(edge.getOut().getIdentity(), null, budget));
       }
-      if (!builder.getPropertiesMap().containsKey(Property.IN_PROPERTY) && !isExcluded(excluded, Property.IN_PROPERTY)) {
+      if (!builder.containsProperties(Property.IN_PROPERTY) && !isExcluded(excluded, Property.IN_PROPERTY)) {
         builder.putProperties(Property.IN_PROPERTY, toGrpcValue(edge.getIn().getIdentity(), null, budget));
       }
     }
@@ -7537,7 +7622,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return excluded != null && excluded.contains(name);
   }
 
-  private GrpcRecord convertToGrpcRecord(Record dbRecord, Database db) {
+  /** Package-private so a test can convert a record it loaded, without a LookupByRid call behind it. */
+  GrpcRecord convertToGrpcRecord(Record dbRecord, Database db) {
 
     // its one caller is LookupByRid, whose response holds the record itself
     final GrpcEncodingBudget budget = newRecordEncodingBudget();
@@ -7584,11 +7670,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // If this is an Edge, include @out / @in for convenience (string rid or link)
       if (dbRecord instanceof Edge edge) {
 
-        if (!builder.getPropertiesMap().containsKey("@out")) {
+        if (!builder.containsProperties("@out")) {
           builder.putProperties("@out", toGrpcValue(edge.getOut().getIdentity(), null, budget));
         }
 
-        if (!builder.getPropertiesMap().containsKey("@in")) {
+        if (!builder.containsProperties("@in")) {
           builder.putProperties("@in", toGrpcValue(edge.getIn().getIdentity(), null, budget));
         }
       }
@@ -7596,7 +7682,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // @cat identifies the record's Java shape (document/vertex/edge), matching what JsonSerializer sends over
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
-      if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY))
+      if (!builder.containsProperties(Property.CAT_PROPERTY))
         builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(doc, budget));
     }
 
@@ -7706,10 +7792,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             try {
               yield new Date(Long.parseLong(s));
             } catch (NumberFormatException ignored) {
-              final Long millis = DateUtils.dateTimeToTimestamp(db, s, ChronoUnit.MILLIS);
-              if (millis == null)
-                throw cannotConvert(propName, t, v);
-              yield new Date(millis);
+              // the exact conversion: a date whose milliseconds do not fit a long is refused instead of saturated (issue #9725)
+              yield new Date(DateUtils.dateTimeToTimestampExact(db, parseTemporalText(db, s, propName, t, v), ChronoUnit.MILLIS));
             }
           }
           default -> throw cannotConvert(propName, t, v);
@@ -7884,10 +7968,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             try {
               yield Instant.ofEpochMilli(Long.parseLong(s));
             } catch (final NumberFormatException ignored) {
-              final Long nanos = DateUtils.dateTimeToTimestamp(db, s, ChronoUnit.NANOS);
-              if (nanos == null)
-                throw cannotConvert(propName, t, v);
-              yield Instant.ofEpochSecond(0L, nanos);
+              // Straight to an Instant, not through a count of nanoseconds: that count saturates past 2262-04-11, so a later
+              // date was stored as that day, also in a DATETIME_SECOND or DATETIME_MICROS property, which holds it
+              yield parseTemporalText(db, s, propName, t, v).toInstant(ZoneOffset.UTC);
             }
           }
           default -> throw cannotConvert(propName, t, v);
@@ -7903,6 +7986,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private static IllegalArgumentException cannotConvert(final String propName, final Type type, final GrpcValue value) {
     return new IllegalArgumentException(
         "Cannot convert a gRPC value of kind " + value.getKindCase() + " to type " + type + " for property '" + propName + "'");
+  }
+
+  /**
+   * The text of a date or datetime value, as {@link DateUtils#parseDateTime} reads it: zone-less, anchored at UTC. The refusal of
+   * text that is no date is a {@code DateTimeParseException}, which is not an {@link IllegalArgumentException} and so answered
+   * {@code INTERNAL}, where HTTP answers the same text 400: it is refused here as the mistake of the caller it is.
+   */
+  private static LocalDateTime parseTemporalText(final Database db, final String text, final String propName, final Type type,
+      final GrpcValue value) {
+    try {
+      return DateUtils.parseDateTime(db, text);
+    } catch (final DateTimeException e) {
+      throw new IllegalArgumentException(
+          "Cannot convert a gRPC value of kind " + value.getKindCase() + " to type " + type + " for property '" + propName + "': "
+              + e.getMessage(), e);
+    }
   }
 
   private String generateTransactionId() {

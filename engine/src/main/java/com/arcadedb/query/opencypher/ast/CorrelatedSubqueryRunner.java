@@ -125,9 +125,10 @@ public final class CorrelatedSubqueryRunner {
     final Map<String, Object> parameters = context.getInputParameters();
 
     // No physical plan: the optimizer is keyed on a query string this body never had, and the seed row is exactly the
-    // input the physical operators do not model.
+    // input the physical operators do not model. The outer variables are global to the body: a WITH of it that does not list them
+    // leaves them readable (issue #14315)
     final CypherExecutionPlan plan = new CypherExecutionPlan(database, body, parameters != null ? parameters : Map.of(),
-        context.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator());
+        context.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator()).withSeedGlobalToBody(true);
     if (subqueryPlans != null)
       subqueryPlans.put(body, plan);
     return plan;

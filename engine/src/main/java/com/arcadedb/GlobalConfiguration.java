@@ -21,8 +21,10 @@ package com.arcadedb;
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.TypeBuilder;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
@@ -262,8 +264,8 @@ public enum GlobalConfiguration {
       Boolean.class, true),
 
   TX_WAL_FILES("arcadedb.txWalFiles", SCOPE.DATABASE,
-      "Number of concurrent files to use for tx log. 0 or a negative value = available cores, which is also the default",
-      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1)),
+      "Number of concurrent files to use for tx log, at most 1024. 0 or a negative value = available cores, which is also the default",
+      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1), null, () -> TransactionManager.MAX_WAL_FILES),
 
   TX_WAL_IDLE_TIMEOUT("arcadedb.txWalIdleTimeout", SCOPE.DATABASE, """
       Milliseconds a WAL file of the pool can stay without writes before the WAL housekeeping closes and removes it, \
@@ -280,8 +282,9 @@ public enum GlobalConfiguration {
       "Run a SQL script whose statements are ALL schema definition DDL inside a single schema recording session, so the batch is persisted - and, under HA, replicated as one Raft entry - once instead of once per statement (issue #6990). The trade is that the database write lock, and the schema recording session with it, are held for the whole script instead of once per statement. Under HA an ordinary commit on the leader waits out an active recording session for at most arcadedb.ha.quorumTimeout before proceeding anyway, so a script whose execution outlasts that widens the window the #4083 guard covers - a window a long index build already opens today. Set to false to go back to one session per statement",
       Boolean.class, true),
 
-  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE, "Default number of buckets to create per type", Integer.class,
-      1),
+  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE,
+      "Default number of buckets to create per type, from 1 to 32 (the most a type can be created with)", Integer.class, 1, () -> 1,
+      () -> TypeBuilder.MAX_BUCKETS),
 
   BUCKET_DEFAULT_PAGE_SIZE("arcadedb.bucketDefaultPageSize", SCOPE.DATABASE,
       "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Default is 64KB",
@@ -986,8 +989,8 @@ public enum GlobalConfiguration {
       from a slow legitimate query. This is checked on the token stream before any parse is attempted, so a query \
       past the limit is rejected in O(n) time with a normal parse error. Real-world queries rarely nest more than a \
       handful of parentheses, so the default is deliberately generous. Raise it only if a legitimate, deeply-nested \
-      or generated query needs it.""",
-      Integer.class, 200),
+      or generated query needs it. Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   // OPENCYPHER
   OPENCYPHER_STATEMENT_CACHE("arcadedb.opencypher.statementCache", SCOPE.DATABASE,
@@ -1086,7 +1089,8 @@ public enum GlobalConfiguration {
       produces no row for minutes is bounded too, not only one that streams rows. Covers SQL and openCypher, \
       including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
-      time than this setting allows but not for more. Gremlin and the other polyglot scripting \
+      time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
+      whatever the loop does. The other polyglot scripting \
       engines are NOT covered - they have their own arcadedb.polyglotCommand.timeout - and neither is regular \
       expression backtracking, which arcadedb.command.regexTimeout bounds separately. On an HA follower a write \
       forwarded to the leader is waited for this long plus arcadedb.ha.quorumTimeout and \
@@ -1361,8 +1365,9 @@ public enum GlobalConfiguration {
       levels is enough to exhaust the default JVM thread stack with a payload of only a few KB; a query past this \
       limit is rejected as a normal parse error instead of crashing the worker thread with a StackOverflowError. Real-world queries rarely nest \
       more than a handful of levels, so the default is deliberately generous while staying far below the point \
-      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it.""",
-      Integer.class, 200),
+      where the stack is at risk. Raise it only if a legitimate, deeply-nested or very long generated query needs it. \
+      Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   CYPHER_MAX_CLAUSES("arcadedb.cypher.maxClauses", SCOPE.DATABASE,
       """
@@ -2829,8 +2834,10 @@ public enum GlobalConfiguration {
 
   HA_SNAPSHOT_THRESHOLD("arcadedb.ha.snapshotThreshold", SCOPE.SERVER,
       """
-      Number of Raft log entries after which the leader automatically takes a snapshot. \
-      Lower values cause more frequent snapshots and earlier log compaction.""",
+      Number of Raft log entries after which every node automatically takes a snapshot. \
+      Lower values cause more frequent snapshots and earlier log compaction. The snapshot is normally taken \
+      at three quarters of this count by the log compaction thread, which forces the data files ahead of it \
+      so the apply thread does not stall on them; the count itself is the backstop.""",
       Long.class, 100_000L),
 
   HA_SNAPSHOT_INTERVAL("arcadedb.ha.snapshotInterval", SCOPE.SERVER,
@@ -3973,6 +3980,7 @@ public enum GlobalConfiguration {
    * it here would load that class while this enum is still initializing.
    */
   private final        IntSupplier              minimum;
+  private final        IntSupplier              maximum;
   public final static  String                   PREFIX = "arcadedb.";
   // Issue #7281: set for the duration of readConfiguration(), so DUMP_CONFIG_AT_STARTUP's callback can tell a
   // startup pass that has not finished applying the other settings from a later write it can dump straight away.
@@ -4064,6 +4072,12 @@ public enum GlobalConfiguration {
     this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum);
   }
 
+  /** A setting with a floor, a ceiling or both: {@code null} for the side that has none. */
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final IntSupplier minimum, final IntSupplier maximum) {
+    this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum, maximum);
+  }
+
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed) {
     this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, null);
@@ -4072,6 +4086,12 @@ public enum GlobalConfiguration {
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
                       final IntSupplier minimum) {
+    this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, minimum, null);
+  }
+
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
+                      final IntSupplier minimum, final IntSupplier maximum) {
     this.key = iKey;
     this.scope = scope;
     this.description = iDescription;
@@ -4083,6 +4103,7 @@ public enum GlobalConfiguration {
     this.callbackIfNoSet = callbackIfNoSet;
     this.allowed = allowed;
     this.minimum = minimum;
+    this.maximum = maximum;
   }
 
   /**
@@ -4800,11 +4821,22 @@ public enum GlobalConfiguration {
     if (minimum != null && coerced instanceof Number number && number.longValue() < minimum.getAsInt())
       throw new IllegalArgumentException(
           "Global setting '" + key + "=" + coerced + "' is not valid. Minimum is " + minimum.getAsInt());
+    // The ceiling of a setting whose value is a size or a count the engine allocates for or loops over: a value past it is not a
+    // choice, it is a database that cannot be opened (a stored arcadedb.txWalFiles of 2147483647 failed every later open with an
+    // OutOfMemoryError) or a type that cannot be created
+    if (maximum != null && coerced instanceof Number number && number.longValue() > maximum.getAsInt())
+      throw new IllegalArgumentException(
+          "Global setting '" + key + "=" + coerced + "' is not valid. Maximum is " + maximum.getAsInt());
   }
 
   /** The smallest value this setting accepts, or {@code null} when it has no floor. */
   public Integer getMinimum() {
     return minimum != null ? minimum.getAsInt() : null;
+  }
+
+  /** The largest value this setting accepts, or {@code null} when it has no ceiling. */
+  public Integer getMaximum() {
+    return maximum != null ? maximum.getAsInt() : null;
   }
 
   /**

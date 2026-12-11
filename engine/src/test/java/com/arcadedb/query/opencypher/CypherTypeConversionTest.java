@@ -26,6 +26,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
@@ -38,6 +39,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -46,6 +48,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -945,16 +948,138 @@ class CypherTypeConversionTest {
       assertThat(valueType("[[1.5, null], [1]]")).isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL | LIST<FLOAT> NOT NULL> NOT NULL");
     }
 
+    // Regression: #14878
+    /**
+     * The type of an empty list, LIST&lt;NOTHING&gt;, is absorbed by any other list type: Neo4j normalizes the union of the
+     * element types. Every expected value of the #14878 tests is the one Neo4j 5.26 answers.
+     */
+    @Test
+    void theTypeOfAnEmptyListIsAbsorbedByAnotherList() {
+      assertThat(valueType("[[1, 2], []]")).isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[], [1, 2]]")).isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[null], []]")).isEqualTo("LIST<LIST<NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[{a: 1}], []]")).isEqualTo("LIST<LIST<MAP NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], [1.5], []]")).isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL | LIST<FLOAT NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], [], null]")).isEqualTo("LIST<LIST<INTEGER NOT NULL>> NOT NULL");
+      // at any depth
+      assertThat(valueType("[[[1]], []]")).isEqualTo("LIST<LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[1]], [[]]]")).isEqualTo("LIST<LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[]], []]")).isEqualTo("LIST<LIST<LIST<NOTHING> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[[1]]], [[[]]]]")).isEqualTo("LIST<LIST<LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #14878
+    /** A list with a NOT NULL element type is absorbed by the same list with a nullable one, and so is a list of nulls. */
+    @Test
+    void aListOfNotNullElementsIsAbsorbedByAListOfNullableOnes() {
+      assertThat(valueType("[[1], [1, null]]")).isEqualTo("LIST<LIST<INTEGER> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, null], [1]]")).isEqualTo("LIST<LIST<INTEGER> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], [1, null], [null]]")).isEqualTo("LIST<LIST<INTEGER> NOT NULL> NOT NULL");
+      assertThat(valueType("[[null], [1, null]]")).isEqualTo("LIST<LIST<INTEGER> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], [1, null], null]")).isEqualTo("LIST<LIST<INTEGER>> NOT NULL");
+      assertThat(valueType("[[{a: 1}], [{b: 1}, null]]")).isEqualTo("LIST<LIST<MAP> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #14878
+    /** A list whose element types are a subset of the ones of another list is absorbed by it. */
+    @Test
+    void aListOfFewerElementTypesIsAbsorbedByAListOfMore() {
+      assertThat(valueType("[[1, 'a'], [1]]")).isEqualTo("LIST<LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, 'a'], [1], ['a']]")).isEqualTo("LIST<LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, 'a', null], [1]]")).isEqualTo("LIST<LIST<STRING | INTEGER> NOT NULL> NOT NULL");
+      assertThat(valueType("[[null], [1, 'a', null]]")).isEqualTo("LIST<LIST<STRING | INTEGER> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, null], [1, 'a', null]]")).isEqualTo("LIST<LIST<STRING | INTEGER> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], [1, 'a'], null]")).isEqualTo("LIST<LIST<STRING NOT NULL | INTEGER NOT NULL>> NOT NULL");
+      assertThat(valueType("[[1, 'a', null], [1, 'a'], ['a', null]]")).isEqualTo("LIST<LIST<STRING | INTEGER> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #14878
+    /** The controls: neither member encapsulates the other, so both stay. */
+    @Test
+    void membersThatDoNotEncapsulateEachOtherStay() {
+      assertThat(valueType("[[1], [null]]")).isEqualTo("LIST<LIST<NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], [null], []]")).isEqualTo("LIST<LIST<NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[1]], [null]]")).isEqualTo("LIST<LIST<NULL> NOT NULL | LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[1]], [[1], null]]"))
+          .isEqualTo("LIST<LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL | LIST<LIST<INTEGER NOT NULL>> NOT NULL> NOT NULL");
+      // NOTHING is absorbed only by another list, not by a type of another kind
+      assertThat(valueType("[[1, []]]")).isEqualTo("LIST<LIST<INTEGER NOT NULL | LIST<NOTHING> NOT NULL> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #14878
+    /**
+     * Neo4j compares a list of lists with the whole other list, not with its element type, and only drops a member that
+     * a member ordered after it encapsulates. So LIST&lt;LIST&lt;INTEGER&gt;&gt; is dropped next to a list of a union that
+     * holds INTEGER, which comes after it, and kept next to LIST&lt;INTEGER&gt;, which comes before it.
+     */
+    @Test
+    void aListOfListsIsComparedWithTheWholeOtherList() {
+      assertThat(valueType("[[[1]], [[1, null]]]"))
+          .isEqualTo("LIST<LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL | LIST<LIST<INTEGER> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[1]], [1]]"))
+          .isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL | LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, 'a'], [[1]]]")).isEqualTo("LIST<LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, 'a'], [[1]], [true]]"))
+          .isEqualTo("LIST<LIST<BOOLEAN NOT NULL> NOT NULL | LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[2]], [point({x: 1, y: 2})], [2, {a: 1}]]"))
+          .isEqualTo("LIST<LIST<POINT NOT NULL> NOT NULL | LIST<INTEGER NOT NULL | MAP NOT NULL> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #14878
+    /** A list of one element type comes before a list of a union of them, whatever the types. */
+    @Test
+    void aListOfOneTypeComesBeforeAListOfAUnion() {
+      assertThat(valueType("[[1, 'a'], [1, null]]"))
+          .isEqualTo("LIST<LIST<INTEGER> NOT NULL | LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, 'a'], [1.5, null]]"))
+          .isEqualTo("LIST<LIST<FLOAT> NOT NULL | LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1, 1.5], [1, null]]"))
+          .isEqualTo("LIST<LIST<INTEGER> NOT NULL | LIST<INTEGER NOT NULL | FLOAT NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[1]], [[1, 'a']]]")).isEqualTo(
+          "LIST<LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL | LIST<LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[1]], [['a']], [[1], ['a']]]")).isEqualTo(
+          "LIST<LIST<LIST<STRING NOT NULL> NOT NULL> NOT NULL | LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL"
+              + " | LIST<LIST<STRING NOT NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[[1, 'a']], [[1], ['a']]]")).isEqualTo(
+          "LIST<LIST<LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL"
+              + " | LIST<LIST<STRING NOT NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[date('2020-01-01'), [], 1, [2]]"))
+          .isEqualTo("LIST<INTEGER NOT NULL | DATE NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #14878
+    /**
+     * Two types Neo4j does not name (a Java value the language has no type for) share one place in the order, and their
+     * names keep a union of them independent of the order of the elements, inside a list or a union as well.
+     */
+    @Test
+    void typesTheOrderDoesNotNameDoNotDependOnTheOrderOfTheElements() {
+      final BigDecimal decimal = new BigDecimal("1.5");
+      final UUID uuid = new UUID(1L, 2L);
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(uuid, decimal))).isEqualTo("LIST<BIGDECIMAL NOT NULL | UUID NOT NULL> NOT NULL");
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(decimal, uuid))).isEqualTo("LIST<BIGDECIMAL NOT NULL | UUID NOT NULL> NOT NULL");
+
+      final String lists = "LIST<LIST<BIGDECIMAL NOT NULL> NOT NULL | LIST<UUID NOT NULL> NOT NULL> NOT NULL";
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(uuid), List.of(decimal)))).isEqualTo(lists);
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(decimal), List.of(uuid)))).isEqualTo(lists);
+
+      final String unions = "LIST<LIST<INTEGER NOT NULL | BIGDECIMAL NOT NULL> NOT NULL | LIST<INTEGER NOT NULL | UUID NOT NULL> NOT NULL> NOT NULL";
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(1L, uuid), List.of(1L, decimal)))).isEqualTo(unions);
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(1L, decimal), List.of(1L, uuid)))).isEqualTo(unions);
+    }
+
     private String valueType(final String expression) {
-      final ResultSet rs = database.query("cypher", "RETURN valueType(" + expression + ") AS v");
-      assertThat(rs.hasNext()).as("no row for: %s", expression).isTrue();
-      return (String) rs.next().getProperty("v");
+      try (final ResultSet rs = database.query("cypher", "RETURN valueType(" + expression + ") AS v")) {
+        assertThat(rs.hasNext()).as("no row for: %s", expression).isTrue();
+        return (String) rs.next().getProperty("v");
+      }
     }
 
     private String valueTypeOf(final Object parameter) {
-      final ResultSet rs = database.query("cypher", "RETURN valueType($xs) AS v", Map.of("xs", parameter));
-      assertThat(rs.hasNext()).isTrue();
-      return (String) rs.next().getProperty("v");
+      try (final ResultSet rs = database.query("cypher", "RETURN valueType($xs) AS v", Map.of("xs", parameter))) {
+        assertThat(rs.hasNext()).isTrue();
+        return (String) rs.next().getProperty("v");
+      }
     }
   }
 }

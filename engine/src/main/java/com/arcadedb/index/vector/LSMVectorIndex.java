@@ -227,9 +227,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
   public static final int OFFSET_MUTABLE      = 8;       // 1 byte
   public static final int HEADER_BASE_SIZE    = 9;     // offsetFreeContent(4) + numberOfEntries(4) + mutable(1)
 
-  // Floor for the automatically sized search cache (issue #5412). At 768 dimensions this is ~25MB, small
-  // enough to never matter and large enough that a small index is fully resident from the first query.
+  // What the shared budget of the automatically sized search caches always grants the database's first cache, and the smallest
+  // remainder it hands to a later one (issues #5412 and #12391). It is a budget figure, no longer what an index plans on (see
+  // MIN_SEARCH_CACHE_SLOTS). At 768 dimensions this is ~25MB, small enough to never matter and large enough that a small
+  // index is fully resident from the first query.
   private static final int MIN_SEARCH_CACHE_SIZE = 8_192;
+  // Smallest capacity a search cache is given, whatever the budget would afford (perf, issue #13242): the cache of an
+  // index plans on the vector ids that index holds, rounded up to a power of two, and never on MIN_SEARCH_CACHE_SIZE. A type
+  // has one vector index per bucket (16 in the deployments that pick the hot types' bucket count), so a floor of 8,192 slots
+  // planned 33 MB per bucket index at 1024 dimensions for indexes holding a few hundred vectors, and the shared budget was gone
+  // before the last indexes were asked: their searches then read every vector from the graph file, one float[] each.
+  // The price is that a growing index passes through 1,024, 2,048, 4,096 and 8,192 slots instead of starting at 8,192, and every
+  // growth starts the cache empty: O(log n) times over the index's life, and at most that many page reads once per step.
+  private static final int MIN_SEARCH_CACHE_SLOTS = 1_024;
   // Taken by every search cache that grows, in every index (issue #12391): the budget its size is read from is shared by the
   // caches of all the database's vector indexes, so it is read and taken in one step. Sizing is rare - a cache grows
   // O(log n) times over its index's life - and searches on a cache that covers its range never take it.
@@ -256,6 +266,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * first neighbour in 174 of 300 probes (issue #10704). The beam still grows as {@code 2k} for a larger {@code k}.
    */
   static final int DEFAULT_SEARCH_BEAM_FLOOR = 100;
+
+  /**
+   * The answer of a walk over at most this many vectors is completed by an exact scan when neither the query nor the index metadata
+   * sets {@code efSearch} (issue #14272). The walk is approximate, and no beam of it is a guarantee: it can leave unmet the members
+   * of a set of vectors that tie on score (80 exact copies of the query among 2,000 vectors lost up to 9 of the copies from the
+   * top-k to farther vectors, and a beam as wide as the graph still lost one). A scan of this many vectors costs a few milliseconds.
+   * A query or an index that sets {@code efSearch} has chosen its own trade-off and keeps the walk alone.
+   */
+  static final int EXACT_SCAN_MAX_VECTORS = 5_000;
 
   /**
    * The {@code threshold} and {@code rerankFloor} of a k-NN walk (issue #14506). JVector admits a node into the answer only when its
@@ -1159,10 +1178,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
   }
 
-  /** Delete a data file that a compaction replaced, with its pages and its schema registration. */
-  private void dropReplacedComponent(final PaginatedComponent component) {
+  /**
+   * Delete a data file that a compaction replaced, with its pages and its schema registration.
+   *
+   * @return false when the file could not be dropped and is still there (the failure is logged)
+   */
+  private boolean dropReplacedComponent(final PaginatedComponent component) {
     if (component == null)
-      return;
+      return true;
     final DatabaseInternal database = getDatabase();
     try {
       if (database.isOpen()) {
@@ -1171,12 +1194,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
         database.getSchema().getEmbedded().removeFile(component.getFileId());
       } else {
         final File file = component.getOSFile();
-        if (file != null && file.exists() && !file.delete())
+        if (file != null && file.exists() && !file.delete()) {
           LogManager.instance().log(this, Level.WARNING, "Error deleting replaced index file '%s'", file.getPath());
+          return false;
+        }
       }
+      return true;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error dropping the file replaced by the compaction of '%s': %s",
           indexName, e.getMessage());
+      return false;
     }
   }
 
@@ -1190,12 +1217,20 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * The graph file is written by the build's own transaction and never by the commits that lock it, so the migration only
    * re-points their lock set, and a page of the dropped file in a transaction is still refused by the version check as ever.
    * Registered in memory only: the graph is persisted without the WAL, so no log entry names the dropped file.
+   * <p>
+   * The manifest ({@code .vecgraphfp}) and the ordinal map ({@code .vecordmap}) of {@code replaced} go with it, the way
+   * {@link #drop()} takes them (issue #14211). They are plain files no component owns, named after the graph file, so dropping
+   * the component alone left both behind for good: neither a later {@code DROP INDEX} (it knows the new graph file only) nor a
+   * reopen reads or removes them. They are removed only once the component is gone: a graph file whose drop failed keeps the
+   * manifest that vouches for it, or refuses it ({@code markUnusable}), since a load reads a missing manifest as a graph of an
+   * older version and judges its pages by their node count alone.
    */
   private void dropReplacedGraphFile(final LSMVectorIndexGraphFile replaced, final LSMVectorIndexGraphFile replacement) {
     final DatabaseInternal database = getDatabase();
     if (database.isOpen())
       ((LocalSchema) database.getSchema()).setMigratedFileId(replaced.getFileId(), replacement.getFileId(), false);
-    dropReplacedComponent(replaced);
+    if (dropReplacedComponent(replaced))
+      replaced.getManifest().invalidate();
   }
 
   private static OrdinalLookup lookupOf(final int[] map) {
@@ -10835,6 +10870,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
               budget.answerableMembers());
           metrics.incrementBruteForceScans();
           bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
+        } else if (efSearch <= 0 && !metadata.efSearchConfigured && ordinalMap.length <= EXACT_SCAN_MAX_VECTORS
+            && !(allowedRIDs instanceof PredicateRidSet)) {
+          // The answer is full, but the walk may have left out a row nearer than one it kept (issue #14272). Not counted as a
+          // shortfall scan: nothing was short. A predicate is not scanned: it decides its members one record at a time, and the
+          // scan would load every record of the index to evaluate it
+          bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
 
         LogManager.instance()
@@ -11133,12 +11174,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * the walk already resolved, so no record is resolved twice for it, and the exact distances are ranked in primitive
    * arrays through a {@link ScoredCandidateCursor}, which allocates nothing per candidate.
    * <p>
+   * The widened caps alone still pick the wrong members when a group holds many more candidates than its widened cap: they
+   * are admitted first-come in the one-bit order, which is a poor order, so the nearest member of all could be turned away
+   * (issue #14916). So the candidates the widened caps turn away are kept too, up to the rows the ungrouped search reranks,
+   * and the walk does not stop on filled caps before it was offered that many ({@link GroupedCandidates#minRows}), which
+   * a restricted search with its few groups would otherwise do: the candidates then hold the rows the ungrouped search
+   * would rerank, plus the widened members of each group past them, so grouping costs no recall the plain search has on
+   * the rows the walk reaches (only the plain search falls back to a scan for a row the graph leaves unreachable, issue
+   * #3722).
+   * <p>
    * A restricted search (issue #8002) is asked to fill a fixed set of groups, so there is no group count to widen: only
    * the members per group are.
    * <p>
-   * Cost: one stored-vector read per candidate, at most {@code BINARY_RERANK_OVERSAMPLE} times the rows the ungrouped search
-   * reranks, and {@code limit * groupSize * BINARY_RERANK_OVERSAMPLE^2} at the least, on the first attempt (the walk clamps its
-   * rows to the vectors the index holds): both caps can pick the wrong rows, so both are widened.
+   * Cost: one stored-vector read per candidate, at most {@code BINARY_RERANK_OVERSAMPLE + 1} times the rows the ungrouped
+   * search reranks, and {@code limit * groupSize * BINARY_RERANK_OVERSAMPLE^2} at the least, on the first attempt (the walk
+   * clamps its rows to the vectors the index holds): both caps can pick the wrong rows, so both are widened. A restricted
+   * search also walks, and resolves the group key of, at least the rows the ungrouped search reranks.
    * <p>
    * A candidate whose record is gone by the time it is rescored is dropped, and when that leaves the answer short of
    * its groups while the widened walk stopped before it had seen everything it could reach (see
@@ -11158,11 +11209,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     for (int attempt = 0; attempt < BINARY_RERANK_MAX_ATTEMPTS; attempt++) {
       // A restricted search (issue #8002) fills a fixed set of groups: only the members per group can be widened.
       final long widening = oversample / BINARY_RERANK_OVERSAMPLE;
-      final int candidateGroups = onlyGroups != null ? limit :
-          (int) Math.min(Integer.MAX_VALUE, groupsForRows > Long.MAX_VALUE / widening ? Long.MAX_VALUE : groupsForRows * widening);
+      final int candidateGroups = onlyGroups != null ? limit : saturatedIntProduct(groupsForRows, widening);
       final int candidateGroupSize = (int) Math.min(Integer.MAX_VALUE, groupSize * oversample);
 
-      final GroupedCandidates candidates = new GroupedCandidates(limit);
+      final GroupedCandidates candidates = new GroupedCandidates(limit, saturatedIntProduct(rows, widening));
       // In admission order, aligned with candidates.groupKeys: the walk leaves them unsorted for this caller
       final List<Pair<RID, Float>> approximate = groupedSearch(queryVector, candidateGroups, candidateGroupSize, efSearch,
           allowedRIDs, groupKeyResolver, onlyGroups, Float.POSITIVE_INFINITY, candidates, guard);
@@ -11215,6 +11265,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return answer;
   }
 
+  /** {@code a * b} for non-negative operands, saturated at {@link Integer#MAX_VALUE} instead of overflowing. */
+  private static int saturatedIntProduct(final long a, final long b) {
+    return (int) Math.min(Integer.MAX_VALUE, b != 0 && a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b);
+  }
+
   /**
    * What the widened walk of {@link #rerankedGroupedSearch} hands back besides its rows. {@code requestedGroups} is the
    * caller's own {@code limit}, the one the "short of limit" metrics are about, not the widened cap the walk ran with.
@@ -11225,14 +11280,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
     private final List<Object> groupKeys = new ArrayList<>();
     /**
      * Whether the walk stopped before it had seen every candidate it could reach: a widened cap turned away a candidate
-     * of a group it could have held, the caps filled, or the candidate budget ended the walk. Only then can a wider walk
-     * find candidates this one did not offer. Not set by a cap alone that is not the reason: a key outside the groups of a
-     * restricted search is refused whatever the cap.
+     * of a group it could have held once the {@link #spareRows} ran out, the caps filled, or the candidate budget ended
+     * the walk. Only then can a wider walk find candidates this one did not offer. Not set by a cap alone that is not
+     * the reason: a key outside the groups of a restricted search is refused whatever the cap.
      */
     private       boolean      truncated;
+    /**
+     * The rows the ungrouped search reranks (issue #14916). The walk is offered at least as many before it stops on
+     * filled caps, and keeps up to as many of the candidates the widened caps turn away, so that a group whose nearest
+     * members come late in the one-bit order still has them reranked.
+     */
+    private final int          minRows;
+    /** What is left of {@link #minRows} for candidates the widened caps turn away. */
+    private       int          spareRows;
 
-    private GroupedCandidates(final int requestedGroups) {
+    private GroupedCandidates(final int requestedGroups, final int minRows) {
       this.requestedGroups = requestedGroups;
+      this.minRows = minRows;
+      this.spareRows = minRows;
     }
   }
 
@@ -11698,6 +11763,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     private int unresolvedGroup;
     private int duplicates;
     private int fromDelta;
+    /** Candidates with a resolved group key offered to the cap, admitted or not. */
+    private int offered;
 
     private GroupedSearchState(final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance,
         final int maxRows, final Set<RID> allowedRIDs, final Function<RID, Object> groupKeyResolver,
@@ -11719,7 +11786,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
 
     private boolean isFull() {
-      return groups.isFull();
+      // The BINARY rerank walks on past filled caps until it was offered the rows the ungrouped search would rerank: a
+      // restricted search fills its few groups long before that (issue #14916)
+      return groups.isFull() && (rerankCandidates == null || offered >= rerankCandidates.minRows);
     }
 
     private int distinctGroups() {
@@ -11783,12 +11852,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
         unresolvedGroup++;
         return;
       }
+      offered++;
       if (!groups.admit(groupKey)) {
-        groupFull++;
-        // A cap, not the restriction to a group set, turned the candidate away: a wider cap would have kept it
-        if (rerankCandidates != null && (onlyGroups == null || onlyGroups.contains(groupKey)))
-          rerankCandidates.truncated = true;
-        return;
+        // A cap, not the restriction to a group set, turned the candidate away: a wider cap would have kept it. The BINARY
+        // rerank keeps it while it has spare rows, since the one-bit order may have sent a group's nearest members past
+        // its widened cap (issue #14916)
+        final boolean capped = rerankCandidates != null && (onlyGroups == null || onlyGroups.contains(groupKey));
+        if (!capped || rerankCandidates.spareRows == 0) {
+          groupFull++;
+          if (capped)
+            rerankCandidates.truncated = true;
+          return;
+        }
+        rerankCandidates.spareRows--;
       }
 
       if (admitted != null)
@@ -11808,7 +11884,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       if (deltaCursor == null)
         return;
       while (!deltaCursor.isEmpty() && deltaCursor.peekDistance() <= distance) {
-        if (groups.isFull())
+        if (isFull())
           return;
         final float candidateDistance = deltaCursor.peekDistance();
         final int before = results.size();
@@ -11834,7 +11910,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
      */
     private List<Pair<RID, Float>> finish() {
       if (rerankCandidates != null) {
-        if (groups.isFull())
+        if (isFull())
           rerankCandidates.truncated = true;
         // Left in admission order, aligned with rerankCandidates.groupKeys: the rerank orders them on exact distances
         return results;
@@ -12478,11 +12554,34 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * that is in the index before and after the commit would be dropped from a search result as stale.
    */
   public boolean hasLiveVector(final RID rid) {
-    if (vectorIndex().getVectorIdsForRid(rid).length > 0)
-      return true;
+    return liveVectorIdsOf(rid).length > 0;
+  }
+
+  /**
+   * An opaque token naming the numbering the ids {@link #liveVectorIdsOf} answers are in: the location index they are read from.
+   * Every publication of the locations (a compaction, which renumbers every id, issue #5870, or a rebuild) puts in a new one, so
+   * two id sets are comparable only under the same token (issue #14881). A caller that keeps ids reads the token BEFORE them, and
+   * one that compares reads it AFTER the ids it compares: the field only moves forward, so an unchanged token proves both sets
+   * came from the same location index. The data file id does not: a compaction swaps the file before it publishes the new ids.
+   */
+  public Object vectorIdNumbering() {
+    return vectorIndex();
+  }
+
+  /**
+   * The ids of the live vectors of {@code rid} in the committed index, empty when it holds none, under the same rules as
+   * {@link #hasLiveVector(RID)}. They tell a record from one that took its RID later (issue #14881): a delete takes the ids of its
+   * record out of the index in the commit that deletes it, and an insert is given ids of its own, so a caller that hands a search
+   * result on without reading its record keeps them, reads the record, and compares them again. A compaction renumbers every id
+   * (issue #5870), so the caller keeps {@link #vectorIdNumbering()} as well and compares only ids of one numbering.
+   */
+  public int[] liveVectorIdsOf(final RID rid) {
+    final int[] ids = vectorIndex().getVectorIdsForRid(rid);
+    if (ids.length > 0)
+      return ids;
     lock.readLock().lock();
     try {
-      return vectorIndex().getVectorIdsForRid(rid).length > 0;
+      return vectorIndex().getVectorIdsForRid(rid);
     } finally {
       lock.readLock().unlock();
     }
@@ -16134,7 +16233,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (heapPercent <= 0)
       return 0;
 
-    final long idRange = Math.max(MIN_SEARCH_CACHE_SIZE, Math.max(nextId.get(), vectorIndex().size()));
+    final long idRange = Math.max(MIN_SEARCH_CACHE_SLOTS, Math.max(nextId.get(), vectorIndex().size()));
     if (currentCapacity >= idRange)
       return currentCapacity;
 
@@ -16177,10 +16276,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * a search cache sized next to it used to plan on the very bytes the build had just taken. A database with a build running
    * therefore has no "first cache" either: the floor below applies only when nothing else plans on the budget.
    * <p>
-   * {@code MIN_SEARCH_CACHE_SIZE} is the floor of the database's first cache only, so that a small index is still fully
-   * resident from its first query on a small heap. Applied to every one of dozens of bucket indexes, the floor alone was
-   * 25 MB each at 768 dimensions; past the first, an index gets what the shared budget leaves, and none when it leaves
-   * less than that many entries: its searches read the vectors from the pages.
+   * {@code MIN_SEARCH_CACHE_SIZE} is the room the database's first cache is always granted by the budget, so that a small
+   * index is still fully resident from its first query on a small heap, and the smallest remainder worth handing to a later
+   * one: past the first, an index gets what the shared budget leaves, and none when it leaves less than that many entries:
+   * its searches read the vectors from the pages. It is a budget figure and no longer what an index plans on (issue #13242):
+   * the capacity an index is given is the range of its own vector ids rounded up to a power of two ({@code MIN_SEARCH_CACHE_SLOTS}
+   * at least, 1,024), cut to that room. A small index therefore plans on a small cache, even as the first of the database, and a
+   * type of small bucket indexes no longer spends the budget on the floor.
    * <p>
    * The share is the database's, and only the database's: the walk sees the caches of this schema, while the heap reading is
    * the JVM's. The caches of another database in the same JVM reach this budget only once they are filled and a collection
@@ -16292,7 +16394,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * and every growth starts the cache over empty. It only grows by an eighth or more, unless the eighth would leave
    * the range uncovered while the budget covers it.
    *
-   * @param idRange         the vector ids to hold, at least {@code MIN_SEARCH_CACHE_SIZE}
+   * @param idRange         the vector ids to hold, at least {@code MIN_SEARCH_CACHE_SLOTS}
    * @param affordable      the entries the budget affords, 0 when it affords none (issue #12391) and otherwise at least
    *                        {@code MIN_SEARCH_CACHE_SIZE}, and at most what the cache can hold
    * @param currentCapacity capacity of the cache the index holds, 0 for none
