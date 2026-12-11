@@ -461,9 +461,12 @@ class VectorSearchCacheTest {
   @Nested
   class SearchCacheSharedBudget extends TestHelper {
     private static final int DIMENSIONS = 32;
-    /** The room the budget grants the first cache, and the smallest remainder worth handing to a later one (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
+    /** The room the budget grants the first cache (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
     private static final int FLOOR      = 8_192;
-    /** What an index holding no vector plans on, and the smallest search cache (LSMVectorIndex.MIN_SEARCH_CACHE_SLOTS). */
+    /**
+     * What an index holding no vector plans on, the smallest search cache, and the smallest remainder worth handing to a cache
+     * past the first (LSMVectorIndex.MIN_SEARCH_CACHE_SLOTS, issue #13260).
+     */
     private static final int SLOTS      = 1_024;
 
     // Regression: #12391
@@ -535,8 +538,9 @@ class VectorSearchCacheTest {
     void theBucketIndexesOfATypeAreHandedNoMoreThanOneBudgetBetweenThem() {
       final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", 4, null);
       final long bytesPerEntry = FlatVectorCache.bytesPerVector(DIMENSIONS);
-      // two caches of an empty index (the smallest ones) and a remainder one entry short of the smallest useful cache
-      final long budget = (2L * SLOTS + FLOOR - 1) * bytesPerEntry;
+      // two caches of an empty index (the smallest ones) and a remainder one entry short of the smallest useful cache, which
+      // past the first cache is the smallest plan of an index (issue #13260), no longer the floor
+      final long budget = (3L * SLOTS - 1) * bytesPerEntry;
       final long available = availableFor(budget);
 
       final FlatVectorCache first = buckets[0].getSearchVectorCache(() -> available);
@@ -564,8 +568,9 @@ class VectorSearchCacheTest {
     void bucketIndexesGrowingAtOnceDoNotTakeTheSameRoom() throws Exception {
       final int threads = 16;
       final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", threads, null);
-      // room for three caches of an empty index and a remainder one entry short of the smallest useful cache after them
-      final long budget = (3L * SLOTS + FLOOR - 1) * FlatVectorCache.bytesPerVector(DIMENSIONS);
+      // room for three caches of an empty index and a remainder one entry short of the smallest useful cache after them (the
+      // smallest plan of an index since issue #13260)
+      final long budget = (4L * SLOTS - 1) * FlatVectorCache.bytesPerVector(DIMENSIONS);
       final long available = availableFor(budget);
 
       final ExecutorService pool = Executors.newFixedThreadPool(threads);
@@ -605,7 +610,8 @@ class VectorSearchCacheTest {
     @Test
     void anIndexWithNoRoomDoesNotPayForTheBudgetOnEverySearch() {
       final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", 2, null);
-      final long available = availableFor(FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
+      // a budget of one smallest cache: the first index takes it whole and leaves the second less than the smallest cache
+      final long available = availableFor(SLOTS * FlatVectorCache.bytesPerVector(DIMENSIONS));
       assertThat(buckets[0].getSearchVectorCache(() -> available)).as("precondition: the first index takes the budget").isNotNull();
 
       final AtomicInteger readings = new AtomicInteger();
@@ -775,8 +781,13 @@ class VectorSearchCacheTest {
   class BuildCacheChargedToSearchCaches extends TestHelper {
     private static final int DIMENSIONS = 32;
     private static final int VECTORS    = 500;
-    /** The floor of the first cache, and the smallest cache worth publishing after it (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
+    /** The floor of the first cache (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
     private static final int FLOOR      = 8_192;
+    /**
+     * The smallest plan of an index, which the index of the build, holding vectors and no search cache yet, is owed
+     * (LSMVectorIndex.MIN_SEARCH_CACHE_SLOTS, issue #13260).
+     */
+    private static final int SLOTS      = 1_024;
 
     // Regression: #12544
     @Test
@@ -794,8 +805,12 @@ class VectorSearchCacheTest {
 
       assertThat(searched.graphBuildCachesPlannedBytes(true)).as("no build runs yet").isZero();
       final long withNoBuild = searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false);
-      assertThat(withNoBuild).as("with no build running, the whole percent is the first cache's")
-          .isEqualTo(available / 100 / bytesPerEntry);
+      final long percentEntries = available / 100 / bytesPerEntry;
+      // The 10% of slack in the lower bounds is the room for the share of the heap reading's fall that the first cache keeps back
+      // for the plans owed (1% of the budget here): the bound says "most of what is left", not the reserve formula
+      assertThat(withNoBuild)
+          .as("with no build running, the percent is the first cache's, less the smallest plan the building index is owed")
+          .isLessThanOrEqualTo(percentEntries - SLOTS).isGreaterThan((percentEntries - SLOTS) * 9 / 10);
       assertThat(searched.affordableSearchCacheEntries(1, bytesPerEntry, tight, false))
           .as("with no build running, the first cache keeps at least the floor").isGreaterThanOrEqualTo(FLOOR);
 
@@ -820,8 +835,9 @@ class VectorSearchCacheTest {
       assertThat(observed.get()).as("precondition: the build reported progress while its cache was alive").isTrue();
       assertThat(plannedDuringBuild.get()).as("the build publishes what its cache plans on: one float vector per vector walked")
           .isEqualTo(buildPlan);
+      // The build's cache, and the smallest plan the building index is owed, are charged
       assertThat(entriesDuringBuild.get()).as("a search cache sized during the build is charged the build's cache")
-          .isEqualTo(FLOOR + 30).isLessThan(withNoBuild);
+          .isLessThanOrEqualTo(FLOOR + 30 - SLOTS).isGreaterThan((FLOOR + 30 - SLOTS) * 9 / 10).isLessThan(withNoBuild);
       assertThat(entriesWhenTight.get()).as("a budget the build's cache takes whole leaves no search cache, not the floor").isZero();
       assertThat(searchedHeapForABuild.get()).as("a build sized on another index is charged the running build's cache")
           .isEqualTo(available - buildPlan);
