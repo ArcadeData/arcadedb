@@ -90,19 +90,54 @@ class SQLFunctionMinMaxDecimalScaleTest extends TestHelper {
   }
 
   @Test
-  void castOrderableNumberKeepsAnOperandOfItsOwnClass() {
-    final BigDecimal left = new BigDecimal("1.50");
-    final BigDecimal right = new BigDecimal("2.0");
-    final Number[] decimals = Type.castOrderableNumber(left, right);
-    assertThat(decimals[0]).isSameAs(left);
-    assertThat(decimals[1]).isSameAs(right);
+  void anIntegerWidenedToDecimalKeepsItsScale() {
+    database.command("sql", "CREATE DOCUMENT TYPE D");
+    database.command("sql", "CREATE PROPERTY D.d DECIMAL");
+    database.transaction(() -> {
+      for (final String value : new String[] { "100.00", "200", "1.50" })
+        database.command("sql", "INSERT INTO D SET d = ?", new BigDecimal(value));
+    });
 
-    final Number[] mixed = Type.castOrderableNumber(left, 3);
-    assertThat(mixed[0]).isSameAs(left);
-    assertThat(mixed[1]).isEqualTo(new BigDecimal(3));
+    // 150 IS STRIPPED TO 1.5E+2: THE INTEGER OPERAND IS WIDENED TO DECIMAL AND MUST KEEP ITS OWN SCALE
+    final List<String> maxPerRow = new ArrayList<>();
+    final List<String> minPerRow = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "SELECT max(d, 150) AS mx, min(d, 150) AS mn FROM D ORDER BY d")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        maxPerRow.add(row.getProperty("mx").toString());
+        minPerRow.add(row.getProperty("mn").toString());
+      }
+    }
+    assertThat(maxPerRow).containsExactly("150", "150", "200");
+    assertThat(minPerRow).containsExactly("1.50", "100.00", "150");
+  }
 
-    final Number[] widened = Type.castOrderableNumber(3, 2.5d);
-    assertThat(widened[0]).isEqualTo(3.0d);
-    assertThat(widened[1]).isEqualTo(2.5d);
+  @Test
+  void aggregateOverMixedNumericKindsKeepsTheScaleOfTheWinner() {
+    // NO DECLARED PROPERTY: THE COLUMN HOLDS AN INTEGER AND DECIMALS, WHICH THE FOLD MEETS IN DECIMAL
+    database.command("sql", "CREATE DOCUMENT TYPE M");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO M SET v = ?", new BigDecimal("1.50"));
+      database.command("sql", "INSERT INTO M SET v = ?", 200);
+      database.command("sql", "INSERT INTO M SET v = ?", new BigDecimal("0.10"));
+    });
+
+    try (final ResultSet rs = database.query("sql", "SELECT max(v) AS mx, min(v) AS mn FROM M")) {
+      final Result row = rs.next();
+      assertThat(row.getProperty("mx").toString()).isEqualTo("200");
+      assertThat(row.getProperty("mn").toString()).isEqualTo("0.10");
+    }
+
+    // THE SAME FOLD, THE INTEGER FIRST
+    final SQLFunctionMax max = new SQLFunctionMax();
+    final SQLFunctionMin min = new SQLFunctionMin();
+    max.config(new Object[] { "v" });
+    min.config(new Object[] { "v" });
+    for (final Object value : new Object[] { 200, new BigDecimal("1.50"), 300.0d }) {
+      max.aggregate(null, new Object[] { value }, null);
+      min.aggregate(null, new Object[] { value }, null);
+    }
+    assertThat(max.getResult().toString()).isEqualTo("300.0");
+    assertThat(min.getResult().toString()).isEqualTo("1.50");
   }
 }

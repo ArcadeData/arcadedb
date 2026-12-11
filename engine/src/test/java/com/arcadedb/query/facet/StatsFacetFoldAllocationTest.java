@@ -76,5 +76,10 @@ class StatsFacetFoldAllocationTest {
     // a pair of decimals keeps the scale the value has (#14932)
     assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), new BigDecimal("1.750"), true)).hasToString("1.50");
     assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), new BigDecimal("1.750"), false)).hasToString("1.750");
+
+    // an integer widened to decimal keeps the scale of its conversion: 200, not 2E+2 (#14932)
+    assertThat(StatsFacetCollector.fold(new BigDecimal("1.50"), 200, false)).hasToString("200");
+    assertThat(StatsFacetCollector.fold(200, new BigDecimal("1.50"), true)).hasToString("1.50");
+    assertThat(StatsFacetCollector.fold(200, new BigDecimal("1.50"), false)).hasToString("200");
   }
 }
