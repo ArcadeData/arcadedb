@@ -26,6 +26,8 @@ import java.util.function.UnaryOperator;
 
 public class MutableEmbeddedDocument extends MutableDocument implements EmbeddedDocument {
   private final EmbeddedModifier modifier;
+  // #14767: a document created now, not read from its owner's stored content, takes its type's defaults once, when it is first validated
+  private       boolean          defaultsPending;
 
   /**
    * Creation constructor.
@@ -33,6 +35,7 @@ public class MutableEmbeddedDocument extends MutableDocument implements Embedded
   public MutableEmbeddedDocument(final Database db, final DocumentType type, final EmbeddedModifier modifier) {
     super(db, type, null);
     this.modifier = modifier;
+    this.defaultsPending = true;
   }
 
   /**
@@ -57,7 +60,23 @@ public class MutableEmbeddedDocument extends MutableDocument implements Embedded
     for (final Map.Entry<String, Object> entry : properties.entrySet())
       copied.put(entry.getKey(), copyOfValue.apply(entry.getValue()));
     copy.map = copied;
+    // a copy of a document that exists already, never validated as part of an owner's save: no defaults to take
+    copy.defaultsPending = false;
     return copy;
+  }
+
+  /**
+   * Fills in the type's defaults on the properties this document does not carry, the first time only (issue #14767). Called by
+   * {@link DocumentValidator} right before it validates the embedded document as part of its owner's save, the moment a record
+   * create applies the defaults of the record, with the same rule ({@link DocumentType#applyDefaultValues}): a property set to null
+   * on purpose stays null. A document read from the stored content of its owner is never filled in: it was created before. Kept out
+   * of {@link #validate()}, which stays a check that changes nothing, as it is for a record.
+   */
+  void applyDefaultValuesOnCreation() {
+    if (defaultsPending) {
+      defaultsPending = false;
+      type.applyDefaultValues(this);
+    }
   }
 
   @Override

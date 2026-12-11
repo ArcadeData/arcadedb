@@ -54,15 +54,33 @@ public abstract class ArcadeQuery {
   }
 
   public ArcadeQuery setParameters(final Object... parameters) {
-    if (parameters.length % 2 != 0)
-      throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>`");
+    final Map<String, Object> named = namedParameters(parameters);
 
     if (this.parameters == null)
       this.parameters = new HashMap<>();
 
-    for (int i = 0; i < parameters.length; i += 2)
-      this.parameters.put((String) parameters[i], parameters[i + 1]);
+    this.parameters.putAll(named);
     return this;
+  }
+
+  /**
+   * The named parameters of a positional {@code <key>, <value>, <key>, <value>...} list, which is how an HTTP request that sends its
+   * {@code params} as a JSON array reaches a query language that binds its parameters by name. A name that is not a String is a
+   * mistake of the caller, refused as one: it used to be cast, and a {@link ClassCastException} (or a null key, which the script
+   * bindings refuse later) answered HTTP 500.
+   */
+  public static Map<String, Object> namedParameters(final Object... pairs) {
+    if (pairs.length % 2 != 0)
+      throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>`");
+
+    final Map<String, Object> named = new HashMap<>(pairs.length / 2);
+    for (int i = 0; i < pairs.length; i += 2) {
+      if (!(pairs[i] instanceof String name))
+        throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>` where the key is a String name: the key at position "
+            + i + " is " + (pairs[i] == null ? "null" : "a " + pairs[i].getClass().getSimpleName()));
+      named.put(name, pairs[i + 1]);
+    }
+    return named;
   }
 
   public ArcadeQuery setParameter(final String name, final Object value) {
