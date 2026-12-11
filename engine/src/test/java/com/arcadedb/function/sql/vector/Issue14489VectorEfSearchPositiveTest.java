@@ -20,6 +20,7 @@ package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
@@ -27,7 +28,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -46,10 +48,18 @@ class Issue14489VectorEfSearchPositiveTest extends TestHelper {
       database.command("sql", "CREATE VERTEX TYPE Doc");
       database.command("sql", "CREATE PROPERTY Doc.v ARRAY_OF_FLOATS");
       database.command("sql", "CREATE INDEX ON Doc (v) LSM_VECTOR METADATA {dimensions: 2, similarity: 'EUCLIDEAN'}");
+      database.command("sql", "CREATE EDGE TYPE Rel");
+      database.command("sql", "CREATE PROPERTY Rel.v ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON Rel (v) LSM_VECTOR METADATA {dimensions: 2, similarity: 'EUCLIDEAN'}");
     });
     database.transaction(() -> {
-      a = database.newVertex("Doc").set("v", new float[] { 1.0f, 0.0f }).save().getIdentity();
-      b = database.newVertex("Doc").set("v", new float[] { 0.0f, 1.0f }).save().getIdentity();
+      final MutableVertex va = database.newVertex("Doc").set("v", new float[] { 1.0f, 0.0f }).save();
+      final MutableVertex vb = database.newVertex("Doc").set("v", new float[] { 0.0f, 1.0f }).save();
+      // a third record, so that vector.discover and vector.recommend, which exclude their examples, have one to answer
+      database.newVertex("Doc").set("v", new float[] { 0.8f, 0.2f }).save();
+      va.newEdge("Rel", vb).set("v", new float[] { 1.0f, 0.0f }).save();
+      a = va.getIdentity();
+      b = vb.getIdentity();
     });
   }
 
@@ -68,8 +78,14 @@ class Issue14489VectorEfSearchPositiveTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(ints = { 0, -1, -5 })
   void discoverRefusesEfSearchBelowOne(final int efSearch) {
-    assertRefused(() -> database.query("sql", "SELECT expand(`vector.discover`('Doc[v]', ?, 1, {efSearch: " + efSearch + "}))",
-        List.of(List.of(a, b))).hasNext());
+    assertRefused(() -> count("sql", "SELECT expand(`vector.discover`('Doc[v]', [[" + a + ", " + b + "]], 1, {efSearch: " + efSearch + "}))"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = { 0, -1, -5 })
+  void recommendRefusesEfSearchBelowOne(final int efSearch) {
+    // vector.recommend forwards efSearch to vector.neighbors, which refuses it
+    assertRefused(() -> count("sql", "SELECT expand(`vector.recommend`('Doc[v]', [" + a + "], [], 1, {efSearch: " + efSearch + "}))"));
   }
 
   @ParameterizedTest
@@ -80,12 +96,51 @@ class Issue14489VectorEfSearchPositiveTest extends TestHelper {
   }
 
   @ParameterizedTest
+  @ValueSource(ints = { 0, -1, -5 })
+  void cypherQueryRelationshipsRefusesEfSearchBelowOne(final int efSearch) {
+    assertThatThrownBy(() -> count("opencypher",
+        "CALL db.index.vector.queryRelationships('Rel[v]', 1, [1.0, 0.0], {efSearch: " + efSearch
+            + "}) YIELD relationship RETURN relationship"))
+        // the error names the procedure the caller wrote, not the queryNodes one it shares the search with
+        .hasStackTraceContaining("db.index.vector.queryRelationships() efSearch must be >= 1, got " + efSearch);
+  }
+
+  /**
+   * A k of 0 answers no rows without searching, but an invalid {@code efSearch} given with it is still a caller mistake: the
+   * options are checked before the zero answer.
+   */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, -1 })
+  void efSearchBelowOneIsRefusedEvenWithKZero(final int efSearch) {
+    assertRefused(() -> count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 0, {efSearch: " + efSearch + "}))"));
+    assertRefused(() -> count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 0, " + efSearch + "))"));
+    assertRefused(() -> count("sql", "SELECT expand(`vector.discover`('Doc[v]', [[" + a + ", " + b + "]], 0, {efSearch: " + efSearch + "}))"));
+    assertRefused(() -> count("opencypher",
+        "CALL db.index.vector.queryNodes('Doc[v]', 0, [1.0, 0.0], {efSearch: " + efSearch + "}) YIELD node RETURN node"));
+  }
+
+  @Test
+  void kZeroStillAnswersNoRows() {
+    assertThat(count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 0))")).isZero();
+    assertThat(count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 0, {efSearch: 16}))")).isZero();
+    assertThat(count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 0, 16))")).isZero();
+    assertThat(count("sql", "SELECT expand(`vector.discover`('Doc[v]', [[" + a + ", " + b + "]], 0))")).isZero();
+    assertThat(count("sql", "SELECT expand(`vector.discover`('Doc[v]', [[" + a + ", " + b + "]], 0, {efSearch: 16}))")).isZero();
+  }
+
+  @ParameterizedTest
   @ValueSource(ints = { 1, 16, 100_000 })
   void efSearchOfOneOrMoreStillSearches(final int efSearch) {
     assertThat(count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 1, {efSearch: " + efSearch + "}))")).isEqualTo(1);
     assertThat(count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 1, " + efSearch + "))")).isEqualTo(1);
+    assertThat(count("sql", "SELECT expand(`vector.discover`('Doc[v]', [[" + a + ", " + b + "]], 1, {efSearch: " + efSearch + "}))"))
+        .isEqualTo(1);
+    assertThat(count("sql", "SELECT expand(`vector.recommend`('Doc[v]', [" + a + "], [], 1, {efSearch: " + efSearch + "}))"))
+        .isEqualTo(1);
     assertThat(count("opencypher",
         "CALL db.index.vector.queryNodes('Doc[v]', 1, [1.0, 0.0], {efSearch: " + efSearch + "}) YIELD node RETURN node")).isEqualTo(1);
+    assertThat(count("opencypher", "CALL db.index.vector.queryRelationships('Rel[v]', 1, [1.0, 0.0], {efSearch: " + efSearch
+        + "}) YIELD relationship RETURN relationship")).isEqualTo(1);
   }
 
   @Test
@@ -93,11 +148,24 @@ class Issue14489VectorEfSearchPositiveTest extends TestHelper {
     assertThat(count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 2))")).isEqualTo(2);
     assertThat(count("sql", "SELECT expand(`vector.neighbors`('Doc[v]', [1.0, 0.0], 2, {rerank: 0}))")).isEqualTo(2);
     assertThat(count("opencypher", "CALL db.index.vector.queryNodes('Doc[v]', 2, [1.0, 0.0]) YIELD node RETURN node")).isEqualTo(2);
+    // an explicit null is the absent option, not a beam of 0
+    assertThat(count("opencypher", "CALL db.index.vector.queryNodes('Doc[v]', 2, [1.0, 0.0], $options) YIELD node RETURN node",
+        Map.of("options", nullEfSearch()))).isEqualTo(2);
+  }
+
+  private static Map<String, Object> nullEfSearch() {
+    final Map<String, Object> options = new HashMap<>();
+    options.put("efSearch", null);
+    return options;
   }
 
   private int count(final String language, final String query) {
+    return count(language, query, Map.of());
+  }
+
+  private int count(final String language, final String query, final Map<String, Object> params) {
     int n = 0;
-    try (final ResultSet rs = database.query(language, query)) {
+    try (final ResultSet rs = database.query(language, query, params)) {
       while (rs.hasNext()) {
         rs.next();
         n++;

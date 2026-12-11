@@ -27,6 +27,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.index.vector.GroupAdmissionState;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -205,6 +206,36 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
     if (k < 0)
       throw new CommandSQLParsingException(getName() + " k must not be negative, got " + k);
     return k;
+  }
+
+  /**
+   * Reads the optional {@code efSearch} key of an options map, shared by every reader of it so that they cannot drift apart. The
+   * search reads a beam {@code <= 0} as "not set" and walks with the default beam of the index, so an explicit value below 1 is
+   * refused, as the index METADATA and the vector search service refuse it, instead of being silently replaced by the default
+   * (issue #14489). An absent or {@code null} key is the default of the index.
+   *
+   * @param opts   the options map of the call
+   * @param caller the function or procedure name, for the error message
+   *
+   * @return the beam, or {@code -1} when the option is absent
+   *
+   * @throws CommandSQLParsingException if the value is not an integer or is below 1
+   */
+  public static int readEfSearch(final FunctionOptions opts, final String caller) {
+    if (opts.get("efSearch") == null)
+      return -1;
+    return checkEfSearch(opts.getInt("efSearch", -1), caller);
+  }
+
+  /**
+   * Checks an {@code efSearch} the caller gave explicitly (see {@link #readEfSearch}).
+   *
+   * @throws CommandSQLParsingException if {@code efSearch} is below 1
+   */
+  public static int checkEfSearch(final int efSearch, final String caller) {
+    if (efSearch < 1)
+      throw new CommandSQLParsingException(caller + " efSearch must be >= 1, got " + efSearch);
+    return efSearch;
   }
 
   /**

@@ -105,9 +105,8 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       throw new CommandSQLParsingException(NAME + " requires at least one (positive, negative) pair");
 
     final int k = parseNeighborCount(params[2]);
-    if (k == 0)
-      return new ArrayList<>(0);
 
+    // The options are read and checked before the k = 0 answer, so an invalid one is refused whatever k is (#14489)
     Map<?, ?> rawOpts = null;
     if (params.length == 4 && params[3] != null) {
       if (!(params[3] instanceof Map<?, ?> m))
@@ -115,9 +114,8 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       rawOpts = m;
     }
     final FunctionOptions opts = new FunctionOptions(NAME, rawOpts, OPTIONS);
-    final int efSearch = opts.getInt("efSearch", -1);
-    if (opts.get("efSearch") != null && efSearch < 1)
-      throw new CommandSQLParsingException(NAME + " efSearch must be >= 1, got " + efSearch);
+    // -1 is the internal "unset" sentinel, so an explicit value below 1 is refused rather than read as the default (#14489)
+    final int efSearch = readEfSearch(opts, NAME);
     final int overfetchFactor = opts.getInt("overfetch", DEFAULT_OVERFETCH);
     if (overfetchFactor < 1)
       throw new CommandSQLParsingException(NAME + " overfetch must be >= 1, got " + overfetchFactor);
@@ -139,6 +137,8 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       throw new CommandSQLParsingException(NAME + " candidate pool size " + candidatePoolL
           + " exceeds Integer.MAX_VALUE; reduce k or overfetch");
     final int candidatePool = (int) candidatePoolL;
+    if (k == 0)
+      return new ArrayList<>(0);
 
     final int bracketStart = indexSpec.indexOf('[');
     if (bracketStart < 0 || !indexSpec.endsWith("]"))
