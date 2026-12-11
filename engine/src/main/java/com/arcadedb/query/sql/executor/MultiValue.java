@@ -19,12 +19,12 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.function.DistinctValueSet;
 import com.arcadedb.graph.IterableGraph;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
-import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.IterableObject;
@@ -667,24 +667,26 @@ public class MultiValue {
    * {@code coll}: a pass per value made m values out of n items cost n * m membership keys (issue #14565). The key of each value is
    * computed once, and the pass takes an item whose key is among them. Without {@code iAllOccurrences} each value takes one item
    * away, the first of its key that the values before it left, so a key counts its values. A value that is itself a multi-value
-   * removes its own items, and a value {@link #equalsReachesPastKey} names is removed on its own, as before.
+   * removes its own items, and a value {@link #hasHashableKey} does not vouch for is removed on its own, as before.
    */
   private static void removeAllFromCollection(final Object iObject, final Collection<Object> coll, final Iterable<?> toRemove,
       final boolean iAllOccurrences) {
-    // A set that keys its items by the same membership key finds each value in O(1) already
+    // A set that keys its items by the same membership key finds each value in O(1) already, and so does any set for a value that
+    // needs no key (a string, a boolean, null): one pass over the set would cost those n instead of 1
+    final boolean set = iObject instanceof Set;
     final boolean distinctSet = coll instanceof DistinctValueSet;
     HashMap<Object, int[]> counts = null;
+    int total = 0;
     for (final Object o : toRemove) {
       if (isMultiValue(o))
         remove(coll, o, iAllOccurrences);
-      else if (distinctSet)
-        coll.remove(o);
-      else if (equalsReachesPastKey(o))
+      else if (distinctSet || !hasHashableKey(o) || set && !DistinctNumericKey.needsKey(o))
         removeFromCollection(iObject, coll, o, iAllOccurrences);
       else {
         if (counts == null)
           counts = new HashMap<>();
         counts.computeIfAbsent(membershipKey(o), k -> new int[1])[0]++;
+        ++total;
       }
     }
 
@@ -692,18 +694,24 @@ public class MultiValue {
       return;
 
     final HashMap<Object, int[]> keys = counts;
-    if (iAllOccurrences || iObject instanceof Set)
+    if (iAllOccurrences || set)
       // A set built by Java equals() can hold 1 and 1L both: both are the item asked for
       coll.removeIf(element -> keys.containsKey(membershipKey(element)));
-    else
-      // removeIf tests each item once, in order: the first items of a key are the ones taken, as one value at a time took them
+    else {
+      // removeIf tests each item once, in order: the first items of a key are the ones taken, as one value at a time took them. Once
+      // every value has taken its item the rest is kept without computing its key, as the scan of one value stopped at its match
+      final int[] remaining = { total };
       coll.removeIf(element -> {
+        if (remaining[0] == 0)
+          return false;
         final int[] left = keys.get(membershipKey(element));
         if (left == null || left[0] == 0)
           return false;
         left[0]--;
+        remaining[0]--;
         return true;
       });
+    }
   }
 
   /**
@@ -715,13 +723,20 @@ public class MultiValue {
   }
 
   /**
-   * Whether an item of the same class can be equal to {@code item} by Java equals() and still have another membership key, which
-   * {@link #sameItemAsKey} counts as the same item: a temporal (a stored openCypher local datetime against one a query built) and a
-   * lightweight edge (two twins share their RID). One hash map of keys cannot find those, so they keep the scan of their own.
+   * Whether a hash map of membership keys finds exactly the items {@link #sameItem} finds for {@code value}: null, a string, a
+   * boolean, a character, a number (its key is a Long, a Double or a BigDecimal) and a stored record (its key is its RID), whose keys
+   * have an equals() and a hashCode() that agree, and whose same-class Java equals() never reaches past the key. Anything else keeps
+   * the scan of its own: a temporal (a stored openCypher local datetime equals one a query built, under another key), a lightweight
+   * edge (two twins share their RID), a record with no RID yet, and any other class, whose hashCode() the map would have to trust.
    */
-  private static boolean equalsReachesPastKey(final Object item) {
-    return TemporalUtil.isTemporalValue(item) || item instanceof Identifiable identifiable
-        && identifiable.getIdentity() instanceof LightEdgeRID;
+  private static boolean hasHashableKey(final Object value) {
+    if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean || value instanceof Character)
+      return true;
+    if (value instanceof Identifiable identifiable) {
+      final RID rid = identifiable.getIdentity();
+      return rid != null && !(rid instanceof LightEdgeRID);
+    }
+    return false;
   }
 
   protected static void removeFromCollection(final Object iObject, final Collection<Object> coll, final Object iToRemove,

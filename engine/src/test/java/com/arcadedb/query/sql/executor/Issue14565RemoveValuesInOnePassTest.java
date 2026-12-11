@@ -30,7 +30,9 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -172,6 +174,54 @@ class Issue14565RemoveValuesInOnePassTest extends TestHelper {
     }
   }
 
+  /**
+   * Nested lists and temporals are removed on their own, before the values the one pass takes: the answer must not depend on it.
+   * The reference here is written out with {@link MultiValue#sameItem}, so it does not go through the code under test at all.
+   */
+  @Test
+  void nestedListsAndTemporalsAmongScalarsAnswerAsOneValueAtATime() {
+    final Random random = new Random(145651);
+    for (int round = 0; round < 300; round++) {
+      final List<Object> items = mixedValues(random, random.nextInt(60), false);
+      final List<Object> values = mixedValues(random, random.nextInt(30), true);
+      for (final boolean allOccurrences : new boolean[] { false, true }) {
+        final List<Object> expected = new ArrayList<>(items);
+        for (final Object value : values)
+          removeOneValueAtATime(expected, value, allOccurrences);
+
+        final List<Object> actual = new ArrayList<>(items);
+        MultiValue.remove(actual, values, allOccurrences);
+        assertThat(actual).as("%s minus %s, all occurrences: %s", items, values, allOccurrences).isEqualTo(expected);
+
+        final List<Object> linked = new LinkedList<>(items);
+        MultiValue.remove(linked, values, allOccurrences);
+        assertThat(linked).as("linked %s minus %s, all occurrences: %s", items, values, allOccurrences).isEqualTo(expected);
+      }
+    }
+  }
+
+  @Test
+  void aValueWhoseHashCodeDisagreesWithEqualsIsStillFound() {
+    // equals() by name, hashCode() by identity: a list finds it by equals(), as it always did, where a hash map of keys would not
+    final List<Object> list = new ArrayList<>(List.of(new EqualByName("x"), 1, new EqualByName("y"), new EqualByName("x")));
+    MultiValue.remove(list, List.of(new EqualByName("x"), 1L), false);
+    assertThat(list).containsExactly(new EqualByName("y"), new EqualByName("x"));
+
+    MultiValue.remove(list, List.of(new EqualByName("x"), new EqualByName("y")), true);
+    assertThat(list.isEmpty()).isTrue();
+  }
+
+  @Test
+  void oneValueStopsTakingOnceItsItemIsGone() {
+    final List<Object> list = new ArrayList<>(List.of(5, "a", 5L, 5.0, "a", 5));
+    MultiValue.remove(list, List.of(5L), false);
+    assertThat(list).containsExactly("a", 5L, 5.0, "a", 5);
+
+    // 5L and 5.0 are the first two items of the key of 5
+    MultiValue.remove(list, List.of("a", 5, 5), false);
+    assertThat(list).containsExactly("a", 5);
+  }
+
   @Test
   void sqlMethodsAndUpdateRemoveAnswerAsBefore() {
     final List<Object> a = List.of(1, 2, 2, 3, 3, 3, "a", "a", 4L, 5.0);
@@ -193,6 +243,24 @@ class Issue14565RemoveValuesInOnePassTest extends TestHelper {
     }
   }
 
+  /** The regular-lane form of the slow test below: 30,000 by 30,000 took about 3 s with a pass per value, and takes milliseconds. */
+  @Test
+  void thousandsOfValuesTakeOnePass() {
+    final int size = 30_000;
+    final Random random = new Random(145652);
+    final List<Object> list = new ArrayList<>(size);
+    final List<Object> values = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      list.add(random.nextInt(4 * size));
+      values.add((long) random.nextInt(4 * size));
+    }
+
+    final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+    MultiValue.remove(list, values, false);
+    stopwatch.assertStayedUnder(1_500, "30,000 values out of 30,000 items in one pass, not a pass per value");
+    assertThat(list.size() < size).isTrue();
+  }
+
   @Test
   @Tag("slow")
   void manyValuesOutOfManyItemsTakeOnePass() {
@@ -211,6 +279,64 @@ class Issue14565RemoveValuesInOnePassTest extends TestHelper {
     stopwatch.assertStayedUnder(3_000,
         "200,000 values out of 200,000 items in one pass, not a pass per value (40,000 by 40,000 took 6 s before)");
     assertThat(list.size() < size).isTrue();
+  }
+
+  /** What removing the values one at a time did before the one pass: a nested multi-value removes its items, a value its matches. */
+  private static void removeOneValueAtATime(final List<Object> list, final Object value, final boolean allOccurrences) {
+    if (value instanceof List<?> nested) {
+      for (final Object item : nested)
+        removeOneValueAtATime(list, item, allOccurrences);
+      return;
+    }
+    if (allOccurrences) {
+      list.removeIf(element -> MultiValue.sameItem(value, element));
+      return;
+    }
+    for (final Iterator<Object> it = list.iterator(); it.hasNext(); )
+      if (MultiValue.sameItem(value, it.next())) {
+        it.remove();
+        return;
+      }
+  }
+
+  /** Scalars of several classes, temporals stored and built by a query, and (as values) nested lists of them. */
+  private static List<Object> mixedValues(final Random random, final int count, final boolean nested) {
+    final List<Object> values = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      final int kind = random.nextInt(nested ? 10 : 8);
+      if (kind < 6)
+        values.add(randomValues(random, 1).getFirst());
+      else if (kind < 8) {
+        final LocalDateTime instant = LocalDateTime.of(2024, 1, 1 + random.nextInt(3), 0, 0);
+        values.add(kind == 6 ? CypherLocalDateTime.ofStored(instant) : new CypherLocalDateTime(instant));
+      } else
+        values.add(mixedValues(random, random.nextInt(4), false));
+    }
+    return values;
+  }
+
+  /** Equal by name, hashed by identity. */
+  private static final class EqualByName {
+    private final String name;
+
+    private EqualByName(final String name) {
+      this.name = name;
+    }
+
+    @Override
+    public boolean equals(final Object obj) {
+      return obj instanceof EqualByName other && name.equals(other.name);
+    }
+
+    @Override
+    public int hashCode() {
+      return System.identityHashCode(this);
+    }
+
+    @Override
+    public String toString() {
+      return name;
+    }
   }
 
   private static List<Object> randomValues(final Random random, final int count) {
