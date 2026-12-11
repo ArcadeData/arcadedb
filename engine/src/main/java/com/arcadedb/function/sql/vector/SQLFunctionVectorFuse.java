@@ -268,10 +268,13 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
 
   /**
    * Keeps the row that carries the record of {@code rid}, the first one seen when several sources carry it. The row and not its
-   * record: the row of a vector search knows whether the record is still the one it ranked (issue #15392).
+   * record: the row of a vector search knows whether the record is still the one it ranked (issue #15392). A row that only says
+   * its record was replaced gives way to a later one that carries a record, so the answer does not depend on the order of the
+   * sources.
    */
   private static void rememberCarried(final Object row, final RID rid, final Map<RID, Object> carried) {
-    if (!carried.containsKey(rid) && carriesRecord(row, rid))
+    final Object held = carried.get(rid);
+    if (held == null ? carriesRecord(row, rid) : saysItsRecordWasReplaced(held) && heldRecord(row, rid) != null)
       carried.put(rid, row);
   }
 

@@ -419,7 +419,7 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
    * Whether {@code row} is, or wraps, or was copied from, a row of a vector search that found its record replaced: such a row
    * answers its {@code record} key with null, as an entry ({@link ScoredRecordRow}, issue #14881).
    */
-  private static boolean saysItsRecordWasReplaced(final Object row) {
+  protected static boolean saysItsRecordWasReplaced(final Object row) {
     if (row instanceof ScoreOverrideRow override)
       return saysItsRecordWasReplaced(override.getSource());
     if (row instanceof ScoredRecordRow)

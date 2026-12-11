@@ -13988,23 +13988,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * A neighbour that remembers the vector the search scored for it (issue #15392): its id, and the location index the id was
-   * read from. The search maps the vector to its RID while it holds the read lock, and the caller reads the record later: a
+   * A neighbour that remembers the vector the search scored for it (issue #15392): its id, and the generation of the location
+   * index the id was read from. The generation and not the location index: a caller can keep a neighbour for as long as it
+   * likes, and must not keep a replaced location index, and through it every later one, alive with it. The search maps the vector to its RID while it holds the read lock, and the caller reads the record later: a
    * commit in between can delete the record and give its RID to another, or give the record another vector, and the RID alone
    * cannot tell. {@link #isStillRanked} can, from the id. To every other reader it is the pair it always was.
    */
   private static final class ScoredNeighbor extends Pair<RID, Float> {
-    private final LSMVectorIndex      index;
-    private final VectorLocationIndex locations;
-    private final int                 vectorId;
+    private final LSMVectorIndex                 index;
+    private final VectorLocationIndex.Generation generation;
+    private final int                            vectorId;
     /** {@link #vacancies} when the vector was scored: a RID vacated later is of another record, see {@link #recordVacated}. */
-    private final long                vacanciesWhenScored;
+    private final long                           vacanciesWhenScored;
 
-    private ScoredNeighbor(final RID rid, final Float distance, final LSMVectorIndex index, final VectorLocationIndex locations,
-        final int vectorId, final long vacanciesWhenScored) {
+    private ScoredNeighbor(final RID rid, final Float distance, final LSMVectorIndex index,
+        final VectorLocationIndex.Generation generation, final int vectorId, final long vacanciesWhenScored) {
       super(rid, distance);
       this.index = index;
-      this.locations = locations;
+      this.generation = generation;
       this.vectorId = vectorId;
       this.vacanciesWhenScored = vacanciesWhenScored;
     }
@@ -14058,13 +14059,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private Pair<RID, Float> scoredNeighbor(final RID rid, final int vectorId, final VectorLocationIndex locations,
       final float distance) {
     final RID bound = bindRid(rid);
-    return vectorId < 0 ? new Pair<>(bound, distance) : new ScoredNeighbor(bound, distance, this, locations, vectorId, vacancies.get());
+    return vectorId < 0 ? new Pair<>(bound, distance) : new ScoredNeighbor(bound, distance, this, locations.generation(), vectorId, vacancies.get());
   }
 
   /** {@code neighbor} at another distance (a rerank, a score on another scale): the same vector, so it keeps what it remembers. */
   private static Pair<RID, Float> rescored(final Pair<RID, Float> neighbor, final float distance) {
     return neighbor instanceof final ScoredNeighbor scored ?
-        new ScoredNeighbor(scored.getFirst(), distance, scored.index, scored.locations, scored.vectorId, scored.vacanciesWhenScored) :
+        new ScoredNeighbor(scored.getFirst(), distance, scored.index, scored.generation, scored.vectorId, scored.vacanciesWhenScored) :
         new Pair<>(neighbor.getFirst(), distance);
   }
 
@@ -14128,7 +14129,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       int latest = ids[0];
       for (int i = 1; i < ids.length; i++)
         latest = Math.max(latest, ids[i]);
-      return new ScoredNeighbor(rid, neighbor.getSecond(), this, locations, latest, vacancies.get());
+      return new ScoredNeighbor(rid, neighbor.getSecond(), this, locations.generation(), latest, vacancies.get());
     } finally {
       lock.readLock().unlock();
     }
@@ -14160,16 +14161,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private boolean holdsScoredVectorNow(final ScoredNeighbor neighbor) {
     // read first: the generations only move forward, so the walk from the neighbour's own reaches this one or a later one
     final VectorLocationIndex current = vectorIndex();
-    VectorLocationIndex locations = neighbor.locations;
+    final VectorLocationIndex.Generation currentGeneration = current.generation();
+    VectorLocationIndex.Generation generation = neighbor.generation;
     int vectorId = neighbor.vectorId;
-    while (locations != current) {
-      final VectorLocationIndex.Succession succession = locations.succession();
+    while (generation != currentGeneration) {
+      final VectorLocationIndex.Succession succession = generation.succession();
       if (succession == null)
         return true;
       vectorId = succession.idOf(vectorId);
       if (vectorId < 0)
         return false;
-      locations = succession.successor();
+      generation = succession.successor();
     }
     return current.isLocationOf(vectorId, neighbor.getFirst());
   }

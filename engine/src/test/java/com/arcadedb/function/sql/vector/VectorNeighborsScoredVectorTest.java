@@ -321,6 +321,35 @@ class VectorNeighborsScoredVectorTest extends TestHelper {
         .as("vector.fuse over copies of the rows").hasSize(9).doesNotContain(REPLACEMENT).doesNotContainNull();
   }
 
+  /**
+   * A source row that says its record was replaced does not hide the record another source carries for the same RID, ranked by
+   * its own vector: {@code vector.fuse} answers it whichever of the two sources comes first.
+   */
+  @Test
+  void fuseKeepsTheRecordALaterSourceCarriesForAReplacedOne() {
+    createDocs(30);
+    indexOf().buildVectorGraphNow();
+
+    final List<ScoredRecordRow> stale = neighbours(vectorOfPid(29));
+    replaceRecordAt(stale.getFirst().getRecord().getIdentity());
+    final List<Map<String, Object>> verdicts = new ArrayList<>();
+    for (final ScoredRecordRow row : stale)
+      verdicts.add(new LinkedHashMap<>(row));
+    // self-check: the first source says its record was replaced
+    assertThat(verdicts.getFirst()).containsEntry(ScoredRecordRow.RECORD, null);
+
+    // a search made after the replacement ranks the record that took the RID, by the vector it has
+    final List<ScoredRecordRow> current = neighbours(vectorOfPid(0));
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    assertThat(pidsOf(current)).contains(REPLACEMENT);
+
+    assertThat(pidsOf(new SQLFunctionVectorFuse().execute(null, null, null, new Object[] { current, verdicts, Map.of("limit", 30) }, context)))
+        .as("the source that carries the record first").contains(REPLACEMENT).doesNotContainNull();
+    assertThat(pidsOf(new SQLFunctionVectorFuse().execute(null, null, null, new Object[] { verdicts, current, Map.of("limit", 30) }, context)))
+        .as("the source that says it was replaced first").contains(REPLACEMENT).doesNotContainNull();
+  }
+
   /** The functions keep a record whose update kept its vector, and read the update. */
   @Test
   void theFunctionsOverNeighbourRowsKeepARecordThatKeptItsVector() {
