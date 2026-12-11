@@ -42,6 +42,7 @@ import java.util.List;
 public class UnsatisfiableMatchStep extends AbstractExecutionStep {
   private final String       reason;
   private final List<String> labels;
+  private       boolean      readAccessChecked = false;
 
   /**
    * @param reason what makes the clause unsatisfiable, for the plan
@@ -66,8 +67,13 @@ public class UnsatisfiableMatchStep extends AbstractExecutionStep {
 
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
-    for (final String label : labels)
-      SecurityHelper.checkReadOnTypeAndSubTypes(context.getDatabase(), context.getDatabase().getSchema().getTypeOrNull(label));
+    if (!readAccessChecked) {
+      for (final String label : labels)
+        SecurityHelper.checkReadOnTypeAndSubTypes(context.getDatabase(), context.getDatabase().getSchema().getTypeOrNull(label));
+      // Once the check passed, and not before, so a refused label is refused again: the step lives for one execution, whose user cannot
+      // change, and under OPTIONAL MATCH it is pulled once per input row
+      readAccessChecked = true;
+    }
     if (prev != null) {
       final long begin = context.isProfiling() ? System.nanoTime() : 0;
       try {
