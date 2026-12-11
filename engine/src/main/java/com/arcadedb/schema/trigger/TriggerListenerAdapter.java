@@ -18,7 +18,11 @@
  */
 package com.arcadedb.schema.trigger;
 
+import com.arcadedb.database.BaseRecord;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -111,9 +115,8 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      // Note: oldRecord is not available in the current event system
-      // This could be enhanced in the future
-      return executor.execute(database, record, null);
+      // Nothing is written yet: the record still holds the content it was read as
+      return executor.execute(database, record, contentBeforeUpdateOf(record, false));
     }
     return true;
   }
@@ -152,8 +155,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      // Note: oldRecord is not available in the current event system
-      executor.execute(database, record, null);
+      executor.execute(database, record, contentBeforeUpdateOf(record, true));
     }
   }
 
@@ -164,6 +166,39 @@ public class TriggerListenerAdapter implements
         matchesType(record)) {
       executor.execute(database, record, null);
     }
+  }
+
+  /**
+   * The {@code oldRecord} an UPDATE trigger is given: the document the update replaces, as the record was read, before the update
+   * assigned anything to it. Null for a record that holds no content to compare with.
+   * <p>
+   * The update of a transaction is written at its commit, so until then the record keeps the content it was read as, whatever the
+   * statement has assigned to it: for a record updated more than once in a transaction that is the content stored before the
+   * transaction, every time. An update written at once (no transaction, an asynchronous update that keeps its record) hands the
+   * record its new content before the AFTER listeners run, and the update announces the content it replaced instead.
+   *
+   * @param afterWrite true for an AFTER trigger, which runs after the write
+   */
+  private Record contentBeforeUpdateOf(final Record record, final boolean afterWrite) {
+    if (!(record instanceof BaseRecord base) || !(record instanceof Document document) || !(database instanceof DatabaseInternal internal))
+      return null;
+
+    // The record's buffer, not its stored image (getStoredBuffer()): oldRecord is read the way record is. The two differ only for
+    // content an after-read listener rewrote, where the buffer is what the record answers and the stored image is what the bucket holds
+    Binary content = base.getBuffer();
+    if (afterWrite) {
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+      final DatabaseContext.ContentBeforeUpdate announced = context != null ? context.getContentBeforeUpdate() : null;
+      // The announced content answers even when it is none: the buffer now is the one the write has just given the record
+      if (announced != null && announced.record() == record)
+        content = announced.content();
+    }
+    if (content == null)
+      return null;
+
+    // A view with its own position: reading the old record never moves the position the record itself reads its buffer from
+    return internal.getRecordFactory()
+        .newImmutableRecord(database, document.getType(), record.getIdentity(), content.slice(), null);
   }
 
   /**
