@@ -242,7 +242,18 @@ public class NumberUtils {
       } catch (final NumberFormatException e) {
         return false;
       }
-    return decimal.scale() <= 0 || decimal.signum() == 0 || decimal.stripTrailingZeros().scale() <= 0;
+    final int scale = decimal.scale();
+    if (scale <= 0 || decimal.signum() == 0)
+      return true;
+
+    // whole only when the unscaled value is a multiple of 10^scale = 2^scale * 5^scale. The factors of 2 are counted in linear
+    // time and settle most fractions (1E-2000000000 included) without building a power; past that test the scale is bounded by
+    // the bit length of the value, so 5^scale is too. stripTrailingZeros() would also strip the zeros of the integer part, a cost
+    // quadratic in its digits
+    final BigInteger unscaled = decimal.unscaledValue();
+    if (unscaled.getLowestSetBit() < scale)
+      return false;
+    return unscaled.mod(BigInteger.valueOf(5).pow(scale)).signum() == 0;
   }
 
   /**

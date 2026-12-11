@@ -247,6 +247,13 @@ class NumberUtilsTest {
     assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("1E+999999999"))).isEqualTo(Integer.MAX_VALUE);
     assertThat(NumberUtils.saturateWholeToIntOrNull("4294967296")).isEqualTo(Integer.MAX_VALUE);
     assertThat(NumberUtils.saturateWholeToIntOrNull("-1e+20")).isEqualTo(Integer.MIN_VALUE);
+    // a long integer part or a long run of fractional zeros is still read as the whole number it is
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("1" + "0".repeat(40_000) + ".0"))).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("-2." + "0".repeat(40_000)))).isEqualTo(-2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("2." + "0".repeat(40_000) + "1"))).isNull();
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("8" + "0".repeat(40_000) + ".5"))).isNull();
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("-12.80"))).isNull();
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("-1250.00"))).isEqualTo(-1250);
 
     for (final Object refused : new Object[] { 2.5, -0.5, 0.5f, Double.NaN, Double.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
         new BigDecimal("2.5"), new BigDecimal("-0.001"), new BigDecimal("1E-999999999"), "2.5", "-0.5", "abc", "", "NaN",
