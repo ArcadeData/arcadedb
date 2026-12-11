@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for #14675: a script plans each statement before its LET statements run, so {@code LIMIT $y} reads null while
@@ -107,6 +109,17 @@ class Issue14675ScriptLimitVariableTest extends TestHelper {
     assertThat(keys("LET y = 2; SELECT k FROM T LIMIT $y")).hasSize(2);
     assertThat(keys("LET y = 2; SELECT k FROM T WHERE k > 1 ORDER BY k SKIP $y")).containsExactly(4);
     assertThat(keys("SELECT k FROM T WHERE k > 1 ORDER BY k LIMIT 1")).containsExactly(2);
+  }
+
+  /** The planner only stops asking for the value: a LIMIT that is not a number when the statement runs is still refused. */
+  @Test
+  void limitThatIsNotANumberIsStillRefusedAtRunTime() {
+    assertThatThrownBy(() -> keys("LET y = 'x'; SELECT k FROM T WHERE k > 1 LIMIT $y"))
+        .isInstanceOf(TypeMismatchException.class)
+        .hasMessageContaining("Invalid value for LIMIT: x");
+    assertThatThrownBy(() -> keys("LET y = 'x'; MATCH {type: V, as: v} RETURN v.k AS k LIMIT $y"))
+        .isInstanceOf(TypeMismatchException.class)
+        .hasMessageContaining("Invalid value for LIMIT: x");
   }
 
   private List<Integer> keys(final String script) {
