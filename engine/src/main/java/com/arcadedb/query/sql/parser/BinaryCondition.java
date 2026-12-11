@@ -274,6 +274,18 @@ public class BinaryCondition extends BooleanExpression {
   }
 
   /**
+   * An equality or an inequality between {@link Expression#isCheapOperand() cheap operands}: the equality operators answer
+   * "not equal" for values of incompatible kinds instead of throwing. An ordering operator is not one of these: it refuses
+   * two values that have no order (issue #11893), so it could throw on a row a conjunct written before it would have rejected.
+   */
+  @Override
+  public boolean isCheapAndInfallible() {
+    return (operator instanceof EqualsCompareOperator || operator instanceof NeOperator || operator instanceof NeqOperator
+        || operator instanceof NullSafeEqualsCompareOperator) && left != null && right != null && left.isCheapOperand()
+        && right.isCheapOperand();
+  }
+
+  /**
    * A bare call of a function that sets {@code $score} on either side sets it, as evaluating the condition runs both sides:
    * the full-text searches, and the more-like-this functions that answer from no index (issue #11773).
    */
@@ -440,8 +452,17 @@ public class BinaryCondition extends BooleanExpression {
   public boolean isIndexAware(final IndexSearchInfo info) {
     if (left.isBaseIdentifier()) {
       if (info.getField().equals(left.getDefaultAlias().getStringValue())) {
-        if (right.isEarlyCalculated(info.getContext())) {
+        if (right.isIndexKeyResolvable(info.getContext())) {
           if (operator instanceof EqualsCompareOperator) {
+            // A key read from the outer row ($parent) takes another value on each outer row, and the subquery plan chosen
+            // for the first one is reused for the next ones (LetQueryStep's template), so the answer must not read the
+            // value: a BY ITEM index cannot serve a later row that holds a list, so it is not used at all (issue #12286)
+            if (info.isIndexByItem() && !right.isEarlyCalculated(info.getContext()))
+              return false;
+            // Whether a BY ITEM index serves the value depends on its shape (a scalar is an item, a list is no key of it), so a plan
+            // chosen for one binding must not be cached and reused for a binding of the other shape (issue #15219)
+            if (info.isIndexByItem() && !right.isLiteral())
+              info.setPlanDependsOnValue();
             final Object vl = this.right.execute((Result) null, info.getContext());
             // an array but a byte[] (BINARY) is the list it holds, as "=" compares it (issue #10736)
             final boolean sequenceArray = MultiValue.isSequenceArray(vl);
@@ -471,7 +492,7 @@ public class BinaryCondition extends BooleanExpression {
     }
     // CI index optimization: match field.toLowerCase() = 'value' against a CI index on field
     if (info.isCaseInsensitive() && isFieldWithLowerCaseMethod(left, info.getField())) {
-      if (right.isEarlyCalculated(info.getContext())) {
+      if (right.isIndexKeyResolvable(info.getContext())) {
         if (operator instanceof EqualsCompareOperator)
           // a null value is skipped by the index step at execution, like the case sensitive one above (#9274)
           return true;

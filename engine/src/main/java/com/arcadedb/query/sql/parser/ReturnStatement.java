@@ -41,7 +41,11 @@ public class ReturnStatement extends SimpleExecStatement {
   public ResultSet executeSimple(final CommandContext context) {
     final InternalResultSet rs = new InternalResultSet();
 
-    final Object result = expression == null ? null : expression.execute((Result) null, context);
+    // A bare RETURN ends the script with an empty result; RETURN null answers the row holding null
+    if (expression == null)
+      return rs;
+
+    final Object result = expression.execute((Result) null, context);
     if (result instanceof Result result1) {
       rs.add(result1);
     } else if (result instanceof Identifiable identifiable) {
