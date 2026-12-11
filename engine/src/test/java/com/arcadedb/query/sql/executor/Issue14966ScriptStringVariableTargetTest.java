@@ -98,6 +98,58 @@ class Issue14966ScriptStringVariableTargetTest extends TestHelper {
     assertThatThrownBy(() -> script("LET x = '$x'; SELECT FROM $x")).isInstanceOf(SchemaException.class);
   }
 
+  @Test
+  void malformedRidStringFailsAsInsideABlock() {
+    assertThatThrownBy(() -> script("LET x = '#abc'; IF (1 = 1) { LET q = SELECT FROM $x; RETURN $q; }"))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("#abc");
+    assertThatThrownBy(() -> script("LET x = '#abc'; SELECT FROM $x")).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("#abc");
+  }
+
+  @Test
+  void stringWithModifierSelectsNothingAsInsideABlock() {
+    assertThat(script("LET x = ['T']; IF (1 = 1) { LET q = SELECT n AS c FROM $x[0]; RETURN $q.c; }")).isEmpty();
+    assertThat(script("LET x = ['T']; SELECT n AS c FROM $x[0]")).isEmpty();
+  }
+
+  @Test
+  void traverseKeepsIgnoringAString() {
+    // TRAVERSE resolves its variable target when it runs, top level or not, and never read a String as a type or a RID
+    assertThat(script("LET x = 'T'; TRAVERSE out() FROM $x")).isEmpty();
+  }
+
+  @Test
+  void limitStopsTheTypeScanEarly() {
+    database.transaction(() -> {
+      for (int i = 0; i < 500; i++)
+        database.command("sql", "INSERT INTO T SET n = ?", 100 + i);
+    });
+    assertThat(script("LET x = 'T'; SELECT n AS c FROM $x LIMIT 1")).hasSize(1);
+    // the scan is released and the next statements read the type whole
+    assertThat(script("LET x = 'T'; SELECT n AS c FROM $x LIMIT 1; SELECT count(*) AS c FROM $x")).containsExactly(502L);
+  }
+
+  @Test
+  void closeReleasesTheTypeScan() {
+    database.transaction(() -> {
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      context.setVariable("x", "T");
+
+      final FetchFromVariableStep step = new FetchFromVariableStep("$x", null, true, context);
+      final ResultSet first = step.syncPull(context, 1);
+      assertThat(first.hasNext()).isTrue();
+      first.next();
+
+      // closed with the scan still open, as a LIMIT or a failure leaves it: the plan of the scan is closed with the step
+      step.close();
+      assertThat(step.syncPull(context, 1).hasNext()).isFalse();
+      // and closing again is harmless
+      step.close();
+      assertThat(step.syncPull(context, 1).hasNext()).isFalse();
+    });
+  }
+
   private List<Object> script(final String text) {
     final List<Object> values = new ArrayList<>();
     database.transaction(() -> {

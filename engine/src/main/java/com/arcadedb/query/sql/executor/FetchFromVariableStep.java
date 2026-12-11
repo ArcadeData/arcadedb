@@ -30,6 +30,7 @@ import com.arcadedb.query.sql.parser.Modifier;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -229,6 +230,22 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
     final FromClause from = new FromClause();
     from.setItem(item);
     return new SelectExecutionPlanner(DmlSourcePlanKey.newSource(from, null, null, null)).createExecutionPlan(context, false);
+  }
+
+  /**
+   * Closes the plan of the type scan too: a statement that stops reading early (a LIMIT, a failure) would otherwise leave what
+   * its steps hold (the read-ahead of a bucket scan, a parallel scan) to the garbage collector.
+   */
+  @Override
+  public void close() {
+    final InternalExecutionPlan plan = typePlan;
+    if (plan != null) {
+      typePlan = null;
+      resolved = true;
+      iterator = Collections.emptyIterator();
+      plan.close();
+    }
+    super.close();
   }
 
   @Override
