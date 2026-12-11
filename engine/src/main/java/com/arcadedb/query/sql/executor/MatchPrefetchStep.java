@@ -30,15 +30,19 @@ public class MatchPrefetchStep extends AbstractExecutionStep {
 
   private final String                alias;
   private final InternalExecutionPlan prefetchExecutionPlan;
+  // whether the alias's where: gives the rows their $score, which each prefetched row keeps (issue #14935)
+  private final boolean               bindsScore;
 
   boolean executed = false;
   // WHAT THE PREFETCHED ROWS HOLD, UNDER BOTH HEAP LIMITS, FOR AS LONG AS THE MATCH CAN READ THEM (ISSUE #9792)
   private OperationHeapLimit prefetchLimit;
 
-  public MatchPrefetchStep(final CommandContext context, final InternalExecutionPlan prefetchExecPlan, final String alias) {
+  public MatchPrefetchStep(final CommandContext context, final InternalExecutionPlan prefetchExecPlan, final String alias,
+      final boolean bindsScore) {
     super(context);
     this.prefetchExecutionPlan = prefetchExecPlan;
     this.alias = alias;
+    this.bindsScore = bindsScore;
   }
 
   @Override
@@ -54,10 +58,19 @@ public class MatchPrefetchStep extends AbstractExecutionStep {
       pullPrevious(context, nRecords);
 
       prefetchLimit = OperationHeapLimit.of(context, "MATCH prefetch of " + alias);
-      context.setVariable(PREFETCHED_MATCH_ALIAS_PREFIX + alias, prefetchLimit.materialize(new LocalResultSet(prefetchExecutionPlan)));
+      final LocalResultSet rows = new LocalResultSet(prefetchExecutionPlan);
+      // EVERY CANDIDATE IS EVALUATED BEFORE THE PATTERN RUNS, SO $score HOLDS THE LAST ONE'S: EACH ROW KEEPS ITS OWN (ISSUE #14935)
+      context.setVariable(PREFETCHED_MATCH_ALIAS_PREFIX + alias,
+          bindsScore ? prefetchLimit.materialize(rows, this::keepScore) : prefetchLimit.materialize(rows));
       executed = true;
     }
     return new InternalResultSet();
+  }
+
+  private Result keepScore(final Result row) {
+    if (row instanceof ResultInternal internal)
+      MatchBindMatchedStep.keepScore(internal, context);
+    return row;
   }
 
   @Override
