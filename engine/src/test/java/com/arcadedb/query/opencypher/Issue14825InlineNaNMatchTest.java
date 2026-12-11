@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -78,6 +79,17 @@ class Issue14825InlineNaNMatchTest extends TestHelper {
     assertThat(count("MATCH ()-[r]->() RETURN count(r) AS c")).isEqualTo(1);
   }
 
+  /** merge.node and merge.relationship find nothing with a NaN either, so they refuse it as MERGE does instead of creating on every call. */
+  @Test
+  void aMergeProcedureWithANaNPropertyIsRefused() {
+    assertNaNProcedureRefused("CALL merge.node(['A'], {k: 0.0/0.0}) YIELD node RETURN node", null);
+    assertNaNProcedureRefused("CALL merge.node(['A'], {k: $p}) YIELD node RETURN node", Float.NaN);
+    assertNaNProcedureRefused("MATCH (a:A), (b:B) CALL merge.relationship(a, 'R', {w: 0.0/0.0}, {}, b) YIELD rel RETURN rel", null);
+    assertNaNProcedureRefused("MATCH (a:A), (b:B) CALL merge.relationship(a, 'R', {w: $p}, {}, b) YIELD rel RETURN rel", Double.NaN);
+    assertThat(count("MATCH (n) RETURN count(n) AS c")).isEqualTo(3);
+    assertThat(count("MATCH ()-[r]->() RETURN count(r) AS c")).isEqualTo(1);
+  }
+
   /** A list holding NaN is not refused, as by Neo4j: it matches nothing, so the MERGE creates. */
   @Test
   void aMergeWithAListHoldingNaNCreates() {
@@ -115,7 +127,13 @@ class Issue14825InlineNaNMatchTest extends TestHelper {
   private void assertNaNMergeRefused(final String statement, final Object nan) {
     final Map<String, Object> parameters = nan == null ? Map.of() : Map.of("p", nan);
     assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", statement, parameters).close()))
-        .as(statement + " " + nan).hasMessageContaining("NaN property value");
+        .as(statement + " " + nan).isInstanceOf(CommandSemanticException.class).hasMessageContaining("NaN property value");
+  }
+
+  private void assertNaNProcedureRefused(final String statement, final Object nan) {
+    final Map<String, Object> parameters = nan == null ? Map.of() : Map.of("p", nan);
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", statement, parameters).close()))
+        .as(statement + " " + nan).hasMessageContaining("NaN value for the identifying property");
   }
 
   private long count(final String query) {

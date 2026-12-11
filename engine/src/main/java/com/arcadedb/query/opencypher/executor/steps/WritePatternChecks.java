@@ -89,10 +89,10 @@ final class WritePatternChecks {
       // A client error, reported as Neo.ClientError.Statement.SemanticError as in Neo4j, not as an argument error (issue #13844)
       throw new CommandSemanticException(CypherSemanticValidator.NULL_MERGE_PROPERTY + " (property `" + key + "`)");
     // NaN equals nothing either, so the MERGE could never find what it creates: Neo4j refuses it the same way (issue #14825)
-    if (value instanceof Double d && d.isNaN() || value instanceof Float f && f.isNaN())
+    if (InlineProperties.isNaN(value))
       throw new CommandSemanticException("Cannot merge the following node or relationship because of NaN property value for '" + key + "'");
     // A list or map holding a null equals nothing under = either, so it would create on every run: Neo4j refuses it too (issue #14963)
-    if (InlineProperties.holdsNull(value, false))
+    if (InlineProperties.holdsNull(value))
       throw new CommandSemanticException(
           "Cannot merge the following node or relationship because the property value for '" + key + "' holds a null");
   }

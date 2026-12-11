@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -82,6 +83,31 @@ class Issue14963InlineListNullMatchTest extends TestHelper {
     assertThat(count("MATCH ()-[r]->() RETURN count(r) AS c")).isEqualTo(1);
   }
 
+  /** merge.node and merge.relationship find nothing with a list holding a null either, so they refuse it as MERGE does. */
+  @Test
+  void aMergeProcedureWithAListHoldingNullIsRefused() {
+    assertNullProcedureRefused("CALL merge.node(['A'], {v: [1, null]}) YIELD node RETURN node", null);
+    assertNullProcedureRefused("CALL merge.node(['A'], {v: $p}) YIELD node RETURN node", Arrays.asList(1L, null));
+    assertNullProcedureRefused("MATCH (a:A), (b:B) CALL merge.relationship(a, 'R', {w: [1, null]}, {}, b) YIELD rel RETURN rel", null);
+    assertThat(count("MATCH (n) RETURN count(n) AS c")).isEqualTo(4);
+    assertThat(count("MATCH ()-[r]->() RETURN count(r) AS c")).isEqualTo(1);
+  }
+
+  /**
+   * A map is compared value by value as {@code =} compares it, not through equals(): numbers by value across types, a missing or an
+   * extra key never matches.
+   */
+  @Test
+  void aMapComparesItsValuesAsEqualsDoes() {
+    database.transaction(() -> database.command("sql", "INSERT INTO M SET m = {'x': 1, 'y': 'a'}").close());
+    assertThat(count("MATCH (n:M) WHERE n.m = {x: 1.0, y: 'a'} RETURN count(*) AS c")).isEqualTo(1);
+    assertThat(count("MATCH (n {m: {x: 1.0, y: 'a'}}) RETURN count(*) AS c")).isEqualTo(1);
+    assertThat(count("MATCH (n {m: {y: 'a', x: 1}}) RETURN count(*) AS c")).isEqualTo(1);
+    assertThat(count("MATCH (n {m: {x: 1}}) RETURN count(*) AS c")).isZero();
+    assertThat(count("MATCH (n {m: {x: 1, y: 'a', z: 2}}) RETURN count(*) AS c")).isZero();
+    assertThat(count("MATCH (n {m: {x: 1, z: 'a'}}) RETURN count(*) AS c")).isZero();
+  }
+
   /** A list without a null still matches, and MERGE finds it. */
   @Test
   void aListWithoutNullStillMatches() {
@@ -94,7 +120,13 @@ class Issue14963InlineListNullMatchTest extends TestHelper {
   private void assertNullMergeRefused(final String statement, final Object list) {
     final Map<String, Object> parameters = list == null ? Map.of() : Map.of("p", list);
     assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", statement, parameters).close()))
-        .as(statement).hasMessageContaining("holds a null");
+        .as(statement).isInstanceOf(CommandSemanticException.class).hasMessageContaining("holds a null");
+  }
+
+  private void assertNullProcedureRefused(final String statement, final Object list) {
+    final Map<String, Object> parameters = list == null ? Map.of() : Map.of("p", list);
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", statement, parameters).close()))
+        .as(statement).hasMessageContaining("value holding a null for the identifying property");
   }
 
   private long count(final String query) {
