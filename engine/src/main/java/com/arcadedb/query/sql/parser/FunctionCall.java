@@ -119,7 +119,12 @@ public class FunctionCall extends SimpleNode {
       record = targetObjects;
     }
 
-    if (record == null) {
+    if (record == null && SuffixIdentifier.probesEveryRead(context)) {
+      // Asked what the call reads with no record: the implicit $current (in a sub-query, the row of the enclosing statement) is not
+      // the record, and a traversal reads the record it starts from (issue #13423)
+      if (isTraverseFunction(context))
+        throw SuffixIdentifier.needsARecord("traversal '" + name + "()'");
+    } else if (record == null) {
       final Object current = context == null ? null : context.getVariable("current");
       if (current != null) {
         if (current instanceof Identifiable) {
@@ -147,6 +152,15 @@ public class FunctionCall extends SimpleNode {
     if (function != null) {
       final Object[] functionParams = paramValues.toArray();
       function.checkArity(functionParams);
+      if (isAggregateCall()) {
+        // AN AGGREGATE REACHED HERE IS OUTSIDE ANY AGGREGATION (INSERT/UPDATE SET, LET, WHERE...): ITS PER-ROW STEP ONLY ACCUMULATES
+        // FOR median(), percentile(), variance()..., WHICH STORED NULL (ISSUE #15024). getFunction() HANDS OUT A FRESH INSTANCE, SO
+        // IT IS FED THIS ONE INPUT THROUGH THE SAME AGGREGATION CONTEXT SELECT WITHOUT FROM USES, AND ANSWERS WHAT THAT ANSWERS
+        final FunctionAggregationContext aggregation = new FunctionAggregationContext(function.config(params.toArray()), params, false);
+        aggregation.applyEvaluated(targetObjects instanceof Result result ? result : null, functionParams, context);
+        return aggregation.getFinalValue();
+      }
+
       if (record instanceof Identifiable identifiable) {
         return function.execute(targetObjects, identifiable, null, functionParams, context);
       } else if (record instanceof Result result) {
