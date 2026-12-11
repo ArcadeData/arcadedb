@@ -187,6 +187,65 @@ public class NumberUtils {
   }
 
   /**
+   * The whole-number counterpart of {@link #saturateToIntOrNull(Object)}, for an argument that counts rows or values (an
+   * offset, a limit): a whole number past the int range still saturates, because it still says "further than any row", but a
+   * value that is not a whole number at all answers {@code null} instead of being truncated into a different, plausible one
+   * ({@code 2.5} read as 2, {@code -0.5} as 0, NaN as 0, issue #13596). {@code 2.0}, {@code new BigDecimal("2.000")}
+   * and {@code '2'} are whole numbers.
+   *
+   * @param value the argument value
+   *
+   * @return the value as an int, saturated to the int range, or {@code null} if it is not a whole number: a fraction, NaN, an
+   * infinity, a text that does not read as a whole number within {@link #MAX_NUMERIC_LITERAL_LENGTH} characters, or not a
+   * number at all
+   */
+  public static Integer saturateWholeToIntOrNull(final Object value) {
+    if (value instanceof Number number)
+      return isWholeNumber(number) ? saturateToInt(number) : null;
+
+    if (!(value instanceof CharSequence))
+      return null;
+
+    final String text = value.toString().trim();
+    if (text.length() > MAX_NUMERIC_LITERAL_LENGTH)
+      return null;
+    try {
+      final BigDecimal decimal = new BigDecimal(text);
+      return isWholeNumber(decimal) ? saturateToInt(decimal) : null;
+    } catch (final NumberFormatException notANumber) {
+      return null;
+    }
+  }
+
+  /**
+   * Whether a number has no fractional part, whatever its magnitude: NaN and the infinities are not whole numbers,
+   * {@code 2.0} and {@code new BigDecimal("2.000")} are.
+   */
+  private static boolean isWholeNumber(final Number value) {
+    if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte
+        || value instanceof BigInteger)
+      return true;
+
+    if (value instanceof Double || value instanceof Float) {
+      final double d = value.doubleValue();
+      // NaN fails the comparison with itself
+      return d == Math.rint(d) && !Double.isInfinite(d);
+    }
+
+    final BigDecimal decimal;
+    if (value instanceof BigDecimal bigDecimal)
+      decimal = bigDecimal;
+    else
+      try {
+        // any other Number (the atomic and adder classes) through its decimal text
+        decimal = new BigDecimal(value.toString());
+      } catch (final NumberFormatException e) {
+        return false;
+      }
+    return decimal.scale() <= 0 || decimal.signum() == 0 || decimal.stripTrailingZeros().scale() <= 0;
+  }
+
+  /**
    * Narrows a numeric value to an int, throwing {@link ArithmeticException} if it does not fit -
    * the strict counterpart to {@link #saturateToInt(Number)}. Use this for parameters where an
    * out-of-range value should fail loudly rather than saturate or wrap, because a saturated/wrapped

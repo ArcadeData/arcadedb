@@ -217,6 +217,43 @@ class NumberUtilsTest {
           .isInstanceOf(ArithmeticException.class);
   }
 
+  /**
+   * Issue #13596: the whole-number counterpart of {@link NumberUtils#saturateToIntOrNull(Object)} saturates a whole number past
+   * the int range like it, but answers null for a fraction instead of truncating it (2.5 read as 2, -0.5 as 0).
+   */
+  @Test
+  void saturateWholeToIntOrNullSaturatesAWholeNumberAndRefusesAFraction() {
+    assertThat(NumberUtils.saturateWholeToIntOrNull(7)).isEqualTo(7);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-7L)).isEqualTo(-7);
+    assertThat(NumberUtils.saturateWholeToIntOrNull((short) 3)).isEqualTo(3);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(2.0)).isEqualTo(2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-2.0f)).isEqualTo(-2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-0.0)).isEqualTo(0);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("2.000"))).isEqualTo(2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("0.000"))).isEqualTo(0);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("1E+3"))).isEqualTo(1000);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new AtomicLong(9))).isEqualTo(9);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("12")).isEqualTo(12);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(" 12.00 ")).isEqualTo(12);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("+5")).isEqualTo(5);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("0E-999999999")).isEqualTo(0);
+
+    // a whole number past the int range saturates, never wraps
+    assertThat(NumberUtils.saturateWholeToIntOrNull(4_294_967_296L)).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-4_294_967_296L)).isEqualTo(Integer.MIN_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(1e30)).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-1e30f)).isEqualTo(Integer.MIN_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(BigInteger.TEN.pow(40))).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("1E+999999999"))).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("4294967296")).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("-1e+20")).isEqualTo(Integer.MIN_VALUE);
+
+    for (final Object refused : new Object[] { 2.5, -0.5, 0.5f, Double.NaN, Double.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
+        new BigDecimal("2.5"), new BigDecimal("-0.001"), new BigDecimal("1E-999999999"), "2.5", "-0.5", "abc", "", "NaN",
+        "Infinity", "1".repeat(NumberUtils.MAX_NUMERIC_LITERAL_LENGTH + 1), null, true, new Object() })
+      assertThat(NumberUtils.saturateWholeToIntOrNull(refused)).as("%s", refused).isNull();
+  }
+
   @Test
   void parseBoundedDecimalReadsTheDecimalsOrdinaryDataHolds() {
     assertThat(NumberUtils.parseBoundedDecimal("42")).isEqualTo(new BigDecimal("42"));
