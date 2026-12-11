@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -51,6 +52,20 @@ class Issue14647FormatEmptyCollectionTest extends TestHelper {
   void collectionOfDatesIsStillFormattedElementByElement() {
     assertThat(value("SELECT [date('2024-01-02', 'yyyy-MM-dd')].format('yyyy/MM/dd') AS v")).isEqualTo(List.of("2024/01/02"));
     assertThat(value("SELECT [1].format('%s') AS v")).isEqualTo("[1]");
+  }
+
+  @Test
+  void nullsBesideADateAreStillSkippedByTheDatePath() {
+    assertThat(value("SELECT [date('2024-01-02', 'yyyy-MM-dd'), null].format('yyyy/MM/dd') AS v")).isEqualTo(
+        Arrays.asList("2024/01/02", null));
+    assertThat(value("SELECT {'k': date('2024-01-02', 'yyyy-MM-dd')}.format('yyyy/MM/dd') AS v")).isEqualTo(List.of("2024/01/02"));
+  }
+
+  @Test
+  void collectionWithNoDateAndADatePatternAnswersWhatTheFunctionAnswers() {
+    assertThat(value("SELECT [].format('yyyy-MM-dd') AS v")).isEqualTo("yyyy-MM-dd");
+    assertThat(value("SELECT [].format('yyyy-MM-dd') AS v")).isEqualTo(value("SELECT format('yyyy-MM-dd', []) AS v"));
+    assertThat(value("SELECT [null].format('yyyy-MM-dd') AS v")).isEqualTo(value("SELECT format('yyyy-MM-dd', [null]) AS v"));
   }
 
   private Object value(final String sql) {
