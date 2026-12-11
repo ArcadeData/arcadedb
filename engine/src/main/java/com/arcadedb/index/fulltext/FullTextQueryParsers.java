@@ -30,8 +30,10 @@ import org.apache.lucene.queryparser.classic.TokenMgrError;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.TermRangeQuery;
 
 import java.io.StringReader;
 import java.util.ArrayList;
@@ -47,7 +49,8 @@ import java.util.regex.PatternSyntaxException;
  * what its text is long.
  * <p>
  * It also states how large a query may be: {@link #checkText} and {@link #checkTree} refuse a query that goes past
- * {@link #MAX_PARENTHESES_DEPTH}, {@link #MAX_GROUP_DEPTH} or {@link #MAX_CLAUSES}, before and after it is parsed.
+ * {@link #MAX_PARENTHESES_DEPTH}, {@link #MAX_GROUP_DEPTH} or {@link #MAX_CLAUSES}, before and after it is parsed. {@link #checkTree}
+ * also refuses the clauses that Lucene parses and the executor cannot answer (a range, {@code *:*}).
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -110,9 +113,11 @@ final class FullTextQueryParsers {
 
   /**
    * Refuses a parsed query whose groups nest deeper than {@link #MAX_GROUP_DEPTH}, or that holds more than {@link #MAX_CLAUSES}
-   * clauses. It reads the query one level at a time instead of recursing: it is not known to be small yet.
+   * clauses, or that holds a clause the {@link FullTextQueryExecutor} cannot answer: a range ({@code [a TO d]}) or the match-all
+   * clause ({@code *:*}), which the parser reads and the executor would drop, so that the query answered what it was not asked
+   * (issue #14147). It reads the query one level at a time instead of recursing: it is not known to be small yet.
    *
-   * @throws FullTextQueryParseException when the query is too deep or too large
+   * @throws FullTextQueryParseException when the query is too deep or too large, or holds a clause that cannot be answered
    */
   static void checkTree(final Query root) {
     List<Query> level = List.of(root);
@@ -126,6 +131,10 @@ final class FullTextQueryParsers {
             below.add(clause.query());
         } else if (query instanceof final BoostQuery boost)
           below.add(boost.getQuery());
+        else if (query instanceof TermRangeQuery)
+          throw new FullTextQueryParseException("Invalid search query: a range clause ([a TO b]) is not supported");
+        else if (query instanceof MatchAllDocsQuery)
+          throw new FullTextQueryParseException("Invalid search query: the match-all clause (*:*) is not supported");
       }
       if (below.isEmpty())
         return;

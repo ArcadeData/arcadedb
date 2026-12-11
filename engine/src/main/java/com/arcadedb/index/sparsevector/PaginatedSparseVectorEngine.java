@@ -1051,6 +1051,32 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
   }
 
   /**
+   * How many of {@code sortedRids} hold a live posting under {@code dim} (issue #14709): the part of {@link #countDim} a
+   * transaction rewrites or deletes. Forward seeks only, so O(rids x log(postings)) rather than a walk over the dim.
+   *
+   * @param sortedRids RIDs in posting order (bucket, then position)
+   */
+  public long countLive(final int dim, final RID[] sortedRids, final WorkGuard guard) throws IOException {
+    final DimCursor c = openMergedCursor(dim, captureMemtables(), segments.get());
+    if (c == null)
+      return 0L;
+    long live = 0L;
+    try {
+      for (int i = 0; i < sortedRids.length; i++) {
+        guard.checkPeriodically(i + 1);
+        final RID rid = sortedRids[i];
+        if (!c.seekTo(rid))
+          break;
+        if (c.currentBucketId() == rid.getBucketId() && c.currentPosition() == rid.getPosition() && !c.isTombstone())
+          ++live;
+      }
+    } finally {
+      c.close();
+    }
+    return live;
+  }
+
+  /**
    * Document frequencies counted over one state of the index: these two memtables, this array of segments, and the live
    * set of each memtable as of these versions. Memtables and the segment array are replaced, never edited in place (a
    * flush, a compaction, a follower catching up each publish new ones), and a memtable counts every change of its live set
