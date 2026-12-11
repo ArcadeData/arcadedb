@@ -87,13 +87,16 @@ public class SQLMethodPrecision extends AbstractSQLMethod {
   }
 
   /**
-   * {@link LocalDateTime#truncatedTo} refuses a unit longer than a day (issue #14882): a week starts on Monday, as the ISO week
-   * {@code date.field(t, 'week')} counts, a month on its first day and a year on January 1st.
+   * The UTC datetime of {@code epochMillis} truncated to {@code unit}, as a {@link Date} or a {@link Calendar} receiver is read.
    */
   private static LocalDateTime truncateEpochMillis(final long epochMillis, final ChronoUnit unit) {
     return truncate(LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneOffset.UTC), unit);
   }
 
+  /**
+   * {@link LocalDateTime#truncatedTo} refuses a unit longer than a day (issue #14882): a week starts on Monday, as the ISO week
+   * {@code date.field(t, 'week')} counts, a month on its first day and a year on January 1st.
+   */
   private static LocalDateTime truncate(final LocalDateTime value, final ChronoUnit unit) {
     return switch (unit) {
       case WEEKS -> value.truncatedTo(DAYS).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
