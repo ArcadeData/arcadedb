@@ -18,7 +18,10 @@
 package com.arcadedb.function.sql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.function.sql.misc.SQLStaticReflectiveFunction;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -30,7 +33,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * LONG used to fit the {@code float} overload first, which keeps 24 bits: {@code math_round(123456789)} answered 123456792,
  * {@code math_round(1700000000000)} answered 2147483647 (the saturated int of {@code Math.round(float)}), and {@code math_ulp},
  * {@code math_nextUp}, {@code math_nextDown}, {@code math_scalb}, {@code math_copySign}, {@code math_fma} and
- * {@code math_nextAfter} computed in float precision. An integral argument now takes the double overload, as a DOUBLE one does.
+ * {@code math_nextAfter} computed in float precision. An integral argument now takes the double overload, as a DOUBLE one does,
+ * and still reaches a float-only method (a class registered by reflection may have no double overload).
  */
 class SQLStaticReflectiveIntegralArgumentTest extends TestHelper {
 
@@ -61,12 +65,12 @@ class SQLStaticReflectiveIntegralArgumentTest extends TestHelper {
   @Test
   void roundOfStoredIntegerAndLongProperties() {
     database.getSchema().createDocumentType("T");
-    database.getSchema().getType("T").createProperty("i", com.arcadedb.schema.Type.INTEGER);
-    database.getSchema().getType("T").createProperty("n", com.arcadedb.schema.Type.LONG);
+    database.getSchema().getType("T").createProperty("i", Type.INTEGER);
+    database.getSchema().getType("T").createProperty("n", Type.LONG);
     database.transaction(() -> database.newDocument("T").set("i", 123456789).set("n", 1700000000000L).save());
 
     try (final ResultSet rs = database.query("sql", "select math_round(i) as a, math_round(n) as b from T")) {
-      final var row = rs.next();
+      final Result row = rs.next();
       assertThat(((Number) row.getProperty("a")).longValue()).isEqualTo(123456789L);
       assertThat(((Number) row.getProperty("b")).longValue()).isEqualTo(1700000000000L);
     }
@@ -104,5 +108,47 @@ class SQLStaticReflectiveIntegralArgumentTest extends TestHelper {
     assertThat(value("select math_max(3, 7) as v")).isEqualTo(7);
     assertThat(value("select math_max(3000000000, 7) as v")).isEqualTo(3000000000L);
     assertThat(value("select math_floorDiv(7, 2) as v")).isEqualTo(3);
+  }
+
+  @Test
+  void signumOfAnIntegerIsTheDoubleOverload() {
+    assertThat(value("select math_signum(-5) as v")).isEqualTo(-1.0d);
+    assertThat(value("select math_signum(1700000000000) as v")).isEqualTo(1.0d);
+  }
+
+  @Test
+  void anIntegralArgumentStillReachesAMethodThatOnlyTakesAFloat() throws Exception {
+    // a static method registered through SQLFunctionReflectionFactory.register may have no double overload: the float one
+    // must keep answering an INTEGER or a LONG, as it did before the double overload was preferred
+    final SQLStaticReflectiveFunction floatOnly = new SQLStaticReflectiveFunction("test_half",
+        FloatTargets.class.getMethod("half", float.class));
+
+    assertThat(floatOnly.execute(null, null, null, new Object[] { 5 }, null)).isEqualTo(2.5f);
+    assertThat(floatOnly.execute(null, null, null, new Object[] { 8L }, null)).isEqualTo(4.0f);
+  }
+
+  @Test
+  void theDoubleOverloadWinsOverTheFloatOneWhicheverOrderTheyAreDeclaredIn() throws Exception {
+    final SQLStaticReflectiveFunction both = new SQLStaticReflectiveFunction("test_which",
+        FloatTargets.class.getMethod("which", float.class), FloatTargets.class.getMethod("which", double.class));
+
+    assertThat(both.execute(null, null, null, new Object[] { 5 }, null)).isEqualTo("double");
+    assertThat(both.execute(null, null, null, new Object[] { 5L }, null)).isEqualTo("double");
+    assertThat(both.execute(null, null, null, new Object[] { 5.0f }, null)).isEqualTo("float");
+  }
+
+  /** Static methods a reflective function is built over directly, so the shared function registry stays untouched. */
+  public static class FloatTargets {
+    public static float half(final float value) {
+      return value / 2;
+    }
+
+    public static String which(final float value) {
+      return "float";
+    }
+
+    public static String which(final double value) {
+      return "double";
+    }
   }
 }
