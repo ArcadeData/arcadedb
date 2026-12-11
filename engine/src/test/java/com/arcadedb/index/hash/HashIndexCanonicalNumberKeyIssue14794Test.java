@@ -25,6 +25,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -123,6 +124,24 @@ class HashIndexCanonicalNumberKeyIssue14794Test extends TestHelper {
 
     assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2", 1, 2);
     assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2.0", 1, 2);
+  }
+
+  /** Built over existing rows through the Java API: the build, the schema save and the reload all keep the canonical keys. */
+  @Test
+  void indexBuiltOverExistingRowsKeepsTheCanonicalKeysAcrossARestart() {
+    createType();
+    insertTwoKinds();
+    database.getSchema().getType("T").createTypeIndex(Schema.INDEX_TYPE.HASH, false, "l by item");
+    for (final HashIndex index : bucketIndexes())
+      assertThat(index.hasCanonicalKeys()).isTrue();
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2", 1, 2);
+
+    reopenDatabase();
+    for (final HashIndex index : bucketIndexes())
+      assertThat(index.hasCanonicalKeys()).isTrue();
+    database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 3, a = 2, l = [2.00]"));
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2", 1, 2, 3);
+    assertIndexedIds("SELECT id FROM T WHERE l CONTAINS 2.0", 1, 2, 3);
   }
 
   /**

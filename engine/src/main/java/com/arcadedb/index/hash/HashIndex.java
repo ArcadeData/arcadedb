@@ -962,11 +962,11 @@ public class HashIndex implements IndexInternal {
    * equality test. An index created before this was applied therefore has to be rebuilt to answer for both
    * spellings - and the rebuild surfaces whatever duplicates the constraint had been letting through.
    * <p>
-   * The same holds for a floating point number or a list on a STRING key of a property whose values keep their own types, which a
-   * build before #14794 stored under its Java text ("2.0"), where it is now stored under the canonical key the LSM_TREE index gives it
-   * ("2"). That one is not applied to an index such a build wrote ({@link #canonicalKeys} false): it keeps the conversion it was
-   * written with, so that a lookup, a removal and the uniqueness check still find the entries it holds, until a REBUILD INDEX writes
-   * them all again under their canonical key.
+   * A floating point number or a list on a STRING key of a property whose values keep their own types is converted to the canonical
+   * key the LSM_TREE index gives it ({@link LSMTreeIndexAbstract#convertKey}): 2.0 is stored under "2" (issue #14794). Unlike the rule
+   * above, this one is not applied to an index a build before #14794 wrote, which stored such a key under its Java text ("2.0"): while
+   * {@link #canonicalKeys} is false the index keeps converting its keys as that build did ({@link #legacyConvertKey}), so its writes,
+   * lookups, removals and uniqueness check agree with what it holds, until a REBUILD INDEX writes every entry under its canonical key.
    */
   private Object[] convertKeys(final Object[] keys) {
     return convertKeys(keys, canonicalKeys);
@@ -1018,10 +1018,16 @@ public class HashIndex implements IndexInternal {
         || key instanceof BigDecimal || key instanceof Collection || key.getClass().isArray()) && !Objects.equals(converted,
         LSMTreeIndexAbstract.convertKey(getDatabase(), key, keyType, meta.typeName, meta.propertyNames, keyIndex))) {
       legacyKeysWarned = true;
+      // one warning for the type index, not one per bucket index: the siblings are told it was logged
+      final TypeIndex owner = typeIndex;
+      if (owner != null)
+        for (final IndexInternal sibling : owner.getIndexesOnBuckets())
+          if (sibling instanceof HashIndex hashSibling)
+            hashSibling.legacyKeysWarned = true;
       LogManager.instance().log(this, Level.WARNING,
           "Hash index '%s' was written by an older version, which keyed a floating point number or a list of a property whose values "
               + "keep their own types apart from the same integer number (2.0 apart from 2): run REBUILD INDEX `%s` to key them as one",
-          name, typeIndex != null ? typeIndex.getName() : name);
+          name, owner != null ? owner.getName() : name);
     }
     return converted;
   }
