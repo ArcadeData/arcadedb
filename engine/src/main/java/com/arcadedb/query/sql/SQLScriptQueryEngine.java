@@ -227,8 +227,14 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
     return true;
   }
 
-  /** BREAK leaves the innermost FOREACH or WHILE: one that is in none (at the top of the script, or of an IF outside any loop) is the script's mistake. */
+  /**
+   * BREAK leaves the innermost FOREACH or WHILE: one that is in none (at the top of the script, of an IF or of a COMMIT RETRY ... ELSE
+   * block outside any loop) is the script's mistake (issue #14409). Every statement that holds a body of statements is walked here.
+   */
   private static void refuseBreakOutsideALoop(final List<Statement> statements, final boolean inLoop) {
+    if (statements == null)
+      return;
+
     for (final Statement statement : statements) {
       if (statement instanceof BreakStatement) {
         if (!inLoop)
@@ -240,6 +246,8 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         refuseBreakOutsideALoop(forEach.statements, true);
       else if (statement instanceof WhileBlock whileBlock)
         refuseBreakOutsideALoop(whileBlock.statements, true);
+      else if (statement instanceof CommitStatement commit)
+        refuseBreakOutsideALoop(commit.getElseStatements(), inLoop);
     }
   }
 

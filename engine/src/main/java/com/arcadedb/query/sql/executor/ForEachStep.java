@@ -55,26 +55,38 @@ public class ForEachStep extends AbstractExecutionStep {
       return finalResult.syncPull(context, nRecords);
 
     init(context);
-    final String variable = loopVariable.getStringValue();
-    // The loop variable lives for the loop: a variable of the same name outside it is what it was after the loop ends or breaks
-    final Object outerValue = context.getVariable(variable);
-    while (iterator != null && iterator.hasNext()) {
-      context.setVariable(loopVariable.getStringValue(), iterator.next());
-      final ScriptExecutionPlan plan = initPlan(context);
-      final ExecutionStepInternal result = plan.executeFull();
+    final String variable = localName(loopVariable.getStringValue());
+    // ISSUE #14409: ONLY THE ENTRY OF THIS CONTEXT IS SAVED. getVariable() ALSO ANSWERS FROM THE PARENTS AND THE DATABASE GLOBALS, AND
+    // WRITING THAT VALUE BACK WOULD COPY IT HERE, WHERE IT SHADOWS THE ORIGINAL FOR THE REST OF THE SCRIPT. A LOCAL ENTRY IS NEVER NULL
+    final Object outerValue = context.getContextDeclaredVariable(variable) == context ? context.getVariable(variable) : null;
+    boolean keepLoopValue = false;
+    try {
+      while (iterator != null && iterator.hasNext()) {
+        context.setVariable(variable, iterator.next());
+        final ScriptExecutionPlan plan = initPlan(context);
+        final ExecutionStepInternal result = plan.executeFull();
 
-      if (result != null) {
-        this.finalResult = result;
-        this.returned = !(result instanceof BreakStep);
-        if (!returned)
-          context.setVariable(variable, outerValue);
-        return result.syncPull(context, nRecords);
+        if (result != null) {
+          this.finalResult = result;
+          this.returned = !(result instanceof BreakStep);
+          // A BREAK KEEPS THE ITEM IT STOPPED ON, AS IT ALWAYS DID: `FOREACH ($x IN list) { IF (...) { BREAK } } RETURN $x` IS A SEARCH.
+          // A RETURN ENDS THE SCRIPT, SO NOTHING READS THE VARIABLE AFTER IT
+          keepLoopValue = true;
+          return result.syncPull(context, nRecords);
+        }
       }
+    } finally {
+      // THE LOOP RAN OUT OF ITEMS OR FAILED: A VARIABLE OF THE SAME NAME OUTSIDE THE LOOP IS WHAT IT WAS, AND NONE IS LEFT OTHERWISE
+      if (!keepLoopValue)
+        context.setVariable(variable, outerValue);
     }
-    context.setVariable(variable, outerValue);
 
     finalResult = new EmptyStep(context);
     return finalResult.syncPull(context, nRecords);
+  }
+
+  private static String localName(final String name) {
+    return name != null && name.startsWith("$") ? name.substring(1) : name;
   }
 
   /**
