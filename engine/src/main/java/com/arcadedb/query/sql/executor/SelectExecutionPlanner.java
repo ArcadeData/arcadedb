@@ -2192,8 +2192,14 @@ public class SelectExecutionPlanner {
             }
           }
           // Handle variable containing a type name string (no '#' prefix)
-          else if (variableValue instanceof String typeName) {
+          if (variableValue instanceof String typeName)
             target.setIdentifier(new Identifier(typeName));
+          else {
+            // Any other value (a single record row, as a FOREACH variable or `LET r = $t[0]` holds inside a block planned
+            // when it runs, a Map, a collection without records) is resolved as a variable unset at plan time is, never
+            // looked up as a type named "$..." (issue #14954)
+            info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, true, context));
+            return;
           }
         } else {
           // Variable not available at plan creation time (e.g., script LET variable).
