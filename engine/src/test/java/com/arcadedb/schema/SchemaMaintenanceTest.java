@@ -24,6 +24,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -609,10 +610,11 @@ class SchemaMaintenanceTest {
 
     /**
      * The check that a bucket belongs to one type only runs during a load too, against the owners the load has attached so
-     * far: a schema file listing one bucket under two types gives it to one of them only.
+     * far: a schema file listing one bucket under two types is not read, so the open stops instead of giving the bucket to one of
+     * them and dropping the types the load had not reached.
      */
     @Test
-    void aBucketListedUnderTwoTypesInTheSchemaFileGoesToOneOfThemOnLoad() throws Exception {
+    void aBucketListedUnderTwoTypesInTheSchemaFileStopsTheOpen() throws Exception {
       final LocalSchema schema = localSchema();
       schema.createDocumentType("First");
       schema.createDocumentType("Second");
@@ -628,6 +630,10 @@ class SchemaMaintenanceTest {
       json.getJSONObject("types").getJSONObject("Second").getJSONArray("buckets").put(firstBucket);
       FileUtils.writeContentToStream(file, json.toString().getBytes(StandardCharsets.UTF_8));
 
+      assertThatThrownBy(() -> factory.open()).isInstanceOf(DatabaseMetadataException.class)
+          .hasMessageContaining("already associated to the type");
+
+      FileUtils.writeContentToStream(file, text.getBytes(StandardCharsets.UTF_8));
       database = factory.open();
       final LocalSchema reloaded = localSchema();
       final int bucketId = reloaded.getBucketByName(firstBucket).getFileId();
