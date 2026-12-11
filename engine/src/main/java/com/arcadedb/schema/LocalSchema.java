@@ -64,6 +64,8 @@ import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
 import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
+import com.arcadedb.graph.EdgeSegment;
+import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
@@ -4807,22 +4809,16 @@ public class LocalSchema implements Schema {
           for (final String indexName : indexNames)
             dropIndexInternal(indexName);
 
-          database.getPageManager().deleteFile(database, bucket.getFileId());
-          try {
-            database.getFileManager().dropFile(bucket.getFileId());
-          } catch (final IOException e) {
-            LogManager.instance().log(this, Level.SEVERE, "Error on deleting bucket '%s'", e, bucketName);
-          }
-          removeFile(bucket.getFileId());
+          deleteBucketFile(bucket);
+          // The edge-list buckets go in the same step as the bucket, their files probed with its own: a drop of their own after
+          // this one could be refused, and leave them behind a bucket that is gone
+          for (final Bucket edgeList : edgeListBuckets)
+            deleteBucketFile(edgeList);
 
-          removeBucketDuringLoad(bucketName);
           // it can be a bucket a type involves without owning it (an edge-list, external or stripe bucket)
           bucketMembershipChanged();
           return null;
         });
-
-        for (final Bucket edgeList : edgeListBuckets)
-          dropBucket(edgeList.getName());
 
         return null;
 
@@ -4838,17 +4834,48 @@ public class LocalSchema implements Schema {
    * The edge-list buckets that a vertex type made for {@code bucket} while it was attached to it, which go with it (issue #14693):
    * they hold the edge lists of the vertices of {@code bucket} only, so nothing reads them once it is dropped. As
    * {@code DROP TYPE} drops them for the buckets of a vertex type. A bucket with that name that a type owns or uses is left alone:
-   * it is user data, as {@code CHECK DATABASE} also takes it.
+   * it is user data, as {@code CHECK DATABASE} also takes it. So is one that no type owns but that holds something else than edge
+   * lists (the bucket a type was created on and then detached from, with its records) or that an index is built on: only the name
+   * says it is an edge-list bucket, and a name is not enough to delete records.
    */
   private List<Bucket> edgeListBucketsToDropWith(final Bucket bucket) {
     final List<Bucket> result = new ArrayList<>(2);
-    for (final String name : List.of(InternalBucketNaming.outEdgesBucketName(bucket.getName()),
-        InternalBucketNaming.inEdgesBucketName(bucket.getName()))) {
-      final Bucket edgeList = getBucketByNameIfExists(name);
-      if (edgeList != null && getBucketInvolvedBy(edgeList.getFileId()) == null)
-        result.add(edgeList);
-    }
+    addEdgeListBucketToDropWith(result, InternalBucketNaming.outEdgesBucketName(bucket.getName()));
+    addEdgeListBucketToDropWith(result, InternalBucketNaming.inEdgesBucketName(bucket.getName()));
     return result;
+  }
+
+  private void addEdgeListBucketToDropWith(final List<Bucket> result, final String name) {
+    final Bucket edgeList = getBucketByNameIfExists(name);
+    if (edgeList == null || getBucketInvolvedBy(edgeList.getFileId()) != null)
+      return;
+
+    for (final IndexInternal idx : indexMap.values())
+      if (idx.getAssociatedBucketId() == edgeList.getFileId())
+        return;
+
+    // One record tells: a bucket holds the records of one kind of owner, so the first one found is enough and the scan stops on it
+    final boolean[] holdsOtherRecords = new boolean[1];
+    edgeList.scan((rid, view) -> {
+      final byte recordType = view.size() > 0 ? view.getByte(0) : -1;
+      holdsOtherRecords[0] = recordType != EdgeSegment.RECORD_TYPE && recordType != StripeDirectory.RECORD_TYPE;
+      return false;
+    }, null);
+
+    if (!holdsOtherRecords[0])
+      result.add(edgeList);
+  }
+
+  /** Deletes the file of {@code bucket} and takes the bucket out of the schema. The caller probed the file and holds what the drop needs. */
+  private void deleteBucketFile(final Bucket bucket) {
+    database.getPageManager().deleteFile(database, bucket.getFileId());
+    try {
+      database.getFileManager().dropFile(bucket.getFileId());
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.SEVERE, "Error on deleting bucket '%s'", e, bucket.getName());
+    }
+    removeFile(bucket.getFileId());
+    removeBucketDuringLoad(bucket.getName());
   }
 
   @Override

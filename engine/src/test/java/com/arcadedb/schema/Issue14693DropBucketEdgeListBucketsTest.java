@@ -21,6 +21,8 @@ package com.arcadedb.schema;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.DatabaseChecker;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collection;
@@ -98,6 +100,92 @@ class Issue14693DropBucketEdgeListBucketsTest extends TestHelper {
 
     assertThat(database.getSchema().existsBucket("eb_out_edges")).isTrue();
     assertThat(database.countType("D", false)).isEqualTo(1L);
+  }
+
+  /**
+   * A bucket with the name of an edge-list bucket that no type owns any longer, but that holds the records of the type it was
+   * detached from, is user data too: only its name says it is an edge-list bucket.
+   */
+  @Test
+  void unownedBucketHoldingDocumentsStays() {
+    database.command("sql", "CREATE BUCKET eb");
+    database.command("sql", "CREATE BUCKET eb_out_edges");
+    database.command("sql", "CREATE BUCKET eb_in_edges");
+    database.command("sql", "CREATE DOCUMENT TYPE D");
+    database.command("sql", "ALTER TYPE D BUCKET +eb_out_edges");
+    database.transaction(() -> database.newDocument("D").set("x", 1).save("eb_out_edges"));
+    database.command("sql", "ALTER TYPE D BUCKET -eb_out_edges");
+
+    database.command("sql", "DROP BUCKET eb");
+
+    // the one with the records stays, the empty one goes: it holds nothing to lose
+    assertThat(database.getSchema().existsBucket("eb_out_edges")).isTrue();
+    assertThat(database.getSchema().existsBucket("eb_in_edges")).isFalse();
+
+    database.command("sql", "ALTER TYPE D BUCKET +eb_out_edges");
+    assertThat(database.countBucket("eb_out_edges")).isEqualTo(1L);
+    assertNoUnreferencedFile();
+  }
+
+  /**
+   * Detaching a bucket of a vertex type that has an index drops the sub-index of the bucket, which can rebuild the bucket maps
+   * while the edge-list buckets still answer to the type: they must not be taken for buckets in use by the drop that follows.
+   */
+  @Test
+  void dropBucketOfAnIndexedVertexType() {
+    database.command("sql", "CREATE VERTEX TYPE V");
+    database.command("sql", "CREATE PROPERTY V.id INTEGER");
+    database.command("sql", "CREATE INDEX ON V (id) UNIQUE");
+    database.command("sql", "CREATE BUCKET eb");
+    database.command("sql", "ALTER TYPE V BUCKET +eb");
+    database.transaction(() -> database.newVertex("V").set("id", 1).save("eb"));
+
+    database.command("sql", "ALTER TYPE V BUCKET -eb");
+    assertThat(involvedBucketNames("V")).doesNotContain("eb", "eb_out_edges", "eb_in_edges");
+
+    database.command("sql", "DROP BUCKET eb");
+
+    assertThat(database.getSchema().existsBucket("eb_out_edges")).isFalse();
+    assertThat(database.getSchema().existsBucket("eb_in_edges")).isFalse();
+    assertNoUnreferencedFile();
+  }
+
+  /** The edge lists of the vertices of the dropped bucket go with it, and a bucket created under the same name starts without them. */
+  @Test
+  void dropBucketHoldingVerticesWithEdges() {
+    database.command("sql", "CREATE VERTEX TYPE V");
+    database.command("sql", "CREATE EDGE TYPE E");
+    database.command("sql", "CREATE BUCKET eb");
+    database.command("sql", "ALTER TYPE V BUCKET +eb");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("V").save("eb");
+      final MutableVertex b = database.newVertex("V").save("eb");
+      a.newEdge("E", b);
+      b.newEdge("E", a);
+    });
+    assertThat(database.countBucket("eb_out_edges")).isGreaterThan(0L);
+    assertThat(database.countBucket("eb_in_edges")).isGreaterThan(0L);
+
+    database.command("sql", "ALTER TYPE V BUCKET -eb");
+    database.command("sql", "DROP BUCKET eb");
+
+    assertThat(database.getSchema().existsBucket("eb_out_edges")).isFalse();
+    assertThat(database.getSchema().existsBucket("eb_in_edges")).isFalse();
+    assertNoUnreferencedFile();
+
+    // DROP BUCKET takes the vertices and leaves the edge records that connected them, as it did before: they go here, so that the
+    // integrity check at the end of the test judges what the drop of the bucket is answerable for
+    database.command("sql", "DROP TYPE E UNSAFE");
+
+    database.command("sql", "CREATE BUCKET eb");
+    database.command("sql", "ALTER TYPE V BUCKET +eb");
+    assertThat(database.countBucket("eb_out_edges")).isZero();
+    assertThat(database.countBucket("eb_in_edges")).isZero();
+    database.transaction(() -> {
+      final MutableVertex c = database.newVertex("V").save("eb");
+      assertThat(c.countEdges(Vertex.DIRECTION.BOTH, null)).isZero();
+    });
+    assertNoUnreferencedFile();
   }
 
   private String[] involvedBucketNames(final String typeName) {

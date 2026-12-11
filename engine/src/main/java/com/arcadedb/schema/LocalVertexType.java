@@ -276,6 +276,9 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
     super.removeBucketInternal(bucket);
     final String outEdges = InternalBucketNaming.outEdgesBucketName(bucket.getName());
     final String inEdges = InternalBucketNaming.inEdgesBucketName(bucket.getName());
-    additionalBuckets.removeIf(edgeList -> edgeList.getName().equals(outEdges) || edgeList.getName().equals(inEdges));
+    if (additionalBuckets.removeIf(edgeList -> edgeList.getName().equals(outEdges) || edgeList.getName().equals(inEdges)))
+      // The detach above marked the bucket maps stale, but dropping the sub-indexes of the bucket can have rebuilt them since, with
+      // the edge-list buckets still answering to this type: DROP BUCKET would then take them for buckets in use and leave them
+      schema.bucketMembershipChanged();
   }
 }
