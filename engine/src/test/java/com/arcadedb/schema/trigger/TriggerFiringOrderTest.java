@@ -19,7 +19,9 @@
 package com.arcadedb.schema.trigger;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalDocumentType;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -29,7 +31,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The documentation says that when several triggers exist for the same event on the same type they execute in alphabetical order by
- * trigger name. They fired in the order they were created (and, after a reopen, in the order the schema file lists them).
+ * trigger name. They fired in the order they were created (and, after a reopen, in the iteration order of the schema's trigger
+ * HashMap). Issue #14382.
  */
 class TriggerFiringOrderTest extends TestHelper {
   @Override
@@ -76,13 +79,66 @@ class TriggerFiringOrderTest extends TestHelper {
 
   @Test
   void theOrderSurvivesAReopen() {
-    createLoggingTrigger("m5", "AFTER", "CREATE");
-    createLoggingTrigger("z9", "AFTER", "CREATE");
-    createLoggingTrigger("a1", "AFTER", "CREATE");
+    // A reopen registers the triggers in the iteration order of the schema's HashMaps keyed by name, not in creation order.
+    // These names come back in a non-alphabetical order there (without the fix they fired as zeta, mid, alpha), so the test
+    // cannot pass by the coincidence of the hash order, as m5/z9/a1 did
+    createLoggingTrigger("mid", "AFTER", "CREATE");
+    createLoggingTrigger("zeta", "AFTER", "CREATE");
+    createLoggingTrigger("alpha", "AFTER", "CREATE");
 
     reopenDatabase();
     database.transaction(() -> database.command("sql", "INSERT INTO P SET x = 1").close());
 
+    assertThat(fired()).containsExactly("alpha", "mid", "zeta");
+  }
+
+  @Test
+  void theOrderIsByCodePointSoUppercaseComesFirst() {
+    createLoggingTrigger("a1", "AFTER", "CREATE");
+    createLoggingTrigger("Z1", "AFTER", "CREATE");
+    createLoggingTrigger("B1", "AFTER", "CREATE");
+
+    database.transaction(() -> database.command("sql", "INSERT INTO P SET x = 1").close());
+
+    assertThat(fired()).containsExactly("B1", "Z1", "a1");
+  }
+
+  @Test
+  void aRecreatedTriggerTakesItsPlaceByName() {
+    createLoggingTrigger("a1", "AFTER", "CREATE");
+    createLoggingTrigger("m5", "AFTER", "CREATE");
+    createLoggingTrigger("z9", "AFTER", "CREATE");
+
+    database.command("sql", "DROP TRIGGER a1").close();
+    createLoggingTrigger("a1", "AFTER", "CREATE");
+
+    database.transaction(() -> database.command("sql", "INSERT INTO P SET x = 1").close());
+
     assertThat(fired()).containsExactly("a1", "m5", "z9");
+  }
+
+  @Test
+  void aListenerThatIsNotATriggerKeepsItsRegistrationPlace() {
+    // Only the triggers are ordered by name: any other listener of the registry is appended where it was registered, and the
+    // triggers sort among themselves around it
+    createLoggingTrigger("m5", "AFTER", "CREATE");
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType("P");
+    final List<String> apiCalls = new ArrayList<>();
+    final AfterRecordCreateListener apiListener = record -> {
+      apiCalls.add("api");
+      database.newDocument("Log").set("t", "api").save();
+    };
+    type.getTriggerEvents().registerListener(apiListener);
+    try {
+      createLoggingTrigger("z9", "AFTER", "CREATE");
+      createLoggingTrigger("a1", "AFTER", "CREATE");
+
+      database.transaction(() -> database.command("sql", "INSERT INTO P SET x = 1").close());
+
+      assertThat(apiCalls).containsExactly("api");
+      assertThat(fired()).containsExactly("a1", "m5", "api", "z9");
+    } finally {
+      type.getTriggerEvents().unregisterListener(apiListener);
+    }
   }
 }

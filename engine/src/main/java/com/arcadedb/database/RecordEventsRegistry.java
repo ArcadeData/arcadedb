@@ -26,8 +26,8 @@ import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
-import com.arcadedb.event.NamedListener;
 import com.arcadedb.schema.MaterializedViewChangeListener;
+import com.arcadedb.schema.trigger.TriggerListenerAdapter;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -102,13 +102,18 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   /**
-   * Appends the listener, or, for a {@link NamedListener}, inserts it before the first named listener with a greater name (the
-   * triggers of a type fire in alphabetical order by name). Under {@code changeLock}.
+   * Appends the listener, or, for the listener of a trigger, inserts it before the first trigger listener with a greater trigger
+   * name: the triggers of one event on one type fire in alphabetical order by name (issue #14382), whatever the order they were
+   * created or loaded from the schema in. The order is {@link String#compareTo(String)}: by Unicode code point, so case sensitive
+   * ("Z1" fires before "a1"), the same byte order PostgreSQL fires its triggers in. Any other listener (one an application
+   * registers through the API, the engine's own) keeps its registration order. Called under {@code changeLock}; linear in the
+   * listeners of the event, as the copy-on-write insert already is.
    */
   private static <L> void addInOrder(final List<L> listeners, final L listener) {
-    if (listener instanceof NamedListener named) {
+    if (listener instanceof TriggerListenerAdapter trigger) {
+      final String name = trigger.getTrigger().getName();
       for (int i = 0; i < listeners.size(); i++)
-        if (listeners.get(i) instanceof NamedListener other && other.getListenerName().compareTo(named.getListenerName()) > 0) {
+        if (listeners.get(i) instanceof TriggerListenerAdapter other && other.getTrigger().getName().compareTo(name) > 0) {
           listeners.add(i, listener);
           return;
         }
