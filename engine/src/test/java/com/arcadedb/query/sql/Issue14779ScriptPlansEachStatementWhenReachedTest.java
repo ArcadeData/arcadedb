@@ -111,6 +111,14 @@ class Issue14779ScriptPlansEachStatementWhenReachedTest extends TestHelper {
   }
 
   @Test
+  void aLoopBodyWithAPositionalParameterIsPlannedWhenReached() {
+    // A WHILE body line with '?' is planned without the plan cache, now when the loop reaches it
+    database.transaction(() -> database.command("sqlscript",
+        "LET $i = 0; WHILE ($i < 2) { CREATE DOCUMENT TYPE P IF NOT EXISTS; INSERT INTO P SET a = ?; LET $i = $i + 1; }", 42).close());
+    assertThat(column("SELECT a FROM P", "a")).containsExactly(42, 42);
+  }
+
+  @Test
   void aStatementAfterTheReturnIsNeverPlanned() {
     assertThat(column("SELECT 1 AS x; RETURN 2; SELECT FROM NoSuchType;", "value")).containsExactly(2);
   }

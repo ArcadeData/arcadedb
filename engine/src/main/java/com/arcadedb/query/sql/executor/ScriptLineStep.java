@@ -32,7 +32,8 @@ import java.util.NoSuchElementException;
  * This step represents the execution plan of an instruction instide a batch script
  */
 public class ScriptLineStep extends AbstractExecutionStep {
-  // Null until the script reaches the line when it is built from its statement, see plan()
+  // Null until the script reaches the line when it is built from its statement, see plan(). Assigned only by the thread that runs
+  // the script, as every other state of a script line
   protected     InternalExecutionPlan plan;
   private final Statement             statement;
   private final boolean               noCache;
