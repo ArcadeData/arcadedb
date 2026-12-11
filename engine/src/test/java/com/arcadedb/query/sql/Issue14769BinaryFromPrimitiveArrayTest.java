@@ -67,6 +67,32 @@ class Issue14769BinaryFromPrimitiveArrayTest extends TestHelper {
   }
 
   @Test
+  void contentMapParameterWithFloatingPointArrayIsStoredAsBinary() {
+    // a JSON list holding a decimal number arrives as double[]: its items are truncated as from a List<Double>
+    database.transaction(() -> database.command("sql", "INSERT INTO T14769 CONTENT :c",
+        Map.of("c", Map.of("k", 1, "b", new double[] { 1.0, 2.5, -128.0 }))));
+    assertThat(binaryOf(1)).containsExactly(1, 2, -128);
+
+    database.transaction(() -> database.command("sql", "UPDATE T14769 MERGE :m WHERE k = 1",
+        Map.of("m", Map.of("b", new float[] { 127f, 0f }))));
+    assertThat(binaryOf(1)).containsExactly(127, 0);
+  }
+
+  @Test
+  void floatingPointValueOutsideTheByteRangeOrNaNIsRefused() {
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO T14769 CONTENT :c",
+        Map.of("c", Map.of("k", 2, "b", new double[] { 97.0, 128.0 }))))).hasStackTraceContaining("BYTE");
+
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO T14769 CONTENT :c",
+        Map.of("c", Map.of("k", 3, "b", new float[] { Float.NaN }))))).hasStackTraceContaining("NaN");
+
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO T14769 CONTENT :c",
+        Map.of("c", Map.of("k", 4, "b", new int[] { -129 }))))).hasStackTraceContaining("BYTE");
+
+    assertThat(database.countType("T14769", false)).isZero();
+  }
+
+  @Test
   void valueOutsideTheByteRangeIsRefusedAsFromAList() {
     assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO T14769 CONTENT :c",
         Map.of("c", Map.of("k", 2, "b", new long[] { 97, 300 }))))).hasStackTraceContaining("BYTE");
