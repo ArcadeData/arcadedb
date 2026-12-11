@@ -27,6 +27,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Issue #14646: {@code transform()} runs each named method with no arguments. A method that needs an argument read
@@ -34,12 +35,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * a direct call with no arguments gives.
  */
 class Issue14646TransformMethodArityTest extends TestHelper {
+  // THE 15 METHODS THE ISSUE LISTS (AIOOBE BEFORE THE FIX), THEN THE ONES WITH A MINIMUM OF 1 THAT ANSWERED A MEANINGLESS VALUE
+  private static final List<String> METHODS_THAT_NEED_AN_ARGUMENT = List.of("charAt", "convert", "field", "format", "ifnull",
+      "indexOf", "lastIndexOf", "left", "prefix", "replace", "right", "split", "substring", "trimPrefix", "trimSuffix", "append",
+      "include", "exclude", "ifempty", "remove", "removeAll");
+
   @Test
-  void methodThatNeedsAnArgumentIsRefused() {
-    for (final String method : List.of("charAt", "convert", "field", "format", "ifnull", "indexOf", "lastIndexOf", "left",
-        "prefix", "replace", "right", "split", "substring", "trimPrefix", "trimSuffix"))
+  void methodThatNeedsAnArgumentIsRefusedWithTheMessageOfTheDirectCall() {
+    for (final String method : METHODS_THAT_NEED_AN_ARGUMENT) {
+      final Throwable direct = catchThrowable(() -> value("SELECT 'abc'." + method + "() AS v"));
+      assertThat(direct).as(method).isInstanceOf(CommandSemanticException.class);
+      assertThat(direct.getMessage()).as(method).containsIgnoringCase("Method '" + method + "' expects");
+
       assertThatThrownBy(() -> value("SELECT ['abc'].transform('" + method + "') AS v")).as(method)
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Method '" + method + "' expects");
+          .isInstanceOf(CommandSemanticException.class).hasMessage(direct.getMessage());
+    }
   }
 
   @Test
@@ -50,9 +60,19 @@ class Issue14646TransformMethodArityTest extends TestHelper {
   }
 
   @Test
+  void refusedWhateverTheReceiverHolds() {
+    // A DIRECT CALL CHECKS THE ARGUMENTS BEFORE IT LOOKS AT THE VALUE, SO A NULL, AN EMPTY LIST OR A MAP DO NOT HIDE THE MISTAKE
+    assertThatThrownBy(() -> value("SELECT missing.left() AS v")).isInstanceOf(CommandSemanticException.class);
+    for (final String receiver : List.of("missing", "[]", "{'a': 'abc'}"))
+      assertThatThrownBy(() -> value("SELECT " + receiver + ".transform('left') AS v")).as(receiver)
+          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Method 'left' expects 1 argument but got 0");
+  }
+
+  @Test
   void methodWithNoRequiredArgumentStillRuns() {
     assertThat(value("SELECT [' a ', 'b'].transform('trim', 'toUpperCase') AS v")).isEqualTo(List.of("A", "B"));
     assertThat(value("SELECT ['abc'].transform('length') AS v")).isEqualTo(List.of(3));
+    assertThat(value("SELECT missing.transform('toUpperCase') AS v")).isNull();
   }
 
   private Object value(final String sql) {
