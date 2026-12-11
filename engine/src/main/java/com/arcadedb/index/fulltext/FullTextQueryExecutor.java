@@ -1559,11 +1559,14 @@ public class FullTextQueryExecutor {
 
   private void collectRegexpMatches(final RegexpClause query, final Map<RID, AtomicInteger> scoreMap) {
     final String field = query.getTerm().field();
-    final String regexText = normalizeText(field, query.getTerm().text());
+    final String asWritten = query.getTerm().text();
+    // Only the literal text is folded as the stored tokens are: a letter of the syntax keeps its case, or \D would read \d
+    // and \p{L} would not compile (issue #14673)
+    final String regexText = FullTextQueryParsers.foldRegexpLiterals(asWritten, literal -> normalizeText(field, literal));
     if (regexText.isEmpty())
       return;
 
-    final Pattern regex = FullTextQueryParsers.compileRegexp(regexText);
+    final Pattern regex = FullTextQueryParsers.compileRegexp(regexText, asWritten);
 
     // A user-supplied regexp query (/pattern/ syntax) is matched against every token in what is, absent a literal
     // prefix, a full index scan (issue #5886) - one shared deadline for the whole scan, not a fresh one per token,
@@ -1736,7 +1739,8 @@ public class FullTextQueryExecutor {
    * fold identically whatever the analyzer: lower-casing for the standard analyzer, nothing at all for a
    * case-preserving one such as {@code WhitespaceAnalyzer}, where an unconditional {@code toLowerCase} turned
    * {@code Fo*} into a prefix the stored {@code Foo} could never match (issue #7000). This is also what the Lucene
-   * QueryParser itself does for the prefix, wildcard and fuzzy forms; the regexp form it hands over untouched.
+   * QueryParser itself does for the prefix, wildcard and fuzzy forms. The regexp form reaches the executor as written, and
+   * only its literal text goes through here (see {@link FullTextQueryParsers#foldRegexpLiterals}).
    */
   private String normalizeText(final String field, final String text) {
     if (text == null || text.isEmpty())
