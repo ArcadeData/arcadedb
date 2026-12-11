@@ -357,6 +357,32 @@ class SqlSubqueryRegressionTest {
     }
 
     // Regression: #14903
+    /** A LET variable is the value it holds, the list of rows: only a sub-query written as the operand is read as its one row. */
+    @Test
+    void aLetVariableHoldingTheRowsIsStillTheList() {
+      assertThat(ns("SELECT n FROM D LET $m = (SELECT max(n) AS m FROM D) WHERE n = $m")).isEmpty();
+      assertThat(ns("SELECT n FROM D LET $m = (SELECT max(n) AS m FROM D) WHERE n = $m[0].m")).containsExactly(3);
+    }
+
+    // Regression: #14903
+    @Test
+    void likeAndIlikeReadTheValue() {
+      assertThat(ns("SELECT n FROM V WHERE name LIKE (SELECT name FROM V WHERE n = 2)")).containsExactly(2);
+      assertThat(ns("SELECT n FROM V WHERE name ILIKE (SELECT name.toUpperCase() AS p FROM V WHERE n = 2)")).containsExactly(2);
+      // several rows: the list of rows, which no name is like
+      assertThat(ns("SELECT n FROM V WHERE name LIKE (SELECT name FROM V WHERE n > 1)")).isEmpty();
+      assertThat(ns("SELECT n FROM V WHERE name ILIKE (SELECT name FROM V WHERE n > 1)")).isEmpty();
+    }
+
+    // Regression: #14903
+    /** The filter of a MATCH node evaluates the same comparison, so it reads the one row as the value too. */
+    @Test
+    void aMatchFilterReadsTheValue() {
+      assertThat(ns("MATCH {type: V, as: v, where: (n = (SELECT max(n) FROM V))} RETURN v.n AS n")).containsExactly(3);
+      assertThat(ns("MATCH {type: V, as: v, where: ((SELECT min(n) FROM V) < n)} RETURN v.n AS n")).containsExactly(1, 2, 3);
+    }
+
+    // Regression: #14903
     /**
      * A condition evaluated against a record rather than a row (the {@code Identifiable} overload of the comparison), with the
      * sub-query run where it is read, not lifted by a planner: it reads the one row as the value too.
