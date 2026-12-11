@@ -19,12 +19,14 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandExecutionException;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #14954: a statement inside a FOREACH or IF body is planned when the body runs, so a variable that holds one
@@ -69,9 +71,26 @@ class Issue14954ScriptBlockVariableTargetTest extends TestHelper {
   }
 
   @Test
-  void projectionAndMapUpdateNothingInsideABlockAsAtTopLevel() {
-    script("LET p = SELECT 1 AS n; LET m = {'n': 1}; IF (1 = 1) { UPDATE $p SET n = 99; UPDATE $m SET n = 99; }");
-    script("LET p = SELECT 1 AS n; LET m = {'n': 1}; UPDATE $p SET n = 99; UPDATE $m SET n = 99;");
+  void projectionIsRefusedInsideABlockAsAtTopLevel() {
+    // A projection row has no record to write to (issue #10336): refused the same way wherever the statement is planned
+    assertThatThrownBy(() -> script("LET p = SELECT 1 AS n; IF (1 = 1) { UPDATE $p SET n = 99; }"))
+        .isInstanceOf(CommandExecutionException.class).hasMessageContaining(ConvertToUpdatableResultStep.NOT_A_RECORD);
+    assertThatThrownBy(() -> script("LET p = SELECT 1 AS n; UPDATE $p SET n = 99;"))
+        .isInstanceOf(CommandExecutionException.class).hasMessageContaining(ConvertToUpdatableResultStep.NOT_A_RECORD);
+    assertThat(values()).containsExactly(1, 2);
+  }
+
+  @Test
+  void mapUpdatesNothingInsideABlockAsAtTopLevel() {
+    script("LET m = {'n': 1}; IF (1 = 1) { UPDATE $m SET n = 99; }");
+    script("LET m = {'n': 1}; UPDATE $m SET n = 99;");
+    assertThat(values()).containsExactly(1, 2);
+  }
+
+  @Test
+  void listWithoutRecordsUpdatesNothingInsideABlockAsAtTopLevel() {
+    script("LET l = [1, 2]; IF (1 = 1) { UPDATE $l SET n = 99; }");
+    script("LET l = [1, 2]; UPDATE $l SET n = 99;");
     assertThat(values()).containsExactly(1, 2);
   }
 
