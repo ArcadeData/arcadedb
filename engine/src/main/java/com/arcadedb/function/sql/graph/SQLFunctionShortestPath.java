@@ -67,6 +67,8 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
   // The trailing map at position 4 honours only these: a path knob written there is refused by name instead of being
   // validated and then dropped (#8938)
   private static final Set<String> TRAILING_OPTIONS = Set.of("maxDepth", "edge");
+  // No edge type named: every type is asked for
+  private static final String[]    NO_EDGE_TYPES    = new String[0];
 
   public SQLFunctionShortestPath() {
     super(NAME);
@@ -200,9 +202,18 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
     else if (shortestPathContext.directionLeft == Vertex.DIRECTION.IN)
       shortestPathContext.directionRight = Vertex.DIRECTION.OUT;
 
-    // Try CSR-accelerated provider for non-edge path
-    if (!Boolean.TRUE.equals(shortestPathContext.edge)) {
-      final Database db = shortestPathContext.sourceVertex.getDatabase();
+    final Database db = shortestPathContext.sourceVertex.getDatabase();
+
+    // THE INCOMING SIDE OF A UNIDIRECTIONAL TYPE IS NOT STORED, AND A FUNCTION CALLED ON ITS OWN READS WHAT THE VERTICES STORE
+    // (ISSUE #8625). The types asked for are all of them when none is named
+    final boolean storedSideOnly = !IncomingEdgeLookup.isWalkingPattern() && IncomingEdgeLookup.isAnyUnidirectional(db.getSchema(),
+        shortestPathContext.edgeTypeParam != null ? shortestPathContext.edgeTypeParam : NO_EDGE_TYPES);
+
+    // Try CSR-accelerated provider for non-edge path. The view's reverse index holds the side a unidirectional type does not
+    // store, so a walk that reads it (IN, BOTH) does not use the view then, or it would answer more than the records do
+    // (issue #8939): the same rows with and without a view. Decided before the pin, so no view is pinned or reported as used
+    // for nothing
+    if (!Boolean.TRUE.equals(shortestPathContext.edge) && (!storedSideOnly || shortestPathContext.directionLeft == Vertex.DIRECTION.OUT)) {
       // Pinned: the search asks it for node ids, neighbours and RIDs until the paths meet, all of the same numbering (issue #10350),
       // the statement's pin when it has one (issue #10415)
       shortestPathContext.provider = GraphViewPins.pin(context,
@@ -210,15 +221,6 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
       if (shortestPathContext.provider != null)
         context.setVariable(CommandContext.CSR_ACCELERATED_VAR, true);
     }
-
-    // THE INCOMING SIDE OF A UNIDIRECTIONAL TYPE IS NOT STORED, AND A FUNCTION CALLED ON ITS OWN READS WHAT THE VERTICES STORE (ISSUE #8625)
-    final boolean storedSideOnly = !IncomingEdgeLookup.isWalkingPattern() && IncomingEdgeLookup.isAnyUnidirectional(
-        shortestPathContext.sourceVertex.getDatabase().getSchema(),
-        shortestPathContext.edgeTypeParam != null ? shortestPathContext.edgeTypeParam : new String[0]);
-    // The view's reverse index holds that side, so a walk that reads it (IN, BOTH) would answer more than the records do
-    // (issue #8939): the same rows with and without a view
-    if (storedSideOnly && shortestPathContext.provider != null && shortestPathContext.directionLeft != Vertex.DIRECTION.OUT)
-      shortestPathContext.provider = null;
 
     shortestPathContext.queueLeft.add(shortestPathContext.sourceVertex);
     shortestPathContext.leftVisited.add(shortestPathContext.sourceVertex.getIdentity());
@@ -235,7 +237,9 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
     if (storedSideOnly) {
       // The function walks what the vertices store, from the source only (issue #8625). The destination end of the bidirectional
       // search below walks the opposite direction, which for a unidirectional type is the side that is not stored: it has nothing to
-      // expand, and the search ended on that at once, answering no path for one that follows stored edges
+      // expand, and the search ended on that at once, answering no path for one that follows stored edges, or, with other types
+      // asked for too, a longer path than the shortest one. A one-sided search visits more vertices than one from both ends on a
+      // long path, which is the price of a correct answer: the destination end cannot see the side that is not stored
       int expansion = 1;
       while (!shortestPathContext.queueLeft.isEmpty()) {
         if (shortestPathContext.maxDepth != null && expansion > shortestPathContext.maxDepth)
