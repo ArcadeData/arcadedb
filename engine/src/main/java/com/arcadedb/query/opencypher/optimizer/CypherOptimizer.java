@@ -66,11 +66,11 @@ import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
 import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionScan;
-import com.arcadedb.query.opencypher.executor.operators.NoRowsOperator;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeTextIndexSearch;
+import com.arcadedb.query.opencypher.executor.operators.NoRowsOperator;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.executor.operators.RelationshipAnchor;
 import com.arcadedb.query.opencypher.executor.operators.SeekOrWalkExpand;
@@ -796,6 +796,8 @@ public class CypherOptimizer {
     for (final LogicalNode node : logicalPlan.getPatternNodes().values())
       labels.addAll(node.getLabels());
 
+    // Never empty here: buildPhysicalPlan() declines a plan with no named node (getNodes()) before it asks for this one, and every named node
+    // is a pattern node as well
     final LogicalNode first = logicalPlan.getPatternNodes().values().iterator().next();
     return new PhysicalPlan(logicalPlan, new AnchorSelection(first.getVariable(), first, 0, 0),
         new NoRowsOperator("the WHERE has a conjunct no row satisfies", labels), 0, 0);
