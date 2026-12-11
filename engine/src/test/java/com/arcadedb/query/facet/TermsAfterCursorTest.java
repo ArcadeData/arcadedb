@@ -22,7 +22,6 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.columnar.FacetOracle;
@@ -398,7 +397,7 @@ class TermsAfterCursorTest extends TestHelper {
     load(1);
     for (final String[] property : new String[][] { { "fileSize", "LONG" }, { "score", "DOUBLE" }, { "publishDate", "DATETIME" } })
       assertThatThrownBy(() -> facet("SELECT FROM " + TYPE + " FACETS f: " + property[0] + " TERMS TOP 3 AFTER 'abc'"))
-          .isInstanceOf(CommandExecutionException.class)
+          .isInstanceOf(CommandSQLParsingException.class)
           .hasMessage("FACETS f: the AFTER cursor 'abc' is not a value of '" + property[0] + "' (" + property[1] + ")");
 
     database.command("sql", "CREATE DOCUMENT TYPE Media");
@@ -412,11 +411,11 @@ class TermsAfterCursorTest extends TestHelper {
     });
     FacetOracle.awaitCaughtUp(database);
     assertThatThrownBy(() -> facet("SELECT FROM Media FACETS f: publishDate TERMS TOP 3 AFTER 'abc'"))
-        .isInstanceOf(CommandExecutionException.class)
+        .isInstanceOf(CommandSQLParsingException.class)
         .hasMessage("FACETS f: the AFTER cursor 'abc' is not a value of 'publishDate' (DATETIME)");
     // no index anywhere: the raw values of the declared LONG
     assertThatThrownBy(() -> facet("SELECT FROM Media FACETS f: size TERMS TOP 3 AFTER 'abc'"))
-        .isInstanceOf(CommandExecutionException.class).hasMessage("FACETS f: the AFTER cursor 'abc' is not a value of 'size' (LONG)");
+        .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS f: the AFTER cursor 'abc' is not a value of 'size' (LONG)");
     // a well-formed cursor on the same paths still pages
     assertThat(values("SELECT FROM Media FACETS f: publishDate TERMS TOP 3 AFTER '2022-01-01 00:00:00'", null)).containsExactly(
         LocalDateTime.of(2022, 1, 2, 0, 0));

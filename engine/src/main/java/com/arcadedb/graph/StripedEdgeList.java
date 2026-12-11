@@ -585,8 +585,13 @@ public class StripedEdgeList extends EdgeLinkedList {
     // first chain that removed an entry: a regular edge's RID is in one chain only, and a lightweight edge is located by
     // (edge type bucket, neighbour), which every generation holding a twin matches - walking on would remove one twin per
     // generation instead of the single entry the classic layout removes (#10314).
-    for (final EdgeLinkedList chain : chainsForNeighbour(direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut())) {
-      final int removed = chain.removeEdge(edge);
+    // NEWEST generation first, the order of the read walks (#14685): a twin has no identity of its own, so the entry removed is
+    // the first match in this order. A delete during a walk of this list then removes the twin the walk gave, as the classic
+    // layout does from its newest segment. Oldest first removed a twin the walk had not reached yet, and the walk then missed
+    // the twin it gave.
+    final List<EdgeLinkedList> chains = chainsForNeighbour(direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut());
+    for (int i = chains.size() - 1; i >= 0; i--) {
+      final int removed = chains.get(i).removeEdge(edge);
       if (removed > 0)
         return removed;
     }
@@ -615,7 +620,7 @@ public class StripedEdgeList extends EdgeLinkedList {
     final TransactionContext tx = database.getTransactionIfExists();
     if (tx != null)
       tx.poisonEdgeAppendPage(directory.getIdentity());
-    directory.delete();
+    database.getGraphEngine().deleteEdgeListRecord(directory);
   }
 
   /**

@@ -68,7 +68,10 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     for (final String prop : sourceRecord.getPropertyNames()) {
       result.setProperty(prop, sourceRecord.getProperty(prop));
     }
+    MatchBindMatchedStep.copyScore(sourceRecord, result);
     result.setProperty(endPointAlias, next.getElement().map(x -> toResult(x)).orElse(null));
+    if (endpointBindsScore())
+      MatchBindMatchedStep.copyScore(next, result);
     return result;
   }
 
