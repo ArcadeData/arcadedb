@@ -25,7 +25,9 @@ import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Cypher {@code point(map)} function.
@@ -49,6 +51,12 @@ import java.util.Map;
  * builds the same point as {@code longitude}/{@code latitude}/{@code height} do: it carries both spellings of its
  * coordinates. A coordinate must be finite, and a map with only one of the two coordinates of its style is not a point
  * (issue #12276).</p>
+ * <p>The keys of the map are read case-insensitively, as Neo4j reads them: {@code point({X: 1, Y: 2, Z: 3})} is the point
+ * {@code point({x: 1, y: 2, z: 3})} is, and two spellings of one field are a duplicate, which is refused (issue #15229).
+ * A key that is no field of a point is ignored, whatever its letter case.</p>
+ * <p>A map with a null value under any key, a coordinate, an optional component ({@code z}, {@code height}, {@code crs},
+ * {@code srid}) or a key that is no field of a point, gives a null point, as in Neo4j, before any other check of the map
+ * (issue #14064).</p>
  * <p>The returned map contains the coordinate keys and a {@code crs} field indicating
  * the coordinate reference system, spelled as Neo4j spells it: {@code cartesian}, {@code cartesian-3d}, {@code wgs-84},
  * {@code wgs-84-3d} (issue #11113). Points written before that fix carry {@code WGS-84}, {@code WGS-84-3D} or
@@ -71,6 +79,9 @@ public class CypherPointFunction implements StatelessFunction {
   private static final int SRID_CARTESIAN_3D = 9157;
   private static final int SRID_WGS84_2D     = 4326;
   private static final int SRID_WGS84_3D     = 4979;
+
+  // Every key of the map of point(), by its lower-case spelling, the one the lookups below use (issue #15229)
+  private static final Set<String> FIELDS = Set.of("x", "y", "z", "longitude", "latitude", "height", "crs", "srid");
 
   @Override
   public String getName() {
@@ -106,7 +117,11 @@ public class CypherPointFunction implements StatelessFunction {
     // rather than a CommandExecutionException (HTTP 500). See issue #5910.
     if (!(args[0] instanceof Map))
       throw new CommandSemanticException("point() argument must be a map with coordinate properties");
-    final Map<?, ?> map = (Map<?, ?>) args[0];
+    // A null under any key, a coordinate, an optional component or a key that is no field of a point, makes the point null, as
+    // in Neo4j, before any other check of the map: an optional component used to be dropped and a null srid refused (issue #14064)
+    if (hasNullValue((Map<?, ?>) args[0]))
+      return null;
+    final Map<?, ?> map = respellFields((Map<?, ?>) args[0]);
 
     // x/y take precedence over longitude/latitude, as in Neo4j: a map with both is built from x/y, and is a geographic point
     // only when its crs or srid says so (issue #12276)
@@ -115,19 +130,69 @@ public class CypherPointFunction implements StatelessFunction {
     if (map.containsKey("longitude") || map.containsKey("latitude")) {
       final Object lon = map.get("longitude");
       final Object lat = map.get("latitude");
+      // A map with a null value is a null point already, so a null here is a coordinate the map does not have (issue #12276)
       if (lon == null || lat == null)
-        return nullPointOrInvalid(map, "longitude", lon, "latitude", lat);
+        throw invalidPoint(map);
       return geographic(coerceCoordinate("longitude", lon), coerceCoordinate("latitude", lat), optionalZ(map));
     }
     // Missing recognized coordinate keys is a client error (issue #5910), same rationale as above.
     throw new CommandSemanticException("point() map must contain x/y or longitude/latitude properties");
   }
 
+  /**
+   * Whether the map holds a null value under any key. Walked rather than asked with {@code containsValue(null)}, which an
+   * immutable map (a {@code Map.of} parameter) answers with a {@link NullPointerException}.
+   */
+  private static boolean hasNullValue(final Map<?, ?> map) {
+    for (final Object value : map.values())
+      if (value == null)
+        return true;
+    return false;
+  }
+
+  /**
+   * The map with every key of a point field spelled in lower case ({@code x}, {@code longitude}, {@code srid}...): Neo4j reads the
+   * keys of the map of {@code point()} case-insensitively, so {@code point({X: 1, Y: 2, Z: 3})} is the 3D point its lower-case
+   * spelling is, where an upper-case {@code Z}, {@code CRS} or {@code SRID} used to be dropped as an unknown key (issue #15229). A key
+   * that is no field of a point is kept as written, and ignored.
+   * <p>
+   * The map is returned as it is, with no copy, when every field is already spelled in lower case, which is the case of every call
+   * that does not depend on this.
+   *
+   * @throws CommandSemanticException when two keys are the same field in two spellings: one would silently overwrite the other
+   */
+  private static Map<?, ?> respellFields(final Map<?, ?> map) {
+    boolean respell = false;
+    for (final Object key : map.keySet())
+      if (key instanceof String name && !FIELDS.contains(name) && FIELDS.contains(name.toLowerCase(Locale.ROOT))) {
+        respell = true;
+        break;
+      }
+    if (!respell)
+      return map;
+
+    final Map<Object, Object> respelled = new LinkedHashMap<>(map.size() * 2);
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      Object key = entry.getKey();
+      if (key instanceof String name) {
+        final String lowerCase = name.toLowerCase(Locale.ROOT);
+        if (FIELDS.contains(lowerCase)) {
+          if (respelled.containsKey(lowerCase))
+            throw new CommandSemanticException("Duplicate field '" + lowerCase + "' in the map of point()");
+          key = lowerCase;
+        }
+      }
+      respelled.put(key, entry.getValue());
+    }
+    return respelled;
+  }
+
   private static Map<String, Object> fromXY(final Map<?, ?> map) {
     final Object xv = map.get("x");
     final Object yv = map.get("y");
+    // A map with a null value is a null point already, so a null here is a coordinate the map does not have (issue #12276)
     if (xv == null || yv == null)
-      return nullPointOrInvalid(map, "x", xv, "y", yv);
+      throw invalidPoint(map);
     final double x = coerceCoordinate("x", xv);
     final double y = coerceCoordinate("y", yv);
     final Double z = optionalZ(map);
@@ -224,18 +289,6 @@ public class CypherPointFunction implements StatelessFunction {
     result.put("crs", height != null ? CRS_WGS84_3D : CRS_WGS84_2D);
     result.put("srid", height != null ? SRID_WGS84_3D : SRID_WGS84_2D);
     return result;
-  }
-
-  /**
-   * The answer for a coordinate pair with a null in it. A coordinate that is present with a null value gives a null point,
-   * whether or not the other key is there, as {@code point({x: null, y: 2})} always did. A coordinate the map does not have
-   * is a client error, as in Neo4j (issue #12276).
-   */
-  private static Map<String, Object> nullPointOrInvalid(final Map<?, ?> map, final String key1, final Object value1,
-      final String key2, final Object value2) {
-    if (value1 == null && map.containsKey(key1) || value2 == null && map.containsKey(key2))
-      return null;
-    throw invalidPoint(map);
   }
 
   /** Names the keys of the map, a capped and cleaned list of them: the message travels to the client and into the log. */

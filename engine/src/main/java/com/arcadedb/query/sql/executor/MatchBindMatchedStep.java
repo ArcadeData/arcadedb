@@ -38,9 +38,41 @@ public class MatchBindMatchedStep extends AbstractExecutionStep {
    */
   public static final String MATCHED_VARIABLE = "matched";
 
+  /**
+   * The {@code $score} of a row, kept in its metadata by the step that binds the scoring alias (issue #14935). The variable alone
+   * cannot carry it: a prefetch evaluates every candidate before the pattern runs, the root of an edge pattern evaluates its
+   * {@code where:} in a child context, and a hop evaluates the next candidate before the row it emitted is projected.
+   */
+  static final String SCORE_VARIABLE = "$score";
 
-  public MatchBindMatchedStep(final CommandContext context) {
+  // the alias whose where: gives $score, null when none of the pattern's sets it
+  private final String scoreAlias;
+
+  /**
+   * @param scoreAlias the alias whose {@code where:} gives the rows their {@code $score}: of the aliases whose {@code where:} sets
+   *                   it, the last one the pattern writes, as the last scoring operand of an AND gives it in SELECT. Null when
+   *                   none does, and the step binds only {@code $matched}
+   */
+  public MatchBindMatchedStep(final CommandContext context, final String scoreAlias) {
     super(context);
+    this.scoreAlias = scoreAlias;
+  }
+
+  /**
+   * Keeps in {@code row} the {@code $score} its scoring alias was just bound with, which {@code context} holds. Nothing is written
+   * when there is none: a metadata key is read before the context variable of the same name, so a null-valued one would shadow it.
+   */
+  static void keepScore(final ResultInternal row, final CommandContext context) {
+    final Object score = context.getVariable(SCORE_VARIABLE);
+    if (score != null)
+      row.setMetadata(SCORE_VARIABLE, score);
+  }
+
+  /** Carries the {@code $score} kept in {@code from}, if any, to the row {@code to} that extends it. */
+  static void copyScore(final Result from, final ResultInternal to) {
+    final Object score = from.getMetadata(SCORE_VARIABLE);
+    if (score != null)
+      to.setMetadata(SCORE_VARIABLE, score);
   }
 
   @Override
@@ -60,6 +92,8 @@ public class MatchBindMatchedStep extends AbstractExecutionStep {
         final long begin = context.isProfiling() ? System.nanoTime() : 0;
         try {
           context.setVariable(MATCHED_VARIABLE, row);
+          if (scoreAlias != null)
+            context.setVariable(SCORE_VARIABLE, row.getMetadata(SCORE_VARIABLE));
           return row;
         } finally {
           if (context.isProfiling())
