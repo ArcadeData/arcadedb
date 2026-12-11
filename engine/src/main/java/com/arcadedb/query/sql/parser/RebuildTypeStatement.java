@@ -82,12 +82,19 @@ public class RebuildTypeStatement extends DDLStatement {
   }
 
   /**
-   * Commits every {@code batchSize} records itself when it runs outside a transaction of its caller, and only then clears
-   * {@code needsRepartition} (#14703): the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it.
+   * With a {@code repartition} setting the rebuild clears {@code needsRepartition} only when it owns its transaction (#14703), so
+   * the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it: inside the wrapper the flag would stay
+   * set, and no plain command could clear it. It then commits every {@code batchSize} records itself, as the embedded API runs it.
+   * <p>
+   * Decided on the PRESENCE of the key, as {@link AlterTypeStatement#isBulkSchemaScopeSafe} does: the value is an expression that
+   * needs a context to evaluate. A rebuild without the setting touches no flag and keeps the wrapper it always ran in.
    */
   @Override
   public boolean managesItsOwnTransactions() {
-    return true;
+    for (final Expression key : settings.keySet())
+      if ("repartition".equalsIgnoreCase(key.toString()))
+        return true;
+    return false;
   }
 
   @Override
@@ -152,13 +159,13 @@ public class RebuildTypeStatement extends DDLStatement {
    * <p>
    * <b>Transaction scope.</b> When invoked standalone the caller is outside a transaction and
    * the {@code implicitTx == true} branch commits every {@code finalBatchSize} records, capping
-   * memory + WAL pressure. When chained from {@link AlterTypeStatement#executeDDL} the DDL has
-   * already opened a transaction, so {@code implicitTx == false} and no intermediate commits
-   * fire (committing inside a caller-supplied transaction would leak the user's writes
-   * prematurely). For multi-million-record types the chained path can therefore exceed the
-   * single-transaction memory + WAL budget; operators should split the workflow into a
-   * standalone {@code REBUILD TYPE ... WITH repartition = true} followed by the bare
-   * {@code ALTER TYPE ...} (without {@code WITH repartition = true}) when the type is large.
+   * memory + WAL pressure. So does the rebuild chained from {@link AlterTypeStatement#executeDDL}
+   * when the ALTER itself runs outside a transaction. Inside a transaction of the caller (an
+   * explicit {@code begin()}, an HTTP session, a wire protocol that opens one around the
+   * statement) {@code implicitTx == false} and no intermediate commits fire: committing inside a
+   * caller-supplied transaction would leak the user's writes prematurely. For multi-million-record
+   * types that path can exceed the single-transaction memory + WAL budget; run the rebuild
+   * outside a transaction when the type is large.
    * <p>
    * In a caller-supplied transaction the {@code needsRepartition} flag is left set (#14703): the flag is schema and a rollback
    * would not take its clearing back. Re-running the rebuild outside a transaction after the commit clears it.
@@ -357,7 +364,9 @@ public class RebuildTypeStatement extends DDLStatement {
         if (implicitTx)
           ldt.setNeedsRepartition(false);
         else
-          flagKept = true;
+          // Reported only when there is a flag to keep: on a type that needed no repartition the warning would claim that
+          // pruning stays off while it is on
+          flagKept = ldt.isNeedsRepartition();
       }
       final long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
       LogManager.instance().log(this, Level.INFO,

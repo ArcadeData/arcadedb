@@ -89,10 +89,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
   /**
    * A SQL {@code IMPORT DATABASE} commits its own batches, so it runs without the auto-commit wrapper (issue #11728): inside it
    * the importer took the wrapper for its caller's transaction, which it never commits piecemeal (#6561), and held the whole
-   * import in memory until it ended. {@code REBUILD TYPE} and {@code ALTER TYPE ... WITH repartition} likewise (#14703). The text is
-   * probed first, so every other command pays a prefix test and nothing more; the
-   * parsed statement then decides, through the statement cache the execution reads too (both parse the trimmed text). A command that does not parse is left to
-   * the execution, which reports its error.
+   * import in memory until it ended. {@code REBUILD TYPE ... WITH repartition} and {@code ALTER TYPE ... WITH repartition} go
+   * without it too (#14703): they clear {@code needsRepartition} only in a transaction of their own. The text is probed first, so
+   * every other command pays a prefix test and nothing more; the parsed statement then decides, through the statement cache the
+   * execution reads too (both parse the trimmed text). A command that does not parse is left to the execution, which reports its
+   * error.
    */
   @Override
   protected boolean managesItsOwnTransactions(final DatabaseInternal database, final JSONObject payload) {
@@ -103,7 +104,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
     if (command == null)
       return false;
 
-    // REBUILD TYPE and ALTER TYPE ... WITH repartition clear needsRepartition only outside a caller's transaction (#14703)
+    // A repartition (REBUILD TYPE or ALTER TYPE ... WITH repartition) clears needsRepartition only outside a caller's
+    // transaction (#14703)
     final int start = skipLeadingSpaceAndComments(command);
     if (!command.regionMatches(true, start, "import", 0, 6) && !command.regionMatches(true, start, "rebuild", 0, 7)
         && !command.regionMatches(true, start, "alter", 0, 5))

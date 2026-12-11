@@ -20,14 +20,10 @@ package com.arcadedb.server.http;
 
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
-import com.arcadedb.server.StaticBaseServerTest;
 import org.junit.jupiter.api.Test;
 
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,38 +31,57 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Issue #14703: a repartition clears {@code needsRepartition} only when the rebuild owns its transaction, since the flag is schema
  * and a rollback of a caller's transaction would not take its clearing back. A plain {@code POST /api/v1/command} must therefore
- * run {@code REBUILD TYPE} and {@code ALTER TYPE ... WITH repartition = true} without the auto-commit wrapper, or the flag could
- * never be cleared over HTTP.
+ * run {@code REBUILD TYPE ... WITH repartition = true} and {@code ALTER TYPE ... WITH repartition = true} without the auto-commit
+ * wrapper, or the flag could never be cleared over HTTP. A caller that asks for the wrapper gets it, and the flag is then kept.
  */
 class Issue14703HttpRepartitionClearsTheFlagTest extends BaseGraphServerTest {
+  private static final int RECORDS = 100;
 
   @Test
   void plainCommandRebuildTypeClearsTheFlag() throws Exception {
     createMisplacedRecords();
 
-    final String body = command("REBUILD TYPE P14703 WITH repartition = true");
+    final String body = command(0, "REBUILD TYPE P14703 WITH repartition = true");
     assertThat(body).doesNotContain("warning");
     assertThat(needsRepartition()).isFalse();
+    assertEveryLookupFindsItsRow();
   }
 
   @Test
   void plainCommandAlterTypeWithRepartitionClearsTheFlag() throws Exception {
     createMisplacedRecords();
-    command("CREATE BUCKET P14703_extra2");
+    command(0, "CREATE BUCKET P14703_extra2");
 
-    final String body = command("ALTER TYPE P14703 BUCKET +P14703_extra2 WITH repartition = true");
+    final String body = command(0, "ALTER TYPE P14703 BUCKET +P14703_extra2 WITH repartition = true");
     assertThat(body).doesNotContain("warning");
     assertThat(needsRepartition()).isFalse();
+    assertEveryLookupFindsItsRow();
+  }
+
+  @Test
+  void rebuildTypeInsideTheWrapperTheCallerAskedForKeepsTheFlagAndSaysSo() throws Exception {
+    createMisplacedRecords();
+
+    // An explicit autoCommit keeps the wrapper: the rebuild runs in a transaction that is not its own
+    final String body = commandWithAutoCommit("REBUILD TYPE P14703 WITH repartition = true");
+    assertThat(body).contains("warning").contains("keeps needsRepartition = true");
+    assertThat(needsRepartition()).isTrue();
+    assertEveryLookupFindsItsRow();
+
+    // The moves are committed: the plain command has nothing left to move and clears the flag
+    assertThat(command(0, "REBUILD TYPE P14703 WITH repartition = true")).doesNotContain("warning");
+    assertThat(needsRepartition()).isFalse();
+    assertEveryLookupFindsItsRow();
   }
 
   private void createMisplacedRecords() throws Exception {
     for (final String sql : new String[] { "CREATE DOCUMENT TYPE P14703 BUCKETS 4", "CREATE PROPERTY P14703.k INTEGER",
         "CREATE INDEX ON P14703 (k) UNIQUE", "ALTER TYPE P14703 BUCKETSELECTIONSTRATEGY `partitioned('k')`" })
-      command(sql);
-    for (int k = 0; k < 100; k++)
-      command("INSERT INTO P14703 SET k = " + k);
-    command("CREATE BUCKET P14703_extra");
-    command("ALTER TYPE P14703 BUCKET +P14703_extra");
+      command(0, sql);
+    for (int k = 0; k < RECORDS; k++)
+      command(0, "INSERT INTO P14703 SET k = " + k);
+    command(0, "CREATE BUCKET P14703_extra");
+    command(0, "ALTER TYPE P14703 BUCKET +P14703_extra");
     assertThat(needsRepartition()).isTrue();
   }
 
@@ -74,25 +89,26 @@ class Issue14703HttpRepartitionClearsTheFlagTest extends BaseGraphServerTest {
     return getServerDatabase(0, getDatabaseName()).getSchema().getType("P14703").isNeedsRepartition();
   }
 
-  private String command(final String command) throws Exception {
-    final HttpURLConnection connection =
-        (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/command/" + getDatabaseName())).toURL().openConnection();
-    connection.setRequestMethod("POST");
-    connection.setRequestProperty("Content-Type", "application/json");
-    final String credentials =
-        Base64.getEncoder().encodeToString(("root:" + StaticBaseServerTest.DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8));
-    connection.setRequestProperty("Authorization", "Basic " + credentials);
-    connection.setDoOutput(true);
-    final byte[] payload = new JSONObject().put("language", "sql").put("command", command).toString().getBytes(StandardCharsets.UTF_8);
-    try (final OutputStream out = connection.getOutputStream()) {
-      out.write(payload);
+  private void assertEveryLookupFindsItsRow() throws Exception {
+    for (int k = 0; k < RECORDS; k++) {
+      final JSONObject response = new JSONObject(command(0, "SELECT FROM P14703 WHERE k = " + k));
+      assertThat(response.getJSONArray("result").length()).as("rows with k = %d", k).isEqualTo(1);
     }
+  }
+
+  private String commandWithAutoCommit(final String command) throws Exception {
+    final HttpURLConnection connection = (HttpURLConnection) new URI(
+        getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
     try {
-      final int status = connection.getResponseCode();
-      final InputStream in = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-      final String body = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
-      assertThat(status).as(command + ": " + body).isEqualTo(200);
-      return body;
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, new JSONObject().put("language", "sql").put("command", command).put("autoCommit", true));
+      connection.connect();
+
+      final String response = readResponse(connection);
+      assertThat(connection.getResponseCode()).isEqualTo(200);
+      return response;
     } finally {
       connection.disconnect();
     }

@@ -87,10 +87,64 @@ class Issue14703RebuildRepartitionRollbackTest extends TestHelper {
     assertEveryLookupFindsItsRow();
   }
 
+  @Test
+  void theWarningSaysTheFlagIsKeptOnlyWhenThereIsAFlagToKeep() {
+    database.begin();
+    final Result kept = rebuildRow();
+    database.commit();
+    assertThat(kept.<String>getProperty("warning")).contains("keeps needsRepartition = true");
+    assertThat(type().isNeedsRepartition()).isTrue();
+
+    assertThat(rebuildRow().<String>getProperty("warning")).isNull();
+    assertThat(type().isNeedsRepartition()).isFalse();
+
+    // Nothing to keep any more: a repartition in a transaction must not claim that pruning stays off
+    database.begin();
+    final Result nothingToKeep = rebuildRow();
+    database.commit();
+    assertThat(nothingToKeep.<String>getProperty("warning")).isNull();
+    assertThat(type().isNeedsRepartition()).isFalse();
+    assertEveryLookupFindsItsRow();
+  }
+
+  @Test
+  void alterTypeInATransactionKeepsTheFlagAndCarriesTheWarning() {
+    database.command("sql", "CREATE BUCKET P_extra2");
+
+    database.begin();
+    final Result row;
+    try (final ResultSet rs = database.command("sql", "ALTER TYPE P BUCKET +P_extra2 WITH repartition = true")) {
+      row = rs.next();
+    }
+    assertThat(row.<Long>getProperty("repartitionMoved")).isGreaterThan(0L);
+    assertThat(row.<String>getProperty("warning")).contains("keeps needsRepartition = true");
+    database.rollback();
+
+    assertThat(type().isNeedsRepartition()).isTrue();
+    assertEveryLookupFindsItsRow();
+  }
+
+  @Test
+  void onlyARepartitionRunsWithoutTheTransactionOfItsCaller() {
+    assertThat(analyze("REBUILD TYPE P WITH repartition = true")).isTrue();
+    assertThat(analyze("ALTER TYPE P BUCKET +P_extra WITH repartition = true")).isTrue();
+    // A rebuild or an alter that touches no flag keeps the transaction its caller opens around it
+    assertThat(analyze("REBUILD TYPE P")).isFalse();
+    assertThat(analyze("REBUILD TYPE P WITH batchSize = 10")).isFalse();
+    assertThat(analyze("ALTER TYPE P BUCKET +P_extra")).isFalse();
+  }
+
+  private boolean analyze(final String sql) {
+    return database.getQueryEngine("sql").analyze(sql).managesItsOwnTransactions();
+  }
+
   private long rebuild() {
+    return rebuildRow().<Long>getProperty("recordsMoved");
+  }
+
+  private Result rebuildRow() {
     try (final ResultSet rs = database.command("sql", "REBUILD TYPE P WITH repartition = true")) {
-      final Result row = rs.next();
-      return row.<Long>getProperty("recordsMoved");
+      return rs.next();
     }
   }
 
