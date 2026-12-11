@@ -104,6 +104,8 @@ public class NotBlock extends BooleanExpression {
 
   public void setSub(final BooleanExpression sub) {
     this.sub = sub;
+    // what the sub-condition sets is cached from the first evaluation: a new one has to be worked out again
+    this.scoring = UNKNOWN;
   }
 
   public boolean isNegate() {
