@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.withinPercentage;
 
 class SQLFunctionPercentileTest {
 
@@ -141,6 +142,20 @@ class SQLFunctionPercentileTest {
     median.execute(null, null, null, new Object[] { Double.NEGATIVE_INFINITY }, null);
     median.execute(null, null, null, new Object[] { -2.0 }, null);
     assertThat(median.getResult()).isEqualTo(Double.NEGATIVE_INFINITY);
+  }
+
+  /** Issue #14931: two finite neighbours whose distance overflows the double are interpolated without going through +inf. */
+  @Test
+  void interpolationBetweenFiniteValuesWhoseDistanceOverflowsStaysFinite() {
+    // MAX - (-MAX) OVERFLOWS TO +INF, WHICH ANSWERED +INF (OR -INF + INF = NaN DOWN THE LINE) FOR A POINT BETWEEN TWO FINITE VALUES
+    assertThat(quantile(0.5, -Double.MAX_VALUE, Double.MAX_VALUE)).isEqualTo(0.0);
+    assertThat(quantile(0.5, -Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE)).isEqualTo(0.0);
+    assertThat((Double) quantile(0.4, -Double.MAX_VALUE, Double.MAX_VALUE)).isCloseTo(-0.6 * Double.MAX_VALUE, withinPercentage(0.0001));
+
+    final SQLFunctionMedian median = new SQLFunctionMedian();
+    median.execute(null, null, null, new Object[] { -Double.MAX_VALUE }, null);
+    median.execute(null, null, null, new Object[] { Double.MAX_VALUE }, null);
+    assertThat(median.getResult()).isEqualTo(0.0);
   }
 
   private static Object quantile(final double q, final double... values) {
