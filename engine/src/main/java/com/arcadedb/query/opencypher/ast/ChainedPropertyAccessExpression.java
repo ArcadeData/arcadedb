@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -71,6 +72,7 @@ public class ChainedPropertyAccessExpression implements PropertyReadExpression {
     if (baseValue == null) {
       return null;
     }
+    DeletedEntityMarker.checkNotDeleted(baseValue);
 
     // Handle a persisted node-valued property: ArcadeDB stores a NODE property as a LINK/RID,
     // so once the writing transaction commits, a chained property access (e.g. holder.ref.id)
@@ -104,14 +106,16 @@ public class ChainedPropertyAccessExpression implements PropertyReadExpression {
 
     // Handle temporal types (e.g., date().year, datetime().hour)
     if (baseValue instanceof CypherTemporalValue) {
-      return ((CypherTemporalValue) baseValue).getTemporalProperty(propertyName);
+      // A name that is not one of the fields of the temporal value is a type error, as in Neo4j (issue #13811).
+      return ((CypherTemporalValue) baseValue).getTemporalPropertyOrThrow(propertyName);
     }
     // A native temporal (a parameter, a value read off a map): every class fromCoreJavaType wraps, java.util.Calendar
-    // included (issue #9647), where only LocalDate and LocalDateTime used to be accepted
-    if (TemporalUtil.isNativeTemporal(baseValue)) {
+    // included (issue #9647), where only LocalDate and LocalDateTime used to be accepted, and a java.time Duration or Period
+    // (issue #13878)
+    if (TemporalUtil.isTemporalValue(baseValue)) {
       final Object coerced = TemporalUtil.fromCoreJavaType(baseValue);
       if (coerced instanceof CypherTemporalValue temporal)
-        return temporal.getTemporalProperty(propertyName);
+        return temporal.getTemporalPropertyOrThrow(propertyName);
     }
 
     // Type validation: property access only works on property-bearing types. Primitive types

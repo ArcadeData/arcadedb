@@ -18,10 +18,12 @@
  */
 package com.arcadedb.query.opencypher.procedures.db;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.vector.RecordPredicateRidSet;
@@ -38,6 +40,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.MultiTypeIndexes;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.NumberUtils;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RidHashSet;
@@ -90,6 +93,13 @@ import java.util.stream.Stream;
  * YIELD node, score
  * RETURN node.title AS title, score
  * </pre>
+ * The same map takes the search options of {@code vector.neighbors} (issue #11829), so an openCypher caller can ask for the
+ * recall a SQL caller can:
+ * <ul>
+ *   <li>{@code efSearch}: the beam of the graph walk, in candidates; absent is the default of the index</li>
+ *   <li>{@code rerank}: the candidates per requested neighbour a PRODUCT or BINARY index scores again on the stored vectors;
+ *   {@code 0} keeps the quantized scores, absent is the {@code rerankOversample} of the index</li>
+ * </ul>
  * </p>
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
@@ -98,7 +108,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   public static final String NAME = "db.index.vector.querynodes";
   /** {@link #NAME} is lower-cased for registry lookup; error messages quote the call the way the caller wrote it. */
   private static final String DISPLAY_NAME = "db.index.vector.queryNodes";
-  private static final Set<String> OPTIONS = Set.of("where", "filter");
+  private static final Set<String> OPTIONS = Set.of("where", "filter", "efSearch", "rerank");
 
   @Override
   public String getName() {
@@ -118,7 +128,8 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   @Override
   public String getDescription() {
     return "Performs approximate nearest neighbor vector search using an HNSW index (Neo4j-compatible), optionally pre-filtered "
-        + "by an options map {where: <map or condition>, filter: [<node or rid>, ...]}";
+        + "by an options map {where: <map or condition>, filter: [<node or rid>, ...]}, with the search options "
+        + "{efSearch: <beam>, rerank: <candidates per neighbour>}";
   }
 
   @Override
@@ -129,8 +140,11 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
+    // a null index name is named, rather than dereferenced into a NullPointerException (issue #12809)
+    if (args[0] == null)
+      throw new InvalidArgumentException(DISPLAY_NAME + "(): indexName cannot be null");
     return search(args[0].toString(), args[1], args[2], args.length > 3 ? args[3] : null, null, context,
-        "db.index.vector.queryNodes()").stream();
+        "db.index.vector.queryNodes()", false).stream();
   }
 
   /**
@@ -148,7 +162,18 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    */
   public static List<Result> search(final String indexSpec, final Object kArg, final Object vectorArg,
       final Predicate<Document> filter, final CommandContext context, final String caller) {
-    return search(indexSpec, kArg, vectorArg, null, filter, context, caller);
+    return search(indexSpec, kArg, vectorArg, null, filter, context, caller, false);
+  }
+
+  /**
+   * The search of the {@code SEARCH} clause, where a query vector that evaluates to null matches nothing, as in Neo4j: no
+   * rows for that input row rather than a failed statement (issue #14793). Everything else the search checks is checked
+   * first, so a null vector answers no rows only where another vector would have been searched: {@code k}, the index and the
+   * read permission of its buckets are refused as they are for any vector.
+   */
+  static List<Result> searchOfClause(final String indexSpec, final Object kArg, final Object vectorArg,
+      final Predicate<Document> filter, final CommandContext context, final String caller) {
+    return search(indexSpec, kArg, vectorArg, null, filter, context, caller, true);
   }
 
   /**
@@ -156,13 +181,16 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * (issue #10782). Each becomes the allow-list the indexes test every candidate against; given together, a candidate must
    * satisfy both.
    *
-   * @param options the {@code {where, filter}} map of the procedure's fourth argument, {@code null} for none
+   * @param options               the {@code {where, filter, efSearch, rerank}} map of the procedure's fourth argument,
+   *                              {@code null} for none
+   * @param nullVectorMatchesNone whether a null query vector answers no rows (the {@code SEARCH} clause, issue #14793)
+   *                              instead of being refused (the procedures)
    */
-  private static List<Result> search(final String indexSpec, final Object kArg, Object vectorArg, final Object options,
-      final Predicate<Document> filter, final CommandContext context, final String caller) {
+  static List<Result> search(final String indexSpec, final Object kArg, Object vectorArg, final Object options,
+      final Predicate<Document> filter, final CommandContext context, final String caller, final boolean nullVectorMatchesNone) {
     final int limit = extractLimit(kArg, caller);
 
-    if (vectorArg == null)
+    if (vectorArg == null && !nullVectorMatchesNone)
       throw new CommandSQLParsingException("Vector parameter is null");
     if (vectorArg instanceof List<?> list)
       vectorArg = list.toArray();
@@ -170,9 +198,18 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
     // Resolve the vector index
     final List<LSMVectorIndex> vectorIndexes = resolveVectorIndexes(indexSpec, context);
 
+    // The read permission of every bucket searched, asked before any of them is
+    SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), vectorIndexes);
+
+    // Only now, so that a null vector answers no rows exactly where another vector would have been searched: a bad k, a wrong
+    // index and a bucket the user may not read stay the errors they are for any vector (issue #14793)
+    if (vectorArg == null)
+      return List.of();
+
     // Resolved after the index, so a bad index spec stays loud. A filter that matched nothing is not "no filter": no record can
     // satisfy it (issue #8959)
-    final Set<RID> optionRIDs = parseOptions(options, context);
+    final SearchOptions searchOptions = parseOptions(options, context);
+    final Set<RID> optionRIDs = searchOptions.allowedRIDs();
     if (optionRIDs != null && optionRIDs.isEmpty())
       return List.of();
 
@@ -198,23 +235,41 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
     // graph build (issue #9896)
     final WorkGuard guard = WorkGuard.forCommand(context, caller);
     return VectorUtils.searchWithStaleTopUp(limit,
-        (fetchK, staleSkipped, saturated) -> searchAndLoad(vectorIndexes, queryVector, limit, fetchK, allowedRIDs, guard,
-            staleSkipped, saturated));
+        (fetchK, staleSkipped, saturated) -> searchAndLoad(vectorIndexes, queryVector, limit, fetchK, searchOptions.efSearch(),
+            searchOptions.rerank(), allowedRIDs, guard, staleSkipped, saturated));
   }
 
   /**
-   * Reads the optional options map into the allow-list the index tests each candidate against, exactly as
-   * {@code vector.neighbors} reads its own {@code where} and {@code filter} (issue #10685). {@code null} or an empty map is
-   * the three-argument form.
+   * The options map of the procedure, read.
+   *
+   * @param allowedRIDs the allow-list of the {@code where} and {@code filter} options, {@code null} for none
+   * @param efSearch    the beam of the graph walk, {@code -1} for the default of the index
+   * @param rerank      the candidates per neighbour a PRODUCT or BINARY index re-ranks, {@code -1} for the default of the index
    */
-  private static Set<RID> parseOptions(final Object options, final CommandContext context) {
+  private record SearchOptions(Set<RID> allowedRIDs, int efSearch, int rerank) {
+    private static final SearchOptions NONE = new SearchOptions(null, -1, -1);
+  }
+
+  /**
+   * Reads the optional options map exactly as {@code vector.neighbors} reads the same keys of its own: {@code where} and
+   * {@code filter} into the allow-list the index tests each candidate against (issue #10685), {@code efSearch} and
+   * {@code rerank} into the breadth of the search (issue #11829). {@code null} or an empty map is the three-argument form.
+   */
+  private static SearchOptions parseOptions(final Object options, final CommandContext context) {
     if (options == null)
-      return null;
+      return SearchOptions.NONE;
     if (!(options instanceof Map<?, ?> map))
       throw new CommandSQLParsingException(
           DISPLAY_NAME + "(): options must be a map such as {where: {tenant: $tenant}}, got " + options.getClass().getSimpleName());
     final FunctionOptions opts = new FunctionOptions(DISPLAY_NAME, map, OPTIONS);
-    return SQLFunctionVectorAbstract.parsePreFilter(opts.getList("filter"), opts.get("where"), DISPLAY_NAME, context);
+    final int efSearch = opts.getInt("efSearch", -1);
+    // 0 is meaningful (the quantized scores alone), so only a negative value given explicitly is refused, as vector.neighbors does
+    final int rerank = opts.getInt("rerank", -1);
+    if (opts.get("rerank") != null && rerank < 0)
+      throw new CommandSQLParsingException(DISPLAY_NAME + "() rerank must be >= 0, got " + rerank);
+    final Set<RID> allowedRIDs = SQLFunctionVectorAbstract.parsePreFilter(opts.getList("filter"), opts.get("where"), DISPLAY_NAME,
+        context);
+    return new SearchOptions(allowedRIDs, efSearch, rerank);
   }
 
   /**
@@ -222,13 +277,15 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * records, counting in {@code staleSkipped} the candidates whose record no longer exists.
    */
   private static List<Result> searchAndLoad(final List<LSMVectorIndex> vectorIndexes, final float[] queryVector, final int limit,
-      final int fetchK, final Set<RID> allowedRIDs, final WorkGuard guard, final int[] staleSkipped, final boolean[] saturated) {
+      final int fetchK, final int efSearch, final int rerank, final Set<RID> allowedRIDs, final WorkGuard guard,
+      final int[] staleSkipped, final boolean[] saturated) {
     // Search across all indexes and collect results
     final List<Pair<RID, Float>> allNeighbors = new ArrayList<>();
     for (final LSMVectorIndex lsmIndex : vectorIndexes) {
-      // The search vector.neighbors takes by default: a PRODUCT index walks on its PQ codes and re-ranks as its rerankOversample
-      // says (issue #10514), any other quantization walks exactly
-      final List<Pair<RID, Float>> neighbors = lsmIndex.findNeighbors(queryVector, fetchK, -1, -1, allowedRIDs, guard);
+      // The search vector.neighbors takes: a PRODUCT index walks on its PQ codes and re-ranks as `rerank`, or else its
+      // rerankOversample, says (issue #10514), any other quantization walks exactly. `efSearch` widens the beam of the walk,
+      // and both default to the index's own settings when the caller gives none (issue #11829)
+      final List<Pair<RID, Float>> neighbors = lsmIndex.findNeighbors(queryVector, fetchK, efSearch, rerank, allowedRIDs, guard);
       allNeighbors.addAll(neighbors);
       if (neighbors.size() >= fetchK)
         saturated[0] = true;
@@ -337,7 +394,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * Resolves the index specification to a list of LSMVectorIndex instances.
    * Supports both ArcadeDB format (Type[property]) and direct index name.
    */
-  private static List<LSMVectorIndex> resolveVectorIndexes(final String indexSpec, final CommandContext context) {
+  static List<LSMVectorIndex> resolveVectorIndexes(final String indexSpec, final CommandContext context) {
     // A vector index over several labels (issue #10914) is one name for the per-type indexes it spans; they share the
     // similarity function, so their distances merge
     final List<TypeIndex> logical = MultiTypeIndexes.resolve(context.getDatabase().getSchema(), indexSpec);
@@ -346,7 +403,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
         throw new CommandSQLParsingException("Index '" + indexSpec + "' has no vector index left");
       final List<LSMVectorIndex> vectorIndexes = new ArrayList<>();
       for (final TypeIndex typeIndex : logical)
-        vectorIndexes.addAll(filterVectorIndexes(typeIndex, null));
+        vectorIndexes.addAll(filterVectorIndexes(typeIndex, null, context.getDatabase()));
       return vectorIndexes;
     }
 
@@ -367,13 +424,13 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
       for (final Bucket bucket : type.getBuckets(true))
         allowedBucketIds.add(bucket.getFileId());
 
-      return filterVectorIndexes(typeIndex, allowedBucketIds);
+      return filterVectorIndexes(typeIndex, allowedBucketIds, context.getDatabase());
     }
 
     // Direct index name lookup
     final Index directIndex = context.getDatabase().getSchema().getIndexByName(indexSpec);
     if (directIndex instanceof TypeIndex typeIndex)
-      return filterVectorIndexes(typeIndex, null);
+      return filterVectorIndexes(typeIndex, null, context.getDatabase());
 
     throw new CommandSQLParsingException(
         "Index '" + indexSpec + "' is not a vector index (found: " +
@@ -385,10 +442,14 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * {@link VectorUtils#collectSubIndexesOnce(IndexInternal[], Class, java.util.function.IntPredicate)} for why the same
    * sub-index can be listed twice and why the guard is on identity rather than on the bucket id (issue #7057).
    */
-  private static List<LSMVectorIndex> filterVectorIndexes(final TypeIndex typeIndex, final Set<Integer> allowedBucketIds) {
+  private static List<LSMVectorIndex> filterVectorIndexes(final TypeIndex typeIndex, final Set<Integer> allowedBucketIds,
+      final Database database) {
     final IndexInternal[] bucketIndexes = typeIndex.getIndexesOnBuckets();
     if (bucketIndexes == null || bucketIndexes.length == 0)
       throw new CommandSQLParsingException("Index '" + typeIndex.getName() + "' has no bucket indexes");
+
+    // A bucket with records and no bucket index would be answered short, silently (issue #13347)
+    VectorUtils.requireBucketIndexes(typeIndex, database, allowedBucketIds == null ? null : allowedBucketIds::contains);
 
     final List<LSMVectorIndex> vectorIndexes = VectorUtils.collectSubIndexesOnce(bucketIndexes, LSMVectorIndex.class,
         allowedBucketIds == null ? null : allowedBucketIds::contains);
@@ -400,33 +461,18 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   }
 
   /**
-   * Extracts a float[] query vector from the key parameter.
+   * Extracts a float[] query vector from the key parameter: any array (a list arrives here as an {@code Object[]}) is the
+   * vector itself, read as the vector functions read it, so an INT8 / INT16 / INT32 {@code VECTOR} is one too (issue #14792).
+   * Anything else is the key of the record whose vector to search with.
    */
   private static float[] extractQueryVector(final Object key, final LSMVectorIndex lsmIndex, final CommandContext context) {
-    if (key instanceof float[] floatArray)
-      return floatArray;
-
-    if (key instanceof long[] src) {
-      // Issue #4148: integer-only JSON arrays now arrive as long[] from the HTTP path.
-      final float[] queryVector = new float[src.length];
-      for (int i = 0; i < src.length; i++)
-        queryVector[i] = src[i];
-      return queryVector;
-    }
-
-    if (key instanceof double[] src) {
-      final float[] queryVector = new float[src.length];
-      for (int i = 0; i < src.length; i++)
-        queryVector[i] = (float) src[i];
-      return queryVector;
-    }
-
-    if (key instanceof Object[] objArray && objArray.length > 0 && objArray[0] instanceof Number) {
-      final float[] queryVector = new float[objArray.length];
-      for (int i = 0; i < objArray.length; i++)
-        queryVector[i] = ((Number) objArray[i]).floatValue();
-      return queryVector;
-    }
+    if (key.getClass().isArray())
+      try {
+        return VectorUtils.toFloatArrayOfCoordinates(key);
+      } catch (final IllegalArgumentException e) {
+        // A client error under OPTIONAL CALL too, and without the identity string of the array
+        throw new CommandSQLParsingException("Invalid query vector: " + e.getMessage(), e);
+      }
 
     // Key is a vertex identifier - fetch the vertex and get its vector
     final String keyStr = key.toString();

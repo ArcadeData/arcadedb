@@ -41,6 +41,7 @@ import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.database.async.OkCallback;
 import com.arcadedb.engine.BackupDirectoryResolver;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
@@ -57,6 +58,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
 import com.arcadedb.query.opencypher.query.CypherStatementCache;
 import com.arcadedb.query.select.Select;
@@ -123,6 +125,10 @@ public class ServerDatabase implements DatabaseInternal {
           return new ServerControlPlane(server).pruneBackups(Path.of(backupDirectory), databaseName);
         }
       });
+      // AND THE NAME OF THE SERVER (issue #13719), which the Cypher procedure dbms.info() answers and the engine cannot read
+      // from the database configuration: SERVER_NAME is server-scoped and the databases are opened without the server's own
+      // configuration, so that lookup answers the static default
+      wrapped.setWrapper(DbmsInfo.SERVER_NAME_WRAPPER, server.getServerName());
     }
   }
 
@@ -555,6 +561,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public Dictionary getDictionary() {
+    return current().getDictionary();
+  }
+
+  @Override
   public RecordEvents getEvents() {
     return current().getEvents();
   }
@@ -804,6 +815,11 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public void checkFileRenamesCanBePublished() {
     current().checkFileRenamesCanBePublished();
+  }
+
+  @Override
+  public void runFileRenames(final Runnable renames) {
+    current().runFileRenames(renames);
   }
 
   @Override

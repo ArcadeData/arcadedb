@@ -23,6 +23,8 @@ package com.arcadedb.query.sql.executor;
  */
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.query.ProfiledLimitScope;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -36,9 +38,54 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
 
   final List<Result> result = new ArrayList<>();
   int next = 0;
+  // Set by limitAnswer() only: the rows in result then count against both heap limits until the plan is closed
+  private OperationHeapLimit answerLimit;
+  // The rows the plan answers at most, -1 for no cap: the resultSetLimit of the current user, which caps what a statement answers and
+  // never the records it writes (issue #12888). Set by capAnswerAtQuota(), for the statement the user is answered by only
+  private long answerQuota = -1L;
 
   public UpdateExecutionPlan(final CommandContext context, final int limit) {
     super(context, limit);
+  }
+
+  /**
+   * Counts the rows the statement answers against the element cap of one operation and their estimated size against the heap
+   * budget of the query. For an UPDATE, whose planner calls it: the other statements run on this plan are not bounded here.
+   */
+  void limitAnswer(final CommandContext context) {
+    answerLimit = OperationHeapLimit.of(context, "UPDATE result");
+  }
+
+  /**
+   * Makes the plan answer at most the {@code resultSetLimit} of the current user's groups, after it has written every record its
+   * statement matches. A statement run as a part of one the quota already caps (a function an openCypher statement calls) answers
+   * all its rows, as {@link com.arcadedb.query.sql.parser.Statement#tighterProfiledLimit} does for a read.
+   * <p>
+   * Called where a SELECT takes the quota as its LIMIT, and nowhere else: by the statement the query engine executes and for a
+   * statement of a script. The plan of a statement nested in another one (a LET clause, a subquery) is built without it, so it
+   * answers every row to the statement that reads it, as a nested SELECT does (issue #15069).
+   */
+  public void capAnswerAtQuota(final CommandContext context) {
+    answerQuota = ProfiledLimitScope.isActive() ? -1L : context.getDatabase().getResultSetLimit();
+  }
+
+  /** Drops the rows of a plan nothing will read again, and gives back their heap. Only a limited answer is dropped. */
+  void discardAnswer() {
+    if (answerLimit != null) {
+      result.clear();
+      answerLimit.release();
+    }
+  }
+
+  @Override
+  public void close() {
+    releaseAnswer();
+    super.close();
+  }
+
+  private void releaseAnswer() {
+    if (answerLimit != null)
+      answerLimit.release();
   }
 
   @Override
@@ -55,6 +102,7 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
   @Override
   public void reset(final CommandContext context) {
     result.clear();
+    releaseAnswer();
     next = 0;
     super.reset(context);
     executeInternal();
@@ -84,15 +132,32 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
         if (!nextBlock.hasNext())
           return;
 
-        while (nextBlock.hasNext())
-          result.add(nextBlock.next());
+        while (nextBlock.hasNext()) {
+          final Result row = nextBlock.next();
+          // The rows past the quota are not answered, so they are not held either (nor counted against the element cap): the loop still
+          // runs to the end, so the steps write every record the statement matches
+          if (answerQuota >= 0 && result.size() >= answerQuota)
+            continue;
+          result.add(row);
+          if (answerLimit != null)
+            answerLimit.add(result.size(), row);
+        }
       }
+    } catch (final StaleIndexException e) {
+      // Issue #11835: a write is not planned again on a stale index as a SELECT is, it may already have written. It is refused
+      // with the retryable conflict, and the retry runs the whole statement again against the new schema
+      failure = e.asWriteConflict();
+      throw failure;
     } catch (final RuntimeException e) {
       failure = e;
       throw e;
     } finally {
+      // The rows of a failed statement are answered to no one
+      if (failure != null)
+        discardAnswer();
       try {
-        close();
+        // The steps only: the rows stay charged until the caller closes the plan
+        super.close();
       } catch (final RuntimeException closeFailure) {
         if (failure != null)
           failure.addSuppressed(closeFailure);

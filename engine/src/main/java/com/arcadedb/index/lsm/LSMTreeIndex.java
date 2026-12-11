@@ -31,6 +31,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
@@ -42,8 +43,10 @@ import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.IndexReplacedException;
 import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
@@ -65,6 +68,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.Map;
 import java.util.Objects;
@@ -72,6 +76,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -86,6 +91,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   private final        RWLockContext                 lock         = new RWLockContext();
   // Test seam: runs in splitIndex() once the swap is published and saved, before the previous mutable file is dropped
   private static final ThreadLocal<Runnable>         AFTER_SWAP_TEST_HOOK = new ThreadLocal<>();
+  // Test seam (issue #14462): answers true for a file a compaction publishes whose force must fail, as an fsync the disk refused
+  private static final ThreadLocal<Predicate<PaginatedComponent>> FORCE_FAILURE_TEST_HOOK = new ThreadLocal<>();
   protected final      AtomicReference<INDEX_STATUS> status       = new AtomicReference<>(INDEX_STATUS.AVAILABLE);
   /**
    * Set on a bucket index {@code REBUILD INDEX} created for a bucket its type index lacked, from its creation until it is filled,
@@ -135,9 +142,31 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   public static class LSMTreeIndexFactoryHandler implements IndexFactoryHandler {
     @Override
     public IndexInternal create(final IndexBuilder<?> builder) {
+      checkSupportedKeyTypes(builder.getIndexName(), builder.getKeyTypes());
       return new LSMTreeIndex(builder.getDatabase(), builder.getIndexName(), builder.isUnique(), builder.getFilePath(),
           ComponentFile.MODE.READ_WRITE, builder.getKeyTypes(), builder.getLsmTreePageSize(), builder.getNullStrategy());
     }
+  }
+
+  /**
+   * Refuses the key types an LSM_TREE index cannot order (issue #12753). An embedded document has no order, so
+   * {@code BinaryComparator} cannot compare two of them: the index was accepted, the first insert written and the second
+   * one failed with a {@code ClassCastException}. EMBEDDED is the only such type a declared property can hand the builder:
+   * LIST and MAP keys are compared element by element, and a {@code BY ITEM} index over a LIST of embedded documents is
+   * keyed by STRING ({@code TypeIndexBuilder.listItemKeyType}).
+   * <p>
+   * Called by the factory handler, before any file is created, as {@code HashIndexBucket.checkSupportedKeyTypes} is for HASH.
+   * The load path deliberately does not call it: an index already on disk keeps opening, so it can still be dropped. Every
+   * NEW sub-index of such an index (a bucket added to its type, a rebuild) is refused by the same check.
+   */
+  static void checkSupportedKeyTypes(final String indexName, final Type[] keyTypes) {
+    if (keyTypes == null)
+      return;
+    for (final Type keyType : keyTypes)
+      if (keyType == Type.EMBEDDED)
+        throw new IndexException("Cannot create index '" + indexName + "' of type LSM_TREE because the key type " + keyType.name()
+            + " cannot be used as an LSM_TREE index key: an embedded document has no order. Index a field of it (a nested path"
+            + " such as 'p.x') instead");
   }
 
   /**
@@ -262,6 +291,63 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   /** Whether the schema save of the last swap failed, so the files it replaced must stay (issue #11240). */
   boolean isSwapNotPersisted() {
     return swapNotPersisted;
+  }
+
+  /**
+   * Makes the pages a compaction wrote to a compacted file, and to its bloom filters, durable before a swap publishes it
+   * (issue #14462). They are written WITHOUT the WAL and were never forced, and the swap saves the schema that names the file
+   * and then drops the files it replaces: a power loss or an OS crash after that lost those index entries for good, with
+   * nothing left to replay and the source pages gone. Waits for any page of the series still queued for the flush (up to
+   * {@link GlobalConfiguration#FLUSH_ALL_PAGES_TIMEOUT}; a full data page is queued when the next one starts, and a finished
+   * series is rewritten synchronously, so normally there is none) and forces the file and its bloom filter, so the swap only
+   * has the few pages it writes itself left to force.
+   * <p>
+   * Only the pages from {@code firstWrittenPage} on are looked up in the flush queue: the pages before them were made durable
+   * by the round that wrote them, so a round costs what it wrote, not the size of the file. The bloom filter is only forced:
+   * every page of it is written synchronously, none is ever queued.
+   *
+   * @param firstWrittenPage the first page of the compacted file this compaction wrote, 0 for a file it created
+   *
+   * @throws TimeoutException when a page is not on the disk at the deadline (a flush suspended by a backup, or lagging
+   *                          behind) or a file could not be forced: the compaction must not be published, and is retried later
+   */
+  void makeCompactedFileDurable(final LSMTreeIndexCompacted compactedIndex, final int firstWrittenPage) {
+    final DatabaseInternal database = getDatabase();
+    final long timeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
+    // 0 is "wait forever" for this setting
+    final long maxWaitMillis = timeout > 0 ? timeout : Long.MAX_VALUE / 2;
+    final int[] notOnDisk = database.getPageManager()
+        .flushAndSyncWithoutWAL(database, compactedIndex.getFileId(), firstWrittenPage, compactedIndex.getTotalPages(),
+            maxWaitMillis);
+    if (notOnDisk.length > 0)
+      throw new TimeoutException(
+          "Cannot publish the compaction of index '" + name + "': " + notOnDisk.length + " pages of file '" + compactedIndex.getName()
+              + "' are not on the disk yet");
+    // forced already by the call above unless the fsync failed, which this retries and reports
+    if (!forceFile(database, compactedIndex))
+      throw notForced(compactedIndex);
+
+    final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
+    if (bloomFilter != null && !forceFile(database, bloomFilter))
+      // a filter page lost under a directory page that survived answers "absent" for a key the series holds
+      throw notForced(bloomFilter);
+  }
+
+  private TimeoutException notForced(final PaginatedComponent component) {
+    return new TimeoutException(
+        "Cannot publish the compaction of index '" + name + "': file '" + component.getName() + "' could not be forced to the disk");
+  }
+
+  /**
+   * Forces one file a compaction publishes, with its directory entry when it was created or renamed (issue #14462).
+   *
+   * @return false when the fsync failed: the file is not durable and the compaction must not be published
+   */
+  private static boolean forceFile(final DatabaseInternal database, final PaginatedComponent component) {
+    final Predicate<PaginatedComponent> failing = FORCE_FAILURE_TEST_HOOK.get();
+    if (failing != null && failing.test(component))
+      return false;
+    return database.getFileManager().syncFile(component.getFileId());
   }
 
   synchronized void dropRetiredCompactedIndexes() {
@@ -515,6 +601,17 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       AFTER_SWAP_TEST_HOOK.set(hook);
   }
 
+  /**
+   * TEST SEAM ONLY, package-private (issue #14462): the files of a compaction for which {@code failing} answers true are reported as
+   * not forced, as when the disk refuses the fsync. Per thread; the caller removes it (null) in a finally.
+   */
+  static void setForceFailureTestHook(final Predicate<PaginatedComponent> failing) {
+    if (failing == null)
+      FORCE_FAILURE_TEST_HOOK.remove();
+    else
+      FORCE_FAILURE_TEST_HOOK.set(failing);
+  }
+
   /** See {@link #awaitingFill}. */
   @Override
   public boolean isAwaitingFill() {
@@ -639,10 +736,50 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return total;
   }
 
+  /**
+   * {@code read} under the index read lock. A read that cannot reach the index's files because they were retired reads an
+   * index that a newer schema generation has replaced, as on an HA replica that applied a compaction while a query still held
+   * this instance (issue #12358). That is an {@link IndexReplacedException}, an {@link IndexException} as for an index dropped
+   * or rebuilt under a statement, which plans the statement again on the current generation, and retryable on every wire; not
+   * the {@link IllegalArgumentException} a missing or closed file is reported with, which a client takes for a bad request.
+   * <p>
+   * Nor the {@link ConcurrentModificationException} the page manager raises for a page of a file caught in the middle of its
+   * drop (issue #12139): marked dropped and closed, but still registered. A replica retiring the superseded files of a
+   * compaction leaves them in that state for a moment, and a read resolving them then failed the statement instead of planning
+   * it again (issue #13728).
+   */
+  private IndexCursor readLive(final Callable<IndexCursor> read) {
+    try {
+      return lock.executeInReadLock(read);
+    } catch (final IllegalArgumentException | ConcurrentModificationException e) {
+      throw replacedOrSelf(mutable, getName(), e);
+    }
+  }
+
+  /**
+   * The failure a read of {@code read} raised, as the caller should see it: an {@link IndexReplacedException} when {@code read}
+   * or its compacted sub-index lives in a file that has been retired, {@code e} itself otherwise. Shared by the cursor
+   * creation above and by {@link LSMTreeIndexCursor}, which loads its pages lazily and so can meet a file retired after it was
+   * created: on an HA replica the files a replicated compaction supersedes are deleted as soon as the generation that no
+   * longer reads them is published, while a query of the previous generation may still be iterating (issue #12358).
+   */
+  static RuntimeException replacedOrSelf(final LSMTreeIndexMutable read, final String indexName, final RuntimeException e) {
+    final LSMTreeIndexCompacted subIndex = read.getSubIndex();
+    if (!isRetired(read, read.getFileId()) && (subIndex == null || !isRetired(read, subIndex.getFileId())))
+      return e;
+    return new IndexReplacedException("Index '" + indexName + "' was replaced while it was read: its file is retired", e);
+  }
+
+  /** Whether file {@code fileId} has left the database, or is on its way out: a drop closes it before it unlists it. */
+  private static boolean isRetired(final LSMTreeIndexMutable read, final int fileId) {
+    final ComponentFile file = read.getDatabase().getFileManager().getFileIfExists(fileId);
+    return file == null || file.isDropped();
+  }
+
   @Override
   public IndexCursor iterator(final boolean ascendingOrder) {
     checkIsValid();
-    return lock.executeInReadLock(() -> new LSMTreeIndexCursor(mutable, ascendingOrder));
+    return readLive(() -> new LSMTreeIndexCursor(mutable, ascendingOrder));
   }
 
   @Override
@@ -651,7 +788,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     // A bound of a kind the key type cannot hold bounds no entry (issue #10541): it used to be read as "no bound" and answer every one
     if (!canReadAsKeys(fromKeys))
       return EMPTY_CURSOR;
-    return lock.executeInReadLock(() -> mutable.iterator(ascendingOrder, fromKeys, inclusive));
+    return readLive(() -> mutable.iterator(ascendingOrder, fromKeys, inclusive));
   }
 
   @Override
@@ -660,8 +797,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     checkIsValid();
     if (!canReadAsKeys(beginKeys) || !canReadAsKeys(endKeys))
       return EMPTY_CURSOR;
-    return lock.executeInReadLock(() -> mutable.range(ascendingOrder, beginKeys, beginKeysInclusive, endKeys,
-        endKeysInclusive));
+    return readLive(() -> mutable.range(ascendingOrder, beginKeys, beginKeysInclusive, endKeys, endKeysInclusive));
   }
 
   /**
@@ -674,7 +810,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
     final byte[] keyTypes = mutable.binaryKeyTypes;
     for (int i = 0; i < keys.length && i < keyTypes.length; ++i)
-      if (!Type.canBeIndexLookupKey(getDatabase(), keys[i], BinaryTypes.getClassFromType(keyTypes[i])))
+      if (!Type.canBeIndexLookupKey(getDatabase(), keys[i], keyTypes[i]))
         return false;
     return true;
   }
@@ -686,7 +822,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
     final byte[] keyTypes = mutable.binaryKeyTypes;
     for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
-      if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], BinaryTypes.getClassFromType(keyTypes[i])))
+      if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]))
         return false;
     return true;
   }
@@ -736,6 +872,64 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         return withLegacyEntries;
     }
     return getConverted(convertedKeys, limit);
+  }
+
+  /**
+   * A probe of the pages of this index for the uniqueness check of ONE commit, or null when the caller must ask {@link #get} instead:
+   * while this transaction may hold pending changes of the keys (a lookup merges them), and for an index that may hold entries under
+   * the old spelling of a key ({@link #mayHoldLegacyKeys()}). See {@link KeyProbe}.
+   */
+  public KeyProbe newKeyProbe() {
+    checkIsValid();
+    if (mayHoldLegacyKeys || getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
+      return null;
+    return lock.executeInReadLock(() -> {
+      final LSMTreeIndexMutable snapshotOf = mutable;
+      return new KeyProbe(snapshotOf, snapshotOf.newPageSnapshot());
+    });
+  }
+
+  /**
+   * Answers, for the keys of a commit one after the other, whether this index has no entry for the key, from a snapshot of its mutable
+   * pages taken once: true is a promise that {@link #get} answers the key with nothing, false is "do not know, ask {@link #get}". It
+   * is meant for the uniqueness check of a commit, where the files of every bucket index of the type are locked until the commit ends:
+   * no other transaction adds an entry to a page of the snapshot, so a key the pages lack stays absent for the whole check. A
+   * compaction that swaps the index in the middle ends the promises (every answer after it is false).
+   * <p>
+   * Confined to the thread of the commit and to the time it holds its file locks: the snapshot keeps views of the pages and a
+   * position per page that nothing synchronizes, and a write to those pages made by the commit itself (the dangling-entry repair of
+   * the uniqueness check) leaves the snapshot stale, so the caller drops the probe after such a write.
+   * <p>
+   * Nearly every key of a commit is new, so the answer costs no cursor, no result set, and no page fetch, view or result per page
+   * and key: the probes of the next key in each page start where the last one ended, which makes a sorted batch a merge instead of
+   * a binary search per key.
+   */
+  public final class KeyProbe {
+    private final LSMTreeIndexMutable                      snapshotOf;
+    private final LSMTreeIndexMutable.MutablePagesSnapshot pages;
+
+    private KeyProbe(final LSMTreeIndexMutable snapshotOf, final LSMTreeIndexMutable.MutablePagesSnapshot pages) {
+      this.snapshotOf = snapshotOf;
+      this.pages = pages;
+    }
+
+    /**
+     * @param keys the keys as {@link #get} takes them
+     */
+    public boolean holdsNoEntryFor(final Object[] keys) {
+      checkIsValid();
+      final Object[] convertedKeys;
+      try {
+        convertedKeys = convertKeys(keys);
+      } catch (final IllegalArgumentException e) {
+        // as get(): a key the declared type cannot read equals no indexed key
+        return true;
+      }
+      if (!areReadAsKeys(keys, convertedKeys))
+        return true;
+
+      return lock.executeInReadLock(() -> mutable == snapshotOf && snapshotOf.holdsNoEntryFor(pages, convertedKeys));
+    }
   }
 
   /**
@@ -839,7 +1033,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       // the disk rows that a pending removal hides do not count towards the limit: each pending entry hides at most one row, so
       // that many more are read and the limit is applied to the merged rows below. A key-wide removal hides every row
       final int diskLimit = removals == null || removals.isKeyWide() || limit < 0 ? limit : (int) Math.min(Integer.MAX_VALUE, (long) limit + pendingEntries);
-      final IndexCursor result = lock.executeInReadLock(() -> mutable.get(convertedKeys, diskLimit));
+      final IndexCursor result = readLive(() -> mutable.get(convertedKeys, diskLimit));
 
       if (txChanges != null || removals != null) {
         if (txChanges == null)
@@ -858,7 +1052,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       return result;
     }
 
-    return lock.executeInReadLock(() -> mutable.get(convertedKeys, limit));
+    return readLive(() -> mutable.get(convertedKeys, limit));
   }
 
   /**
@@ -1154,54 +1348,78 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         newMutableIndex.setStoreTermFrequency(mutable.isStoreTermFrequency());
         database.getSchema().getEmbedded().registerFile(newMutableIndex);
 
-        LogManager.instance().log(this, Level.FINE,
-            "splitIndex: replaced mutable for index '%s' (oldName='%s' oldFileId=%d) with newName='%s' newFileId=%d",
-            null, getName(), mutable.getName(), mutable.getFileId(), newName, newMutableIndex.getFileId());
+        // Issue #14462: what page 0 of the compacted file published before this swap rewrote it, put back when the swap fails
+        int previousPublishedPages = -1;
+        try {
+          LogManager.instance().log(this, Level.FINE,
+              "splitIndex: replaced mutable for index '%s' (oldName='%s' oldFileId=%d) with newName='%s' newFileId=%d",
+              null, getName(), mutable.getName(), mutable.getFileId(), newName, newMutableIndex.getFileId());
 
-        // LOCK NEW FILE. #4960: check the outcome instead of ignoring it - the id is brand new so a
-        // failure can only be a bug, but proceeding unlocked would corrupt the swap in silence.
-        final LockManager.LOCK_STATUS newFileLocked = database.getTransactionManager()
-            .tryLockFile(newMutableIndex.getFileId(), 0, Thread.currentThread());
-        if (newFileLocked == LockManager.LOCK_STATUS.NO)
-          throw new IllegalStateException(
-              "Cannot replace compacted index because cannot lock the new index file " + newMutableIndex.getFileId());
-        lockedNewFileId.set(newMutableIndex.getFileId());
+          // LOCK NEW FILE. #4960: check the outcome instead of ignoring it - the id is brand new so a
+          // failure can only be a bug, but proceeding unlocked would corrupt the swap in silence.
+          final LockManager.LOCK_STATUS newFileLocked = database.getTransactionManager()
+              .tryLockFile(newMutableIndex.getFileId(), 0, Thread.currentThread());
+          if (newFileLocked == LockManager.LOCK_STATUS.NO)
+            throw new IllegalStateException(
+                "Cannot replace compacted index because cannot lock the new index file " + newMutableIndex.getFileId());
+          lockedNewFileId.set(newMutableIndex.getFileId());
 
-        final List<MutablePage> modifiedPages = new ArrayList<>(2 + mutable.getTotalPages() - startingFromPage);
+          final List<MutablePage> modifiedPages = new ArrayList<>(2 + mutable.getTotalPages() - startingFromPage);
 
-        final MutablePage subIndexMainPage = compactedIndex.setCompactedTotalPages();
-        modifiedPages.add(database.getPageManager().updatePageVersion(subIndexMainPage, false));
+          final int publishedPages = compactedIndex.getPublishedTotalPages();
+          final MutablePage subIndexMainPage = compactedIndex.setCompactedTotalPages();
+          modifiedPages.add(database.getPageManager().updatePageVersion(subIndexMainPage, false));
 
-        // KEEP METADATA AND LEAVE IT EMPTY
-        final MutablePage rootPage = newMutableIndex.createNewPage();
-        modifiedPages.add(database.getPageManager().updatePageVersion(rootPage, true));
+          // KEEP METADATA AND LEAVE IT EMPTY
+          final MutablePage rootPage = newMutableIndex.createNewPage();
+          modifiedPages.add(database.getPageManager().updatePageVersion(rootPage, true));
 
-        newMutableIndex.updatePageCount(1);
+          newMutableIndex.updatePageCount(1);
 
-        for (int i = 0; i < mutable.getTotalPages() - startingFromPage; ++i) {
-          final BasePage currentPage = database.getTransaction()
-              .getPage(new PageId(database, mutable.getFileId(), i + startingFromPage), pageSize);
+          for (int i = 0; i < mutable.getTotalPages() - startingFromPage; ++i) {
+            final BasePage currentPage = database.getTransaction()
+                .getPage(new PageId(database, mutable.getFileId(), i + startingFromPage), pageSize);
 
-          // COPY THE ENTIRE PAGE TO THE NEW INDEX
-          final MutablePage newPage = newMutableIndex.createNewPage();
+            // COPY THE ENTIRE PAGE TO THE NEW INDEX
+            final MutablePage newPage = newMutableIndex.createNewPage();
 
-          final ByteBuffer pageContent = currentPage.getContent();
-          pageContent.rewind();
-          newPage.getContent().put(pageContent);
+            final ByteBuffer pageContent = currentPage.getContent();
+            pageContent.rewind();
+            newPage.getContent().put(pageContent);
 
-          modifiedPages.add(database.getPageManager().updatePageVersion(newPage, true));
-          newMutableIndex.updatePageCount(i + 2);
+            modifiedPages.add(database.getPageManager().updatePageVersion(newPage, true));
+            newMutableIndex.updatePageCount(i + 2);
+          }
+
+          // from here on the header may be on the disk: a failure puts it back
+          previousPublishedPages = publishedPages;
+          database.getPageManager().writePages(modifiedPages, false);
+
+          newMutableIndex.setCurrentMutablePages(newMutableIndex.getTotalPages() - 1);
+          if (compactedIndex.getTotalPages() < 1)
+            compactedIndex.updatePageCount(1);
+
+          newMutableIndex.removeTempSuffix();
+
+          // Issue #14462: the header page of the compacted file and the pages of the new mutable file were just written without
+          // the WAL and without an fsync, and the new mutable file was just renamed. The schema saved below names them and the
+          // files they replace are dropped next, so they are forced first (with their directory entry), and BEFORE the swap is
+          // published: a swap published on files that are not durable would take the commits that follow into a file the schema
+          // on disk does not name. The series were forced before (makeCompactedFileDurable), so this forces only what the swap
+          // wrote. A file that cannot be forced fails the swap here, the replaced files stay the live ones, and the round is
+          // rolled back by its caller and retried later. The header goes last: forced, it publishes the series on the disk
+          if (!forceFile(database, newMutableIndex))
+            throw new IOException("Cannot publish the compaction of index '" + name + "': file '" + newMutableIndex.getName()
+                + "' could not be forced to the disk");
+          if (!forceFile(database, compactedIndex))
+            throw new IOException("Cannot publish the compaction of index '" + name + "': file '" + compactedIndex.getName()
+                + "' could not be forced to the disk");
+        } catch (final Throwable e) {
+          abandonSwap(database, compactedIndex, newMutableIndex, previousPublishedPages, e);
+          throw e;
         }
 
-        database.getPageManager().writePages(modifiedPages, false);
-
-        newMutableIndex.setCurrentMutablePages(newMutableIndex.getTotalPages() - 1);
-        if (compactedIndex.getTotalPages() < 1)
-          compactedIndex.updatePageCount(1);
-
         // SWAP OLD WITH NEW INDEX IN EXCLUSIVE LOCK (NO READ/WRITE ARE POSSIBLE IN THE MEANTIME)
-        newMutableIndex.removeTempSuffix();
-
         mutable = newMutableIndex;
         updateCaseInsensitiveKeys();
 
@@ -1268,6 +1486,30 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       if (locked == LockManager.LOCK_STATUS.YES)
         // RELEASE THE DELETED FILE ONLY IF THE LOCK WAS ACQUIRED HERE
         database.getTransactionManager().unlockFile(fileId, Thread.currentThread());
+    }
+  }
+
+  /**
+   * Undoes a swap that failed before it was published (issue #14462): the header page of the compacted file names again what
+   * it named before, so the series of the round stay unpublished as after any failed round (#4946) and are overwritten by the
+   * next one, and the new mutable file, which nothing names, is dropped. The replaced files stay the live ones. A failure here
+   * is attached to {@code cause}, which the caller throws.
+   *
+   * @param previousPublishedPages what the header named before the swap, or -1 when the swap failed before it could write it
+   */
+  private static void abandonSwap(final DatabaseInternal database, final LSMTreeIndexCompacted compactedIndex,
+      final LSMTreeIndexMutable newMutableIndex, final int previousPublishedPages, final Throwable cause) {
+    if (previousPublishedPages > -1)
+      try {
+        final MutablePage header = compactedIndex.setCompactedTotalPages(previousPublishedPages);
+        database.getPageManager().writePages(List.of(database.getPageManager().updatePageVersion(header, false)), false);
+      } catch (final Throwable e) {
+        cause.addSuppressed(e);
+      }
+    try {
+      newMutableIndex.drop();
+    } catch (final Throwable e) {
+      cause.addSuppressed(e);
     }
   }
 
@@ -1366,7 +1608,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
   private void checkIsValid() {
     if (!valid)
-      throw new IndexException("Index '" + name + "' is not valid. Probably has been drop or rebuilt");
+      throw new StaleIndexException("Index '" + name + "' is not valid. Probably has been drop or rebuilt");
   }
 
   DatabaseInternal getDatabase() {

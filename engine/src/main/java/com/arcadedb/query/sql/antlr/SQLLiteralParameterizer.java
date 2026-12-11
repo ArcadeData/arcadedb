@@ -35,6 +35,7 @@ import com.arcadedb.query.sql.parser.TraverseStatement;
 import com.arcadedb.query.sql.parser.UpdateStatement;
 import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
@@ -91,10 +92,36 @@ public class SQLLiteralParameterizer extends LiteralParameterizer<Statement> {
     lexer.addErrorListener(FAILING_LISTENER);
 
     final LiteralScan scan = new LiteralScan(text);
-    int previousType = Token.INVALID_TYPE;
-    int previousStart = -1;
     try {
-      for (Token token = lexer.nextToken(); token.getType() != Token.EOF; token = lexer.nextToken()) {
+      if (text.length() <= LiteralParameterizer.MAX_LITERALS) {
+        // a literal takes a character at least, so the text cannot be bulk: its tokens are recorded as the lexer finds them
+        int previousType = Token.INVALID_TYPE;
+        int previousStart = -1;
+        for (Token token = lexer.nextToken(); token.getType() != Token.EOF; token = lexer.nextToken()) {
+          if (token.getChannel() != Token.DEFAULT_CHANNEL)
+            continue;
+          final int type = token.getType();
+          if (isCandidate(token))
+            scan.add(type, token.getStartIndex(), token.getStopIndex() + 1, previousType == SQLLexer.MINUS ? previousStart : -1);
+          previousType = type;
+          previousStart = token.getStartIndex();
+        }
+        return scan;
+      }
+
+      // A longer text is lexed once, into the stream its parse reads: a bulk text, counted before anything is recorded, is parsed
+      // from these very tokens, and records no literal at all (issue #13239)
+      final CommonTokenStream tokens = new CommonTokenStream(lexer);
+      tokens.fill();
+      if (LiteralParameterizer.holdsMoreLiteralsThanAShape(tokens.getTokens(), SQLLiteralParameterizer::isCandidate))
+        return LiteralScan.bulk(text, tokens);
+      scan.keepLexed(tokens);
+
+      int previousType = Token.INVALID_TYPE;
+      int previousStart = -1;
+      for (final Token token : tokens.getTokens()) {
+        if (token.getType() == Token.EOF)
+          break;
         if (token.getChannel() != Token.DEFAULT_CHANNEL)
           continue;
         final int type = token.getType();
@@ -110,7 +137,8 @@ public class SQLLiteralParameterizer extends LiteralParameterizer<Statement> {
     return scan;
   }
 
-  private static boolean isCandidate(final Token token) {
+  /** Whether a token is a literal the scan records; the parser counts the same ones (issue #12605). */
+  static boolean isCandidate(final Token token) {
     return switch (token.getType()) {
       case SQLLexer.INTEGER_LITERAL, SQLLexer.FLOATING_POINT_LITERAL -> true;
       // an empty string stays: it carries no value worth a shared entry
@@ -127,18 +155,33 @@ public class SQLLiteralParameterizer extends LiteralParameterizer<Statement> {
     return parseWithTree(text).statement();
   }
 
+  /** Parses a text from the tokens its scan lexed, when it kept them, so the text is not lexed again (issue #13239). */
+  @Override
+  protected Statement parse(final String text, final LiteralScan scan) {
+    return parseWithTree(text, lexedBy(scan)).statement();
+  }
+
   @Override
   protected Classified<Statement> parseAndClassify(final String text, final LiteralScan scan) {
-    final SQLAntlrParser.ParsedTree parsed = parseWithTree(text);
+    final SQLAntlrParser.ParsedTree parsed = parseWithTree(text, lexedBy(scan));
     final byte[] policy = new byte[scan.size()];
     if (isParameterizable(parsed.statement()))
       classify(parsed.tree(), scan, policy, false, false);
     return new Classified<>(parsed.statement(), policy);
   }
 
+  /** The tokens the scan lexed and kept, or null when it kept none. */
+  private static CommonTokenStream lexedBy(final LiteralScan scan) {
+    return scan != null && scan.getLexed() instanceof CommonTokenStream tokens ? tokens : null;
+  }
+
   private SQLAntlrParser.ParsedTree parseWithTree(final String text) {
+    return parseWithTree(text, null);
+  }
+
+  private SQLAntlrParser.ParsedTree parseWithTree(final String text, final CommonTokenStream lexed) {
     try {
-      return parser.parseWithTree(text);
+      return parser.parseWithTree(text, lexed);
     } catch (final CommandSQLParsingException e) {
       throw e;
     } catch (final StackOverflowError e) {
@@ -256,8 +299,7 @@ public class SQLLiteralParameterizer extends LiteralParameterizer<Statement> {
         if (!withMinus)
           throw e;
         // -9223372036854775808: only the folded literal fits a long (SQLASTBuilder.tryFoldLongMinValueLiteral)
-        final String digits = token.endsWith("L") || token.endsWith("l") ? token.substring(0, token.length() - 1) : token;
-        return Long.parseLong("-" + digits);
+        return SQLASTBuilder.parseNegatedLongLiteral(token);
       }
     }
     if (!withMinus)

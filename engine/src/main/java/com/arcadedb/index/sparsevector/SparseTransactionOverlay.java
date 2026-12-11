@@ -20,9 +20,11 @@ package com.arcadedb.index.sparsevector;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionIndexContext;
+import com.arcadedb.query.sql.executor.WorkGuard;
+
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,6 +58,11 @@ import java.util.Set;
 public final class SparseTransactionOverlay {
   /** Per pending RID, the weight of each dimension the transaction leaves it with. */
   private final Map<RID, Map<Integer, Float>> pending;
+  /**
+   * Lazily built by {@link #touchedRIDsInPostingOrder()}. Volatile because the overlay is cached on the transaction and can be
+   * read by a pool worker of a later fan-out: a racing build produces an equal array, so only safe publication matters.
+   */
+  private volatile RID[]                      sortedRids;
 
   private SparseTransactionOverlay(final Map<RID, Map<Integer, Float>> pending) {
     this.pending = pending;
@@ -102,6 +109,28 @@ public final class SparseTransactionOverlay {
     return Collections.unmodifiableSet(pending.keySet());
   }
 
+  /**
+   * The touched RIDs in posting order (bucket, then position), so a caller can probe a dim's committed postings for them
+   * with forward seeks only (issue #14709). Built on first use: only an IDF search needs it.
+   */
+  public RID[] touchedRIDsInPostingOrder() {
+    if (sortedRids == null) {
+      final RID[] rids = pending.keySet().toArray(new RID[0]);
+      Arrays.sort(rids, SparseSegmentBuilder::compareRid);
+      sortedRids = rids;
+    }
+    return sortedRids;
+  }
+
+  /** How many RIDs this transaction leaves with a posting under {@code dim}: its share of the dim's document frequency. */
+  public long countWithDim(final int dim) {
+    long count = 0;
+    for (final Map<Integer, Float> vector : pending.values())
+      if (vector.containsKey(dim))
+        ++count;
+    return count;
+  }
+
   /** How many RIDs the committed side has to skip, so a caller can widen its fetch by exactly that much. */
   public int touchedCount() {
     return pending.size();
@@ -120,13 +149,24 @@ public final class SparseTransactionOverlay {
    * @param k            how many to keep
    */
   public List<RidScore> topK(final int[] queryDims, final float[] queryWeights, final Set<RID> allowedRIDs, final int k) {
+    return topK(queryDims, queryWeights, allowedRIDs, k, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #topK(int[], float[], Set, int)} that stops with the abort of {@code guard} while it walks the pending RIDs: a
+   * transaction can hold as many of them as it has written, and an allow-list that is a predicate loads a record for each.
+   */
+  public List<RidScore> topK(final int[] queryDims, final float[] queryWeights, final Set<RID> allowedRIDs, final int k,
+      final WorkGuard guard) {
     if (k <= 0)
       return List.of();
 
     final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
     final List<RidScore> scored = new ArrayList<>(Math.min(k, pending.size()));
 
+    int steps = 0;
     for (final Map.Entry<RID, Map<Integer, Float>> entry : pending.entrySet()) {
+      guard.checkPeriodically(++steps);
       final Map<Integer, Float> vector = entry.getValue();
       if (vector.isEmpty())
         // Deleted by this transaction: it has no vector to be near anything.
@@ -152,7 +192,12 @@ public final class SparseTransactionOverlay {
     if (scored.isEmpty())
       return List.of();
 
-    scored.sort(Comparator.comparingDouble((RidScore r) -> r.score()).reversed());
+    // Best score first, equal scores by RID ascending: the order BmwScorer gives the committed side, so the two halves of a merged
+    // answer agree at the top-k boundary, and not the iteration order of `pending`, which is whatever RID.hashCode() makes it
+    scored.sort((a, b) -> {
+      final int byScore = Float.compare(b.score(), a.score());
+      return byScore != 0 ? byScore : SparseSegmentBuilder.compareRid(a.rid(), b.rid());
+    });
     return scored.size() <= k ? scored : scored.subList(0, k);
   }
 }

@@ -21,13 +21,14 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
 
 import java.util.Map;
 import java.util.Objects;
@@ -83,14 +84,25 @@ public class DropBucketStatement extends DDLStatement {
       bucketName = name.getStringValue();
     }
 
-    final int fileId = database.getSchema().getBucketByName(bucketName).getFileId();
+    final Schema schema = database.getSchema();
+    final int fileId = schema.getBucketByName(bucketName).getFileId();
 
-    final DocumentType type = database.getSchema().getTypeByBucketName(bucketName);
+    final DocumentType type = schema.getTypeByBucketId(fileId);
+    // a bucket that belongs to a type is not one this statement drops: the caller's mistake, answered 400 (issue #12436)
     if (type != null)
-      throw new CommandExecutionException("Cannot drop bucket '" + bucketName + "' because used by type '" + type.getName() + "'");
+      throw new InvalidArgumentException("Cannot drop bucket '" + bucketName + "' because used by type '" + type.getName() + "'");
+
+    // A bucket a type keeps for its own use without owning it (the edge-list buckets of a vertex bucket, the stripe buckets of a
+    // promoted vertex, the paired bucket of EXTERNAL values) goes with that type: the records of the type point into it, and dropping
+    // it on its own lost the edges of every vertex (issue #14752). The same authority TRUNCATE BUCKET asks (issue #11335)
+    final DocumentType keptBy = schema.getInvolvedTypeByBucketId(fileId);
+    if (keptBy != null)
+      throw new InvalidArgumentException(
+          "Bucket '" + bucketName + "' is an internal bucket of the type '" + keptBy.getName() + "' and cannot be dropped. Use 'DROP TYPE "
+              + keptBy.getName() + "' to drop the type with its buckets");
 
     // REMOVE CACHE OF COMMAND RESULTS IF ACTIVE
-    database.getSchema().dropBucket(bucketName);
+    schema.dropBucket(bucketName);
 
     final InternalResultSet rs = new InternalResultSet();
     final ResultInternal result = new ResultInternal(database);

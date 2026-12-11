@@ -18,6 +18,7 @@
  */
 package com.arcadedb.gremlin;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -32,6 +33,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.LongHashSet;
 import com.arcadedb.utility.ScanPressureReporter;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
@@ -143,8 +145,10 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
         return false; // A FULL_TEXT INDEX ANSWERS BY TOKEN AND MISSES A VALUE WITH NONE (#8439)
       if (predicate == Compare.eq)
         return true;
-      // A HASH INDEX ANSWERS EQUALITY ONLY (#9144); A COLLATE ci INDEX HOLDS LOWER-CASED KEYS, ITS RANGE LOSES ROWS (#9302)
-      return index.supportsOrderedIterations() && !SelectExecutionPlanner.holdsFoldedKeys(index);
+      // A HASH INDEX ANSWERS EQUALITY ONLY (#9144); A COLLATE ci INDEX HOLDS LOWER-CASED KEYS, ITS RANGE LOSES ROWS (#9302); AN
+      // INDEX OF THE TEXT OF AN UNDECLARED PROPERTY ORDERS 12 BEFORE 7, SO ITS RANGE OF 7 READS NO KEY ABOVE IT (#14484); A
+      // DURATION INDEX ORDERS ITS KEYS BY COMPONENT, NOT BY LENGTH, SO ITS RANGE ANSWERS OTHER ROWS THAN THE SCAN (#14253)
+      return index.supportsOrderedIterations() && !SelectExecutionPlanner.keysOrderOtherThanValues(index);
     } catch (final IndexException e) {
       return false;
     }
@@ -178,18 +182,25 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
    * Opens the cursor, or returns null when no key can satisfy the predicate. A bound no key of an integral index equals (29.5)
    * is moved onto the key that bounds the same keys, inclusive (the {@code HasStep} after the step re-checks the exact
    * predicate): the index would otherwise truncate it toward zero and drop a match for {@code lt} above zero and {@code gt}
-   * below zero (#9206).
+   * below zero (#9206). A strict bound at zero that the entries of the zero key can satisfy is read inclusive too (#12027): Gremlin
+   * orders -0.0 below 0 and 0.0, as {@link Double#compare} does, where the index reads every zero as one key, so {@code gt(-0.0)}
+   * skipped the 0 of an integral index and {@code lt(0)} the -0.0 of a floating one. See
+   * {@link #isStrictBoundReadingTheZeroKey}. A strict bound the conversion rounds to the nearest float or double ({@code gt(0.1d)}
+   * on a FLOAT key reads above 0.1f, which drops the stored 0.1f that widens to a double above 0.1) is read inclusive too (#13174), see
+   * {@link #isBoundRoundedToFloatingKey}. A {@code Float} bound of a DOUBLE key is widened to the double Gremlin compares before it
+   * is looked up, an equality too, see {@link #widenFloatBoundOfDoubleKey}.
    */
   private IndexCursor openCursor(final TypeIndex index) {
+    Object[] bound = widenFloatBoundOfDoubleKey(index, keys);
     if (predicate == Compare.eq)
-      return index.get(keys);
+      return index.get(bound);
 
     final boolean lowerBound = predicate == Compare.gt || predicate == Compare.gte;
     boolean inclusive = predicate == Compare.gte || predicate == Compare.lte;
-    Object[] bound = keys;
 
     final Type[] keyTypes = index.getKeyTypes();
-    final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null);
+    final Type leadingType = keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null;
+    final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(leadingType);
     // isInexact is true only for a Number, so the cast below is safe
     if (bound.length > 0 && IntegralKeyBound.isInexact(leadingKeyType, bound[0])) {
       final Number mapped = lowerBound ?
@@ -200,8 +211,87 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
       bound = bound.clone();
       bound[0] = mapped;
       inclusive = true;
-    }
+    } else if (!inclusive && bound.length > 0 && (isStrictBoundReadingTheZeroKey(lowerBound, bound[0], leadingType)
+        || isBoundRoundedToFloatingKey(leadingType, bound[0])))
+      inclusive = true;
     return index.iterator(lowerBound, bound, inclusive);
+  }
+
+  /**
+   * The bound of a lookup with a {@code Float} widened to the double Gremlin compares it as, when the index key is a DOUBLE
+   * (#13174). Gremlin widens the bits of a float (0.1f is 0.10000000149011612), where the key conversion re-reads its decimal
+   * ({@link Type#widenFloat}, 0.1f is 0.1): a stored 0.1000000005 is below the bound for Gremlin and above the key the index reads, so
+   * no cursor opened at that key, inclusive or not, returns it, and an equality of the float found the 0.1 the {@code HasStep} then
+   * drops, never the double it equals. A {@code Double} is kept by the conversion as it is, so the bound is then exact.
+   */
+  private static Object[] widenFloatBoundOfDoubleKey(final TypeIndex index, final Object[] keys) {
+    if (keys.length == 0 || !(keys[0] instanceof Float floatBound))
+      return keys;
+    final Type[] keyTypes = index.getKeyTypes();
+    if (keyTypes == null || keyTypes.length == 0 || keyTypes[0] != Type.DOUBLE)
+      return keys;
+    final Object[] widened = keys.clone();
+    widened[0] = floatBound.doubleValue();
+    return widened;
+  }
+
+  /**
+   * Whether the conversion of a numeric bound to a FLOAT or DOUBLE key rounds it, so a strict cursor exclusive at the rounded key
+   * would drop a stored key the {@code HasStep} accepts (#13174). Gremlin compares a stored float with a double, a long or a
+   * decimal bound at the width of the bound (the float widens to 0.10000000149011612, which is above the double 0.1), where the
+   * index rounds the bound to the nearest float first: {@code gt(0.1d)} stopped at 0.1f and dropped it, and a bound beyond the
+   * range of a float, rounded to an infinity, dropped the stored infinity. Rounding keeps the order, so the key a bound rounds to,
+   * read inclusive, is always a superset of the keys the exact bound accepts. A bound the key holds exactly keeps the exclusive
+   * cursor, which spares a candidate that costs a record load: a float, or a double or a long that is a float (0.5d, 1, 16777216L).
+   * <ul>
+   *   <li>FLOAT key: a {@code Float}, {@code Byte}, {@code Short} or {@code Integer} bound is compared as a float, the way the key
+   *   conversion reads it, so it is exact. A {@code Double} or {@code Long} is exact when its float widens back to the same
+   *   double, anything else (a decimal) is not;</li>
+   *   <li>DOUBLE key: a {@code Double}, {@code Long}, {@code Integer}, {@code Short} or {@code Byte} bound is converted to the
+   *   double Gremlin compares it as, so it is exact (a {@code Float} was widened to a double by {@link #widenFloatBoundOfDoubleKey}).
+   *   A decimal or a big integer is not: Gremlin compares it as a decimal, the conversion rounds it to a double.</li>
+   * </ul>
+   */
+  private static boolean isBoundRoundedToFloatingKey(final Type leadingType, final Object bound) {
+    if (!(bound instanceof Number number))
+      return false;
+    if (leadingType == Type.FLOAT) {
+      if (number instanceof Float || number instanceof Byte || number instanceof Short || number instanceof Integer)
+        return false;
+      if (number instanceof Double || number instanceof Long)
+        // Double.compare, not ==: a NaN is kept as it is
+        return Double.compare(number.floatValue(), number.doubleValue()) != 0;
+      return true;
+    }
+    if (leadingType == Type.DOUBLE)
+      return !(number instanceof Double || number instanceof Long || number instanceof Integer || number instanceof Short
+          || number instanceof Byte);
+    return false;
+  }
+
+  /**
+   * Whether a strict bound at zero must be opened inclusive. Gremlin orders -0.0 below 0 and 0.0 ({@link Double#compare}), while
+   * the index holds the integer 0, 0.0 and -0.0 under one key, so the entries of the zero key can satisfy the strict predicate
+   * even though the bound lands on that very key. Only two bounds can have them do so, and every other strict bound at zero keeps
+   * the exclusive cursor, which matters because a candidate costs a record load before the {@code HasStep} drops it, and
+   * {@code gt(0)} and {@code lt(0)} are the common predicates:
+   * <ul>
+   *   <li>{@code gt} of a negative zero, whatever the key type: the 0 or the 0.0 of the zero key is above -0.0;</li>
+   *   <li>{@code lt} of a zero that is not negative, when the key type is floating (or not known) and so can hold a -0.0: it is
+   *   below 0. An integral key cannot hold one, and the 0 it holds is not below anything at zero.</li>
+   * </ul>
+   * A bound is read by its double value, so a decimal too small for a double, which the key conversion makes a zero as well, is a
+   * zero here with the sign it has.
+   */
+  private static boolean isStrictBoundReadingTheZeroKey(final boolean lowerBound, final Object bound, final Type leadingType) {
+    if (!(bound instanceof Number number))
+      return false;
+    final double value = number.doubleValue();
+    if (value != 0.0)
+      return false;
+    if (Double.doubleToRawLongBits(value) < 0)
+      return lowerBound;
+    return !lowerBound && (leadingType == null || leadingType == Type.DOUBLE || leadingType == Type.FLOAT);
   }
 
   /**
@@ -225,6 +315,9 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
   private Iterator<E> openIterator() {
     final ArcadeGraph graph = (ArcadeGraph) getTraversal().getGraph().get();
     final Schema schema = graph.getDatabase().getSchema();
+    // The read permission of the type and of its subtypes is asked before the cursor is opened, as the walk of their buckets does
+    if (graph.getDatabase() instanceof DatabaseInternal database)
+      SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(typeName));
     final TypeIndex current = currentIndex(schema);
     if (current == null)
       return new CandidateIterator(graph, null, null, null, null);

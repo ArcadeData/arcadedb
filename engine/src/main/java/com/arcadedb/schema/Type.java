@@ -43,6 +43,7 @@ import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.MultiIterator;
+import com.arcadedb.utility.NumberUtils;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -144,6 +145,9 @@ public enum Type {
   public static final  String              DATE_FORMAT_MILLIS  = "yyyy-MM-dd HH:mm:ss.SSS";
   private static final BigDecimal LONG_MAX_DECIMAL = BigDecimal.valueOf(Long.MAX_VALUE);
   private static final BigDecimal LONG_MIN_DECIMAL = BigDecimal.valueOf(Long.MIN_VALUE);
+  // THE FIRST DECIMALS OUT OF THE LONG RANGE: THE FRACTION IS DISCARDED, SO 9223372036854775807.5 IS Long.MAX_VALUE AND 2^63 IS THE FIRST VALUE BEYOND IT
+  private static final BigDecimal LONG_BEYOND_MAX_DECIMAL = LONG_MAX_DECIMAL.add(BigDecimal.ONE);
+  private static final BigDecimal LONG_BEYOND_MIN_DECIMAL = LONG_MIN_DECIMAL.subtract(BigDecimal.ONE);
   private static final BigInteger LONG_MAX_INTEGER = BigInteger.valueOf(Long.MAX_VALUE);
   private static final BigInteger LONG_MIN_INTEGER = BigInteger.valueOf(Long.MIN_VALUE);
   // Don't change the order, the type discover get broken if you change the order.
@@ -219,6 +223,9 @@ public enum Type {
     TYPES_BY_USERTYPE.put(OffsetTime.class, OFFSET_TIME);
     TYPES_BY_USERTYPE.put(LocalTime.class, LOCAL_TIME);
     TYPES_BY_USERTYPE.put(CypherDuration.class, DURATION);
+    // What a declared DURATION property converts, and an undeclared one stores as a duration (issue #13935)
+    TYPES_BY_USERTYPE.put(Duration.class, DURATION);
+    TYPES_BY_USERTYPE.put(Period.class, DURATION);
 
     BYTE.castable.add(BOOLEAN);
     SHORT.castable.addAll(Arrays.asList(BOOLEAN, BYTE));
@@ -542,6 +549,93 @@ public enum Type {
   }
 
   /**
+   * {@link #canBeIndexLookupKey(Database, Object, Class)} for a key of the binary type {@code keyType}, which also holds the
+   * collection key types to it (issue #12792): a LIST key is only read from a collection or an array, a MAP key only from a map.
+   * Any other value was left as it was (or serialized) and cast by the key comparison, while it matches no row without the index.
+   */
+  public static boolean canBeIndexLookupKey(final Database database, final Object value, final byte keyType) {
+    return canBeCollectionIndexKey(value, keyType) && canBeIndexLookupKey(database, value, BinaryTypes.getClassFromType(keyType));
+  }
+
+  /** {@link #isReadAsIndexKey(Object, Object, Class)} for a key of the binary type {@code keyType}, collection key types included. */
+  public static boolean isReadAsIndexKey(final Object original, final Object converted, final byte keyType) {
+    return canBeCollectionIndexKey(original, keyType) && isReadAsIndexKey(original, converted, BinaryTypes.getClassFromType(keyType));
+  }
+
+  private static boolean canBeCollectionIndexKey(final Object value, final byte keyType) {
+    if (value == null)
+      return true;
+    return switch (keyType) {
+      case BinaryTypes.TYPE_LIST -> value instanceof Collection || value.getClass().isArray();
+      case BinaryTypes.TYPE_MAP -> value instanceof Map;
+      // a LINK is read from a record or a RID, or from the text of a RID
+      case BinaryTypes.TYPE_RID, BinaryTypes.TYPE_COMPRESSED_RID -> value instanceof Identifiable || value instanceof String text && RID.is(text);
+      // a BINARY is also read from a list of numbers, the form a JSON array of bytes arrives in (issue #6061 follow-up)
+      case BinaryTypes.TYPE_BINARY -> value instanceof byte[] || value instanceof Binary
+          || (value instanceof Collection<?> || value instanceof JSONArray) && areNumbers((Iterable<?>) value, false);
+      case BinaryTypes.TYPE_DURATION -> value instanceof CypherDuration || value instanceof Duration || value instanceof Period
+          || value instanceof String text && isDurationText(text);
+      case BinaryTypes.TYPE_ARRAY_OF_SHORTS, BinaryTypes.TYPE_ARRAY_OF_INTEGERS, BinaryTypes.TYPE_ARRAY_OF_LONGS -> canBeNumberArrayKey(value, true);
+      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED, BinaryTypes.TYPE_ARRAY_OF_DOUBLES,
+           BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> canBeNumberArrayKey(value, false);
+      default -> true;
+    };
+  }
+
+  private static boolean isDurationText(final String text) {
+    try {
+      return CypherDuration.parse(text) != null;
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /**
+   * A primitive numeric array, or an array, a collection or a JSON array of numbers: what {@link #convert} reads an ARRAY_OF_* key
+   * from. A null or non-numeric element is refused, as the conversion refuses it. For an integral key type a fractional element is
+   * refused too: the conversion truncates it (1.5 to 1) and the lookup found a key the same predicate does not match without the
+   * index.
+   */
+  private static boolean canBeNumberArrayKey(final Object value, final boolean integral) {
+    if (value instanceof double[] doubles) {
+      if (integral)
+        for (final double element : doubles)
+          if (element != Math.rint(element))
+            return false;
+      return true;
+    }
+    if (value instanceof float[] floats) {
+      if (integral)
+        for (final float element : floats)
+          if (element != Math.rint(element))
+            return false;
+      return true;
+    }
+    if (value.getClass().isArray()) {
+      final Class<?> component = value.getClass().getComponentType();
+      if (component.isPrimitive())
+        return component != boolean.class && component != char.class;
+      return areNumbers(Arrays.asList((Object[]) value), integral);
+    }
+    return (value instanceof Collection<?> || value instanceof JSONArray) && areNumbers((Iterable<?>) value, integral);
+  }
+
+  private static boolean areNumbers(final Iterable<?> elements, final boolean integral) {
+    for (final Object element : elements)
+      if (!(element instanceof Number number) || integral && !isWholeNumber(number))
+        return false;
+    return true;
+  }
+
+  private static boolean isWholeNumber(final Number number) {
+    if (number instanceof Double || number instanceof Float)
+      return number.doubleValue() == Math.rint(number.doubleValue());
+    if (number instanceof BigDecimal decimal)
+      return decimal.signum() == 0 || decimal.stripTrailingZeros().scale() <= 0;
+    return true;
+  }
+
+  /**
    * Whether {@code targetClass} is one of the scalar key classes the index lookup checks hold to: string, boolean, numbers and
    * temporals.
    */
@@ -763,11 +857,52 @@ public enum Type {
     return text.append(']').toString();
   }
 
+  /**
+   * The text of a map's entries, as {@code AbstractMap.toString()} writes them ("{a=1, b=[2]}"), with an array or a collection
+   * written as {@link #elementsText} writes it. A number in a map is never canonical, even inside a list key: the text of a map is
+   * the one {@code toString()} gave before arrays were written as their content, so a key stored before reads the same.
+   */
+  private static String mapText(final Map<?, ?> map) {
+    final StringBuilder text = new StringBuilder().append('{');
+    boolean first = true;
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      if (!first)
+        text.append(", ");
+      first = false;
+      appendElement(text, entry.getKey(), false);
+      text.append('=');
+      appendElement(text, entry.getValue(), false);
+    }
+    return text.append('}').toString();
+  }
+
+  /** The two arrays a STRING property takes as their content (see {@code convert}): what an HTTP request leaves for a list. */
+  private static boolean isArrayWithText(final Class<?> arrayClass) {
+    return arrayClass == long[].class || arrayClass == double[].class;
+  }
+
+  /** Whether a collection, a map or an array holds, at any depth, an array a STRING property refuses (issue #14919). */
+  private static boolean holdsArrayWithoutText(final Object value) {
+    if (value instanceof Collection<?> collection) {
+      for (final Object element : collection)
+        if (holdsArrayWithoutText(element))
+          return true;
+    } else if (value instanceof Map<?, ?> map) {
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        if (holdsArrayWithoutText(entry.getKey()) || holdsArrayWithoutText(entry.getValue()))
+          return true;
+    } else if (value != null && value.getClass().isArray())
+      return !isArrayWithText(value.getClass());
+    return false;
+  }
+
   private static void appendElement(final StringBuilder text, final Object element, final boolean canonicalNumbers) {
     if (element == null)
       text.append("null");
     else if (element instanceof Collection || element.getClass().isArray())
       text.append(elementsText(element, canonicalNumbers));
+    else if (element instanceof Map<?, ?> map)
+      text.append(mapText(map));
     else if (canonicalNumbers && (element instanceof Double || element instanceof Float || element instanceof BigDecimal))
       text.append(canonicalNumberKey(element));
     else
@@ -819,15 +954,27 @@ public enum Type {
 
     try {
       if (targetClass.equals(String.class)) {
-        // An array's toString() is its class code and identity hash ("[B@72e34f77"): not the content, not stable, and
-        // not reversible. Refuse it rather than store that (issue #9041).
-        if (property != null && valueClass.isArray())
+        // A value read from text whose type the client left unspecified is that text as a STRING (issue #12711)
+        if (value instanceof SourceText source)
+          return source.sourceText();
+        // An array's toString() is its class code and identity hash ("[B@72e34f77"): not the content, not stable, and not
+        // reversible. Refuse it rather than store that (issue #9041), except the two arrays an HTTP request leaves in a value
+        // (see unwrapNestedPrimitiveArrays): a list nested in a map parameter arrives as a long[] / double[] and is stored as
+        // "[1, 2]", the text the same list has (issue #12896)
+        if (property != null && valueClass.isArray() && !isArrayWithText(valueClass))
           throw inconvertible(value, "STRING", property);
-        // Without a property - an index key of an undeclared property, whose key type is STRING - the content is the text, the
-        // one a list of the same elements has: the identity text was a key no seek found and no update or delete removed
-        // (issue #11578). A collection is written the same way, so an array nested in it is its content too.
-        if (valueClass.isArray() || property == null && value instanceof Collection)
+        // The same array nested in a collection or a map was written as the text of the collection, which embeds the identity hash
+        // ("[[B@5d94a2dc]"): the nested array follows the same rule (issue #14919)
+        if (property != null && (value instanceof Collection || value instanceof Map) && holdsArrayWithoutText(value))
+          throw inconvertible(value, "STRING", property);
+        // Without a property - an index key of an undeclared property, whose key type is STRING - the identity text was a key no
+        // seek found and no update or delete removed: the text of the content is the key (issue #11578). A collection is written
+        // the same way, so an array nested in it is its content too. A collection or a map without an array keeps the text its
+        // toString() gives.
+        if (valueClass.isArray() || value instanceof Collection)
           return elementsText(value, false);
+        if (value instanceof Map<?, ?> map)
+          return mapText(map);
         // A zoned datetime keeps the text form Cypher gave it before it had a native type (issue #8572)
         if (value instanceof ZonedDateTime zoned)
           return new CypherDateTime(zoned).toString();
@@ -1011,9 +1158,14 @@ public enum Type {
 
       } else if (targetClass.equals(BigDecimal.class)) {
         if (value instanceof String string)
-          return new BigDecimal(string);
+          // within the width a decimal is read at: a NumberFormatException, like any other text that is no decimal (see NumberUtils)
+          return NumberUtils.parseBoundedDecimal(string);
         else if (value instanceof Number)
           return new BigDecimal(value.toString());
+        else if (value instanceof Boolean)
+          // no DECIMAL value, as a boolean has none for the other numeric types: kept as it came, it was ordered against a DECIMAL by the
+          // name of its class, so a scan answered every row for "dec > true" where the index lookup answered none (issue #12936)
+          return asNumber(value, "DECIMAL", property);
 
       } else if (targetClass.equals(Double.TYPE) || targetClass.equals(Double.class)) {
         if (value instanceof Double)
@@ -1228,8 +1380,9 @@ public enum Type {
           // #11025)
           if (isDateProperty(property))
             return dateNumberToLocalDateTime(DateUtils.numberToEpochUnits(number));
-          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324)
-          return DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number));
+          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324), truncated to the precision the column
+          // declares as every other value is, so the value held in memory is the one the column stores (issue #15235)
+          return truncateToPropertyPrecision(DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number)), property);
         } else if (value instanceof LocalDate date) {
           return truncateToPropertyPrecision(date.atStartOfDay(), property);
         } else if (value instanceof Instant instant) {
@@ -1615,20 +1768,30 @@ public enum Type {
       // the range is only enforced for a declared property: the plain conversion keeps clamping
       return value.longValue();
 
-    final boolean outOfRange = switch (value) {
-      case BigDecimal bigDecimal -> bigDecimal.compareTo(LONG_MAX_DECIMAL) > 0 || bigDecimal.compareTo(LONG_MIN_DECIMAL) < 0;
-      case BigInteger bigInteger -> bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
-      // 2^63 is the first double above the range, and -2^63 is exactly Long.MIN_VALUE
-      case Double doubleValue -> doubleValue >= 0x1p63 || doubleValue < -0x1p63;
-      case Float floatValue -> floatValue >= 0x1p63f || floatValue < -0x1p63f;
-      default -> false;
-    };
-    if (outOfRange)
+    if (isBeyondLongRange(value))
       throw new ValueOutOfRangeException(
           "Value '" + value + "' is out of range for type LONG (" + Long.MIN_VALUE + " to " + Long.MAX_VALUE + ")" //
               + forProperty(property));
 
     return value.longValue();
+  }
+
+  /**
+   * Whether {@code value} lies outside the 64-bit range, where {@link Number#longValue()} wraps a {@link BigInteger} or a
+   * {@link BigDecimal} to its low 64 bits and saturates a {@link Double} or a {@link Float}. The fraction of a decimal is
+   * discarded, so 9223372036854775807.5 is still {@link Long#MAX_VALUE} and 2^63 is the first value beyond it. {@code NaN}
+   * is not beyond the range: it has no place in it, and each caller decides what it answers for it. The one rule of the
+   * LONG range check of a property, of the integral narrowing and of {@code convert('LONG')} (issue #13029).
+   */
+  public static boolean isBeyondLongRange(final Number value) {
+    return switch (value) {
+      case BigDecimal bigDecimal -> bigDecimal.compareTo(LONG_BEYOND_MAX_DECIMAL) >= 0 || bigDecimal.compareTo(LONG_BEYOND_MIN_DECIMAL) <= 0;
+      case BigInteger bigInteger -> bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
+      // longValue() SATURATES THESE TWO; 2^63 IS THE FIRST DOUBLE ABOVE THE RANGE, -2^63 IS EXACTLY Long.MIN_VALUE
+      case Double doubleValue -> doubleValue >= 0x1p63 || doubleValue < -0x1p63;
+      case Float floatValue -> floatValue >= 0x1p63f || floatValue < -0x1p63f;
+      case null, default -> false;
+    };
   }
 
   /**
@@ -1692,14 +1855,7 @@ public enum Type {
 
     // A BIG NUMBER BEYOND THE 64-BIT RANGE IS OUT OF EVERY INTEGRAL RANGE, LONG'S INCLUDED: CLAMPING IT TO Long.MAX_VALUE
     // PASSED THE LONG CHECK BELOW AND STORED EVERY SUCH ELEMENT AS THE SAME NUMBER (issue #10756)
-    final boolean beyondLong = switch (value) {
-      case BigDecimal bigDecimal -> bigDecimal.compareTo(LONG_MAX_DECIMAL) > 0 || bigDecimal.compareTo(LONG_MIN_DECIMAL) < 0;
-      case BigInteger bigInteger -> bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
-      // longValue() SATURATES THESE TWO; 2^63 IS THE FIRST DOUBLE ABOVE THE RANGE, -2^63 IS EXACTLY Long.MIN_VALUE
-      case Double doubleValue -> doubleValue >= 0x1p63 || doubleValue < -0x1p63;
-      case Float floatValue -> floatValue >= 0x1p63f || floatValue < -0x1p63f;
-      default -> false;
-    };
+    final boolean beyondLong = isBeyondLongRange(value);
     final long longValue = value.longValue();
 
     if (beyondLong || longValue < min || longValue > max)
@@ -2205,6 +2361,15 @@ public enum Type {
   }
 
   /**
+   * The {@code double} a decimal is compared with once the other operand is an infinity or NaN, which has no decimal form: the
+   * decimal itself, or the largest double of its sign when it lies past the double range, so it still orders below an infinity.
+   */
+  public static double finiteDoubleValue(final BigDecimal value) {
+    final double converted = value.doubleValue();
+    return Double.isFinite(converted) ? converted : value.signum() < 0 ? -Double.MAX_VALUE : Double.MAX_VALUE;
+  }
+
+  /**
    * Builds the {@link BigDecimal} that reads the same in decimal as the given floating point operand, so an
    * integral operand too large for {@code double} can be compared against it exactly. A {@code Float} goes through
    * {@link #floatToBigDecimal} and everything else through {@code BigDecimal.valueOf(double)}, both of which read
@@ -2281,6 +2446,9 @@ public enum Type {
     // Double.equals separates the two zeros; IEEE 754 and openCypher do not (issue #8920)
     if (pair[0] instanceof Double a && pair[1] instanceof Double b && a == 0.0d && b == 0.0d)
       return true;
+    // the same for a FLOAT met by a BYTE, a SHORT or another FLOAT: Float.equals separates the two zeros as well
+    if (pair[0] instanceof Float a && pair[1] instanceof Float b && a == 0.0f && b == 0.0f)
+      return true;
 
     if (left instanceof Float f)
       return narrowsTo(f, right);
@@ -2318,9 +2486,9 @@ public enum Type {
   /**
    * True when one operand is a {@code Float} and the other a {@code Double} or {@code BigDecimal} that narrows to it: the pair
    * {@link #numbersEqual} calls equal and the index, which converts a bound to its FLOAT key, finds together (issue #8882).
-   * The ordering operators ask it first, so a value is never equal to a bound and less than it at once (issue #8919). Allocates
-   * nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below 0.10000000149011612), so this
-   * is for comparing a value with a bound, never for sorting.
+   * The ordering operators ask it first, through {@link #equalsLooserThanOrder}, so a value is never equal to a bound and less than it
+   * at once (issue #8919). Allocates nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below
+   * 0.10000000149011612), so this is for comparing a value with a bound, never for sorting.
    */
   public static boolean floatNarrowsToOperand(final Number left, final Number right) {
     if (left instanceof Float f)
@@ -2330,11 +2498,47 @@ public enum Type {
     return false;
   }
 
+  /**
+   * True when {@link #numbersEqual} calls the two numbers equal although comparing their exact values orders them apart: the pair
+   * {@link #floatNarrowsToOperand} answers, and a DOUBLE against a DECIMAL it equals, which is as loose as the double's ulp for a
+   * decimal of at most {@link #MAX_DOUBLE_DIGITS} digits (see {@link #doubleEqualsDecimal}, issue #14700). The ordering operators and
+   * BETWEEN ask it first, so a value is never equal to a bound and above or below it at once. The same pairs are the ones a DECIMAL
+   * index key has to be found by, see {@code FloatingKeyBound}. The relation is not transitive, so this is for comparing a value with
+   * a bound, never for sorting. Allocates nothing.
+   */
+  public static boolean equalsLooserThanOrder(final Number left, final Number right) {
+    if (floatNarrowsToOperand(left, right))
+      return true;
+    if (left instanceof Double d && right instanceof BigDecimal bd)
+      return doubleEqualsDecimal(d, bd);
+    if (left instanceof BigDecimal bd && right instanceof Double d)
+      return doubleEqualsDecimal(d, bd);
+    return false;
+  }
+
   private static boolean narrowsTo(final float f, final Number other) {
     if (other instanceof Double || other instanceof BigDecimal)
       // + 0.0f maps negative zero onto zero, which is one value (issue #8920); Float.compare is for the NaN-free total order
       return Float.isFinite(f) && Float.compare(f + 0.0f, other.floatValue() + 0.0f) == 0;
     return false;
+  }
+
+  /**
+   * Whether {@link #castComparableNumber(Number, Number)} would leave both of its operands exactly as they are: two
+   * numbers of one class, and not a pair of {@link BigDecimal}s (a pair of decimals is stripped of its trailing zeros,
+   * so the cast is not the identity for it).
+   * <p>
+   * The cast answers a fresh pair of numbers on every call, so a caller that folds a value into a running one asks
+   * this first: the fold of a column of one numeric type - what a typed column holds - is the case where the pair
+   * says nothing, and an aggregation over a million rows allocated a million pairs to say it.
+   *
+   * @param left  the first operand
+   * @param right the second operand
+   *
+   * @return {@code true} when the cast would change neither operand
+   */
+  public static boolean castComparableNumberIsIdentity(final Number left, final Number right) {
+    return left.getClass() == right.getClass() && !(left instanceof BigDecimal);
   }
 
   public static Number[] castComparableNumber(Number left, Number right) {
@@ -2352,7 +2556,8 @@ public enum Type {
       else if (right instanceof BigDecimal)
         left = new BigDecimal(left.intValue());
       else if (right instanceof Byte)
-        left = left.byteValue();
+        // the byte widens: narrowing the short to a byte wraps every value outside -128..127 (issue #12681)
+        right = right.shortValue();
       else if (right instanceof BigInteger bigInteger1) {
         // Mirrors the BigDecimal arm above: a BigInteger on the right has no narrower common type, so both
         // operands promote to BigDecimal (issue #7669).
@@ -2418,9 +2623,14 @@ public enum Type {
       // FLOAT
       if (right instanceof Double)
         left = widenFloat(left.floatValue());
-      else if (right instanceof BigDecimal)
-        left = floatToBigDecimal(left.floatValue());
-      else if (right instanceof Byte || right instanceof Short)
+      else if (right instanceof BigDecimal bigDecimal) {
+        if (isFinite(left))
+          left = floatToBigDecimal(left.floatValue());
+        else {
+          left = left.doubleValue();
+          right = finiteDoubleValue(bigDecimal);
+        }
+      } else if (right instanceof Byte || right instanceof Short)
         right = right.floatValue();
       else if (right instanceof Integer) {
         // Symmetric case of the INTEGER branch above: narrowing the integral operand to float would lose
@@ -2453,9 +2663,12 @@ public enum Type {
 
     } else if (left instanceof Double) {
       // DOUBLE
-      if (right instanceof BigDecimal)
-        left = BigDecimal.valueOf(left.doubleValue());
-      else if (right instanceof Float float1)
+      if (right instanceof BigDecimal bigDecimal) {
+        if (isFinite(left))
+          left = BigDecimal.valueOf(left.doubleValue());
+        else
+          right = finiteDoubleValue(bigDecimal);
+      } else if (right instanceof Float float1)
         right = widenFloat(float1);
       else if (right instanceof Long long1) {
         // Symmetric case of the LONG branch above (issue #7628)
@@ -2515,7 +2728,7 @@ public enum Type {
       } else if (right instanceof BigDecimal)
         left = new BigDecimal(bigInteger);
 
-    } else if (left instanceof BigDecimal) {
+    } else if (left instanceof BigDecimal bigDecimal) {
       // DOUBLE
       if (right instanceof Integer integer)
         right = new BigDecimal(integer);
@@ -2523,11 +2736,20 @@ public enum Type {
         // The Long case was missing, so the couple came back as (BigDecimal, Long) and the caller's compareTo()
         // threw ClassCastException - `WHERE decimalProperty > 3000000000` crashed rather than answered (issue #7609).
         right = new BigDecimal(long1);
-      else if (right instanceof Float float1)
-        right = floatToBigDecimal(float1);
-      else if (right instanceof Double double1)
-        right = BigDecimal.valueOf(double1);
-      else if (right instanceof Short short1)
+      else if (right instanceof Float float1) {
+        if (isFinite(float1))
+          right = floatToBigDecimal(float1);
+        else {
+          // an infinity or NaN has no decimal form: both meet at double, the decimal clamped so it still orders below an infinity (issue #12694)
+          left = finiteDoubleValue(bigDecimal);
+          right = float1.doubleValue();
+        }
+      } else if (right instanceof Double double1) {
+        if (Double.isFinite(double1))
+          right = BigDecimal.valueOf(double1);
+        else
+          left = finiteDoubleValue(bigDecimal);
+      } else if (right instanceof Short short1)
         right = new BigDecimal(short1);
       else if (right instanceof Byte byte1)
         right = new BigDecimal(byte1);

@@ -65,6 +65,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     }
   }
 
+  /**
+   * The content a record had before an update that was written at once, see {@link DatabaseContextTL#getContentBeforeUpdate()}.
+   *
+   * @param record  the record the update was made on: the content answers for no other record
+   * @param content the content the record was read as, which the update replaced as its buffer
+   */
+  public record ContentBeforeUpdate(Record record, Binary content) {
+  }
+
   public DatabaseContextTL init(final DatabaseInternal database) {
     return init(database, null);
   }
@@ -79,6 +88,7 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     final String key = database.getDatabasePath();
 
     DatabaseContextTL current;
+    boolean created = false;
 
     if (map == null) {
       // CONCURRENT MAP BECAUSE removeAllContexts() (DATABASE CLOSE/DROP ON ANOTHER THREAD) MUTATES THIS MAP
@@ -88,11 +98,13 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
       set(map);
       current = new DatabaseContextTL();
       map.put(key, current);
+      created = true;
     } else {
       current = map.get(key);
       if (current == null) {
         current = new DatabaseContextTL();
         map.put(key, current);
+        created = true;
       } else {
         if (!current.transactions.isEmpty()) {
           // ROLLBACK PREVIOUS TXS
@@ -116,9 +128,21 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     if (registered == null || registered.contexts != map)
       CONTEXTS.put(currentThread.threadId(), new ThreadContexts(currentThread, map));
 
-    if (current.transactions.isEmpty())
-      current.transactions.add(
-          firstTransaction != null ? firstTransaction : new TransactionContext(database.getWrappedDatabaseInstance()));
+    if (current.transactions.isEmpty()) {
+      final TransactionContext first;
+      try {
+        first = firstTransaction != null ? firstTransaction : new TransactionContext(database.getWrappedDatabaseInstance());
+      } catch (final RuntimeException e) {
+        // A context left registered without its transaction is found by getContext(), whose callers read the last transaction:
+        // every later statement of this thread on this database failed with a NullPointerException, even once the cause (a
+        // setting the construction could not read) was fixed (issue #12817). Only one this call registered: an older one carries
+        // state its owner set (the current user), which a fresh context would silently drop
+        if (created)
+          map.remove(key, current);
+        throw e;
+      }
+      current.transactions.add(first);
+    }
 
     return current;
   }
@@ -260,6 +284,27 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     // THREAD IDS NEVER REUSED (SEE THE threadId() PROVENANCE NOTE ON CONTEXTS), THE SWEEP ONLY CLAIMS
     // DEAD THREADS
     CONTEXTS.remove(Thread.currentThread().threadId());
+  }
+
+  /**
+   * {@link #removeCurrentThreadContexts()} for a thread that is about to end, when none of its contexts holds an active
+   * transaction: the thread of a transaction that ran to its end has nothing left to roll back, and its contexts (page lists,
+   * the index-entry journal, buffers) would otherwise stay in CONTEXTS until the dead-thread sweep, which runs every
+   * {@value #CLEANUP_INTERVAL} calls of init(). A context with an active transaction is left to that sweep, which rolls the
+   * transaction back.
+   *
+   * @return true when the contexts were released
+   */
+  public boolean releaseCurrentThreadContextsIfIdle() {
+    final ThreadContexts registered = CONTEXTS.get(Thread.currentThread().threadId());
+    if (registered == null)
+      return false;
+    for (final DatabaseContextTL context : registered.contexts.values())
+      for (final TransactionContext transaction : context.transactions)
+        if (transaction.isActive())
+          return false;
+    removeCurrentThreadContexts();
+    return true;
   }
 
   /**
@@ -464,6 +509,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
      * database B that happened to run on the same thread.
      */
     private      DeferredExistenceChecks  deferredExistenceChecks = null;
+    /**
+     * The content a record had before the update whose AFTER UPDATE listeners are running on this thread, or null when none are.
+     * <p>
+     * An update that is written at once (no transaction, an asynchronous update that keeps its record) hands the record the new
+     * content as its buffer before the listeners run, so a trigger could not tell what the update replaced from the record. The
+     * update keeps the content it read before the write here, for the length of the dispatch. Lives here for the same reason
+     * {@link #firingReadEvents} does: it belongs to one thread's work on one database.
+     */
+    private      ContentBeforeUpdate      contentBeforeUpdate = null;
 
     /**
      * The state that survives the attempts of the outermost retried {@code transaction()} call on this thread, or null
@@ -507,6 +561,23 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     /** See {@link #firingReadEvents}. Callers MUST restore the previous value in a finally. */
     public void setFiringReadEvents(final boolean firingReadEvents) {
       this.firingReadEvents = firingReadEvents;
+    }
+
+    /** See {@link #contentBeforeUpdate}. */
+    public ContentBeforeUpdate getContentBeforeUpdate() {
+      return contentBeforeUpdate;
+    }
+
+    /**
+     * See {@link #contentBeforeUpdate}. A listener may update other records, which announce theirs in turn: the caller MUST put the
+     * value this returns back in a finally.
+     *
+     * @return the content that was set before
+     */
+    public ContentBeforeUpdate setContentBeforeUpdate(final ContentBeforeUpdate contentBeforeUpdate) {
+      final ContentBeforeUpdate previous = this.contentBeforeUpdate;
+      this.contentBeforeUpdate = contentBeforeUpdate;
+      return previous;
     }
 
     /** See {@link #deferredExistenceChecks}. */
@@ -576,6 +647,16 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     public void reportWriteCommittedByAnotherNode() {
       for (int i = 0; i < transactions.size(); ++i)
         transactions.get(i).reportWriteCommittedByAnotherNode();
+    }
+
+    /**
+     * Records on EVERY transaction stacked on this thread a schema change a statement made (issue #14550). See
+     * {@link TransactionContext#reportSchemaChange()}. All of them, for the reason {@link #reportWriteCommittedByAnotherNode()} gives:
+     * a retry loop samples the context that was open when its block started, which a nested commit may have popped since.
+     */
+    public void reportSchemaChange() {
+      for (int i = 0; i < transactions.size(); ++i)
+        transactions.get(i).reportSchemaChange();
     }
 
     /** Whether any transaction stacked on this thread is still active. */

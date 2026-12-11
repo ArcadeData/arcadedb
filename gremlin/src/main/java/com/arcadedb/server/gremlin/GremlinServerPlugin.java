@@ -44,13 +44,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -109,11 +112,11 @@ public class GremlinServerPlugin implements ServerPlugin {
     // Use ArcadeDB's custom GraphManager for dynamic database registration
     settings.graphManager = ArcadeGraphManager.class.getName();
 
-    // Disable Gremlin sessions: SessionOpProcessor runs on a per-session executor that the principal
-    // binding does not cover, so the engine's per-database/per-type ACLs cannot be enforced for it
-    // (GHSA-c287-v325-j5jx). ArcadeDB does not use sessions and the processor is deprecated in TinkerPop.
+    // A session processor named in the settings is dropped. The one TinkerPop loads by itself stays in its processor table,
+    // and install() makes it serve the server administrator only (SessionRestrictingOpProcessor)
     if (settings.processors != null)
       settings.processors.removeIf(p -> p.className != null && p.className.toLowerCase(Locale.ENGLISH).contains("session"));
+    SessionRestrictingOpProcessor.install();
 
     // OVERWRITE AUTHENTICATION USING THE SERVER SECURITY
     settings.authentication = new Settings.AuthenticationSettings();
@@ -152,12 +155,15 @@ public class GremlinServerPlugin implements ServerPlugin {
     // ABSENT OR CUSTOM) gremlin-server.yaml, BY ENSURING ArcadeIoRegistry IS REGISTERED ON EVERY SERIALIZER (#5309).
     ensureArcadeIoRegistry(settings);
 
+    // THE VARIABLES OF A gremlin-lang SCRIPT RESOLVE TO THE VALUES OF THE REQUEST: THE GRAPHS AND TRAVERSAL SOURCES REGISTERED UNDER A DATABASE NAME ARE NOT VALUES
+    GremlinLangVariableResolverPlugin.registerIn(settings);
+
     // Supply the Gremlin execution pool ourselves so we can bind the authenticated principal into the
     // engine on the worker thread that actually runs each traversal (both bytecode and script paths use
     // this single pool). This is what makes ArcadeDB's per-user ACLs enforce for Gremlin (GHSA-c287).
     final int poolSize = settings.gremlinPool > 0 ? settings.gremlinPool : Runtime.getRuntime().availableProcessors();
-    gremlinExecutorService = new GremlinPrincipalPropagatingExecutorService(
-        Executors.newFixedThreadPool(poolSize, newGremlinThreadFactory()), server);
+    gremlinExecutorService = new GremlinPrincipalPropagatingExecutorService(newGremlinPool(poolSize, settings.maxWorkQueueSize),
+        server);
 
     gremlinServer = new GremlinServer(settings, gremlinExecutorService);
     try {
@@ -192,6 +198,18 @@ public class GremlinServerPlugin implements ServerPlugin {
         engineNames.addAll(settings.scriptEngines.keySet());
       arcadeGraphManager.bindScriptEnginesLive(gremlinServer.getServerGremlinExecutor().getGremlinExecutor(), engineNames);
     }
+  }
+
+  /**
+   * A database was registered: the one the traversal source {@code g} resolves to may now be another, and the manager lets go of
+   * the {@code g} it handed to the executor's bindings, so the next request is given the one of the database it resolves to.
+   */
+  @Override
+  public void onDatabaseRegistered(final String databaseName) {
+    final GremlinServer server = gremlinServer;
+    if (server != null && server.getServerGremlinExecutor() != null
+        && server.getServerGremlinExecutor().getGraphManager() instanceof ArcadeGraphManager arcadeGraphManager)
+      arcadeGraphManager.onDatabaseRegistered(databaseName);
   }
 
   /**
@@ -378,6 +396,21 @@ public class GremlinServerPlugin implements ServerPlugin {
       return Boolean.valueOf(trimmed);
     }
     return value;
+  }
+
+  /**
+   * The Gremlin execution pool: {@code poolSize} threads and a work queue of at most {@code maxWorkQueueSize} tasks, the
+   * {@code maxWorkQueueSize} setting of the Gremlin Server. A task that finds every thread busy and the queue full is refused
+   * with a {@link RejectedExecutionException}, which TinkerPop answers with its "too many requests" status instead of keeping
+   * the request in memory. This is the pool TinkerPop builds itself when none is supplied, and the one this plugin replaces to
+   * bind the principal, so the same bound applies.
+   */
+  static ThreadPoolExecutor newGremlinPool(final int poolSize, final int maxWorkQueueSize) {
+    if (maxWorkQueueSize <= 0)
+      throw new ServerException("Invalid Gremlin Server setting 'maxWorkQueueSize' with value '" + maxWorkQueueSize
+          + "': it must be greater than zero");
+    return new ThreadPoolExecutor(poolSize, poolSize, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(maxWorkQueueSize),
+        newGremlinThreadFactory(), new ThreadPoolExecutor.AbortPolicy());
   }
 
   private static ThreadFactory newGremlinThreadFactory() {

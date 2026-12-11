@@ -46,8 +46,21 @@ public class SubQueryCollector {
 
   protected static final String GENERATED_ALIAS_PREFIX = GeneratedAlias.PREFIX + "SUBQUERY$$$_";
   protected              int    nextAliasId            = 0;
+  private final          String aliasPrefix;
 
   protected final Map<Identifier, Statement> subQueries = new LinkedHashMap<>();
+
+  public SubQueryCollector() {
+    this("");
+  }
+
+  /**
+   * @param scope added to the generated aliases, so the LETs of two collectors planned onto one context do not overwrite each
+   *              other (the SET of an UPDATE and the WHERE of its source plan, issue #14870)
+   */
+  public SubQueryCollector(final String scope) {
+    this.aliasPrefix = GENERATED_ALIAS_PREFIX + scope;
+  }
 
   /**
    * Tells whether {@code name} is one of the aliases this collector generates when it lifts a sub-query out of an
@@ -60,7 +73,7 @@ public class SubQueryCollector {
   }
 
   protected Identifier getNextAlias() {
-    final Identifier result = new Identifier(GENERATED_ALIAS_PREFIX + (nextAliasId++));
+    final Identifier result = new Identifier(aliasPrefix + (nextAliasId++));
     result.internalAlias = true;
     return result;
   }
@@ -79,7 +92,22 @@ public class SubQueryCollector {
 
   public Identifier addStatement(final Statement stm) {
     final Identifier alias = getNextAlias();
+    // A correlated sub-query becomes a per-record LET, computed after the fetch: its alias has no value when the fetch
+    // or an earlier filter is planned, so it must not count as early calculated (an index key, issue #12287)
+    if (stm.refersToParent())
+      alias.internalAlias = false;
     return addStatement(alias, stm);
+  }
+
+  /**
+   * Marks the alias of a sub-query the planner computes in a per-record LET for a reason the collector cannot see: it reads a
+   * variable of the statement's per-record LET (issue #13179). Like the alias of a {@code $parent} sub-query, it has no value
+   * before the row is fetched, so it must not count as early calculated: an index lookup of {@code id IN (SELECT ... $a)} ran
+   * with it before any row set it and found nothing, and an aggregate would be combined with it after the rows are gone
+   * (issue #13378). The alias is a key of {@link #getSubQueries()}, so call this only once the map is no longer looked up.
+   */
+  public static void computedPerRecord(final Identifier alias) {
+    alias.internalAlias = false;
   }
 
   public Map<Identifier, Statement> getSubQueries() {

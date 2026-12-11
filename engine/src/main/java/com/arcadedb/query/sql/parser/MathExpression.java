@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.*;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
+import com.arcadedb.utility.NumberUtils;
 
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -245,6 +246,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
 
         BigDecimal quotient;
         try {
@@ -305,6 +307,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
         return left.remainder(right);
       }
 
@@ -346,6 +349,7 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.add(right);
       }
 
@@ -368,10 +372,15 @@ public class MathExpression extends SimpleNode {
             return result;
         }
 
-        if (left instanceof Collection<?> leftColl) {
-          final Collection<Object> coll = copyOf(leftColl);
+        // A list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES (a numeric list nested in an HTTP parameter) is a primitive array: it
+        // is the list it holds, on either side, not a value to concatenate as text or add as one element (issue #12896)
+        if (left instanceof Collection<?> || MultiValue.isSequenceArray(left)) {
+          final Collection<Object> coll = left instanceof Collection<?> leftColl ? copyOf(leftColl) :
+              new ArrayList<>(MultiValue.getMultiValueAsList(left));
           if (right instanceof Collection<?> coll2)
             coll.addAll(coll2);
+          else if (MultiValue.isSequenceArray(right))
+            coll.addAll(MultiValue.getMultiValueAsList(right));
           else
             coll.add(right);
           return coll;
@@ -429,6 +438,7 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.subtract(right);
       }
 
@@ -448,10 +458,11 @@ public class MathExpression extends SimpleNode {
           result = DurationArithmetic.minus(left, right);
           if (result == DurationArithmetic.NOT_APPLICABLE)
             result = null;
-        } else if (left instanceof Collection<?> leftColl) {
+        } else if (left instanceof Collection<?> || MultiValue.isSequenceArray(left)) {
           // the first item equal under the membership key of remove() and set(): [1L, 2L] - 1 takes the 1 an openCypher list holds
-          // (issue #11774)
-          final Collection<Object> coll = copyOf(leftColl);
+          // (issue #11774). An ARRAY_OF_LONGS / ARRAY_OF_DOUBLES value is the list it holds (issue #12896)
+          final Collection<Object> coll = left instanceof Collection<?> leftColl ? copyOf(leftColl) :
+              new ArrayList<>(MultiValue.getMultiValueAsList(left));
           for (final Iterator<Object> it = coll.iterator(); it.hasNext(); )
             if (MultiValue.sameItem(right, it.next())) {
               it.remove();
@@ -911,6 +922,20 @@ public class MathExpression extends SimpleNode {
     }
 
     /**
+     * {@code +}, {@code -}, {@code %} and {@code /} of two decimals bring them to a common scale, so the work of the operator
+     * grows with the gap between the two scales. Decimals read from text, a JSON number or a gRPC message are held to a bound on
+     * their own scale ({@link NumberUtils#MAX_DECIMAL_SCALE}); this holds the operands that reach the operator another way (a
+     * stored value, a binary parameter, the result of a product) to the matching bound on the gap, whatever their origin.
+     * {@code *} adds the scales and is not asked.
+     */
+    private static void checkScalesCanBeAligned(final Operator op, final BigDecimal left, final BigDecimal right) {
+      if (!NumberUtils.hasAlignableScales(left, right))
+        throw new ArithmeticErrorException(
+            "Decimal operands out of range for " + (op == REM ? "%" : op == SLASH ? "/" : op == PLUS ? "+" : "-") + ": the scales "
+                + left.scale() + " and " + right.scale() + " are more than " + NumberUtils.MAX_DECIMAL_SCALE_SPREAD + " apart");
+    }
+
+    /**
      * 64-bit {@code +}, {@code -}, {@code *} and {@code /} that fail on overflow instead of wrapping around with
      * two's-complement semantics (issue #5647), mirroring what the Cypher engine has done since #5164.
      * <p>
@@ -1262,6 +1287,16 @@ public class MathExpression extends SimpleNode {
     return false;
   }
 
+  /**
+   * @see Expression#isPlainMemberRead()
+   */
+  public boolean isPlainMemberRead() {
+    if (this.childExpressions != null && childExpressions.size() == 1)
+      return childExpressions.getFirst().isPlainMemberRead();
+
+    return false;
+  }
+
   public boolean isExpand() {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {
@@ -1280,6 +1315,17 @@ public class MathExpression extends SimpleNode {
   public boolean isEarlyCalculated(final CommandContext context) {
     for (final MathExpression exp : childExpressions) {
       if (!exp.isEarlyCalculated(context))
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    for (final MathExpression exp : childExpressions) {
+      if (!exp.isIndexKeyResolvable(context))
         return false;
     }
     return true;
@@ -1336,7 +1382,9 @@ public class MathExpression extends SimpleNode {
 
         final SimpleNode splitResult = expr.splitForAggregation(aggregateProj, context);
         if (splitResult instanceof MathExpression res) {
-          if (res.isEarlyCalculated(context) || res.isAggregate(context)) {
+          // an operand that was split read an aggregate and now reads its alias, even when the alias is read through a
+          // CASE or a condition that does not count as early calculated: CASE WHEN count(*) = 2 THEN 1 ELSE 0 END + 1 (#14846)
+          if (res != expr || res.isEarlyCalculated(context) || res.isAggregate(context)) {
             result.childExpressions.add(res);
           } else {
             throw new CommandExecutionException("Cannot mix aggregate and single record attribute values in the same projection");
@@ -1404,6 +1452,15 @@ public class MathExpression extends SimpleNode {
 
     childExpressions.getFirst().applyRemove(result, context);
   }
+
+  /**
+   * Stores {@code value} where this expression reads from. Answers false, and stores nothing, when it is not the plain read of a
+   * place that can be written (issue #12896, see {@link BaseExpression#writeBack}).
+   */
+  public boolean writeBack(final ResultInternal result, final Object value, final CommandContext context) {
+    return childExpressions.size() == 1 && operators.isEmpty() && childExpressions.getFirst().writeBack(result, value, context);
+  }
+
   @Override
   public Map<String, Object> toJSON() {
     final Map<String, Object> json = super.toJSON();

@@ -48,10 +48,12 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Spliterator;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -122,9 +124,9 @@ class FullTextSearchPlanningTest {
       final String limited = plan("SELECT FROM Doc WHERE " + A + " OR " + B + " ORDER BY $score DESC LIMIT 10");
       assertThat(limited).contains("MERGE BY $score DESC").doesNotContain("ORDER BY $score").doesNotContain("DISTINCT");
       assertThat(limited.split("best 10 needed", -1)).hasSize(3);
-      // a residual filter can reject rows a limit counted: the branches are merged, but not limited
-      assertThat(plan("SELECT FROM Doc WHERE (" + A + " OR " + B + ") AND n % 2 = 0 ORDER BY $score DESC LIMIT 10"))
-          .contains("MERGE BY $score DESC").doesNotContain(" needed)");
+      // a residual filter can reject rows a limit counted: each branch starts from the LIMIT and goes on past it in order
+      assertThat(plan("SELECT FROM Doc WHERE (" + A + " OR " + B + ") AND n % 2 = 0 ORDER BY $score DESC LIMIT 10").split(
+          "best 10 needed", -1)).hasSize(3);
     }
 
     @ParameterizedTest
@@ -842,7 +844,6 @@ class FullTextSearchPlanningTest {
           "\\(best 10 needed\\)", -1)).hasSize(3);
 
       for (final String query : new String[] { "SELECT FROM Doc WHERE " + SEARCH,
-          "SELECT FROM Doc WHERE " + SEARCH + " AND n > 5 LIMIT 10",
           "SELECT FROM Doc WHERE " + SEARCH + " OR n < 10 LIMIT 10",
           "SELECT FROM Doc WHERE " + SEARCH + " ORDER BY n LIMIT 10",
           "SELECT FROM Doc WHERE " + SEARCH + " ORDER BY $score ASC LIMIT 10",
@@ -855,6 +856,8 @@ class FullTextSearchPlanningTest {
           "SELECT FROM Doc WHERE " + SEARCH + " UNWIND tags LIMIT 10",
           "SELECT FROM bucket:Doc_0 WHERE " + SEARCH + " LIMIT 10" })
         assertThat(plan(query)).as(query).doesNotContain(" needed)");
+      // A residual filter keeps the limit as where the search starts: the rows it rejects are replaced from past it, in order
+      assertThat(plan("SELECT FROM Doc WHERE " + SEARCH + " AND n > 5 LIMIT 10")).contains("(best 10 needed)");
 
       // A bucket target keeps only that bucket's rows: the limit counts after the bucket filter, not before
       final List<RID> ordered = rids("SELECT FROM Doc WHERE " + SEARCH + " ORDER BY $score DESC");
@@ -918,9 +921,9 @@ class FullTextSearchPlanningTest {
       assertThat(plan(again)).contains("(best 10 needed)");
       assertSamePrefix(rows(again), complete, true);
 
-      // A residual filter keeps the complete search (no pushdown): same rows, same scores
+      // A residual filter keeps the limit as where the search starts: same rows, same scores as the complete search
       final String residual = "SELECT @rid AS rid, $score AS score FROM Doc WHERE " + SEARCH + " AND n >= 0 LIMIT 10";
-      assertThat(plan(residual)).doesNotContain(" needed)");
+      assertThat(plan(residual)).contains("(best 10 needed)");
       assertSamePrefix(rows(residual), complete, false);
     }
 
@@ -1286,6 +1289,112 @@ class FullTextSearchPlanningTest {
       assertThat(rids("SELECT FROM Place WHERE " + westHalf + " = true")).hasSize(100);
       assertThat(plan("SELECT FROM Place WHERE " + westHalf + " = false", cursor)).doesNotContain("INDEXED FUNCTION");
       assertThat(rids("SELECT FROM Place WHERE " + westHalf + " = false")).hasSize(100);
+    }
+
+    /**
+     * Regression for #13283: a client whose parameters have no RID type (JSON, protobuf) binds {@code :ids} as the RIDs' text. Such a
+     * list was not held as RIDs by the fetch, so the condition was evaluated for every match against the whole list: a scan of the
+     * list per match. A counting list shows how many times the statement walks it: a handful of times with the fix (to read it),
+     * once per match without.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "BM25_1", "BM25_4" })
+    void aListOfRidTextsIsReadOnceNotScannedPerMatch(final String variant) {
+      createCorpus(variant);
+      final String either = "(" + SEARCH + " OR SEARCH_INDEX('Doc[content]', 'filler') = true)";
+      final List<RID> everyFourth = new ArrayList<>();
+      final List<RID> all = rids("SELECT FROM Doc WHERE " + SEARCH + " ORDER BY @rid");
+      for (int i = 0; i < all.size(); i += 4)
+        everyFourth.add(all.get(i));
+      final Set<RID> chosen = new HashSet<>(everyFourth);
+      final WalkCountingList texts = new WalkCountingList();
+      for (final RID rid : everyFourth)
+        texts.add(rid.toString());
+
+      for (final String test : new String[] { "IN", "NOT IN" }) {
+        final String ranked = "SELECT FROM Doc WHERE " + either + " AND @rid " + test + " :ids ORDER BY $score DESC";
+        final Map<String, Object> asRids = Map.of("ids", everyFourth);
+        final Map<String, Object> asTexts = Map.of("ids", texts);
+        assertThat(plan(ranked, asTexts)).contains("RID FILTER (@rid " + test + " :ids)");
+
+        texts.walks = 0;
+        final List<RID> answer = rids(ranked, asTexts);
+        assertThat(answer).as(test).isEqualTo(rids(ranked, asRids));
+        assertThat(answer).as(test).hasSize(test.equals("IN") ? chosen.size() : DOCUMENTS - chosen.size());
+        assertThat(rids(ranked + " LIMIT 20", asTexts)).as(test + " LIMIT 20").isEqualTo(rids(ranked + " LIMIT 20", asRids))
+            .hasSize(20);
+        // Read to build the filter, once per fetch and execution; never again for a match
+        assertThat(texts.walks).as(test).isLessThanOrEqualTo(12);
+      }
+
+      // A list holding something else than RIDs keeps the evaluation per match, with the condition's own answer
+      final WalkCountingList mixed = new WalkCountingList();
+      mixed.add(everyFourth.get(0).toString());
+      mixed.add("not a rid");
+      assertThat(rids("SELECT FROM Doc WHERE " + either + " AND @rid IN :ids", Map.of("ids", mixed))).containsExactly(everyFourth.get(0));
+      assertThat(rids("SELECT FROM Doc WHERE " + either + " AND @rid NOT IN :ids", Map.of("ids", mixed))).hasSize(DOCUMENTS - 1);
+    }
+
+    /**
+     * A {@code Set} of RID text keeps the condition's own set membership, and a RID text that is no valid RID (a bucket past the
+     * int range) is not constructed eagerly: the fetch answers both exactly as the condition does without the RID filter.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "BM25_1", "BM25_4" })
+    void aSetOrAnUnconstructableRidTextKeepsTheConditionsOwnAnswer(final String variant) {
+      createCorpus(variant);
+      final String either = "(" + SEARCH + " OR SEARCH_INDEX('Doc[content]', 'filler') = true)";
+      final List<RID> all = rids("SELECT FROM Doc WHERE " + SEARCH + " ORDER BY @rid");
+      final List<String> texts = new ArrayList<>();
+      for (int i = 0; i < all.size(); i += 4)
+        texts.add(all.get(i).toString());
+      // every record the search finds is in the list before the text that is no RID: the condition decides each of them at its own
+      // element and never reads that text, so the statement answers where an eager conversion of the whole list would fail
+      final List<String> everyMatchThenUnconstructable = new ArrayList<>();
+      for (final RID rid : rids("SELECT FROM Doc WHERE " + either + " ORDER BY @rid"))
+        everyMatchThenUnconstructable.add(rid.toString());
+      everyMatchThenUnconstructable.add("#2147483648:0");
+
+      final List<Map<String, Object>> bindings = List.of(Map.of("ids", new HashSet<>(texts)),
+          Map.of("ids", everyMatchThenUnconstructable));
+      for (final Map<String, Object> binding : bindings)
+        for (final String test : new String[] { "IN", "NOT IN" }) {
+          // the same condition under an OR is evaluated for each record, which is the answer the RID filter has to give
+          final List<RID> expected = rids(
+              "SELECT FROM Doc WHERE " + either + " AND (@rid " + test + " :ids OR content = '__none__') ORDER BY @rid", binding);
+          assertThat(rids("SELECT FROM Doc WHERE " + either + " AND @rid " + test + " :ids ORDER BY @rid", binding))
+              .as(test + " " + binding.get("ids").getClass().getSimpleName()).isEqualTo(expected);
+        }
+    }
+
+    private String plan(final String query, final Map<String, Object> params) {
+      try (final ResultSet rs = database.query("sql", query, params)) {
+        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+
+    /** A list that counts how many times it is walked from its start. */
+    private static final class WalkCountingList extends ArrayList<String> {
+      int walks;
+
+      @Override
+      public Iterator<String> iterator() {
+        ++walks;
+        return super.iterator();
+      }
+
+      @Override
+      public Spliterator<String> spliterator() {
+        ++walks;
+        return super.spliterator();
+      }
+
+      @Override
+      public String get(final int index) {
+        if (index == 0)
+          ++walks;
+        return super.get(index);
+      }
     }
 
     private void assertSame(final String ridCondition, final Predicate<RID> accepted, final List<RID> ordered,

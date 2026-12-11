@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.index.IndexInternal;
@@ -168,7 +169,8 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
         continue;
       indexed = true;
       if (bucketColumn.kind() != ColumnKind.ORDINAL && bucketColumn.kind() != ColumnKind.ORDINAL_LIST)
-        throw new CommandExecutionException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
+        // the caller named a property that holds no strings: its mistake, as the missing index below
+        throw new InvalidArgumentException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
             + "): only string values can be searched by prefix");
       if (column == null)
         column = bucketColumn;
@@ -180,8 +182,9 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
       bucketIds[n] = bucket.getFileId();
       bucketNames[n++] = bucket.getName();
     }
+    // the caller named a property no COLUMNAR index covers: its mistake, not a server fault (issue #12847)
     if (!indexed)
-      throw new CommandExecutionException(NAME + ": no COLUMNAR index on " + type.getName() + "." + property);
+      throw new InvalidArgumentException(NAME + ": no COLUMNAR index on " + type.getName() + "." + property);
     if (type.getName().indexOf('`') >= 0 || column.property().indexOf('`') >= 0)
       throw new CommandExecutionException(NAME + ": the name of " + type.getName() + "." + column.property() + " cannot be quoted");
     if (n == 0 && firstDenied >= 0)

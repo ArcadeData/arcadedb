@@ -32,12 +32,14 @@ import org.locationtech.spatial4j.shape.Shape;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
@@ -176,7 +178,36 @@ public class BinaryTypes {
     return DateUtils.getBestBinaryTypeForPrecision(precision);
   }
 
+  /**
+   * Returns the binary type the serializer stores {@code value} as, or -1 when it cannot store it, after logging a warning.
+   */
   public static byte getTypeFromValue(final Object value, final Property propertyType) {
+    final byte type = getTypeFromValueOrUnknown(value, propertyType);
+    if (type == -1)
+      LogManager.instance()
+          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
+              value.getClass());
+    return type;
+  }
+
+  /**
+   * Tells whether the record serializer can store {@code value} as a property, a list element or a map key or value. A value it
+   * cannot store is written as null (list element, map value) or dropped (property, map key), so anything that must agree with
+   * the stored record, an index over a collection for instance (issue #14855), asks this. Logs nothing, and answers a number
+   * without parsing its text.
+   */
+  public static boolean isStorable(final Object value) {
+    // ORDERED BY THE MOST COMMON FIRST. EVERY NUMBER IS STORED (THE GENERIC BRANCH PICKS INT, LONG OR DOUBLE FROM ITS TEXT)
+    if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
+      return true;
+    return getTypeFromValueOrUnknown(value, null) != -1;
+  }
+
+  /**
+   * Same as {@link #getTypeFromValue(Object, Property)} without the warning: -1 for a value the serializer cannot store, for a
+   * caller that logs the case with its own context (a list element, a map key or value) or only needs the answer.
+   */
+  public static byte getTypeFromValueOrUnknown(final Object value, final Property propertyType) {
     final byte type;
 
     // ORDERED BY THE MOST COMMON FIRST
@@ -213,7 +244,10 @@ public class BinaryTypes {
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_OFFSET_TIME;
     else if (value instanceof LocalTime)
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_LOCAL_TIME;
-    else if (value instanceof CypherDuration)
+    else if (value instanceof CypherDuration || value instanceof Duration || value instanceof Period)
+      // A java.time.Duration (what SQL date - date answers) or Period is the duration a declared DURATION property converts it to:
+      // it used to fall to the unknown branch below, so the property was left out of the record and a list or map element became
+      // null (issue #13935). BinarySerializer converts it to the CypherDuration it writes
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_DURATION;
     else if (value instanceof OffsetDateTime time) {
       if (propertyType != null)
@@ -314,16 +348,13 @@ public class BinaryTypes {
         }
       }
       type = t;
-    } else if (value instanceof Character)
-      // THE STRING Type.TYPES_BY_USERTYPE MAPS IT TO, WRITTEN AS ITS ONE-CHARACTER TEXT AND READ BACK AS A String: IT USED TO FALL
-      // TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF THE RECORD AND A LIST OR MAP ELEMENT BECAME null (ISSUE #12021)
+    } else if (value instanceof Character || value instanceof Enum<?>)
+      // THE STRING Type.TYPES_BY_USERTYPE MAPS BOTH TO, WRITTEN AS THEIR TEXT (toString(), THE TEXT A DECLARED STRING PROPERTY GETS
+      // FROM Type.convert) AND READ BACK AS A String: THEY USED TO FALL TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF
+      // THE RECORD AND A LIST OR MAP ELEMENT BECAME null (ISSUES #12021, #12624)
       type = TYPE_STRING;
-    else {
-      LogManager.instance()
-          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
-              value.getClass());
+    else
       type = -1; // UNKNOWN TYPE
-    }
 
     return type;
   }

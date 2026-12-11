@@ -32,6 +32,8 @@ public class PatternNode {
   public final Set<PatternEdge> in         = new LinkedHashSet<>();
   public       int              centrality = 0;
   public       boolean          optional   = false;
+  // whether the rows keep the $score this node's where: is matched with: true for one node at most (issue #14935)
+  public       boolean          bindsScore = false;
 
   public int addEdge(final MatchPathItem item, final PatternNode to) {
     final PatternEdge edge = new PatternEdge();

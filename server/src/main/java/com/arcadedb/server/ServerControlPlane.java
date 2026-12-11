@@ -30,17 +30,20 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.backup.AutoBackupConfig;
 import com.arcadedb.server.backup.AutoBackupSchedulerPlugin;
 import com.arcadedb.server.backup.BackupCoordinator;
+import com.arcadedb.server.backup.BackupRetentionManager;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.HttpServer;
@@ -49,7 +52,9 @@ import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
+import com.arcadedb.server.security.UserNameCheck;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
@@ -74,6 +79,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -126,6 +132,19 @@ public class ServerControlPlane {
   public static final  long               DEFAULT_TERMINATE_WAIT_MS = 5_000L;
   /** The longest a terminate waits, whatever the caller asks: the wait holds a request thread, and a client that needs longer polls "list queries". */
   public static final  long               MAX_TERMINATE_WAIT_MS     = 10_000L;
+
+  /**
+   * The database-level access names a group may carry: the three the engine knows, the same three the built-in
+   * {@code admin} group carries.
+   */
+  private static final List<String> DATABASE_ACCESS_NAMES = Arrays.stream(SecurityDatabaseUser.DATABASE_ACCESS.values())
+      .map(v -> v.name).toList();
+
+  /**
+   * The record-level access names a group's {@code types} or a token's permissions may carry: the four the permission
+   * map reads.
+   */
+  private static final List<String> RECORD_ACCESS_NAMES = List.of("createRecord", "readRecord", "updateRecord", "deleteRecord");
 
   private final ArcadeDBServer server;
 
@@ -247,7 +266,7 @@ public class ServerControlPlane {
    *       {@code SelfJoinNotSupportedException} (issue #7515): it is the shape the "make THIS node join"
    *       mistake takes, and it used to be answered 200 while doing nothing;</li>
    *   <li>HA not enabled at all, and an HA implementation that cannot change membership at runtime,
-   *       are both {@link OperationNotAvailableException} - HTTP 500, gRPC
+   *       are both {@link OperationNotAvailableException} - HTTP 400 (issue #12904), gRPC
    *       {@code FAILED_PRECONDITION} - a precondition of this server, not a fault of the request.</li>
    * </ul>
    * <b>Not leader-routed</b>, matching {@code POST /api/v1/cluster/peer} and matching
@@ -461,6 +480,18 @@ public class ServerControlPlane {
       return "Replication state machine has halted after a critical error on this node " + criticalHalt
           + ". It applies no further entries and does not recover in place: restart this node.";
 
+    // Issue #12552: the same kind of stop, which the HA layer may still clear by itself (a restart that succeeds, a stuck
+    // close that ends). Outside the readinessRequiresHA gate for the reason the halt is: the node is not behind.
+    final String replicationFailure = haReplicationFailure();
+    if (replicationFailure != null)
+      return "Replication has stopped on this node and is not being recovered: " + replicationFailure;
+
+    // Issue #12552: a client listener thread that died (an OutOfMemoryError is enough) leaves its port closed or
+    // accepting connections nobody answers, while the rest of the server stays up.
+    final String listenerFailure = listenerFailure();
+    if (listenerFailure != null)
+      return listenerFailure;
+
     // Checked here for the same reason and on the same terms as the log failure above (issue #7519): the
     // readinessRequiresHA gate below is about a node that is BEHIND the cluster, and this node is not behind -
     // its database directory is being replaced under it from the cluster's bootstrap baseline, or it is
@@ -670,7 +701,7 @@ public class ServerControlPlane {
             "Reporting READY after waiting %dms for the leader to confirm this node's security documents, which it "
                 + "has not done since the snapshot install at index %d: %s. No snapshot carries them, so this node may "
                 + "be enforcing a user dropped, a group narrowed or a token revoked while it was away. Restart this "
-                + "node or re-POST it to /api/v1/cluster/peer on any member to ask again, or reissue the change. "
+                + "node or re-POST it to /api/v1/cluster/peer on any other member to ask again, or reissue the change. "
                 + "Readiness is not held any longer because a node the leader never answers must not stall a rolling "
                 + "restart; raise arcadedb.ha.securityConvergenceReadinessTimeout to wait longer", window, joinIndex,
             String.join(", ", unconverged));
@@ -798,6 +829,59 @@ public class ServerControlPlane {
       return ha.getCriticalHaltReason();
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Cannot read the HA critical-halt signal for the readiness probe", e);
+      return null;
+    }
+  }
+
+  /**
+   * The HA layer's description of a replication that stopped and is not being recovered, or {@code null} (issue #12552).
+   * Reads {@link HAServerPlugin#getReplicationFailureReason()}, with the defensiveness of {@link #haCriticalHalt()}.
+   */
+  private String haReplicationFailure() {
+    final HAServerPlugin ha = server.getHA();
+    if (ha == null)
+      return null;
+    try {
+      return ha.getReplicationFailureReason();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot read the HA replication-failure signal for the readiness probe",
+          e);
+      return null;
+    }
+  }
+
+  /**
+   * The first client listener thread found dead, the HTTP server's or a plugin's, or {@code null} (issue #12552). A
+   * plugin that throws is skipped: a signal that cannot be read is treated as absent, as for the HA signals above.
+   */
+  private String listenerFailure() {
+    final HttpServer http = server.getHttpServer();
+    if (http != null) {
+      final String failure = listenerFailureOf(http);
+      if (failure != null)
+        return failure;
+    }
+    final Collection<ServerPlugin> plugins;
+    try {
+      plugins = server.getPlugins();
+    } catch (final RuntimeException e) {
+      // No plugin manager (a server that was never started): no plugin listener to report
+      return null;
+    }
+    for (final ServerPlugin plugin : plugins) {
+      final String failure = listenerFailureOf(plugin);
+      if (failure != null)
+        return failure;
+    }
+    return null;
+  }
+
+  private String listenerFailureOf(final ServerPlugin plugin) {
+    try {
+      return plugin.getListenerFailure();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot read the listener state of '%s' for the readiness probe", e,
+          plugin.getName());
       return null;
     }
   }
@@ -1070,10 +1154,15 @@ public class ServerControlPlane {
   // ---------------------------------------------------------------------------------------------
 
   /**
-   * Creates {@code databaseName} on the whole cluster: locally first, then - when the resulting
-   * database is replicated - through the Raft install-database entry, so every peer installs it too.
+   * Creates {@code databaseName} on the whole cluster.
    * <p>
-   * Lives here rather than in a transport because a create that skips the second half is a cluster
+   * With high availability active the database is created by the replicated log alone
+   * ({@link HAServerPlugin#createDatabaseInCluster}): the install-database entry first, and the database on every node,
+   * this one included, when the entry is applied. Creating it here first and replicating it second left the database on
+   * this node only whenever the entry never committed (issue #11848): the cluster reported itself converged while this node
+   * served reads of a database the others did not have.
+   * <p>
+   * Lives here rather than in a transport because a create that skips the replication is a cluster
    * that disagrees about which databases exist, with no error reported to the caller. gRPC's
    * {@code CreateDatabase} called {@code server.createDatabase} alone until issue #7389, so the same
    * operation replicated over HTTP and did not over gRPC.
@@ -1084,9 +1173,22 @@ public class ServerControlPlane {
    */
   public ServerDatabase createDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
+    // Refused before anything is submitted to the cluster: a database no HTTP request can address is created nowhere (issue #14612)
+    server.checkNewDatabaseNameIsValid(databaseName);
+
+    final HAServerPlugin ha = server.getHA();
+    if (ha != null && ha.createDatabaseInCluster(databaseName)) {
+      final ServerDatabase created = server.getRegisteredDatabase(databaseName);
+      if (created == null)
+        throw new DatabaseOperationException("Database '" + databaseName + "' was created through the replicated log, "
+            + "but this server has not registered it: its apply failed here or a drop of it followed");
+      return created;
+    }
 
     final ServerDatabase database = server.createDatabase(databaseName, ComponentFile.MODE.READ_WRITE);
 
+    // The window of a starting server whose HA plugin already wraps the databases but is not registered as the server's HA
+    // implementation yet: the database is replicated the way an embedder's registered database is
     if (database.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb)
       haDb.createInReplicas();
 
@@ -1411,11 +1513,12 @@ public class ServerControlPlane {
 
     final JSONObject json = new JSONObject(user.toString());
 
-    final String userPassword = json.getString("password");
+    final String name = json.getString("name");
+    // A body without a password is refused by the validation below, like any other password a user cannot be created with
+    final String userPassword = json.getString("password", null);
 
-    // Enforce the single shared credentials policy (min length 8, correct message) used by the REST
-    // create-user path, instead of a divergent off-by-one length check.
-    server.getSecurity().getCredentialsValidator().validateCredentials(json.getString("name"), userPassword);
+    // The same validation both routes that create a user apply, so they cannot drift apart (issue #14075).
+    validateNewUser(name, userPassword);
 
     json.put("password", server.getSecurity().encodePassword(userPassword));
 
@@ -1423,6 +1526,46 @@ public class ServerControlPlane {
     // The HA-vs-local decision, and the read-compute-submit serialisation it needs, live in ServerSecurity
     // so the REST /api/v1/server/users handlers replicate through exactly the same path (issue #6808).
     server.getSecurity().createUserClusterWide(json);
+  }
+
+  /**
+   * The name and the password a new user must have, checked the same way by the two routes that create a user: the REST route
+   * ({@code POST /api/v1/server/users}) and the {@code create user} server command ({@code POST /api/v1/server}).
+   * <p>
+   * They are one operation with two spellings, so they must answer the same thing for the same request: a name shorter than the
+   * policy allows, a name in the reserved {@code apitoken:} namespace, a name the whitespace rules refuse - all of them were
+   * accepted by one route and refused by the other, and the one that accepted them created a user the server itself refuses to
+   * create (issue #14075).
+   * <p>
+   * Every refusal is an {@link IllegalArgumentException}, so every protocol answers it as the caller's mistake and not as a
+   * server fault.
+   *
+   * @throws IllegalArgumentException when the name or the password is not one a user can be created with
+   */
+  public void validateNewUser(final String name, final String password) {
+    if (name == null || name.isBlank())
+      throw new IllegalArgumentException("User name is required");
+
+    // The whitespace rules, the control characters and the reserved 'apitoken:' prefix: one place, so every route that
+    // stores a user name refuses the same ones.
+    final String nameProblem = UserNameCheck.storedNameProblem(name);
+    if (nameProblem != null)
+      throw new IllegalArgumentException("The user name " + nameProblem);
+
+    // Not left to the policy below, which is pluggable: a user is never created without a password, whatever the
+    // validator in force accepts.
+    if (password == null || password.isEmpty())
+      throw new IllegalArgumentException("User password is required");
+
+    try {
+      // The server's own credentials policy - the length of the name and of the password among it - is a pluggable validator,
+      // so it is asked here and not re-implemented.
+      server.getSecurity().getCredentialsValidator().validateCredentials(name, password);
+    } catch (final ServerSecurityException e) {
+      // A credential the shared policy refuses is a malformed request, not a permission the caller lacks: the caller can fix
+      // it and send it again. 400, like every other malformed body, and the same answer on both routes.
+      throw new IllegalArgumentException(e.getMessage(), e);
+    }
   }
 
   public void dropUser(final String userName) {
@@ -1539,11 +1682,40 @@ public class ServerControlPlane {
     final JSONObject normalized = new JSONObject();
     normalized.put("resultSetLimit", groupConfig.getLong("resultSetLimit", -1L));
     normalized.put("readTimeout", groupConfig.getLong("readTimeout", -1L));
-    normalized.put("access", groupConfig.has("access") ? groupConfig.getJSONArray("access") : new JSONArray());
+    normalized.put("access", validateDatabaseAccess(groupConfig.has("access") ? groupConfig.getJSONArray("access") : new JSONArray()));
     normalized.put("types", groupConfig.has("types") ? groupConfig.getJSONObject("types") : new JSONObject());
 
     server.getSecurity().saveGroupClusterWide(database, name, normalized);
     refreshPermissionsOf(database);
+  }
+
+  /**
+   * Refuses a group whose access names the engine does not know.
+   * <p>
+   * The names are read as they are written, so a name outside the known ones is a caller mistake - and a silent
+   * one: the group was stored as it was written, listed back as a valid group, and only failed when it was used,
+   * because the permission map built from it looked the name up and had no answer for it. Every request of every
+   * member of the group then failed with an internal error instead of a message naming the bad value (issue #14077).
+   * <p>
+   * The record-level accesses belong under the group's {@code types} key, and the database-level ones under
+   * {@code access}: saying {@code "read"} under {@code access} is the natural mistake, so the message says where the
+   * name belongs.
+   *
+   * @param access the database-level access names of the group
+   *
+   * @return the same array, when every name is known
+   */
+  private static JSONArray validateDatabaseAccess(final JSONArray access) {
+    for (int i = 0; i < access.length(); i++) {
+      // NOT getString(): it answers a JSON object or a null with a JSONException about the array position, and turns a
+      // number into its text. Anything that is not one of the known names is the same mistake and gets the same message
+      final Object value = access.get(i);
+      if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
+        throw new IllegalArgumentException("Unknown database access '" + value + "': the allowed values are "
+            + String.join(", ", DATABASE_ACCESS_NAMES) + ". The record-level accesses (" + String.join(", ", RECORD_ACCESS_NAMES)
+            + ") belong under the 'types' key of the group");
+    }
+    return access;
   }
 
   /**
@@ -1694,9 +1866,6 @@ public class ServerControlPlane {
       throw new NotFoundException("Token not found");
   }
 
-  private static final Set<String> VALID_TOKEN_ACCESS_VALUES = Set.of(
-      "createRecord", "readRecord", "updateRecord", "deleteRecord");
-
   /**
    * Checks the shape of a token's permission document, returning the complaint or null. It is a
    * shape check, not a semantic one: an unknown type name is allowed - the type may be created later -
@@ -1718,9 +1887,9 @@ public class ServerControlPlane {
 
           for (int i = 0; i < access.length(); i++) {
             final String value = access.getString(i);
-            if (!VALID_TOKEN_ACCESS_VALUES.contains(value))
+            if (!RECORD_ACCESS_NAMES.contains(value))
               return "Invalid access value '" + value + "' in permissions.types." + typeName
-                  + ". Valid values: " + VALID_TOKEN_ACCESS_VALUES;
+                  + ". Valid values: " + RECORD_ACCESS_NAMES;
           }
         }
       }
@@ -1971,10 +2140,23 @@ public class ServerControlPlane {
    * serialised end to end - prune included - rather than overlapping (issue #7472). The SQL {@code BACKUP DATABASE}
    * statement reaches this through {@code BackupDirectoryResolver.applyRetention()} from inside the
    * BACKUP slot it holds, for the same reason (issue #9844).
+   * <p>
+   * The partial archives that a backup killed mid-write left behind are swept here, before the plugin is consulted, so the
+   * sweep runs whatever the auto-backup state is (issue #12530): the plugin's retention does nothing while auto-backup is
+   * disabled, which is the default, yet the on-demand backups write partial archives just the same and no other command can
+   * reach one. That sweep is not a retention: it removes no archive and is not counted in the result.
    *
    * @return the number of archives deleted
    */
   int pruneBackups(final Path backupDirectory, final String databaseName) {
+    try {
+      BackupRetentionManager.deleteStalePartialArchives(backupDirectory.resolve(databaseName).toFile());
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot sweep the partial archives left by a backup that did not complete for database '%s': %s", databaseName,
+          e.getMessage());
+    }
+
     final AutoBackupSchedulerPlugin plugin = getBackupPlugin();
     if (plugin == null)
       return 0;
@@ -2127,10 +2309,11 @@ public class ServerControlPlane {
    * operator can see it without triggering anything.
    * <p>
    * Retention pruning runs only while the auto-backup scheduler is ENABLED: with it off, an on-demand archive stays
-   * until {@code delete backup} removes it, which is now possible. While it is on, an on-demand
-   * {@code trigger backup} prunes too, with that database's effective policy - including for a database absent from
-   * the auto-backup configuration, whose archives the scheduler never touches because it does not know about it
-   * (issue #7472).
+   * until {@code delete backup} removes it, which is now possible. The one exception is the partial archive of a backup
+   * killed mid-write, which no command can address: it is swept after every on-demand backup, enabled or not (issue
+   * #12530). While it is on, an on-demand {@code trigger backup} prunes too, with that database's effective policy -
+   * including for a database absent from the auto-backup configuration, whose archives the scheduler never touches
+   * because it does not know about it (issue #7472).
    */
   public Path resolveBackupDirectory() {
     final Path serverRoot = Paths.get(server.getRootPath()).toAbsolutePath().normalize();
@@ -2173,12 +2356,17 @@ public class ServerControlPlane {
    * enabled, or the HA implementation does not support joining a node this way - as opposed to having
    * been attempted and failed.
    * <p>
-   * It extends {@link CommandExecutionException} so the HTTP protocol answers it exactly as it did
-   * before this type existed: a 500, through the {@code CommandExecutionException} arm of
-   * {@code AbstractServerHttpHandler}. gRPC needs a distinction the HTTP protocol does not draw -
-   * this is its {@code FAILED_PRECONDITION}, while every other {@code CommandExecutionException}
-   * raised here, such as a backup archive that could not be deleted, is a server-side fault and stays
-   * {@code INTERNAL}.
+   * It extends {@link CommandExecutionException}, whose arm of {@code AbstractServerHttpHandler}
+   * answered it 500 until issue #12904. It now has an arm of its own in front of that one: HTTP 400
+   * "Operation not available on this server", and gRPC {@code FAILED_PRECONDITION}, while every other
+   * {@code CommandExecutionException} raised here, such as a backup archive that could not be
+   * deleted, is a server-side fault and stays 500 / {@code INTERNAL}.
+   * <p>
+   * <b>Raise it only for a condition a retry cannot change.</b> Both statuses tell the caller not to
+   * retry. A condition that passes by itself (a capability still being negotiated, an HA layer still
+   * starting) needs a subtype with an arm in front of this one, as
+   * {@code ClusterCapabilityNotReadyException} (409) has, or a handler that catches it itself, as the
+   * accept-diverged and accept-stale-snapshot handlers do.
    */
   public static class OperationNotAvailableException extends CommandExecutionException {
     public OperationNotAvailableException(final String message) {
@@ -2363,8 +2551,9 @@ public class ServerControlPlane {
 
     validateClientRestoreImportUrl(url);
 
-    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx).
-    server.checkDatabaseNameIsValid(databaseName);
+    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx). The name is a NEW database's, so it
+    // must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.RESTORE);
     try {
@@ -2411,8 +2600,8 @@ public class ServerControlPlane {
 
     // The target is a caller-supplied name that becomes a directory under SERVER_DATABASE_DIRECTORY,
     // exactly as 'restore database' name is; validating only the latter left this one able to escape
-    // the directory (issue #7308).
-    server.checkDatabaseNameIsValid(targetDatabase);
+    // the directory (issue #7308). A new database's name must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(targetDatabase);
 
     final Path backupFile = resolveBackupFile(databaseName, fileName);
 
@@ -2515,7 +2704,7 @@ public class ServerControlPlane {
     // Validate BEFORE creating the database so a rejected URL leaves no empty database behind.
     validateClientRestoreImportUrl(url);
 
-    server.checkDatabaseNameIsValid(databaseName);
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.IMPORT);
     try {

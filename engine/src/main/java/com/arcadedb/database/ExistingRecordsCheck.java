@@ -28,11 +28,17 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Refuses to declare a constraint over records that already violate it (#8943, #9112). A record written before the
@@ -67,9 +73,12 @@ public final class ExistingRecordsCheck {
     if (propertyNames.length == 0)
       return;
     if (type instanceof LocalTimeSeriesType tsType) {
+      // null when neither flag is being declared: nothing is required of the samples then
+      final ValidationException.Kind requiredBy = mandatory ? ValidationException.Kind.MANDATORY :
+          notNull ? ValidationException.Kind.NOT_NULL : null;
+      final String what = mandatory ? "MANDATORY" : "NOTNULL";
       for (final String propertyName : propertyNames)
-        requireSamples(db, tsType, propertyName, mandatory || notNull, mandatory ? "MANDATORY" : "NOTNULL", null, null, null,
-            mandatory ? "MANDATORY" : "NOTNULL");
+        requireSamples(db, tsType, propertyName, requiredBy, null, null, null, what);
       return;
     }
     final Iterator<Record> records = db.iterateType(type.getName(), true);
@@ -80,11 +89,12 @@ public final class ExistingRecordsCheck {
         final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, propertyName,
             mandatory, notNull);
         if (unmet != null)
-          throw new CommandExecutionException("Cannot set " + (unmet == DocumentValidator.ExistenceConstraint.MANDATORY ?
-              "MANDATORY" :
-              "NOTNULL") + ": record " + document.getIdentity() + " violates it, "
-              + DocumentValidator.describeUnmetExistenceConstraint(document, propertyName, unmet)
-              + ". Fix or delete the non-conforming records first");
+          // a refusal of the declaration for the data it would leave violating it, the type a write refused by the same constraint
+          // has: HTTP answers it as the caller's request, not as a server fault (issue #12037)
+          throw new ValidationException(kindOf(unmet),
+              "Cannot set " + (unmet == DocumentValidator.ExistenceConstraint.MANDATORY ? "MANDATORY" : "NOTNULL") + ": record "
+                  + document.getIdentity() + " violates it, " + DocumentValidator.describeUnmetExistenceConstraint(document, propertyName,
+                  unmet) + ". Fix or delete the non-conforming records first");
       }
     }
   }
@@ -95,7 +105,7 @@ public final class ExistingRecordsCheck {
   public static void requireValues(final Database db, final DocumentType type, final Property property,
       final DocumentValidator.StoredValueConstraints constraints, final String what) {
     if (type instanceof LocalTimeSeriesType tsType) {
-      requireSamples(db, tsType, property.getName(), false, null, constraints.min(), constraints.max(), constraints.regexp(), what);
+      requireSamples(db, tsType, property.getName(), null, constraints.min(), constraints.max(), constraints.regexp(), what);
       return;
     }
     final Iterator<Record> records = db.iterateType(type.getName(), true);
@@ -105,7 +115,7 @@ public final class ExistingRecordsCheck {
       try {
         DocumentValidator.validateStoredValue(document, property, constraints);
       } catch (final ValidationException e) {
-        throw new CommandExecutionException(
+        throw new ValidationException(e.getKind(),
             "Cannot set " + what + ": record " + document.getIdentity() + " violates it, " + e.getMessage()
                 + ". Fix or delete the non-conforming records first", e);
       }
@@ -117,8 +127,29 @@ public final class ExistingRecordsCheck {
    * the type.
    */
   public static void requireDeclaration(final Database db, final DocumentType type, final Property property) {
+    requireDeclaration(db, type, property, "Cannot create property '" + type.getName() + "." + property.getName() + "'",
+        "Fix or delete the non-conforming records first");
+  }
+
+  /**
+   * The declaration a rename moves to the new name, held to what the records store under it (issue #12930). A rename relabels the
+   * schema and leaves every value under the old name (#7589), so a MANDATORY property of a type with records, or a constraint a
+   * value already stored under the new name breaks, would leave records violating it, each of them refused at its next update.
+   *
+   * @param renamed the property as it would be after the rename, carrying the new name and every constraint of the old one. Asked
+   *                before the rename changes anything, so it must be a copy that did not register the new name in the dictionary
+   *                (a commit of its own that a refusal would leave behind, issues #12958, #13092)
+   */
+  public static void requireRename(final Database db, final DocumentType type, final String oldName, final Property renamed) {
+    requireDeclaration(db, type, renamed, "Cannot rename property '" + type.getName() + "." + oldName + "' to '" + renamed.getName() + "'",
+        "A rename leaves the values under '" + oldName + "': copy them first (UPDATE `" + type.getName() + "` SET `" + renamed.getName()
+            + "` = `" + oldName + "`), or fix or delete the non-conforming records");
+  }
+
+  private static void requireDeclaration(final Database db, final DocumentType type, final Property property, final String refused,
+      final String remedy) {
     final DocumentValidator.StoredValueConstraints constraints = DocumentValidator.StoredValueConstraints.of(db, property);
-    // Nothing a stored record holds can violate this declaration (e.g. a plain LINK with no flags): skip the full read
+    // Nothing a stored record holds can violate this declaration (e.g. a BINARY with no flags): skip the full read
     if (!property.isMandatory() && !property.isNotNull() && !constraints.canBeViolatedOn(property))
       return;
 
@@ -128,14 +159,165 @@ public final class ExistingRecordsCheck {
         continue;
       final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, property);
       if (unmet != null)
-        throw new CommandExecutionException(
-            createRefusal(type, property, document, DocumentValidator.describeUnmetExistenceConstraint(document, property)));
+        throw new ValidationException(kindOf(unmet),
+            refusal(refused, document, DocumentValidator.describeUnmetExistenceConstraint(document, property), remedy));
       try {
         DocumentValidator.validateStoredValue(document, property, constraints);
       } catch (final ValidationException e) {
-        throw new CommandExecutionException(createRefusal(type, property, document, e.getMessage()), e);
+        throw new ValidationException(e.getKind(), refusal(refused, document, e.getMessage(), remedy), e);
       }
     }
+  }
+
+  /**
+   * The declarations a type is about to inherit from a new super type, held against its stored records and those of its sub types
+   * (issue #12030): {@code ALTER TYPE T SUPERTYPE +S} accepted a super type whose MANDATORY, NOTNULL, MIN, MAX, REGEXP or declared type
+   * the stored records of {@code T} violate, and every later write to them failed. One pass over the type, polymorphically, that stops
+   * at the first record violating any of {@code properties} and names it, as the other checks of this class do: the scan runs under the
+   * write lock of the schema change, so it must not pay for every offender of a type whose records all violate.
+   * <p>
+   * A record is passed over for a declaration its type already sees (the very declaration, compared by identity: an equal one inherited
+   * from another super type is a constraint of its own, #14766), and for one whose name a type between it and {@code type} redeclares
+   * on every path up, whose declaration keeps governing it. That is what the write path will validate once the link holds, see
+   * {@link DocumentType#getPolymorphicProperties()}.
+   *
+   * @param superTypeName the super type about to be linked, for the message
+   * @param properties    the properties of the super type the type does not see yet
+   *
+   * @throws ValidationException naming the first violating record
+   */
+  public static void requireInheritedDeclarations(final Database db, final DocumentType type, final String superTypeName,
+      final List<Property> properties) {
+    final Property[] checked = new Property[properties.size()];
+    final DocumentValidator.StoredValueConstraints[] constraints = new DocumentValidator.StoredValueConstraints[checked.length];
+    int count = 0;
+    for (final Property property : properties) {
+      final DocumentValidator.StoredValueConstraints c = DocumentValidator.StoredValueConstraints.of(db, property);
+      // Nothing a stored record holds can violate this declaration (e.g. a plain LINK with no flags)
+      if (!property.isMandatory() && !property.isNotNull() && !c.canBeViolatedOn(property))
+        continue;
+      checked[count] = property;
+      constraints[count++] = c;
+    }
+    if (count == 0)
+      return;
+
+    // What a record type sees is asked once per type, not per record: the records come bucket by bucket, so a run of records shares it
+    final boolean[] seen = new boolean[count];
+    DocumentType seenBy = null;
+    final Iterator<Record> records = db.iterateType(type.getName(), true);
+    while (records.hasNext()) {
+      if (!(records.next() instanceof Document document))
+        continue;
+
+      final DocumentType recordType = document.getType();
+      if (recordType != seenBy) {
+        final Set<Property> visible = Collections.newSetFromMap(new IdentityHashMap<>());
+        visible.addAll(recordType.getPolymorphicProperties());
+        for (int i = 0; i < count; i++)
+          seen[i] = visible.contains(checked[i]) || redeclaredOnEveryPath(recordType, type, checked[i].getName());
+        seenBy = recordType;
+      }
+
+      for (int i = 0; i < count; i++) {
+        if (seen[i])
+          continue;
+
+        final Property property = checked[i];
+        final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, property);
+        if (unmet != null)
+          throw new ValidationException(kindOf(unmet),
+              inheritRefusal(type, superTypeName, document, DocumentValidator.describeUnmetExistenceConstraint(document, property)));
+        try {
+          DocumentValidator.validateStoredValue(document, property, constraints[i]);
+        } catch (final ValidationException e) {
+          throw new ValidationException(e.getKind(), inheritRefusal(type, superTypeName, document, e.getMessage()));
+        }
+      }
+    }
+  }
+
+  /** The text of the refusal of a change, from the first stored record that violates a declaration it would be held to afterwards. */
+  @FunctionalInterface
+  public interface RefusalMessage {
+    /**
+     * @param document the first violating record
+     * @param violated the declaration it violates
+     * @param reason   what it violates, as the write path says it
+     */
+    String of(Document document, Property violated, String reason);
+  }
+
+  /**
+   * The declarations the records of {@code type} would start being held to if a schema change were made, held against its stored
+   * records (issue #13177): the declaration a property of the type shadowed, once the property is dropped or renamed, or the link that
+   * makes it shadow is severed. A write to a record that violates a declaration it is held to fails whatever it touches, so the change
+   * is refused instead, as the change that declares the same constraint over those records is (#8943, #9112, #12030).
+   * <p>
+   * Only the records of {@code type} itself, not of its sub types: the caller asks each type below it for the declarations of its own,
+   * which differ with what the sub type declares itself. Stops at the first record violating any of {@code properties}.
+   *
+   * @param properties the declarations the records of {@code type} are not held to now
+   * @param message    builds the refusal for the first violating record
+   *
+   * @throws ValidationException naming the first violating record
+   */
+  public static void requireDeclarationsHeld(final Database db, final DocumentType type, final Collection<Property> properties,
+      final RefusalMessage message) {
+    final Property[] checked = new Property[properties.size()];
+    final DocumentValidator.StoredValueConstraints[] constraints = new DocumentValidator.StoredValueConstraints[checked.length];
+    int count = 0;
+    for (final Property property : properties) {
+      final DocumentValidator.StoredValueConstraints c = DocumentValidator.StoredValueConstraints.of(db, property);
+      // Nothing a stored record holds can violate this declaration (e.g. a plain LINK with no flags)
+      if (!property.isMandatory() && !property.isNotNull() && !c.canBeViolatedOn(property))
+        continue;
+      checked[count] = property;
+      constraints[count++] = c;
+    }
+    if (count == 0)
+      return;
+
+    final Iterator<Record> records = db.iterateType(type.getName(), false);
+    while (records.hasNext()) {
+      if (!(records.next() instanceof Document document))
+        continue;
+
+      for (int i = 0; i < count; i++) {
+        final Property property = checked[i];
+        final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, property);
+        if (unmet != null)
+          throw new ValidationException(kindOf(unmet),
+              message.of(document, property, DocumentValidator.describeUnmetExistenceConstraint(document, property)));
+        try {
+          DocumentValidator.validateStoredValue(document, property, constraints[i]);
+        } catch (final ValidationException e) {
+          throw new ValidationException(e.getKind(), message.of(document, property, e.getMessage()), e);
+        }
+      }
+    }
+  }
+
+  /**
+   * Whether every path up from {@code from} to {@code to} meets a type that declares {@code propertyName} before reaching {@code to}
+   * ({@code from} included): such a declaration shadows the ones {@code to} brings for the records of {@code from}.
+   */
+  private static boolean redeclaredOnEveryPath(final DocumentType from, final DocumentType to, final String propertyName) {
+    final Set<DocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final ArrayDeque<DocumentType> pending = new ArrayDeque<>();
+    pending.push(from);
+    visited.add(from);
+    while (!pending.isEmpty()) {
+      final DocumentType type = pending.pop();
+      if (type == to)
+        return false;
+      if (type.getPropertyIfExists(propertyName) != null)
+        continue;
+      for (final DocumentType superType : type.getSuperTypes())
+        if (visited.add(superType))
+          pending.push(superType);
+    }
+    return true;
   }
 
   /**
@@ -147,10 +329,19 @@ public final class ExistingRecordsCheck {
    * reads back as missing, and MANDATORY / NOTNULL find nothing to refuse there. The write path still holds every new sample to them.
    * MIN and REGEXP judge that empty text here and on the write path alike (issue #10336), so their outcome does not depend on whether
    * the constraint or the sample came first.
+   *
+   * @param requiredBy the existence constraint being declared (MANDATORY or NOTNULL), or null for a MIN, a MAX or a REGEXP; when it is
+   *                   set, {@code what} is the keyword of that constraint, which the column check names in its reason
+   * @param what       what is being declared, for the message
+   *
+   * @throws SecurityException when the current user may not read the type, before any sample is looked at
    */
   private static void requireSamples(final Database db, final LocalTimeSeriesType type, final String propertyName,
-      final boolean required, final String requiredBy, final String min, final String max, final String regexp, final String what) {
-    final TimeSeriesEngine engine = type.getEngine();
+      final ValidationException.Kind requiredBy, final String min, final String max, final String regexp, final String what) {
+    final boolean required = requiredBy != null;
+    // a read of every sample of the type, so it is held to the per-type read check first, as the scan of the records of any other type
+    // is by their buckets: a TIMESERIES type owns no bucket, so this is the only check the samples have
+    final TimeSeriesEngine engine = type.getEngine(SecurityDatabaseUser.ACCESS.READ_RECORD);
     final Property property = type.getPolymorphicPropertyIfExists(propertyName);
     if (engine == null || property == null)
       return;
@@ -172,7 +363,7 @@ public final class ExistingRecordsCheck {
     final int index = column.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP ? 0 : position + 1;
 
     final TimeSeriesColumnConstraints.ColumnCheck check = TimeSeriesColumnConstraints.columnCheck(db, column, property.getType(),
-        required, requiredBy, min, max, regexp);
+        required, required ? what : null, min, max, regexp);
     if (check == null)
       return;
 
@@ -196,17 +387,33 @@ public final class ExistingRecordsCheck {
       throw new CommandExecutionException("Cannot set " + what + ": the samples of the TIMESERIES type '" + type.getName()
           + "' could not be read to check it", e);
     }
-    if (violation[1] != null)
+    if (violation[1] != null) {
       // A SAMPLE CANNOT BE UPDATED, BUT IT CAN BE DELETED BY ITS TIME AND ITS TAGS (issues #10336, #10342)
-      throw new CommandExecutionException("Cannot set " + what + ": the sample at timestamp " + violation[0] + " of the TIMESERIES "
+      final String message = "Cannot set " + what + ": the sample at timestamp " + violation[0] + " of the TIMESERIES "
           + "type '" + type.getName() + "' violates it, " + violation[1] + ". Delete the non-conforming samples first, by their time and "
           + "their tags: DELETE FROM " + type.getName() + " WHERE " + type.getTimestampColumn() + " = " + violation[0] + " [AND <tag> = "
-          + "<value> ...], and insert them again if they are to be kept");
+          + "<value> ...], and insert them again if they are to be kept";
+      // a missing MANDATORY or NOTNULL names its kind, as the refusal of the same declaration over the records of a document type does
+      // (issue #12436)
+      if (required)
+        throw new ValidationException(requiredBy, message);
+      // the column check answers its reason as one sentence, whichever of MIN, MAX and REGEXP the sample breaks, so this refusal
+      // names no kind (as SaveElementStep#refuseViolation, the write path of the same check; issue #12037)
+      throw new ValidationException(message);
+    }
   }
 
-  private static String createRefusal(final DocumentType type, final Property property, final Document document,
+  private static String inheritRefusal(final DocumentType type, final String superTypeName, final Document document,
       final String reason) {
-    return "Cannot create property '" + type.getName() + "." + property.getName() + "': record " + document.getIdentity()
-        + " violates it, " + reason + ". Fix or delete the non-conforming records first";
+    return "Cannot make type '" + type.getName() + "' a sub type of '" + superTypeName + "': record " + document.getIdentity()
+        + " violates the properties it would inherit, " + reason + ". Fix or delete the non-conforming records first";
+  }
+
+  private static String refusal(final String refused, final Document document, final String reason, final String remedy) {
+    return refused + ": record " + document.getIdentity() + " violates it, " + reason + ". " + remedy;
+  }
+
+  private static ValidationException.Kind kindOf(final DocumentValidator.ExistenceConstraint unmet) {
+    return unmet == DocumentValidator.ExistenceConstraint.MANDATORY ? ValidationException.Kind.MANDATORY : ValidationException.Kind.NOT_NULL;
   }
 }

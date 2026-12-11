@@ -30,14 +30,17 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -261,6 +264,21 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     }
 
     @Test
+    void aBucketATypeKeepsForItsOwnUseIsRefusedAs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      final String vertexBucket = database.getSchema().getType(V).getBuckets(false).getFirst().getName();
+      final String edgeList = InternalBucketNaming.outEdgesBucketName(vertexBucket);
+      final long segments = database.countBucket(edgeList);
+      assertThat(segments).isPositive();
+
+      assertAnswer("TRUNCATE BUCKET " + edgeList, 400, InvalidArgumentException.class, "'" + V + "'");
+      assertAnswer("TRUNCATE BUCKET " + edgeList + " UNSAFE", 400, InvalidArgumentException.class, "TRUNCATE TYPE " + V);
+
+      assertThat(database.countBucket(edgeList)).isEqualTo(segments);
+      assertThat(database.countType(E, false)).isEqualTo(1);
+    }
+
+    @Test
     void alterPropertyTypeIsRefusedWithoutAdviceThatAlsoFails() throws Exception {
       // the bare word used to be refused for its value, with the advice to quote it, and the quoted form then for the setting
       final JSONObject bare = assertAnswer("ALTER PROPERTY " + V + ".s TYPE LONG", 400, CommandSQLParsingException.class,
@@ -342,6 +360,54 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     }
   }
 
+  // Regression: #12923 a statement stopped by its TIMEOUT clause is a 400 "Timeout", not a 500
+  /**
+   * Issue #12923: a statement that ran out of the time its TIMEOUT clause gave it answered 500, the status of a server fault,
+   * because no arm named the {@link TimeoutException}. It is the caller's limit, so a 400 with a label and an exception field that
+   * tell it from the other 400s.
+   */
+  @Nested
+  class StatementTimeout {
+    private static final String T = "Issue12923T";
+
+    @BeforeEach
+    void createRecords() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + T);
+      // enough of them that sorting takes far longer than the 1 ms of the clause
+      database.transaction(() -> {
+        for (int i = 0; i < 50_000; i++)
+          database.newDocument(T).set("k", i).set("s", "s" + (i % 97)).save();
+      });
+    }
+
+    @Test
+    void aStatementStoppedByItsTimeoutClauseIs400() throws Exception {
+      for (final String endpoint : List.of("command", "query")) {
+        final HttpURLConnection connection = (HttpURLConnection) new URI(
+            getServerHttpUrl(0, "/api/v1/" + endpoint + "/" + getDatabaseName())).toURL().openConnection();
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Authorization",
+            "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+        formatPayload(connection, "sql", "SELECT FROM " + T + " ORDER BY s, k DESC LIMIT 5 TIMEOUT 1", null, Map.of());
+        connection.connect();
+        try {
+          assertThat(connection.getResponseCode()).as(endpoint).isEqualTo(400);
+          final String body;
+          try (final InputStream in = connection.getErrorStream()) {
+            body = FileUtils.readStreamAsString(in, "UTF-8");
+          }
+          final JSONObject answer = new JSONObject(body);
+          assertThat(answer.getString("error", "")).as(endpoint).isEqualTo("Timeout");
+          assertThat(answer.getString("exception", "")).as(endpoint).isEqualTo(TimeoutException.class.getName());
+          assertThat(answer.getString("detail", "")).as(endpoint).contains("TIMEOUT clause of 1ms");
+        } finally {
+          connection.disconnect();
+        }
+      }
+    }
+  }
+
   // Regression: #11973 a Cypher unique constraint over duplicates is a 409, not a 500
   /**
    * Issue #11973: an openCypher unique constraint built over values that are not unique fails with a {@link DuplicatedKeyException}
@@ -383,6 +449,192 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       }
       // nothing of the refused index is left
       assertThat(getServerDatabase(0, getDatabaseName()).getSchema().getType("Issue11973D").getAllIndexes(false)).isEmpty();
+    }
+  }
+
+  // Regression: #12037 a statement refused for the data already stored is a 4xx, not a 500
+  /**
+   * Issue #12037: a declaration refused because of the stored data answered 500 for MANDATORY and NOTNULL (in CREATE PROPERTY and in
+   * ALTER PROPERTY) and for the change of a partition key, while the same refusal for MIN, MAX and REGEXP answered 400, and a UNIQUE
+   * index built over duplicate keys is the 409 of every duplicated key. Each is the caller's request refused for a reason that holds
+   * on a retry, and each leaves the schema and the record as they were.
+   */
+  @Nested
+  class RefusedForTheStoredData {
+    private static final String D = "Issue12037D";
+    private static final String P = "Issue12037P";
+    private static final String G = "Issue12037G";
+
+    @Test
+    void anExistenceConstraintTheStoredRecordsViolateIs400WithItsKind() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + D);
+      database.command("sql", "CREATE PROPERTY " + D + ".p INTEGER");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO " + D + " SET q = 1");
+        database.command("sql", "INSERT INTO " + D + " SET p = null, n = null");
+      });
+
+      assertRefused("sql", "CREATE PROPERTY " + D + ".m INTEGER (MANDATORY true)", ValidationException.Kind.MANDATORY, "mandatory");
+      assertRefused("sql", "CREATE PROPERTY " + D + ".n INTEGER (NOTNULL true)", ValidationException.Kind.NOT_NULL, "cannot be null");
+      assertRefused("sql", "ALTER PROPERTY " + D + ".p MANDATORY true", ValidationException.Kind.MANDATORY, "Cannot set MANDATORY");
+      assertRefused("sql", "ALTER PROPERTY " + D + ".p NOTNULL true", ValidationException.Kind.NOT_NULL, "Cannot set NOTNULL");
+
+      // the control: the value constraints, which answered 400 before
+      database.transaction(() -> database.command("sql", "INSERT INTO " + D + " SET p = 5"));
+      assertRefused("sql", "ALTER PROPERTY " + D + ".p MIN 10", ValidationException.Kind.MIN, "less than 10");
+
+      // and nothing was declared
+      assertThat(database.getSchema().getType(D).existsProperty("m")).isFalse();
+      assertThat(database.getSchema().getType(D).existsProperty("n")).isFalse();
+      assertThat(database.getSchema().getType(D).getProperty("p").isMandatory()).isFalse();
+      assertThat(database.getSchema().getType(D).getProperty("p").isNotNull()).isFalse();
+      assertThat(database.getSchema().getType(D).getProperty("p").getMin()).isNull();
+    }
+
+    @Test
+    void aUniqueIndexOverDuplicateKeysIs409() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + G);
+      database.command("sql", "CREATE PROPERTY " + G + ".p INTEGER");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO " + G + " SET p = 1");
+        database.command("sql", "INSERT INTO " + G + " SET p = 1");
+      });
+
+      final JSONObject answer = post("sql", "CREATE INDEX ON " + G + " (p) UNIQUE", 409);
+      assertThat(answer.getString("exception", "")).isEqualTo(DuplicatedKeyException.class.getName());
+      assertThat(answer.getString("detail", "")).contains("Duplicated key [1]");
+
+      // nothing of the refused index is left
+      assertThat(database.getSchema().getType(G).getAllIndexes(false)).isEmpty();
+    }
+
+    @Test
+    void changingThePartitionKeyIs400FromSqlAndOpenCypher() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE VERTEX TYPE " + P + " BUCKETS 4");
+      database.command("sql", "CREATE PROPERTY " + P + ".k INTEGER");
+      database.command("sql", "CREATE INDEX ON " + P + " (k) UNIQUE");
+      database.command("sql", "ALTER TYPE " + P + " BUCKETSELECTIONSTRATEGY `partitioned('k')`");
+      database.transaction(() -> database.command("sql", "INSERT INTO " + P + " SET k = 1, n = 1"));
+
+      final String refusal = "Cannot modify the partition key";
+      final JSONObject sql = post("sql", "UPDATE " + P + " SET k = 100 WHERE n = 1", 400);
+      assertThat(sql.getString("exception", "")).isEqualTo(ValidationException.class.getName());
+      assertThat(sql.getString("detail", "")).contains(refusal);
+      final JSONObject cypher = post("opencypher", "MATCH (t:" + P + " {n: 1}) SET t.k = 100 RETURN t.k", 400);
+      assertThat(cypher.getString("exception", "")).isEqualTo(ValidationException.class.getName());
+      assertThat(cypher.getString("detail", "")).contains(refusal);
+
+      // the record is unchanged
+      assertThat(database.query("sql", "SELECT k FROM " + P + " WHERE n = 1").next().<Integer>getProperty("k")).isEqualTo(1);
+    }
+
+    // Regression: #14109 a Cypher property type constraint refused by the stored values or the declaration is a 4xx, not a 500
+    @Test
+    void aCypherPropertyTypeConstraintRefusedForWhatTheDatabaseHoldsIsAClientError() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE VERTEX TYPE Issue14109B");
+      database.command("sql", "CREATE PROPERTY Issue14109B.code STRING (regexp '[A-Z]+', max 4)");
+
+      // a declaration the new type cannot carry over: refused for what the schema holds, as DROP PROPERTY without FORCE is
+      final JSONObject declaration = post("opencypher", "CREATE CONSTRAINT FOR (n:Issue14109B) REQUIRE n.code IS :: INTEGER", 409);
+      assertThat(declaration.getString("exception", "")).isEqualTo(ObjectInUseException.class.getName());
+      assertThat(declaration.getString("detail", "")).contains("cannot be carried over");
+      assertThat(database.getSchema().getType("Issue14109B").getProperty("code").getType().name()).isEqualTo("STRING");
+
+      // a stored value of another type: refused with the kind of the constraint it violates
+      database.transaction(() -> database.command("opencypher", "CREATE (:Issue14109C {a: 1})"));
+      assertRefused("opencypher", "CREATE CONSTRAINT FOR (n:Issue14109C) REQUIRE n.a IS :: STRING", ValidationException.Kind.TYPE,
+          "holds 1 (INTEGER)");
+    }
+
+    private void assertRefused(final String language, final String statement, final ValidationException.Kind kind, final String detail)
+        throws Exception {
+      final JSONObject answer = post(language, statement, 400);
+      assertThat(answer.getString("exception", "")).as(statement).isEqualTo(ValidationException.class.getName());
+      assertThat(answer.getString("exceptionArgs", "")).as(statement).isEqualTo(kind.name());
+      assertThat(answer.getString("detail", "")).as(statement).contains(detail);
+    }
+
+    private JSONObject post(final String language, final String statement, final int status) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URI(
+          getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, language, statement, null, Map.of());
+      connection.connect();
+      try {
+        assertThat(connection.getResponseCode()).as(statement).isEqualTo(status);
+        try (final InputStream in = connection.getErrorStream()) {
+          return new JSONObject(FileUtils.readStreamAsString(in, "UTF-8"));
+        }
+      } finally {
+        connection.disconnect();
+      }
+    }
+  }
+
+  // Regression: #14550 a script that changed the schema is not run again after a duplicated key: the caller is told about the duplicate
+  /**
+   * Issue #14550: the auto-commit retry of the HTTP handler runs a script a second time after a duplicated key, and the schema statements of
+   * the first attempt are not rolled back, so the second attempt failed on them and the caller was told "Type already exists" instead of
+   * the duplicate. A script that changed the schema is not replayed.
+   */
+  @Nested
+  class ScriptThatChangedTheSchemaAndHitADuplicate {
+    private static final String T = "Issue14550T";
+
+    @BeforeEach
+    void createSchema() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + T);
+      database.command("sql", "CREATE PROPERTY " + T + ".k INTEGER");
+      database.command("sql", "CREATE INDEX ON " + T + " (k) UNIQUE");
+    }
+
+    @Test
+    void aCreatedTypeDoesNotHideTheDuplicate() throws Exception {
+      assertDuplicate("CREATE DOCUMENT TYPE Issue14550Q");
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("Issue14550Q")).isTrue();
+    }
+
+    @Test
+    void aCreatedPropertyDoesNotHideTheDuplicate() throws Exception {
+      assertDuplicate("CREATE PROPERTY " + T + ".z STRING");
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().getType(T).existsProperty("z")).isTrue();
+    }
+
+    /** A duplicate of a script with no schema statement keeps the one retry it was given. */
+    @Test
+    void aScriptWithoutSchemaStatementsStillAnswersTheDuplicate() throws Exception {
+      assertDuplicate("SELECT 1");
+    }
+
+    private void assertDuplicate(final String firstStatement) throws Exception {
+      final String script = firstStatement + "; INSERT INTO " + T + " SET k = 1; INSERT INTO " + T + " SET k = 1;";
+      final HttpURLConnection connection = (HttpURLConnection) new URI(
+          getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, "sqlscript", script, null, Map.of());
+      connection.connect();
+      try {
+        assertThat(connection.getResponseCode()).as(script).isEqualTo(409);
+        final String body;
+        try (final InputStream in = connection.getErrorStream()) {
+          body = FileUtils.readStreamAsString(in, "UTF-8");
+        }
+        final JSONObject answer = new JSONObject(body);
+        assertThat(answer.getString("exception", "")).as(script).isEqualTo(DuplicatedKeyException.class.getName());
+        assertThat(answer.getString("detail", "")).as(script).contains("Duplicated key");
+      } finally {
+        connection.disconnect();
+      }
+      assertThat(getServerDatabase(0, getDatabaseName()).countType(T, true)).as("the failed script wrote nothing").isZero();
     }
   }
 }

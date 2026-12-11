@@ -435,16 +435,15 @@ public class FacetCollectStep extends AbstractExecutionStep {
         return false;
       for (final ExecutionStepInternal filter : bucketFilters)
         if (filter instanceof FilterByClustersStep clusters ? !clusters.acceptsBucket(bucketId)
-            : !acceptsType(((FilterByTypeStep) filter).getTypeName(), bucketId))
+            : !acceptsType((FilterByTypeStep) filter, bucketId))
           return false;
       return true;
     };
   }
 
   /** Whether the records of the bucket are instances of the type, as {@link FilterByTypeStep} decides for a row. */
-  private boolean acceptsType(final String typeName, final int bucketId) {
-    final DocumentType type = database.getSchema().getTypeByBucketId(bucketId);
-    return type != null && type.isSubTypeOf(typeName);
+  private boolean acceptsType(final FilterByTypeStep filter, final int bucketId) {
+    return filter.accepts(database.getSchema().getTypeByBucketId(bucketId));
   }
 
   /**
@@ -784,7 +783,7 @@ public class FacetCollectStep extends AbstractExecutionStep {
     result.setProperty("type", getType());
     result.setProperty(InternalExecutionPlan.JAVA_TYPE, getClass().getName());
     result.setProperty("cost", getCost());
-    result.setProperty("description", getDescription());
+    result.setProperty("description", getOwnDescription());
     // the server's query profiler keeps this result for every plan it records: the figures of the facets, no value of the data
     if (facets != null)
       result.setProperty("facets", facets.toProfileJSON().toMap());

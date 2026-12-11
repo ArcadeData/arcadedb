@@ -19,13 +19,18 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.query.sql.parser.Batch;
 import com.arcadedb.query.sql.parser.Bucket;
+import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.Limit;
 import com.arcadedb.query.sql.parser.Projection;
+import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.query.sql.parser.SubQueryCollector;
 import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.UpdateItem;
 import com.arcadedb.query.sql.parser.UpdateOperations;
@@ -35,6 +40,7 @@ import com.arcadedb.schema.LocalTimeSeriesType;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -55,8 +61,10 @@ public class UpdateExecutionPlanner {
   public final    Batch                  batch;
   public final    Timeout                timeout;
   private final   DmlSourcePlanKey       sourcePlanKey;
+  private final   boolean                answerCappedAtProfiledQuota;
 
   public UpdateExecutionPlanner(final UpdateStatement oUpdateStatement) {
+    this.answerCappedAtProfiledQuota = oUpdateStatement.isAnswerCappedAtProfiledQuota();
 
     this.sourcePlanKey = oUpdateStatement.getSourcePlanKey();
     this.target = oUpdateStatement.getTarget().copy();
@@ -83,12 +91,21 @@ public class UpdateExecutionPlanner {
       UpsertStep.refuseEdgeType(target, context);
     final int limitValue = limit != null ? limit.getValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it writes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
+    // RETURN BEFORE/AFTER answers a row per record, all of them held before the first one is served
+    if (returnBefore || returnAfter)
+      result.limitAnswer(context);
+    // Taken from the statement as written, before the source plan is built from it (issue #12593)
+    final SubquerySourceSelection sourceSelection = SubquerySourceSelection.of(target, whereClause, context);
 
+    liftSetSubQueries(result, context);
     handleTarget(result, context, this.target, this.whereClause, this.timeout, limitValue);
 
     handleUpsert(result, context, this.target, this.whereClause, this.upsert);
     handleTimeout(result, context, this.timeout);
-    convertToModifiableResult(result, context);
+    convertToModifiableResult(result, context, sourceSelection);
     handleLimit(result, context, this.limit);
     handleReturnBefore(result, context, this.returnBefore);
     handleOperations(result, context, this.operations);
@@ -107,11 +124,14 @@ public class UpdateExecutionPlanner {
    * The step evaluates the WHERE again on a record a concurrent commit changed after the source read it (issue #11818). It gets its
    * own copy: the source plan is built from this one.
    *
-   * @param plan    the execution plan
-   * @param context the execution context
+   * @param plan            the execution plan
+   * @param context         the execution context
+   * @param sourceSelection the predicates of a SELECT source, evaluated again on the record a row of it names (issue #12593), or
+   *                        null
    */
-  private void convertToModifiableResult(final UpdateExecutionPlan plan, final CommandContext context) {
-    plan.chain(new ConvertToUpdatableResultStep(context, whereClause != null ? whereClause.copy() : null, upsert));
+  private void convertToModifiableResult(final UpdateExecutionPlan plan, final CommandContext context,
+      final SubquerySourceSelection sourceSelection) {
+    plan.chain(new ConvertToUpdatableResultStep(context, whereClause != null ? whereClause.copy() : null, upsert, sourceSelection));
   }
 
   private void handleResultForReturnCount(final UpdateExecutionPlan result, final CommandContext context,
@@ -145,10 +165,12 @@ public class UpdateExecutionPlanner {
 
   private void handleSave(final UpdateExecutionPlan result, final Bucket bucket, final CommandContext context) {
     if (bucket != null) {
-      final String bucketName =
-          bucket.getBucketName() != null ?
-              bucket.getBucketName() :
-              context.getDatabase().getSchema().getBucketById(bucket.getBucketNumber()).getName();
+      // a name, an id or an input parameter (bucket::name, bucket:?) is resolved as the read side of the statement resolves it (#12480)
+      String bucketName = bucket.resolveName(context.getInputParameters());
+      if (bucketName == null && bucket.getBucketNumber() != null)
+        bucketName = context.getDatabase().getSchema().getBucketById(bucket.getBucketNumber()).getName();
+      if (bucketName == null)
+        throw new SchemaException("Bucket '" + bucket + "' does not exist");
       result.chain(new SaveElementStep(context, new Identifier(bucketName), false));
     } else
       result.chain(new SaveElementStep(context, null, false));
@@ -215,10 +237,37 @@ public class UpdateExecutionPlanner {
         case UpdateOperations.TYPE_PUT:
         case UpdateOperations.TYPE_INCREMENT:
         case UpdateOperations.TYPE_ADD:
-          throw new CommandExecutionException("Cannot execute with UPDATE PUT/ADD/INCREMENT new executor: " + op);
+          throw unsupportedOperation(op, "UPDATE");
         }
       }
     }
+  }
+
+  /**
+   * The refusal of {@code ADD}, {@code PUT} and {@code INCREMENT}, which the grammar accepts and no executor implements. The
+   * statement is well-formed and the engine refuses its form on purpose, so it is a semantic refusal (HTTP 400) naming the
+   * {@code SET} form that does the same (issue #12795, where it answered 500 as a {@link CommandExecutionException}).
+   *
+   * @param statement the statement name, for the message
+   */
+  static CommandSemanticException unsupportedOperation(final UpdateOperations op, final String statement) {
+    final String operation;
+    final String alternative;
+    switch (op.getType()) {
+    case UpdateOperations.TYPE_ADD -> {
+      operation = "ADD";
+      alternative = "append to a list with SET, for example `SET tags = tags || 'x'`";
+    }
+    case UpdateOperations.TYPE_PUT -> {
+      operation = "PUT";
+      alternative = "set a map entry with SET, for example `SET m.k2 = 2`";
+    }
+    default -> {
+      operation = "INCREMENT";
+      alternative = "increment with SET, for example `SET n = n + 1`";
+    }
+    }
+    return new CommandSemanticException(statement + " ... " + operation + " is not supported (`" + op + "`): " + alternative);
   }
 
   /**
@@ -241,8 +290,55 @@ public class UpdateExecutionPlanner {
     // #8814 (Halloween problem): a statement that rewrites a key it walks must not read its own output, so the addresses
     // are read first. An UPSERT is an equality lookup on a unique index, which cannot walk a range, and UpsertStep looks
     // for that index in the step right before it.
-    if (!upsert && operations != null && !operations.isEmpty() && readsIndex(sourcePlan, modifiedProperties()))
+    // #14870: so must a WHERE whose $parent sub-query reads the target, or it sees the records the statement already wrote
+    if (!upsert && operations != null && !operations.isEmpty() && (readsIndex(sourcePlan, modifiedProperties())
+        || holdsCorrelatedSubQuery(whereClause)))
       result.chain(new MaterializeRecordsStep(context, limitValue));
+  }
+
+  /**
+   * #14870: an uncorrelated sub-query of a SET item runs once, before the source is read and anything is written, as the one of
+   * the WHERE does (#13179). Every record is then set from the state before the statement, not from the records it already
+   * wrote, and n records no longer run it n times. An item holding a $parent sub-query is left as it is, evaluated per record.
+   */
+  private void liftSetSubQueries(final UpdateExecutionPlan plan, final CommandContext context) {
+    if (operations == null)
+      return;
+    // its own alias names: the source plan sets the ones of the WHERE on the same context
+    final SubQueryCollector collector = new SubQueryCollector("SET_");
+    for (final UpdateOperations op : operations) {
+      if (op.getType() != UpdateOperations.TYPE_SET || op.getUpdateItems() == null)
+        continue;
+      for (final UpdateItem item : op.getUpdateItems()) {
+        final Expression right = item.getRight().copy();
+        right.extractSubQueries(collector);
+        if (!anyRefersToParent(collector)) {
+          item.setRight(right);
+          for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet())
+            plan.chain(new GlobalLetQueryStep(entry.getKey(), entry.getValue(), context, null));
+        }
+        collector.reset();
+      }
+    }
+  }
+
+  /**
+   * Whether the WHERE holds a sub-query the planner computes per record ($parent), which reads the target while the statement
+   * writes it. Probed on a copy: the planner lifts the sub-queries of its own copy.
+   */
+  static boolean holdsCorrelatedSubQuery(final WhereClause where) {
+    if (where == null)
+      return false;
+    final SubQueryCollector collector = new SubQueryCollector();
+    where.copy().extractSubQueries(collector);
+    return anyRefersToParent(collector);
+  }
+
+  private static boolean anyRefersToParent(final SubQueryCollector collector) {
+    for (final Statement query : collector.getSubQueries().values())
+      if (query.refersToParent())
+        return true;
+    return false;
   }
 
   /**

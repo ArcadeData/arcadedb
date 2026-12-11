@@ -18,10 +18,10 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -29,13 +29,16 @@ import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.DistinctKeySeek;
 import com.arcadedb.query.opencypher.executor.PartitionPruning;
+import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
@@ -47,24 +50,27 @@ import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.IdSeekValues;
+import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExecutionStepInternal;
 import com.arcadedb.query.sql.executor.MultiValue;
-import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
-import com.arcadedb.utility.RidHashSet;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
@@ -78,6 +84,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * Execution step for matching node patterns.
@@ -93,7 +100,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public class MatchNodeStep extends AbstractExecutionStep {
   private final String              variable;
   private final NodePattern         pattern;
-  private final String              idFilter;    // Optional ID filter to apply (e.g., "#1:0")
+  // Optional ids the WHERE clause pins the node to (elementId(n) = $id, id(n) IN $ids, ...), fetched by RID: issue #12134
+  private final InListValues        idSeek;
   private final BooleanExpression   whereFilter; // Optional inline WHERE predicate (pushdown)
   private final ExpressionEvaluator evaluator;   // Shared evaluator for WHERE/ID expression resolution
   // Read-only empty result used to evaluate context-only pattern property expressions (e.g. a parameter
@@ -103,6 +111,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
   // concurrent queries (issue #4909).
   private static final Result       EMPTY_RESULT = new ResultInternal(Collections.emptyMap());
   private final Expression          dynamicIdExpression; // Pre-analyzed expression for runtime RID resolution (issue #3864)
+  // Whether that expression reads only what the input row binds, not the variable this step binds (WHERE id(a) = id(a) reads a, which
+  // the row does not hold: a null there is no answer for the row)
+  private final boolean             dynamicIdReadsOnlyTheRow;
   // The IN-lists of the WHERE filter a property index can answer, found once here rather than per input row (see InListSeek)
   private final List<InListSeek>    inListSeeks;
   // Display-only diagnostic fields surfaced through {@link #prettyPrint}. Mirrors the
@@ -113,9 +124,12 @@ public class MatchNodeStep extends AbstractExecutionStep {
   private       String              usedIndexName; // Track which index was used (if any)
   private final Set<String>         usedIndexNames = new LinkedHashSet<>(); // the indexes sought by the plan of a node with no single type, once each
   // TRUE WHEN THE CANDIDATES OF THE LAST COMPUTED ITERATOR DEPEND ON THE INPUT ROW: a node pattern that names no single
-  // type (no label, or several) pinned by a value the row decides is answered by index seeks that are made again for
-  // every row, so its candidates are not the same for every row and must not be cached (issue #12522)
+  // type (no label, or several) pinned by a value, or a list of values, the row decides is answered by index seeks that are made
+  // again for every row, so its candidates are not the same for every row and must not be cached (issues #12522, #12546)
   private       boolean             candidatesDependOnTheRow = false;
+  // The label whose vertices the user was found allowed to read, so that a chained MATCH, which re-opens the scan per outer row,
+  // asks the permission of a static label once (issue #12663)
+  private       String              readableLabel;
   // The full type scan the step reads from, kept only to report in a profile whether the heap budget reduced its read-ahead (#9404)
   // READ BY THE PROFILE WHILE THE THREAD THAT RUNS THE STEP WRITES THEM
   private volatile ScanPressureReporter scanIterator;
@@ -154,6 +168,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
   // live cursor per row is exactly the mechanism issue #6602 exploits, and the RID list is far lighter than
   // the vertices it names.
   private       List<Identifiable>  cachedFullScanCandidates;
+  // What the batches of the CALL { } IN TRANSACTIONS steps before this one committed since the snapshot above was taken or last
+  // brought up to date: the rows of a batch reach this step once the batch committed, and must see what it committed (issue
+  // #14803). Null when no such step comes before this one, which is every statement without IN TRANSACTIONS
+  private       SubqueryStep.CommittedBatches committedBatchesBefore;
   // The type whose polymorphic index set is held below, compared by identity so a re-resolved type (a
   // schema change mid-query) resolves afresh rather than answering from the old one's indexes.
   private       DocumentType        indexesResolvedForType;
@@ -203,11 +221,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * @param variable variable name to bind vertices to
    * @param pattern  node pattern to match
    * @param context  command context
-   * @param idFilter optional ID filter to apply (e.g., "#1:0")
+   * @param idSeek   optional ids to fetch by RID, see {@link IdSeekValues#find}
    */
   public MatchNodeStep(final String variable, final NodePattern pattern, final CommandContext context,
-                       final String idFilter) {
-    this(variable, pattern, context, idFilter, null);
+                       final InListValues idSeek) {
+    this(variable, pattern, context, idSeek, null);
   }
 
   /**
@@ -216,17 +234,19 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * @param variable    variable name to bind vertices to
    * @param pattern     node pattern to match
    * @param context     command context
-   * @param idFilter    optional ID filter to apply (e.g., "#1:0")
+   * @param idSeek      optional ids to fetch by RID, see {@link IdSeekValues#find}
    * @param whereFilter optional inline WHERE predicate for pushdown filtering
    */
   public MatchNodeStep(final String variable, final NodePattern pattern, final CommandContext context,
-                       final String idFilter, final BooleanExpression whereFilter) {
+                       final InListValues idSeek, final BooleanExpression whereFilter) {
     super(context);
     this.variable = variable;
     this.pattern = pattern;
-    this.idFilter = idFilter;
+    this.idSeek = idSeek;
     this.evaluator = new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance()));
     this.dynamicIdExpression = whereFilter != null ? findIdValueExpression(whereFilter) : null;
+    this.dynamicIdReadsOnlyTheRow = dynamicIdExpression != null
+        && !WhereClause.collectExpressionVariables(dynamicIdExpression).contains(variable);
     // When the dynamic ID expression handles {@code id(variable) = X} via runtime RID lookup, the
     // same predicate is still present in the WHERE pushdown filter. Re-evaluating it row-by-row
     // would be wasted work, and after id() became Neo4j-compatible (returns Long instead of an RID
@@ -318,6 +338,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
       private       int                    bufferIndex        = 0;
       private       boolean                finished           = false;
       private       Result                 currentInputResult = null;
+      // The inline property map resolved against currentInputResult: an expression in it ({k: toInteger(rand() * 10)}) is
+      // evaluated once per input row, and the same value is used to look the vertex up and to check every candidate. Two
+      // evaluations of a non-deterministic one drew two values, and the vertex found with the first failed the check with the
+      // second (issue #12179)
+      private       Map<String, Object>    rowProperties      = null;
 
       @Override
       public boolean hasNext() {
@@ -362,6 +387,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
                 break;
               }
               currentInputResult = prevResults.next();
+              rowProperties = InlineProperties.resolveAll(pattern.getProperties(), currentInputResult, context);
 
               // Check if the variable is already bound in the input result.
               // This happens in OPTIONAL MATCH when a variable from a previous MATCH
@@ -371,7 +397,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
                 final Object boundValue = currentInputResult.getProperty(variable);
                 if (boundValue instanceof Vertex) {
                   final Vertex boundVertex = (Vertex) boundValue;
-                  if (matchesAllLabelsBound(boundVertex, currentInputResult) && matchesProperties(boundVertex, currentInputResult))
+                  if (matchesAllLabelsBound(boundVertex, currentInputResult) && matchesProperties(boundVertex, rowProperties))
                     iterator = Collections.singletonList((Identifiable) boundVertex).iterator();
                   else
                     iterator = Collections.<Identifiable>emptyList().iterator();
@@ -379,7 +405,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
                   iterator = Collections.<Identifiable>emptyList().iterator();
                 }
               } else {
-                iterator = getVertexIterator(currentInputResult);
+                iterator = getVertexIterator(currentInputResult, rowProperties);
               }
             }
 
@@ -407,7 +433,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
                   final Vertex vertex = (Vertex) record;
 
                   // Apply label and property filters
-                  if (!matchesAllLabels(vertex, currentInputResult) || !matchesProperties(vertex, currentInputResult))
+                  if (!matchesAllLabels(vertex, currentInputResult) || !matchesProperties(vertex, rowProperties))
                     continue;
 
                   // Copy input result and add our vertex
@@ -435,7 +461,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
           // Standalone mode: no input, create fresh results
           // Initialize iterator on first call
           if (iterator == null) {
-            iterator = getVertexIterator();
+            rowProperties = InlineProperties.resolveAll(pattern.getProperties(), null, context);
+            iterator = getVertexIterator(null, rowProperties);
           }
 
           // Fetch up to n vertices
@@ -448,13 +475,19 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
               final Identifiable identifiable = iterator.next();
 
-              // Load the record if it's not already loaded
-              final Document record = identifiable.asDocument();
+              // Load the record if it's not already loaded. An index cursor answers RIDs, and a vertex a concurrent commit
+              // deleted since it answered is skipped, as the chained branch above does (issue #14058)
+              final Document record;
+              try {
+                record = identifiable.asDocument();
+              } catch (final RecordNotFoundException e) {
+                continue;
+              }
               if (record instanceof Vertex) {
                 final Vertex vertex = (Vertex) record;
 
                 // Apply label and property filters
-                if (!matchesAllLabels(vertex) || !matchesProperties(vertex))
+                if (!matchesAllLabels(vertex) || !matchesProperties(vertex, rowProperties))
                   continue;
 
                 // Create result with vertex bound to variable
@@ -492,15 +525,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * Supports composite indexes with partial key matching (leftmost prefix).
    * OPTIMIZATION: Uses ID filter when available to return single vertex.
    */
-  private Iterator<Identifiable> getVertexIterator() {
-    return getVertexIterator(null);
-  }
-
-  private Iterator<Identifiable> getVertexIterator(final Result currentInputResult) {
-    if (cachedFullScanCandidates != null)
+  private Iterator<Identifiable> getVertexIterator(final Result currentInputResult, final Map<String, Object> rowProperties) {
+    if (cachedFullScanCandidates != null) {
+      if (committedBatchesBefore != null && committedBatchesBefore.moved())
+        bringSnapshotUpToCommittedBatches();
       return cachedFullScanCandidates.iterator();
+    }
 
-    final Iterator<Identifiable> computed = computeVertexIterator(currentInputResult);
+    final Iterator<Identifiable> computed = computeVertexIterator(currentInputResult, rowProperties);
 
     // prev != null: only a chained match re-opens this scan per outer input row, which is the only
     // situation where a live re-open can observe a downstream write made mid-query (issue #6602). The
@@ -515,6 +547,75 @@ public class MatchNodeStep extends AbstractExecutionStep {
       return recordingIterator(computed);
 
     return computed;
+  }
+
+  /**
+   * Brings the snapshot up to what the batches of a {@code CALL { } IN TRANSACTIONS} before this step committed since it was
+   * taken (issue #14803): the rows of a batch reach this step after the batch committed, and replaying the snapshot as it was
+   * answered them with the records of the first batch only, in the state they were scanned in.
+   * <p>
+   * The records it holds are read again, so they carry what the batches wrote and one a batch deleted is gone, and the vertices
+   * the batches created that the pattern's labels can match are added. The type is deliberately not scanned again: a scan also
+   * meets what the clauses after this MATCH wrote for the rows of the batches before, and the MATCH would grow from its own
+   * writes at every batch boundary, which is what the snapshot is there to prevent (issue #6602). It also costs one read per
+   * record the snapshot holds and per vertex created, once per batch, whatever the size of the type.
+   * <p>
+   * A candidate held as a RID (an index answered it) is read per row anyway, and stays a RID.
+   */
+  private void bringSnapshotUpToCommittedBatches() {
+    final Database database = context.getDatabase();
+    // Compacted in place: the snapshot is only ever the ArrayList recordingIterator filled
+    final List<Identifiable> snapshot = cachedFullScanCandidates;
+    int kept = 0;
+    for (int i = 0; i < snapshot.size(); i++) {
+      Identifiable candidate = snapshot.get(i);
+      if (!(candidate instanceof RID))
+        try {
+          candidate = database.lookupByRID(candidate.getIdentity(), true);
+        } catch (final RecordNotFoundException e) {
+          continue;
+        }
+      snapshot.set(kept++, candidate);
+    }
+    if (kept < snapshot.size())
+      snapshot.subList(kept, snapshot.size()).clear();
+
+    final List<RID> created = committedBatchesBefore.createdVertices();
+    if (!created.isEmpty()) {
+      // A scan of the types only meets their records: a vertex of a type the labels do not select is not a candidate, and
+      // is not loaded. The labels are static here, a pattern with dynamic ones is never kept
+      final Schema schema = database.getSchema();
+      final List<String> labels = pattern.getLabels();
+      final boolean disjunction = pattern.isLabelDisjunction();
+      for (int i = 0; i < created.size(); i++) {
+        final RID rid = created.get(i);
+        if (!Labels.matches(schema.getTypeByBucketId(rid.getBucketId()), labels, disjunction))
+          continue;
+        try {
+          snapshot.add(database.lookupByRID(rid, true));
+        } catch (final RecordNotFoundException e) {
+          // Deleted by a later batch
+        }
+      }
+    }
+    committedBatchesBefore.seen();
+  }
+
+  /**
+   * Asks every {@code CALL { } IN TRANSACTIONS} before this step to report the batches it commits from now on: called when the
+   * snapshot is taken, which has seen everything committed until then. A CALL after this step is not asked: what its batches
+   * write is written after this MATCH.
+   */
+  private void watchCommittedBatchesBefore() {
+    ExecutionStepInternal step = prev;
+    while (step != null) {
+      if (step instanceof SubqueryStep subquery && subquery.isInTransactions()) {
+        if (committedBatchesBefore == null)
+          committedBatchesBefore = new SubqueryStep.CommittedBatches();
+        subquery.watchCommittedBatches(committedBatchesBefore);
+      }
+      step = step instanceof AbstractExecutionStep chained ? chained.getPrev() : null;
+    }
   }
 
   /**
@@ -533,8 +634,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
       @Override
       public boolean hasNext() {
         final boolean hasNext = source.hasNext();
-        if (!hasNext && cachedFullScanCandidates == null)
+        if (!hasNext && cachedFullScanCandidates == null) {
           cachedFullScanCandidates = recorded;
+          watchCommittedBatchesBefore();
+        }
         return hasNext;
       }
 
@@ -562,10 +665,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * post-fetch per-row filters (see {@code matchesProperties}/the {@code whereFilter.evaluate} call in this
    * step's chained-mode fetch loop), which does not affect what the candidate set is.
    * <p>
-   * It takes one other branch, the seek of the indexes that cover the pinned properties
-   * ({@link #tryFindAndUseIndexAcrossTypes}, issue #12522), and a value the input row decides makes its candidates differ from
-   * row to row: that branch says so in {@link #candidatesDependOnTheRow}, which is what is read first below. The values that
-   * pin it are the same for every row otherwise, and so are the candidates.
+   * It takes one other branch, the seek of the indexes that cover the pinned properties, or the list of values the WHERE filter
+   * pins one to ({@link #tryFindAndUseIndexAcrossTypes}, issues #12522 and #12546), and a value the input row decides makes its
+   * candidates differ from row to row: that branch says so in {@link #candidatesDependOnTheRow}, which is what is read first
+   * below. The values that pin it are the same for every row otherwise, and so are the candidates.
    * <p>
    * {@code whereFilter} itself is checked structurally rather than just for {@code != null}:
    * {@code tryFindAndUseIndexFromWhere} only ever acts on a {@code variable.property = <expr>} (or reversed)
@@ -579,7 +682,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       // The index seek answered a value the row decides, so the candidates of this row are not the candidates of
       // the next one (issue #12522)
       return false;
-    if ((idFilter != null && !idFilter.isEmpty()) || dynamicIdExpression != null || pattern.hasDynamicLabels())
+    if (idSeek != null || dynamicIdExpression != null || pattern.hasDynamicLabels())
       return false;
     final List<String> labels = pattern.getLabels();
     if (labels != null && labels.size() == 1) {
@@ -618,7 +721,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * Structural (not value-resolving) mirror of {@link #extractEqualityPredicates}'s predicate recognition:
    * true if {@code expr}'s top-level AND-chain contains a {@code variable.property = <expr>} (or reversed)
    * comparison against this step's own {@link #variable}, regardless of whether that expression could
-   * actually be resolved for any given row. Recursing through AND only (not OR/NOT/XOR) matches
+   * actually be resolved for any given row. Recursing through AND only (not OR/XOR, and NOT only over an
+   * inequality, which is the equality it negates) matches
    * {@code extractEqualityPredicates} exactly: a predicate {@code extractEqualityPredicates} can never reach
    * is not something {@code tryFindAndUseIndexFromWhere} can act on either, so it must not disqualify caching.
    */
@@ -628,9 +732,15 @@ public class MatchNodeStep extends AbstractExecutionStep {
         return false;
       return isPropertyAccessOnOwnVariable(comp.getLeft()) || isPropertyAccessOnOwnVariable(comp.getRight());
     }
-    if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND)
-      return whereFilterHasEqualityPredicateOnOwnVariable(logical.getLeft())
-          || whereFilterHasEqualityPredicateOnOwnVariable(logical.getRight());
+    if (expr instanceof LogicalExpression logical) {
+      if (logical.getOperator() == LogicalExpression.Operator.AND)
+        return whereFilterHasEqualityPredicateOnOwnVariable(logical.getLeft())
+            || whereFilterHasEqualityPredicateOnOwnVariable(logical.getRight());
+      // NOT (variable.property <> v), the equality extractEqualityPredicates reads from it (issue #12281)
+      final ComparisonExpression inequality = logical.getNegatedInequality();
+      return inequality != null && (isPropertyAccessOnOwnVariable(inequality.getLeft())
+          || isPropertyAccessOnOwnVariable(inequality.getRight()));
+    }
     return false;
   }
 
@@ -638,37 +748,95 @@ public class MatchNodeStep extends AbstractExecutionStep {
     return expr instanceof PropertyAccessExpression propAccess && variable.equals(propAccess.getVariableName());
   }
 
-  private Iterator<Identifiable> computeVertexIterator(final Result currentInputResult) {
-    candidatesDependOnTheRow = false;
-    // OPTIMIZATION: Resolve ID filter - either static (from plan time) or dynamic (from runtime).
-    // Static idFilter handles literals/parameters; dynamicIdExpression handles expressions like
-    // BatchEntry.destRID that can only be resolved with the current input row (issue #3864).
-    String effectiveIdFilter = this.idFilter;
-    if ((effectiveIdFilter == null || effectiveIdFilter.isEmpty())
-        && dynamicIdExpression != null && currentInputResult != null) {
-      final Object resolved = evaluator.evaluate(dynamicIdExpression, currentInputResult, context);
-      if (resolved != null) {
-        if (resolved instanceof Identifiable identifiable)
-          effectiveIdFilter = identifiable.getIdentity().toString();
-        else if (resolved instanceof Number number)
-          effectiveIdFilter = IdFunction.decodeLongToRidString(number.longValue());
-        else
-          effectiveIdFilter = resolved.toString();
-      }
-    }
+  /**
+   * The records at {@code rids}, in order, without the ones that do not exist or whose type does not carry the labels of the pattern;
+   * properties are checked by the caller. A lookup by id reaches a record of ANY type, so the type is read from the bucket of the id
+   * and a record of another type is not loaded (issue #13156). Looked up one at a time as the rows are pulled, so a LIMIT stops the
+   * lookups and the command deadline is checked before each.
+   */
+  private Iterator<Identifiable> lookUpIds(final List<RID> rids, final List<String> labels) {
+    if (rids.isEmpty())
+      return Collections.emptyIterator();
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    return new Iterator<>() {
+      private int          position = 0;
+      private Identifiable next     = null;
 
-    // If ID filter is present, look up the specific vertex by ID.
+      @Override
+      public boolean hasNext() {
+        while (next == null && position < rids.size()) {
+          guard.check();
+          final RID rid = rids.get(position++);
+          final DocumentType type = context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+          if (!(type instanceof VertexType) || !Labels.matches(type, labels, pattern.isLabelDisjunction()))
+            continue;
+          try {
+            next = context.getDatabase().lookupByRID(rid, true);
+          } catch (final RecordNotFoundException e) {
+            // no record at that address: no node has that id
+          }
+        }
+        return next != null;
+      }
+
+      @Override
+      public Identifiable next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Identifiable result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  private Iterator<Identifiable> computeVertexIterator(final Result currentInputResult, final Map<String, Object> rowProperties) {
+    candidatesDependOnTheRow = false;
+    // OPTIMIZATION: Resolve the ids - either static (from plan time) or dynamic (from runtime).
+    // The static ids are literals/parameters, one or a list (issue #12134); dynamicIdExpression handles expressions like
+    // BatchEntry.destRID that can only be resolved with the current input row (issue #3864).
     // This is critical for performance when matching by ID (e.g., WHERE ID(a) = "#1:0")
     // Without this optimization, MATCH (a),(b) WHERE ID(a) = x AND ID(b) = y
     // would create a Cartesian product of ALL vertices before filtering
-    if (effectiveIdFilter != null && !effectiveIdFilter.isEmpty()) {
-      try {
-        final RID rid = context.getDatabase().newRID(effectiveIdFilter);
-        final Identifiable vertex = context.getDatabase().lookupByRID(rid, true);
-        return List.of(vertex).iterator();
-      } catch (final Exception e) {
-        // Invalid ID format or record not found - return empty iterator
-        return List.<Identifiable>of().iterator();
+    if (idSeek != null) {
+      final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
+      // The walk of the labels this lookup replaces is refused whatever the ids are (issues #12663, #12134)
+      for (int i = 0; i < idLabels.size(); i++) {
+        final String label = idLabels.get(i);
+        requireReadable(context.getDatabase().getSchema().getTypeOrNull(label), label);
+      }
+      return lookUpIds(IdSeekValues.resolve(idSeek, context), idLabels);
+    }
+
+    if (dynamicIdExpression != null && currentInputResult != null) {
+      final Object resolved = evaluator.evaluate(dynamicIdExpression, currentInputResult, context);
+      // id(n) = null is never true, and the equality was stripped from the filter: falling through would scan the whole type for a
+      // row that cannot match (issue #13236)
+      if (resolved == null && dynamicIdReadsOnlyTheRow)
+        return Collections.emptyIterator();
+      if (resolved != null) {
+        final String dynamicId;
+        if (resolved instanceof Identifiable identifiable)
+          dynamicId = identifiable.getIdentity().toString();
+        else if (resolved instanceof Number number)
+          dynamicId = IdFunction.decodeLongToRidString(number.longValue());
+        else
+          dynamicId = resolved.toString();
+        // A scan of the type only meets records of the type, but a lookup by id reaches a record of ANY type: it answers for the node
+        // only when its type carries the labels of the pattern, as (n:Chunk) WHERE id(n) = <id of an Entity> matches nothing (the
+        // type is read from the bucket of the id, so a record of another type is not loaded; issue #13156)
+        final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
+        try {
+          final RID rid = context.getDatabase().newRID(dynamicId);
+          if (!Labels.matches(context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId()), idLabels,
+              pattern.isLabelDisjunction()))
+            return List.<Identifiable>of().iterator();
+          final Identifiable vertex = context.getDatabase().lookupByRID(rid, true);
+          return List.of(vertex).iterator();
+        } catch (final Exception e) {
+          // Invalid ID format or record not found - return empty iterator
+          return List.<Identifiable>of().iterator();
+        }
       }
     }
 
@@ -698,11 +866,17 @@ public class MatchNodeStep extends AbstractExecutionStep {
           return Collections.emptyIterator();
         }
 
+        // An index seek of the type, which every branch below that has a property or a WHERE filter to seek by may make, loads a
+        // record only when the index holds the key: asked afterwards, the permission would refuse the statement for a key the type
+        // holds and answer for one it does not (issue #12663). The walk is refused by its bucket whatever the key is
+        if ((pattern.hasProperties() && !pattern.getProperties().isEmpty()) || whereFilter != null)
+          requireReadable(type, label);
+
         // OPTIMIZATION: Check if we can use an index for property lookup
         if (type != null && pattern.hasProperties() && !pattern.getProperties().isEmpty()) {
           // Try to find an index that matches the property constraints
           // Support composite indexes with partial keys (leftmost prefix matching)
-          final Iterator<Identifiable> indexedIter = tryFindAndUseIndex(type, label, currentInputResult, false);
+          final Iterator<Identifiable> indexedIter = tryFindAndUseIndex(type, label, rowProperties, false);
           if (indexedIter != null)
             return indexedIter;
         }
@@ -724,7 +898,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         // OPTIMIZATION: no whole-key index answers the pattern or the WHERE clause, so a leading prefix of a composite index
         // may (issue #11576). Tried only after every whole-key choice: an exact lookup beats a range, a UNIQUE one included.
         if (type != null && pattern.hasProperties() && !pattern.getProperties().isEmpty()) {
-          final Iterator<Identifiable> prefixIter = tryFindAndUseIndex(type, label, currentInputResult, true);
+          final Iterator<Identifiable> prefixIter = tryFindAndUseIndex(type, label, rowProperties, true);
           if (prefixIter != null)
             return prefixIter;
         }
@@ -763,7 +937,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         // No index available - a chained match re-opens this scan per outer row, which a transient hash answers
         // without the repeated full scans (issue #8695)
         if (prev != null && !pattern.hasDynamicLabels() && pattern.hasProperties() && !pattern.getProperties().isEmpty()) {
-          final Iterator<Identifiable> hashed = tryScanHashIndex(label, currentInputResult);
+          final Iterator<Identifiable> hashed = tryScanHashIndex(label, rowProperties);
           if (hashed != null)
             return hashed;
         }
@@ -797,7 +971,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       }
       // The types the labels select are the types of an unlabelled node narrowed down, and a property they pin is answered by the
       // index of the buckets of those types the same way (issue #12522)
-      final Iterator<Identifiable> indexed = tryFindAndUseIndexAcrossTypes(currentInputResult, labels);
+      final Iterator<Identifiable> indexed = tryFindAndUseIndexAcrossTypes(currentInputResult, rowProperties, labels);
       if (indexed != null)
         return indexed;
       @SuppressWarnings("unchecked") final Iterator<Identifiable> labelled =
@@ -812,7 +986,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // database, and only the buckets no index covers are walked (issue #12522). The candidates of that branch
     // report themselves in candidatesDependOnTheRow, which isRowIndependentFullScan() reads: the walk below is
     // the one it relies on to be the same for every row.
-    final Iterator<Identifiable> indexed = tryFindAndUseIndexAcrossTypes(currentInputResult, labels);
+    final Iterator<Identifiable> indexed = tryFindAndUseIndexAcrossTypes(currentInputResult, rowProperties, labels);
     if (indexed != null)
       return indexed;
 
@@ -822,10 +996,26 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   /**
+   * Refuses the user who may not read the vertices of {@code type}, or of a type under it, before an index seek of it is tried
+   * (issue #12663), as the walk of its buckets does whatever the key is. The index of a type holds the vertices of its subtypes
+   * too, which may carry an access of their own, so the buckets of every one of them are asked.
+   * <p>
+   * A chained MATCH opens the scan once per outer row, so the label asked last is remembered: the answer cannot change while the
+   * step runs, since the step lives for one execution and the user is bound to it. It is remembered only once the check passed, so
+   * a refused label is refused again.
+   */
+  private void requireReadable(final DocumentType type, final String label) {
+    if (label.equals(readableLabel))
+      return;
+    SecurityHelper.checkReadOnTypeAndSubTypes(context.getDatabase(), type);
+    readableLabel = label;
+  }
+
+  /**
    * Answers a chained, unindexed inline-equality match from a hash built over one full scan, or returns null to
    * leave the plain scan in charge (first open, unsupported value type, type too large).
    */
-  private Iterator<Identifiable> tryScanHashIndex(final String label, final Result currentInputResult) {
+  private Iterator<Identifiable> tryScanHashIndex(final String label, final Map<String, Object> rowProperties) {
     if (scanHashDeclined)
       return null;
     if (scanHashIndex == null) {
@@ -845,7 +1035,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       String fallback = null;
       for (final Map.Entry<String, Object> entry : pattern.getProperties().entrySet()) {
         final Object declared = entry.getValue();
-        if (!ScanPropertyHashIndex.isSupported(InlineProperties.resolve(declared, currentInputResult, context)))
+        if (!ScanPropertyHashIndex.isSupported(rowProperties.get(entry.getKey())))
           continue;
         if (!(declared instanceof String) && !(declared instanceof Number) && !(declared instanceof Boolean)
             && !(declared instanceof CypherASTBuilder.ParameterReference) && !(declared instanceof ParameterExpression)) {
@@ -874,7 +1064,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       scanHashIndex = built;
     }
 
-    final Object value = InlineProperties.resolve(pattern.getProperties().get(scanHashProperty), currentInputResult, context);
+    final Object value = rowProperties.get(scanHashProperty);
     if (value == null)
       return Collections.emptyIterator(); // a null inline value equals nothing (InlineProperties.matchesResolvedValue)
     return ScanPropertyHashIndex.isSupported(value) ? scanHashIndex.candidates(value) : null; // null: plain scan for this row
@@ -892,18 +1082,15 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   private Iterator<Identifiable> tryFindAndUseIndex(final DocumentType type, final String label,
-      final Result currentInputResult, final boolean prefixOnly) {
-    // Prepare property names and values from the pattern
+      final Map<String, Object> rowProperties, final boolean prefixOnly) {
+    // Property names in the order of the pattern, with the values resolved for this row
     final Map<String, Object> properties = new LinkedHashMap<>();
-    for (final Map.Entry<String, Object> entry : pattern.getProperties().entrySet()) {
-      final String propertyName = entry.getKey();
-      Object propertyValue = entry.getValue();
-
-      // Resolve parameters and dynamic expressions (e.g., e.src_id from UNWIND) against the current input
-      // result. A parameter map field like $edge_data.uuid resolves from the context alone, so a bare MATCH
-      // with no input row still reaches the index (issue #4909); a value that does not resolve gives up on
-      // the index rather than looking up a null key, and the scan that follows filters identically.
-      propertyValue = InlineProperties.resolve(propertyValue, currentInputResult, context);
+    for (final String propertyName : pattern.getProperties().keySet()) {
+      // Parameters and dynamic expressions (e.g., e.src_id from UNWIND) were resolved against the current input result. A
+      // parameter map field like $edge_data.uuid resolves from the context alone, so a bare MATCH with no input row still
+      // reaches the index (issue #4909); a value that does not resolve gives up on the index rather than looking up a null
+      // key, and the scan that follows filters identically.
+      final Object propertyValue = rowProperties.get(propertyName);
       if (propertyValue == null)
         return null;
 
@@ -981,7 +1168,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
       usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
       return lookupByKey(index, label, propertyNames, propertyValues);
     }
-    final Iterator<Identifiable> seek = prefixSeek(index, label, propertyValues);
+    // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed
+    final Iterator<Identifiable> seek = hasLossyDecimalKey(index, propertyValues) ?
+        rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
+            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), false) :
+        prefixSeek(index, label, propertyValues);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
           + String.join(", ", propertyNames);
@@ -992,16 +1183,21 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * The candidates of a node pinned to values whose pattern names no single type (no label, or several), read from the indexes that
    * cover the vertex buckets of the types the labels select, and from a walk of the buckets that none covers; or null when no index
    * answers the pattern and the walk of the types does (issue #12522). Which index answers which bucket is decided by
-   * {@link MultiTypeNodeIndexPlan}, before anything is read.
+   * {@link MultiTypeNodeIndexPlan}, before anything is read. The equalities of the pattern and of the WHERE filter are tried first;
+   * when none of them is answered by an index, a list of values the WHERE filter pins the node to is
+   * ({@link #tryInListSeekAcrossTypes}, issue #12546).
    * <p>
    * A value the input row decides makes the candidates differ from row to row, so the seeks are made again for every row and the
    * candidates are not cached, as for a labelled node. The buckets that are walked would then be walked again for every row, where
    * they used to be walked once and cached (issues #6602, #8695): when one of them holds a record, the walk of the types answers the
    * statement instead.
    *
-   * @param labels the labels of the pattern, none for an unlabelled node
+   * @param rowProperties the inline property map resolved for this row ({@link InlineProperties#resolveAll}), so the value sought
+   *                      is the value every candidate is checked with (issue #12179)
+   * @param labels        the labels of the pattern, none for an unlabelled node
    */
-  private Iterator<Identifiable> tryFindAndUseIndexAcrossTypes(final Result currentInputResult, final List<String> labels) {
+  private Iterator<Identifiable> tryFindAndUseIndexAcrossTypes(final Result currentInputResult,
+      final Map<String, Object> rowProperties, final List<String> labels) {
     if (pattern.hasDynamicLabels())
       return null; // the types are only known per row
 
@@ -1010,7 +1206,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     for (final Map.Entry<String, Object> entry : pattern.getProperties().entrySet()) {
       final Object declared = entry.getValue();
       rowDependent |= declared instanceof Expression expression && !RowIndependentValues.isRowIndependent(expression);
-      final Object value = InlineProperties.resolve(declared, currentInputResult, context);
+      final Object value = rowProperties.get(entry.getKey());
       if (value == null) {
         // A null equals nothing: no vertex matches this row. For a value the row decides the next row has its own candidates, so
         // the none of this one must not be cached for it, nor the walk of every vertex stand in for the seek of the rows after it
@@ -1029,28 +1225,86 @@ public class MatchNodeStep extends AbstractExecutionStep {
         if (pinned.putIfAbsent(entry.getKey(), entry.getValue()) == null)
           rowDependent |= whereEqualities.usedDependOnTheRow;
     }
-    if (pinned.isEmpty()) {
+    if (pinned.isEmpty())
       // the walk answers this row, and a row whose value the row decides is not the one every row after it will have
       candidatesDependOnTheRow = whereEqualities.anyDependsOnTheRow;
+    else {
+      final MultiTypeNodeIndexPlan plan =
+          MultiTypeNodeIndexPlan.of(context.getDatabase().getSchema(), labels, pattern.isLabelDisjunction(), pinned);
+      if (plan == MultiTypeNodeIndexPlan.UNKEYABLE)
+        // an index answers the pattern, but not with this row's value: the walk answers this row, and the rows after it may be sought
+        candidatesDependOnTheRow = rowDependent || whereEqualities.anyDependsOnTheRow;
+      else if (plan != null) {
+        plan.checkReadable(context.getDatabase());
+        if (rowDependent) {
+          if (plan.walksARecord(context.getDatabase()))
+            return null;
+          candidatesDependOnTheRow = true; // the candidates of this row are not the candidates of the next one
+        }
+        return new PlannedCandidates(plan.parts(), pinned, null);
+      }
+      // else no index answers the equalities for any row: the walk is cached as it always was
+    }
+
+    // No equality of the node is answered by an index: a list of values it is pinned to may be (issue #12546)
+    return inListSeeks.isEmpty() ? null : tryInListSeekAcrossTypes(currentInputResult, labels);
+  }
+
+  /**
+   * The candidates of a node pinned to a LIST of values ({@code WHERE n.uuid IN $keys}) whose pattern names no single type, read
+   * from the indexes that cover the vertex buckets of the types the labels select, the way {@link #tryFindAndUseIndexAcrossTypes}
+   * reads those of an equality; or null when no index answers the list and the walk of the types does (issue #12546). The index of a
+   * bucket is chosen by {@link MultiTypeNodeIndexPlan#ofInList}, for the list with the fewest distinct keys when the WHERE filter
+   * holds several, and each index is read one key at a time as the caller pulls, so a LIMIT that a few keys satisfy stops there.
+   * <p>
+   * The WHERE filter still decides every candidate: the seek only narrows them, so a list that is not answered here is answered by
+   * the walk with the same rows. A list the input row decides makes the candidates differ from row to row, and is handled as an
+   * equality that the row decides is.
+   */
+  private Iterator<Identifiable> tryInListSeekAcrossTypes(final Result currentInputResult, final List<String> labels) {
+    final Schema schema = context.getDatabase().getSchema();
+    InListSeek bestSeek = null;
+    List<Object[]> bestKeys = null;
+    MultiTypeNodeIndexPlan bestPlan = null;
+    boolean walkDependsOnTheRow = false;
+
+    for (final InListSeek seek : inListSeeks) {
+      // no key type here: a RID spelled as text is not keyable by a numeric column (MultiTypeNodeIndexPlan), so the walk answers it
+      // with the same reading of = (issue #11933)
+      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, null, () -> countOfLabels(labels));
+      if (keys == null) {
+        // a list this row cannot resolve (an element that is a list, a value that is not one): the walk answers this row, and the
+        // list of the next row may be one a seek answers
+        walkDependsOnTheRow |= !seek.rowIndependent();
+        continue;
+      }
+      if (bestKeys != null && keys.size() >= bestKeys.size())
+        continue; // not narrower than the list already chosen
+
+      final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.ofInList(schema, labels, pattern.isLabelDisjunction(), seek.propertyName(), keys);
+      if (plan == MultiTypeNodeIndexPlan.UNKEYABLE)
+        // an index answers the property, but not with every key of this row's list: the next row's list may be keyable
+        walkDependsOnTheRow |= !seek.rowIndependent();
+      else if (plan != null) {
+        bestSeek = seek;
+        bestKeys = keys;
+        bestPlan = plan;
+      }
+    }
+
+    if (bestPlan == null) {
+      candidatesDependOnTheRow |= walkDependsOnTheRow;
       return null;
     }
 
-    final MultiTypeNodeIndexPlan plan =
-        MultiTypeNodeIndexPlan.of(context.getDatabase().getSchema(), labels, pattern.isLabelDisjunction(), pinned);
-    if (plan == null)
-      return null; // no index answers the pattern for any row: the walk is cached as it always was
-    if (plan == MultiTypeNodeIndexPlan.UNKEYABLE) {
-      // an index answers the pattern, but not with this row's value: the walk answers this row, and the rows after it may be sought
-      candidatesDependOnTheRow = rowDependent || whereEqualities.anyDependsOnTheRow;
-      return null;
-    }
-    plan.checkReadable(context.getDatabase());
-    if (rowDependent) {
-      if (plan.walksARecord(context.getDatabase()))
+    bestPlan.checkReadable(context.getDatabase());
+    if (!bestSeek.rowIndependent()) {
+      if (!bestKeys.isEmpty() && bestPlan.walksARecord(context.getDatabase()))
         return null;
       candidatesDependOnTheRow = true; // the candidates of this row are not the candidates of the next one
     }
-    return new PlannedCandidates(plan.parts(), pinned);
+    // No element can equal anything (an empty list, or only nulls): the predicate is never true
+    return bestKeys.isEmpty() ? Collections.emptyIterator() : new PlannedCandidates(bestPlan.parts(), null, bestKeys);
   }
 
   /**
@@ -1061,12 +1315,19 @@ public class MatchNodeStep extends AbstractExecutionStep {
   private final class PlannedCandidates implements Iterator<Identifiable> {
     private final List<MultiTypeNodeIndexPlan.Part> parts;
     private final Map<String, Object>                pinned;
+    private final List<Object[]>                     inListKeys;
     private       int                                nextPart = 0;
     private       Iterator<Identifiable>             current  = Collections.emptyIterator();
 
-    private PlannedCandidates(final List<MultiTypeNodeIndexPlan.Part> parts, final Map<String, Object> pinned) {
+    /**
+     * @param pinned     the values the pattern is pinned to, which the seeks are asked with; null for a list
+     * @param inListKeys the keys of the list the pattern is pinned to, which every seek is asked with, one at a time; null for values
+     */
+    private PlannedCandidates(final List<MultiTypeNodeIndexPlan.Part> parts, final Map<String, Object> pinned,
+        final List<Object[]> inListKeys) {
       this.parts = parts;
       this.pinned = pinned;
+      this.inListKeys = inListKeys;
     }
 
     @Override
@@ -1089,12 +1350,16 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
       final TypeIndex index = part.index();
       final String[] propertyNames = part.propertyNames();
-      final Object[] propertyValues = new Object[propertyNames.length];
-      for (int i = 0; i < propertyNames.length; i++)
-        propertyValues[i] = TemporalUtil.toIndexKey(pinned.get(propertyNames[i]));
-
       // The index is the type's own: its declaring type is the label it is asked with, so it is not an inherited seek to filter by label
-      final Iterator<Identifiable> seek = lookupByKey(index, index.getTypeName(), propertyNames, propertyValues);
+      final Iterator<Identifiable> seek;
+      if (inListKeys != null)
+        seek = seekKeys(index, index.getTypeName(), inListKeys);
+      else {
+        final Object[] propertyValues = new Object[propertyNames.length];
+        for (int i = 0; i < propertyNames.length; i++)
+          propertyValues[i] = TemporalUtil.toIndexKey(pinned.get(propertyNames[i]));
+        seek = lookupByKey(index, index.getTypeName(), propertyNames, propertyValues);
+      }
       if (seek == null)
         return walkBucketsOf(part); // a concurrent DDL took the index away: the buckets it answered for are walked instead
 
@@ -1118,7 +1383,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         if (bucket != null)
           walks.add(MultiTypeNodeIndexPlan.Part.walkOf(bucket.getName()));
       }
-      return new PlannedCandidates(walks, pinned);
+      return new PlannedCandidates(walks, pinned, inListKeys);
     }
   }
 
@@ -1165,16 +1430,36 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * answer.
    */
   private Iterator<Identifiable> prefixSeek(final TypeIndex index, final String label, final Object[] prefix) {
+    return rangeSeek(index, label, prefix, prefix, false);
+  }
+
+  /**
+   * The records whose key lies between {@code from} and {@code to}, both inclusive, read as {@link #prefixSeek} reads them: the
+   * range of a prefix, or the keys around a DOUBLE or FLOAT value that a DECIMAL key is read loosely against (issue #14700).
+   *
+   * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: the keys
+   *                  around a value are not a range a statement that writes the key can be left to walk, as an entry it moves could
+   *                  be read again past the entries read first. False for a prefix, which streams what is past
+   *                  {@link ConsistentKeyLookup#MAX_ENTRIES} so that a LIMIT stops the read early
+   */
+  private Iterator<Identifiable> rangeSeek(final TypeIndex index, final String label, final Object[] from, final Object[] to,
+      final boolean readWhole) {
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     final List<Identifiable> found = new ArrayList<>();
     IndexCursor rest = null;
     try {
-      final IndexCursor cursor = index.range(true, prefix, true, prefix, true);
+      // The guarded range: past the entries read whole below, the rest streams to a caller that has no scan to fall back on, and
+      // it must raise rather than end early when a concurrent DDL changes the index meanwhile (issue #14062)
+      final IndexCursor cursor = index.rangeForQuery(true, from, true, to, true);
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early
-        while (found.size() < ConsistentKeyLookup.MAX_ENTRIES && cursor.hasNext())
+        // read whole, a range of any length is bounded by the command deadline too
+        final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+        while ((readWhole || found.size() < ConsistentKeyLookup.MAX_ENTRIES) && cursor.hasNext()) {
+          guard.check();
           found.add(cursor.next());
+        }
         if (cursor.hasNext())
           rest = cursor;
       } finally {
@@ -1195,7 +1480,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     }
     Iterator<Identifiable> result = found.iterator();
     if (rest != null) {
-      final DistinctKeySeek tail = new DistinctKeySeek(index, List.of(), rest, 0, false);
+      final DistinctKeySeek tail = new DistinctKeySeek(context, "MatchNodeStep", index, List.of(), rest, 0, false);
       openSeek = tail;
       result = new HeadThenTail(result, tail);
     }
@@ -1245,6 +1530,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   /**
+   * Whether {@code key} holds a DOUBLE or FLOAT value in a slot of a DECIMAL key of {@code index}, which reads the keys around it: a
+   * hash index cannot, and keeps the one key the value converts to (issue #14700).
+   */
+  private static boolean hasLossyDecimalKey(final TypeIndex index, final Object[] key) {
+    return FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key) && index.supportsOrderedIterations();
+  }
+
+  /**
    * Seeks {@code index} for the given key and, when the index is inherited from a supertype, filters its
    * cursor down to the records that really carry {@code label} - the step's own label check short-circuits a
    * single-label pattern on the grounds that the iterator already selected the type, which a polymorphic
@@ -1252,6 +1545,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    */
   private Iterator<Identifiable> lookupByKey(final TypeIndex index, final String label, final String[] propertyNames,
       final Object[] propertyValues) {
+    // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, where the index holds each under a key of its own: the keys
+    // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
+    if (hasLossyDecimalKey(index, propertyValues))
+      return rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
+          FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true);
     final Iterator<Identifiable> cursor;
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     try {
@@ -1294,8 +1592,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (best != null) {
       final String[] propertyNames = best.matchedProperties().toArray(new String[0]);
       final Object[] propertyValues = new Object[propertyNames.length];
+      // The WHERE compares with =, which reads a RID spelled as text as the id it stands for: that id is the key in a numeric
+      // column (issue #11933). The inline property map above compares through InlineProperties, which does not, and keeps the text
+      final Type[] keyTypes = best.index().getKeyTypes();
       for (int i = 0; i < propertyNames.length; i++)
-        propertyValues[i] = TemporalUtil.toIndexKey(equalityPredicates.get(propertyNames[i]));
+        propertyValues[i] = RidTextKeys.keyFor(TemporalUtil.toIndexKey(equalityPredicates.get(propertyNames[i])), keyTypes, i);
       return seekChosenIndex(best, label, propertyNames, propertyValues);
     }
 
@@ -1367,7 +1668,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
       if (index == null)
         continue;
 
-      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult);
+      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, index.getKeyTypes(),
+          () -> context.getDatabase().countType(type.getName(), true));
       if (keys != null && (bestKeys == null || keys.size() < bestKeys.size())) {
         bestIndex = index;
         bestProperty = seek.propertyName();
@@ -1385,6 +1687,26 @@ public class MatchNodeStep extends AbstractExecutionStep {
     return seek;
   }
 
+  /**
+   * The records a walk of the types the labels select reads at most: the sum of their counts, subtypes included, or of every vertex
+   * type for a node with no label. A type selected by two labels is counted twice, which only keeps a seek that a tighter count would have traded for the walk.
+   */
+  private long countOfLabels(final List<String> labels) {
+    final Schema schema = context.getDatabase().getSchema();
+    long total = 0L;
+    if (labels.isEmpty()) {
+      // No label: the walk reads the vertices of every type
+      for (final DocumentType type : schema.getTypes())
+        if (type instanceof VertexType)
+          total += context.getDatabase().countType(type.getName(), false);
+      return total;
+    }
+    for (final String label : labels)
+      if (schema.existsType(label))
+        total += context.getDatabase().countType(label, true);
+    return total;
+  }
+
   private TypeIndex singlePropertyIndex(final DocumentType type, final String propertyName) {
     for (final TypeIndex index : polymorphicIndexesOf(type)) {
       final List<String> indexProperties = index.getPropertyNamesIfExactKeyLookup();
@@ -1396,17 +1718,35 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
   /**
    * The distinct index keys of the IN-list's elements, evaluated as {@code InExpression} evaluates them; null elements are
-   * dropped because they equal nothing. Null when the list cannot be resolved here or holds an element that is not a plain
-   * scalar, so the scan and the WHERE filter answer it (and raise the error a non-list right side deserves).
+   * dropped because they equal nothing. A RID spelled as text is the id it stands for in a numeric column (issue #11933). Null
+   * when the list cannot be resolved here or holds an element that is not a plain scalar, so the scan and the WHERE filter answer
+   * it (and raise the error a non-list right side deserves).
+   * <p>
+   * Null as well when the whole right side is a list the statement computes ({@code range(0, $max)}, a variable a WITH bound to
+   * one) that holds more items than the scan reads records, and that the WHERE filter answers in constant time per record (a range
+   * from its bounds, a list it does not build again per record, of texts or of numbers and booleans of the kind of the indexed
+   * property, from a hash built once, see {@link InExpression#isAnsweredInConstantTime}), where the seek would build one key per item
+   * and look each up. A list the filter would walk or build for every record (one holding a null, a fraction, a temporal, one of
+   * another kind than the property, a comprehension that reads the row) is still sought, and so is any list but a range when no key
+   * type is known (issue #13966, as {@code NodeIndexSeek} since #11890). A list the caller passed is already in memory, and seeks as
+   * it always did.
+   *
+   * @param scanned the number of records the scan that answers in place of the seek reads, asked only for such a list
    */
-  private List<Object[]> resolveInListKeys(final InExpression in, final Result currentInputResult) {
+  private List<Object[]> resolveInListKeys(final InExpression in, final Result currentInputResult, final Type[] keyTypes,
+      final LongSupplier scanned) {
     final List<Expression> list = in.getList();
     final List<Object> elements = new ArrayList<>();
     try {
       if (list.size() == 1) {
         final Object listValue = evaluator.evaluate(list.getFirst(), currentInputResult, context);
-        if (listValue instanceof Collection<?> collection)
+        if (listValue instanceof Collection<?> collection) {
+          if (RowIndependentValues.isComputedList(list.getFirst()) && collection.size() > scanned.getAsLong()
+              && InExpression.isAnsweredInConstantTime(list.getFirst(), collection,
+              keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
+            return null;
           elements.addAll(collection);
+        }
         else if (MultiValue.isSequenceArray(listValue))
           elements.addAll(MultiValue.getMultiValueAsList(listValue));
         else
@@ -1419,125 +1759,20 @@ public class MatchNodeStep extends AbstractExecutionStep {
       return null;
     }
 
-    final Set<Object> distinct = new LinkedHashSet<>();
-    for (final Object element : elements) {
-      if (element == null)
-        continue;
-      if (element instanceof Collection<?> || element instanceof Map<?, ?> || element.getClass().isArray())
-        return null;
-      distinct.add(TemporalUtil.toIndexKey(element));
-    }
-
-    final List<Object[]> keys = new ArrayList<>(distinct.size());
-    for (final Object key : distinct)
-      keys.add(new Object[] { key });
-    return keys;
+    return DistinctKeySeek.keysOf(elements, keyTypes);
   }
 
   /**
-   * Every record the keys select, each once. Up to {@link ConsistentKeyLookup#MAX_ENTRIES} entries are read whole against
-   * one committed state; past that the keys are sought one at a time as the caller pulls, so a LIMIT stops the seek early,
-   * as in {@code NodeIndexSeek}. Null when a concurrent DDL dropped or rebuilt the index before the first cursor opened,
-   * for the scan to answer; once records have been returned, such a failure surfaces as it does on the optimizer path.
+   * Every record the keys select, each once ({@link DistinctKeySeek#open}). Null when a concurrent DDL dropped or rebuilt the
+   * index before the first cursor opened, for the scan to answer.
    */
   private Iterator<Identifiable> seekKeys(final TypeIndex index, final String label, final List<Object[]> keys) {
-    final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
-    final IndexCursor first;
-    final int nextKey;
-    try {
-      final IndexCursor consistent = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, keys);
-      first = consistent != null ? consistent : index.get(keys.getFirst());
-      nextKey = consistent != null ? keys.size() : 1;
-      if (!index.isUnchangedSince(subIndexes)) {
-        first.close();
-        return null;
-      }
-    } catch (final IndexException e) {
+    final DistinctKeySeek distinct = DistinctKeySeek.open(context, "MatchNodeStep", index, keys);
+    if (distinct == null)
       return null;
-    } catch (final IllegalArgumentException e) {
-      if (TypeIndex.isStaleRead(index, e) || !index.isReadyForQueries())
-        return null;
-      throw e;
-    }
     // A new seek is only opened once the one before it is drained, so there is never more than one to close
-    final DistinctKeySeek distinct = new DistinctKeySeek(index, keys, first, nextKey, true);
     openSeek = distinct;
     return Labels.isInheritedIndex(index, label) ? Labels.filterByLabel(distinct, context.getDatabase(), label) : distinct;
-  }
-
-  /**
-   * Streams the records of the seek keys, opening the next key's cursor only when the current one is drained and
-   * returning each RID once. The RIDs remembered are charged to the heap budget all queries share, as in
-   * {@code NodeIndexSeek}.
-   */
-  private final class DistinctKeySeek implements Iterator<Identifiable> {
-    private final TypeIndex          index;
-    private final List<Object[]>     keys;
-    private final WorkGuard          guard         = WorkGuard.forCommandDeadline(context);
-    private final OperationHeapLimit seenHeapLimit = OperationHeapLimit.of(context, "record addresses", "MatchNodeStep");
-    private       RidHashSet         seen;
-    private       IndexCursor        cursor;
-    private       int                nextKey;
-    private       Identifiable       next;
-
-    /** @param dedupe false for one range whose entries are distinct already: nothing is remembered then */
-    private DistinctKeySeek(final TypeIndex index, final List<Object[]> keys, final IndexCursor first, final int nextKey,
-        final boolean dedupe) {
-      this.index = index;
-      this.keys = keys;
-      this.cursor = first;
-      this.nextKey = nextKey;
-      this.seen = dedupe ? new RidHashSet() : null;
-    }
-
-    @Override
-    public boolean hasNext() {
-      while (next == null && cursor != null) {
-        guard.check();
-        if (cursor.hasNext()) {
-          final Identifiable identifiable = cursor.next();
-          if (seen == null) {
-            if (identifiable != null)
-              next = identifiable;
-          } else if (seen.add(identifiable.getIdentity())) {
-            seenHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
-            next = identifiable;
-          }
-        } else {
-          cursor.close();
-          cursor = nextKey < keys.size() ? index.get(keys.get(nextKey++)) : null;
-          if (cursor == null)
-            releaseSeen();
-        }
-      }
-      return next != null;
-    }
-
-    /** Gives back the cursor and the heap the RIDs seen hold, whether the seek is drained or abandoned. Safe to call twice. */
-    private void close() {
-      if (cursor != null) {
-        cursor.close();
-        cursor = null;
-      }
-      next = null;
-      releaseSeen();
-    }
-
-    private void releaseSeen() {
-      if (seen != null) {
-        seen = null;
-        seenHeapLimit.release();
-      }
-    }
-
-    @Override
-    public Identifiable next() {
-      if (!hasNext())
-        throw new NoSuchElementException();
-      final Identifiable result = next;
-      next = null;
-      return result;
-    }
   }
 
   /**
@@ -1587,7 +1822,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
   /**
    * Extracts equality predicates of the form variable.property = value from a boolean expression.
-   * Supports AND conjunctions. Resolves dynamic expressions against the current input result.
+   * Supports AND conjunctions and a conjunct NOT (variable.property &lt;&gt; value). Resolves dynamic expressions against the
+   * current input result.
    */
   private void extractEqualityPredicates(final BooleanExpression expr,
       final Map<String, Object> predicates, final Result currentInputResult) {
@@ -1614,50 +1850,66 @@ public class MatchNodeStep extends AbstractExecutionStep {
       if (comp.getOperator() != ComparisonExpression.Operator.EQUALS)
         return;
 
-      // Check for pattern: variable.property = <expression>
-      String propertyName = null;
-      Expression valueExpr = null;
-
-      if (comp.getLeft() instanceof PropertyAccessExpression) {
-        final PropertyAccessExpression propAccess = (PropertyAccessExpression) comp.getLeft();
-        if (variable.equals(propAccess.getVariableName())) {
-          propertyName = propAccess.getPropertyName();
-          valueExpr = comp.getRight();
-        }
-      }
-      // Also check reversed: <expression> = variable.property
-      if (propertyName == null && comp.getRight() instanceof PropertyAccessExpression) {
-        final PropertyAccessExpression propAccess = (PropertyAccessExpression) comp.getRight();
-        if (variable.equals(propAccess.getVariableName())) {
-          propertyName = propAccess.getPropertyName();
-          valueExpr = comp.getLeft();
-        }
-      }
-
-      if (propertyName != null && valueExpr != null) {
-        // Resolve the value expression. Literals and $parameters resolve without an input row; a
-        // predicate referencing an unbound variable (e.g. a leading MATCH with no input row) cannot
-        // be resolved and is skipped for index selection - the query then falls back to the full
-        // scan + row-level whereFilter, which is always correct (issue #5107).
-        final boolean dependsOnTheRow = rowDependence != null && !RowIndependentValues.isRowIndependent(valueExpr);
-        if (dependsOnTheRow)
-          rowDependence.anyDependsOnTheRow = true;
-        try {
-          final Object resolvedValue = evaluator.evaluate(valueExpr, currentInputResult, context);
-          if (resolvedValue != null) {
-            predicates.put(propertyName, resolvedValue);
-            if (dependsOnTheRow)
-              rowDependence.usedDependOnTheRow = true;
-          }
-        } catch (final Exception e) {
-          // Unresolvable predicate value: skip it for index selection (correctness preserved by whereFilter).
-        }
-      }
+      extractEqualityOperands(comp.getLeft(), comp.getRight(), predicates, currentInputResult, rowDependence);
     } else if (expr instanceof LogicalExpression) {
       final LogicalExpression logical = (LogicalExpression) expr;
       if (logical.getOperator() == LogicalExpression.Operator.AND) {
         extractEqualityPredicates(logical.getLeft(), predicates, currentInputResult, rowDependence);
         extractEqualityPredicates(logical.getRight(), predicates, currentInputResult, rowDependence);
+      } else if (logical.getOperator() == LogicalExpression.Operator.NOT) {
+        // NOT (variable.property <> v) holds exactly where variable.property = v does, and is null with it where the property is
+        // null: the same lookup, under the whereFilter that still decides every row (issue #12281). The optimizer's
+        // AnchorSelector reads the same shape
+        final ComparisonExpression inequality = logical.getNegatedInequality();
+        if (inequality != null)
+          extractEqualityOperands(inequality.getLeft(), inequality.getRight(), predicates, currentInputResult, rowDependence);
+      }
+    }
+  }
+
+  /** The lookup an equality of {@code left} and {@code right} gives the property of this step's variable it reads, on either side. */
+  private void extractEqualityOperands(final Expression left, final Expression right, final Map<String, Object> predicates,
+      final Result currentInputResult, final WhereEqualities rowDependence) {
+    // Check for pattern: variable.property = <expression>
+    String propertyName = null;
+    Expression valueExpr = null;
+
+    if (left instanceof PropertyAccessExpression) {
+      final PropertyAccessExpression propAccess = (PropertyAccessExpression) left;
+      if (variable.equals(propAccess.getVariableName())) {
+        propertyName = propAccess.getPropertyName();
+        valueExpr = right;
+      }
+    }
+    // Also check reversed: <expression> = variable.property
+    if (propertyName == null && right instanceof PropertyAccessExpression) {
+      final PropertyAccessExpression propAccess = (PropertyAccessExpression) right;
+      if (variable.equals(propAccess.getVariableName())) {
+        propertyName = propAccess.getPropertyName();
+        valueExpr = left;
+      }
+    }
+
+    // A value whose second evaluation can differ (rand()) is not sought: the WHERE checks every candidate with a value of its
+    // own, so a vertex sought with one draw was rejected by the next and the match kept about one row in ten for
+    // a.k = toInteger(rand() * 10) (issue #12179). The scan evaluates it once per candidate, as the predicate is written
+    if (propertyName != null && valueExpr != null && RowIndependentValues.isDeterministic(valueExpr)) {
+      // Resolve the value expression. Literals and $parameters resolve without an input row; a
+      // predicate referencing an unbound variable (e.g. a leading MATCH with no input row) cannot
+      // be resolved and is skipped for index selection - the query then falls back to the full
+      // scan + row-level whereFilter, which is always correct (issue #5107).
+      final boolean dependsOnTheRow = rowDependence != null && !RowIndependentValues.isRowIndependent(valueExpr);
+      if (dependsOnTheRow)
+        rowDependence.anyDependsOnTheRow = true;
+      try {
+        final Object resolvedValue = evaluator.evaluate(valueExpr, currentInputResult, context);
+        if (resolvedValue != null) {
+          predicates.put(propertyName, resolvedValue);
+          if (dependsOnTheRow)
+            rowDependence.usedDependOnTheRow = true;
+        }
+      } catch (final Exception e) {
+        // Unresolvable predicate value: skip it for index selection (correctness preserved by whereFilter).
       }
     }
   }
@@ -1679,8 +1931,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
   private boolean matchesAllLabels(final Vertex vertex, final Result currentResult) {
     final List<String> labels = resolveEffectiveLabels(currentResult);
-    if (labels.size() <= 1)
-      return true; // Single label already filtered by iterator
+    // A single label was filtered by the type iterator, but not when the candidates were looked up by id (issue #12134)
+    if (labels.size() <= 1 && idSeek == null && dynamicIdExpression == null)
+      return true;
     return Labels.matches(vertex, labels, pattern.isLabelDisjunction());
   }
 
@@ -1704,30 +1957,23 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * (multiple labels, all required).
    */
   private List<String> resolveEffectiveLabels(final Result currentInputResult) {
-    final List<String> staticLabels = pattern.getLabels();
     if (!pattern.hasDynamicLabels())
-      return staticLabels;
-
-    final List<String> result = new ArrayList<>(staticLabels.size() + pattern.getDynamicLabels().size());
-    result.addAll(staticLabels);
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynExpr : pattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(result, evaluator.evaluate(dynExpr, currentInputResult, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && pattern.isLabelDisjunction() ? List.of() : result;
+      return pattern.getLabels();
+    return DynamicNodeLabels.resolveForMatch(pattern, currentInputResult, evaluator, context);
   }
 
-  private boolean matchesProperties(final Vertex vertex) {
-    return matchesProperties(vertex, null);
-  }
-
-  private boolean matchesProperties(final Vertex vertex, final Result currentResult) {
-    // A row-dependent value evaluated without an input row resolves to null and therefore matches nothing,
-    // which is no worse than the previous no-match behavior; a parameter still resolves from the context
-    // alone, so a bare MATCH with no input row keeps binding (issue #4909).
-    return InlineProperties.matches(vertex, pattern.getProperties(), currentResult, context);
+  /**
+   * Checks the inline property map, already resolved for the row by {@link InlineProperties#resolveAll}: a row-dependent
+   * value resolved without an input row is null and therefore matches nothing, while a parameter still resolves from the
+   * context alone, so a bare MATCH with no input row keeps binding (issue #4909).
+   */
+  private static boolean matchesProperties(final Vertex vertex, final Map<String, Object> rowProperties) {
+    if (rowProperties == null)
+      return true;
+    for (final Map.Entry<String, Object> entry : rowProperties.entrySet())
+      if (!InlineProperties.matchesProperty(vertex, entry.getKey(), entry.getValue()))
+        return false;
+    return true;
   }
 
   @Override
@@ -1748,8 +1994,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // That is exactly what the resolution of issue #3216 asks a user to verify. Printed from the plan-time field
     // rather than recorded during execution, so EXPLAIN answers it without running the query; the dynamic form
     // (issue #3864) resolves per row and can only be named, not valued.
-    if (idFilter != null && !idFilter.isEmpty())
-      builder.append(" [id: ").append(idFilter).append("]");
+    if (idSeek != null)
+      builder.append(" [id: ").append(describeIds()).append("]");
     else if (dynamicIdExpression != null)
       builder.append(" [id: per-row]");
     if (usedIndexName != null)
@@ -1768,6 +2014,26 @@ public class MatchNodeStep extends AbstractExecutionStep {
           + (scanIterator != null ? scanIterator.getBudgetShrunkBatches() : 0L)));
     }
     return builder.toString();
+  }
+
+  /** The RIDs the ids resolve to in this execution, or the ids as written when none addresses a record. */
+  private String describeIds() {
+    final List<RID> rids;
+    try {
+      rids = IdSeekValues.resolve(idSeek, context);
+    } catch (final IllegalArgumentException e) {
+      // IN over a value that is not a list: the execution refuses it, the plan only names it
+      return idSeek.toString();
+    }
+    if (rids.isEmpty())
+      return idSeek.toString();
+    final StringBuilder text = new StringBuilder();
+    for (final RID rid : rids) {
+      if (!text.isEmpty())
+        text.append(", ");
+      text.append(rid);
+    }
+    return text.toString();
   }
 
   private static String getIndent(final int depth, final int indent) {

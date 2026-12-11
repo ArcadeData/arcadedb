@@ -132,6 +132,47 @@ public class MatchClause {
   }
 
   /**
+   * The relationship variable that makes this clause unsatisfiable by naming relationships in two of its relationship
+   * patterns, or null when there is none (issue #13867). Relationship uniqueness says that a relationship must not occur
+   * more than once in a result, and two patterns of one clause that name the same variable bind the same relationship (or
+   * the same list of relationships) twice: the clause cannot match, and Neo4j answers it with no rows. Two MATCH clauses
+   * that share the variable are not concerned, since uniqueness is scoped to one clause.
+   * <p>
+   * A variable-length variable is a list, and a list can be empty: when every occurrence allows zero hops
+   * ({@code [r*0..2]}) the empty list satisfies both, so only a repetition where some occurrence needs at least one
+   * relationship is a contradiction. A fixed-length relationship always needs one.
+   */
+  public String unsatisfiableRepeatedRelationshipVariable() {
+    Set<String> seen = null;
+    Set<String> repeated = null;
+    Set<String> nonEmpty = null;
+    for (final PathPattern path : pathPatterns)
+      for (final RelationshipPattern relationship : path.getRelationships()) {
+        final String variable = relationship.getVariable();
+        if (variable == null || variable.isEmpty())
+          continue;
+        if (relationship.getEffectiveMinHops() > 0) {
+          if (nonEmpty == null)
+            nonEmpty = new HashSet<>();
+          nonEmpty.add(variable);
+        }
+        if (seen == null)
+          seen = new HashSet<>();
+        if (!seen.add(variable)) {
+          if (repeated == null)
+            repeated = new HashSet<>();
+          repeated.add(variable);
+        }
+      }
+    if (repeated == null || nonEmpty == null)
+      return null;
+    for (final String variable : repeated)
+      if (nonEmpty.contains(variable))
+        return variable;
+    return null;
+  }
+
+  /**
    * True when this MATCH is made of two or more path patterns that share no node variable, e.g.
    * {@code MATCH (a)-[]->(b), (c)-[]->(d)} or a self-loop pattern such as {@code (n)<-[]-(n)}
    * cross-joined with an unrelated pattern. Such a MATCH can bind the very same underlying vertex or
@@ -221,6 +262,40 @@ public class MatchClause {
       for (final PathPattern path : match.pathPatterns)
         if (path.getRelationshipCount() > 0)
           return true;
+    return false;
+  }
+
+  /**
+   * The number of relationships ({@code -[r]->}) the given MATCH clause(s) hold in all, over every hop of every path pattern. A
+   * statement whose MATCH is exactly one relationship expands one edge list per row and reaches each relationship of it once
+   * (issue #12521, see {@code EagerBarriers.relationshipsMayBeReadAgain}).
+   *
+   * @param matchClauses the MATCH clause(s) of the segment feeding the write clause in question
+   */
+  public static int countRelationshipPatterns(final List<MatchClause> matchClauses) {
+    if (matchClauses == null)
+      return 0;
+    int count = 0;
+    for (final MatchClause match : matchClauses)
+      for (final PathPattern path : match.pathPatterns)
+        count += path.getRelationshipCount();
+    return count;
+  }
+
+  /**
+   * True when any relationship of the given MATCH clause(s) has no direction ({@code -[r]-}): it is reached from each of its two
+   * ends, so a row of it is produced twice, once per end (issue #12521).
+   *
+   * @param matchClauses the MATCH clause(s) of the segment feeding the write clause in question
+   */
+  public static boolean hasUndirectedRelationships(final List<MatchClause> matchClauses) {
+    if (matchClauses == null)
+      return false;
+    for (final MatchClause match : matchClauses)
+      for (final PathPattern path : match.pathPatterns)
+        for (final RelationshipPattern relationship : path.getRelationships())
+          if (relationship.getDirection() == Direction.BOTH)
+            return true;
     return false;
   }
 

@@ -21,10 +21,14 @@ package com.arcadedb.serializer;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.opencypher.temporal.CypherDate;
+import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.FileUtils;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -41,6 +45,7 @@ import java.time.chrono.ChronoLocalDate;
 import java.time.chrono.ChronoLocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.Iterator;
@@ -53,6 +58,16 @@ import java.util.function.BiPredicate;
 import static com.arcadedb.utility.CollectionUtils.arrayToList;
 
 public class BinaryComparator {
+  /** What {@link #compareInstants} answers when either operand has no exact instant. */
+  private static final int      NOT_INSTANTS    = Integer.MIN_VALUE;
+  /** {@link #epochSecond} of a value that is no point in time: no instant has it. */
+  private static final long     NO_EPOCH_SECOND = Long.MIN_VALUE;
+  /**
+   * {@code java.sql.Timestamp}, which holds nanoseconds its {@code Date.getTime()} drops, or null on a runtime image without the
+   * java.sql module: looked up rather than named, so this class links without it.
+   */
+  private static final Class<?> SQL_TIMESTAMP   = optionalClass("java.sql.Timestamp");
+
   public int compare(final Object value1, final byte type1, final Object value2, final byte type2) {
     if (value1 == null) {
       if (value2 == null)
@@ -216,19 +231,13 @@ public class BinaryComparator {
       // so both directions agree (issue #7754).
       if (type2 == BinaryTypes.TYPE_BOOLEAN || value2 instanceof Boolean)
         throw unsupportedPair(type1, type2);
-      // A DATE holds days the epoch-millisecond conversion below saturates on (issue #11625): two dates compare by their day,
-      // and a date against another point in time by the instant, or two instants past the range would compare equal
-      if (value1 instanceof LocalDate date1 && value2 instanceof LocalDate date2)
-        return date1.compareTo(date2);
-      if (value1 instanceof LocalDate || value2 instanceof LocalDate) {
-        // the other operand first: a string or a number has no exact instant here and keeps the conversion below
-        final boolean dateFirst = value1 instanceof LocalDate;
-        final Instant other = exactInstant(dateFirst ? value2 : value1);
-        if (other != null) {
-          final Instant date = exactInstant(dateFirst ? value1 : value2);
-          return dateFirst ? date.compareTo(other) : other.compareTo(date);
-        }
-      }
+      // Two points in time compare by their exact instant. The epoch count below saturates outside the range its unit holds
+      // (1677-2262 in nanoseconds), so two instants past it on one side compared equal: a DATE past the millisecond range
+      // (issue #11625), and a DATETIME before 1677 against a lookup key with a nanosecond digit (issue #15004). A string keeps
+      // the conversion: it never raises the unit, and is read at the precision of the other operand
+      final int exact = compareInstants(value1, value2);
+      if (exact != NOT_INSTANTS)
+        return exact;
       final ChronoUnit higherPrecision = DateUtils.getHigherPrecision(value1, value2);
       final Long v1 = DateUtils.dateTimeToTimestampInferringStringPrecision(value1, higherPrecision);
       final Long v2 = DateUtils.dateTimeToTimestampInferringStringPrecision(value2, higherPrecision);
@@ -324,8 +333,13 @@ public class BinaryComparator {
       case BinaryTypes.TYPE_DECIMAL:
         return ((BigDecimal) value1).compareTo((BigDecimal) value2);
       case BinaryTypes.TYPE_FLOAT:
+        // an infinity or NaN has no decimal form: ordered in double, the decimal clamped to the double range (issue #12694)
+        if (!Type.isFinite((Float) value2))
+          return compareDoubles(Type.finiteDoubleValue((BigDecimal) value1), ((Float) value2).doubleValue());
         return ((BigDecimal) value1).compareTo(Type.floatToBigDecimal((Float) value2));
       case BinaryTypes.TYPE_DOUBLE:
+        if (!Type.isFinite((Double) value2))
+          return compareDoubles(Type.finiteDoubleValue((BigDecimal) value1), (Double) value2);
         return ((BigDecimal) value1).compareTo(BigDecimal.valueOf((Double) value2));
       case BinaryTypes.TYPE_STRING:
         return ((BigDecimal) value1).compareTo(new BigDecimal((String) value2));
@@ -348,7 +362,9 @@ public class BinaryComparator {
         final List v1 = value1.getClass().isArray() ? arrayToList(value1) : (List) value1;
         final List v2 = value2.getClass().isArray() ? arrayToList(value2) : (List) value2;
 
-        return CollectionUtils.compare(v1, v2);
+        // the total order of index keys: a lookup list with an element no stored element can be ordered against matches nothing
+        // instead of throwing (issue #13425)
+        return CollectionUtils.compareIndexKeys(v1, v2);
       }
       if (isArrayOfType(type2))
         return compareSequences(value1, value2);
@@ -399,23 +415,94 @@ public class BinaryComparator {
   }
 
   /**
-   * The instant of a DATE (its UTC midnight) or of a date-time, which the full range of either has: null for any other value,
-   * left to the timestamp conversion.
+   * Two points in time by their epoch second, then by their nanosecond, which the full range of every java.time value has:
+   * {@link #NOT_INSTANTS} when either operand is not one, left to the timestamp conversion. Nothing is allocated, but for a
+   * {@code java.sql.Timestamp}.
    */
-  private static Instant exactInstant(final Object value) {
-    if (value instanceof LocalDate date)
-      return Instant.ofEpochSecond(date.toEpochDay() * 86_400L);
+  private static int compareInstants(final Object a, final Object b) {
+    final long secondA = epochSecond(a);
+    if (secondA == NO_EPOCH_SECOND)
+      return NOT_INSTANTS;
+    final long secondB = epochSecond(b);
+    if (secondB == NO_EPOCH_SECOND)
+      return NOT_INSTANTS;
+    final int result = Long.compare(secondA, secondB);
+    return result != 0 ? result : Integer.compare(nanoOfSecond(a), nanoOfSecond(b));
+  }
+
+  /**
+   * A date-time text as the date-time it names, exactly as the timestamp conversion parses it, and a bare epoch count as the instant
+   * it names at the precision its digit count tells, exactly too: converted to nanoseconds, a count of seconds past 2262-04-11
+   * saturated and compared equal to every date-time past it (issue #15004). Any other value as it is. Throws what the timestamp
+   * conversion throws for a text it cannot read.
+   */
+  private static Object pointInTime(final Object value) {
+    if (!(value instanceof String string))
+      return value;
+    return FileUtils.isLong(string) ? DateUtils.epochCountAsInstant(Long.parseLong(string)) : DateUtils.parseDateTime(null, string);
+  }
+
+  private static Class<?> optionalClass(final String name) {
+    try {
+      return Class.forName(name);
+    } catch (final ClassNotFoundException | LinkageError e) {
+      return null;
+    }
+  }
+
+  /**
+   * The epoch second of a DATE (its UTC midnight) or of a date-time, an openCypher one included, {@link #NO_EPOCH_SECOND} for any
+   * other value.
+   */
+  private static long epochSecond(final Object value) {
     if (value instanceof LocalDateTime dateTime)
-      return dateTime.toInstant(ZoneOffset.UTC);
+      return dateTime.toEpochSecond(ZoneOffset.UTC);
     if (value instanceof Instant instant)
-      return instant;
+      return instant.getEpochSecond();
+    if (value instanceof LocalDate date)
+      return date.toEpochDay() * 86_400L;
     if (value instanceof ZonedDateTime zoned)
-      return zoned.toInstant();
+      return zoned.toEpochSecond();
     if (value instanceof OffsetDateTime offset)
-      return offset.toInstant();
+      return offset.toEpochSecond();
+    // the milliseconds, as the timestamp conversion reads a Date (a java.sql.Date has no toInstant()). A java.sql.Timestamp has
+    // the same second there: its getTime() carries the milliseconds of its nanoseconds, never a whole second of them
     if (value instanceof Date date)
-      return date.toInstant();
-    return null;
+      return Math.floorDiv(date.getTime(), 1_000L);
+    if (value instanceof Calendar calendar)
+      return Math.floorDiv(calendar.getTimeInMillis(), 1_000L);
+    // last, so the engine's own classes pay nothing for them: the openCypher temporals that name a moment (issue #10441)
+    if (value instanceof CypherDateTime dateTime)
+      return dateTime.getValue().toEpochSecond();
+    if (value instanceof CypherLocalDateTime dateTime)
+      return dateTime.getValue().toEpochSecond(ZoneOffset.UTC);
+    if (value instanceof CypherDate date)
+      return date.getValue().toEpochDay() * 86_400L;
+    return NO_EPOCH_SECOND;
+  }
+
+  /** The nanosecond of the second of a value {@link #epochSecond} answers for. */
+  private static int nanoOfSecond(final Object value) {
+    if (value instanceof LocalDateTime dateTime)
+      return dateTime.getNano();
+    if (value instanceof Instant instant)
+      return instant.getNano();
+    if (value instanceof ZonedDateTime zoned)
+      return zoned.getNano();
+    if (value instanceof OffsetDateTime offset)
+      return offset.getNano();
+    if (value instanceof Date date)
+      // a java.sql.Timestamp keeps the nanoseconds getTime() drops, which a comparison against a DATE read before (issue #11625)
+      return SQL_TIMESTAMP != null && SQL_TIMESTAMP.isInstance(date) ?
+          date.toInstant().getNano() :
+          (int) Math.floorMod(date.getTime(), 1_000L) * 1_000_000;
+    if (value instanceof Calendar calendar)
+      return (int) Math.floorMod(calendar.getTimeInMillis(), 1_000L) * 1_000_000;
+    if (value instanceof CypherDateTime dateTime)
+      return dateTime.getValue().getNano();
+    if (value instanceof CypherLocalDateTime dateTime)
+      return dateTime.getValue().getNano();
+    return 0;
   }
 
   private static IllegalArgumentException unsupportedPair(final byte type1, final byte type2) {
@@ -879,14 +966,12 @@ public class BinaryComparator {
       if (a instanceof Boolean || b instanceof Boolean)
         throw new IllegalArgumentException(
             "Comparison between " + a.getClass().getName() + " and " + b.getClass().getName() + " not supported");
-      if (a instanceof LocalDate || b instanceof LocalDate) {
-        // the untyped twin of the exact-instant arm of the typed compare(): the NANOS conversion below saturates past year 2262,
-        // so a DATE and a date-time of different instants there would compare equal (issue #11625)
-        final Instant instantA = exactInstant(a);
-        final Instant instantB = exactInstant(b);
-        if (instantA != null && instantB != null)
-          return instantA.compareTo(instantB);
-      }
+      // the untyped twin of the exact-instant arm of the typed compare(): the NANOS conversion below saturates outside 1677-2262,
+      // so two different instants there would compare equal (issues #11625, #15004). A string is the instant it names, a bare
+      // epoch count included, which is what an index range bound of a DATETIME key is converted to (numericStringAsDateTime)
+      final int exact = compareInstants(pointInTime(a), pointInTime(b));
+      if (exact != NOT_INSTANTS)
+        return exact;
       final Long timestampA = DateUtils.dateTimeToTimestampInferringStringPrecision(a, ChronoUnit.NANOS);
       final Long timestampB = DateUtils.dateTimeToTimestampInferringStringPrecision(b, ChronoUnit.NANOS);
       // The same refusal for every other operand the helper has no timestamp for (a list, a map): it answers null for them too, which
@@ -912,7 +997,7 @@ public class BinaryComparator {
       // A schemaless property mixes boxed widths routinely - any value read back from JSON, or written by a
       // client that does not pin the width - so two different Number subclasses have to widen and compare rather
       // than fall through to the cast below, which throws ClassCastException for any two classes (issue #7879).
-      return compareNumbers(numberA, numberB);
+      return compareMixedNumbers(numberA, numberB);
     else if (a instanceof Comparable) {
       // Some types compare across a class mismatch on purpose - RID#compareTo(Object) parses a String operand
       // as "#bucket:position" and Gt/Lt/Ge/LeOperator rely on exactly that (issue #6188), throwing their own
@@ -992,6 +1077,25 @@ public class BinaryComparator {
   }
 
   /**
+   * Orders two numbers by their value, the order {@link #compareTo(Object, Object)} gives them, without walking its arms for
+   * every other kind first: a caller that already knows both operands are numbers (an aggregation, a sort comparator) pays one
+   * class test per pair of the common classes. Two operands of one class compare in that class, negative zero equal to zero
+   * ({@link #compareDoubles}); two of different classes widen as {@link #compareMixedNumbers} widens them, so an integer past
+   * 2^53 is never read as the double it rounds to. NaN sorts above every other number.
+   */
+  public static int compareNumbers(final Number a, final Number b) {
+    if (a instanceof Long longA && b instanceof Long longB)
+      return Long.compare(longA, longB);
+    if (a instanceof Double doubleA && b instanceof Double doubleB)
+      return compareDoubles(doubleA, doubleB);
+    if (a instanceof Integer intA && b instanceof Integer intB)
+      return Integer.compare(intA, intB);
+    if (a instanceof Float floatA && b instanceof Float floatB)
+      return Float.compare(floatA + 0.0f, floatB + 0.0f);
+    return compareMixedNumbers(a, b);
+  }
+
+  /**
    * Widens two {@link Number}s of different classes to a common precision and orders them - the value-side
    * counterpart of the numeric widening {@link #compare(Object, byte, Object, byte)} already applies to typed
    * operands. Two integral operands ({@code Byte}/{@code Short}/{@code Integer}/{@code Long}/{@code BigInteger})
@@ -1003,7 +1107,7 @@ public class BinaryComparator {
    * shortest decimal each reads as - unless either is NaN or infinite, where only {@code double} has an ordering
    * at all.
    */
-  private static int compareNumbers(final Number a, final Number b) {
+  private static int compareMixedNumbers(final Number a, final Number b) {
     final boolean integralA = isIntegral(a);
     final boolean integralB = isIntegral(b);
 
@@ -1024,7 +1128,9 @@ public class BinaryComparator {
       return -compareIntegralAgainstFloatingNumber(b.longValue(), a);
 
     if (!Type.isFinite(a) || !Type.isFinite(b))
-      return compareDoubles(a.doubleValue(), b.doubleValue());
+      // a decimal past the double range still orders below an infinity: clamped, not read as the infinity it overflows to (#12694)
+      return compareDoubles(a instanceof BigDecimal decimalA ? Type.finiteDoubleValue(decimalA) : a.doubleValue(),
+          b instanceof BigDecimal decimalB ? Type.finiteDoubleValue(decimalB) : b.doubleValue());
     return Type.floatingToBigDecimal(a).compareTo(Type.floatingToBigDecimal(b));
   }
 
@@ -1041,7 +1147,7 @@ public class BinaryComparator {
       return BigDecimal.valueOf(a).compareTo(bigDecimal);
     if (Type.isExactAsDouble(a) || !Type.isFinite(b))
       // a Float reads as its shortest decimal (Type.widenFloat), as the typed path's toDouble() and every other arm of
-      // compareNumbers read it: its exact binary expansion can put an integer on the other side of the float and make
+      // compareMixedNumbers read it: its exact binary expansion can put an integer on the other side of the float and make
       // the order intransitive (issue #8252)
       return compareDoubles(a, b instanceof Float float1 ? Type.widenFloat(float1) : b.doubleValue());
     return BigDecimal.valueOf(a).compareTo(Type.floatingToBigDecimal(b));
