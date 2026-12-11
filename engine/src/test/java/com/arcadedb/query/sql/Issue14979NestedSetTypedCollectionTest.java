@@ -134,6 +134,18 @@ class Issue14979NestedSetTypedCollectionTest extends TestHelper {
   }
 
   @Test
+  void rangeWriteConvertsTheValueItWritesIntoEverySlot() {
+    database.transaction(() -> database.command("sql", "UPDATE V SET ll = [1, 2, 3] WHERE tag = 'nested'"));
+    database.transaction(() -> database.command("sql", "UPDATE V SET ll[0..2] = 9 WHERE tag = 'nested'"));
+    assertThat(load("nested").getList("ll")).containsExactly(9L, 9L, 3L);
+
+    // a range writes the right-hand value into each slot as it is, never unpacked: a list is no LONG element and is refused
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE V SET ll[0..2] = [4, 5] WHERE tag = 'nested'")))
+        .hasMessageContaining("'V.ll' has been declared as LIST of 'LONG'");
+    assertThat(load("nested").getList("ll")).containsExactly(9L, 9L, 3L);
+  }
+
+  @Test
   void inconvertibleElementIsRefusedAndTheRecordIsLeftAsItWas() {
     assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE V SET li[0] = 'abc' WHERE tag = 'nested'")))
         .hasMessageContaining("property 'li'").rootCause().hasMessageContaining("abc");

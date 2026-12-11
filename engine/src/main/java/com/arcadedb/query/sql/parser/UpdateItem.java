@@ -143,9 +143,9 @@ public class UpdateItem extends SimpleNode {
       // LIST OF / MAP OF type here, as the same element of a whole-value write is, since this write never reaches
       // MutableDocument.set() (issue #14979). Only for a modifier that writes an element of that collection (an index or a range
       // of a List, a key of a Map): a write the target refuses or ignores keeps the error it had
-      final Object element = writesCollectionElement(val) && doc.isElement() && doc.toElement() instanceof MutableDocument record ?
-          record.convertCollectionElement(propName, newValue) :
-          newValue;
+      Object element = newValue;
+      if (writesCollectionElement(val) && doc.isElement() && doc.toElement() instanceof MutableDocument record)
+        element = record.convertCollectionElement(propName, newValue);
       leftModifier.setValue(doc, val, element, context);
       // SET m.k = v / SET l[0] = v reach into the Map or List the record already holds and write into it, without
       // ever going through MutableDocument.set() - so the owner never learns it changed and SaveElementStep skips
