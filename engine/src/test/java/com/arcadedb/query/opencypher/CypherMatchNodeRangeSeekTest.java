@@ -61,8 +61,8 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-class CypherMatchNodeRangeSeekIssue12664Test {
-  private static final String PATH = "target/databases/CypherMatchNodeRangeSeekIssue12664Test";
+class CypherMatchNodeRangeSeekTest {
+  private static final String PATH = "target/databases/CypherMatchNodeRangeSeekTest";
   private static final int    ROWS = 1000;
 
   /** One row per type, holding what each property type holds. */
@@ -363,11 +363,11 @@ class CypherMatchNodeRangeSeekIssue12664Test {
   }
 
   /**
-   * A bound the key type rounds would start or end the range one key off: {@code > 0.1000000001} sought as {@code > 0.1f} misses
-   * the vertex that holds 0.1f. Such a bound is left to the walk.
+   * A bound the key type rounds must not start or end the range one key off: the range is read between the keys that bound the
+   * same vertices as the comparison of the values does, by the step as by the optimizer's scan.
    */
   @Test
-  void aBoundTheKeyTypeRoundsIsNotSought() {
+  void aBoundTheKeyTypeRoundsAnswersAsTheWalk() {
     final Map<String, Object> stored = new LinkedHashMap<>();
     stored.put("FLOAT", 0.1f);
     stored.put("DOUBLE", 0.1d);
@@ -390,26 +390,32 @@ class CypherMatchNodeRangeSeekIssue12664Test {
     for (final String property : stored.keySet())
       for (final Object operand : operands)
         for (final String operator : new String[] { ">", ">=", "<", "<=" }) {
-          final String statement = "WITH $x AS x MATCH (n:%s) WHERE n.p " + operator + " x RETURN n.id AS id";
-          final String indexed = run(String.format(statement, "I_" + property), Map.of("x", operand));
-          final String scanned = run(String.format(statement, "N_" + property), Map.of("x", operand));
-          if (!indexed.equals(scanned))
-            differences.add(property + " " + operator + " " + operand.getClass().getSimpleName() + " " + operand + " | " + indexed
-                + " | " + scanned);
+          // the step plan, and the optimizer's scan, which reads its range between the same keys
+          for (final String statement : new String[] { "WITH $x AS x MATCH (n:%s) WHERE n.p " + operator + " x RETURN n.id AS id",
+              "MATCH (n:%s) WHERE n.p " + operator + " $x RETURN n.id AS id" }) {
+            final String indexed = run(String.format(statement, "I_" + property), Map.of("x", operand));
+            final String scanned = run(String.format(statement, "N_" + property), Map.of("x", operand));
+            if (!indexed.equals(scanned))
+              differences.add(statement.substring(0, 5) + " " + property + " " + operator + " " + operand.getClass().getSimpleName() + " "
+                  + operand + " | " + indexed + " | " + scanned);
+          }
         }
-    assertThat(differences).as("property, operator and operand | with the index | without the index").isEmpty();
+    assertThat(differences).as("plan, property, operator and operand | with the index | without the index").isEmpty();
   }
 
   /**
    * The walk compares a floating point bound with a key of another floating point type in its own way: a DECIMAL against a double
    * in double precision, a DOUBLE against a float as the float it narrows to, and an infinity against a DECIMAL that no key of the
-   * index can be built from. The index orders the keys exactly, so those bounds are left to the walk too.
+   * index can be built from. The index orders the keys exactly, so the range of such a bound reads the keys next to it too, and the
+   * WHERE keeps the vertices the comparison selects: in the step plan and in the optimizer's scan, where {@code n.d >= $float} on
+   * a DOUBLE key lost the doubles just below the float.
    */
   @Test
   void aFloatingPointBoundOfAnotherTypeThanTheKeyAnswersAsTheWalk() {
     final Map<String, List<Object>> stored = new LinkedHashMap<>();
-    stored.put("FLOAT", List.of(0.1f, 0.5f, Math.nextUp(0.1f), Math.nextDown(0.5f)));
-    stored.put("DOUBLE", List.of(0.1d, 0.0999999999d, 0.1000000001d, (double) 0.1f, 0.5d, Math.nextUp(0.5d), Math.nextDown(0.5d)));
+    stored.put("FLOAT", List.of(0.1f, 0.5f, Math.nextUp(0.1f), Math.nextDown(0.1f), Math.nextDown(0.5f), Math.nextUp(0.5f)));
+    stored.put("DOUBLE", List.of(0.1d, 0.0999999999d, 0.1000000001d, (double) 0.1f, 0.5d, Math.nextUp(0.5d), Math.nextDown(0.5d),
+        Math.nextUp(0.1d), Math.nextDown(0.1d), (double) Math.nextUp(0.1f), (double) Math.nextDown(0.1f)));
     stored.put("DECIMAL", List.of(new BigDecimal("0.1"), new BigDecimal("1"), new BigDecimal("0.5"),
         new BigDecimal("0.50000000000000000001"), new BigDecimal("0.49999999999999999999")));
     for (final Map.Entry<String, List<Object>> entry : stored.entrySet())
@@ -426,20 +432,25 @@ class CypherMatchNodeRangeSeekIssue12664Test {
         });
       }
 
-    final List<Object> operands = List.of(0.1d, 0.1f, 0.5d, 0.5f, (double) 0.1f, 0.0999999999d, new BigDecimal("0.5"),
-        new BigDecimal("0.1"), Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 1);
+    final List<Object> operands = List.of(0.1d, 0.1f, 0.5d, 0.5f, (double) 0.1f, 0.0999999999d, 0.1000000001d, Math.nextUp(0.1d),
+        Math.nextDown(0.1d), Math.nextUp(0.1f), Math.nextDown(0.1f), new BigDecimal("0.5"), new BigDecimal("0.1"),
+        new BigDecimal("0.1000000000000000001"), new BigDecimal("0.0999999999999999999"), new BigDecimal(0.1d), new BigDecimal(0.1f),
+        Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 1);
     final List<String> differences = new ArrayList<>();
     for (final String property : stored.keySet())
       for (final Object operand : operands)
         for (final String operator : new String[] { ">", ">=", "<", "<=" }) {
-          final String statement = "WITH $x AS x MATCH (n:%s) WHERE n.p " + operator + " x RETURN n.id AS id";
-          final String indexed = run(String.format(statement, "I_" + property), Map.of("x", operand));
-          final String scanned = run(String.format(statement, "N_" + property), Map.of("x", operand));
-          if (!indexed.equals(scanned))
-            differences.add(property + " " + operator + " " + operand.getClass().getSimpleName() + " " + operand + " | " + indexed
-                + " | " + scanned);
+          // the step plan, and the optimizer's scan, which reads its range between the same keys
+          for (final String statement : new String[] { "WITH $x AS x MATCH (n:%s) WHERE n.p " + operator + " x RETURN n.id AS id",
+              "MATCH (n:%s) WHERE n.p " + operator + " $x RETURN n.id AS id" }) {
+            final String indexed = run(String.format(statement, "I_" + property), Map.of("x", operand));
+            final String scanned = run(String.format(statement, "N_" + property), Map.of("x", operand));
+            if (!indexed.equals(scanned))
+              differences.add(statement.substring(0, 5) + " " + property + " " + operator + " " + operand.getClass().getSimpleName() + " "
+                  + operand + " | " + indexed + " | " + scanned);
+          }
         }
-    assertThat(differences).as("property, operator and operand | with the index | without the index").isEmpty();
+    assertThat(differences).as("plan, property, operator and operand | with the index | without the index").isEmpty();
   }
 
   /**

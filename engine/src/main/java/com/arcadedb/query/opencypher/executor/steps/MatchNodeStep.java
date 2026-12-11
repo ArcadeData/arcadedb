@@ -1845,7 +1845,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * <p>
    * The WHERE filter still runs on every record the range yields, so the range only has to hold every vertex the walk would have
    * answered, and each bound narrows it on its own: a bound that cannot be told here, or is not of the kind of the key (a string
-   * against a numeric key, a number a DOUBLE key rounds, a Cypher temporal value) is left out, never read as a key. A null bound is
+   * against a numeric key, a Cypher temporal value) is left out, never read as a key. A null bound is
    * not "no bound" either: the predicate is null for every vertex, so the AND chain it belongs to is true for none and the method
    * answers no candidate, which is what the walk would have come to after reading the whole label. With no bound left on any
    * indexed property the method returns null and the walk answers.

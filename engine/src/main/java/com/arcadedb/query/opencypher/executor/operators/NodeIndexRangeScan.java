@@ -54,7 +54,6 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.BinaryTypes;
 
-import java.math.BigDecimal;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1000,6 +999,20 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         upperInclusive = true;
       }
     }
+    // A FLOAT bound on a DOUBLE key is equal to every double that narrows to it, which the index holds under keys of their own on
+    // both sides of the one the bound widens to: the range reads the doubles up to the floats next to the bound, inclusive, and
+    // the comparison of the query evaluated on each vertex keeps the ones it selects. Read as the one key, n.d >= $float lost the
+    // doubles just below the float, which the comparison accepts (issue #12664)
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DOUBLE) {
+      if (lowerBound instanceof Float lower && Float.isFinite(lower)) {
+        lowerBound = (double) Math.nextDown(lower);
+        lowerInclusive = true;
+      }
+      if (upperBound instanceof Float upper && Float.isFinite(upper)) {
+        upperBound = (double) Math.nextUp(upper);
+        upperInclusive = true;
+      }
+    }
     // 11.5 < n.i < 11.9 maps to 12 <= n.i <= 11, which no key satisfies
     if (leadingKeyType >= 0 && lowerBound instanceof Number lower && upperBound instanceof Number upper
         && !IntegralKeyBound.isInexact(leadingKeyType, lower) && !IntegralKeyBound.isInexact(leadingKeyType, upper)
@@ -1009,10 +1022,11 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /**
-   * Whether {@code bound} is a value of the kind the leading key of {@code typeIndex} holds (a number for a numeric key, a string
-   * for a STRING one, a boolean, a native temporal) that the key can be compared with exactly. Stricter than what
-   * {@link #keyBounds} lets through, which reads a bound of a kind it does not know as one of the key: a reader that can leave
-   * the predicate to a walk of the label asks this first, and walks for a bound that is not one (issue #12664).
+   * Whether {@code bound} is a value of the kind the leading key of {@code typeIndex} holds: a number for a numeric key, a string
+   * for a STRING one, a boolean, a native temporal. Stricter than what {@link #keyBounds} lets through, which reads a bound of a
+   * kind it does not know as one of the key: a reader that can leave the predicate to a walk of the label asks this first, and
+   * walks for a bound that is not one (issue #12664). A number the key type rounds is of the kind: {@link #keyBounds} moves it
+   * onto the keys that bound the same vertices, for this reader as for the scan.
    */
   public static boolean isBoundOfKeyKind(final TypeIndex typeIndex, final Object bound) {
     final Type[] keyTypes = typeIndex.getKeyTypes();
@@ -1021,38 +1035,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     if (bound instanceof Double d && d.isNaN() || bound instanceof Float f && f.isNaN())
       return false; // compares with nothing, and no key range says so
     final int keyCategory = categoryOf(keyTypes[0]);
-    return keyCategory != 0 && keyCategory == categoryOfBound(bound) && boundMatchesIndexKey(keyTypes[0], bound)
-        && isHeldExactly(keyTypes[0], bound);
-  }
-
-  /**
-   * Whether a fractional bound survives the conversion to a FLOAT, DOUBLE or DECIMAL key unchanged. One that does not is rounded
-   * onto a neighbouring key, and the range then starts or ends one key off: {@code n.f > 0.1000000001} on a FLOAT key is sought
-   * as {@code > 0.1f} and misses the vertex that holds 0.1f, which the comparison of the values accepts. A floating point bound
-   * the comparison of the values reads more loosely than the order of the keys does is not held exactly either.
-   */
-  private static boolean isHeldExactly(final Type keyType, final Object bound) {
-    // A DECIMAL key is ordered exactly, and the comparison of the values reads it against a double or a float in double
-    // precision: 0.50000000000000000001 <= 0.5d holds there and not in the index. An infinity is no DECIMAL key at all.
-    if (keyType == Type.DECIMAL && (bound instanceof Double || bound instanceof Float))
-      return false;
-    if (bound instanceof Double d)
-      return keyType != Type.FLOAT || (double) d.floatValue() == d;
-    // a DOUBLE value equals a float bound when it narrows to it, so the doubles on both sides of the float are in the range
-    if (bound instanceof Float)
-      return keyType != Type.DOUBLE;
-    if (bound instanceof BigDecimal decimal) {
-      // the exact binary expansion of the key is what is compared: its shortest text (BigDecimal.valueOf) would read 0.1 as held
-      if (keyType == Type.DOUBLE) {
-        final double d = decimal.doubleValue();
-        return !Double.isInfinite(d) && new BigDecimal(d).compareTo(decimal) == 0; // NOPMD: the exact expansion, on purpose
-      }
-      if (keyType == Type.FLOAT) {
-        final float f = decimal.floatValue();
-        return !Float.isInfinite(f) && new BigDecimal(f).compareTo(decimal) == 0; // NOPMD: the exact expansion, on purpose
-      }
-    }
-    return true;
+    return keyCategory != 0 && keyCategory == categoryOfBound(bound) && boundMatchesIndexKey(keyTypes[0], bound);
   }
 
   /**
