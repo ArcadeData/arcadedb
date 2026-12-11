@@ -60,6 +60,27 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
    */
   static final int VISITED_ENTRY_BYTES = 24;
 
+  /**
+   * What one record visited costs the heap when the walk also keeps the smallest depth it reached it at and whether it was
+   * emitted: the slot in {@link #traversed}, an entry of {@link #bestDepthByRid} (a hash entry, its RID, its depth) and a slot
+   * of the strategy's emitted set.
+   */
+  static final int DEPTH_TRACKED_ENTRY_BYTES = 2 * VISITED_ENTRY_BYTES + HeapEstimator.HASH_ENTRY_BYTES + 3 * HeapEstimator.OBJECT_BYTES;
+
+  /**
+   * Whether the depth a record is reached at decides what the walk expands from it: a MAXDEPTH, or a WHILE that reads a
+   * variable ({@code $depth}, {@code $path}, {@code $stack}, or any other, to stay on the safe side). The entry points arrive
+   * from the previous step in blocks, and a record an earlier block reached through a path of d hops is still an entry point of
+   * its own block, where it starts at depth 0: in such a walk what lies within the bound of it but beyond the bound of the first
+   * path is reached only if it is walked again (issue #15109). In any other walk the first visit of a record expanded everything
+   * it reaches, so walking it again finds nothing new and only costs: a later block's entry point visited already is skipped.
+   */
+  protected final boolean depthSensitive;
+
+  // The smallest depth each record was reached at, for the walks that re-walk a record a shorter path reaches (see
+  // improvesDepth). Allocated on first use, so a walk that never needs it pays nothing.
+  private Map<RID, Integer> bestDepthByRid;
+
   // What a TRAVERSE holds is charged to the heap budget all queries share, in two parts:
   // - the visited set, the buffer it holds for its whole life: one entry per record reached, released only when the step
   //   closes (issue #9792);
@@ -83,6 +104,43 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
     this.postFilter = postFilter;
     this.maxDepth = maxDepth;
     this.projections = projections.stream().map(TraverseProjectionItem::copy).collect(Collectors.toList());
+    this.depthSensitive = maxDepth != null || (whileClause != null && !SelectExecutionPlanner.variableNamesIn(whileClause.toString()).isEmpty());
+  }
+
+  /**
+   * Whether a row of the previous step holding the record {@code rid} starts a walk of its own, at depth 0. A depth-sensitive
+   * walk starts one whenever no path reached the record at depth 0 yet, even one visited already (see {@link #depthSensitive});
+   * any other walk only from a record not visited yet.
+   */
+  protected final boolean startsAWalk(final RID rid) {
+    return depthSensitive ? improvesDepth(rid, 0) : !traversed.contains(rid);
+  }
+
+  /**
+   * Records {@code depth} as the smallest depth {@code rid} was reached at and returns true when it strictly improves on any
+   * depth recorded before, so the caller queues the record to be walked (again). Returns false when a path of equal or smaller
+   * depth was recorded already.
+   */
+  protected final boolean improvesDepth(final RID rid, final int depth) {
+    if (bestDepthByRid == null)
+      bestDepthByRid = new HashMap<>();
+    final Integer previous = bestDepthByRid.get(rid);
+    if (previous != null && previous <= depth)
+      return false;
+    bestDepthByRid.put(rid, depth);
+    return true;
+  }
+
+  /** The smallest depth {@code rid} was reached at, or {@code null} when none was recorded. */
+  protected final Integer bestDepth(final RID rid) {
+    return bestDepthByRid == null ? null : bestDepthByRid.get(rid);
+  }
+
+  /** Records {@code depth} as the depth {@code rid} was reached at, whatever was recorded before. */
+  protected final void setBestDepth(final RID rid, final int depth) {
+    if (bestDepthByRid == null)
+      bestDepthByRid = new HashMap<>();
+    bestDepthByRid.put(rid, depth);
   }
 
   @Override

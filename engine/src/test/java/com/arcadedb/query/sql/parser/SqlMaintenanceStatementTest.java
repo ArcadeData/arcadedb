@@ -20,21 +20,38 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.engine.BackupDirectoryResolver;
+import com.arcadedb.engine.DatabaseChecker;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.OperationProgressRegistry;
+import com.arcadedb.event.AfterRecordDeleteListener;
+import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Nested;
-import org.junit.jupiter.api.Test;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -620,6 +637,410 @@ class SqlMaintenanceStatementTest {
 
       // the archive is written and the caller is being told so: a directory that could not be pruned is an operational problem
       BackupDirectoryResolver.applyRetentionAfterBackup(database, "./target/backups-9844");
+    }
+  }
+
+  /**
+   * Issue #11781: CHECK DATABASE (with or without FIX), CHECK DATABASE COMPRESS and ALIGN DATABASE rolled the caller's open
+   * transaction back before they ran, so the writes made earlier in it were lost and the next statement failed with "Transaction
+   * not begun". They now run outside it, as COMPACT INDEX does since #11580, and leave it as it was. BACKUP DATABASE shares the
+   * same rule; it needs the integration module and is covered there.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class MaintenanceKeepsCallerTransaction extends TestHelper {
+
+    @BeforeEach
+    void createSchema() {
+      database.command("sql", "CREATE DOCUMENT TYPE D");
+      database.command("sql", "CREATE PROPERTY D.id INTEGER");
+      database.command("sql", "CREATE INDEX ON D (id) UNIQUE");
+    }
+
+    // Regression: #11781
+    @Test
+    void maintenanceStatementsInsideAJavaTransactionKeepIt() {
+      int id = 0;
+      for (final String statement : new String[] { "CHECK DATABASE", "CHECK DATABASE FIX", "CHECK DATABASE COMPRESS",
+          "CHECK DATABASE TYPE D", "COMPACT INDEX `D[id]`" }) {
+        final int first = ++id;
+        final int second = ++id;
+        final long before = count();
+        database.transaction(() -> {
+          database.command("sql", "INSERT INTO D SET id = ?", first).close();
+          try (final ResultSet rs = database.command("sql", statement)) {
+            assertThat(rs.hasNext()).as(statement).isTrue();
+          }
+          assertThat(database.isTransactionActive()).as("the transaction is still open after " + statement).isTrue();
+          database.command("sql", "INSERT INTO D SET id = ?", second).close();
+        });
+        assertThat(count()).as("both writes around " + statement + " are committed").isEqualTo(before + 2);
+      }
+    }
+
+    // Regression: #11781
+    @Test
+    void maintenanceStatementsInsideAScriptTransactionKeepIt() {
+      int id = 100;
+      for (final String statement : new String[] { "CHECK DATABASE", "CHECK DATABASE FIX", "CHECK DATABASE COMPRESS" }) {
+        final long before = count();
+        database.command("sqlscript",
+            "BEGIN; INSERT INTO D SET id = " + (++id) + "; " + statement + "; INSERT INTO D SET id = " + (++id) + "; COMMIT;").close();
+        assertThat(count()).as("both writes around " + statement + " are committed").isEqualTo(before + 2);
+      }
+    }
+
+    // Regression: #11781
+    @Test
+    void checkerApiInsideATransactionKeepsIt() {
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO D SET id = 1000").close();
+        final Map<String, Object> result = new DatabaseChecker(database).check();
+        assertThat(result).containsKey("autoFix");
+        new DatabaseChecker(database).compress();
+        assertThat(database.isTransactionActive()).isTrue();
+        database.command("sql", "INSERT INTO D SET id = 1001").close();
+      });
+      assertThat(count()).isEqualTo(2);
+    }
+
+    // Regression: #11781
+    @Test
+    void checkReportsTheCommittedDatabaseNotTheCallersPendingChanges() {
+      database.transaction(() -> database.command("sql", "INSERT INTO D SET id = 1").close());
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO D SET id = 2").close();
+        try (final ResultSet rs = database.command("sql", "CHECK DATABASE TYPE D")) {
+          assertThat(rs.next().<Number>getProperty("totalActiveRecords").longValue()).isEqualTo(1L);
+        }
+      });
+      assertThat(count()).isEqualTo(2);
+    }
+
+    // Regression: #11781
+    /**
+     * A caller holding explicit locks is refused at once: the maintenance commits would wait for its locked files while it waits
+     * for them, ending only with a lock timeout (review of #12412).
+     */
+    @Test
+    void maintenanceInsideATransactionHoldingExplicitLocksIsRefused() {
+      database.transaction(() -> {
+        database.command("sql", "LOCK TYPE D").close();
+        database.command("sql", "INSERT INTO D SET id = 1").close();
+        assertThatThrownBy(() -> database.command("sql", "CHECK DATABASE COMPRESS").close()).isInstanceOf(
+            CommandParsingException.class).hasMessageContaining("explicit locks");
+        assertThat(database.isTransactionActive()).isTrue();
+      });
+      assertThat(count()).isEqualTo(1);
+    }
+
+    // Regression: #11781
+    @Test
+    void alignDatabaseIsRefusedAsAClientErrorAndKeepsTheTransaction() {
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO D SET id = 1").close();
+        // issue #11796: no database aligns replicas, refused with a message saying so instead of a bare
+        // UnsupportedOperationException (HTTP 500)
+        assertThatThrownBy(() -> database.command("sql", "ALIGN DATABASE").close()).isInstanceOf(CommandParsingException.class)
+            .hasMessageContaining(AlignDatabaseStatement.ALIGN_DATABASE_NOT_SUPPORTED);
+        assertThat(database.isTransactionActive()).isTrue();
+        database.command("sql", "INSERT INTO D SET id = 2").close();
+      });
+      assertThat(count()).isEqualTo(2);
+    }
+
+    private long count() {
+      try (final ResultSet rs = database.query("sql", "SELECT count() AS c FROM D")) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+
+  /**
+   * Issue #12845: {@code CHECK DATABASE BUCKET <id>} handed the checker a parser node that never equalled a bucket name, so the
+   * bucket was skipped, and an unknown TYPE or BUCKET name reported a clean empty database. With both TYPE and BUCKET, every
+   * identifier was taken as a type name, so the BUCKET clause was lost.
+   */
+  @Nested
+  class CheckDatabaseScope extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.command("sql", "CREATE VERTEX TYPE V");
+      database.command("sql", "CREATE VERTEX TYPE W");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO V SET a = 1").close();
+        database.command("sql", "INSERT INTO V SET a = 2").close();
+        database.command("sql", "INSERT INTO W SET a = 3").close();
+      });
+    }
+
+    // Regression: #12845
+    @Test
+    void aBucketIsCheckedWhetherNamedByNameOrId() {
+      final int bucketId = database.getSchema().getType("V").getBuckets(false).getFirst().getFileId();
+      final String bucketName = database.getSchema().getBucketById(bucketId).getName();
+
+      assertThat(records("CHECK DATABASE BUCKET " + bucketName)).isEqualTo(2);
+      assertThat(records("CHECK DATABASE BUCKET " + bucketId)).isEqualTo(2);
+      assertThat(records("CHECK DATABASE TYPE V")).isEqualTo(2);
+      assertThat(records("CHECK DATABASE")).isEqualTo(3);
+    }
+
+    // Regression: #12845
+    @Test
+    void typeAndBucketTogetherCheckTheirIntersection() {
+      final int vBucketId = database.getSchema().getType("V").getBuckets(false).getFirst().getFileId();
+      final String vBucketName = database.getSchema().getBucketById(vBucketId).getName();
+      final String wBucketName = database.getSchema().getType("W").getBuckets(false).getFirst().getName();
+
+      assertThat(records("CHECK DATABASE TYPE V BUCKET " + vBucketName)).isEqualTo(2);
+      assertThat(records("CHECK DATABASE TYPE V BUCKET " + vBucketId)).isEqualTo(2);
+      assertThat(records("CHECK DATABASE TYPE V, W BUCKET " + wBucketName)).isEqualTo(1);
+      assertThat(records("CHECK DATABASE TYPE V BUCKET " + wBucketName)).isEqualTo(0);
+    }
+
+    // Regression: #12845
+    @Test
+    void identifiersAfterBucketAreBucketNames() {
+      final CheckDatabaseStatement stmt = (CheckDatabaseStatement) new StatementCache(database, 10).get(
+          "CHECK DATABASE TYPE V, W BUCKET V_0, 7, W_0");
+
+      assertThat(stmt.types.stream().map(Identifier::getStringValue)).containsExactlyInAnyOrder("V", "W");
+      assertThat(stmt.buckets.stream().filter(b -> b.bucketName != null).map(BucketIdentifier::getValue))
+          .containsExactlyInAnyOrder("V_0", "W_0");
+      assertThat(stmt.buckets.stream().filter(b -> b.bucketId != null).map(b -> b.bucketId.getValue().intValue()))
+          .containsExactly(7);
+    }
+
+    // Regression: #12845
+    @Test
+    void aScopeThatNamesNothingIsRefused() {
+      assertThatThrownBy(() -> records("CHECK DATABASE TYPE Nope")).isInstanceOf(SchemaException.class);
+      assertThatThrownBy(() -> records("CHECK DATABASE TYPE v")).isInstanceOf(SchemaException.class);
+      assertThatThrownBy(() -> records("CHECK DATABASE BUCKET Nope_0")).isInstanceOf(SchemaException.class);
+      assertThatThrownBy(() -> records("CHECK DATABASE BUCKET 9999")).isInstanceOf(SchemaException.class);
+      assertThatThrownBy(() -> records("CHECK DATABASE TYPE V BUCKET Nope_0")).isInstanceOf(SchemaException.class);
+    }
+
+    private long records(final String sql) {
+      try (final ResultSet rs = database.command("sql", sql)) {
+        return rs.next().<Number>getProperty("totalActiveRecords").longValue();
+      }
+    }
+  }
+
+  /**
+   * A {@code TRUNCATE} deletes what its scan found, one record at a time. A record a concurrent transaction deleted and
+   * committed after the scan found it used to fail the whole statement with a {@code RecordNotFoundException} for a record the
+   * statement never named, which no caller retries (issue #11731). It is the conflict a {@code DELETE FROM} reports in the same
+   * position: a retryable {@code ConcurrentModificationException}, and the retry truncates what is left.
+   */
+  @Nested
+  class TruncateConcurrentDelete extends TestHelper {
+
+    // Regression: #11731
+    @Test
+    void aRecordAnotherTransactionDeletedAfterTheScanIsARetryableConflict() {
+      final RID[] rids = createThree(false);
+
+      database.begin();
+      final List<Record> found = scanAll();
+
+      // ANOTHER TRANSACTION DELETES ONE OF THE RECORDS THE SCAN FOUND AND COMMITS, BEFORE THE TRUNCATE REACHES IT
+      deleteInAnotherTransaction(rids[1]);
+
+      final RuntimeException failure = deleteAll(found);
+      database.rollback();
+
+      assertThat(failure).isInstanceOf(ConcurrentModificationException.class).isInstanceOf(NeedRetryException.class);
+      assertThat(failure.getCause()).isInstanceOf(RecordNotFoundException.class);
+      assertThat(((RecordNotFoundException) failure.getCause()).getRID()).isEqualTo(rids[1]);
+
+      // THE RETRY READS AGAIN, NO LONGER SEES THE RECORD AND DELETES THE REST
+      database.begin();
+      final List<Record> left = new ArrayList<>();
+      database.scanType("T", false, left::add);
+      assertThat(left).hasSize(2);
+      assertThat(deleteAll(left)).isNull();
+      database.commit();
+
+      assertThat(countAll()).isZero();
+    }
+
+    // Regression: #11731
+    @Test
+    void truncateTypeInTheCallerTransactionRacingADeleteIsARetryableConflict() {
+      statementRacingADelete(false, "TRUNCATE TYPE T UNSAFE", true);
+    }
+
+    // Regression: #11731
+    @Test
+    void truncateTypeInItsOwnTransactionRacingADeleteIsARetryableConflict() {
+      statementRacingADelete(false, "TRUNCATE TYPE T UNSAFE", false);
+    }
+
+    // Regression: #11731
+    @Test
+    void truncateOfAVertexTypeRacingADeleteIsARetryableConflict() {
+      statementRacingADelete(true, "TRUNCATE TYPE T UNSAFE", true);
+    }
+
+    // Regression: #11731
+    @Test
+    void truncateBucketInTheCallerTransactionRacingADeleteIsARetryableConflict() {
+      statementRacingADelete(false, null, true);
+    }
+
+    // Regression: #11731
+    @Test
+    void truncateBucketInItsOwnTransactionRacingADeleteIsARetryableConflict() {
+      statementRacingADelete(false, null, false);
+    }
+
+    /**
+     * Runs the statement itself. The concurrent delete is committed from a before-delete listener of the first record the
+     * statement deletes, on a record its scan has not reached yet: after the scan read the page, before the delete gets there.
+     *
+     * @param statement {@code null} for the {@code TRUNCATE BUCKET} of the bucket holding the records
+     */
+    private void statementRacingADelete(final boolean vertices, final String statement, final boolean inCallerTransaction) {
+      final RID[] rids = createThree(vertices);
+      final String sql = statement != null ?
+          statement :
+          "TRUNCATE BUCKET " + database.getSchema().getBucketById(rids[0].getBucketId()).getName();
+
+      final AtomicReference<RID> victim = new AtomicReference<>();
+      database.getSchema().getType("T").getEvents().registerListener((BeforeRecordDeleteListener) record -> {
+        final RID first = record.getIdentity();
+        if (victim.compareAndSet(null, first.equals(rids[2]) ? rids[0] : rids[2]))
+          deleteInAnotherTransaction(victim.get());
+        return true;
+      });
+
+      if (inCallerTransaction)
+        database.begin();
+      try {
+        assertThatThrownBy(() -> database.command("sql", sql)).isInstanceOf(ConcurrentModificationException.class)
+            .hasMessageContaining(victim.get().toString());
+      } finally {
+        if (inCallerTransaction)
+          database.rollback();
+      }
+
+      // NOTHING OF THE FAILED ATTEMPT IS LEFT BEHIND: THE TWO RECORDS THE CONCURRENT TRANSACTION DID NOT DELETE ARE STILL THERE
+      assertThat(database.isTransactionActive()).isFalse();
+      assertThat(countAll()).isEqualTo(2);
+
+      // THE RETRY, AS THE HTTP HANDLER RUNS IT FOR A ConcurrentModificationException
+      database.command("sql", sql);
+      assertThat(countAll()).isZero();
+    }
+
+    // Regression: #11731
+    @Test
+    void anotherRecordFoundMissingDuringTheDeleteFailsTheTruncate() {
+      final RID[] rids = createThree(false);
+      final RID elsewhere = new RID(rids[0].getBucketId(), 1_000_000L);
+      database.getSchema().getType("T").getEvents().registerListener((BeforeRecordDeleteListener) record -> {
+        if (record.getIdentity().equals(rids[1]))
+          throw new RecordNotFoundException("Record " + elsewhere + " not found", elsewhere);
+        return true;
+      });
+
+      database.begin();
+      final RuntimeException failure = deleteAll(scanAll());
+      database.rollback();
+
+      assertThat(failure).isInstanceOf(RecordNotFoundException.class);
+      assertThat(((RecordNotFoundException) failure).getRID()).isEqualTo(elsewhere);
+      assertThat(database.existsRecord(rids[1])).isTrue();
+    }
+
+    // Regression: #11731
+    @Test
+    void aListenerRefusingTheDeleteWithTheSameRidFailsTheTruncate() {
+      final RID[] rids = createThree(false);
+      database.getSchema().getType("T").getEvents().registerListener((BeforeRecordDeleteListener) record -> {
+        if (record.getIdentity().equals(rids[1]))
+          throw new RecordNotFoundException("Record " + rids[1] + " not found", rids[1]);
+        return true;
+      });
+
+      database.begin();
+      final RuntimeException failure = deleteAll(scanAll());
+      database.rollback();
+
+      // THE RECORD IS STILL THERE: THE EXCEPTION CAME FROM THE LISTENER, NOT FROM A CONCURRENT DELETE
+      assertThat(failure).isInstanceOf(RecordNotFoundException.class);
+      assertThat(((RecordNotFoundException) failure).getRID()).isEqualTo(rids[1]);
+      assertThat(database.existsRecord(rids[1])).isTrue();
+    }
+
+    // Regression: #11731
+    @Test
+    void anAfterDeleteListenerFailingWithTheSameRidFailsTheTruncate() {
+      final RID[] rids = createThree(false);
+      database.getSchema().getType("T").getEvents().registerListener((AfterRecordDeleteListener) record -> {
+        if (record.getIdentity().equals(rids[1]))
+          throw new RecordNotFoundException("Record " + rids[1] + " not found", rids[1]);
+      });
+
+      database.begin();
+      final RuntimeException failure = deleteAll(scanAll());
+      database.rollback();
+
+      // THE SLOT IS FREE ONLY BECAUSE THIS TRANSACTION DELETED THE RECORD BEFORE THE LISTENER RAN: NOT A CONCURRENT DELETE
+      assertThat(failure).isInstanceOf(RecordNotFoundException.class);
+      assertThat(((RecordNotFoundException) failure).getRID()).isEqualTo(rids[1]);
+      assertThat(database.existsRecord(rids[1])).isTrue();
+    }
+
+    private RID[] createThree(final boolean vertices) {
+      database.transaction(() -> {
+        if (vertices)
+          database.getSchema().createVertexType("T");
+        else
+          database.getSchema().createDocumentType("T");
+      });
+      final RID[] rids = new RID[3];
+      database.transaction(() -> {
+        for (int i = 0; i < rids.length; i++)
+          rids[i] = (vertices ? database.newVertex("T") : database.newDocument("T")).set("v", i).save().getIdentity();
+      });
+      return rids;
+    }
+
+    private void deleteInAnotherTransaction(final RID rid) {
+      final FutureTask<Void> concurrent = new FutureTask<>(() -> database.transaction(() -> rid.getRecord().delete()), null);
+      new Thread(concurrent).start();
+      try {
+        concurrent.get();
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      } catch (final ExecutionException e) {
+        throw new IllegalStateException(e.getCause());
+      }
+    }
+
+    private long countAll() {
+      return database.query("sql", "SELECT count(@rid) AS c FROM T").next().<Long>getProperty("c");
+    }
+
+    private List<Record> scanAll() {
+      final List<Record> found = new ArrayList<>();
+      database.scanType("T", false, record -> found.add(record));
+      assertThat(found).hasSize(3);
+      return found;
+    }
+
+    private RuntimeException deleteAll(final List<Record> found) {
+      return TruncateRecordDeleter.deleteAll(database, 0, callback -> {
+        for (final Record record : found)
+          if (!callback.test(record))
+            return;
+      });
     }
   }
 }

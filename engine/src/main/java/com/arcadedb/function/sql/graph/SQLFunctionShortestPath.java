@@ -19,7 +19,6 @@
 package com.arcadedb.function.sql.graph;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
@@ -34,8 +33,6 @@ import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.MultiValue;
-import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.math.SQLFunctionMathAbstract;
 import com.arcadedb.query.sql.executor.WorkGuard;
@@ -121,49 +118,8 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
     // THE INCOMING SIDE OF A UNIDIRECTIONAL TYPE IS ANSWERED ONLY FOR A PATTERN (A CYPHER shortestPath()), AS FOR in()
     shortestPathContext.commandContext = IncomingEdgeLookup.isWalkingPattern() ? context : null;
 
-    Object source = params[0];
-    if (MultiValue.isMultiValue(source)) {
-      if (MultiValue.getSize(source) > 1)
-        throw new IllegalArgumentException("Only one sourceVertex is allowed");
-      source = MultiValue.getFirstValue(source);
-      if (source instanceof Result result && result.isElement()) {
-        source = result.getElement().get();
-      }
-    }
-
-    //    source = record.get((String) source);
-
-    if (source instanceof Identifiable identifiable) {
-      final Document elem = (Document) identifiable.getRecord();
-      if (!(elem instanceof Vertex))
-        throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-
-      shortestPathContext.sourceVertex = (Vertex) elem;
-    } else {
-      throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-    }
-
-    Object dest = params[1];
-    if (MultiValue.isMultiValue(dest)) {
-      if (MultiValue.getSize(dest) > 1)
-        throw new IllegalArgumentException("Only one destinationVertex is allowed");
-      dest = MultiValue.getFirstValue(dest);
-      if (dest instanceof Result result && result.isElement()) {
-        dest = result.getElement().get();
-      }
-    }
-
-    //    dest = record.get((String) dest);
-
-    if (dest instanceof Identifiable identifiable1) {
-      final Document elem = (Document) identifiable1.getRecord();
-      if (!(elem instanceof Vertex vertex))
-        throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-
-      shortestPathContext.destinationVertex = vertex;
-    } else {
-      throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-    }
+    shortestPathContext.sourceVertex = SQLFunctionPathFinder.toVertex(params[0], null, "sourceVertex");
+    shortestPathContext.destinationVertex = SQLFunctionPathFinder.toVertex(params[1], null, "destinationVertex");
 
     if (shortestPathContext.sourceVertex.equals(shortestPathContext.destinationVertex)) {
       final List<RID> result = new ArrayList<>(1);
