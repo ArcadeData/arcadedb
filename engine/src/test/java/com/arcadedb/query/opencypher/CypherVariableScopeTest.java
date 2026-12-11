@@ -179,9 +179,11 @@ class CypherVariableScopeTest {
      */
     @Test
     void unwindListExpressionIsCheckedAgainstTheScopeBeforeItsOwnVariableIsRebound() {
+      // the re-declaration of m is itself refused since #13889 ("Variable `m` already declared", as in Neo4j): either refusal
+      // is the statement's, what may not happen is that type() reads m as the UNWIND element
       assertThatThrownBy(() -> database.query("opencypher", "MATCH (m:P) UNWIND [type(m)] AS m RETURN m"))
           .isInstanceOf(CommandParsingException.class)
-          .hasMessageContaining("type() requires a relationship argument, got node");
+          .hasMessageMatching("(?s).*(type\\(\\) requires a relationship argument, got node|VariableAlreadyBound: Variable 'm').*");
     }
 
     /** Sanity check the other direction: an UNWIND that does not reuse an outer name is unaffected. */
