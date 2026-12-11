@@ -90,7 +90,12 @@ public class AlterDatabaseStatement extends DDLStatement {
     // Externalized on the way into the result row for the same reason the new value is: for a Class-typed
     // setting the stored value may be the Class itself, and reporting it as "class java.time.LocalDate" would
     // make oldValue and newValue two different spellings of the same thing (issue #7163).
-    final Object oldValue = GlobalConfiguration.externalizeValue(db.getConfiguration().getValue(cfg));
+    // The two formats live in the schema, not in the database configuration, which only ever held the global default (issue #14883)
+    final Object oldValue = switch (cfg) {
+      case DATE_FORMAT -> db.getSchema().getDateFormat();
+      case DATE_TIME_FORMAT -> db.getSchema().getDateTimeFormat();
+      default -> GlobalConfiguration.externalizeValue(db.getConfiguration().getValue(cfg));
+    };
     Object finalValue = PropertyAttributeValues.evaluateConstant(settingValue, context);
 
     boolean saveInDatabaseConfiguration = false;
