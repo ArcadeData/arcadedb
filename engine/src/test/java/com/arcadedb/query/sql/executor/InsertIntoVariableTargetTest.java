@@ -84,7 +84,7 @@ class InsertIntoVariableTargetTest extends TestHelper {
 
     database.transaction(() -> database.command("sqlscript",
         "LET t = 'E1'; LET e = CREATE EDGE $t FROM (SELECT FROM V1 WHERE id = 1) TO (SELECT FROM V1 WHERE id = 2); RETURN $e;").close());
-    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM E1")) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM E1")) {
       assertThat(rs.next().<Number>getProperty("c").intValue()).isEqualTo(1);
     }
   }
