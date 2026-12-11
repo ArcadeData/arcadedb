@@ -76,6 +76,29 @@ class SqlLikeQuestionMarkEscapeTest extends TestHelper {
     }
   }
 
+  @Test
+  void anEscapedBackslashBeforeTheQuestionMarkIsStillTheEscapedQuestionMark() {
+    // SQL TEXT 'a\\?c': THE LEXER RESOLVES \\ TO ONE BACKSLASH, SO THE PATTERN IS a\?c, THE ONE THE PARAMETER a\?c HOLDS
+    assertThat(match("s LIKE 'a\\\\?c'")).containsExactly("a?c");
+    assertThat(match("s LIKE 'a\\\\?c'")).isEqualTo(matchWithParameter("a\\?c"));
+    assertThat(match("s LIKE 'a\\\\%c'")).containsExactly("a%c");
+    // AN ESCAPED BACKSLASH BEFORE ANYTHING ELSE IS THE BACKSLASH ITSELF
+    assertThat(match("s LIKE 'a\\\\c'")).containsExactly("a\\c");
+  }
+
+  @Test
+  void theBackslashIsKeptInEveryQuotedLiteralAsTheOneOfThePercentIs() {
+    // THE LEXER DOES NOT KNOW WHICH LITERAL IS A LIKE PATTERN: \? IS KEPT AS WRITTEN IN ANY OF THEM, AS \% ALWAYS WAS
+    try (final ResultSet rs = database.query("sql", "SELECT 'a\\?b' AS question, 'a\\%b' AS percent, 'a?b' AS plain")) {
+      final Result row = rs.next();
+      assertThat(row.<String>getProperty("question")).isEqualTo("a\\?b");
+      assertThat(row.<String>getProperty("percent")).isEqualTo("a\\%b");
+      assertThat(row.<String>getProperty("plain")).isEqualTo("a?b");
+    }
+    // IN A REGULAR EXPRESSION THE KEPT BACKSLASH IS THE ESCAPE OF THE QUANTIFIER, SO \? IS A QUESTION MARK THERE TOO
+    assertThat(match("s MATCHES 'a\\?c'")).containsExactly("a?c");
+  }
+
   private List<String> match(final String condition) {
     final List<String> found = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", "SELECT s FROM Item WHERE " + condition + " ORDER BY s")) {
