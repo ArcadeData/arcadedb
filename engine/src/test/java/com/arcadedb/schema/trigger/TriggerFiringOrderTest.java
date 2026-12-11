@@ -19,6 +19,7 @@
 package com.arcadedb.schema.trigger;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
 import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.LocalDocumentType;
@@ -46,6 +47,11 @@ class TriggerFiringOrderTest extends TestHelper {
         + "'INSERT INTO Log SET t = \"" + name + "\"'").close();
   }
 
+  /**
+   * The names the triggers logged, in the order they fired. ORDER BY @rid is that order because Log is a document type with one
+   * bucket (TYPE_DEFAULT_BUCKETS defaults to 1), so its RIDs grow with each insert: a type with several buckets would interleave
+   * them and this would no longer pin the firing order.
+   */
   private List<String> fired() {
     final List<String> names = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", "SELECT t FROM Log ORDER BY @rid")) {
@@ -90,6 +96,45 @@ class TriggerFiringOrderTest extends TestHelper {
     database.transaction(() -> database.command("sql", "INSERT INTO P SET x = 1").close());
 
     assertThat(fired()).containsExactly("alpha", "mid", "zeta");
+  }
+
+  @Test
+  void everyWriteEventKeepsTheOrderAfterAReopen() {
+    // Every registerListener overload orders the trigger listeners, not only the AFTER CREATE one
+    for (final String event : new String[] { "CREATE", "UPDATE", "DELETE" })
+      for (final String timing : new String[] { "BEFORE", "AFTER" }) {
+        final String suffix = timing.charAt(0) + event.substring(0, 1);
+        createLoggingTrigger("zeta" + suffix, timing, event);
+        createLoggingTrigger("mid" + suffix, timing, event);
+        createLoggingTrigger("alpha" + suffix, timing, event);
+      }
+
+    reopenDatabase();
+    database.transaction(() -> database.command("sql", "INSERT INTO P SET x = 1").close());
+    database.transaction(() -> database.command("sql", "UPDATE P SET x = 2").close());
+    database.transaction(() -> database.command("sql", "DELETE FROM P").close());
+
+    assertThat(fired()).containsExactly(//
+        "alphaBC", "midBC", "zetaBC", "alphaAC", "midAC", "zetaAC",//
+        "alphaBU", "midBU", "zetaBU", "alphaAU", "midAU", "zetaAU",//
+        "alphaBD", "midBD", "zetaBD", "alphaAD", "midAD", "zetaAD");
+  }
+
+  @Test
+  void readTriggersKeepTheOrderAfterAReopen() {
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("P").set("x", 1).save().getIdentity());
+    for (final String timing : new String[] { "BEFORE", "AFTER" }) {
+      final String suffix = timing.charAt(0) + "R";
+      createLoggingTrigger("zeta" + suffix, timing, "READ");
+      createLoggingTrigger("mid" + suffix, timing, "READ");
+      createLoggingTrigger("alpha" + suffix, timing, "READ");
+    }
+
+    reopenDatabase();
+    database.transaction(() -> database.lookupByRID(rid[0], true).asDocument().get("x"));
+
+    assertThat(fired()).containsExactly("alphaBR", "midBR", "zetaBR", "alphaAR", "midAR", "zetaAR");
   }
 
   @Test
