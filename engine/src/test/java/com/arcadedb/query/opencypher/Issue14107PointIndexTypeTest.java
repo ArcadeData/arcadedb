@@ -19,6 +19,9 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for #14107: {@code CREATE POINT INDEX} built a range index and the schema reported it as one, so
@@ -96,6 +100,8 @@ class Issue14107PointIndexTypeTest extends TestHelper {
     cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)");
     cypher("CREATE (:Place {loc: point({longitude: 12.5, latitude: 41.9})})");
 
+    // the record is in the index the statement built, not only in the type
+    assertThat(database.getSchema().getIndexByName("place_loc").countEntries()).isEqualTo(1L);
     try (final ResultSet rs = database.query("opencypher",
         "MATCH (n:Place) WHERE n.loc.longitude = 12.5 RETURN count(n) AS c")) {
       assertThat(rs.next().<Long>getProperty("c")).isEqualTo(1L);
@@ -104,12 +110,86 @@ class Issue14107PointIndexTypeTest extends TestHelper {
 
   @Test
   void aPointIndexIsOnExactlyOneProperty() {
-    try (final ResultSet rs = database.command("opencypher", "CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc, n.name)")) {
-      while (rs.hasNext())
-        rs.next();
-    } catch (final Exception e) {
-      assertThat(e.getMessage()).contains("A POINT index is on exactly one property");
-    }
+    assertThatThrownBy(() -> cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc, n.name)"))
+        .isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("A POINT index is on exactly one property");
+
+    assertThat(database.getSchema().existsIndex("place_loc")).isFalse();
+  }
+
+  @Test
+  void ifNotExistsOverARangeIndexDoesNotRelabelIt() {
+    cypher("CREATE INDEX FOR (n:Place) ON (n.loc)");
+
+    // the range index already on the property answers the guarded request: nothing is built, nothing is relabelled
+    assertThat(stats("CREATE POINT INDEX IF NOT EXISTS FOR (n:Place) ON (n.loc)").getIndexesAdded()).isZero();
+
+    assertThat(names("SHOW POINT INDEXES YIELD name RETURN name")).isEmpty();
+    assertThat(names("SHOW RANGE INDEXES YIELD name RETURN name")).hasSize(1);
+  }
+
+  @Test
+  void ifNotExistsOverAPointIndexIsANoOp() {
+    cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)");
+
+    assertThat(stats("CREATE POINT INDEX IF NOT EXISTS FOR (n:Place) ON (n.loc)").getIndexesAdded()).isZero();
+    assertThat(indexTypes("place_loc")).containsExactly("POINT");
+  }
+
+  @Test
+  void theSameNameAndPropertyAsAPointIndexIsNotAnEquivalentRangeIndex() {
+    cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)");
+
+    assertThatThrownBy(() -> cypher("CREATE INDEX place_loc FOR (n:Place) ON (n.loc)"))
+        .hasRootCauseInstanceOf(AlreadyExistsException.class).rootCause()
+        .hasMessageContaining("There already exists an index called 'place_loc'");
+    assertThatThrownBy(() -> cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)"))
+        .hasRootCauseInstanceOf(AlreadyExistsException.class).rootCause()
+        .hasMessageContaining("An equivalent index already exists");
+  }
+
+  @Test
+  void theSameNameAndPropertyAsARangeIndexIsNotAnEquivalentPointIndex() {
+    cypher("CREATE INDEX place_loc FOR (n:Place) ON (n.loc)");
+
+    assertThatThrownBy(() -> cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)"))
+        .hasRootCauseInstanceOf(AlreadyExistsException.class).rootCause()
+        .hasMessageContaining("There already exists an index called 'place_loc'");
+  }
+
+  @Test
+  void aKindLeftByADropOutsideCypherIsNotInheritedByAnIndexOfAnotherShape() {
+    cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)");
+    database.command("sql", "DROP INDEX place_loc");
+    database.command("sql", "CREATE PROPERTY Place.loc STRING");
+    database.command("sql", "CREATE INDEX place_loc ON Place (loc) UNIQUE");
+
+    assertThat(names("SHOW POINT INDEXES YIELD name RETURN name")).doesNotContain("place_loc");
+    assertThat(indexTypes("place_loc")).containsExactly("RANGE");
+  }
+
+  @Test
+  void aKindLeftByADropOutsideCypherIsClearedByTheNextCypherIndex() {
+    cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)");
+    database.command("sql", "DROP INDEX place_loc");
+    assertThat(database.getSchema().getType("Place").getCustomValue("cypher.indexkind.place_loc")).isNotNull();
+
+    cypher("CREATE INDEX place_name FOR (n:Place) ON (n.name)");
+
+    assertThat(database.getSchema().getType("Place").getCustomValue("cypher.indexkind.place_loc")).isNull();
+    // and the name, free again, takes a range index
+    cypher("CREATE INDEX place_loc FOR (n:Place) ON (n.loc)");
+    assertThat(indexTypes("place_loc")).containsExactly("RANGE");
+  }
+
+  @Test
+  void aPointIndexOfAParentTypeAnswersTheGuardedRequestOfAChild() {
+    cypher("CREATE POINT INDEX place_loc FOR (n:Place) ON (n.loc)");
+    database.command("sql", "CREATE VERTEX TYPE City EXTENDS Place");
+
+    // the inherited index is a point one, so the guarded point request on the child is answered by it
+    assertThat(stats("CREATE POINT INDEX IF NOT EXISTS FOR (n:City) ON (n.loc)").getIndexesAdded()).isZero();
+    assertThat(names("SHOW POINT INDEXES YIELD name RETURN name")).containsExactly("place_loc");
   }
 
   private List<String> names(final String cypher) {
@@ -139,6 +219,14 @@ class Issue14107PointIndexTypeTest extends TestHelper {
         providers.add(rs.next().getProperty("indexProvider"));
     }
     return providers;
+  }
+
+  private QueryStatistics stats(final String cypher) {
+    try (final ResultSet rs = database.command("opencypher", cypher)) {
+      while (rs.hasNext())
+        rs.next();
+      return rs.getStatistics().orElseThrow();
+    }
   }
 
   private void cypher(final String cypher) {

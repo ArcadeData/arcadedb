@@ -1040,16 +1040,16 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (!schema.existsType(typeName))
       return false;
     final List<String> properties = Arrays.asList(propertyNames);
-    final DocumentType type = schema.getType(typeName);
-    for (final TypeIndex index : type.getAllIndexes(true)) {
+    for (final TypeIndex index : schema.getType(typeName).getAllIndexes(true)) {
       if (index.getType() == Schema.INDEX_TYPE.COLUMNAR || !index.getPropertyNames().equals(properties))
         continue;
       final boolean fullText = index.getType() == Schema.INDEX_TYPE.FULL_TEXT;
       final boolean matches = switch (kind) {
         case TEXT -> TextTrigramAnalyzer.isTextIndex(index);
         case FULLTEXT -> fullText && !TextTrigramAnalyzer.isTextIndex(index);
-        // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type (issue #14107)
-        case POINT -> !fullText && CypherIndexKinds.isOfKind(type, index.getName(), kind);
+        // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type it is on, which is a
+        // parent type for an inherited one (issue #14107)
+        case POINT -> !fullText && CypherIndexKinds.isOfKind(schema.getType(index.getTypeName()), index.getName(), kind);
         case RANGE, VECTOR -> !fullText;
       };
       if (matches)
@@ -2207,8 +2207,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     final boolean existedBefore = indexOfKindExistsOnProperties(schema, typeName, propertyNames, ddl.getIndexKind());
-    // a marker left by an index dropped outside Cypher must not be revived by this one, even when it declares nothing (#13725)
+    // a marker left by an index dropped outside Cypher must not be revived by this one, even when it declares nothing (#13725),
+    // and neither must the kind such an index was created with (#14107)
     CypherConstraintRegistry.clearStaleIndexDeclarations(type);
+    CypherIndexKinds.clearStale(type);
     final TypeIndexBuilder generic = schema.buildTypeIndex(typeName, propertyNames);
     generic.withUnique(false);
     generic.withIgnoreIfExists(ddl.isIfNotExists());
@@ -2251,11 +2253,15 @@ public class OpenCypherQueryEngine implements QueryEngine {
       CypherConstraintRegistry.recordIndexDeclaration(type, created.getName(), declaredHere);
 
     // The kind a point index was asked for is not in the physical index (an LSM_TREE, the only index ArcadeDB holds over a
-    // property set), so it is recorded on the type, under the name of the index (issue #14107)
-    if (!existedBefore)
+    // property set), so it is recorded on the type, under the name of the index (issue #14107). Only for an index this
+    // statement BUILT: an IF NOT EXISTS answered with the index already on the properties (a range one, say) is not
+    // relabelled by the request it satisfied
+    if (builder.isBuilt())
       CypherIndexKinds.record(type, created.getName(), ddl.getIndexKind());
 
-    return new BuiltIndex(created, existedBefore, typeName, declaredHere);
+    // an index the builder did not build was there before the statement, whatever kind the statement asked for: it is not
+    // counted as added, and a failure later in the statement does not drop it
+    return new BuiltIndex(created, existedBefore || !builder.isBuilt(), typeName, declaredHere);
   }
 
   /**
@@ -2514,14 +2520,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
     MultiTypeIndexes.requireNotMember(schema, indexName);
     // the bucket index of a type index goes with the type index, never alone (#11303)
     TypeIndex.requireNotABucketIndex(schema, indexName);
-    // the kind the index was created with goes with it (issue #14107)
-    for (final DocumentType type : schema.getTypes())
-      if (type.getCustomValue(CypherIndexKinds.KEY_PREFIX + indexName) != null)
-        CypherIndexKinds.record(type, indexName, null);
     final String indexTypeName = CypherConstraintRegistry.indexTypeName(schema, indexName);
     schema.dropIndex(indexName);
     // a declaration the index made for itself goes with it (issue #13725)
     CypherConstraintRegistry.releaseIndexDeclaration(schema, indexTypeName, indexName);
+    // and so does the kind it was created with, recorded on the type it was on (issue #14107)
+    CypherIndexKinds.forget(schema, indexTypeName, indexName);
     stats.incIndexesRemoved();
   }
 

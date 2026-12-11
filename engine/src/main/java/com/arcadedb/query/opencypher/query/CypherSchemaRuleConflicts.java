@@ -177,9 +177,10 @@ final class CypherSchemaRuleConflicts {
       return false;
     if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && TextTrigramAnalyzer.isTextIndex(index) != (ddl.getIndexKind() == IndexKind.TEXT))
       return false;
-    // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type (issue #14107)
-    if (ddl.getIndexKind() == IndexKind.POINT
-        && !CypherIndexKinds.isOfKind(schema.getType(index.getTypeName()), name, IndexKind.POINT))
+    // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type (issue #14107), in both
+    // directions: a range request is not answered by a point index of the same name, nor a point request by a range one
+    if (index.getType() == Schema.INDEX_TYPE.LSM_TREE
+        && !CypherIndexKinds.isOfKind(schema.getType(index.getTypeName()), name, ddl.getIndexKind()))
       return false;
     return schema.getType(index.getTypeName()) instanceof EdgeType == ddl.isForRelationship();
   }

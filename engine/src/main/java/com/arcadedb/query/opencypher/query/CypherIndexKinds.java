@@ -18,8 +18,13 @@
  */
 package com.arcadedb.query.opencypher.query;
 
+import com.arcadedb.index.Index;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.IndexKind;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Remembers the kind of index a Cypher statement asked for, when the physical index cannot tell it
@@ -35,6 +40,13 @@ import com.arcadedb.schema.DocumentType;
  * <p>
  * Only the kinds the physical index cannot tell are recorded: a TEXT index over the full-text index that
  * backs it is told by its analyzer (#13472), a vector and a full-text index by their own metadata.
+ * </p>
+ * <p>
+ * The record is kept under the name of the index, as the index declarations of
+ * {@link CypherConstraintRegistry#recordIndexDeclaration} are (#13725), so it is read only while an index of
+ * that name is on that type with the shape a point index has (a non-unique LSM_TREE over one property): an
+ * index dropped by any path but Cypher {@code DROP INDEX} leaves the record behind, and a later index of the
+ * same name must not inherit it. Such a record is removed by the next Cypher index creation on the type.
  * </p>
  */
 final class CypherIndexKinds {
@@ -52,7 +64,7 @@ final class CypherIndexKinds {
    * @param kind      the kind the statement asked for
    */
   static void record(final DocumentType type, final String indexName, final IndexKind kind) {
-    final String wanted = kind == null || kind == IndexKind.RANGE ? null : kind.name();
+    final String wanted = kind == IndexKind.POINT ? kind.name() : null;
     final Object current = type.getCustomValue(KEY_PREFIX + indexName);
     if (wanted == null ? current == null : current != null && wanted.equals(current.toString()))
       return;
@@ -61,20 +73,19 @@ final class CypherIndexKinds {
 
   /**
    * The kind the index was created with, or null when the physical index tells it (a range, a vector or a
-   * full-text one) or when nothing was recorded.
+   * full-text one), when nothing was recorded, or when the record is not the index's (see the class comment).
    *
    * @param type      the type the index belongs to
    * @param indexName the name of the index
    */
   static IndexKind kindOf(final DocumentType type, final String indexName) {
+    if (type == null)
+      return null;
     final Object value = type.getCustomValue(KEY_PREFIX + indexName);
-    if (value == null)
+    // the plain lookup first: the schema is read only for the rare index that has a record
+    if (value == null || !IndexKind.POINT.name().equals(value.toString()) || !isPointShaped(type, indexName))
       return null;
-    try {
-      return IndexKind.valueOf(value.toString());
-    } catch (final IllegalArgumentException e) {
-      return null;
-    }
+    return IndexKind.POINT;
   }
 
   /**
@@ -88,5 +99,39 @@ final class CypherIndexKinds {
   static boolean isOfKind(final DocumentType type, final String indexName, final IndexKind kind) {
     final IndexKind recorded = kindOf(type, indexName);
     return recorded == null ? kind == IndexKind.RANGE : recorded == kind;
+  }
+
+  /**
+   * Forgets the kind of a dropped index, on the type it was on (read before the drop): only the record of
+   * that type is the dropped index's.
+   *
+   * @param schema    the schema
+   * @param typeName  the type the index was on, or null for an unknown index
+   * @param indexName the name of the index
+   */
+  static void forget(final Schema schema, final String typeName, final String indexName) {
+    if (typeName != null && schema.existsType(typeName))
+      record(schema.getType(typeName), indexName, null);
+  }
+
+  /** Removes the records of the type whose index no longer exists on it: they claim nothing and must not be revived. */
+  static void clearStale(final DocumentType type) {
+    List<String> stale = null;
+    for (final String key : type.getCustomKeys())
+      if (key.startsWith(KEY_PREFIX) && !CypherConstraintRegistry.isIndexOfType(type, key.substring(KEY_PREFIX.length()))) {
+        if (stale == null)
+          stale = new ArrayList<>();
+        stale.add(key);
+      }
+    if (stale != null)
+      for (final String key : stale)
+        type.setCustomValue(key, null);
+  }
+
+  private static boolean isPointShaped(final DocumentType type, final String indexName) {
+    if (!CypherConstraintRegistry.isIndexOfType(type, indexName))
+      return false;
+    final Index index = type.getSchema().getIndexByName(indexName);
+    return index.getType() == Schema.INDEX_TYPE.LSM_TREE && !index.isUnique() && index.getPropertyNames().size() == 1;
   }
 }
