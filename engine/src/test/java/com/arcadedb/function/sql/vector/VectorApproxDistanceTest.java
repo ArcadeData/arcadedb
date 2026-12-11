@@ -21,6 +21,7 @@ package com.arcadedb.function.sql.vector;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -367,6 +369,177 @@ class VectorApproxDistanceTest {
           rs.next();
         }
       }).hasMessageContaining("[-128, 127]");
+    }
+  }
+
+  /**
+   * Issue #15000: {@code vector.quantizeInt8()} and {@code vector.quantizeBinary()} returned a Java record, which an HTTP client
+   * received as its {@code toString()} (the bytes as an identity hash) and a record stored as null. They return a map now, and
+   * the functions that read a result accept that map, also once it has been stored and read back.
+   */
+  @Nested
+  class Issue15000QuantizeResultIsAMap extends TestHelper {
+
+    @Test
+    void quantizeReturnsAReadableMap() {
+      try (final ResultSet rs = database.query("sql",
+          "SELECT vector.quantizeInt8([0.1, 0.5, 0.9]) AS i, vector.quantizeBinary([0.1, -0.5, 0.9]) AS b")) {
+        final Result row = rs.next();
+        final Map<String, Object> int8 = row.getProperty("i");
+        assertThat(int8).containsOnlyKeys("quantized", "min", "max");
+        assertThat((byte[]) int8.get("quantized")).containsExactly(-128, 0, 127);
+        assertThat(int8.get("min")).isEqualTo(0.1f);
+        assertThat(int8.get("max")).isEqualTo(0.9f);
+
+        final Map<String, Object> binary = row.getProperty("b");
+        assertThat(binary).containsOnlyKeys("packed", "median", "originalLength");
+        assertThat((byte[]) binary.get("packed")).containsExactly(0b101);
+        assertThat(binary.get("median")).isEqualTo(0.1f);
+        assertThat(binary.get("originalLength")).isEqualTo(3);
+      }
+    }
+
+    @Test
+    void aStoredResultReadsBackAndIsDequantizedAsBefore() {
+      final float[] int8InStatement;
+      final float[] binaryInStatement;
+      final float int8Distance;
+      final float binaryDistance;
+      try (final ResultSet rs = database.query("sql", """
+          SELECT vector.dequantizeInt8(vector.quantizeInt8([0.1, 0.5, 0.9])) AS di,
+                 vector.dequantizeBinary(vector.quantizeBinary([0.1, -0.5, 0.9])) AS db,
+                 vector.approxDistance(vector.quantizeInt8([0.1, 0.5, 0.9]), vector.quantizeInt8([0.2, 0.4, 0.9])) AS ai,
+                 vector.approxDistance(vector.quantizeBinary([0.1, -0.5, 0.9]), vector.quantizeBinary([0.9, -0.5, 0.1])) AS ab""")) {
+        final Result row = rs.next();
+        int8InStatement = row.getProperty("di");
+        binaryInStatement = row.getProperty("db");
+        int8Distance = row.<Number>getProperty("ai").floatValue();
+        binaryDistance = row.<Number>getProperty("ab").floatValue();
+      }
+
+      database.command("sql", "CREATE DOCUMENT TYPE Q");
+      database.transaction(() -> database.command("sql", """
+          INSERT INTO Q SET i1 = vector.quantizeInt8([0.1, 0.5, 0.9]), i2 = vector.quantizeInt8([0.2, 0.4, 0.9]),
+                            b1 = vector.quantizeBinary([0.1, -0.5, 0.9]), b2 = vector.quantizeBinary([0.9, -0.5, 0.1])"""));
+      // Read from disk, not from the record still held by the transaction that wrote it
+      reopenDatabase();
+
+      try (final ResultSet rs = database.query("sql", """
+          SELECT i1, vector.dequantizeInt8(i1) AS di, vector.dequantizeBinary(b1) AS db,
+                 vector.approxDistance(i1, i2) AS ai, vector.approxDistance(b1, b2) AS ab FROM Q""")) {
+        final Result row = rs.next();
+        final Map<String, Object> stored = row.getProperty("i1");
+        assertThat((byte[]) stored.get("quantized")).containsExactly(-128, 0, 127);
+        assertThat(row.<float[]>getProperty("di")).containsExactly(int8InStatement);
+        assertThat(row.<float[]>getProperty("db")).containsExactly(binaryInStatement);
+        assertThat(row.<Number>getProperty("ai").floatValue()).isEqualTo(int8Distance);
+        assertThat(row.<Number>getProperty("ab").floatValue()).isEqualTo(binaryDistance);
+      }
+    }
+
+    @Test
+    void aResultMapSentByAClientIsAccepted() {
+      // As a client brings it: the bytes as a list of numbers (a JSON array) or a long[] (an HTTP parameter), the floats as doubles
+      final Map<String, Object> int8 = Map.of("quantized", List.of(-128, 0, 127), "min", 0.1, "max", 0.9);
+      final Map<String, Object> binary = Map.of("packed", new long[] { 5 }, "median", 0.1, "originalLength", 3);
+      try (final ResultSet rs = database.query("sql", "SELECT vector.dequantizeInt8(:i) AS di, vector.dequantizeBinary(:b) AS db",
+          Map.of("i", int8, "b", binary))) {
+        final Result row = rs.next();
+        assertThat(row.<float[]>getProperty("di")).containsExactly(0.1f, 0.5015686f, 0.9f);
+        assertThat(row.<float[]>getProperty("db")).containsExactly(1f, -1f, 1f);
+      }
+    }
+
+    @Test
+    void aMalformedResultMapIsRefused() {
+      final SQLFunctionVectorDequantizeBinary dequantizeBinary = new SQLFunctionVectorDequantizeBinary();
+      final SQLFunctionVectorDequantizeInt8 dequantizeInt8 = new SQLFunctionVectorDequantizeInt8();
+      final BasicCommandContext context = new BasicCommandContext();
+      // 9 bits cannot be read from one byte
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(5), "median", 0.1, "originalLength", 9) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("originalLength");
+      assertThatThrownBy(() -> dequantizeInt8.execute(null, null, null, new Object[] { Map.of("quantized", List.of(1), "min", 0.1) },
+          context)).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'max'");
+      assertThatThrownBy(() -> dequantizeInt8.execute(null, null, null,
+          new Object[] { Map.of("quantized", List.of(1), "min", 0.9, "max", 0.1) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("min <= max");
+    }
+
+    /**
+     * A binary result map is held to the shape the function produces. A set bit past originalLength, or a spare byte, was
+     * counted by the Hamming distance and gave a normalized distance above 1 (8 differing bits over a length of 3).
+     */
+    @Test
+    void aBinaryResultMapWithBitsPastItsLengthIsRefused() {
+      final SQLFunctionVectorApproxDistance approxDistance = new SQLFunctionVectorApproxDistance();
+      final SQLFunctionVectorDequantizeBinary dequantizeBinary = new SQLFunctionVectorDequantizeBinary();
+      final BasicCommandContext context = new BasicCommandContext();
+      final Map<String, Object> zero = Map.of("packed", List.of(0), "median", 0.1, "originalLength", 3);
+
+      // Bits 3..7 set past a length of 3
+      assertThatThrownBy(() -> approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(-1), "median", 0.1, "originalLength", 3), zero }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("bits past its originalLength");
+      // A second byte a length of 3 has no use for
+      assertThatThrownBy(() -> approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(0, -1), "median", 0.1, "originalLength", 3), zero }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("originalLength in [9, 16]");
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(), "median", 0.1, "originalLength", 1) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("originalLength");
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(1), "median", 0.1, "originalLength", 2.5) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("integer originalLength");
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(1), "median", 0.1, "originalLength", "3") }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("originalLength");
+
+      // Every bit of the length differing is the largest distance there is: 1
+      assertThat((float) approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(0b111), "median", 0.1, "originalLength", 3), zero }, context)).isEqualTo(1f);
+      // A length that fills its last byte has no padding to check, and the sign bit of that byte is data
+      assertThat((float) approxDistance.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(-1), "median", 0.1, "originalLength", 8),
+              Map.of("packed", List.of(0), "median", 0.1, "originalLength", 8) }, context)).isEqualTo(1f);
+    }
+
+    /**
+     * Whatever vector.quantizeBinary() answers, its readers take. The mean of two large finite middle values overflowed to an
+     * infinite median (every bit clear, and a map the reader then refused), and a vector whose middle elements are not finite
+     * has a median that is not finite either: the readers accepted that result while it was a record.
+     */
+    @Test
+    void everyResultQuantizeBinaryProducesIsReadBack() {
+      final SQLFunctionVectorQuantizeBinary quantizeBinary = new SQLFunctionVectorQuantizeBinary();
+      final SQLFunctionVectorDequantizeBinary dequantizeBinary = new SQLFunctionVectorDequantizeBinary();
+      final BasicCommandContext context = new BasicCommandContext();
+
+      final Object large = quantizeBinary.execute(null, null, null, new Object[] { new float[] { 3e38f, 2.5e38f } }, context);
+      assertThat((Float) ((Map<?, ?>) large).get("median")).isBetween(2.5e38f, 3e38f);
+      assertThat((float[]) dequantizeBinary.execute(null, null, null, new Object[] { large }, context)).containsExactly(1f, -1f);
+
+      final Object infinite = quantizeBinary.execute(null, null, null,
+          new Object[] { new float[] { Float.POSITIVE_INFINITY, 1f, Float.POSITIVE_INFINITY } }, context);
+      assertThat((float[]) dequantizeBinary.execute(null, null, null, new Object[] { infinite }, context)).containsExactly(1f, -1f, 1f);
+
+      final Object notANumber = quantizeBinary.execute(null, null, null, new Object[] { new float[] { Float.NaN, 1f, Float.NaN } },
+          context);
+      assertThat((float[]) dequantizeBinary.execute(null, null, null, new Object[] { notANumber }, context)).hasSize(3);
+
+      assertThatThrownBy(() -> dequantizeBinary.execute(null, null, null,
+          new Object[] { Map.of("packed", List.of(1), "median", "0.1", "originalLength", 3) }, context))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("'median'");
+    }
+
+    @Test
+    void binaryResultsOfDifferentLengthsAreRefusedAsAnArgumentError() {
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql",
+            "SELECT vector.approxDistance(vector.quantizeBinary([0.1, -0.5, 0.9]), vector.quantizeBinary([0.1, -0.5, 0.9, 0.3])) AS d")) {
+          rs.next();
+        }
+      }).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("must have same length: 3 vs 4");
     }
   }
 }

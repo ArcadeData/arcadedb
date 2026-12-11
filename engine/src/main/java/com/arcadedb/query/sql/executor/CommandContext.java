@@ -195,10 +195,19 @@ public interface CommandContext {
    * Whether this command runs under a row of an enclosing statement: a context above holds, as {@code current}, the row the
    * enclosing scan is on, which a correlated subquery or a per-row LET reads as {@code $parent.$current}. Such a command must
    * scan on the thread that holds the row (issue #10609): a record is not shared between threads, so workers of its own would
-   * read the row of the enclosing thread concurrently. False for a statement of its own, and for a FROM-subquery or a LET of
-   * the whole statement, which run before any row.
+   * read the row of the enclosing thread concurrently. The same for the root of a MATCH node fetched for every partial row it
+   * reads as {@code $matched} (issue #13415). False for a statement of its own, and for a FROM-subquery or a LET of the whole
+   * statement, which run before any row.
    */
   default boolean isUnderEnclosingRow() {
+    return false;
+  }
+
+  /**
+   * Whether the statement that runs in this context belongs to a query, which only reads: the scripts it calls run in a
+   * {@link com.arcadedb.database.ReadOnlyScope}. A context nested in one that is read-only is read-only too.
+   */
+  default boolean isReadOnly() {
     return false;
   }
 
