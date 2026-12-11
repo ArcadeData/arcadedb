@@ -1462,7 +1462,7 @@ public class DocumentValidator {
                   + "' is used. Value: " + fieldValue);
       }
       if (fieldValue instanceof MutableEmbeddedDocument embeddedDocument)
-        embeddedDocument.validate();
+        validateEmbeddedDocument(embeddedDocument);
     }
     break;
 
@@ -1477,7 +1477,7 @@ public class DocumentValidator {
         validateCollectionElement(document, p, ofType, embType, item, false, fieldValue);
 
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
-          embeddedDocument.validate();
+          validateEmbeddedDocument(embeddedDocument);
       }
     }
     break;
@@ -1493,11 +1493,20 @@ public class DocumentValidator {
         validateCollectionElement(document, p, ofType, embType, item, true, fieldValue);
 
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
-          embeddedDocument.validate();
+          validateEmbeddedDocument(embeddedDocument);
       }
     }
     break;
     }
+  }
+
+  /**
+   * Validates an embedded document held by a declared property of the document being saved. One created by this write, not read from
+   * its owner's stored content, first takes its type's defaults, as a record create does (issue #14767).
+   */
+  private static void validateEmbeddedDocument(final MutableEmbeddedDocument embeddedDocument) {
+    embeddedDocument.applyDefaultValuesOnCreation();
+    embeddedDocument.validate();
   }
 
   private static String declaredAs(final boolean isMap, final String ofType) {

@@ -26,6 +26,7 @@ import com.arcadedb.database.MutableEmbeddedDocument;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 
@@ -94,6 +95,53 @@ class Issue14767EmbeddedDefaultValuesTest extends TestHelper {
     final EmbeddedDocument a = (EmbeddedDocument) load(4).get("a");
     assertThat(a.getString("country")).isEqualTo("IT");
     assertThat(a.get("created")).isNotNull();
+  }
+
+  @Test
+  void replacingTheWholeEmbeddedValueTakesTheDefaults() {
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P SET k = 7, a = {\"@type\": \"Addr\", \"country\": \"FR\", \"created\": sysdate()}"));
+
+    database.transaction(() -> database.command("sql", "UPDATE P SET a = {\"@type\": \"Addr\", \"n\": 5} WHERE k = 7"));
+
+    final EmbeddedDocument a = (EmbeddedDocument) load(7).get("a");
+    assertThat(a.getInteger("n")).isEqualTo(5);
+    assertThat(a.getString("country")).isEqualTo("IT");
+    assertThat(a.get("created")).isNotNull();
+  }
+
+  @Test
+  void nestedEmbeddedDocumentTakesTheDefaults() {
+    database.command("sql", "CREATE DOCUMENT TYPE Outer");
+    database.command("sql", "CREATE PROPERTY Outer.tag STRING (DEFAULT 'T')");
+    database.command("sql", "CREATE PROPERTY Outer.addr EMBEDDED OF Addr");
+    database.command("sql", "CREATE PROPERTY P.o EMBEDDED OF Outer");
+
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P SET k = 8, o = {\"@type\": \"Outer\", \"addr\": {\"@type\": \"Addr\", \"n\": 1}}"));
+
+    final EmbeddedDocument o = (EmbeddedDocument) load(8).get("o");
+    assertThat(o.getString("tag")).isEqualTo("T");
+    final EmbeddedDocument addr = (EmbeddedDocument) o.get("addr");
+    assertThat(addr.getInteger("n")).isEqualTo(1);
+    assertThat(addr.getString("country")).isEqualTo("IT");
+    assertThat(addr.get("created")).isNotNull();
+  }
+
+  @Test
+  void validateAloneFillsNothing() {
+    database.transaction(() -> {
+      final MutableDocument p = database.newDocument("P").set("k", 9);
+      final MutableEmbeddedDocument a = p.newEmbeddedDocument("Addr", "a");
+      a.set("created", new Date());
+      // a check, as it is for a record: the defaults are the save's to apply
+      a.validate();
+      assertThat(a.has("country")).isFalse();
+      p.save();
+      assertThat(a.getString("country")).isEqualTo("IT");
+    });
+
+    assertThat(((EmbeddedDocument) load(9).get("a")).getString("country")).isEqualTo("IT");
   }
 
   @Test
