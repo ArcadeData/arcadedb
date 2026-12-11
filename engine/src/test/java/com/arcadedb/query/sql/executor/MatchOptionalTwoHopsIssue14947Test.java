@@ -33,6 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * when the first hop had found nothing.
  */
 class MatchOptionalTwoHopsIssue14947Test extends TestHelper {
+  private static final List<String> BOTH_HOPS = List.of("ann:bob", "bob:null", "cid:null", "dan:null", "eve:x", "gus:null");
 
   @BeforeEach
   void graph() {
@@ -56,24 +57,49 @@ class MatchOptionalTwoHopsIssue14947Test extends TestHelper {
   @Test
   void friendHopFirst() {
     assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, {as: p}.out('Colleague'){as: f, optional: true} "
-        + "RETURN p.name AS p, f.name AS f")).containsExactly("ann:bob", "bob:null", "cid:null", "dan:null", "eve:x", "gus:null");
+        + "RETURN p.name AS p, f.name AS f", "p", "f")).isEqualTo(BOTH_HOPS);
   }
 
   @Test
   void colleagueHopFirst() {
     assertThat(rows("MATCH {type: Person, as: p}.out('Colleague'){as: f, optional: true}, {as: p}.out('Friend'){as: f, optional: true} "
-        + "RETURN p.name AS p, f.name AS f")).containsExactly("ann:bob", "bob:null", "cid:null", "dan:null", "eve:x", "gus:null");
+        + "RETURN p.name AS p, f.name AS f", "p", "f")).isEqualTo(BOTH_HOPS);
   }
 
   @Test
   void otherHopIsANestedPath() {
     assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, {as: p}.(out('Colleague')){as: f, optional: true} "
-        + "RETURN p.name AS p, f.name AS f")).containsExactly("ann:bob", "bob:null", "cid:null", "dan:null", "eve:x", "gus:null");
+        + "RETURN p.name AS p, f.name AS f", "p", "f")).isEqualTo(BOTH_HOPS);
+  }
+
+  /** A {@code where:} on the joined node, written on either hop, rejects a vertex for both: eve's friend x is not a match. */
+  @Test
+  void whereOnTheJoinedNode() {
+    final List<String> expected = List.of("ann:bob", "bob:null", "cid:null", "dan:null", "eve:null", "gus:null");
+    assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true, where: (name <> 'x')}, "
+        + "{as: p}.out('Colleague'){as: f, optional: true} RETURN p.name AS p, f.name AS f", "p", "f")).isEqualTo(expected);
+    assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, "
+        + "{as: p}.out('Colleague'){as: f, optional: true, where: (name <> 'x')} RETURN p.name AS p, f.name AS f", "p", "f"))
+        .isEqualTo(expected);
+  }
+
+  /** A {@code while:} hop into the joined node reaches it at any depth: ann's friend of a friend cid is also her colleague. */
+  @Test
+  void whileOnTheJoinedNode() {
+    database.transaction(() -> database.command("opencypher",
+        "MATCH (ann:Person {name: 'ann'}), (cid:Person {name: 'cid'}) CREATE (ann)-[:Colleague]->(cid)"));
+    final List<String> expected = List.of("ann:bob", "ann:cid", "bob:null", "cid:null", "dan:null", "eve:x", "gus:null");
+    assertThat(rows("MATCH {type: Person, as: p}.out('Colleague'){as: f, optional: true}, "
+        + "{as: p}.out('Friend'){as: f, optional: true, while: ($depth < 2), where: ($depth > 0)} RETURN p.name AS p, f.name AS f", "p", "f"))
+        .isEqualTo(expected);
+    assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true, while: ($depth < 2), where: ($depth > 0)}, "
+        + "{as: p}.out('Colleague'){as: f, optional: true} RETURN p.name AS p, f.name AS f", "p", "f")).isEqualTo(expected);
   }
 
   /**
-   * The hops into f start from p and from q, and the optional hop from p is written before the hop that binds q: it runs after it,
-   * so it can check the hop from q (one row per pair of edges, as for openCypher OPTIONAL MATCH (p)-->(f), (q)-->(f)).
+   * The hops into f start from p and from q, and the optional hop from p is written before the hop that binds q: it runs before q
+   * is bound, so it leaves f to the hop from q, which checks the hop from p. One row per pair of edges, as for openCypher
+   * OPTIONAL MATCH (p)-->(f), (q)-->(f): a to c has two parallel edges.
    */
   @Test
   void hopsFromDifferentStarts() {
@@ -84,30 +110,58 @@ class MatchOptionalTwoHopsIssue14947Test extends TestHelper {
           CREATE (a:V {name: 'a'}), (b:V {name: 'b'}), (c:V {name: 'c'}), (d:V {name: 'd'}),
           (a)-[:L]->(b), (b)-[:L]->(c), (a)-[:L]->(c), (a)-[:L]->(c), (c)-[:L]->(d)""");
     });
-    final List<String> out = new ArrayList<>();
-    try (final ResultSet rs = database.query("sql", "MATCH {type: V, as: p}.out('L'){as: f, optional: true}, {as: p}.out('L'){as: q}, "
-        + "{as: q}.out('L'){as: f, optional: true} RETURN p.name AS p, q.name AS q, f.name AS f")) {
-      while (rs.hasNext()) {
-        final Result r = rs.next();
-        out.add(r.getProperty("p") + ":" + r.getProperty("q") + ":" + r.getProperty("f"));
-      }
-    }
-    out.sort(null);
-    assertThat(out).containsExactly("a:b:c", "a:b:c", "a:c:null", "a:c:null", "b:c:null", "c:d:null");
+    assertThat(rows("MATCH {type: V, as: p}.out('L'){as: f, optional: true}, {as: p}.out('L'){as: q}, "
+        + "{as: q}.out('L'){as: f, optional: true} RETURN p.name AS p, q.name AS q, f.name AS f", "p", "q", "f"))
+        .isEqualTo(List.of("a:b:c", "a:b:c", "a:c:null", "a:c:null", "b:c:null", "c:d:null"));
+  }
+
+  /**
+   * One of the hops into f starts from another optional node, g: when g is null that hop reaches nothing, so f is null too (cid's
+   * colleague ann is not taken), and when g is bound f must be reached from both.
+   */
+  @Test
+  void hopFromAnOptionalStart() {
+    database.transaction(() -> database.command("opencypher",
+        "MATCH (ann:Person {name: 'ann'}), (dan:Person {name: 'dan'}) CREATE (ann)-[:Colleague]->(dan)"));
+    assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: g, optional: true}, {as: g}.out('Colleague'){as: f, optional: true}, "
+        + "{as: p}.out('Colleague'){as: f, optional: true} RETURN p.name AS p, g.name AS g, f.name AS f", "p", "g", "f"))
+        .isEqualTo(List.of("ann:bob:dan", "bob:cid:null", "cid:null:null", "dan:null:null", "eve:x:null", "eve:y:null", "gus:x:null",
+            "gus:y:null"));
+  }
+
+  /**
+   * p reads q through {@code $matched} and reaches it only through a {@code while:} hop, so q is bound first and p by a root of its
+   * own joined to it (issue #13415); f is then reached from both.
+   */
+  @Test
+  void startBoundByARootOfItsOwn() {
+    database.transaction(() -> database.command("opencypher",
+        "MATCH (cid:Person {name: 'cid'}), (bob:Person {name: 'bob'}) CREATE (cid)-[:Colleague]->(bob)"));
+    assertThat(rows("""
+        MATCH {as: p, where: (name < $matched.q.name)}.out('Friend'){type: Person, as: q, while: (true), where: ($depth > 0)},
+              {as: p}.out('Colleague'){as: f, optional: true}, {as: q}.out('Colleague'){as: f, optional: true}
+        RETURN p.name AS p, q.name AS q, f.name AS f""", "p", "q", "f")).isEqualTo(List.of("ann:bob:null", "ann:cid:bob", "bob:cid:null"));
   }
 
   @Test
   void singleOptionalHopUnchanged() {
-    assertThat(rows("MATCH {type: Person, as: p}.out('Colleague'){as: f, optional: true} RETURN p.name AS p, f.name AS f"))
-        .containsExactly("ann:bob", "bob:dan", "cid:ann", "dan:null", "eve:x", "gus:z");
+    assertThat(rows("MATCH {type: Person, as: p}.out('Colleague'){as: f, optional: true} RETURN p.name AS p, f.name AS f", "p", "f"))
+        .isEqualTo(List.of("ann:bob", "bob:dan", "cid:ann", "dan:null", "eve:x", "gus:z"));
   }
 
-  private List<String> rows(final String query) {
+  /** The rows of {@code query}, each the values of {@code columns} joined by ':', sorted. */
+  private List<String> rows(final String query, final String... columns) {
     final List<String> out = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", query)) {
       while (rs.hasNext()) {
         final Result r = rs.next();
-        out.add(r.getProperty("p") + ":" + r.getProperty("f"));
+        final StringBuilder row = new StringBuilder();
+        for (final String column : columns) {
+          if (!row.isEmpty())
+            row.append(':');
+          row.append((Object) r.getProperty(column));
+        }
+        out.add(row.toString());
       }
     }
     out.sort(null);

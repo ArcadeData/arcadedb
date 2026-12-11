@@ -761,47 +761,7 @@ public class MatchExecutionPlanner {
       throw new AssertionError("Incorrect number of edges: " + resultingSchedule.size() + " vs " + pattern.numOfEdges);
     }
 
-    return optionalJoinsLast(resultingSchedule, pattern);
-  }
-
-  /**
-   * Moves after every other hop the hops into an optional node that several hops reach. The first of them to run binds the node
-   * only to a vertex the others reach too, which it can check only once their starts are bound (issue #14947). The schedule is
-   * kept as it is when another alias reads such a node through {@code $matched}, or when a hop starts from it.
-   */
-  private List<EdgeTraversal> optionalJoinsLast(final List<EdgeTraversal> schedule, final Pattern pattern) {
-    final List<EdgeTraversal> joins = new ArrayList<>();
-    for (final EdgeTraversal hop : schedule)
-      if (isOptionalJoin(hop.edge.in))
-        joins.add(hop);
-    if (joins.isEmpty() || joins.size() == schedule.size())
-      return schedule;
-
-    final List<EdgeTraversal> others = new ArrayList<>(schedule.size() - joins.size());
-    for (final EdgeTraversal hop : schedule)
-      if (!isOptionalJoin(hop.edge.in)) {
-        if (isOptionalJoin(startOf(hop)))
-          return schedule;
-        others.add(hop);
-      }
-    // THE FIRST HOP IS THE ONE THE ROOT STEP BINDS THE START OF
-    if (startOf(others.getFirst()) != startOf(schedule.getFirst()))
-      return schedule;
-    for (final Set<String> dependencies : getDependencies(pattern).values())
-      for (final EdgeTraversal hop : joins)
-        if (dependencies.contains(hop.edge.in.alias))
-          return schedule;
-
-    others.addAll(joins);
-    return others;
-  }
-
-  private static PatternNode startOf(final EdgeTraversal hop) {
-    return hop.out ? hop.edge.out : hop.edge.in;
-  }
-
-  private static boolean isOptionalJoin(final PatternNode node) {
-    return node.optional && node.in.size() + node.out.size() > 1;
+    return resultingSchedule;
   }
 
   /**
