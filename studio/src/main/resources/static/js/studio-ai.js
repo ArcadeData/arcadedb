@@ -99,7 +99,7 @@ function aiShowInactive() {
     card.append($('<h6 style="color: var(--text-primary); margin-bottom: 0.75rem;"></h6>').text("Connect to the ArcadeDB customer portal"));
     card.append($('<p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 1rem;"></p>')
       .text("The AI Assistant is part of your ArcadeDB plan. Connect this server to your workspace in the customer portal and it is enabled."));
-    card.append($('<button class="btn" style="background: var(--color-brand); color: white; border: none;"></button>')
+    card.append($('<button class="btn" style="background: var(--color-brand); color: var(--color-on-brand); border: none;"></button>')
       .text("Connect to ArcadeDB Portal").on("click", function () {
         if (typeof showSupportView === "function") showSupportView("overview");
       }));
@@ -114,7 +114,7 @@ function aiShowInactive() {
       .text("This server is connected to your workspace, but its plan does not include the AI Assistant, or the plan is not active. Review your plan in the customer portal."));
     var link = aiSafeUrl(info.upgradeUrl);
     if (link)
-      card.append($('<a class="btn me-2" target="_blank" rel="noopener noreferrer" style="background: var(--color-brand); color: white; border: none;"></a>')
+      card.append($('<a class="btn me-2" target="_blank" rel="noopener noreferrer" style="background: var(--color-brand); color: var(--color-on-brand); border: none;"></a>')
         .attr("href", link).text("Review your plan"));
     card.append($('<button class="btn btn-sm btn-outline-secondary"></button>').text("Check again").on("click", function () { initAi(); }));
   }
@@ -792,7 +792,7 @@ function aiSetSending(sending) {
     // Add thinking indicator to messages
     var thinkingHtml = '<div id="aiThinking" class="d-flex mb-3">' +
       '<div style="width: 32px; height: 32px; border-radius: 50%; background: var(--color-brand); display: flex; align-items: center; justify-content: center; flex-shrink: 0;">' +
-      '<i class="fa fa-robot" style="color: white; font-size: 0.85rem;"></i></div>' +
+      '<i class="fa fa-robot" style="color: var(--color-on-brand); font-size: 0.85rem;"></i></div>' +
       '<div class="ms-2 px-3 py-2" style="background: var(--bg-card); border: 1px solid var(--border-main); border-radius: 12px; color: var(--text-muted);">' +
       '<i class="fa fa-spinner fa-spin me-1"></i> Thinking...</div></div>';
     $("#aiMessages").append(thinkingHtml);
@@ -840,7 +840,7 @@ function aiRenderMessages() {
 function aiRenderUserMessage(msg, msgIndex) {
   return '<div class="mb-3">' +
     '<div class="d-flex justify-content-end">' +
-    '<div class="px-3 py-2" style="background: var(--color-brand); color: white; border-radius: 12px; max-width: 70%; white-space: pre-wrap; word-break: break-word;">' +
+    '<div class="px-3 py-2" style="background: var(--color-brand); color: var(--color-on-brand); border-radius: 12px; max-width: 70%; white-space: pre-wrap; word-break: break-word;">' +
     escapeHtml(msg.content) + '</div>' +
     '<div class="ms-2" style="width: 32px; height: 32px; border-radius: 50%; background: var(--bg-sidebar); display: flex; align-items: center; justify-content: center; flex-shrink: 0;">' +
     '<i class="fa fa-user" style="color: var(--text-muted); font-size: 0.85rem;"></i></div></div>' +
@@ -856,7 +856,7 @@ function aiRenderAssistantMessage(msg, msgIndex) {
   var html = '<div class="mb-3">' +
     '<div class="d-flex align-items-start">' +
     '<div style="width: 32px; height: 32px; border-radius: 50%; background: var(--color-brand); display: flex; align-items: center; justify-content: center; flex-shrink: 0;">' +
-    '<i class="fa fa-robot" style="color: white; font-size: 0.85rem;"></i></div>' +
+    '<i class="fa fa-robot" style="color: var(--color-on-brand); font-size: 0.85rem;"></i></div>' +
     '<div class="ms-2" style="max-width: 80%; min-width: 0;">';
 
   // Render tool calls log (Auto Run mode transparency)
@@ -877,7 +877,7 @@ function aiRenderAssistantMessage(msg, msgIndex) {
 
     // "Execute All" button when multiple commands
     if (msg.commands.length > 1)
-      html += '<div class="mt-2"><button class="btn btn-sm" style="background: var(--color-brand); color: white; border: none;" ' +
+      html += '<div class="mt-2"><button class="btn btn-sm" style="background: var(--color-brand); color: var(--color-on-brand); border: none;" ' +
         studioAction("aiExecuteAll", [STUDIO_ARG_THIS, msgBlockStart, aiCommandBlockCounter]) + '>' +
         '<i class="fa fa-forward me-1"></i>Execute All</button></div>';
   } else {
@@ -929,7 +929,7 @@ function aiRenderCommandBlock(cmd, index, msgIndex) {
   return '<div class="ai-command-block" style="margin-top: 8px; border: 1px solid var(--border-main); border-radius: 8px; overflow: hidden; background: var(--bg-card);">' +
     '<div style="padding: 8px 12px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border-main);">' +
     purpose +
-    '<span class="badge" style="background: var(--color-brand); color: white; font-size: 0.7rem;">' + lang + '</span></div>' +
+    '<span class="badge" style="background: var(--color-brand); color: var(--color-on-brand); font-size: 0.7rem;">' + lang + '</span></div>' +
     '<pre id="' + blockId + '" style="margin: 0; padding: 12px; background: var(--bg-code); color: var(--text-code); font-size: 0.85rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word;" ' +
     'data-language="' + escapeHtml(cmd.language || "sql") + '" data-command="' + escapeHtml(cmd.command) + '">' +
     escapeHtml(cmd.command) + '</pre>' +
@@ -944,7 +944,7 @@ function aiRenderCommandBlock(cmd, index, msgIndex) {
     '<button class="btn btn-sm" style="background: transparent; color: var(--text-muted); border: 1px solid var(--border-main); font-size: 0.8rem;"' + studioAction("aiOpenInQuery", [blockId]) + '>' +
     '<i class="fa fa-terminal me-1"></i>Open in Query</button>' +
     '<button id="' + blockId + '_toggle" class="btn btn-sm" style="display: none; background: transparent; color: var(--text-muted); border: 1px solid var(--border-main); font-size: 0.8rem;"' + studioAction("aiToggleResults", [blockId]) + '></button>' +
-    '<button class="btn btn-sm" style="background: var(--color-brand); color: white; border: none; font-size: 0.8rem;"' + studioAction("aiExecuteCommand", [STUDIO_ARG_THIS, blockId]) + '>' +
+    '<button class="btn btn-sm" style="background: var(--color-brand); color: var(--color-on-brand); border: none; font-size: 0.8rem;"' + studioAction("aiExecuteCommand", [STUDIO_ARG_THIS, blockId]) + '>' +
     '<i class="fa fa-play me-1"></i>Execute</button></div></div>' +
     '</div>';
 }
@@ -1275,7 +1275,7 @@ function aiRenderMarkdown(text) {
 /** A fenced block of an answer, with its language badge and a copy button. Code and language are raw: both are escaped here. */
 function aiRenderCodeBlock(code, lang) {
   var id = "aiMdCode_" + (aiMarkdownBlockId++);
-  var langBadge = lang ? '<span class="badge" style="background: var(--color-brand); color: white; font-size: 0.65rem;">' + escapeHtml(lang.toUpperCase()) + '</span>' : '';
+  var langBadge = lang ? '<span class="badge" style="background: var(--color-brand); color: var(--color-on-brand); font-size: 0.65rem;">' + escapeHtml(lang.toUpperCase()) + '</span>' : '';
   return '<div style="position: relative; margin: 8px 0; border: 1px solid var(--border-main); border-radius: 6px; overflow: hidden;">' +
     (langBadge ? '<div style="padding: 4px 8px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border-main);">' + langBadge + '</div>' : '') +
     '<pre id="' + id + '" style="margin: 0; padding: 12px; background: var(--bg-code); color: var(--text-code); font-size: 0.85rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word;">' +
