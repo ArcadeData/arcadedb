@@ -119,6 +119,24 @@ class Issue14980TriggerErrorStatusTest extends BaseGraphServerTest {
     assertThat(answer.getString("detail", "")).contains("nested refusal");
   }
 
+  /** The refusal sits under the outer trigger, the statement of its body, and the inner trigger: every one is looked through. */
+  @Test
+  void aRefusalOfATriggerNestedTwoLevelsDownIs400() throws Exception {
+    command("CREATE DOCUMENT TYPE Issue14980M", 200);
+    try {
+      command("CREATE TRIGGER issue14980u BEFORE CREATE ON TYPE Issue14980U EXECUTE JAVASCRIPT 'throw new Error(\"deep refusal\")'",
+          200);
+      command("CREATE TRIGGER issue14980m BEFORE CREATE ON TYPE Issue14980M EXECUTE SQL 'INSERT INTO Issue14980U SET k = 1'", 200);
+      trigger("JAVASCRIPT 'database.command(\"sql\", \"INSERT INTO Issue14980M SET a = 1\")'");
+      final JSONObject answer = command("INSERT INTO Issue14980D SET a = 1", 400);
+      assertThat(answer.getString("exception", "")).isEqualTo(ValidationException.class.getName());
+      assertThat(answer.getString("detail", "")).contains("deep refusal");
+    } finally {
+      command("DROP TRIGGER IF EXISTS issue14980m", 200);
+      command("DROP TYPE Issue14980M IF EXISTS", 200);
+    }
+  }
+
   @Test
   void aServerFaultInsideATriggerIsStill500() throws Exception {
     trigger("JAVA '" + BrokenJavaTrigger.class.getName() + "'");

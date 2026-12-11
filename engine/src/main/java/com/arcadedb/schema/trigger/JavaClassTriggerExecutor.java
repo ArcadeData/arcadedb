@@ -24,7 +24,6 @@ import com.arcadedb.database.Record;
 import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.log.LogManager;
 
-
 /**
  * Executor for Java class-based triggers.
  * <p>
@@ -85,7 +84,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
     } catch (final UserCodeNesting.UserCodeNestingException e) {
       throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e),
+      LogManager.instance().log(this, TriggerFailures.logLevel(e),
           "Error executing Java trigger '%s' (class: %s): %s", e, triggerName, className, e.getMessage());
       throw new TriggerExecutionException(
           "Java trigger '" + triggerName + "' (class: " + className + ") failed: " + e.getMessage(), e);
@@ -106,7 +105,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
     } catch (final UserCodeNesting.UserCodeNestingException e) {
       throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e),
+      LogManager.instance().log(this, TriggerFailures.logLevel(e),
           "Error executing Java trigger '%s' (class: %s): %s", e, triggerName, className, e.getMessage());
       throw new TriggerExecutionException(
           "Java trigger '" + triggerName + "' (class: " + className + ") failed: " + e.getMessage(), e);

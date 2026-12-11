@@ -19,9 +19,6 @@
 package com.arcadedb.schema.trigger;
 
 import com.arcadedb.exception.ArcadeDBException;
-import com.arcadedb.exception.ErrorCategory;
-
-import java.util.logging.Level;
 
 /**
  * Exception thrown when a trigger execution fails.
@@ -36,14 +33,5 @@ public class TriggerExecutionException extends ArcadeDBException {
 
   public TriggerExecutionException(final String message, final Throwable cause) {
     super(message, cause);
-  }
-
-  /**
-   * The level a trigger logs its failure at: {@link Level#SEVERE} for a server fault only. A failure of the caller's own body - a
-   * statement on a type that does not exist, a value that does not convert, a script refusing the write by throwing - is
-   * answered to the caller as such, so a stack trace at SEVERE for it filled the log with what is not a fault of the server.
-   */
-  static Level logLevelOf(final Throwable failure) {
-    return ErrorCategory.of(failure) == ErrorCategory.SERVER ? Level.SEVERE : Level.FINE;
   }
 }

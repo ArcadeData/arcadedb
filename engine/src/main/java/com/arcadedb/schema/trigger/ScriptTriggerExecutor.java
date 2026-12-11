@@ -163,7 +163,7 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       rethrowNestingRefusal(e);
       throw failure(e);
     } catch (final Exception e) {
-      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e), "Error executing JavaScript trigger '%s': %s", e,
+      LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing JavaScript trigger '%s': %s", e,
           triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
@@ -171,23 +171,34 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
 
   /**
    * The failure of the script, carrying as its cause what failed rather than the {@link PolyglotException} around it, so every
-   * protocol classifies a trigger failure as what its body hit. A Java exception a host call raised (a statement the script ran on
-   * a type that does not exist) is that exception. An error the script itself threw or ran into - {@code throw new Error(...)}, the
-   * documented way for a trigger to refuse a write, or a {@code TypeError} - is the caller's code refusing the write, a
-   * {@link ValidationException}. Anything else (an internal error of the language, a cancellation, exhausted resources) stays the
-   * server fault it was.
+   * protocol classifies a trigger failure as what its body hit. The classification is the one a script command has
+   * ({@link GraalPolyglotEngine#isRaisedByGuest}):
+   * <ul>
+   * <li>a Java exception a host call raised (a statement the script ran on a type that does not exist) is that exception.
+   * GraalVM does not chain it as the cause of the polyglot one, which holds the guest stack and rides along as suppressed;</li>
+   * <li>an error the script itself threw or ran into - {@code throw new Error(...)}, the documented way for a trigger to refuse
+   * a write, or a {@code TypeError} - is the trigger refusing the write, a {@link ValidationException}. The engine cannot tell
+   * a deliberate {@code throw} from a mistake in the script, and either way the write is refused with the script's message;</li>
+   * <li>a script that does not parse is not a refusal: {@code CREATE TRIGGER} refuses one (issue #12904), so it is a trigger
+   * that was stored before that check or accepted unchecked, a broken definition the writer can do nothing about. It stays a
+   * server fault, and so does anything else (an internal error of the language, a cancellation, an exit, exhausted
+   * resources).</li>
+   * </ul>
    */
   private TriggerExecutionException failure(final PolyglotException e) {
     final String message = "JavaScript trigger '" + triggerName + "' failed: " + GraalPolyglotEngine.endUserMessage(e, true);
     final Throwable cause;
     if (e.isHostException())
       cause = e.asHostException();
-    else if (e.isGuestException() && !e.isInternalError() && !e.isCancelled() && !e.isResourceExhausted() && !e.isInterrupted())
+    else if (GraalPolyglotEngine.isRaisedByGuest(e) && !e.isSyntaxError())
       cause = new ValidationException(message, e);
     else
       cause = e;
-    LogManager.instance().log(this, TriggerExecutionException.logLevelOf(cause), "Error executing %s", e, message);
-    return new TriggerExecutionException(message, cause);
+    LogManager.instance().log(this, TriggerFailures.logLevel(cause), "Error executing %s", e, message);
+    final TriggerExecutionException failure = new TriggerExecutionException(message, cause);
+    if (e.isHostException())
+      failure.addSuppressed(e);
+    return failure;
   }
 
   /**
@@ -226,7 +237,7 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       rethrowNestingRefusal(e);
       throw failure(e);
     } catch (final Exception e) {
-      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e), "Error executing JavaScript trigger '%s': %s", e,
+      LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing JavaScript trigger '%s': %s", e,
           triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }

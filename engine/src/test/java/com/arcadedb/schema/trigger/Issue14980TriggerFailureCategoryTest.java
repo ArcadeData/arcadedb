@@ -19,9 +19,12 @@
 package com.arcadedb.schema.trigger;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
+import org.graalvm.polyglot.PolyglotException;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,5 +61,50 @@ class Issue14980TriggerFailureCategoryTest extends TestHelper {
     assertThat(failure).isInstanceOf(TriggerExecutionException.class);
     assertThat(failure.getCause()).isInstanceOf(SchemaException.class);
     assertThat(ErrorCategory.of(failure)).isEqualTo(ErrorCategory.SCHEMA);
+    // The polyglot exception holds the guest stack: it is not the cause any more, and it is not lost
+    assertThat(failure.getSuppressed()).hasSize(1);
+    assertThat(failure.getSuppressed()[0]).isInstanceOf(PolyglotException.class);
+  }
+
+  /**
+   * CREATE TRIGGER refuses a script that does not parse, so one that fires is a trigger stored before that check or accepted
+   * unchecked: a broken definition, which the writer cannot correct, and not the trigger refusing the write.
+   */
+  @Test
+  void aScriptThatDoesNotParseStaysAServerFault() {
+    database.command("sql", "CREATE DOCUMENT TYPE Unparsable");
+    final ScriptTriggerExecutor executor = new ScriptTriggerExecutor("unparsable", "this is ( not javascript");
+    try {
+      final Throwable failure = catchThrowable(() -> database.transaction(
+          () -> executor.execute(database, database.newDocument("Unparsable"), null)));
+
+      assertThat(failure).isInstanceOf(TriggerExecutionException.class);
+      assertThat(failure.getCause()).isInstanceOf(PolyglotException.class);
+      assertThat(((PolyglotException) failure.getCause()).isSyntaxError()).isTrue();
+      assertThat(ErrorCategory.of(failure)).isEqualTo(ErrorCategory.SERVER);
+    } finally {
+      executor.close();
+    }
+  }
+
+  @Test
+  void aBrokenJavaTriggerStaysAServerFault() {
+    database.command("sql", "CREATE DOCUMENT TYPE BrokenJava");
+    database.command("sql",
+        "CREATE TRIGGER broken BEFORE CREATE ON TYPE BrokenJava EXECUTE JAVA '" + BrokenJavaTrigger.class.getName() + "'");
+
+    final Throwable failure = catchThrowable(() -> database.transaction(() -> database.newDocument("BrokenJava").save()));
+
+    assertThat(failure).isInstanceOf(TriggerExecutionException.class);
+    assertThat(failure.getCause()).isInstanceOf(IllegalStateException.class);
+    assertThat(ErrorCategory.of(failure)).isEqualTo(ErrorCategory.SERVER);
+  }
+
+  /** A trigger whose Java code is broken: the server's fault, not the caller's. */
+  public static class BrokenJavaTrigger implements JavaTrigger {
+    @Override
+    public boolean execute(final Database database, final Record record, final Record oldRecord) {
+      throw new IllegalStateException("broken trigger code");
+    }
   }
 }
