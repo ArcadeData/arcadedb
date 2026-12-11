@@ -2128,14 +2128,14 @@ public class SelectExecutionPlanner {
         // Handle single Result object (e.g., from $parent.$current)
         if (variableValue instanceof Result resultVal) {
           if (resultVal.isElement()) {
-            rids.add(resultVal.toElement().getIdentity());
+            rids.add(savedIdentity(resultVal.toElement()));
           } else if (resultVal.getIdentity().isPresent()) {
             rids.add(resultVal.getIdentity().get());
           }
         }
         // Handle single Identifiable object
         else if (variableValue instanceof Identifiable identifiable) {
-          rids.add(identifiable.getIdentity());
+          rids.add(savedIdentity(identifiable));
         }
         // Handle single RID object
         else if (variableValue instanceof RID rid) {
@@ -2145,9 +2145,9 @@ public class SelectExecutionPlanner {
         else if (variableValue instanceof Collection<?> records) {
           for (Object o : records) {
             if (o instanceof Identifiable identifiable)
-              rids.add(identifiable.getIdentity());
+              rids.add(savedIdentity(identifiable));
             else if (o instanceof Result result1 && result1.isElement())
-              rids.add(result1.toElement().getIdentity());
+              rids.add(savedIdentity(result1.toElement()));
             else if (o instanceof RID rid)
               rids.add(rid);
           }
@@ -2177,7 +2177,7 @@ public class SelectExecutionPlanner {
           }
           // Handle variable containing an Identifiable
           else if (variableValue instanceof Identifiable identifiable) {
-            info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(identifiable.getIdentity()), context));
+            info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(savedIdentity(identifiable)), context));
             return;
           }
           // A projection row has no record to load: the step reads it as it is (issue #14674)
@@ -2192,7 +2192,7 @@ public class SelectExecutionPlanner {
               if (item instanceof RID rid)
                 rids.add(rid);
               else if (item instanceof Identifiable identifiable)
-                rids.add(identifiable.getIdentity());
+                rids.add(savedIdentity(identifiable));
               else if (item instanceof Result resultItem && resultItem.getIdentity().isPresent())
                 rids.add(resultItem.getIdentity().get());
               else if (item instanceof String strItem && strItem.startsWith("#"))
@@ -2399,6 +2399,26 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The RID of a record used as a target. A record that was never saved has none: it is the caller's mistake (a document built with
+   * {@code newDocument()} and passed as a parameter or held in a variable, or {@code $record} of a BEFORE CREATE trigger, which runs
+   * before the record is stored), a client error instead of a {@code NullPointerException} or a target silently skipped.
+   */
+  public static RID savedIdentity(final Identifiable record) {
+    return savedIdentity(record.getIdentity());
+  }
+
+  /**
+   * The RID of a target record, refused with the same client error as {@link #savedIdentity(Identifiable)} when the record was never
+   * saved and so has none ({@code null}).
+   */
+  public static RID savedIdentity(final RID rid) {
+    if (rid == null)
+      throw new InvalidArgumentException("Invalid target: a record that is not saved yet (or is embedded in another record) has no RID and"
+          + " cannot be the target of a statement. Save it first (for example, $record of a BEFORE CREATE trigger is not saved yet)");
+    return rid;
+  }
+
+  /**
    * The refusal of a parameter bound as a target to a value no target can be: the caller's mistake, a client error (issue #12795,
    * where it answered 500).
    */
@@ -2431,7 +2451,7 @@ public class SelectExecutionPlanner {
       item.setIdentifier(new Identifier(string));
       handleTypeAsTarget(result, filterClusters, from, info, context);
     } else if (paramValue instanceof Identifiable identifiable) {
-      final RID orid = identifiable.getIdentity();
+      final RID orid = savedIdentity(identifiable);
 
       final Rid rid = new Rid();
       final PInteger bucket = new PInteger();
@@ -2452,7 +2472,7 @@ public class SelectExecutionPlanner {
       //try list of RIDs
       final List<Rid> rids = new ArrayList<>();
       for (final Object x : iterable) {
-        final RID orid = SelectExecutionPlanner.collectionTargetElement(x, paramValue, context).getIdentity();
+        final RID orid = savedIdentity(SelectExecutionPlanner.collectionTargetElement(x, paramValue, context));
         final Rid rid = new Rid();
         final PInteger bucket = new PInteger();
         bucket.setValue(orid.getBucketId());
