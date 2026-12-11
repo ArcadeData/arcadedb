@@ -24,10 +24,13 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.function.sql.FunctionOptions;
+import com.arcadedb.index.vector.GroupAdmissionState;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,7 +65,9 @@ import java.util.Set;
  * {@code groupSize}. The {@code filter} option is intentionally <b>not</b> forwarded -
  * {@code vector.neighbors}'s filter is an allow-list, while what recommendation actually wants
  * is the inverse (an exclusion of the example RIDs themselves). Examples are excluded by
- * post-filtering the result set; an explicit filter would compose unsafely with that.
+ * post-filtering the result set; an explicit filter would compose unsafely with that. The answer is the one
+ * {@code vector.neighbors} gives over every record except the examples: with {@code groupBy}, {@code k} groups of up to
+ * {@code groupSize} records, none of which is an example.
  * <p>
  * Vector source: each example RID's record must carry the same property the index was built on
  * (parsed from the {@code Type[property]} index spec). Records that were deleted between
@@ -150,13 +155,39 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
       queryVector = posCentroid;
     }
 
-    // Over-fetch by the example count so post-filtering still has K rows once examples are
-    // dropped. Worst case every example sits in the top-K window of the unfiltered result; the
-    // over-fetch covers that exactly.
-    final int totalExamples = positives.size() + negatives.size();
-    final int fetchK = k + totalExamples;
+    // The examples are dropped after the search, so the search is widened to make room for them. Without groupBy each example
+    // can take one of the k rows. With groupBy k is a number of groups (issue #14911): an example takes a member slot of its own
+    // group, and can take one of the k group places when it ranks its group ahead of where the group's other records would, so
+    // the group budget is widened by the groups the examples belong to, and the member budget by the most examples one group
+    // holds. Every group of the answer then still holds its groupSize nearest records that are not examples.
+    final HashSet<RID> exclude = new HashSet<>(positives.size() + negatives.size());
+    exclude.addAll(positives);
+    exclude.addAll(negatives);
 
     final LinkedHashMap<String, Object> innerOpts = buildInnerOptions(params.length == 5 ? params[4] : null);
+    final FunctionOptions opts = new FunctionOptions(NAME, innerOpts, FORWARDED_OPTIONS);
+    final String groupBy = opts.getString("groupBy", null);
+    final int groupSize = opts.getInt("groupSize", 1);
+    final int fetchK;
+    if (groupBy != null) {
+      // Checked here: the widened value the inner search sees would hide a groupSize below 1
+      if (groupSize < 1)
+        throw new CommandSQLParsingException(NAME + " groupSize must be >= 1, got " + groupSize);
+      final HashMap<Object, Integer> examplesPerGroup = new HashMap<>();
+      int mostInOneGroup = 0;
+      for (final RID rid : exclude) {
+        final Document example;
+        try {
+          example = (Document) db.lookupByRID(rid, true);
+        } catch (final RecordNotFoundException e) {
+          continue;
+        }
+        mostInOneGroup = Math.max(mostInOneGroup, examplesPerGroup.merge(readNestedField(example, groupBy), 1, Integer::sum));
+      }
+      fetchK = saturatedAdd(k, examplesPerGroup.size());
+      innerOpts.put("groupSize", saturatedAdd(groupSize, mostInOneGroup));
+    } else
+      fetchK = saturatedAdd(k, exclude.size());
 
     final SQLFunctionVectorNeighbors neighbors = new SQLFunctionVectorNeighbors();
     final Object rawResult = neighbors.execute(self, currentRecord, currentResult,
@@ -165,22 +196,31 @@ public class SQLFunctionVectorRecommend extends SQLFunctionVectorAbstract {
     if (!(rawResult instanceof List<?> rawList))
       return rawResult;
 
-    // Post-filter: drop the example RIDs and truncate to k. The RID is read off the row by the shared
-    // extractor rather than by resolving the record again, to keep this hop cheap.
-    final HashSet<RID> exclude = new HashSet<>(totalExamples);
-    exclude.addAll(positives);
-    exclude.addAll(negatives);
-
+    // Post-filter: drop the example RIDs and cap the rest as vector.neighbors caps its answer, at k rows, or at k groups of
+    // groupSize. The rows come nearest first, so the groups are ranked by their nearest record that is not an example. The RID
+    // is read off the row by the shared extractor rather than by resolving the record again, to keep this hop cheap.
+    final GroupAdmissionState groups = groupBy != null ? new GroupAdmissionState(k, groupSize) : null;
     final List<Object> filtered = new ArrayList<>(Math.min(k, rawList.size()));
     for (final Object row : rawList) {
-      if (filtered.size() >= k)
+      if (groups == null ? filtered.size() >= k : groups.isFull())
         break;
       final RID rid = extractRidFromRow(row);
       if (rid != null && exclude.contains(rid))
         continue;
+      // The grouped search reads every row's record, and the row carries it
+      if (groups != null && !groups.admit(readNestedField(rid != null ? heldRecord(row, rid) : null, groupBy)))
+        continue;
       filtered.add(row);
     }
     return filtered;
+  }
+
+  /**
+   * {@code a + b} capped at {@link Integer#MAX_VALUE}, for a {@code b} that is a count (never negative). Computed in int, with no
+   * narrowing conversion that the census of {@code WholeNumberArgumentsTest} would have to review.
+   */
+  private static int saturatedAdd(final int a, final int b) {
+    return a > Integer.MAX_VALUE - b ? Integer.MAX_VALUE : a + b;
   }
 
   public String getSyntax() {
