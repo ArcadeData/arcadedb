@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.database.QueryTracer;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSemanticException;
@@ -57,6 +58,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 public class SQLQueryEngine implements QueryEngine {
@@ -438,21 +440,10 @@ public class SQLQueryEngine implements QueryEngine {
       final MultiIterator<Object> result = new MultiIterator<>();
       for (final Object o : MultiValue.getMultiValueIterable(iCurrent, false)) {
         if (MultiValue.isMultiValue(o) || o instanceof Iterator) {
-          for (final Object inner : MultiValue.getMultiValueIterable(o, false)) {
-            // the same rule as the flat branch below: a value that is no record has no edges to move along and is skipped
-            if (inner instanceof Identifiable identifiable)
-              result.addIterator(iCallable.call(identifiable));
-            else if (inner instanceof Result innerResult && innerResult.getIdentity().isPresent())
-              result.addIterator(iCallable.call(innerResult.getIdentity().get()));
-          }
-        } else {
-          if (o instanceof Identifiable identifiable)
-            result.addIterator(iCallable.call(identifiable));
-          else if (o instanceof Result result1) {
-            if (result1.getIdentity().isPresent())
-              result.addIterator(iCallable.call(result1.getIdentity().get()));
-          }
-        }
+          for (final Object inner : MultiValue.getMultiValueIterable(o, false))
+            addRecordIterator(result, iCallable, inner);
+        } else
+          addRecordIterator(result, iCallable, o);
       }
       return result;
     } else if (iCurrent instanceof Identifiable identifiable) {
@@ -462,6 +453,21 @@ public class SQLQueryEngine implements QueryEngine {
     }
 
     return null;
+  }
+
+  /**
+   * The per-element rule of {@link #foreachRecord}, shared by the flat and the nested branch so the two cannot drift apart (#14834): a
+   * record moves, a result that carries an identity moves by that identity, and any other value has no edges to move along and is skipped.
+   */
+  private static void addRecordIterator(final MultiIterator<Object> result, final Callable<Object, Identifiable> iCallable,
+      final Object element) {
+    if (element instanceof Identifiable identifiable)
+      result.addIterator(iCallable.call(identifiable));
+    else if (element instanceof Result elementResult) {
+      final Optional<RID> identity = elementResult.getIdentity();
+      if (identity.isPresent())
+        result.addIterator(iCallable.call(identity.get()));
+    }
   }
 
   public DefaultSQLFunctionFactory getFunctionFactory() {
