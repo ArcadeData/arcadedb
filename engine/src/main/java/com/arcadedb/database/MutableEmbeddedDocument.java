@@ -20,6 +20,10 @@ package com.arcadedb.database;
 
 import com.arcadedb.schema.DocumentType;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.UnaryOperator;
+
 public class MutableEmbeddedDocument extends MutableDocument implements EmbeddedDocument {
   private final EmbeddedModifier modifier;
 
@@ -37,6 +41,23 @@ public class MutableEmbeddedDocument extends MutableDocument implements Embedded
   public MutableEmbeddedDocument(final Database db, final DocumentType type, final Binary buffer, final EmbeddedModifier modifier) {
     super(db, type, null, buffer);
     this.modifier = modifier;
+  }
+
+  /**
+   * A snapshot of {@code source}: a new embedded document of the same database and type, holding each of its properties passed
+   * through {@code copyOfValue}, so that no change made in place to {@code source} afterwards reaches it. The properties are taken
+   * as stored: no schema conversion runs on them (a value written before a property was declared on the type stays as it is), and
+   * no name is filtered out (a non-reserved {@code @}-prefixed property is kept). The copy is detached: it has no owner, so it is
+   * only read, never saved or reloaded.
+   */
+  public static MutableEmbeddedDocument detachedCopyOf(final EmbeddedDocument source, final UnaryOperator<Object> copyOfValue) {
+    final MutableEmbeddedDocument copy = new MutableEmbeddedDocument(source.getDatabase(), source.getType(), null);
+    final Map<String, Object> properties = source.toMap(false);
+    final Map<String, Object> copied = new LinkedHashMap<>(properties.size());
+    for (final Map.Entry<String, Object> entry : properties.entrySet())
+      copied.put(entry.getKey(), copyOfValue.apply(entry.getValue()));
+    copy.map = copied;
+    return copy;
   }
 
   @Override

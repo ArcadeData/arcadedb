@@ -1121,16 +1121,8 @@ public class DocumentValidator {
           copy.put(entry.getKey(), readonlySnapshot(entry.getValue()));
         yield copy;
       }
-      case EmbeddedDocument embedded -> {
-        // a document of its own, holding no buffer and bound to no record: only compared, never saved
-        final MutableEmbeddedDocument copy = new MutableEmbeddedDocument(embedded.getDatabase(), embedded.getType(), null);
-        final Map<String, Object> properties = embedded.toMap(false);
-        final Map<String, Object> copied = new LinkedHashMap<>(properties.size());
-        for (final Map.Entry<String, Object> entry : properties.entrySet())
-          copied.put(entry.getKey(), readonlySnapshot(entry.getValue()));
-        copy.map = copied;
-        yield copy;
-      }
+      // a document of its own, holding no buffer and bound to no record: only compared, never saved
+      case EmbeddedDocument embedded -> MutableEmbeddedDocument.detachedCopyOf(embedded, DocumentValidator::readonlySnapshot);
       default -> value;
     };
   }
