@@ -61,9 +61,10 @@ public class TextJoin extends AbstractTextFunction {
     if (list == null)
       throw new IllegalArgumentException("text.join() first argument must be a list");
 
-    final StringJoiner joined = new StringJoiner(args[1].toString());
+    final StringJoiner joined = new StringJoiner(requireString(args[1]));
+    // An element that is not a STRING is a type mismatch, as Neo4j refuses it (issue #13812); a null one is written as null
     for (final Object item : list)
-      joined.add(String.valueOf(item));
+      joined.add(String.valueOf(requireString(item)));
     return joined.toString();
   }
 }

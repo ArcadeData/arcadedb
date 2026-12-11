@@ -30,7 +30,9 @@ import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.schema.VertexType;
 
@@ -154,7 +156,9 @@ public class StatisticsProvider {
             // a range over the leading column of a composite index whose other columns can leave a record without an entry
             // (one indexed BY ITEM, or null in an index that skips nulls) misses it: such an index answers its whole key only,
             // as a hash index does (issue #11576)
-            index.supportsOrderedIterations() && index.prefixReachesEveryRecord(1)
+            index.supportsOrderedIterations() && index.prefixReachesEveryRecord(1),
+            // its whole iteration is n.p IS NOT NULL (issue #12285)
+            SelectExecutionPlanner.isNotNullIndexProperty(index, type) != null
         ));
       } catch (final IndexException e) {
         // dropped or rebuilt by a concurrent DDL while being read: not a candidate (issue #8918)
@@ -166,6 +170,32 @@ public class StatisticsProvider {
       textIndexStatsCache.put(typeName, textIndexStatsList);
     else
       textIndexStatsCache.remove(typeName);
+  }
+
+  /**
+   * Whether a {@code BY ITEM} index over a LIST property of the type holds its items under a key that finds every record Cypher
+   * equality finds: the list is declared of STRING or of a whole-number type, whose key is the value itself. A seek of an item
+   * may find more records than the predicate keeps (the WHERE still runs on each), never fewer. Any other list is left to the scan:
+   * <ul>
+   *   <li>an untyped list, or one of LIST, MAP or EMBEDDED, can hold a nested list or map, which is keyed by its text, and Cypher
+   *   equality does not follow it ({@code {k: 1.0}} equals {@code {k: 1}}, the keys {@code {k=1.0}} and {@code {k=1}} differ);</li>
+   *   <li>BOOLEAN, LINK, BINARY and the arrays are keyed by their text;</li>
+   *   <li>FLOAT, DOUBLE and DECIMAL are keyed by their encoding, where Cypher equality compares values ({@code 0.0 = -0.0}, and
+   *   {@code 1.0} equals {@code 1.00});</li>
+   *   <li>a temporal item is keyed at the precision of its type, which a value of another precision has to be narrowed to.</li>
+   * </ul>
+   *
+   * @param typeName     the label the index is read through
+   * @param propertyName the LIST property
+   */
+  public boolean isByItemKeyExact(final String typeName, final String propertyName) {
+    final DocumentType type = database != null ? database.getSchema().getTypeOrNull(typeName) : null;
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null || property.getType() != Type.LIST || property.getOfType() == null)
+      return false;
+    final Type itemType = Type.getTypeByName(property.getOfType());
+    return itemType == Type.STRING || itemType == Type.BYTE || itemType == Type.SHORT || itemType == Type.INTEGER
+        || itemType == Type.LONG;
   }
 
   /**

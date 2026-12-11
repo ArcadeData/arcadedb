@@ -27,7 +27,9 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.DateTimeException;
+import java.time.Duration;
 import java.time.LocalDate;
+import java.time.Period;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Locale;
@@ -121,20 +123,10 @@ public class SQLMethodConvert extends AbstractSQLMethod {
 
     if (clazz.isInstance(value))
       return clazz;
-    if (clazz.isEnum())
+    // java.time.Duration and Period are in the type table because a DURATION is written from them (issue #13935), but the
+    // conversion has no case that produces either: the value would come back unconverted
+    if (clazz.isEnum() || clazz == Duration.class || clazz == Period.class)
       return null;
     return Collection.class.isAssignableFrom(clazz) || Type.getTypeByClass(clazz) != null ? clazz : null;
-  }
-
-  /**
-   * {@link Type#convertOrNull} with the range of a LONG target held: the plain conversion has no range check for LONG, which it
-   * keeps for the comparison callers that rely on it, so a BigInteger or BigDecimal beyond 64 bits would wrap to its low 64 bits
-   * and a Double or Float would saturate, where INTEGER, SHORT and BYTE answer null (issue #13029). The range is the one a LONG
-   * property holds ({@link Type#isBeyondLongRange}).
-   */
-  private static Object convertOrNull(final CommandContext context, final Object value, final Class<?> targetClass) {
-    if ((targetClass == Long.class || targetClass == Long.TYPE) && value instanceof Number number && Type.isBeyondLongRange(number))
-      return null;
-    return Type.convertOrNull(context.getDatabase(), value, targetClass);
   }
 }
