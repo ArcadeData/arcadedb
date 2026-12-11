@@ -34,7 +34,8 @@ import java.util.StringJoiner;
 
 /**
  * Comparisons and validation shared by every openCypher write clause (CREATE, MERGE, SET) between a value stored on
- * a record and a value a query supplies.
+ * a record and a value a query supplies. The SQL {@code UPDATE ... SET} no-op skip uses {@link #equalValues} and
+ * {@link #asStored} too, so both languages agree on when a write changes a stored value.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -86,7 +87,8 @@ public final class CypherValues {
   /**
    * A number written to a property declared with a type is stored as that type ({@code SET n.price = 1} over a DOUBLE
    * column stores 1.0), so it is compared in the form the write will give it: the INTEGER 1 is no new value for a stored
-   * 1.0 of a DOUBLE column, while it is for an undeclared property, whose kind the write keeps (issue #12981).
+   * 1.0 of a DOUBLE column, while it is for an undeclared property, whose kind the write keeps (issue #12981). The SQL
+   * {@code UPDATE ... SET} no-op skip compares the same way (issue #14808).
    */
   public static Object asStored(final Document doc, final String propertyName, final Object value) {
     if (!(value instanceof Number))
