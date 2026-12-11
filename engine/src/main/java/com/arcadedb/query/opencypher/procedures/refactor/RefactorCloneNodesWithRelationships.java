@@ -183,7 +183,7 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
    * edge-list head while the map still holds the instance as it was when the clone was saved. Neither end is
    * re-read here all the same, and deliberately: the APPEND path already substitutes the transaction's own
    * written copy of a vertex by RID ({@code GraphEngine.getOrCreateEdgeList}), so a stale handle self-heals
-   * there. Verified both ways by the two single-call tests in {@code CypherRefactorProceduresStaleVertexIssue7177Test}
+   * there. Verified both ways by the two single-call tests in {@code RefactorProceduresStaleVertexTest}
    * - many edges out of one clone, and many edges into one clone - which stay green with no reload on either end.
    * <p>
    * What has no such safety net is READING a vertex's edge list, which is why the caller re-reads the node whose

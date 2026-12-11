@@ -85,18 +85,21 @@ public class ListIndexByItemTest extends TestHelper {
 
     database.transaction(() -> {
       // Query documents containing "java" in tags list
-      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'java'");
+      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'java'");
       List<Integer> ids = result.stream().map(r -> r.<Integer>getProperty("id")).toList();
       assertThat(ids).containsExactlyInAnyOrder(1, 3);
 
       // Query documents containing "database" in tags list
-      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'database'");
+      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'database'");
       ids = result.stream().map(r -> r.<Integer>getProperty("id")).toList();
       assertThat(ids).containsExactlyInAnyOrder(1, 2);
 
+      // An equality compares the whole list, as the scan does: no list here is the one-item list ['java'] (issue #15219)
+      assertThat(database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'java'").hasNext()).isFalse();
+
       // Verify index is being used
       String explain = database.query("sql",
-              "EXPLAIN SELECT FROM SimpleListDoc WHERE tags = 'java'")
+              "EXPLAIN SELECT FROM SimpleListDoc WHERE tags CONTAINS 'java'")
           .next()
           .getProperty("executionPlan")
           .toString();
@@ -267,7 +270,7 @@ public class ListIndexByItemTest extends TestHelper {
   @Test
   void listIndexByItemUpdateWithEqualitySearch() {
     // Test that searching for old values returns no results after update
-    // Uses equality operator (=) instead of CONTAINS to verify index is properly updated
+    // Looks the items up through the BY ITEM index with CONTAINS: an equality compares the whole list (issue #15219)
     database.transaction(() ->
       database.command("sql", "CREATE INDEX ON SimpleListDoc (tags BY ITEM) NOTUNIQUE"));
 
@@ -281,11 +284,11 @@ public class ListIndexByItemTest extends TestHelper {
 
     // Verify we can find the document with old values
     database.transaction(() -> {
-      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'python'");
+      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'python'");
       assertThat(result.hasNext()).isTrue();
       assertThat(result.next().<Integer>getProperty("id")).isEqualTo(700);
 
-      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'django'");
+      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'django'");
       assertThat(result.hasNext()).isTrue();
       assertThat(result.next().<Integer>getProperty("id")).isEqualTo(700);
     });
@@ -300,27 +303,27 @@ public class ListIndexByItemTest extends TestHelper {
 
     // Verify old values return NO results
     database.transaction(() -> {
-      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'python'");
+      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'python'");
       assertThat(result.hasNext()).isFalse();
 
-      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'django'");
+      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'django'");
       assertThat(result.hasNext()).isFalse();
 
-      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'flask'");
+      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'flask'");
       assertThat(result.hasNext()).isFalse();
     });
 
     // Verify new values DO return results
     database.transaction(() -> {
-      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'golang'");
+      ResultSet result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'golang'");
       assertThat(result.hasNext()).isTrue();
       assertThat(result.next().<Integer>getProperty("id")).isEqualTo(700);
 
-      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'gin'");
+      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'gin'");
       assertThat(result.hasNext()).isTrue();
       assertThat(result.next().<Integer>getProperty("id")).isEqualTo(700);
 
-      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags = 'echo'");
+      result = database.query("sql", "SELECT FROM SimpleListDoc WHERE tags CONTAINS 'echo'");
       assertThat(result.hasNext()).isTrue();
       assertThat(result.next().<Integer>getProperty("id")).isEqualTo(700);
     });

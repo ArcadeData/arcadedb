@@ -98,15 +98,30 @@ public class ExecutionPlanCache {
    *
    * @return a statement executor from the cache
    */
-  public synchronized ExecutionPlan get(final String statement, final CommandContext context) {
-    //LRU
-    InternalExecutionPlan result = map.remove(statement);
-    if (result != null) {
-      map.put(statement, result);
-      result = result.copy(context);
-      hits++;
+  public ExecutionPlan get(final String statement, final CommandContext context) {
+    final InternalExecutionPlan cached;
+    InternalExecutionPlan result = null;
+    synchronized (this) {
+      //LRU
+      cached = map.remove(statement);
+      if (cached != null) {
+        map.put(statement, cached);
+        result = cached.copy(context);
+        hits++;
+      }
     }
 
+    // Checked outside the lock: it can read the database, under the database's own lock, which a DDL can hold while it
+    // invalidates this cache. A plan no longer valid is planned again by the caller (issue #14905): it is not a hit, and it
+    // leaves the cache, unless another thread replaced it meanwhile, so no later execution copies and checks it again even
+    // when the new plan cannot be cached
+    if (result != null && !result.isStillValid(context)) {
+      synchronized (this) {
+        hits--;
+        map.remove(statement, cached);
+      }
+      return null;
+    }
     return result;
   }
 
