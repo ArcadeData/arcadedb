@@ -993,9 +993,10 @@ public enum Type {
         // the singleton-List case below and get wrapped as a single element instead of having its items copied.
         // Normalize it to a real List and re-enter the conversion so the collection/array branches handle it (issue #5091).
         return convert(database, jsonArray.toList(), targetClass, property);
-      } else if ((value instanceof int[] || value instanceof short[]) && isArrayOfNumbers(targetClass)) {
+      } else if ((value instanceof int[] || value instanceof short[]) && (isArrayOfNumbers(targetClass) || targetClass == byte[].class)) {
         // Widened to long[], which is lossless, and converted by the long[] branches below, which narrow to every
-        // ARRAY_OF_* target with the range checks (issue #10938: an int[] for an ARRAY_OF_FLOATS had no branch)
+        // ARRAY_OF_* target with the range checks (issue #10938: an int[] for an ARRAY_OF_FLOATS had no branch), and to the
+        // byte[] of a BINARY property (issue #14769)
         return convert(database, toLongArray(value), targetClass, property);
       } else if (value instanceof Object[] items && isArrayOfNumbers(targetClass)) {
         // A boxed array (Float[], Double[], Number[], Object[]) is converted item by item by the collection branches below,
@@ -1109,6 +1110,23 @@ public enum Type {
         int i = 0;
         for (final Object item : collection)
           array[i++] = narrowToIntegral((Number) item, Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property).byteValue();
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof long[] src) {
+        // The same list nested in a map parameter (INSERT ... CONTENT :c, UPDATE ... MERGE :m) arrives as a primitive array,
+        // long[] or double[] (issue #14769): narrowed item by item with the same BYTE range check, without boxing
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof double[] src) {
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof float[] src) {
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
         return array;
       } else if (targetClass.isEnum()) {
         if (value instanceof Number number)
