@@ -98,8 +98,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private static final Object[] NO_KEY                     = new Object[0];
 
   protected final String                                         indexName;
-  /** Package-private so a test can observe that a restart released them instead of only dropping the references. */
-  final           List<IndexCursor>                              nextCursors = new ArrayList<>();
+  /**
+   * Package-private so a test can observe that a restart released them instead of only dropping the references. A deque, as the
+   * cursors are taken from the head: an {@code IN} list of m values opens m cursors, and to take each one from the head of an
+   * ArrayList shifted all the others, m * m / 2 copies in total (issue #14564).
+   */
+  final           ArrayDeque<IndexCursor>                        nextCursors = new ArrayDeque<>();
   /**
    * The per-value cursors an {@code IN} condition opens ({@link #processInCondition()} hands each to
    * {@code customIterator} rather than to {@code nextCursors}). Held here only so {@link #releaseCursors()} can close
