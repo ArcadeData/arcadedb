@@ -55,6 +55,12 @@ public class IsNotDefinedCondition extends BooleanExpression {
     this.expression.extractSubQueries(collector);
   }
 
+  /** A null or definedness test of a {@link Expression#isPlainMemberRead() plain member read} (issue #13962). */
+  @Override
+  public boolean isCheapAndInfallible() {
+    return expression != null && expression.isPlainMemberRead();
+  }
+
   @Override
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
     expression.toString(params, builder);

@@ -19,6 +19,7 @@
 package com.arcadedb.function.sql.math;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
@@ -71,7 +72,13 @@ public class SQLFunctionEval extends SQLFunctionMathAbstract {
         throw new CommandSQLParsingException("eval() expression cannot contain a statement that writes");
       predicate = parsed;
     }
-    return predicate.matchesFilters(record, context);
+    // The condition only reads, so a script that it calls runs as one called by a query does
+    final int outer = ReadOnlyScope.enter();
+    try {
+      return predicate.matchesFilters(record, context);
+    } finally {
+      ReadOnlyScope.exit(outer);
+    }
   }
 
   public boolean aggregateResults() {

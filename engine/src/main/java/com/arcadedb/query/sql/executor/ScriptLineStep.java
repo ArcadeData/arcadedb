@@ -68,9 +68,11 @@ public class ScriptLineStep extends AbstractExecutionStep {
       plan = noCache ? statement.createExecutionPlanNoCache(context) : statement.createExecutionPlan(context);
       if (rowCap > 0)
         plan.applyRowCap(rowCap);
-      // The statements planned after a LET read its variable as a script variable
+      // The statements planned after a LET read its variables as script variables: every variable it assigns, not only the
+      // first one, so `LET $a = 1, $b = 2` declares both (issue #14045)
       if (statement instanceof LetStatement let)
-        context.declareScriptVariable(let.getVariableName().getStringValue());
+        for (final String varName : let.getVariableNames())
+          context.declareScriptVariable(varName);
     }
     return plan;
   }
