@@ -108,8 +108,11 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * again once {@code REBUILD INDEX} has written every entry under its canonical key.
    */
   private volatile     boolean                       mayHoldLegacyKeys;
-  /** The schema entry key of an LSM_TREE index whose entries are all under their canonical key, see {@link #mayHoldLegacyKeys}. */
-  static final         String                        CANONICAL_KEYS = "canonicalKeys";
+  /**
+   * The schema entry key of an LSM_TREE index whose entries are all under their canonical key, see {@link #mayHoldLegacyKeys}. A HASH
+   * index carries it for the same reason (issue #14794).
+   */
+  public static final  String                        CANONICAL_KEYS = "canonicalKeys";
   /**
    * Compacted files replaced by a FULL compaction, awaiting their physical drop. The swap (under the write
    * lock) guarantees no NEW cursor can reach them, but live series cursors load pages lazily and may still
