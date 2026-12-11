@@ -161,6 +161,8 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
 
         if (buckets.length == 0 || !(buckets[0] instanceof LSMTreeFullTextIndex))
           throw new InvalidArgumentException("Index '" + indexName + "' is not a full-text index");
+        // a TEXT index is a full-text index over trigrams: the terms of a source document are not what it holds (issue #15231)
+        FullTextSearch.requireNotTextIndex(typeIndex, indexName);
         typeIndexes.add(typeIndex);
       }
 
