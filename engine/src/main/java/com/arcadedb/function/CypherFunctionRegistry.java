@@ -327,6 +327,13 @@ public final class CypherFunctionRegistry {
     register(new MapFromLists());
     register(new MapFromPairs());
     register(new MapSetKey());
+    register(new MapFromValues());
+    register(new MapSetValues());
+    register(new MapSetPairs());
+    register(new MapSetLists());
+    register(new MapSetEntry());
+    register(new MapGet());
+    register(new MapMget());
     register(new MapRemoveKey());
     register(new MapRemoveKeys());
     register(new MapClean());
