@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
 /**
@@ -41,6 +42,11 @@ public class ContextConfiguration implements Serializable {
    * boolean text. Per-instance rather than static so one test's bad value cannot mute another's report.
    */
   private final           Set<String>            nonBooleanReported = ConcurrentHashMap.newKeySet();
+  /**
+   * Moved on by every write to this overlay, AFTER the write: a reader that caches values derived from it reads this counter
+   * first and its values next, and reads them again once the counter has moved (issue #15265).
+   */
+  private final           AtomicLong             modificationCount  = new AtomicLong();
   private transient final SystemVariableResolver customResolver = new SystemVariableResolver() {
     @Override
     public String resolve(final String variable) {
@@ -136,6 +142,7 @@ public class ContextConfiguration implements Serializable {
         // and the line is wrong however it got there (issue #7297).
         LogManager.instance().log(this, Level.WARNING, "Unknown setting '%s' in the %s: ignored", GlobalConfiguration.PREFIX + k, source);
     }
+    modified();
   }
 
   public String toJSON() {
@@ -166,7 +173,9 @@ public class ContextConfiguration implements Serializable {
   public Object setValue(final GlobalConfiguration iConfig, final Object iValue) {
     if (iValue == null)
       return removeValue(iConfig, iConfig.getKey());
-    return config.put(iConfig.getKey(), iConfig.applyContextValue(iValue));
+    final Object previous = config.put(iConfig.getKey(), iConfig.applyContextValue(iValue));
+    modified();
+    return previous;
   }
 
   /**
@@ -181,7 +190,9 @@ public class ContextConfiguration implements Serializable {
       return setValue(cfg, iValue);
     if (iValue == null)
       return removeValue(null, iName);
-    return config.put(iName, iValue);
+    final Object previous = config.put(iName, iValue);
+    modified();
+    return previous;
   }
 
   /**
@@ -201,9 +212,25 @@ public class ContextConfiguration implements Serializable {
    */
   private Object removeValue(final GlobalConfiguration cfg, final String key) {
     final Object previous = config.remove(key);
+    modified();
     if (cfg != null)
       cfg.applyContextValue(cfg.getValue());
     return previous;
+  }
+
+  /**
+   * @return a counter that moves on with every write to this overlay ({@link #setValue}, a removal, {@link #merge},
+   * {@link #reset}, {@link #fromJSON}). A component that caches what it derives from these settings compares it with the value
+   * it read before deriving them, and derives them again when it moved, so a setting changed on an open database reaches it
+   * without a reopen (issue #15265). Settings changed on {@link GlobalConfiguration} itself do not move it.
+   */
+  public long getModificationCount() {
+    return modificationCount.get();
+  }
+
+  private void modified() {
+    // atomic: two concurrent writers must move it twice, or a reader that saw the first move could miss the second write
+    modificationCount.incrementAndGet();
   }
 
   public <T> T getValue(final GlobalConfiguration iConfig) {
@@ -382,10 +409,12 @@ public class ContextConfiguration implements Serializable {
 
   public void merge(final ContextConfiguration contextConfiguration) {
     this.config.putAll(contextConfiguration.config);
+    modified();
   }
 
   public void reset() {
     config.clear();
+    modified();
   }
 
   /**

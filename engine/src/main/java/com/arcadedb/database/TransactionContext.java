@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFile;
@@ -310,9 +311,9 @@ public class TransactionContext implements Transaction {
   private       long                                 slotRebaseTrackedBytes;
   // The durability settings of the THREAD this context belongs to, set through the Transaction API: null follows the
   // database's own setting (Database.setUseWAL()/setWALFlush()/setAsyncFlush()), which in turn falls back to the
-  // configuration this context was created with (issue #8352)
+  // database's configuration (issue #8352), as it is NOW: see refreshConfiguredDurability() (issue #15265)
   private       Boolean                              useWAL;
-  private final boolean                              configuredUseWAL;
+  private       boolean                              configuredUseWAL;
   /**
    * Overrides {@link #useWAL} for THIS transaction only when set; {@code null} to follow the session's setting.
    * <p>
@@ -373,10 +374,12 @@ public class TransactionContext implements Transaction {
   // durable, so its WAL record is written without a flush (issue #11746)
   private       boolean                              replicatedPublication;
   private       long                                 deferredWALSyncTicket;
-  private final boolean                              configuredGroupCommit;
+  private       boolean                              configuredGroupCommit;
   private       Boolean                              asyncFlush;
   private       WALFile.FlushType                    walFlush;
-  private final WALFile.FlushType                    configuredWALFlush;
+  private       WALFile.FlushType                    configuredWALFlush;
+  // The modification count of the database's configuration the three configured* fields above were read at (issue #15265)
+  private       long                                 configuredAtModification;
   // The embedded database, whose setters hold the database-wide durability settings; null only for a context not
   // backed by one
   private final LocalDatabase                        embedded;
@@ -621,9 +624,12 @@ public class TransactionContext implements Transaction {
 
   public TransactionContext(final DatabaseInternal database) {
     this.database = database;
-    this.configuredWALFlush = WALFile.getWALFlushType(database.getConfiguration());
-    this.configuredUseWAL = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_WAL);
-    this.configuredGroupCommit = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
+    final ContextConfiguration configuration = database.getConfiguration();
+    // read before the values, as refreshConfiguredDurability() does: a write in between moves it past what is kept here
+    this.configuredAtModification = configuration.getModificationCount();
+    this.configuredWALFlush = WALFile.getWALFlushType(configuration);
+    this.configuredUseWAL = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL);
+    this.configuredGroupCommit = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
     this.embedded = database.getEmbedded() instanceof LocalDatabase local ? local : null;
     this.indexChanges = new TransactionIndexContext(database);
   }
@@ -696,6 +702,7 @@ public class TransactionContext implements Transaction {
       // Group commit: the WAL write and flush move out of the file locks, to resetAndFireCallbacks(). Only on this path, which is the
       // one that waits for it, and only with the asynchronous page flush: a synchronous one writes the pages to their data
       // files inside the 2nd phase, before any flush could have run
+      refreshConfiguredDurability();
       deferWALSync = configuredGroupCommit && embedded != null && isAsyncFlush();
       try {
         commit2ndPhase(phase1);
@@ -1694,7 +1701,10 @@ public class TransactionContext implements Transaction {
     if (thread != null)
       return thread;
     final Boolean database = embedded != null ? embedded.getUseWALSetting() : null;
-    return database != null ? database : configuredUseWAL;
+    if (database != null)
+      return database;
+    refreshConfiguredDurability();
+    return configuredUseWAL;
   }
 
   /**
@@ -1707,7 +1717,41 @@ public class TransactionContext implements Transaction {
     if (thread != null)
       return thread;
     final WALFile.FlushType database = embedded != null ? embedded.getWALFlushSetting() : null;
-    return database != null ? database : configuredWALFlush;
+    if (database != null)
+      return database;
+    refreshConfiguredDurability();
+    return configuredWALFlush;
+  }
+
+  /**
+   * Reads {@link GlobalConfiguration#TX_WAL}, {@link GlobalConfiguration#TX_WAL_FLUSH} and
+   * {@link GlobalConfiguration#TX_WAL_GROUP_COMMIT} from the database's configuration again when it changed since they were
+   * last read. This context lives as long as its thread works on the database, so the values read when it was built held
+   * for every later commit of that thread: {@code ALTER DATABASE `arcadedb.txWalFlush` 1} was stored and read back, and the
+   * commits went on without a flush until the database was reopened (issue #15265). One volatile read when nothing changed.
+   * <p>
+   * Called from the commit path, past the WAL point of no return included, so it never throws: a value that cannot be read
+   * (the constructor refuses it, issue #12817) keeps the previous one, reported once per change of the configuration.
+   */
+  private void refreshConfiguredDurability() {
+    final ContextConfiguration configuration = database.getConfiguration();
+    final long modification = configuration.getModificationCount();
+    if (modification == configuredAtModification)
+      return;
+    // stored first: a value that cannot be read is reported once, not at every commit until the setting is fixed
+    configuredAtModification = modification;
+    try {
+      final WALFile.FlushType walFlush = WALFile.getWALFlushType(configuration);
+      final boolean useWAL = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL);
+      final boolean groupCommit = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
+      configuredWALFlush = walFlush;
+      configuredUseWAL = useWAL;
+      configuredGroupCommit = groupCommit;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot read the WAL settings of database '%s' after a change of its configuration, keeping WAL=%s, flush=%s: %s",
+          database.getName(), configuredUseWAL, configuredWALFlush, e.toString());
+    }
   }
 
   /** Releases the explicit and the commit file locks this transaction holds. Idempotent. */
