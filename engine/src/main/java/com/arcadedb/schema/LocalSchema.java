@@ -777,6 +777,9 @@ public class LocalSchema implements Schema {
       if (initialize)
         initComponents();
 
+      if (mode == ComponentFile.MODE.READ_WRITE)
+        sweepInterruptedSchemaWrites();
+
       indexEntriesReadAtLoad.clear();
       final boolean schemaRead = readConfiguration();
       if (!schemaRead) {
@@ -7251,6 +7254,23 @@ public class LocalSchema implements Schema {
     // update() path - must flush it too. The Cypher statement cache holds only the syntactic AST and
     // is schema-independent, so it is intentionally left untouched (same as SQL's statement cache).
     database.getCypherPlanCache().invalidate();
+  }
+
+  /**
+   * Deletes the temporary files of schema writes that a process death interrupted: {@code FileUtils.atomicWriteFile} and the copy of
+   * {@code schema.prev.json} write {@code schema.json.<n>.tmp} and {@code schema.prev.json.<n>.tmp} and rename them over the target, and
+   * only the write that fails (an exception) removes its temporary file. A kill in between left one more file at each open, for the life of
+   * the database. The open holds the database lock, so no write of this database is in flight.
+   */
+  private void sweepInterruptedSchemaWrites() {
+    final File[] leftovers = new File(databasePath).listFiles((dir, name) -> name.endsWith(".tmp")
+        && (name.startsWith(SCHEMA_FILE_NAME + ".") || name.startsWith(SCHEMA_PREV_FILE_NAME + ".")));
+    if (leftovers == null)
+      return;
+    for (final File leftover : leftovers)
+      if (!leftover.delete())
+        LogManager.instance().log(this, Level.WARNING, "Cannot delete the temporary file '%s' of an interrupted schema write", null,
+            leftover.getName());
   }
 
   private File getPreviousSchemaCopyFile() {
