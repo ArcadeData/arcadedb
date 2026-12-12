@@ -246,8 +246,19 @@ public class RecordEventsRegistry implements RecordEvents {
     return this;
   }
 
+  /**
+   * Whether the record is one the listeners are told about. The listener interfaces promise "documents, vertices and edges": the
+   * records the engine keeps for its own bookkeeping (the segments and stripe directories of an edge list) are not any of those,
+   * and a listener that casts what it is handed to a {@link Document}, or refuses what it does not recognise, would fail every
+   * edge creation, or leave an edge connected to neither of its vertices, because the engine reads, creates and updates those
+   * records while it links an edge.
+   */
+  private static boolean isListenedRecord(final Record record) {
+    return record instanceof Document;
+  }
+
   public boolean onBeforeCreate(final Record record) {
-    if (beforeCreateListeners.isEmpty())
+    if (beforeCreateListeners.isEmpty() || !isListenedRecord(record))
       return true;
 
     for (BeforeRecordCreateListener listener : beforeCreateListeners)
@@ -320,7 +331,7 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   public boolean onBeforeUpdate(final Record record) {
-    if (beforeUpdateListeners.isEmpty())
+    if (beforeUpdateListeners.isEmpty() || !isListenedRecord(record))
       return true;
 
     for (BeforeRecordUpdateListener listener : beforeUpdateListeners)
@@ -331,7 +342,7 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   public boolean onBeforeDelete(final Record record) {
-    if (beforeDeleteListeners.isEmpty())
+    if (beforeDeleteListeners.isEmpty() || !isListenedRecord(record))
       return true;
 
     for (BeforeRecordDeleteListener listener : beforeDeleteListeners)
@@ -342,7 +353,7 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   public void onAfterCreate(final Record record) {
-    if (afterCreateListeners.isEmpty())
+    if (afterCreateListeners.isEmpty() || !isListenedRecord(record))
       return;
 
     for (AfterRecordCreateListener listener : afterCreateListeners)
@@ -350,7 +361,7 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   public Record onAfterRead(Record record) {
-    if (afterReadListeners.isEmpty())
+    if (afterReadListeners.isEmpty() || !isListenedRecord(record))
       return record;
 
     for (AfterRecordReadListener listener : afterReadListeners) {
@@ -361,7 +372,7 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   public void onAfterUpdate(final Record record) {
-    if (afterUpdateListeners.isEmpty())
+    if (afterUpdateListeners.isEmpty() || !isListenedRecord(record))
       return;
 
     for (AfterRecordUpdateListener listener : afterUpdateListeners)
@@ -369,7 +380,7 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   public void onAfterDelete(final Record record) {
-    if (afterDeleteListeners.isEmpty())
+    if (afterDeleteListeners.isEmpty() || !isListenedRecord(record))
       return;
 
     for (AfterRecordDeleteListener listener : afterDeleteListeners)
