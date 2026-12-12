@@ -433,11 +433,24 @@ public class StripedEdgeList extends EdgeLinkedList {
       }
   }
 
+  /**
+   * Only the stripe of each generation that can hold {@code neighbor} ({@link #chainsForNeighbour}): the other stripes
+   * hold no entry for it, and loading their heads cost a page each on every probe of a bound pair (issue #14851). Newest
+   * generation first, the order of the read walks and of {@link #removeEdge}.
+   * <p>
+   * STRICT, like {@link #containsVertex}: this walk answers the same question for {@code GraphEngine.getEdgesConnectedTo},
+   * which feeds MERGE dedup and the bound-pair expand, so a stripe head that is not visible yet is a retryable conflict and
+   * not a missing edge. Before, it walked every stripe best-effort and skipped such a head silently.
+   */
   @Override
   public Iterator<Edge> edgeIteratorConnectedTo(final RID neighbor, final String... edgeTypes) {
+    final List<EdgeLinkedList> chains = chainsForNeighbour(neighbor);
+    final int size = chains.size();
+    if (size == 1)
+      return chains.getFirst().edgeIteratorConnectedTo(neighbor, edgeTypes);
     final MultiIterator<Edge> iterator = new MultiIterator<>();
-    for (final EdgeLinkedList chain : allChains(false))
-      iterator.addIterator(chain.edgeIteratorConnectedTo(neighbor, edgeTypes));
+    for (int i = size - 1; i >= 0; i--)
+      iterator.addIterator(chains.get(i).edgeIteratorConnectedTo(neighbor, edgeTypes));
     return iterator;
   }
 

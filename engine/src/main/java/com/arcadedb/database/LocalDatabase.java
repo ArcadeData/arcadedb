@@ -26,6 +26,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.database.async.OkCallback;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.RawRecordCallback;
 import com.arcadedb.engine.ComponentFile;
@@ -323,8 +324,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private volatile boolean                                     closedForReopen           = false;
   private            boolean                                   readYourWrites            = true;
-  // Database-wide durability settings (issue #8352): null until set, so every thread follows the configuration its
-  // transaction context was created with. A thread's own setting (Transaction.setUseWAL() and siblings) wins.
+  // Database-wide durability settings (issue #8352): null until set, so every thread follows the database's
+  // configuration as it is at its commit (issue #15265). A thread's own setting (Transaction.setUseWAL() and siblings) wins.
   private volatile   Boolean                                   useWALSetting;
   private volatile   WALFile.FlushType                         walFlushSetting;
   private volatile   boolean                                   asyncFlush                = true;
@@ -1773,9 +1774,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (bucketName == null && record instanceof Document doc)
         bucket = (LocalBucket) doc.getType().getBucketIdByRecord(doc,
             DatabaseContext.INSTANCE.getContext(databasePath).perThreadBucketSelection);
-      else
+      else {
         // an internal bucket was refused above, where the bucket was looked up the first time
         bucket = (LocalBucket) schema.getBucketByName(bucketName);
+        // A record of a partitioned type goes only to the bucket its partition key maps to (issue #14697). Checked once the defaults
+        // and the before-create listeners have set the key. The bucket the async executor picks by itself for a create that names
+        // none is not a named one: it reaches this method as no bucket and is routed above (see DatabaseAsyncCreateRecord)
+        if (record instanceof Document doc)
+          PartitionedBucketSelectionStrategy.checkNamedBucket(doc, bucket);
+      }
 
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));
 
@@ -3103,7 +3110,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         // #9995: a refusal this node repeats until something outside it changes - a follower refusing leader-only work
         // and naming the leader - fails every attempt the same way, so the caller gets it now instead of after every
-        // retry delay. #4959: a genuine duplicate is deterministic and fails identically on every attempt, so a
+        // retry delay. #4959: a genuine duplicate is deterministic and fails identically on every attempt, so each
         // duplicated key gets one retry, which covers the only nondeterministic case: racing a COMMIT that lands between
         // attempts (#5061: a transient duplicate from an in-flight sibling transaction is unreachable - checkUniqueIndexKeys
         // reads committed pages plus THIS transaction's own overlay). Both rules live in TransactionRetryPolicy, shared by

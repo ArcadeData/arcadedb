@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -60,6 +61,7 @@ import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.Unwind;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.Pair;
@@ -159,10 +161,10 @@ public class MatchExecutionPlanner {
         .map(x -> x.getKey()).collect(Collectors.toSet());
     // AN OPTIONAL NODE WITH NOTHING TO MATCH IS BOUND TO null, IT DOES NOT EMPTY THE RESULT (ISSUE #12749)
     if (hasMandatoryEmptyAlias(estimatedRootEntries)) {
+      // NO ROW CAN MATCH, BUT THE RETURN STILL RUNS OVER THE EMPTY INPUT: A SCALAR AGGREGATE (count(*), sum(), ...) ANSWERS ITS ONE ROW, AS
+      // ON A SELECT OF AN EMPTY TYPE, AND THE SKIP STEP STILL REFUSES A NEGATIVE SKIP (ISSUE #12683)
       result.chain(new EmptyStep(context));
-      // the SKIP step is what refuses a negative SKIP, also when no row can come (issue #12683), as on a SELECT folded empty
-      if (skip != null)
-        result.chain(new SkipExecutionStep(skip, context));
+      addReturnSteps(result, context, scoreAlias);
       return result;
     }
 
@@ -196,6 +198,16 @@ public class MatchExecutionPlanner {
       result.chain(new RemoveEmptyOptionalsStep(context));
     }
 
+    addReturnSteps(result, context, scoreAlias);
+    return result;
+  }
+
+  /**
+   * Chains the steps that turn the matched rows into the {@code RETURN} of the statement: the binding of {@code $matched}, the projection
+   * or the {@code $elements}/{@code $paths} rows, {@code DISTINCT}, {@code GROUP BY}, {@code ORDER BY}, {@code SKIP}, {@code LIMIT} and the
+   * timeout. Shared by a plan that matches and by one that knows no row can: the aggregate of an empty input still answers its row.
+   */
+  private void addReturnSteps(final SelectExecutionPlan result, final CommandContext context, final String scoreAlias) {
     result.chain(new MatchBindMatchedStep(context, scoreAlias));
 
     if (returnElements || returnPaths || returnPatterns || returnPathElements) {
@@ -254,9 +266,6 @@ public class MatchExecutionPlanner {
     }
 
     handleTimeout(result, context);
-
-    return result;
-
   }
 
   /**
@@ -644,9 +653,15 @@ public class MatchExecutionPlanner {
     // Sort the possible root vertices in order of estimated size, since we want to start with a small vertex set.
     final List<Pair<Long, String>> rootWeights = new ArrayList<>();
     // AN UNKNOWN ESTIMATE IS AN INDEXED FUNCTION: A BETTER ENTRY POINT THAN A SCAN OF A LARGE TYPE, BUT NOT BETTER THAN A RID OR A
-    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908)
+    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908). THE UNKNOWN ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES
+    // IS THE OPPOSITE: ITS FETCH WALKS THE EDGE LISTS OF EVERY VERTEX, SO IT RANKS LAST (ISSUE #14904)
     for (final Map.Entry<String, Long> root : estimatedRootEntries.entrySet()) {
-      rootWeights.add(new Pair<>(root.getValue() < 0 ? threshold : root.getValue(), root.getKey()));
+      final long estimate = root.getValue();
+      final String typeName = aliasTypes.get(root.getKey());
+      final long weight = estimate >= 0 ?
+          estimate :
+          typeName != null && EdgeType.holdsLightweightEdges(schema.getType(typeName)) ? Long.MAX_VALUE : threshold;
+      rootWeights.add(new Pair<>(weight, root.getKey()));
     }
     rootWeights.sort(Comparator.comparing(Pair::getFirst));
     preferRootsWalkingFromStoringSides(rootWeights, pattern, schema);
@@ -1551,7 +1566,8 @@ public class MatchExecutionPlanner {
     if (this.pattern != null) {
       return;
     }
-    assignDefaultAliases(this.matchExpressions);
+    // ONE COUNTER FOR BOTH LISTS: A NOT NODE MUST NOT REUSE THE DEFAULT ALIAS OF A POSITIVE NODE (ISSUE #14857)
+    assignDefaultAliases(this.notMatchExpressions, assignDefaultAliases(this.matchExpressions, 0));
     pattern = new Pattern();
     for (final MatchExpression expr : this.matchExpressions) {
       // NOT A COPY: rebindFilters() below gives every occurrence of an alias the where: of the others, and it has to reach the items
@@ -1718,10 +1734,11 @@ public class MatchExecutionPlanner {
   /**
    * assigns default aliases to pattern nodes that do not have an explicit alias
    *
-   * @param matchExpressions
+   * @param counter the first free default alias number, so that two lists numbered one after the other never share an alias
+   *
+   * @return the next free counter value
    */
-  private void assignDefaultAliases(final List<MatchExpression> matchExpressions) {
-    int counter = 0;
+  private int assignDefaultAliases(final List<MatchExpression> matchExpressions, int counter) {
     for (final MatchExpression expression : matchExpressions) {
       if (expression.getOrigin().getAlias() == null) {
         expression.getOrigin().setAlias(DEFAULT_ALIAS_PREFIX + (counter++));
@@ -1736,6 +1753,7 @@ public class MatchExecutionPlanner {
         }
       }
     }
+    return counter;
   }
 
   private Map<String, Long> estimateRootEntries(final Map<String, String> aliasUserTypes, final Map<String, String> aliasClusters,
@@ -1775,15 +1793,22 @@ public class MatchExecutionPlanner {
 
       if (typeName != null) {
         final DocumentType oClass = schema.getType(typeName);
-        final long upperBound;
+        long upperBound;
         final WhereClause filter = aliasFilters.get(alias);
+        // A LIGHT EDGE KEEPS NO RECORD, SO NEITHER THE RECORD COUNT NOR A where: ESTIMATE SEES IT: THEIR 0 IS NOT AN EMPTY TYPE,
+        // AND AN ESTIMATE OF 0 EMPTIES THE WHOLE MATCH (ISSUE #14904). THE ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES IS UNKNOWN,
+        // AND SO IS A 0 ON ANY EDGE TYPE: A LIGHT EDGE CAN BE CREATED IN A TYPE NOT DECLARED LIGHTWEIGHT (AS CypherExecutionPlan
+        // .typeIsProvablyEmpty, ISSUE #9389)
+        if (EdgeType.holdsLightweightEdges(oClass))
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         // A FILTER THAT READS $matched CANNOT BE ESTIMATED BEFORE THE ALIASES IT READS ARE BOUND (ISSUE #7434), NOR ONE THAT READS
         // $depth BEFORE A TRAVERSAL GIVES IT A VALUE (ISSUE #10216)
-        if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter)) {
+        else if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter))
           upperBound = filter.estimate(oClass, threshold, context);
-        } else {
+        else
           upperBound = context.getDatabase().countType(oClass.getName(), true);
-        }
+        if (upperBound == 0L && oClass.getType() == Edge.RECORD_TYPE)
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         result.put(alias, upperBound);
       } else if (bucketName != null) {
         final Database db = context.getDatabase();

@@ -407,6 +407,16 @@ public class FullTextSearch {
   }
 
   /**
+   * More Like This over a type's full-text index: the terms of the source documents are selected once, against the document
+   * frequencies and document count of every bucket the user may read, and matched in each of them (issue #14748). The score of a
+   * record is the number of selected terms it holds.
+   */
+  public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
+      final WorkGuard guard) {
+    return LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard);
+  }
+
+  /**
    * Executes the literal-token lookup used by {@link TypeIndex#get(Object[])} while keeping BM25 scores comparable across bucket
    * indexes. Lucene boolean/wildcard syntax is intentionally not interpreted on this path.
    * <p>
@@ -603,7 +613,7 @@ public class FullTextSearch {
         BM25Scorer.lengthNormalizer(first.getTypeWideAverageDocumentLength()), documentFrequencies);
   }
 
-  private static long documentsOf(final List<LSMTreeFullTextIndex> bucketIndexes) {
+  static long documentsOf(final List<LSMTreeFullTextIndex> bucketIndexes) {
     long documents = 0L;
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
       documents += ftIndex.getBucketDocumentCount();

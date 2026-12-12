@@ -41,8 +41,8 @@ class DateTimeSubMillisecondBoundsTest extends TestHelper {
   private static final String MAX_MICROS = "2020-01-01 00:00:00.000900";
 
   /**
-   * The bounds are read in the database's zone and the values below are written as UTC instants, so the database is pinned to UTC:
-   * this test is about the digits below the millisecond, not about the zone, and must not depend on the zone of the JVM running it.
+   * The database is pinned to UTC: this test is about the digits below the millisecond, not about the zone, and must not depend on
+   * the zone of the JVM running it ({@link DateTimeBoundZoneOffsetTest} covers the zones, issue #15352).
    */
   @Override
   protected void beginTest() {
