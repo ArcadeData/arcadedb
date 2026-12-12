@@ -28,7 +28,7 @@ import java.util.concurrent.FutureTask;
 
 /**
  * Runs a maintenance operation that is not part of the caller's transaction (COMPACT INDEX, CHECK DATABASE, BACKUP DATABASE,
- * ALIGN DATABASE) without touching that transaction (issues #11580, #11781).
+ * ALIGN DATABASE, EXPORT DATABASE) without touching that transaction (issues #11580, #11781, #14622).
  * <p>
  * Such an operation manages transactions of its own (CHECK DATABASE commits its repairs in batches, COMPRESS a page batch at a
  * time), rewrites committed files, or reads the database as committed, and none of it can be rolled back with the caller's
