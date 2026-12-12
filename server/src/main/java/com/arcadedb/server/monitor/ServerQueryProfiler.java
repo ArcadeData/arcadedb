@@ -27,7 +27,10 @@ import com.arcadedb.utility.DateUtils;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -490,9 +493,19 @@ public class ServerQueryProfiler {
         if (!dir.mkdirs())
           return;
 
+      // The name has a resolution of one second, and a run is never allowed to replace another one: two runs stopped within the
+      // same second (a script that profiles one statement after the other) get a sequence number after the timestamp
       final String timestamp = LocalDateTime.now().format(DateUtils.FILE_NAME_TIMESTAMP_SECONDS);
-      final File file = new File(dir, "profiler-run-" + timestamp + ".json");
-      Files.writeString(file.toPath(), results.toString(2));
+      final byte[] content = results.toString(2).getBytes(StandardCharsets.UTF_8);
+      File file = new File(dir, "profiler-run-" + timestamp + ".json");
+      for (int sequence = 1; ; sequence++) {
+        try {
+          Files.write(file.toPath(), content, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+          break;
+        } catch (final FileAlreadyExistsException e) {
+          file = new File(dir, "profiler-run-" + timestamp + "-" + sequence + ".json");
+        }
+      }
 
       // Enforce retention
       cleanOldFiles(dir);
