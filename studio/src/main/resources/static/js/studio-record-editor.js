@@ -128,7 +128,7 @@ function hideSelectedGraphElements() {
 function renderGraphAppearanceSection(type, rid) {
   var element = getOrCreateStyleTypeAttrib(type, "element");
   var isVertex = (element === "v");
-  var properties = globalGraphPropertiesPerType[type] || {};
+  var properties = ownProperty(globalGraphPropertiesPerType, type) || {};
   var html = "";
 
   // --- Graph Actions ---
