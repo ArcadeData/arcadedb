@@ -70,6 +70,8 @@ final class CypherCommandBuilder {
   private CypherSessionStatement handleSessionCommand(final Cypher25Parser.SessionCommandContext ctx) {
     if (ctx.SET() != null) {
       final String parameterName = CypherASTBuilder.stripBackticks(ctx.parameter().parameterName().getText());
+      // An anonymous pattern needs no row to be evaluated, so the value is checked as the expression of a clause is (issue #12657)
+      BooleanExpressionBuilder.rejectNonBooleanPatternExpressions(ctx.expression());
       final Expression value = expressionBuilder.parseExpression(ctx.expression());
       return new CypherSessionStatement(CypherSessionStatement.Kind.SET, parameterName, value);
     }
@@ -238,7 +240,11 @@ final class CypherCommandBuilder {
   }
 
   private Expression transactionIdExpression(final Cypher25Parser.StringsOrExpressionContext ctx) {
-    return ctx.expression() != null ? expressionBuilder.parseExpression(ctx.expression()) : null;
+    if (ctx.expression() == null)
+      return null;
+    // No row here either, and an anonymous pattern needs none: refused as in the expression of a clause (issue #12657)
+    BooleanExpressionBuilder.rejectNonBooleanPatternExpressions(ctx.expression());
+    return expressionBuilder.parseExpression(ctx.expression());
   }
 
   private CypherAdminStatement handleAlterCommand(final Cypher25Parser.AlterCommandContext ctx) {
