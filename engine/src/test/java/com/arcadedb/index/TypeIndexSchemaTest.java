@@ -998,26 +998,30 @@ class TypeIndexSchemaTest {
       assertThat(countWhere("g = 1")).isEqualTo(5);
     }
 
-    // Regression: #11835
+    // Regression: #11835, #14779
     /**
      * The plan of the UPDATE picked the index, and the index was gone when the plan started to read it: the reported "is not
-     * valid. Probably has been drop or rebuilt". A script plans all its statements before it runs the first, which puts the DROP
-     * INDEX of its first statement in that window.
+     * valid. Probably has been drop or rebuilt". A script used to plan all its statements before it ran the first, which put the
+     * DROP INDEX of its first statement in that window. Since #14779 a script plans each statement when it reaches it, so the
+     * UPDATE is planned after the DROP INDEX, without the index, and writes every record it matches.
      */
     @Test
-    void sqlUpdatePlannedOverAnIndexDroppedBeforeItRunsIsARetryableConflict() {
+    void sqlUpdateOfAScriptIsPlannedAfterAnIndexDroppedByTheStatementBeforeIt() {
       final AtomicReference<Throwable> ddlFailure = armConcurrentCommand(DROP_INDEX);
 
       database.begin();
       try {
-        assertThatThrownBy(() -> database.command("sqlscript", "SELECT `race.interleave`(1); UPDATE T SET g = 2 WHERE g = 1").close())
-            .isInstanceOf(ConcurrentModificationException.class).hasCauseInstanceOf(StaleIndexException.class);
+        try (final ResultSet rs = database.command("sqlscript", "SELECT `race.interleave`(1); UPDATE T SET g = 2 WHERE g = 1")) {
+          assertThat(((Number) rs.next().getProperty("count")).longValue()).isEqualTo(5);
+        }
+        assertThat(countWhere("g = 2")).isEqualTo(5);
       } finally {
         database.rollback();
       }
 
-      assertThat(Race.PENDING.get()).isNull();
+      assertThat(Race.PENDING.get()).as("the DROP INDEX must have been interleaved").isNull();
       assertThat(ddlFailure.get()).isNull();
+      assertThat(database.getSchema().existsIndex("T[g]")).isFalse();
       assertThat(countWhere("g = 1")).isEqualTo(5);
     }
 

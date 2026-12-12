@@ -113,6 +113,9 @@ class MissingObjectRefusalCensusTest {
           "wraps the UnknownFunctionException of the function lookup as its cause, which every protocol reads (42883 on Postgres)"),
       Map.entry("query/sql/method/conversion/SQLMethodConvert#execute",
           "a data type keyword the argument of convert() spells wrong, refused as the statement's own mistake, not a schema object"),
+      Map.entry("query/sql/parser/CreateTimeSeriesTypeStatement#columnType",
+          "a data type keyword a column of CREATE TIMESERIES TYPE spells wrong, refused as an InvalidArgumentException (the "
+              + "statement's own mistake, answered 400), not a schema object"),
       Map.entry("graphql/schema/GraphQLFragments#getDefinition", "a fragment the GraphQL document uses and does not define: invalid document"),
       Map.entry("graphql/schema/GraphQLSchema#coerceArguments", "an argument the GraphQL query does not declare: invalid document"),
       Map.entry("graphql/schema/GraphQLSchema#executeQuery", "a GraphQL query whose definition names no target type: invalid document"),
@@ -210,6 +213,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateSetClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateSubqueryBranchScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateSubqueryScope", VARIABLE),
+      Map.entry("query/sql/executor/InsertExecutionPlanner#resolveTypeVariable", VARIABLE),
       Map.entry("query/sql/parser/CreateIndexStatement#executeDDL", VARIABLE),
       Map.entry("query/sql/parser/CreatePropertyStatement#resolveTypeName", VARIABLE),
       Map.entry("query/sql/parser/CreateTypeAbstractStatement#executeDDL", VARIABLE),

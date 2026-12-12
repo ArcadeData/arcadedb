@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -85,7 +86,8 @@ public class DropBucketStatement extends DDLStatement {
     }
 
     final Schema schema = database.getSchema();
-    final int fileId = schema.getBucketByName(bucketName).getFileId();
+    final Bucket bucket = schema.getBucketByName(bucketName);
+    final int fileId = bucket.getFileId();
 
     final DocumentType type = schema.getTypeByBucketId(fileId);
     // a bucket that belongs to a type is not one this statement drops: the caller's mistake, answered 400 (issue #12436)
@@ -100,6 +102,14 @@ public class DropBucketStatement extends DDLStatement {
       throw new InvalidArgumentException(
           "Bucket '" + bucketName + "' is an internal bucket of the type '" + keptBy.getName() + "' and cannot be dropped. Use 'DROP TYPE "
               + keptBy.getName() + "' to drop the type with its buckets");
+
+    // The edge-list buckets of a vertex bucket detached from its type are kept by no type, but the vertices still in that bucket point
+    // into them: they go with that bucket (issue #14693), and dropping one on its own lost those edges (issue #14752)
+    final Bucket vertexBucket = schema.getEmbedded().getVertexBucketOfEdgeList(bucket);
+    if (vertexBucket != null)
+      throw new InvalidArgumentException(
+          "Bucket '" + bucketName + "' holds the edge lists of the vertices of bucket '" + vertexBucket.getName()
+              + "' and cannot be dropped on its own. Use 'DROP BUCKET " + vertexBucket.getName() + "' to drop it with that bucket");
 
     // REMOVE CACHE OF COMMAND RESULTS IF ACTIVE
     schema.dropBucket(bucketName);

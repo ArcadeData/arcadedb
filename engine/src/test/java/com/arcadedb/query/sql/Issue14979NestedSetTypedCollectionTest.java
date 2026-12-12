@@ -154,9 +154,10 @@ class Issue14979NestedSetTypedCollectionTest extends TestHelper {
 
   @Test
   void aModifierThatWritesNoElementIsNotConverted() {
-    // a property name on a List is no element of it: refused by the target, as before, not by the element conversion
+    // a property name on a List is no element of it: refused by the target, as before, not by the element conversion (the
+    // target's refusal is worded by issue #14041)
     assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE V SET li.x = 'abc' WHERE tag = 'nested'")))
-        .hasMessageContaining("Unexpected value");
+        .hasMessageContaining("Cannot set the property 'x'").hasMessageContaining("only a MAP or a document can be written into");
     assertThat(load("nested").getList("li")).containsExactly(1);
   }
 

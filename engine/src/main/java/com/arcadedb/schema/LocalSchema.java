@@ -4975,6 +4975,32 @@ public class LocalSchema implements Schema {
       result.add(edgeList);
   }
 
+  /**
+   * The bucket whose vertices keep their edge lists in {@code edgeList}: the one it is named after, when that bucket still exists,
+   * {@code edgeList} holds edge lists and goes with it on its drop ({@link #edgeListBucketsToDropWith}). {@code null} otherwise. A
+   * vertex bucket detached from its type keeps its vertices, which still point into these buckets while no type keeps them any more
+   * (issue #14693): dropping one of them on its own loses the edges of those vertices (issue #14752).
+   */
+  public Bucket getVertexBucketOfEdgeList(final Bucket edgeList) {
+    final String name = edgeList.getName();
+    final String vertexBucketName;
+    if (name.endsWith(InternalBucketNaming.Convention.OUT_EDGES.suffix()))
+      vertexBucketName = name.substring(0, name.length() - InternalBucketNaming.Convention.OUT_EDGES.suffix().length());
+    else if (name.endsWith(InternalBucketNaming.Convention.IN_EDGES.suffix()))
+      vertexBucketName = name.substring(0, name.length() - InternalBucketNaming.Convention.IN_EDGES.suffix().length());
+    else
+      return null;
+
+    final Bucket vertexBucket = getBucketByNameIfExists(vertexBucketName);
+    if (vertexBucket == null || edgeList.count() == 0)
+      return null;
+
+    for (final Bucket goesWith : edgeListBucketsToDropWith(vertexBucket))
+      if (goesWith.getFileId() == edgeList.getFileId())
+        return vertexBucket;
+    return null;
+  }
+
   /** Deletes the file of {@code bucket} and takes the bucket out of the schema. The caller probed the file and holds what the drop needs. */
   private void deleteBucketFile(final Bucket bucket) {
     database.getPageManager().deleteFile(database, bucket.getFileId());

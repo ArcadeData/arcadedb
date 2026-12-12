@@ -146,8 +146,8 @@ class DropBucketStatementExecutionTest extends TestHelper {
   }
 
   /**
-   * A vertex bucket detached from its type keeps its vertices, and they still point into its edge-list buckets, which the type keeps
-   * (issue #14693): those buckets are refused as long as the type keeps them, as TRUNCATE BUCKET refuses them, and go with the type.
+   * A vertex bucket detached from its type keeps its vertices, and they still point into its edge-list buckets. No type keeps those
+   * buckets any more (issue #14693): they go with the detached bucket, and are refused on their own as long as it exists.
    */
   @Test
   void dropEdgeListBucketOfADetachedVertexBucketIsRefused() {
@@ -171,16 +171,20 @@ class DropBucketStatementExecutionTest extends TestHelper {
     assertThat(schema.getTypeByBucketId(detached.getFileId())).isNull();
 
     assertThatThrownBy(() -> database.command("sql", "DROP BUCKET `" + outEdges + "`")).isInstanceOf(InvalidArgumentException.class)
-        .hasMessageContaining(outEdges).hasMessageContaining("'Person'");
+        .hasMessageContaining(outEdges).hasMessageContaining("'" + detached.getName() + "'");
+    // the same bucket selected by its id
+    final int outEdgesId = schema.getBucketByName(outEdges).getFileId();
+    assertThatThrownBy(() -> database.command("sql", "DROP BUCKET " + outEdgesId)).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining("'" + detached.getName() + "'");
 
     assertThat(schema.existsBucket(outEdges)).isTrue();
     assertThat(database.countBucket(outEdges)).isEqualTo(segments);
+    database.transaction(() -> assertThat(from[0].asVertex().countEdges(Vertex.DIRECTION.OUT, "Knows")).isEqualTo(1));
 
-    // once no type keeps it any more it is an ordinary bucket again (DROP TYPE does not take the edge lists of a bucket detached
-    // before, issue #14693, so the drop below is what removes it today: IF EXISTS keeps this test valid once DROP TYPE does)
+    // the edge lists go with the bucket whose vertices point into them (issue #14693)
     schema.dropType("Knows");
     schema.dropType("Person");
-    database.command("sql", "DROP BUCKET `" + outEdges + "` IF EXISTS").close();
+    database.command("sql", "DROP BUCKET `" + detached.getName() + "`").close();
     assertThat(schema.existsBucket(outEdges)).isFalse();
   }
 

@@ -49,6 +49,9 @@ class ValidationExceptionKindCensusTest {
   /** The reviewed constructions with no kind, as {@code class#method} relative to {@code com/arcadedb}, each with why. */
   private static final Map<String, String> ALLOWED = new TreeMap<>(Map.ofEntries(//
       Map.entry("exception/RecordVetoedException#<init>", "a listener's veto of the whole record, not a declared constraint on a value"),
+      Map.entry("schema/trigger/ScriptTriggerExecutor#failure",
+          "a JavaScript trigger refusing the write with an error of its own (issue #14980): the trigger's veto of the whole record, "
+              + "not a declared constraint on a value"),
       Map.entry("database/ExistingRecordsCheck#requireSamples",
           "a MIN, MAX or REGEXP of a TIMESERIES column that stored samples break: TimeSeriesColumnConstraints answers its reason as "
               + "one sentence whichever of them broke, as at SaveElementStep#refuseViolation (issue #12436). A missing MANDATORY or "
