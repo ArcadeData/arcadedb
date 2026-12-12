@@ -21,7 +21,6 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.DmlSourcePlanKey;
@@ -104,13 +103,10 @@ public class UpdateStatement extends Statement {
     return sourcePlanKey;
   }
 
-  /**
-   * Its plan reads the LIMIT, and it is planned on every execution. The plan of its source is cached, but the LIMIT is applied
-   * above it and is not part of it, so the copy shares that plan with every user safely.
-   */
+  /** A statement that writes: the quota caps the rows its plan answers, not the records it writes (see {@link Statement#takesProfiledLimit}). */
   @Override
-  public Statement withProfiledResultSetLimit(final DatabaseInternal database, final Map<String, Object> params) {
-    return copyWithTighterProfiledLimit(database, params);
+  protected boolean takesProfiledLimit() {
+    return false;
   }
 
   @Override
@@ -145,6 +141,8 @@ public class UpdateStatement extends Statement {
     boolean success = false;
     try {
       final UpdateExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);
@@ -165,6 +163,8 @@ public class UpdateStatement extends Statement {
     boolean success = false;
     try {
       final UpdateExecutionPlan executionPlan = createExecutionPlan(context);
+      // The quota of the user caps the rows the statement answers, where a SELECT applies it: when it is executed (issue #12888)
+      executionPlan.capAnswerAtQuota(context);
       executionPlan.executeInternal();
       success = true;
       return new LocalResultSet(executionPlan);

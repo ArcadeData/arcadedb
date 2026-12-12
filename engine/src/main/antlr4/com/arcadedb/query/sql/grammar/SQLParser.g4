@@ -35,10 +35,11 @@ options {
 // ============================================================================
 
 /**
- * Main entry point - parses a single SQL statement
+ * Main entry point - parses a single SQL statement, or no statement at all: an empty text, a lone ';' and a text that holds
+ * only comments (which the lexer hides) are an empty statement, as they are in PostgreSQL and MySQL
  */
 parse
-    : statement SEMICOLON? EOF
+    : statement? SEMICOLON? EOF
     ;
 
 /**
@@ -1392,18 +1393,27 @@ unwind
 /**
  * SKIP_KW clause. OFFSET is the PostgreSQL spelling of the same clause and is accepted as its alias: the Postgres wire
  * protocol speaks PostgreSQL, and OFFSET is a reserved word there, so a client can only write it as this clause
- * (issue #12973). The word stays an identifier as well, so a column named OFFSET is still readable.
+ * (issue #12973). The word stays an identifier as well, so a column named OFFSET is still readable. OFFSET takes the optional
+ * ROW / ROWS noise word of SQL:2008 and PostgreSQL (OFFSET n ROWS), the shape ORMs emit in front of FETCH FIRST (issue #13772).
  */
 skip
     : SKIP_KW expression
-    | OFFSET expression
+    | OFFSET expression (ROW | ROWS)?
     ;
 
 /**
- * LIMIT clause
+ * LIMIT clause, in the three spellings PostgreSQL clients and ORMs emit (issue #13772):
+ * - LIMIT n
+ * - LIMIT ALL, no limit at all: the statement carries no LIMIT. ALL is an identifier too, and this alternative comes first so it
+ *   wins the ambiguity; a property named ALL as the row count would have been an error at run time anyway
+ * - FETCH { FIRST | NEXT } [n] { ROW | ROWS } ONLY, the SQL:2008 form: LIMIT n, and n defaults to 1. FETCH ... WITH TIES is not
+ *   supported. The statement rules accept it wherever they accept LIMIT, in the same position: SELECT takes it before or after
+ *   SKIP / OFFSET, MATCH (skip? limit?) only after
  */
 limit
-    : LIMIT expression
+    : LIMIT ALL
+    | LIMIT expression
+    | FETCH (FIRST | NEXT) expression? (ROW | ROWS) ONLY
     ;
 
 /**
@@ -1526,9 +1536,14 @@ expression
  * 5. &
  * 6. ^
  * 7. |
+ * The cast x::type binds tighter than all of them, as in PostgreSQL ('-x::int' is '-(x::int)'). It is two adjacent COLON tokens, not
+ * a token of its own, so the lexer reads every existing text as before (bucket::x is still one token, {a::x} still a map entry
+ * whose value is the parameter :x): no existing rule can be followed by two colons.
  */
 mathExpression
-    : (PLUS | MINUS) mathExpression                                    # unary
+    : mathExpression COLON COLON {_input.LT(-2).getStopIndex() + 1 == _input.LT(-1).getStartIndex()}? identifier
+      ({_input.LT(-1).getText().equalsIgnoreCase("DOUBLE") && _input.LT(1).getText().equalsIgnoreCase("PRECISION")}? identifier)? # castSuffix
+    | (PLUS | MINUS) mathExpression                                    # unary
     | mathExpression (STAR | SLASH | REM) mathExpression               # multiplicative
     | mathExpression (PLUS | MINUS) mathExpression                     # additive
     | mathExpression (LSHIFT | RSHIFT | RUNSIGNEDSHIFT) mathExpression # shift
@@ -1550,6 +1565,8 @@ baseExpression
     | ELLIPSIS_INTEGER_RANGE                                            # ellipsisIntegerRange
     | THIS                                                              # thisLiteral
     | identifier (DOT propertyName)* methodCall* arraySelector* modifier* # identifierChain
+    | {_input.LT(1).getText().equalsIgnoreCase("cast") && _input.LA(2) == LPAREN}?
+      identifier LPAREN expression AS identifier identifier? RPAREN     # castFunction
     | functionCall                                                      # functionCallExpr
     | inputParameter modifier*                                          # inputParam
     | LPAREN statement RPAREN modifier*                                 # parenthesizedStmt
@@ -1716,11 +1733,13 @@ json
 /**
  * Record ID: #bucket:position or {rid: expression}
  * Supports negative cluster IDs: #-1:-1
+ * <p>
+ * The two numbers of a RID are tokens of the rule itself, not a rule each: a list of thousands of RIDs is the FROM target of a
+ * statement that is parsed on every execution (issue #13239), and a rule context per number is more than the number costs.
  */
 rid
     : LBRACE (RID_ATTR | RID_STRING) COLON expression RBRACE
-    | integer COLON integer
-    | HASH integer COLON integer
+    | HASH? bucketSign=MINUS? bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
     ;
 
 /**
@@ -1728,13 +1747,6 @@ rid
  */
 pInteger
     : INTEGER_LITERAL
-    ;
-
-/**
- * Integer (positive or negative)
- */
-integer
-    : MINUS? INTEGER_LITERAL
     ;
 
 /**
@@ -1890,6 +1902,12 @@ identifier
     | TO
     | OF
     | OFFSET
+    | FETCH
+    | FIRST
+    | NEXT
+    | ROW
+    | ROWS
+    | ONLY
     | WITH
     | WITHIN
     | NEAR

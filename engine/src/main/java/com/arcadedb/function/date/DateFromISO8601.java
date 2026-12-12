@@ -59,12 +59,12 @@ public class DateFromISO8601 extends AbstractDateFunction {
 
     try {
       final ZonedDateTime dateTime = ZonedDateTime.parse(dateStr, DateTimeFormatter.ISO_DATE_TIME);
-      return dateTime.toInstant().toEpochMilli();
+      return epochMillis(dateTime.toInstant());
     } catch (final DateTimeParseException e) {
       // Try without timezone
       try {
         final ZonedDateTime dateTime = ZonedDateTime.parse(dateStr + "Z", DateTimeFormatter.ISO_DATE_TIME);
-        return dateTime.toInstant().toEpochMilli();
+        return epochMillis(dateTime.toInstant());
       } catch (final DateTimeParseException e2) {
         throw new IllegalArgumentException("Cannot parse ISO 8601 date: " + dateStr, e);
       }

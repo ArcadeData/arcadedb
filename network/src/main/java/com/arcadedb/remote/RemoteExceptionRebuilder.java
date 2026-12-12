@@ -27,6 +27,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandScriptException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
@@ -49,6 +50,7 @@ import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.PageSnapshotException;
@@ -57,6 +59,7 @@ import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
@@ -123,6 +126,7 @@ public final class RemoteExceptionRebuilder {
   private static final Map<String, Function<String, RuntimeException>> FACTORIES = Map.ofEntries(
       // A FAILING STATEMENT
       Map.entry(CommandExecutionException.class.getName(), CommandExecutionException::new),
+      Map.entry(CommandScriptException.class.getName(), CommandScriptException::new),
       Map.entry(ArithmeticErrorException.class.getName(), ArithmeticErrorException::new),
       Map.entry(CommandParsingException.class.getName(), CommandParsingException::new),
       Map.entry(CommandSQLParsingException.class.getName(), CommandSQLParsingException::new),
@@ -159,6 +163,11 @@ public final class RemoteExceptionRebuilder {
       // RETRYABLE: THE SERVER SENDS THESE WITH 503, AND REBUILT AS THEMSELVES THEY STAY NeedRetryExceptions
       Map.entry(LockTimeoutException.class.getName(), LockTimeoutException::new),
       Map.entry(WALVersionGapException.class.getName(), WALVersionGapException::new),
+      // A CLUSTER WITH NO LEADER OR NO QUORUM REFUSED THE REQUEST BEFORE RUNNING IT (ISSUE #14300). THE HTTP SERVER SENDS THESE WITH
+      // 503, WHICH THE HTTP DRIVER REBUILDS AS A NeedRetryException: THEY ARE NOT ONE ON THE SERVER ONLY SO THAT ITS OWN TRANSACTION
+      // LOOP DOES NOT REPEAT THE WAIT
+      Map.entry(LeaderNotAvailableException.class.getName(), LeaderNotAvailableException::new),
+      Map.entry(ReadConsistencyNotConfirmedException.class.getName(), ReadConsistencyNotConfirmedException::new),
       // THE STATE OF THE DATABASE OR OF ITS FILES
       Map.entry(DatabaseIsReadOnlyException.class.getName(), DatabaseIsReadOnlyException::new),
       Map.entry(DatabaseIsClosedException.class.getName(), DatabaseIsClosedException::new),

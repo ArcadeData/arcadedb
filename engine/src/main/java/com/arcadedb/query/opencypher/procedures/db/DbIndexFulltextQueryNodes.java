@@ -99,7 +99,7 @@ public class DbIndexFulltextQueryNodes implements CypherProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
 
-    // a null argument is named, rather than dereferenced into a NullPointerException, as db.index.fulltext.queryRelationships() does (#12809)
+    // a null argument is named, rather than dereferenced into a NullPointerException (issue #12809)
     if (args[0] == null)
       throw new InvalidArgumentException(DISPLAY_NAME + "(): indexName cannot be null");
     if (args[1] == null)
