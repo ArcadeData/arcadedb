@@ -826,7 +826,7 @@ public enum GlobalConfiguration {
   COMMIT_LOCK_TIMEOUT("arcadedb.commitLockTimeout", SCOPE.DATABASE, "Timeout in ms to lock resources during commit", Long.class,
       5000),
 
-  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE, "Number of retries in case of MVCC exception", Integer.class, 3),
+  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE, "Maximum number of executions (attempts) of a transaction block in case of MVCC exception, the first run included: 3 means the first run and at most two retries. The asynchronous executor reads the same value as a number of retries after the first run", Integer.class, 3),
 
   TX_RETRY_DELAY("arcadedb.txRetryDelay", SCOPE.DATABASE,
       "Cap in milliseconds on the random wait before the next transaction retry (issue #5587: exponential backoff with full jitter, min(this cap, TX_RETRY_DELAY_BASE * 2^attempt)). Helpful in case of high concurrency on the same pages (multi-thread insertion over the same bucket). Set to 0 to disable the delay entirely",
