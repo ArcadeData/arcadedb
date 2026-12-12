@@ -2543,6 +2543,17 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * The rules every type name follows, whether the type is created or an existing one is renamed: not empty, and no ',' (it separates
+   * the names of a list of types in SQL).
+   */
+  public static void checkValidTypeName(final String typeName) {
+    if (typeName == null || typeName.isEmpty())
+      throw new IllegalArgumentException("Missing type");
+    if (typeName.indexOf(',') > -1)
+      throw new IllegalArgumentException("Type name '" + typeName + "' contains non valid characters");
+  }
+
+  /**
    * A bucket name becomes the last path segment of its component file, so it must address a file inside the
    * database directory and nothing else. A type name reaches the same place already percent-encoded by
    * {@link FileUtils#encode} (which escapes both separators), so a bucket created directly is the only unencoded
@@ -2597,8 +2608,9 @@ public class LocalSchema implements Schema {
    * bucket). A name that was never built from the type name must not follow it when the type is renamed, so the
    * caller leaves that component untouched.
    * <p>
-   * The result needs no further validation: it is {@link FileUtils#encode}d, and the suffix it carries came from a
-   * name that was validated by {@link #checkValidBucketName} when its bucket was created.
+   * The suffix needs no further validation: it came from a name that was validated by {@link #checkValidBucketName} when
+   * its bucket was created. The new type name does: {@link FileUtils#encode} leaves characters no bucket name may carry
+   * ('*' among them), so a rename judges the result with {@link #checkValidBucketName} before it moves a file (issue #14465).
    */
   public static String rebaseComponentName(final String componentName, final String oldTypeName, final String newTypeName,
       final String encoding) {

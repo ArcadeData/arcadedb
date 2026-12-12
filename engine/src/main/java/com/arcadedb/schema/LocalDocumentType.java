@@ -1008,6 +1008,22 @@ public class LocalDocumentType implements DocumentType {
     }
   }
 
+  /**
+   * The rules the creation of a type of this kind applies to its name, asked of the new name of a rename before a file moves (issue
+   * #14465): the name itself ({@link LocalSchema#checkValidTypeName}) and the name each bucket would carry
+   * ({@link LocalSchema#checkValidBucketName}), which is where a character no file name can hold is refused. A bucket attached under
+   * a name of its own is not renamed, so it has no new name to judge. A kind whose creation follows other rules overrides this with
+   * them.
+   */
+  protected void checkRenameTargetName(final String oldName, final String newName) {
+    LocalSchema.checkValidTypeName(newName);
+    for (final Bucket bucket : getInvolvedBuckets()) {
+      final String target = LocalSchema.rebaseComponentName(bucket.getName(), oldName, newName, schema.getEncoding());
+      if (target != null)
+        LocalSchema.checkValidBucketName(target);
+    }
+  }
+
   private void checkInsideRename() {
     if (!renameLock.isHeldByCurrentThread())
       throw new IllegalStateException("The document part of type '" + name + "' can only be renamed from inside a rename "
@@ -1030,7 +1046,10 @@ public class LocalDocumentType implements DocumentType {
    */
   private void renameAndPublish(final String newName) {
     final String oldName = name;
-    // BEFORE ANYTHING MOVES: A VIEW OR AN AGGREGATE THAT THE RENAME WOULD LEAVE NAMING A TYPE THAT NO LONGER EXISTS REFUSES IT (#10096)
+    // BEFORE ANYTHING MOVES, AND UNDER THE RENAME LOCK SO THAT THE OLD NAME AND THE BUCKETS ARE THE ONES THIS RENAME MOVES: A NAME THE
+    // CREATION OF A TYPE OF THIS KIND REFUSES IS REFUSED HERE TOO (#14465)
+    checkRenameTargetName(oldName, newName);
+    // A VIEW OR AN AGGREGATE THAT THE RENAME WOULD LEAVE NAMING A TYPE THAT NO LONGER EXISTS REFUSES IT (#10096)
     schema.checkTypeRenameKeepsDependants(this, newName);
     // PER-TYPE PERMISSIONS ARE KEYED BY NAME: A RENAME MUST NOT MOVE THE TYPE'S RECORDS UNDER A DIFFERENT GRANT
     schema.checkTypeRenameKeepsAccess(oldName, newName);
