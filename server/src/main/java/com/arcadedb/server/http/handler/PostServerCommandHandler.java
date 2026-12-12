@@ -109,9 +109,9 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       checkRootUser(user);
 
     // The database a `create database` or `drop database` names, resolved once. Null for every other command
-    final boolean createsDatabase = command_lc.startsWith(CREATE_DATABASE);
+    final boolean createsDatabase = isCommand(command_lc, CREATE_DATABASE);
     final String targetDatabase = createsDatabase ? extractTarget(command, CREATE_DATABASE)
-        : command_lc.startsWith(DROP_DATABASE) ? extractTarget(command, DROP_DATABASE) : null;
+        : isCommand(command_lc, DROP_DATABASE) ? extractTarget(command, DROP_DATABASE) : null;
 
     // Commands that must run on the leader: forward if this node is a replica
     if (isForwardedToLeader(command_lc)) {
@@ -128,49 +128,49 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       }
     }
 
-    if (command_lc.startsWith(SHUTDOWN))
+    if (isCommand(command_lc, SHUTDOWN))
       shutdownServer(extractTarget(command, SHUTDOWN));
     else if (createsDatabase)
       createDatabase(targetDatabase);
     else if (targetDatabase != null)
       dropDatabase(targetDatabase);
-    else if (command_lc.startsWith(CLOSE_DATABASE))
+    else if (isCommand(command_lc, CLOSE_DATABASE))
       closeDatabase(extractTarget(command, CLOSE_DATABASE));
-    else if (command_lc.startsWith(OPEN_DATABASE))
+    else if (isCommand(command_lc, OPEN_DATABASE))
       openDatabase(extractTarget(command, OPEN_DATABASE));
-    else if (command_lc.startsWith(CREATE_USER))
+    else if (isCommand(command_lc, CREATE_USER))
       createUser(extractTarget(command, CREATE_USER));
-    else if (command_lc.startsWith(DROP_USER))
+    else if (isCommand(command_lc, DROP_USER))
       dropUser(extractTarget(command, DROP_USER));
-    else if (command_lc.startsWith(CONNECT_CLUSTER))
+    else if (isCommand(command_lc, CONNECT_CLUSTER))
       return connectCluster(extractTarget(command, CONNECT_CLUSTER));
     else if (DISCONNECT_CLUSTER.equals(command_lc))
       disconnectCluster();
-    else if (command_lc.startsWith(SET_DATABASE_SETTING))
+    else if (isCommand(command_lc, SET_DATABASE_SETTING))
       setDatabaseSetting(extractTarget(command, SET_DATABASE_SETTING));
-    else if (command_lc.startsWith(SET_SERVER_SETTING))
+    else if (isCommand(command_lc, SET_SERVER_SETTING))
       setServerSetting(extractTarget(command, SET_SERVER_SETTING));
-    else if (command_lc.startsWith(GET_SERVER_EVENTS))
+    else if (isCommand(command_lc, GET_SERVER_EVENTS))
       response.put("result", getServerEvents(extractTarget(command, GET_SERVER_EVENTS)));
-    else if (command_lc.startsWith(ALIGN_DATABASE))
+    else if (isCommand(command_lc, ALIGN_DATABASE))
       alignDatabase(extractTarget(command, ALIGN_DATABASE));
     else if (GET_BACKUP_CONFIG.equals(command_lc))
       return getBackupConfig();
     else if (SET_BACKUP_CONFIG.equals(command_lc))
       return setBackupConfig(payload);
-    else if (command_lc.startsWith(LIST_BACKUPS))
+    else if (isCommand(command_lc, LIST_BACKUPS))
       return listBackups(extractTarget(command, LIST_BACKUPS));
-    else if (command_lc.startsWith(TRIGGER_BACKUP))
+    else if (isCommand(command_lc, TRIGGER_BACKUP))
       return triggerBackup(extractTarget(command, TRIGGER_BACKUP));
-    else if (command_lc.startsWith(RESTORE_BACKUP))
+    else if (isCommand(command_lc, RESTORE_BACKUP))
       return restoreBackup(extractTarget(command, RESTORE_BACKUP), payload, exchange);
-    else if (command_lc.startsWith(DELETE_BACKUP))
+    else if (isCommand(command_lc, DELETE_BACKUP))
       return deleteBackup(extractTarget(command, DELETE_BACKUP));
-    else if (command_lc.startsWith(RESTORE_DATABASE))
+    else if (isCommand(command_lc, RESTORE_DATABASE))
       return restoreDatabase(extractTarget(command, RESTORE_DATABASE), exchange);
-    else if (command_lc.startsWith(IMPORT_DATABASE))
+    else if (isCommand(command_lc, IMPORT_DATABASE))
       return importDatabase(extractTarget(command, IMPORT_DATABASE), exchange);
-    else if (command_lc.startsWith(PROFILER))
+    else if (isCommand(command_lc, PROFILER))
       return handleProfilerCommand(extractTarget(command, PROFILER));
     else {
       Metrics.counter("http.server-command.invalid").increment();
@@ -198,9 +198,9 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
   // ---------------------------------------------------------------------------------------------
 
   private static boolean isRunningWorkCommand(final String command_lc) {
-    return command_lc.startsWith(LIST_QUERIES) || command_lc.startsWith(TERMINATE_QUERY)
-        || command_lc.startsWith(TERMINATE_QUERIES) || command_lc.startsWith(LIST_TRANSACTIONS)
-        || command_lc.startsWith(TERMINATE_TRANSACTION);
+    return isCommand(command_lc, LIST_QUERIES) || isCommand(command_lc, TERMINATE_QUERY)
+        || isCommand(command_lc, TERMINATE_QUERIES) || isCommand(command_lc, LIST_TRANSACTIONS)
+        || isCommand(command_lc, TERMINATE_TRANSACTION);
   }
 
   /**
@@ -219,7 +219,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       final JSONObject payload) {
     final long waitMs = payload.getLong("wait", -1L);
     final Object result;
-    if (command_lc.startsWith(LIST_QUERIES)) {
+    if (isCommand(command_lc, LIST_QUERIES)) {
       String rest = command.substring(LIST_QUERIES.length()).strip();
       String database = null;
       String tag = null;
@@ -238,21 +238,21 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       result = controlPlane.listQueries(user, database, tag);
       Metrics.counter("http.list-queries").increment();
 
-    } else if (command_lc.startsWith(TERMINATE_QUERIES)) {
+    } else if (isCommand(command_lc, TERMINATE_QUERIES)) {
       final String rest = command.substring(TERMINATE_QUERIES.length()).strip();
       if (!startsWithKeyword(rest, "tag ") || rest.substring("tag ".length()).isBlank())
         return invalidRunningWorkCommand("terminate queries tag <label>");
       result = controlPlane.terminateQueriesByTag(user, rest.substring("tag ".length()).strip(), waitMs);
       Metrics.counter("http.terminate-query").increment();
 
-    } else if (command_lc.startsWith(TERMINATE_QUERY)) {
+    } else if (isCommand(command_lc, TERMINATE_QUERY)) {
       final String id = command.substring(TERMINATE_QUERY.length()).strip();
       if (id.isEmpty() || id.indexOf(' ') >= 0)
         return invalidRunningWorkCommand("terminate query <id>");
       result = controlPlane.terminateQuery(user, id, waitMs);
       Metrics.counter("http.terminate-query").increment();
 
-    } else if (command_lc.startsWith(LIST_TRANSACTIONS)) {
+    } else if (isCommand(command_lc, LIST_TRANSACTIONS)) {
       if (!command_lc.equals(LIST_TRANSACTIONS))
         return invalidRunningWorkCommand("list transactions");
       result = controlPlane.listTransactions(user);
@@ -266,6 +266,21 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       Metrics.counter("http.terminate-transaction").increment();
     }
     return new ExecutionResponse(200, new JSONObject().put("result", result).toString());
+  }
+
+  /**
+   * Whether {@code command_lc} (lower-cased and trimmed) is the command spelled {@code keyword}, followed by its arguments or
+   * by nothing. The keyword has to end at a word boundary: a plain prefix test read {@code create databases foo} as
+   * {@code create database} of a database named {@code s foo}, {@code drop databases} as a drop of a database named {@code s}
+   * and {@code create database1} as the creation of {@code 1}.
+   */
+  static boolean isCommand(final String command_lc, final String keyword) {
+    if (!command_lc.startsWith(keyword))
+      return false;
+    if (command_lc.length() == keyword.length())
+      return true;
+    final char next = command_lc.charAt(keyword.length());
+    return !Character.isLetterOrDigit(next) && next != '_';
   }
 
   private static boolean startsWithKeyword(final String text, final String keyword) {
@@ -859,12 +874,12 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * @param command_lc the command, already lower-cased and trimmed the way {@link #execute} does it
    */
   static boolean isForwardedToLeader(final String command_lc) {
-    return command_lc.startsWith(CREATE_DATABASE) || command_lc.startsWith(DROP_DATABASE) ||
-        command_lc.startsWith(CREATE_USER) || command_lc.startsWith(DROP_USER) ||
-        command_lc.startsWith(RESTORE_BACKUP) || command_lc.startsWith(RESTORE_DATABASE) ||
-        command_lc.startsWith(IMPORT_DATABASE) ||
-        command_lc.startsWith(TRIGGER_BACKUP) || command_lc.startsWith(LIST_BACKUPS) ||
-        command_lc.startsWith(DELETE_BACKUP);
+    return isCommand(command_lc, CREATE_DATABASE) || isCommand(command_lc, DROP_DATABASE) ||
+        isCommand(command_lc, CREATE_USER) || isCommand(command_lc, DROP_USER) ||
+        isCommand(command_lc, RESTORE_BACKUP) || isCommand(command_lc, RESTORE_DATABASE) ||
+        isCommand(command_lc, IMPORT_DATABASE) ||
+        isCommand(command_lc, TRIGGER_BACKUP) || isCommand(command_lc, LIST_BACKUPS) ||
+        isCommand(command_lc, DELETE_BACKUP);
   }
 
   /**
@@ -881,8 +896,8 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * @param command_lc the command, already lower-cased and trimmed the way {@link #execute} does it
    */
   static boolean isLongRunningForwardedCommand(final String command_lc) {
-    return command_lc.startsWith(RESTORE_BACKUP) || command_lc.startsWith(RESTORE_DATABASE) ||
-        command_lc.startsWith(IMPORT_DATABASE) || command_lc.startsWith(TRIGGER_BACKUP);
+    return isCommand(command_lc, RESTORE_BACKUP) || isCommand(command_lc, RESTORE_DATABASE) ||
+        isCommand(command_lc, IMPORT_DATABASE) || isCommand(command_lc, TRIGGER_BACKUP);
   }
 
   private void checkServerIsLeaderIfInHA() {
