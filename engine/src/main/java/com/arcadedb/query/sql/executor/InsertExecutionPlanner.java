@@ -142,14 +142,15 @@ public class InsertExecutionPlanner {
     int tot = 1;
     if (body != null && body.getValueExpressions() != null && body.getValueExpressions().size() > 0)
       tot = body.getValueExpressions().size();
-    else if (body != null && body.getJsonArrayContent() != null && body.getJsonArrayContent().items.size() > 0)
+    else if (body != null && body.getJsonArrayContent() != null)
+      // an empty array inserts nothing, as an empty list parameter does (issue #14546)
       tot = body.getJsonArrayContent().items.size();
     else if (body != null && body.getContentInputParam() != null) {
       // A CONTENT input parameter that resolves to a List must create one record per item, exactly like the
       // JSON-array literal form above (#6463). The parameter is already bound in the context by the time the
       // execution plan is created (see InsertStatement.execute), so it can be sized here rather than deferred.
       final Object paramValue = body.getContentInputParam().getValue(context.getInputParameters());
-      if (paramValue instanceof List<?> list && !list.isEmpty())
+      if (paramValue instanceof List<?> list)
         tot = list.size();
     }
 
