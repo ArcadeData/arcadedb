@@ -283,10 +283,12 @@ final class BuildWatch implements CSRBuilder.ScanObserver, DeltaOverlay.ExactSca
       if (seen != null && !Objects.equals(seen.get(ed.rid), ed.target))
         answers.put(ed, Boolean.TRUE);
     }
-    // Only now: the edge is gone, so a later edge the engine creates in its recycled RID is a different one
+    // Only now: the edge is gone, so a later edge the engine creates in its recycled RID is a different one. Only an edge the scan
+    // read is gone from what it holds: when the scan read another edge at this RID (the older one was deleted and the id recycled
+    // before the scan), that edge is live, and the addition that follows must still find it
     for (final TxDelta.EdgeDelta ed : delta.deletedEdges) {
       final Map<RID, RID> seen = observedSources.get(ed.source);
-      if (seen != null && seen != NOTHING_SEEN)
+      if (seen != null && seen != NOTHING_SEEN && Objects.equals(seen.get(ed.rid), ed.target))
         seen.remove(ed.rid);
     }
   }
