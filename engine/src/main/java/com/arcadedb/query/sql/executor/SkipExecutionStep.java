@@ -18,7 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.parser.Skip;
 
 import java.util.ArrayDeque;
@@ -61,7 +61,8 @@ public class SkipExecutionStep extends AbstractExecutionStep {
 
     final int skipValue = skip.getValue(context);
     if (skipValue < 0)
-      throw new CommandExecutionException("Cannot execute a query with a negative SKIP");
+      // the caller's value, not a server fault: HTTP 400, VALIDATION on the other protocols (issue #14081)
+      throw new InvalidArgumentException("Cannot execute a query with a negative SKIP");
     if (skippedUnloaded < 0) {
       skippedUnloaded = skipUnloaded(context, skipValue);
       skipped = skippedUnloaded;

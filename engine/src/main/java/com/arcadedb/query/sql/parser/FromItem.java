@@ -360,9 +360,9 @@ public class FromItem extends SimpleNode {
 
   public void setValue(final Object value) {
     if (value instanceof Identifiable identifiable) {
-      // a "$var" target is parsed as an identifier, without a RID list to add to
+      // A target written as a variable starts without a RID list: the record the variable holds is added to a new one (issue #14779)
       if (rids == null)
-        rids = new ArrayList<>();
+        rids = new ArrayList<>(1);
       rids.add(new Rid(identifiable.getIdentity()));
     } else if (value instanceof ResultSet set) {
       resultSet = set;
