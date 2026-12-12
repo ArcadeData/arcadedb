@@ -188,6 +188,46 @@ class DropBucketStatementExecutionTest extends TestHelper {
     assertThat(schema.existsBucket(outEdges)).isFalse();
   }
 
+  /**
+   * The incoming edge lists of a detached vertex bucket are refused as the outgoing ones are, while an edge-list bucket that holds no
+   * edge list loses nothing and is dropped as any other bucket.
+   */
+  @Test
+  void dropInEdgesOfADetachedVertexBucketIsRefusedAndAnEmptyEdgeListBucketIsNot() {
+    final Schema schema = database.getSchema();
+    final DocumentType person = schema.createVertexType("Person", 3);
+    schema.createEdgeType("Knows");
+    final Bucket withEdges = person.getBuckets(false).get(1);
+    final Bucket withoutEdges = person.getBuckets(false).get(2);
+
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("Person").set("name", "a").save(withEdges.getName());
+      final MutableVertex b = database.newVertex("Person").set("name", "b").save(withEdges.getName());
+      a.newEdge("Knows", b);
+      database.newVertex("Person").set("name", "c").save(withoutEdges.getName());
+    });
+    final String inEdges = InternalBucketNaming.inEdgesBucketName(withEdges.getName());
+    final String emptyOutEdges = InternalBucketNaming.outEdgesBucketName(withoutEdges.getName());
+    assertThat(database.countBucket(inEdges)).isPositive();
+    assertThat(database.countBucket(emptyOutEdges)).isZero();
+
+    person.removeBucket(withEdges);
+    person.removeBucket(withoutEdges);
+
+    assertThatThrownBy(() -> database.command("sql", "DROP BUCKET `" + inEdges + "`")).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining(inEdges).hasMessageContaining("'" + withEdges.getName() + "'");
+    assertThat(schema.existsBucket(inEdges)).isTrue();
+
+    database.command("sql", "DROP BUCKET `" + emptyOutEdges + "`").close();
+    assertThat(schema.existsBucket(emptyOutEdges)).isFalse();
+
+    schema.dropType("Knows");
+    schema.dropType("Person");
+    database.command("sql", "DROP BUCKET `" + withEdges.getName() + "`").close();
+    database.command("sql", "DROP BUCKET `" + withoutEdges.getName() + "`").close();
+    assertThat(schema.existsBucket(inEdges)).isFalse();
+  }
+
   /** A bucket that only happens to end like an edge-list bucket, with no vertex bucket behind the name, is an ordinary bucket. */
   @Test
   void dropBucketNamedLikeAnEdgeListBucketWithoutAnOwnerIsAllowed() {
