@@ -1254,10 +1254,39 @@ public class ServerControlPlane {
       server.dropLocalDatabase(database.getEmbedded(), databaseName);
   }
 
+  /** Serialises the opens of a database that is not open: see {@link #openDatabase}. */
+  private static final Object OPEN_LOCK    = new Object();
+  /** How long {@link #openDatabase} waits for a close, a drop or a restore of the database to finish before it refuses. */
+  private static final long   OPEN_WAIT_MS = 3_000L;
+
+  /**
+   * Opens {@code databaseName} again, or does nothing when it is open. A database that is not open is opened under the same
+   * maintenance slot a {@code close database} or a {@code drop database} holds (issue: an open that met a close still unwinding
+   * answered 500 "Found active instance of database ... already in use" about one time in three): it waits up to
+   * three seconds for the operation in progress to finish and is then refused with the {@link OperationInProgressException} those
+   * answer, 409 on HTTP, which the caller retries.
+   * Concurrent opens are serialised, so the second finds the database open and answers like the first.
+   *
+   * @throws OperationInProgressException when a close, a drop or a restore of the same database is running
+   */
   public void openDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
 
-    server.getDatabaseForOperator(databaseName);
+    synchronized (OPEN_LOCK) {
+      final ServerDatabase registered = server.getRegisteredDatabase(databaseName);
+      if (registered != null && registered.isOpen())
+        return;
+
+      final Operation running = server.getBackupCoordinator().begin(databaseName, Operation.CLOSE, OPEN_WAIT_MS);
+      if (running != null)
+        throw new OperationInProgressException(
+            "Cannot open database '" + databaseName + "': " + running.phrase() + " of it is already in progress");
+      try {
+        server.getDatabaseForOperator(databaseName);
+      } finally {
+        server.getBackupCoordinator().end(databaseName, Operation.CLOSE);
+      }
+    }
   }
 
   /**
