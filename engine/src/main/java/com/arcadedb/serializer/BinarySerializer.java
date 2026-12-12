@@ -786,11 +786,18 @@ public class BinarySerializer {
    * it is serialized under the provisional identity the bucket gives it ({@code #<bucket>:-1}) before its position exists, so
    * the stored link pointed nowhere. Its RID exists once it is saved, so the link is written by an update of it. A RID with no
    * bucket ({@code #-1:-1}, the null link of an edge segment) and a bare RID (an edge list's entries) are written as they are.
+   * A record object with no bucket is a virtual element ({@code create.vNode}, {@code create.vRelationship},
+   * {@code meta.graph}): it is never stored, so a link to it would dangle (issue #15017).
    */
   private static void checkLinkTarget(final Object value, final RID rid) {
     // only a record OBJECT held by a property: the graph engine writes the RIDs of its edge lists as RIDs, the provisional one
     // of an edge being created included, and resolves them itself
-    if (value instanceof Document && rid.getBucketId() > -1 && rid.getPosition() < 0)
+    if (!(value instanceof Document))
+      return;
+    if (rid.getBucketId() < 0)
+      throw new ValidationException("Cannot store a link to " + rid
+          + ": it is a virtual element that exists only in a query result and is never stored. Store its properties instead");
+    if (rid.getPosition() < 0)
       throw new ValidationException(
           "Cannot store a link to record " + rid + ": the record is being created and has no position yet. A record cannot hold "
               + "a link to itself before it is saved: save it first, then set the link with an update");

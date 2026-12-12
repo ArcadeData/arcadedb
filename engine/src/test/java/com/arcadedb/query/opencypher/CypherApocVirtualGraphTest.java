@@ -523,4 +523,44 @@ class CypherApocVirtualGraphTest {
       assertThat(list(row.getProperty("i")).stream().map(Issue12109VirtualNodesMetaAndPathSlice::longOf).toList()).containsExactly(1L);
     }
   }
+
+  /**
+   * Issue #15017: a virtual node or relationship written to a property was stored as a link to its in-memory identity
+   * {@code #-1:-N}, a record that never exists, so the write succeeded and every later read of the link failed. The write is
+   * refused now, while a link to a record created earlier in the same transaction is still stored.
+   */
+  @Nested
+  class Issue15017VirtualElementIsNotStoredAsALink extends TestHelper {
+
+    @Test
+    void virtualElementsAreRefusedAsPropertyValues() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:A {name: 'a'})-[:R]->(:A {name: 'b'})").close());
+      for (final String cypher : List.of(//
+          "CREATE (n:N {v: create.vNode(['V'], {p: 1})})",//
+          "CALL create.vNode(['V'], {p: 2}) YIELD node CREATE (n:N {v: node})",//
+          "MATCH (a:A {name: 'a'}), (b:A {name: 'b'}) CREATE (n:N {v: create.vRelationship(a, 'VR', {w: 1}, b)})",//
+          "CREATE (n:N {v: [create.vNode(['V'], {p: 3})]})",//
+          "CALL meta.graph() YIELD nodes CREATE (n:N {v: nodes})",//
+          "MATCH (a:A {name: 'a'}) SET a.v = create.vNode(['V'], {p: 4})"))
+        assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", cypher).close())).as(cypher)
+            .hasStackTraceContaining("virtual element");
+
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n) WHERE n.v IS NOT NULL RETURN count(n) AS c")) {
+        assertThat(((Number) rs.next().getProperty("c")).longValue()).isZero();
+      }
+    }
+
+    @Test
+    void recordCreatedInTheSameTransactionIsStillLinked() {
+      database.getSchema().createVertexType("T");
+      database.getSchema().createVertexType("H");
+      database.transaction(() -> {
+        final Vertex target = database.newVertex("T").set("p", 7).save();
+        database.newVertex("H").set("v", target).save();
+      });
+      try (final ResultSet rs = database.query("sql", "SELECT v.p AS p FROM H")) {
+        assertThat(((Number) rs.next().getProperty("p")).intValue()).isEqualTo(7);
+      }
+    }
+  }
 }
