@@ -371,7 +371,8 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     if (opts.containsKey(PARAM_VERTEX_AXIS_NAMES))
       astar.paramVertexAxisNames = stringArray(opts.get(PARAM_VERTEX_AXIS_NAMES));
 
-    if (opts.containsKey(PARAM_DIRECTION)) {
+    // A null option is no option, as it is for every other one (FunctionOptions answers the default for it)
+    if (opts.get(PARAM_DIRECTION) != null) {
       final Object raw = opts.get(PARAM_DIRECTION);
       if (raw instanceof Vertex.DIRECTION direction)
         astar.paramDirection = direction;
@@ -385,7 +386,8 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     astar.paramTieBreaker = opts.getBoolean(PARAM_TIE_BREAKER, astar.paramTieBreaker);
     astar.paramDFactor = opts.getDouble(PARAM_D_FACTOR, astar.paramDFactor);
 
-    if (opts.containsKey(PARAM_HEURISTIC_FORMULA)) {
+    final boolean formulaGiven = opts.get(PARAM_HEURISTIC_FORMULA) != null;
+    if (formulaGiven) {
       final Object raw = opts.get(PARAM_HEURISTIC_FORMULA);
       if (raw instanceof SQLHeuristicFormula formula)
         astar.paramHeuristicFormula = formula;
@@ -397,7 +399,7 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     // #6414). Supplying it selects CUSTOM, so a caller does not have to write the formula name twice; naming a
     // different formula alongside it is a contradiction rather than a precedence question, and says so.
     if (opts.containsKey(PARAM_CUSTOM_HEURISTIC_FORMULA)) {
-      if (opts.containsKey(PARAM_HEURISTIC_FORMULA) && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
+      if (formulaGiven && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
         throw new CommandSQLParsingException(
             "Options '" + PARAM_HEURISTIC_FORMULA + "' (" + astar.paramHeuristicFormula + ") and '"
                 + PARAM_CUSTOM_HEURISTIC_FORMULA + "' conflict for function '" + NAME

@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.CSRVertexIterable;
 import com.arcadedb.graph.Edge;
@@ -142,7 +143,7 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
       }
       if (params.length > 3 && params[3] != null) {
         if (params[3] instanceof List<?> list)
-          shortestPathContext.edgeTypeParam = list.toArray(new String[0]);
+          shortestPathContext.edgeTypeParam = edgeTypeNames(list);
         else
           shortestPathContext.edgeTypeParam = new String[] { shortestPathContext.edgeType };
       }
@@ -269,6 +270,22 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
   }
 
   /**
+   * The edge types a list names: strings, each one looked up by name. A number, a null or any other value in the list is the caller's mistake, said
+   * as one instead of an ArrayStoreException or a NullPointerException from the lookup.
+   */
+  private static String[] edgeTypeNames(final List<?> list) {
+    final String[] names = new String[list.size()];
+    for (int i = 0; i < names.length; i++) {
+      final Object name = list.get(i);
+      if (!(name instanceof String text))
+        throw new CommandSQLParsingException(
+            "The edge types given to " + NAME + "() must be strings, found " + (name == null ? "null" : name.getClass().getSimpleName()));
+      names[i] = text;
+    }
+    return names;
+  }
+
+  /**
    * Reads options from a map into the shortest-path context. When {@code allowPathKnobs} is true the map may also carry
    * {@code direction} / {@code edgeType} / {@code edgeTypeNames}, so callers can use a single consolidated trailing map.
    */
@@ -285,7 +302,7 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
       final Object edgeTypes = opts.containsKey("edgeTypeNames") ? opts.get("edgeTypeNames") : opts.get("edgeType");
       if (edgeTypes != null) {
         if (edgeTypes instanceof List<?> list) {
-          ctx.edgeTypeParam = list.toArray(new String[0]);
+          ctx.edgeTypeParam = edgeTypeNames(list);
           ctx.edgeType = ctx.edgeTypeParam.length > 0 ? ctx.edgeTypeParam[0] : null;
         } else {
           ctx.edgeType = edgeTypes.toString();
