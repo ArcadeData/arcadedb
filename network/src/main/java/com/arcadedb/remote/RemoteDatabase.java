@@ -539,7 +539,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   private HttpResponse<String> sendBegin(final String payload) throws IOException, InterruptedException {
     final CONNECTION_STRATEGY strategy = getConnectionStrategy();
     final int maxAttempts = strategy == CONNECTION_STRATEGY.FIXED ? 1 : maxFailoverAttempts();
-    final String command = "begin/" + databaseName;
+    final String command = "begin/" + pathSegment(databaseName);
 
     Pair<String, Integer> target = getRoutedServer();
     boolean failedOver = false;
@@ -1178,7 +1178,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
 
     try {
       final HttpRequest httpRequest = addReadConsistencyHeaders(createRequestBuilder("POST",
-          getUrl("vector/" + databaseName + "/" + operation)))
+          getUrl("vector/" + pathSegment(databaseName) + "/" + operation)))
           .method("POST", HttpRequest.BodyPublishers.ofString(request.toString()))
           .header("Content-Type", "application/json")
           .build();
@@ -1272,7 +1272,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
       // No request timeout: on JDK 26+ it covers the whole body, which would cap how long a result may stream.
       // sendStreamed bounds the wait for the headers and then every read of the body instead (issue #8473).
       final HttpRequest request = addReadConsistencyHeaders(
-          createRequestBuilder("POST", getUrl(operation + "/" + databaseName), false))
+          createRequestBuilder("POST", getUrl(operation + "/" + pathSegment(databaseName)), false))
           .method("POST", HttpRequest.BodyPublishers.ofString(jsonRequest.toString()))
           .header("Content-Type", "application/json")
           .header("Accept", NDJSON_CONTENT_TYPE)
@@ -1383,7 +1383,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
                                  final Map<String, Object> params, final boolean requiresLeader,
                                  final Callback callback) {
     checkDatabaseIsOpen();
-    return httpCommand("POST", databaseName, operation, language, payloadCommand, params, requiresLeader, true,
+    return httpCommand("POST", pathSegment(databaseName), operation, language, payloadCommand, params, requiresLeader, true,
         callback);
   }
 
@@ -1396,7 +1396,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
    */
   private ResultSet queryAllRows(final String query, final Map<String, Object> params) {
     checkDatabaseIsOpen();
-    return (ResultSet) httpQueryWithRowLimit(databaseName, "sql", query, params,
+    return (ResultSet) httpQueryWithRowLimit(pathSegment(databaseName), "sql", query, params,
         (connection, response) -> createResultSet(response), UNLIMITED_ROWS);
   }
 
@@ -1769,7 +1769,7 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
   }
 
   private String getUrl(final String command, final String databaseName) {
-    return getUrl(command) + "/" + databaseName;
+    return getUrl(command) + "/" + pathSegment(databaseName);
   }
 
   /**
