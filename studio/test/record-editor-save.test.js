@@ -199,6 +199,7 @@ function newContext() {
   });
   vm.runInContext(extractFn(utilsSrc, "escapeHtml"), ctx);
   vm.runInContext(extractFn(utilsSrc, "quoteSqlName"), ctx);
+  for (const name of ["studioExactNumber", "studioIsExactNumber", "studioNumberForm", "studioParseJson"]) vm.runInContext(extractFn(utilsSrc, name), ctx);
   vm.runInContext(editorSrc, ctx);
 }
 

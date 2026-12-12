@@ -12,7 +12,7 @@ function openRecordEditor(rid, type, properties, source) {
   globalRecordEditorState.rid = rid;
   globalRecordEditorState.type = type;
   globalRecordEditorState.properties = properties || {};
-  globalRecordEditorState.originalProperties = JSON.parse(JSON.stringify(globalRecordEditorState.properties));
+  globalRecordEditorState.originalProperties = studioParseJson(JSON.stringify(globalRecordEditorState.properties));
   globalRecordEditorState.source = source;
 
   renderRecordEditorContent();
@@ -473,7 +473,7 @@ function refreshRecordAfterSave() {
       }
 
       globalRecordEditorState.properties = newProps;
-      globalRecordEditorState.originalProperties = JSON.parse(JSON.stringify(newProps));
+      globalRecordEditorState.originalProperties = studioParseJson(JSON.stringify(newProps));
 
       // Update Cytoscape node data if in graph
       if (globalCy) {
