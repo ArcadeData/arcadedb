@@ -73,7 +73,7 @@ public class CreateEdgeStatement extends Statement {
    * <p>
    * {@code RETRY n} is the number of ATTEMPTS, the count {@code COMMIT RETRY n} and {@code Database.transaction(..., retries)}
    * make. Each attempt builds a fresh plan on a fresh context, so the FROM/TO selections are evaluated again against what the
-   * conflicting commit left. Which failures are retried, and the single retry a duplicated key gets, is decided by
+   * conflicting commit left. Which failures are retried, and the single retry each duplicated key gets, is decided by
    * {@link TransactionRetryPolicy}, as in every other retry loop. Between attempts the statement sleeps {@code WAIT} ms, or
    * without that clause the jittered backoff of {@code arcadedb.txRetryDelay}/{@code arcadedb.txRetryDelayBase}.
    * <p>
@@ -208,8 +208,19 @@ public class CreateEdgeStatement extends Statement {
     return new Object[] { targetType, targetBucketName, leftExpression, rightExpression, unidirectional, ifNotExists, body, retry, wait };
   }
 
+  /** Its plan is the one of an INSERT, which runs on its first pull: nested, it runs once, or once per outer row when it names it. */
+  @Override
+  public boolean refersToParent() {
+    return namesParentVariable();
+  }
+
   @Override
   public boolean executingPlanCanBeCached() {
+    // a CREATE EDGE nested in another statement ((CREATE EDGE ...) as a LET or in a projection) never went through the cache lookup
+    // that sets it, and the plan cache is keyed by it
+    if (originalStatement == null)
+      setOriginalStatement(this);
+
     if (this.leftExpression != null && !this.leftExpression.isCacheable())
       return false;
 

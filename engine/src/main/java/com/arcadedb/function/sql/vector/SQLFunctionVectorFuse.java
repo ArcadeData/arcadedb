@@ -133,12 +133,15 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
     // does not provide one; that's fine for RRF but rejected later for DBSF/LINEAR.
     // The records the source rows already carry (the output of `vector.neighbors`, a plain SELECT, ...), so the result rows
     // are built on them instead of loading every fused RID again (issue #10170)
-    final HashMap<RID, Document> carried = new HashMap<>();
+    final HashMap<RID, Object> carried = new HashMap<>();
     final List<List<RidScore>> sources = new ArrayList<>(sourceCount);
     for (int i = 0; i < sourceCount; i++)
       sources.add(materializeSource(NAME, params[i], i, carried));
 
-    final HashMap<RID, Float> fused = new HashMap<>();
+    // Summed exactly, one accumulator per RID, and narrowed to float once: summed term by term (in float, and still in double),
+    // the contributions of documents with an analytically equal score (RRF ranks or LINEAR scores that are permutations of each
+    // other) came out a few ULPs apart in the order of the sources, and the RID tie-break below never fired (issue #13453)
+    final HashMap<RID, ExactSum> fused = new HashMap<>();
     switch (strategy) {
     case RRF -> applyRRF(sources, weights, k, fused);
     case LINEAR -> applyLinear(sources, weights, fused);
@@ -150,8 +153,8 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       return new ArrayList<>(0);
 
     final ArrayList<RidScore> ranked = new ArrayList<>(fused.size());
-    for (final Map.Entry<RID, Float> e : fused.entrySet())
-      ranked.add(new RidScore(e.getKey(), e.getValue()));
+    for (final Map.Entry<RID, ExactSum> e : fused.entrySet())
+      ranked.add(new RidScore(e.getKey(), (float) e.getValue().sum()));
     // Equal fused scores are common (RRF ranks sum to the same value): break them by RID, not by the iteration order of `fused`, which
     // is whatever RID.hashCode() makes it
     ranked.sort((a, b) -> {
@@ -180,9 +183,8 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       // A carried record is read as the transaction sees it now: a source row may hold it as it was before a write of the same
       // transaction (issue #10217). Only the winners are checked, the losers of the fusion never are. A null current state
       // means the transaction deleted the record: the load below finds nothing and the candidate is skipped
-      final Document held = carried.get(rs.rid());
-      final Document current = held != null ? currentState(db, held) : null;
-      final Document record = current != null ? current : candidateRecord(db, null, rs.rid());
+      // A record that is no longer the one a vector search ranked for the row is no candidate either (issue #15392)
+      final Document record = candidateRecord(db, carried.get(rs.rid()), rs.rid());
       if (record == null)
         continue;
 
@@ -233,7 +235,7 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
    */
   @SuppressWarnings("unchecked")
   private static List<RidScore> materializeSource(final String functionName, final Object src, final int sourceIdx,
-      final Map<RID, Document> carried) {
+      final Map<RID, Object> carried) {
     if (src == null)
       return Collections.emptyList();
     if (!(src instanceof Iterable<?> iter))
@@ -264,30 +266,37 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
     return out;
   }
 
-  /** Keeps the record {@code row} carries for {@code rid}, the first one seen when several sources carry it. */
-  private static void rememberCarried(final Object row, final RID rid, final Map<RID, Document> carried) {
-    if (carried.containsKey(rid))
-      return;
-    final Document record = heldRecord(row, rid);
-    if (record != null)
-      carried.put(rid, record);
+  /**
+   * Keeps the row that carries the record of {@code rid}, the first one seen when several sources carry it. The row and not its
+   * record: the row of a vector search knows whether the record is still the one it ranked (issue #15392). A row that only says
+   * its record was replaced gives way to a later one that carries a record, so the answer does not depend on the order of the
+   * sources.
+   */
+  private static void rememberCarried(final Object row, final RID rid, final Map<RID, Object> carried) {
+    final Object held = carried.get(rid);
+    if (held == null ? carriesRecord(row, rid)
+        : (saysItsRecordWasReplaced(held) || !carriesTheRankedRecord(held)) && heldRecord(row, rid) != null)
+      carried.put(rid, row);
+  }
+
+  /** Adds {@code contribution} to the fused score of {@code rid}, exactly. */
+  private static void accumulate(final HashMap<RID, ExactSum> out, final RID rid, final double contribution) {
+    out.computeIfAbsent(rid, r -> new ExactSum()).add(contribution);
   }
 
   private static void applyRRF(final List<List<RidScore>> sources, final float[] weights, final long k,
-      final HashMap<RID, Float> out) {
+      final HashMap<RID, ExactSum> out) {
     for (int s = 0; s < sources.size(); s++) {
       final List<RidScore> rows = sources.get(s);
-      final float w = weights[s];
-      for (int rank = 0; rank < rows.size(); rank++) {
+      final double w = weights[s];
+      for (int rank = 0; rank < rows.size(); rank++)
         // Position 0 = rank 1 in the RRF formula.
-        final float contrib = (float) (w / (k + (rank + 1L)));
-        out.merge(rows.get(rank).rid, contrib, Float::sum);
-      }
+        accumulate(out, rows.get(rank).rid, w / (k + (rank + 1L)));
     }
   }
 
   private static void applyLinear(final List<List<RidScore>> sources, final float[] weights,
-      final HashMap<RID, Float> out) {
+      final HashMap<RID, ExactSum> out) {
     for (int s = 0; s < sources.size(); s++) {
       final List<RidScore> rows = sources.get(s);
       requireScores(rows, "LINEAR", s);
@@ -301,16 +310,16 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       // In double, as vector.normalizeScores does: max - min of two finite floats can overflow a float (-3e38 .. 3e38),
       // which scored the top row of the source NaN and every other row 0 (#12766)
       final double range = (double) max - min;
-      final float w = weights[s];
+      final double w = weights[s];
       for (final RidScore r : rows) {
-        final float normalized = range == 0.0 ? 1.0f : (float) (((double) r.score() - min) / range);
-        out.merge(r.rid(), w * normalized, Float::sum);
+        final double normalized = range == 0.0 ? 1.0 : ((double) r.score() - min) / range;
+        accumulate(out, r.rid(), w * normalized);
       }
     }
   }
 
   private static void applyDBSF(final List<List<RidScore>> sources, final float[] weights,
-      final HashMap<RID, Float> out) {
+      final HashMap<RID, ExactSum> out) {
     for (int s = 0; s < sources.size(); s++) {
       final List<RidScore> rows = sources.get(s);
       requireScores(rows, "DBSF", s);
@@ -329,11 +338,11 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       final double lo = mean - 3.0 * std;
       final double hi = mean + 3.0 * std;
       final double band = hi - lo;
-      final float w = weights[s];
+      final double w = weights[s];
       for (final RidScore r : rows) {
         final double clipped = Math.max(lo, Math.min(hi, r.score()));
-        final float normalized = band == 0.0 ? 1.0f : (float) ((clipped - lo) / band);
-        out.merge(r.rid(), w * normalized, Float::sum);
+        final double normalized = band == 0.0 ? 1.0 : (clipped - lo) / band;
+        accumulate(out, r.rid(), w * normalized);
       }
     }
   }
@@ -363,5 +372,72 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
    * the engine's {@code RidScore} promises a finite score.
    */
   private record RidScore(RID rid, float score) {
+  }
+
+  /**
+   * Exact sum of doubles (Shewchuk's non-overlapping partials, with the correctly rounded final step of Python's
+   * {@code math.fsum}). The result is the exact sum rounded once to the nearest double, so it depends only on the multiset of the
+   * terms and never on the order they were added in: a plain or compensated running sum does not give that, which is what kept two
+   * analytically equal fused scores apart (issue #13453). A fused score has at most one term per source, so the partials stay a
+   * handful of doubles.
+   */
+  static final class ExactSum {
+    private double[] partials = new double[2];
+    private int      size;
+    // Infinities and NaN (a weight that overflowed the float it was parsed into) cannot go through the partials, whose error terms
+    // they would turn into NaN: they are summed apart and, when present, are the result
+    private double   nonFinite;
+
+    void add(double x) {
+      if (!Double.isFinite(x)) {
+        nonFinite += x;
+        return;
+      }
+      int i = 0;
+      for (int j = 0; j < size; j++) {
+        double y = partials[j];
+        if (Math.abs(x) < Math.abs(y)) {
+          final double t = x;
+          x = y;
+          y = t;
+        }
+        final double hi = x + y;
+        final double lo = y - (hi - x);
+        if (lo != 0.0)
+          partials[i++] = lo;
+        x = hi;
+      }
+      if (i == partials.length)
+        partials = Arrays.copyOf(partials, i * 2);
+      partials[i] = x;
+      size = i + 1;
+    }
+
+    double sum() {
+      if (nonFinite != 0.0) // NaN included
+        return nonFinite;
+      int n = size;
+      if (n == 0)
+        return 0.0;
+      double hi = partials[--n];
+      double lo = 0.0;
+      while (n > 0) {
+        final double x = hi;
+        final double y = partials[--n];
+        hi = x + y;
+        lo = y - (hi - x);
+        if (lo != 0.0)
+          break;
+      }
+      // Round half to even on the exact sum, not on the partials summed so far: when the remainder is exactly half an ulp of hi and
+      // the next partial pushes it the same way, the exact sum is past the halfway point and rounds away
+      if (n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0))) {
+        final double y = lo * 2.0;
+        final double x = hi + y;
+        if (y == x - hi)
+          hi = x;
+      }
+      return hi;
+    }
   }
 }

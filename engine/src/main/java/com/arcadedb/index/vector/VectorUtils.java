@@ -478,7 +478,14 @@ public final class VectorUtils {
     for (int i = 1; i < upper; i++)
       if (keys[i] > lower)
         lower = keys[i];
-    return (fromSortableKey(lower) + upperValue) / 2.0f;
+    final float lowerValue = fromSortableKey(lower);
+    final float sum = lowerValue + upperValue;
+    // Two large finite values of one sign overflow their sum, and the mean of two finite numbers was answered as an
+    // infinity, which no element reaches: every bit of the BINARY code came out clear. Halve first, only then, so every
+    // other input keeps the bits it always had.
+    if (Float.isInfinite(sum) && Float.isFinite(lowerValue) && Float.isFinite(upperValue))
+      return lowerValue / 2.0f + upperValue / 2.0f;
+    return sum / 2.0f;
   }
 
   /**
@@ -554,7 +561,20 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static float magnitude(final float[] vector) {
-    return (float) Math.sqrt(sumOfSquares(vector));
+    return (float) magnitudeAsDouble(vector);
+  }
+
+  /**
+   * Calculates the magnitude (L2 norm) of a float vector without narrowing it to a float (issue #13608): the magnitude of a float
+   * vector can be beyond Float.MAX_VALUE, and is otherwise more precise than its float rounding. The double sum of float squares
+   * can neither overflow nor underflow, so no scaling is needed.
+   *
+   * @param vector the vector
+   *
+   * @return the magnitude
+   */
+  public static double magnitudeAsDouble(final float[] vector) {
+    return Math.sqrt(sumOfSquares(vector));
   }
 
   /**
@@ -588,7 +608,7 @@ public final class VectorUtils {
     // The magnitude stays in double, and each component is divided by it (issue #12853): narrowed to a float, a magnitude beyond
     // Float.MAX_VALUE turned every component into 0, and one below ~2.9e-39 has a float reciprocal of Infinity. The double sum of
     // float squares can neither overflow nor underflow, so no scaling is needed here.
-    final double mag = Math.sqrt(sumOfSquares(vector));
+    final double mag = magnitudeAsDouble(vector);
     if (mag == 0.0)
       return vector;
 
@@ -700,7 +720,9 @@ public final class VectorUtils {
       final VectorizationProvider vp = VectorApiSupport.jvectorProvider();
       final VectorFloat<?> jv1 = vp.getVectorTypeSupport().createFloatVector(v1);
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
-      return cosine(jv1, jv2);
+      // JVector forms the dot product and the two norms in float, so two vectors of the same (or the opposite) direction can come
+      // out a rounding step beyond 1 (or -1): the documented range is [-1, 1], and 1 - cosine is a distance that must not go negative
+      return Math.max(-1.0f, Math.min(1.0f, cosine(jv1, jv2)));
     } catch (final Exception e) {
       // Fallback to scalar implementation
       return scalarCosineSimilarity(v1, v2);
@@ -777,9 +799,14 @@ public final class VectorUtils {
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
       final float squaredDistance = squareL2Distance(jv1, jv2);
       // JVector squares and sums in float, so a difference beyond ~1.8e19 overflows the SQUARE although the distance
-      // itself is an ordinary float: only a non-finite answer can be that, and only it pays for the scalar pass (#12023)
-      if (Float.isFinite(squaredDistance))
-        return (float) Math.sqrt(Math.max(0.0f, squaredDistance));
+      // itself is an ordinary float (#12023), and one below ~1e-19 underflows it into the subnormal range (below ~4e-23 to zero)
+      // although the distance is an ordinary float too (#14512). A subnormal square is rounded to a multiple of Float.MIN_VALUE,
+      // so the n squares of the sum carry up to n * MIN_VALUE / 2 of absolute error, and that error stays below float precision
+      // only when the sum is at least n * MIN_NORMAL: a fixed MIN_NORMAL floor would accept a long vector whose every square is
+      // subnormal but whose sum is not. Only an answer outside that range pays for the scalar pass, and two identical vectors,
+      // whose true distance is 0, pay for it as well
+      if (squaredDistance >= Float.MIN_NORMAL * v1.length && squaredDistance <= Float.MAX_VALUE)
+        return (float) Math.sqrt(squaredDistance);
     } catch (final Exception | AssertionError e) {
       // Fallback to scalar implementation. JVector asserts its answer is finite, so under -ea an overflow is an AssertionError
     }
@@ -928,7 +955,10 @@ public final class VectorUtils {
      * @param staleSkipped incremented once per candidate skipped because its record no longer exists, or because a filter
      *                     of the caller rejected it (the {@code SEARCH} clause, issue #10776): either way the answer is
      *                     short of a candidate the index could replace. Local to the search, no metric reads it
-     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more
+     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more. Also when
+     *                     a candidate was skipped because its record is not the one the index ranked while the index holds a
+     *                     vector for its RID ({@link LSMVectorIndex#canBeRankedAgain}, issue #15392): a new pass ranks the record
+     *                     that is there by the vector it has
      */
     R run(int fetchK, int[] staleSkipped, boolean[] saturated);
   }

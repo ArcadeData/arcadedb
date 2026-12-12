@@ -28,6 +28,24 @@ public class NumberUtils {
   private static final BigDecimal BIGDECIMAL_MAX_INT = BigDecimal.valueOf(Integer.MAX_VALUE);
   private static final BigDecimal BIGDECIMAL_MIN_INT = BigDecimal.valueOf(Integer.MIN_VALUE);
 
+  /**
+   * The widest scale, in either direction, of a decimal read from text. It is the bound the JSON numbers of the HTTP API (up to
+   * 1,000 digits after the point and an exponent of up to 1,000) and the {@code decimal_value} of the gRPC API are held to, so a
+   * decimal is read at the same width whichever way it arrives.
+   */
+  public static final int MAX_DECIMAL_SCALE        = 2_000;
+  /**
+   * The widest gap between the scales of the two operands of a decimal operator that brings them to a common scale ({@code +},
+   * {@code -}, {@code %}, {@code /}): two decimals within {@link #MAX_DECIMAL_SCALE} of zero are within this of each other.
+   */
+  public static final int MAX_DECIMAL_SCALE_SPREAD = 2 * MAX_DECIMAL_SCALE;
+  /**
+   * The longest text a decimal is read from, checked before any digit is parsed. The widest decimal within
+   * {@link #MAX_DECIMAL_SCALE} is about 3,250 characters in plain notation: 1,234 digits followed by the 2,000 zeros of a scale
+   * of -2,000.
+   */
+  public static final int MAX_DECIMAL_TEXT_LENGTH  = 4_096;
+
   public static Integer parsePositiveInteger(final String s) {
     for (int i = 0; i < s.length(); i++) {
       if (!Character.isDigit(s.charAt(i)))
@@ -85,6 +103,43 @@ public class NumberUtils {
   public static final int MAX_NUMERIC_LITERAL_LENGTH = 64;
 
   /**
+   * Reads the text of a decimal number, within {@link #MAX_DECIMAL_TEXT_LENGTH} characters and a scale within
+   * {@link #MAX_DECIMAL_SCALE}. The scale is measured on the number that was parsed, not on the text, so every spelling of an
+   * exponent (digits of other scripts, leading zeros, a sign) is held to the same bound.
+   *
+   * @param text the text of the number, not trimmed
+   *
+   * @return the decimal, with the scale it was written with
+   *
+   * @throws NumberFormatException when the text is not a number or is beyond the bounds
+   */
+  public static BigDecimal parseBoundedDecimal(final String text) {
+    if (text.length() > MAX_DECIMAL_TEXT_LENGTH)
+      throw new NumberFormatException(
+          "Decimal text of " + text.length() + " characters is out of range: at most " + MAX_DECIMAL_TEXT_LENGTH + " are read");
+
+    final BigDecimal decimal = new BigDecimal(text);
+    if (!hasBoundedScale(decimal))
+      throw new NumberFormatException(
+          "Decimal scale " + decimal.scale() + " is out of range: its magnitude is at most " + MAX_DECIMAL_SCALE);
+    return decimal;
+  }
+
+  /** Whether the scale of a decimal is within {@link #MAX_DECIMAL_SCALE} in either direction. */
+  public static boolean hasBoundedScale(final BigDecimal decimal) {
+    final int scale = decimal.scale();
+    return scale <= MAX_DECIMAL_SCALE && scale >= -MAX_DECIMAL_SCALE;
+  }
+
+  /**
+   * Whether the gap between the scales of two decimals is within {@link #MAX_DECIMAL_SCALE_SPREAD}, which is what an operator that
+   * brings them to a common scale ({@code +}, {@code -}, {@code %}, {@code /}) is asked to take.
+   */
+  public static boolean hasAlignableScales(final BigDecimal left, final BigDecimal right) {
+    return Math.abs((long) left.scale() - right.scale()) <= MAX_DECIMAL_SCALE_SPREAD;
+  }
+
+  /**
    * Reads an argument that has to be a whole number - a character index, an offset, a window size - as an int,
    * saturating rather than wrapping, or answers {@code null} when the value is not a number at all.
    * <p>
@@ -129,6 +184,76 @@ public class NumberUtils {
         return null;
       }
     }
+  }
+
+  /**
+   * The whole-number counterpart of {@link #saturateToIntOrNull(Object)}, for an argument that counts rows or values (an
+   * offset, a limit): a whole number past the int range still saturates, because it still says "further than any row", but a
+   * value that is not a whole number at all answers {@code null} instead of being truncated into a different, plausible one
+   * ({@code 2.5} read as 2, {@code -0.5} as 0, NaN as 0, issue #13596). {@code 2.0}, {@code new BigDecimal("2.000")}
+   * and {@code '2'} are whole numbers.
+   *
+   * @param value the argument value
+   *
+   * @return the value as an int, saturated to the int range, or {@code null} if it is not a whole number: a fraction, NaN, an
+   * infinity, a text that does not read as a whole number within {@link #MAX_NUMERIC_LITERAL_LENGTH} characters, or not a
+   * number at all
+   */
+  public static Integer saturateWholeToIntOrNull(final Object value) {
+    if (value instanceof Number number)
+      return isWholeNumber(number) ? saturateToInt(number) : null;
+
+    if (!(value instanceof CharSequence))
+      return null;
+
+    final String text = value.toString().trim();
+    if (text.length() > MAX_NUMERIC_LITERAL_LENGTH)
+      return null;
+    try {
+      final BigDecimal decimal = new BigDecimal(text);
+      return isWholeNumber(decimal) ? saturateToInt(decimal) : null;
+    } catch (final NumberFormatException notANumber) {
+      return null;
+    }
+  }
+
+  /**
+   * Whether a number has no fractional part, whatever its magnitude: NaN and the infinities are not whole numbers,
+   * {@code 2.0} and {@code new BigDecimal("2.000")} are.
+   */
+  private static boolean isWholeNumber(final Number value) {
+    if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte
+        || value instanceof BigInteger)
+      return true;
+
+    if (value instanceof Double || value instanceof Float) {
+      final double d = value.doubleValue();
+      // NaN fails the comparison with itself
+      return d == Math.rint(d) && !Double.isInfinite(d);
+    }
+
+    final BigDecimal decimal;
+    if (value instanceof BigDecimal bigDecimal)
+      decimal = bigDecimal;
+    else
+      try {
+        // any other Number (the atomic and adder classes) through its decimal text
+        decimal = new BigDecimal(value.toString());
+      } catch (final NumberFormatException e) {
+        return false;
+      }
+    final int scale = decimal.scale();
+    if (scale <= 0 || decimal.signum() == 0)
+      return true;
+
+    // whole only when the unscaled value is a multiple of 10^scale = 2^scale * 5^scale. The factors of 2 are counted in linear
+    // time and settle most fractions (1E-2000000000 included) without building a power; past that test the scale is bounded by
+    // the bit length of the value, so 5^scale is too. stripTrailingZeros() would also strip the zeros of the integer part, a cost
+    // quadratic in its digits
+    final BigInteger unscaled = decimal.unscaledValue();
+    if (unscaled.getLowestSetBit() < scale)
+      return false;
+    return unscaled.mod(BigInteger.valueOf(5).pow(scale)).signum() == 0;
   }
 
   /**

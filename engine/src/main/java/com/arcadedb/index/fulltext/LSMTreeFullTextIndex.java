@@ -38,6 +38,7 @@ import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.InvalidIndexDefinitionException;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
@@ -130,22 +131,31 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * Validates that the index is not unique and is defined on STRING properties.
    */
   public static class LSMTreeFullTextIndexFactoryHandler implements IndexFactoryHandler {
+    /**
+     * The checks of a full-text definition that need no data: not unique, STRING properties only (several are allowed, for a
+     * multi-property index), no property named as the query parser's reserved default field. Run by the index builder once the key
+     * types are known and before anything is built, so a definition the statement gets wrong reaches the caller as the
+     * {@link IllegalArgumentException} it is rather than as the failure of a build (issue #12809), and again by the factory.
+     *
+     * @param propertyNames the indexed properties, or null when the index has none (a manual index)
+     *
+     * @throws IllegalArgumentException when the definition is refused
+     */
+    public static void checkDefinition(final boolean unique, final Type[] keyTypes, final List<String> propertyNames) {
+      if (unique)
+        throw new IllegalArgumentException("Full text index cannot be unique");
+      for (final Type keyType : keyTypes)
+        if (keyType != Type.STRING)
+          throw new IllegalArgumentException("Full text index can only be defined on STRING properties, found: " + keyType);
+      // A property whose name collides with the query parser's reserved default-field sentinel could not be told apart from an
+      // unqualified term on a multi-property index: refused at creation rather than mis-scoring silently
+      checkReservedPropertyNames(propertyNames);
+    }
+
     @Override
     public IndexInternal create(final IndexBuilder builder) {
-      if (builder.isUnique())
-        throw new IllegalArgumentException("Full text index cannot be unique");
-
-      // Allow multiple STRING properties for multi-property indexes
-      for (final Type keyType : builder.getKeyTypes()) {
-        if (keyType != Type.STRING)
-          throw new IllegalArgumentException(
-              "Full text index can only be defined on STRING properties, found: " + keyType);
-      }
-
-      // Reject a property whose name collides with the query parser's reserved default-field sentinel: on a multi-property index
-      // such a field could not be distinguished from an unqualified term. Fail fast at creation rather than mis-scoring silently.
-      if (builder.getMetadata() != null)
-        checkReservedPropertyNames(builder.getMetadata().propertyNames);
+      checkDefinition(builder.isUnique(), builder.getKeyTypes(),
+          builder.getMetadata() != null ? builder.getMetadata().propertyNames : null);
 
       // Get metadata if available. New full-text indexes default to BM25 similarity (issue #4687): when the user did not supply a
       // FullTextIndexMetadata, synthesize one carrying the BM25 defaults so freshly created indexes rank with BM25 out of the box.
@@ -158,8 +168,21 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
             base.associatedBucketId);
       }
 
-      return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
-          ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      try {
+        return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
+            ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      } catch (final AnalyzerNotInstantiableException e) {
+        // the definition names a class that is no analyzer: the caller's to correct. Opening an index whose metadata names one is a
+        // failure of the database instead, and keeps the IndexException
+        throw new InvalidIndexDefinitionException(e.getMessage(), e);
+      }
+    }
+  }
+
+  /** The analyzer class a definition or a stored metadata names cannot be instantiated: absent, not a Lucene analyzer, or failing. */
+  private static final class AnalyzerNotInstantiableException extends IndexException {
+    AnalyzerNotInstantiableException(final String message, final Throwable cause) {
+      super(message, cause);
     }
   }
 
@@ -835,8 +858,17 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     ensureCounters();
   }
 
+  /**
+   * The type-wide document count, inside a transaction including the documents it indexed or removed and has not committed yet: the
+   * counters move only at commit, while the document frequencies count the transaction's postings, and an N below df turns the idf
+   * negative (issue #14746).
+   */
   long getTypeWideDocumentCount() {
-    return ftMetadata != null ? ftMetadata.getTotalDocs() : 0L;
+    if (ftMetadata == null)
+      return 0L;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    final long docs = ftMetadata.getTotalDocs();
+    return pending != null ? Math.max(0L, docs + pending.pendingDocs(ftMetadata)) : docs;
   }
 
   double getTypeWideAverageDocumentLength() {
@@ -926,11 +958,27 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * or the corpus is empty (no documents means no meaningful average; 1.0 makes the length-normalization term a no-op).
    */
   private double resolveAvgDocLength() {
-    if (ftMetadata != null && ftMetadata.getTotalDocs() > 0)
+    if (ftMetadata == null)
+      return 1.0;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    if (pending == null)
       // A count with no length (every document analyzes to no token, or a pair torn by a clamp) averages 0.0, which the scorer
       // replaces with the neutral 1.0: answer what it normalizes by, so EXPLAIN does not report a divisor nothing uses
-      return BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength());
-    return 1.0;
+      return ftMetadata.getTotalDocs() > 0 ? BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength()) : 1.0;
+
+    // Inside a transaction the average is the one its commit leaves, as the document frequencies are (issue #14746)
+    final long docs = ftMetadata.getTotalDocs() + pending.pendingDocs(ftMetadata);
+    final long length = ftMetadata.getSumDocLength() + pending.pendingLength(ftMetadata);
+    return docs > 0 ? BM25Scorer.lengthNormalizer((double) length / docs) : 1.0;
+  }
+
+  /**
+   * What the transaction of this thread did to the corpus counters and has not committed, or null outside a transaction or when it
+   * wrote no full-text index. Only while the transaction is BEGUN: from the publish of its pages the effect is in the counters.
+   */
+  private FullTextCorpusDeltas pendingCorpusDeltas() {
+    final TransactionContext tx = underlyingIndex.getMutableIndex().getDatabase().getTransactionIfExists();
+    return tx != null && tx.getStatus() == TransactionContext.STATUS.BEGUN ? FullTextCorpusDeltas.peek(tx) : null;
   }
 
   /**
@@ -1541,8 +1589,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * <p>
    * Inside a transaction the effect is only accumulated, and applied once the transaction commits (see
    * {@link FullTextCorpusDeltas}): a rolled-back insert, or one retried after a {@code ConcurrentModificationException}, never
-   * touches the counters, and a BM25 query issued later in the SAME open transaction scores with the committed statistics. Without
-   * a transaction the index write is immediate, and so is the count.
+   * touches the counters. A BM25 query issued later in the SAME open transaction adds the accumulated effect to the committed
+   * counters (see {@link #getTypeWideDocumentCount}), so it scores with the statistics its commit will leave, as its document
+   * frequencies already count its own postings (issue #14746). Without a transaction the index write is immediate, and so is the
+   * count.
    */
   private void countDocuments(final int numDocs, final int docLen) {
     // Counted at once only when the transaction is not in BEGUN, which is exactly when LSMTreeIndex.put() writes the postings at
@@ -2067,7 +2117,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         throw new ClassCastException("The class is not a Lucene Analyzer");
       return (Analyzer) clazz.getDeclaredConstructor().newInstance();
     } catch (final Exception e) {
-      throw new IndexException("Cannot instantiate analyzer: " + analyzerClass, e);
+      throw new AnalyzerNotInstantiableException("Cannot instantiate analyzer: " + analyzerClass, e);
     }
   }
 

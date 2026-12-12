@@ -216,4 +216,91 @@ class NumberUtilsTest {
       assertThatThrownBy(() -> NumberUtils.toIntWhole(refused)).as("%s (%s)", refused, refused.getClass().getSimpleName())
           .isInstanceOf(ArithmeticException.class);
   }
+
+  /**
+   * Issue #13596: the whole-number counterpart of {@link NumberUtils#saturateToIntOrNull(Object)} saturates a whole number past
+   * the int range like it, but answers null for a fraction instead of truncating it (2.5 read as 2, -0.5 as 0).
+   */
+  @Test
+  void saturateWholeToIntOrNullSaturatesAWholeNumberAndRefusesAFraction() {
+    assertThat(NumberUtils.saturateWholeToIntOrNull(7)).isEqualTo(7);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-7L)).isEqualTo(-7);
+    assertThat(NumberUtils.saturateWholeToIntOrNull((short) 3)).isEqualTo(3);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(2.0)).isEqualTo(2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-2.0f)).isEqualTo(-2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-0.0)).isEqualTo(0);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("2.000"))).isEqualTo(2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("0.000"))).isEqualTo(0);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("1E+3"))).isEqualTo(1000);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new AtomicLong(9))).isEqualTo(9);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("12")).isEqualTo(12);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(" 12.00 ")).isEqualTo(12);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("+5")).isEqualTo(5);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("0E-999999999")).isEqualTo(0);
+
+    // a whole number past the int range saturates, never wraps
+    assertThat(NumberUtils.saturateWholeToIntOrNull(4_294_967_296L)).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-4_294_967_296L)).isEqualTo(Integer.MIN_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(1e30)).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(-1e30f)).isEqualTo(Integer.MIN_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(BigInteger.TEN.pow(40))).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("1E+999999999"))).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("4294967296")).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull("-1e+20")).isEqualTo(Integer.MIN_VALUE);
+    // a long integer part or a long run of fractional zeros is still read as the whole number it is
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("1" + "0".repeat(40_000) + ".0"))).isEqualTo(Integer.MAX_VALUE);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("-2." + "0".repeat(40_000)))).isEqualTo(-2);
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("2." + "0".repeat(40_000) + "1"))).isNull();
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("8" + "0".repeat(40_000) + ".5"))).isNull();
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("-12.80"))).isNull();
+    assertThat(NumberUtils.saturateWholeToIntOrNull(new BigDecimal("-1250.00"))).isEqualTo(-1250);
+
+    for (final Object refused : new Object[] { 2.5, -0.5, 0.5f, Double.NaN, Double.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
+        new BigDecimal("2.5"), new BigDecimal("-0.001"), new BigDecimal("1E-999999999"), "2.5", "-0.5", "abc", "", "NaN",
+        "Infinity", "1".repeat(NumberUtils.MAX_NUMERIC_LITERAL_LENGTH + 1), null, true, new Object() })
+      assertThat(NumberUtils.saturateWholeToIntOrNull(refused)).as("%s", refused).isNull();
+  }
+
+  @Test
+  void parseBoundedDecimalReadsTheDecimalsOrdinaryDataHolds() {
+    assertThat(NumberUtils.parseBoundedDecimal("42")).isEqualTo(new BigDecimal("42"));
+    assertThat(NumberUtils.parseBoundedDecimal("-0.000123")).isEqualTo(new BigDecimal("-0.000123"));
+    assertThat(NumberUtils.parseBoundedDecimal("99999999999999999999.5")).isEqualTo(new BigDecimal("99999999999999999999.5"));
+    // the scale is kept as written
+    assertThat(NumberUtils.parseBoundedDecimal("1.50").scale()).isEqualTo(2);
+    // the edge of the accepted scale, in both directions
+    assertThat(NumberUtils.parseBoundedDecimal("1e" + NumberUtils.MAX_DECIMAL_SCALE).scale()).isEqualTo(-NumberUtils.MAX_DECIMAL_SCALE);
+    assertThat(NumberUtils.parseBoundedDecimal("1e-" + NumberUtils.MAX_DECIMAL_SCALE).scale()).isEqualTo(NumberUtils.MAX_DECIMAL_SCALE);
+  }
+
+  @Test
+  void parseBoundedDecimalRefusesAScaleBeyondTheBound() {
+    final int beyond = NumberUtils.MAX_DECIMAL_SCALE + 1;
+    for (final String text : new String[] { "1e999999999", "1E+999999999", "-1e-999999999", "1e" + beyond, "1e-" + beyond,
+        "0.5e-" + NumberUtils.MAX_DECIMAL_SCALE, "1e00000000000000000000999999999" })
+      assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal(text)).as(text).isInstanceOf(NumberFormatException.class);
+  }
+
+  @Test
+  void parseBoundedDecimalReadsTheExponentDigitsOfEveryScriptTheSameWay() {
+    // BigDecimal reads the digits of other scripts: the exponent must be measured on the number it parsed, not on its ASCII digits
+    final String arabicIndicNines = "٩٩٩٩٩٩٩٩٩";
+    assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal("1e" + arabicIndicNines)).isInstanceOf(NumberFormatException.class);
+    assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal("1e-" + arabicIndicNines)).isInstanceOf(NumberFormatException.class);
+    assertThat(NumberUtils.parseBoundedDecimal("١٢.٣")).isEqualTo(new BigDecimal("12.3"));
+  }
+
+  @Test
+  void parseBoundedDecimalRefusesTextBeyondTheLengthBoundBeforeParsingIt() {
+    assertThat(NumberUtils.parseBoundedDecimal("1".repeat(NumberUtils.MAX_DECIMAL_TEXT_LENGTH)).precision())
+        .isEqualTo(NumberUtils.MAX_DECIMAL_TEXT_LENGTH);
+    assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal("1".repeat(NumberUtils.MAX_DECIMAL_TEXT_LENGTH + 1)))
+        .isInstanceOf(NumberFormatException.class);
+  }
+
+  @Test
+  void parseBoundedDecimalKeepsRefusingWhatIsNotANumber() {
+    for (final String text : new String[] { "", "abc", "12abc", "1e", "--1", "0x10", "1.5.5", "NaN" })
+      assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal(text)).as(text).isInstanceOf(NumberFormatException.class);
+  }
 }

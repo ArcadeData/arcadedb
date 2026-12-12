@@ -19,7 +19,11 @@
 package com.arcadedb.server;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.SchemaException;
 import org.junit.jupiter.api.Test;
 
 import java.util.NoSuchElementException;
@@ -78,5 +82,30 @@ class ErrorConcealmentTest {
     // A blank message names the failure no better than none does, and describe() already reads it that way
     assertThat(ErrorConcealment.clientMessage(false, this, "test", "", e)).isEqualTo("NoSuchElementException");
     assertThat(ErrorConcealment.clientMessage(false, this, "test", "  ", e)).isEqualTo("NoSuchElementException");
+  }
+
+  /**
+   * Issue #14528: the frame a surface words its answer from is picked in one place, so Bolt and gRPC name the same reason: the
+   * classified cause under a query engine's wrapper, the innermost parsing failure, or the failure itself when no rule classifies it.
+   */
+  @Test
+  void theReasonIsTheClassifiedFrameNotItsWrapper() {
+    final SchemaException schema = new SchemaException("Type 'Doc' is not a vertex type");
+    assertThat(ErrorConcealment.reasonOf(new CommandExecutionException("Error executing Cypher command: CREATE (n:Doc)", schema)))
+        .isSameAs(schema);
+
+    final CommandSemanticException semantic = new CommandSemanticException("Variable `x` not defined");
+    final CommandParsingException wrapper = new CommandParsingException("Error on parsing script: RETURN x",
+        new CommandExecutionException("statement 1", semantic));
+    assertThat(ErrorConcealment.innermostParsingFailure(wrapper)).isSameAs(semantic);
+    assertThat(ErrorConcealment.reasonOf(wrapper)).isSameAs(semantic);
+    assertThat(ErrorConcealment.innermostParsingFailure(schema)).isNull();
+
+    final CommandExecutionException unclassified = new CommandExecutionException("Error executing Cypher command: RETURN 1",
+        new IllegalStateException("boom"));
+    assertThat(ErrorConcealment.reasonOf(unclassified)).isSameAs(unclassified);
+    assertThat(ErrorConcealment.detailChain(ErrorConcealment.reasonOf(unclassified))).isEqualTo(
+        "Error executing Cypher command: RETURN 1 -> boom");
+    assertThat(ErrorConcealment.reasonOf(null)).isNull();
   }
 }

@@ -351,7 +351,7 @@ public abstract class ExpressionRewriter {
     final List<Expression> list = rewriteExpressionList(expr.getList());
     if (expression == expr.getExpression() && list == expr.getList())
       return expr;
-    return new InExpression(expression, list);
+    return expr.withOperands(expression, list);
   }
 
   /**

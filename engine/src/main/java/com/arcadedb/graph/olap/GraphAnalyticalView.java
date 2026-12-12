@@ -62,6 +62,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1956,8 +1957,9 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
    * keeps one slice per CONCRETE type (issue #8426), so a lookup of {@code K} with {@code KC EXTENDS K} has to read
    * both slices, exactly as a query for {@code K} reads both types' buckets on the record path.
    *
-   * @return {@code requested} itself when none of its types has a sub-type to add, else a new array with each type
-   * followed by the sub-types it brought, without duplicates. Callers must not modify the result.
+   * @return {@code requested} itself when none of its types has a sub-type to add and no type is named twice, else a new
+   * array with each type followed by the sub-types it brought, without duplicates: a type named twice ({@code -[:E|E]->},
+   * {@code out('E','E')}) is one set of edges, so its slice is walked once (issues #14111, #14351). Callers must not modify the result.
    */
   @Override
   public String[] resolveEdgeTypes(final String... requested) {
@@ -1966,13 +1968,19 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
     if (requested.length == 1)
       return expandEdgeType(requested[0]);
 
-    boolean expanded = false;
-    for (final String type : requested)
-      if (expandEdgeType(type).length > 1) {
-        expanded = true;
-        break;
-      }
-    if (!expanded)
+    // A request lists a few types: a quadratic scan for a repeated one costs less than a set on every call
+    boolean asSet = false;
+    for (int i = 0; i < requested.length && !asSet; i++) {
+      if (expandEdgeType(requested[i]).length > 1)
+        asSet = true;
+      else
+        for (int j = 0; j < i; j++)
+          if (Objects.equals(requested[i], requested[j])) {
+            asSet = true;
+            break;
+          }
+    }
+    if (!asSet)
       return requested;
 
     final Set<String> resolved = new LinkedHashSet<>();
@@ -3991,6 +3999,14 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       registerChangeListeners();
     if (oldCollector != null)
       detach(oldCollector);
+    // An OFF view marked STALE by a commit kept no delta of what it missed: no merge can bring it up to date, so a view that leaves
+    // OFF while STALE would stay STALE and unserved, whatever it is committed after, until an explicit REBUILD
+    if (newMode != UpdateMode.OFF && status == Status.STALE) {
+      LogManager.instance().log(this, Level.INFO, "GraphAnalyticalView '%s': update mode switched to %s while STALE; rebuilding", name,
+          newMode);
+      followUpRebuildPending = true;
+      rebuildAfterPublication();
+    }
   }
 
   public String[] getVertexTypes() {

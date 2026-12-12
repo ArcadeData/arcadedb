@@ -26,18 +26,25 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.InvalidIndexDefinitionException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.lsm.LSMTreeIndexBulkLoader;
@@ -540,6 +547,13 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       }
     }
 
+    // A definition the statement alone gets wrong is refused here, before anything is built, so it reaches the caller as the client
+    // error it is: refused by the index factory inside the build, it came out as the IndexException of a failed build (issue #12809)
+    if (indexType == Schema.INDEX_TYPE.FULL_TEXT)
+      LSMTreeFullTextIndex.LSMTreeFullTextIndexFactoryHandler.checkDefinition(unique, keyTypes, metadata.propertyNames);
+    else if (indexType == Schema.INDEX_TYPE.GEOSPATIAL)
+      LSMTreeGeoIndex.GeoIndexFactoryHandler.checkDefinition(unique, keyTypes);
+
     final List<Bucket> buckets = type.getBuckets(true);
     final Index[] indexes = new Index[buckets.size()];
     final boolean sortedBuild = buildMode == IndexBuildMode.SORTED || isSortedBuildChosenFor(buckets);
@@ -762,7 +776,9 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         builtInCallerTransaction = sharesCallerTransaction && !sortedBuild;
       } else
         created = null;
-    } catch (final NeedRetryException e) {
+    } catch (final NeedRetryException | DatabaseIsReadOnlyException e) {
+      // The refusal of a database open in read-only mode reaches the caller as it is, like the one of every other schema
+      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build
       if (cleanedUp(cleanedInSession[0], schema, indexes, e)
           && (recoveryMarker[0] == null || recoveryMarker[0].baselineRestored(database)))
         clearRecoveryMarker(recoveryMarker[0], e);
@@ -777,8 +793,16 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // without the reason a configuration mistake (a missing vector 'dimensions', an incompatible property
       // type, ...) reaches the user as a bare "Error on creating index" with nowhere to go (issue #5607). The whole
       // cause chain is read, not one level, so no wrapper in between can hide the reason again (issue #10382).
-      throw new IndexException("Error on creating index on type '" + metadata.typeName + "', properties " + metadata.propertyNames
-          + describeFailure(e), e);
+      final String failure = "Error on creating index on type '" + metadata.typeName + "', properties " + metadata.propertyNames
+          + describeFailure(e);
+      // A refusal of the definition (an InvalidIndexDefinitionException, which an index factory raises for what only it can
+      // check, such as an analyzer class that cannot be instantiated) or of a stored key (a null one under NULL_STRATEGY ERROR) is
+      // not a failed build. Both are dedicated types, so they are looked for in the whole cause chain: a wrapper added between the
+      // factory and this catch cannot turn the refusal back into a server fault. Any other IllegalArgumentException under the
+      // build may be an invariant of the build and keeps the plain IndexException
+      final boolean refused = CauseChain.find(e, InvalidIndexDefinitionException.class) != null
+          || CauseChain.find(e, NullIndexKeyException.class) != null;
+      throw refused ? new IndexBuildRefusedException(failure, e) : new IndexException(failure, e);
     } finally {
       // A build that failed holds the deferral still (a finished one gave it back under the lock): the index it was filling is
       // being cleaned up, and giving the check back only costs the commits that reach it meanwhile a lookup

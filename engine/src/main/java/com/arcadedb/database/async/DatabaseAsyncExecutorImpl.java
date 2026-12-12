@@ -25,17 +25,20 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesRowSource;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -85,16 +88,20 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    * counting up from there across every {@code commitBatch()} call the worker makes for the rest of its
    * lifetime, not reset per call (code review) - right before each attempt of
    * {@code AsyncThread#commitBatch}'s commit of the shared per-worker batch transaction - both the periodic
-   * {@code commitEvery} boundary reached from {@code executeTask()} and the dangling-tail-batch flush
-   * {@code DatabaseAsyncCompletion} runs at {@code waitCompletion()}/shutdown time - and, with a constant
-   * call number of 1 (there is no retry loop to count attempts of), right before the two other tasks that
-   * commit this same shared transaction out of band: {@code DatabaseAsyncIndexCompaction} and
-   * {@code DatabaseAsyncParkWorker}. A test throwing a {@link ConcurrentModificationException} here
-   * reproduces issue #7615's conflict deterministically, without needing genuine concurrent contention (or,
-   * for the last two, a real index compaction / quiesce race) to produce it. Always {@code null} in
-   * production.
+   * {@code commitEvery} boundary reached from {@code executeTask()} and the dangling-batch flushes
+   * {@code DatabaseAsyncCompletion}, {@code DatabaseAsyncTransaction} and {@code DatabaseAsyncIndexCompaction} run
+   * through it - and, with a constant call number of 1 (there is no retry loop to count attempts of), right before
+   * the one task that commits this same shared transaction out of band: {@code DatabaseAsyncParkWorker}. A test
+   * throwing a {@link ConcurrentModificationException} here reproduces issue #7615's conflict deterministically,
+   * without needing genuine concurrent contention (or a real index compaction / quiesce race) to produce it. Always
+   * {@code null} in production.
    */
   public static volatile IntConsumer TEST_BEFORE_BATCH_COMMIT_HOOK = null;
+
+  /**
+   * How long a worker waits on its empty queue, in milliseconds, before it commits the batch it holds open (issue #14681).
+   */
+  private static final long IDLE_BATCH_FLUSH_MS = 500;
 
   /**
    * Test-only observation hook (issue #9529). Receives the backoff in milliseconds {@code commitBatch()} is about to
@@ -381,6 +388,33 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       pendingUnreplayableTasks.clear();
     }
 
+    /**
+     * Commits the shared batch of a worker that has had nothing to run for {@link #IDLE_BATCH_FLUSH_MS} (issue #14681). Nothing
+     * else commits it until the batch fills ({@code arcadedb.asyncTxBatchSize} operations), somebody waits for completion or the
+     * database closes, so a caller that submitted a few commands and walked away - an HTTP {@code POST /command} with
+     * {@code awaitResponse=false} is one command - saw them uncommitted, invisible to every other reader, and lost with a
+     * process that did not close cleanly.
+     * <p>
+     * A worker that keeps receiving work never gets here, so a bulk load keeps committing once per batch, which is what the
+     * batch is for: this only commits what would otherwise sit there until the next load, if any.
+     * <p>
+     * It is the commit {@link DatabaseAsyncCompletion} makes at {@code waitCompletion()}: with the same retry by replay of the
+     * buffered commands (issue #7615) and the same signal to {@code onOk()}, and it leaves no transaction open, the next task
+     * that needs one begins it. Runs on this worker, between two tasks, so no task can be in the middle of the transaction.
+     */
+    private void commitIdleBatch() {
+      if ((pendingBatchCommands.isEmpty() && pendingUnreplayableTasks.isEmpty()) || !database.isTransactionActive())
+        return;
+
+      try {
+        final TransactionContext activeTx = database.getTransaction();
+        commitBatch(activeTx.isUseWAL(), activeTx.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() has already told every buffered command; this is the executor-wide channel, as at waitCompletion()
+        onError(e);
+      }
+    }
+
     boolean isReplayingBatch() {
       return replayingBatch;
     }
@@ -516,13 +550,15 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           // TASKS PARKED BY THE HELP-WHILE-WAITING PATH RUN FIRST, IN POLL ORDER, NOW THAT THE TASK
           // THAT WAS SUSPENDED WHILE THEY WERE POLLED HAS FULLY UNWOUND (SEE offerHelping)
           final DatabaseAsyncTask message =
-              helpDeferredTasks.isEmpty() ? queue.poll(500, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
+              helpDeferredTasks.isEmpty() ? queue.poll(IDLE_BATCH_FLUSH_MS, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
           if (message != null) {
             if (message == FORCE_EXIT)
               break;
             executeTask(message);
           } else if (shutdown)
             break;
+          else
+            commitIdleBatch();
 
         } catch (final InterruptedException e) {
           Thread.currentThread().interrupt();
@@ -792,6 +828,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       Throwable lastFailure = null;
 
       for (int attempt = 0; attempt <= maxRetries; ++attempt) {
+        // The transaction a replay runs in and its commit count, sampled right after its begin() (see the catch below)
+        TransactionContext replayTx = null;
+        long replayTxCommitCount = 0;
         try {
           if (attempt > 0) {
             // #9529: the same jittered exponential backoff LocalDatabase.transaction() applies between attempts. A
@@ -803,6 +842,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             replayingBatch = true;
             try {
               database.begin();
+              replayTx = database.getTransactionIfExists();
+              replayTxCommitCount = replayTx != null ? replayTx.getCommitCount() : 0;
               database.getTransaction().setUseWAL(currentUseWAL);
               database.getTransaction().setWALFlush(currentSync);
               for (final DatabaseAsyncCommand command : pendingBatchCommands) {
@@ -820,8 +861,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             hook.accept(++batchCommitAttempt);
 
           database.commit();
-          onOk();
+          // Dropped BEFORE the callback: it is user code guarded against an Exception only, and an Error out of it reached the
+          // abandon below, which told the tasks of a durable batch it was lost (#14450)
           clearBatchState();
+          onOk();
 
           if (beginFreshTransaction) {
             database.begin();
@@ -838,6 +881,19 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           lastFailure = e;
           if (database.isTransactionActive())
             database.rollback();
+          // The guard DatabaseAsyncTransaction's retry loop takes (#7916): a replayed command buffered as replayable can
+          // still cross a BATCH n boundary this time (more rows match than when it first ran), which published part of the
+          // replay. The rollback took back only the rest, so one more replay would apply the durable part a second time.
+          // Checked first, whatever the failure: a retryable conflict is turned into one nobody retries as is, anything else
+          // is kept as it is (notReplayable() returns it unchanged)
+          if (TransactionContext.isPartiallyCommitted(replayTx, replayTxCommitCount)) {
+            if (e instanceof final ArcadeDBException conflict)
+              lastFailure = TransactionContext.notReplayable(conflict, "Replay of the async batch", replayTx, replayTxCommitCount);
+            // That commit moved the count the running task's snapshot compares against (#7667), which would read it as the
+            // task committing the batch and drop the notification below. Part of the batch is not durable: its tasks are told
+            taskBatchTx = null;
+            break;
+          }
           // RETRIED IF ATTEMPTS REMAIN WHEN IT IS IN THE FAMILY EVERY RETRY LOOP RETRIES - AN MVCC CONFLICT, BUT ALSO A
           // LockTimeoutException FROM THE COMMIT'S OWN FILE LOCKS, WHICH N WORKERS COMMITTING INTO THE SAME BUCKETS
           // PRODUCE BY CONSTRUCTION (#10759) - AND ITS RULES ALLOW ONE MORE ATTEMPT. ANYTHING ELSE IS NOT TRANSIENT, AN Error
@@ -847,7 +903,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             // held a write it cannot reconstruct would silently omit that write while still reporting
             // success. No safe retry available: stop here and fall through to the abandon path below,
             // exactly as an un-retried commit failure always has for this batch shape. Checked before
-            // mayRetry(), which spends the one retry a duplicated key is given
+            // mayRetry(), which records the duplicated key it retries
             break;
           if (!retryPolicy.mayRetry(e))
             break;
@@ -887,7 +943,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * the worker's shared batch transaction is given up on instead of committed (issue #7615): a
      * {@link #commitBatch} whose retries are exhausted, and the other commit sites that close this same
      * shared transaction ({@link #closeTransactionBoundaryIfDurabilityPolicyChanged}, the shutdown commit
-     * in {@link #runLoop}, and the dangling-batch commit in {@link DatabaseAsyncTransaction#executeTransaction}).
+     * in {@link #runLoop}, and the commit of {@link DatabaseAsyncParkWorker}).
      * <p>
      * {@code cause} is attributed to the batch as a whole, not diagnosed per command: when {@code commitBatch}'s
      * replay fails partway through a multi-command pass, every command buffered in this same batch is told
@@ -942,12 +998,40 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * Drops every command buffered in {@link #pendingBatchCommands}, and every task in
      * {@link #pendingUnreplayableTasks} (code review: both, via {@link #clearBatchState}, not just the
      * former), without notifying anybody - for a caller that just durably committed them through a path
-     * other than {@link #commitBatch} (issue #7615: {@link DatabaseAsyncTransaction#executeTransaction}'s
-     * own flush of a dangling prior batch). Replaying them on a LATER, unrelated retry would silently
+     * other than {@link #commitBatch} (issue #7615: {@link DatabaseAsyncParkWorker}'s own flush of a dangling
+     * prior batch). Replaying them on a LATER, unrelated retry would silently
      * duplicate writes that are already durable.
      */
     void clearPendingBatchCommands() {
       clearBatchState();
+    }
+
+    /**
+     * Commits the batch this worker holds open, for a task that runs outside it ({@link DatabaseAsyncTransaction},
+     * {@link DatabaseAsyncIndexCompaction}) and needs it closed first: the same commit as the periodic boundary, so through
+     * {@link #commitBatch}. A failure belongs to the tasks of the batch, which {@code commitBatch} tells before it throws, never
+     * to the caller, which still has its own work to do (issue #14450): it is reported to the executor-wide callback and the
+     * caller carries on with no transaction open. An {@link Error} propagates, for the caller to end its task.
+     */
+    void flushBatchBeforeTask() {
+      if (!database.isTransactionActive())
+        return;
+
+      final TransactionContext batch = database.getTransaction();
+      try {
+        commitBatch(batch.isUseWAL(), batch.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() rolls back and tells the batch before it throws, unless the rollback itself threw: then it is done here
+        notifyPendingBatchCommandsAndAbandon(e);
+        onError(e);
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+        } catch (final Exception rollbackError) {
+          LogManager.instance().log(this, Level.WARNING, "Error rolling back the batch after its commit failed (asyncThread=%s)",
+              rollbackError, getName());
+        }
+      }
     }
 
     /**
@@ -1009,9 +1093,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
       try {
         database.commit();
+        // Dropped before the callback can fail, as in commitBatch(): this catch would tell them a durable batch was lost
+        clearBatchState();
         // #6470: another real commit of the shared batch, so the executor-wide durability signal fires here too.
         onOk();
-        clearBatchState();
       } catch (final Throwable e) {
         // This commit closes out EARLIER tasks' accumulated work, not the task that triggered this check -
         // which has not run yet - so the failure must not be attributed to it: left uncaught, the caller's
@@ -1278,6 +1363,27 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   @Override
   public void onError(final ErrorCallback callback) {
     onErrorCallback = callback;
+  }
+
+  /**
+   * What an index's after-commit hook calls to schedule its compaction (issue #14191): creates the executor of the database like
+   * {@code database.async()} does, but SKIPS the compaction instead of creating it - or throwing - when the database is closing
+   * or closed. The hook runs inside a commit, after the WAL point of no return, where an exception fences the database (#6505),
+   * and an executor created once the close has decided it has none to stop is one the close can only stop by joining workers
+   * that wait for the lock it holds. Nothing is lost by the skip: the close flushes the index, and a compaction still due is
+   * scheduled by the first commit past the threshold after the reopen.
+   *
+   * @param database the database the index belongs to, whichever wrapper it is served through
+   * @param index    the index that crossed its compaction threshold
+   */
+  public static void compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
+    // The embedded instance, as Profiler does: scheduling background work of the engine is not a client request, so the
+    // client gates of the wrappers do not apply to it
+    if (database.getEmbedded() instanceof final LocalDatabase local) {
+      final DatabaseAsyncExecutorImpl executor = local.getAsyncUnlessClosing();
+      if (executor != null)
+        executor.compact(index);
+    }
   }
 
   public void compact(final IndexInternal index) {
@@ -2046,10 +2152,24 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
     if (record.getIdentity() == null) {
       // NEW
+      final boolean partitioned = type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy;
+      if (partitioned)
+        // The key a DEFAULT sets is part of the record's partition key (issue #14697). Applied here, as the create would apply it
+        // (only on the properties the record does not carry, so the create applies nothing more), it picks the worker of the bucket
+        // the record lands in, and an async update or delete of the record chained from the create's callback, routed by the new
+        // RID, runs on that same worker after the create
+        type.applyDefaultValues(record);
+
       final Bucket bucket = type.getBucketIdByRecord(record, false);
       final int slot = getSlot(bucket.getFileId());
 
-      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback), true,
+      // The caller named no bucket: on a partitioned type the record is routed again by its key once the before-create listeners
+      // ran, since one can still set the key (issue #14697). Other strategies keep the bucket picked here, so each worker keeps
+      // writing its own buckets. Only a key a listener sets moves a record to another bucket than the one picked here, possibly one
+      // another worker writes too: bucket ownership by slot is an affinity, not an invariant (async transactions and commands write
+      // any bucket already). Concurrent inserts into one bucket take different insert slots, the commit merges them per slot, and a
+      // batch that still conflicts is replayed by commitBatch (AsyncBatchCommitRetryTest)
+      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback, partitioned), true,
           backPressurePercentage);
 
     } else
