@@ -292,7 +292,7 @@ function executePromQLCommand() {
     })
     .done(function (data) {
       if (data.status === "error") {
-        globalNotify("PromQL Error", escapeHtml(data.error || "Query failed"), "danger");
+        globalNotify("PromQL Error", data.error || "Query failed", "danger");
         return;
       }
       var records = chartRecordsFromPromQL(data);
@@ -320,7 +320,7 @@ function executePromQLCommand() {
       } catch (e) {
         // not JSON: keep the generic message
       }
-      globalNotify("Error", escapeHtml(message), "danger");
+      globalNotify("Error", message, "danger");
     })
     .always(function () {
       $("#executeSpinner").hide();
