@@ -287,19 +287,64 @@ public final class InlineProperties {
   public static boolean matchesResolvedValue(final Object actual, final Object expected) {
     if (actual == null || expected == null)
       return false;
+    // Lists and maps are compared element by element under this same rule, never through equals(): equals() says a null element
+    // equals a null element and a NaN equals a NaN, while under = [1, null] = [1, null] is null and NaN equals nothing (issues
+    // #14825, #14963). One walk, which also compares the numbers of a map by value as = does ({x: 1} = {x: 1.0})
+    if (isSequence(actual) && isSequence(expected))
+      return sequencesEqual(actual, expected);
+    if (actual instanceof Map<?, ?> a && expected instanceof Map<?, ?> b)
+      return mapsEqual(a, b);
     if (actual.equals(expected))
-      return true;
+      return !isNaN(actual);
     if (expected instanceof CypherTemporalValue wanted)
       return temporalEqual(actual, wanted);
     if (actual instanceof Number a && expected instanceof Number b)
       return numbersEqual(a, b);
     if (actual instanceof byte[] a && expected instanceof byte[] b)
       return Arrays.equals(a, b);
-    if (isSequence(actual) && isSequence(expected))
-      return sequencesEqual(actual, expected);
     // A native java.time value (a parameter, or an element of a list parameter) compares as its Cypher form does under =
     return !(expected instanceof String) && TemporalUtil.fromCoreJavaType(expected) instanceof CypherTemporalValue wanted
         && temporalEqual(actual, wanted);
+  }
+
+  /** A Double or Float NaN, which {@code =} finds equal to nothing, not even to itself. */
+  public static boolean isNaN(final Object value) {
+    return value instanceof Double d && d.isNaN() || value instanceof Float f && f.isNaN();
+  }
+
+  /**
+   * Whether a list, an array or a map holds a null at any depth: {@code =} then answers null or false, never true, so an inline
+   * map holding it matches nothing, and a MERGE on it would create on every run.
+   */
+  public static boolean holdsNull(final Object value) {
+    if (value instanceof List<?> list) {
+      for (final Object element : list)
+        if (element == null || holdsNull(element))
+          return true;
+    } else if (value instanceof Map<?, ?> map) {
+      for (final Object element : map.values())
+        if (element == null || holdsNull(element))
+          return true;
+    } else if (value != null && value.getClass().isArray() && !(value instanceof byte[]) && !value.getClass().getComponentType()
+        .isPrimitive())
+      // An array of primitives cannot hold a null: no element is read, so none is boxed
+      for (final Object element : (Object[]) value)
+        if (element == null || holdsNull(element))
+          return true;
+    return false;
+  }
+
+  /**
+   * Two maps compare as {@code =} compares them: the same keys, each value equal by this same rule. A null value therefore never
+   * matches (it makes {@code =} answer null), and neither does a missing key.
+   */
+  private static boolean mapsEqual(final Map<?, ?> actual, final Map<?, ?> expected) {
+    if (actual.size() != expected.size())
+      return false;
+    for (final Map.Entry<?, ?> entry : expected.entrySet())
+      if (!matchesResolvedValue(actual.get(entry.getKey()), entry.getValue()))
+        return false;
+    return true;
   }
 
   /** A list, or an array that is not the BINARY {@code byte[]}: what {@code =} compares element by element. */

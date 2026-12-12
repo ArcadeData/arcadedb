@@ -2263,7 +2263,7 @@ public class MergeStep extends AbstractExecutionStep {
           value = storageOrWrapper(context.getInputParameters().get(paramName), keepTemporalWrapper);
       }
 
-      WritePatternChecks.checkMergePropertyNotNull(key, value);
+      WritePatternChecks.checkMergePropertyValue(key, value);
       evaluated.put(key, value);
     }
 
