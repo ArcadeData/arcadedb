@@ -22,6 +22,7 @@ import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.Message;
 import io.grpc.ForwardingServerCall;
+import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
@@ -30,6 +31,8 @@ import io.grpc.Status;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Metrics interceptor for gRPC requests using Micrometer.
@@ -69,6 +72,12 @@ class GrpcMetricsInterceptor implements ServerInterceptor {
         .register(meterRegistry)
         .increment();
 
+    // Whichever of the two ends of a call comes first records it, and only once: the application closing the call (close) or the
+    // transport ending it under the application (onCancel). A call the client cancelled, or whose deadline passed, is never closed by
+    // the application - ServerCalls skips close() once it is cancelled - so recording in close() alone counted it in the request meter
+    // and in neither the duration nor the error one.
+    final AtomicBoolean finished = new AtomicBoolean();
+
     final ServerCall<ReqT, RespT> wrappedCall = new ForwardingServerCall.SimpleForwardingServerCall<ReqT, RespT>(call) {
       // gRPC may invoke sendMessage and close on different threads, so publish the flag with
       // volatile to guarantee the value written in sendMessage is visible in close.
@@ -101,27 +110,43 @@ class GrpcMetricsInterceptor implements ServerInterceptor {
 
       @Override
       public void close(final Status status, final Metadata trailers) {
-        final String statusCode = status.getCode().toString();
-
-        sample.stop(Timer.builder(DURATION_METER)
-            .description("gRPC request duration")
-            .tag("method", methodName)
-            .tag("status", statusCode)
-            .register(meterRegistry));
-
-        if (!status.isOk() || inBandFailure)
-          Counter.builder(ERRORS_METER)
-              .description("Total number of gRPC errors")
-              .tag("method", methodName)
-              .tag("status", statusCode)
-              .register(meterRegistry)
-              .increment();
+        if (finished.compareAndSet(false, true))
+          record(sample, methodName, status, inBandFailure);
 
         super.close(status, trailers);
       }
     };
 
-    return next.startCall(wrappedCall, headers);
+    final ServerCall.Listener<ReqT> listener = next.startCall(wrappedCall, headers);
+    return new ForwardingServerCallListener.SimpleForwardingServerCallListener<ReqT>(listener) {
+      @Override
+      public void onCancel() {
+        try {
+          if (finished.compareAndSet(false, true))
+            record(sample, methodName, Status.CANCELLED, false);
+        } finally {
+          super.onCancel();
+        }
+      }
+    };
+  }
+
+  private void record(final Timer.Sample sample, final String methodName, final Status status, final boolean inBandFailure) {
+    final String statusCode = status.getCode().toString();
+
+    sample.stop(Timer.builder(DURATION_METER)
+        .description("gRPC request duration")
+        .tag("method", methodName)
+        .tag("status", statusCode)
+        .register(meterRegistry));
+
+    if (!status.isOk() || inBandFailure)
+      Counter.builder(ERRORS_METER)
+          .description("Total number of gRPC errors")
+          .tag("method", methodName)
+          .tag("status", statusCode)
+          .register(meterRegistry)
+          .increment();
   }
 
   /**
