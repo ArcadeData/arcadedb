@@ -2108,6 +2108,13 @@ public enum GlobalConfiguration {
   SERVER_METRICS_TRACING_SAMPLING_RATE("arcadedb.serverMetrics.tracing.samplingRate", SCOPE.SERVER,
       "Parent-based trace sampling ratio in [0.0,1.0]", Float.class, 0.0f),
 
+  SERVER_METRICS_TRACING_MAX_ATTRIBUTE_LENGTH("arcadedb.serverMetrics.tracing.maxAttributeLength", SCOPE.SERVER, """
+      Maximum length, in characters, of a string attribute of an exported span: a longer value is cut to it. It bounds the \
+      db.statement attribute of the query and command spans, and the message and stack trace of the exception of a failed one. \
+      The spans of a few seconds are exported as one OTLP request, and a collector refuses a request over its receive limit \
+      (4 MiB by default) as a whole, so a single multi-megabyte statement used to drop every span exported with it. Set it to 0 or \
+      a negative value for no limit. Read when the tracing plugin starts.""", Integer.class, 4096),
+
   SERVER_METRICS_TRACING_EXCLUDED_PATHS("arcadedb.serverMetrics.tracing.excludedPaths", SCOPE.SERVER, """
       Comma-separated HTTP request paths that never produce a trace span, matched exactly against the request path \
       (query string excluded, one trailing slash ignored, no wildcards). The default leaves out the readiness and health probes, which a container \
