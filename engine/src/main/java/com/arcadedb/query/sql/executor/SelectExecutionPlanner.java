@@ -1387,7 +1387,9 @@ public class SelectExecutionPlanner {
         if (item.getExpression() != null && item.getExpression().isEarlyCalculated(context)) {
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getExpression());
-        } else if (item.getQuery() != null && !item.getQuery().refersToParent()) {
+        } else if (item.getQuery() != null && !isCorrelated(item.getQuery(), info)) {
+          // A QUERY THAT READS A PER-RECORD LET ($a, NOT ONLY $parent) IS CORRELATED TOO (ISSUE #14722). THE ITEMS ALREADY MOVED
+          // TO THE GLOBAL LET ARE OUT OF THE CLAUSE, SO A QUERY READING ONLY THOSE STAYS GLOBAL
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getQuery(), -1);
         }
@@ -1989,21 +1991,22 @@ public class SelectExecutionPlanner {
    */
   private static void extractSubQueries(final QueryPlanningInfo info) {
     final SubQueryCollector collector = new SubQueryCollector();
-    if (info.perRecordLetClause != null)
-      info.perRecordLetClause.extractSubQueries(collector);
-
     int i = 0;
-    int j = 0;
-    for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet()) {
-      final Identifier alias = entry.getKey();
-      final Statement query = entry.getValue();
-      if (query.refersToParent())
-        addRecordLevelLet(info, alias, query, -1);
-      else
-        addGlobalLet(info, alias, query, i++);
-
+    if (info.perRecordLetClause != null) {
+      // ONE ITEM AT A TIME: A CORRELATED SUBQUERY LIFTED OUT OF AN ITEM GOES RIGHT BEFORE THAT ITEM, SO THE ITEMS ARE EVALUATED
+      // ONCE PER ROW IN DECLARATION ORDER AND EACH SEES THE ONES BEFORE IT (ISSUE #14723)
+      final List<LetItem> items = info.perRecordLetClause.getItems();
+      for (int pos = 0; pos < items.size(); pos++) {
+        items.get(pos).extractSubQueries(collector);
+        for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet())
+          if (isCorrelated(entry.getValue(), info)) {
+            SubQueryCollector.computedPerRecord(entry.getKey());
+            addRecordLevelLet(info, entry.getKey(), entry.getValue(), pos++);
+          } else
+            addGlobalLet(info, entry.getKey(), entry.getValue(), i++);
+        collector.reset();
+      }
     }
-    collector.reset();
 
     if (info.whereClause != null)
       info.whereClause.extractSubQueries(collector);
@@ -2020,14 +2023,22 @@ public class SelectExecutionPlanner {
     for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet()) {
       final Identifier alias = entry.getKey();
       final Statement query = entry.getValue();
-      if (query.refersToParent())
-        addRecordLevelLet(info, alias, query, -1);
-      else if (readsAPerRecordLet(query, info)) {
+      if (isCorrelated(query, info)) {
         SubQueryCollector.computedPerRecord(alias);
         addRecordLevelLet(info, alias, query, -1);
       } else
         addGlobalLet(info, alias, query, -1);
     }
+  }
+
+  /**
+   * Whether a subquery must be evaluated for every record rather than once: it reads {@code $parent}, or a variable this
+   * statement's per-record LET computes. The alias of a correlated subquery is then marked as computed per record
+   * ({@link SubQueryCollector#computedPerRecord}): the collector already does it for a {@code $parent} subquery, not for one
+   * that reads a per-record LET, which it cannot see (issue #13378).
+   */
+  private static boolean isCorrelated(final Statement query, final QueryPlanningInfo info) {
+    return query.refersToParent() || readsAPerRecordLet(query, info);
   }
 
   /**
@@ -2741,41 +2752,76 @@ public class SelectExecutionPlanner {
     }
   }
 
+  /**
+   * Chains the per-record LET items once each, in the order of the clause: declaration order, with every subquery lifted out of
+   * an item right before it and those lifted out of the WHERE, the projection, the ORDER BY or the GROUP BY after them all
+   * ({@link #extractSubQueries}). Each item therefore sees the value every item before it computed for the same row, and is
+   * computed once (issue #14723).
+   */
   private void handleLet(final SelectExecutionPlan plan, final QueryPlanningInfo info, final CommandContext context) {
-    if (info.perRecordLetClause != null) {
-      List<LetItem> items = info.perRecordLetClause.getItems();
-      items = sortLet(items, this.statement.getLetClause());
-      if (!plan.steps.isEmpty()) {
-        for (final LetItem item : items) {
-          if (item.getExpression() != null)
-            plan.chain(new LetExpressionStep(item.getVarName(), item.getExpression(), context));
-          else
-            plan.chain(new LetQueryStep(item.getVarName(), item.getQuery(), statement, context));
-        }
-      } else {
+    if (info.perRecordLetClause == null)
+      return;
 
-        boolean containsSubQuery = false;
-        for (final LetItem item : items) {
-          if (item.getExpression() != null) {
-            info.fetchExecutionPlan.chain(
-                new LetExpressionStep(item.getVarName().copy(), item.getExpression().copy(), context));
-          } else {
-            info.fetchExecutionPlan.chain(
-                new LetQueryStep(item.getVarName().copy(), item.getQuery().copy(), statement, context));
-            containsSubQuery = true;
-          }
-        }
+    final boolean inFetchPlan = plan.steps.isEmpty();
+    final SelectExecutionPlan target = inFetchPlan ? info.fetchExecutionPlan : plan;
+    final List<LetItem> items = info.perRecordLetClause.getItems();
+    // A VARIABLE AN ITEM READS BEFORE A LATER ITEM ASSIGNS IT READS NULL ON EVERY ROW, NOT THE VALUE THE PREVIOUS ROW LEFT IN THE
+    // CONTEXT SHARED BY THE ROWS (ISSUE #14724): ONE RESET PER SUCH VARIABLE, AT THE HEAD OF THE ROW'S CHAIN
+    for (final Identifier forward : forwardReferences(items, info))
+      target.chain(new LetExpressionStep(forward, nullExpression(), context));
 
-        if (containsSubQuery) {
-          // RE-EXECUTE THE EXPRESSION IF THERE IS ANY SUB-QUERY. THIS IS A MUST BECAUSE THERE IS NO CONCEPT OF DEPENDENCY BETWEEN LETS
-          for (final LetItem item : items) {
-            if (item.getExpression() != null)
-              info.fetchExecutionPlan.chain(
-                  new LetExpressionStep(item.getVarName().copy(), item.getExpression().copy(), context));
-          }
+    for (final LetItem item : items) {
+      final Identifier varName = inFetchPlan ? item.getVarName().copy() : item.getVarName();
+      if (item.getExpression() != null)
+        target.chain(new LetExpressionStep(varName, inFetchPlan ? item.getExpression().copy() : item.getExpression(), context));
+      else
+        target.chain(new LetQueryStep(varName, inFetchPlan ? item.getQuery().copy() : item.getQuery(), statement, context));
+    }
+  }
+
+  /**
+   * The variables of the per-record LET that an item reads before a later item assigns them (forward references), each once,
+   * but not one a global LET or an earlier item (or the reading item itself) also assigns: that one already holds this row's
+   * value when it is read. Read from the rendered item, as {@link #readsAPerRecordLet} does, so the answer can only be too
+   * generous, which costs one step per row setting to null a variable that is assigned later anyway. Plan time only.
+   */
+  private static List<Identifier> forwardReferences(final List<LetItem> items, final QueryPlanningInfo info) {
+    List<Identifier> result = null;
+    for (int index = 0; index < items.size() - 1; index++) {
+      final LetItem item = items.get(index);
+      final String rendered = String.valueOf(item.getExpression() != null ? item.getExpression() : item.getQuery());
+      final List<String> names = variableNamesIn(rendered);
+      if (names.isEmpty())
+        continue;
+      // A SUBQUERY CAN READ THE VARIABLE WITHOUT ITS SIGIL, AS $parent.a
+      final boolean readsParent = names.contains("parent");
+
+      for (int j = index + 1; j < items.size(); j++) {
+        final Identifier later = items.get(j).getVarName();
+        final String name = withoutSigil(later.getStringValue());
+        if ((names.contains(name) || readsParent && mentionsWord(rendered, name)) && !declaresVariable(info.globalLetClause,
+            later.getStringValue()) && !declaredUpTo(items, index, name)) {
+          if (result == null)
+            result = new ArrayList<>(2);
+          if (!result.contains(later))
+            result.add(later);
         }
       }
     }
+    return result == null ? Collections.emptyList() : result;
+  }
+
+  private static boolean declaredUpTo(final List<LetItem> items, final int index, final String name) {
+    for (int i = 0; i <= index; i++)
+      if (name.equals(withoutSigil(items.get(i).getVarName().getStringValue())))
+        return true;
+    return false;
+  }
+
+  private static Expression nullExpression() {
+    final Expression expression = new Expression();
+    expression.isNull = true;
+    return expression;
   }
 
   private List<LetItem> sortLet(final List<LetItem> items, final LetClause letClause) {
