@@ -148,7 +148,12 @@ public class SQLFunctionPercentile extends SQLAggregatedFunction {
 
     final double lower = lowerValue.doubleValue();
     final double upper = upperValue.doubleValue();
-    return lower + dif * (upper - lower);
+    final double span = upper - lower;
+    if (Double.isInfinite(span))
+      // AN INFINITE NEIGHBOUR (-INF + DIF * (+INF) IS NaN) OR TWO FINITE ONES TOO FAR APART (MAX - (-MAX) OVERFLOWS): WEIGHTING EACH
+      // END ANSWERS THE INFINITY, NaN ONLY BETWEEN -INF AND +INF, AND THE FINITE POINT BETWEEN TWO FINITE VALUES (ISSUE #14931)
+      return lower * (1 - dif) + upper * dif;
+    return lower + dif * span;
   }
 
   /**

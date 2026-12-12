@@ -288,7 +288,8 @@ class OpenCypherVectorFunctionsComprehensiveTest {
         "RETURN vector_distance(vector([1, 2, 3], 3, INTEGER8), vector([4, 5, 6], 3, INTEGER8), DOT) AS result");
     Assertions.assertThat(result.hasNext() != false).isTrue();
     final Number distance = (Number) result.next().getProperty("result");
-    Assertions.assertThat(distance != null).isTrue();
+    // The negated dot product, smaller = more similar (issue #14791)
+    assertThat(distance.doubleValue()).isCloseTo(-32.0, within(0.01));
   }
 
   @Test

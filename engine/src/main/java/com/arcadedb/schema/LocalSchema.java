@@ -60,6 +60,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.UnknownFunctionException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
@@ -67,6 +68,7 @@ import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactory;
 import com.arcadedb.index.IndexInternal;
@@ -3897,10 +3899,13 @@ public class LocalSchema implements Schema {
       // partition suitability of a type that was being dropped (#8169).
       typeBeingDropped = canonicalTypeName;
 
+      final List<MaterializedViewImpl> viewsLosingRows;
       try {
         final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType(typeName);
         checkSubTypesCanBeReattached(type);
         checkNoSubTypeIndexLosesItsProperty(type);
+        // issue #14691: asked while the type is still linked to its super types and its records can be read
+        viewsLosingRows = MaterializedViewRefresher.viewsLosingRowsOnDrop(this, type);
 
         // issue #10421: everything that can refuse is asked before the first change. The sub types are unlinked, the indexes
         // dropped and the buckets removed one after the other, and a refusal from any of them left the ones before it done
@@ -3925,6 +3930,8 @@ public class LocalSchema implements Schema {
         saveConfiguration();
         updateSecurity();
       }
+      // After the drop, with the sub types linked again and the bucket maps rebuilt: the records of the type are gone with it
+      MaterializedViewRefresher.refreshViewsAfterTypeDrop(this, viewsLosingRows, canonicalTypeName);
       return null;
     });
   }
@@ -3963,6 +3970,10 @@ public class LocalSchema implements Schema {
    * types would be refused for (issue #11272). The reattachment links them with the flag of a linkage that already holds, which
    * skips those refusals and creates the link anyway: dropping {@code Mid} out of {@code Deep -> Mid -> mv}, a schema written before
    * #11204, hung {@code Deep} directly under the backing type {@code mv}. A link the sub type already has is no new linkage.
+   * <p>
+   * The linkage check holds the stored records of each sub type, and of the types below it, to the declarations of the super type it
+   * does not meet yet (#12030, #14766), which is every declaration {@code type} shadowed for it: dropping {@code type} would hand those
+   * records a declaration they violate, and every later write to them would fail (issue #13177).
    */
   private void checkSubTypesCanBeReattached(final LocalDocumentType type) {
     for (final LocalDocumentType sub : type.subTypes)
@@ -3975,6 +3986,11 @@ public class LocalSchema implements Schema {
           throw new SchemaException("Cannot drop the type '" + type.getName() + "': its sub type '" + sub.getName()
               + "' would be linked directly to '" + parent.getName() + "', which is refused (" + e.getMessage()
               + "). Take the link out first with ALTER TYPE `" + sub.getName() + "` SUPERTYPE -`" + type.getName() + "`", e);
+        } catch (final ValidationException e) {
+          // issue #13177: a stored record of the sub type, or of a type below it, violates a declaration of the super type that the
+          // dropped type shadowed for it. Refused with the record named, as the link would be, and under the name of the statement
+          throw new ValidationException(e.getKind(), "Cannot drop the type '" + type.getName() + "': its sub type '" + sub.getName()
+              + "' would be linked directly to '" + parent.getName() + "', whose declarations it would be held to. " + e.getMessage(), e);
         }
       }
   }
@@ -7714,6 +7730,7 @@ public class LocalSchema implements Schema {
       // for the bucket of a sub type too, so the sub-index named the declaring type until the next open re-bound it, and a rename
       // or a DROP TYPE in between looked for the sub-index under the wrong type
       bindBucketIndexToItsOwner(type, getBucketOwner(bucket.getFileId()), index, bucket.getFileId(), propertyNames, propIndex);
+      IndexBuildTestHooks.bucketIndexAttached(index);
 
       // From here every write queues its entry for the index. A transaction that began before this line and has written to the
       // bucket is not one of them: the build scans the committed state and cannot see its pages, so it owes the index those entries

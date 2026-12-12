@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.LightEdge;
 import com.arcadedb.graph.MutableVertex;
@@ -1157,5 +1158,121 @@ class MoveVertexStatementExecutionTest extends TestHelper {
       assertThat(result.hasNext()).isFalse();
       return moved;
     }
+  }
+
+  /**
+   * Issue #14810: a source record that is not a vertex (an edge, a document) is refused with a client error before the SET,
+   * MERGE, CONTENT or REMOVE of the statement is applied to it. It used to be passed through unmoved, and the update steps
+   * then wrote to it: the statement answered success, moved nothing and changed the edge or wiped the document.
+   */
+  @Test
+  void moveVertexRefusesAnEdgeOrADocumentAndLeavesItUnchanged() {
+    final String vertexType = "testMoveNonVertexV";
+    final String targetType = "testMoveNonVertexW";
+    final String edgeType = "testMoveNonVertexE";
+    final String documentType = "testMoveNonVertexD";
+    database.getSchema().createVertexType(vertexType);
+    database.getSchema().createVertexType(targetType);
+    database.getSchema().createEdgeType(edgeType);
+    database.getSchema().createDocumentType(documentType);
+    database.setAutoTransaction(true);
+
+    final String v1 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 1").next().getIdentity().get().toString();
+    final String v2 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 2").next().getIdentity().get().toString();
+    final String edge = database.command("sql", "CREATE EDGE " + edgeType + " FROM " + v1 + " TO " + v2 + " SET w = 1").next()
+        .getIdentity().get().toString();
+    final String document = database.command("sql", "INSERT INTO " + documentType + " SET k = 3").next().getIdentity().get()
+        .toString();
+
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX (SELECT FROM " + edgeType + ") TO TYPE:" + targetType + " SET w = 99")
+        .close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining(edge).hasMessageContaining("is not a vertex");
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + edge + " TO TYPE:" + targetType + " MERGE {\"w\": 98}").close())
+        .isInstanceOf(TypeMismatchException.class);
+    assertThatThrownBy(
+        () -> database.command("sql", "MOVE VERTEX (SELECT FROM " + documentType + ") TO TYPE:" + targetType + " CONTENT {\"gone\": true}")
+            .close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining(document).hasMessageContaining("is not a vertex");
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO BUCKET:" + database.getSchema().getType(targetType)
+        .getBuckets(false).getFirst().getName() + " REMOVE k").close()).isInstanceOf(TypeMismatchException.class);
+
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + edge)) {
+      final Result read = rs.next();
+      assertThat(read.getElement().get().getTypeName()).isEqualTo(edgeType);
+      assertThat(read.<Integer>getProperty("w")).as("the edge kept its w").isEqualTo(1);
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + document)) {
+      final Result read = rs.next();
+      assertThat(read.<Integer>getProperty("k")).as("the document kept its k").isEqualTo(3);
+      assertThat(read.hasProperty("gone")).isFalse();
+    }
+    assertThat(countRecords(targetType)).isEqualTo(0);
+    assertThat(countRecords(vertexType)).isEqualTo(2);
+  }
+
+  /**
+   * Issue #14810: a source that mixes vertices and a record that is not a vertex fails as a whole. The vertex moved ahead of the
+   * edge is rolled back with the statement's auto-transaction, so nothing is moved.
+   */
+  @Test
+  void moveVertexOfAMixedSourceMovesNothing() {
+    final String vertexType = "testMoveMixedV";
+    final String targetType = "testMoveMixedW";
+    final String edgeType = "testMoveMixedE";
+    database.getSchema().createVertexType(vertexType);
+    database.getSchema().createVertexType(targetType);
+    database.getSchema().createEdgeType(edgeType);
+    database.setAutoTransaction(true);
+
+    // The edge does not touch the vertex moved ahead of it: moving a vertex re-creates its own edges under new RIDs
+    final String v1 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 1").next().getIdentity().get().toString();
+    final String v2 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 2").next().getIdentity().get().toString();
+    final String v3 = database.command("sql", "CREATE VERTEX " + vertexType + " SET k = 3").next().getIdentity().get().toString();
+    final String edge = database.command("sql", "CREATE EDGE " + edgeType + " FROM " + v2 + " TO " + v3).next().getIdentity().get()
+        .toString();
+
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX (SELECT FROM [" + v1 + ", " + edge + "]) TO TYPE:" + targetType + " SET moved = true")
+        .close()).isInstanceOf(TypeMismatchException.class);
+    assertThat(database.isTransactionActive()).isFalse();
+
+    assertThat(countRecords(vertexType)).as("the vertex ahead of the edge was not moved").isEqualTo(3);
+    assertThat(countRecords(targetType)).isEqualTo(0);
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + v1)) {
+      assertThat(rs.next().hasProperty("moved")).isFalse();
+    }
+  }
+
+  /**
+   * Issue #14810: the refusal comes before the statement's operations run, so none of them reaches the record. A MERGE whose
+   * payload is not a map would raise its own error if it ran first; inside a transaction the caller opened, the document is
+   * read back unchanged in that same transaction, before any rollback could hide a write.
+   */
+  @Test
+  void moveVertexRefusesANonVertexBeforeAnyOperationRuns() {
+    final String targetType = "testMoveBeforeOpsW";
+    final String documentType = "testMoveBeforeOpsD";
+    database.getSchema().createVertexType(targetType);
+    database.getSchema().createDocumentType(documentType);
+    database.setAutoTransaction(true);
+
+    final String document = database.command("sql", "INSERT INTO " + documentType + " SET k = 3").next().getIdentity().get()
+        .toString();
+
+    assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO TYPE:" + targetType + " MERGE :payload",
+        Map.of("payload", "x")).close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining(document)
+        .hasMessageContaining("is not a vertex");
+
+    database.begin();
+    try {
+      assertThatThrownBy(() -> database.command("sql", "MOVE VERTEX " + document + " TO TYPE:" + targetType + " CONTENT {\"gone\": true}")
+          .close()).isInstanceOf(TypeMismatchException.class).hasMessageContaining("is not a vertex");
+      try (final ResultSet rs = database.query("sql", "SELECT FROM " + document)) {
+        final Result read = rs.next();
+        assertThat(read.<Integer>getProperty("k")).as("the document kept its k in the caller's transaction").isEqualTo(3);
+        assertThat(read.hasProperty("gone")).isFalse();
+      }
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(countRecords(targetType)).isEqualTo(0);
   }
 }

@@ -249,6 +249,7 @@ class MatchGAVFusedStep extends AbstractExecutionStep {
     // Copy all properties from upstream
     for (final String prop : upstream.getPropertyNames())
       result.setProperty(prop, upstream.getProperty(prop));
+    MatchBindMatchedStep.copyScore(upstream, result);
 
     // Bind each hop's endpoint alias
     for (int i = 0; i < aliases.length; i++) {

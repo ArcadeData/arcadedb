@@ -21,8 +21,8 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Edge;
@@ -33,6 +33,8 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -220,12 +222,15 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean nextTypeSeek() {
         while (++typeIndex < seeks.size()) {
           seek = seeks.get(typeIndex);
-          index = context.getDatabase().getSchema().getIndexByName(seek.indexName());
-          if (index == null)
-            // The planner picked an index that the schema no longer offers. Returning an empty result set
-            // here would silently drop rows the query must return, so fail instead (as NodeIndexSeek does).
-            throw new CommandExecutionException(
-                "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query");
+          try {
+            index = context.getDatabase().getSchema().getIndexByName(seek.indexName());
+          } catch (final SchemaException e) {
+            // The planner picked an index that the schema no longer offers (getIndexByName refuses a missing one, it does not answer
+            // null). Returning an empty result set here would silently drop rows the query must return, so fail with the
+            // refusal a re-plan answers (as NodeIndexSeek does).
+            throw new StaleIndexException(
+                "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query", e);
+          }
 
           keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
           seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());
@@ -269,16 +274,23 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           return true;
         }
 
+        // Read through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no
+        // error otherwise (issue #14062). EdgeIndexSeedPlanner seeks the indexes of the edge type, each a TypeIndex; a name
+        // resolved meanwhile to another kind of index has no sub-index change counter to guard a read with, so it is read
+        // unguarded rather than refused
+        final TypeIndex guardable = index instanceof TypeIndex type ? type : null;
         if (wholeKey && !widened && seekIndex == 0) {
           // every key of the seek is read with its records against ONE committed state (#9397)
-          cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
+          cursor = guardable != null ?
+              ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), guardable, seekKeys) :
+              ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
           if (cursor != null) {
             seekIndex = seekKeys.size();
             source = cursor;
             return true;
           }
         }
-        cursor = openKeyCursor(seekKeys.get(seekIndex++));
+        cursor = openKeyCursor(guardable, seekKeys.get(seekIndex++));
         source = cursor;
         return true;
       }
@@ -289,11 +301,15 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
        * that narrows to it, each held under a key of its own, so the keys from the decimal below to the one above are read, and the
        * inline map and the WHERE filter keep the equal ones (issue #14700). The index of a relationship seek is always an ordered one.
        */
-      private IndexCursor openKeyCursor(final Object[] key) {
-        if (widened && FloatingKeyBound.hasLossyDecimal(keyTypes, key))
-          return ((RangeIndex) index).range(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
-              FloatingKeyBound.widenedDecimals(keyTypes, key, true), true);
-        return wholeKey ? index.get(key) : ((RangeIndex) index).range(true, key, true, key, true);
+      private IndexCursor openKeyCursor(final TypeIndex guardable, final Object[] key) {
+        final boolean widenKey = widened && FloatingKeyBound.hasLossyDecimal(keyTypes, key);
+        if (wholeKey && !widenKey)
+          return guardable != null ? guardable.getForQuery(key) : index.get(key);
+        final Object[] from = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, false) : key;
+        final Object[] to = widenKey ? FloatingKeyBound.widenedDecimals(keyTypes, key, true) : key;
+        return guardable != null ?
+            guardable.rangeForQuery(true, from, true, to, true) :
+            ((RangeIndex) index).range(true, from, true, to, true);
       }
 
       private void fetchMore(final int n) {

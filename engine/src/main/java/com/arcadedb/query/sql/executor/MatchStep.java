@@ -33,6 +33,11 @@ public class MatchStep extends AbstractExecutionStep {
   private         Result             lastUpstreamRecord;
   private         MatchEdgeTraverser traverser;
   private         Result             nextResult;
+  /**
+   * The previous step answered an empty batch: it has no more rows. Without it every probe of this step's end re-probed the
+   * previous step twice (the drained batch, then a fresh one), so the end of an n-hop chain cost 2^n (issue #14853).
+   */
+  private         boolean            upstreamDrained;
 
   public MatchStep(final CommandContext context, final EdgeTraversal edge) {
     super(context);
@@ -45,6 +50,7 @@ public class MatchStep extends AbstractExecutionStep {
     this.upstream = null;
     this.lastUpstreamRecord = null;
     this.nextResult = null;
+    this.upstreamDrained = false;
   }
 
   @Override
@@ -107,6 +113,8 @@ public class MatchStep extends AbstractExecutionStep {
    */
   private void fetchNext(final CommandContext context, final int nRecords, final WorkGuard guard) {
     nextResult = null;
+    if (upstreamDrained)
+      return;
     while (true) {
       guard.check();
       if (traverser != null && traverser.hasNext(context)) {
@@ -122,6 +130,7 @@ public class MatchStep extends AbstractExecutionStep {
         upstream = getPrev().syncPull(context, nRecords);
       }
       if (!upstream.hasNext()) {
+        upstreamDrained = true;
         return;
       }
 
@@ -145,6 +154,10 @@ public class MatchStep extends AbstractExecutionStep {
   }
 
   protected MatchEdgeTraverser createTraverser(final Result lastUpstreamRecord) {
+    return traverserFor(lastUpstreamRecord, edge);
+  }
+
+  static MatchEdgeTraverser traverserFor(final Result lastUpstreamRecord, final EdgeTraversal edge) {
     if (edge.edge.item instanceof MultiMatchPathItem) {
       return new MatchMultiEdgeTraverser(lastUpstreamRecord, edge);
     } else if (edge.edge.item instanceof FieldMatchPathItem) {

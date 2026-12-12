@@ -223,6 +223,9 @@ public enum Type {
     TYPES_BY_USERTYPE.put(OffsetTime.class, OFFSET_TIME);
     TYPES_BY_USERTYPE.put(LocalTime.class, LOCAL_TIME);
     TYPES_BY_USERTYPE.put(CypherDuration.class, DURATION);
+    // What a declared DURATION property converts, and an undeclared one stores as a duration (issue #13935)
+    TYPES_BY_USERTYPE.put(Duration.class, DURATION);
+    TYPES_BY_USERTYPE.put(Period.class, DURATION);
 
     BYTE.castable.add(BOOLEAN);
     SHORT.castable.addAll(Arrays.asList(BOOLEAN, BYTE));
@@ -377,6 +380,38 @@ public enum Type {
    */
   private static long dateNumberToEpochDays(final long number, final Property property) {
     return property != null ? DateUtils.dateNumberToEpochDays(number) : number;
+  }
+
+  /**
+   * The value a DATE property holds once {@code value} is written into it, as reading it back answers it: its day, in the class
+   * the database materialises a DATE as ({@code LocalDate} when there is no database, the default of
+   * {@code arcadedb.dateImplementation}). A number, and a text that is an integral number, is read as a DATE property reads it
+   * (a count of epoch days, or the milliseconds of a day, see {@link DateUtils#dateNumberToEpochDays(long)}), anything else as
+   * {@link #convert} reads it into a {@code LocalDate}. This is a conversion asked for, not a write, so a value that is no date,
+   * or a day the configured class cannot hold, answers {@code null} instead of refusing (issue #14884: SQL
+   * {@code convert('date')} converted to {@code java.util.Date}, an instant, so it kept the time of day and read a number as
+   * epoch milliseconds, and never equalled the DATE property written the same value).
+   */
+  public static Object convertToDateValueOrNull(final Database database, final Object value) {
+    try {
+      final long days;
+      if (value instanceof Number number)
+        days = DateUtils.dateNumberToEpochDays(DateUtils.numberToEpochUnits(number));
+      else if (value instanceof String text && FileUtils.isLong(text))
+        days = DateUtils.dateNumberToEpochDays(Long.parseLong(text));
+      else if (convert(database, value, LocalDate.class) instanceof LocalDate day)
+        days = day.toEpochDay();
+      else
+        return null;
+
+      final Class<?> dateImplementation = database instanceof DatabaseInternal ? DATE.getJavaImplementation(database) : LocalDate.class;
+      // a Date or a Calendar holds the milliseconds of the day's UTC midnight in a long
+      if ((dateImplementation == Date.class || dateImplementation == Calendar.class) && Math.abs(days) > DateUtils.MAX_DATE_DAY_COUNT)
+        return null;
+      return DateUtils.date(database, days, dateImplementation);
+    } catch (final IllegalArgumentException | DateTimeException e) {
+      return null;
+    }
   }
 
   /**
@@ -990,9 +1025,10 @@ public enum Type {
         // the singleton-List case below and get wrapped as a single element instead of having its items copied.
         // Normalize it to a real List and re-enter the conversion so the collection/array branches handle it (issue #5091).
         return convert(database, jsonArray.toList(), targetClass, property);
-      } else if ((value instanceof int[] || value instanceof short[]) && isArrayOfNumbers(targetClass)) {
+      } else if ((value instanceof int[] || value instanceof short[]) && (isArrayOfNumbers(targetClass) || targetClass == byte[].class)) {
         // Widened to long[], which is lossless, and converted by the long[] branches below, which narrow to every
-        // ARRAY_OF_* target with the range checks (issue #10938: an int[] for an ARRAY_OF_FLOATS had no branch)
+        // ARRAY_OF_* target with the range checks (issue #10938: an int[] for an ARRAY_OF_FLOATS had no branch), and to the
+        // byte[] of a BINARY property (issue #14769)
         return convert(database, toLongArray(value), targetClass, property);
       } else if (value instanceof Object[] items && isArrayOfNumbers(targetClass)) {
         // A boxed array (Float[], Double[], Number[], Object[]) is converted item by item by the collection branches below,
@@ -1106,6 +1142,23 @@ public enum Type {
         int i = 0;
         for (final Object item : collection)
           array[i++] = narrowToIntegral((Number) item, Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property).byteValue();
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof long[] src) {
+        // The same list nested in a map parameter (INSERT ... CONTENT :c, UPDATE ... MERGE :m) arrives as a primitive array,
+        // long[] or double[] (issue #14769): narrowed item by item with the same BYTE range check, without boxing
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof double[] src) {
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof float[] src) {
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
         return array;
       } else if (targetClass.isEnum()) {
         if (value instanceof Number number)
@@ -2538,7 +2591,41 @@ public enum Type {
     return left.getClass() == right.getClass() && !(left instanceof BigDecimal);
   }
 
-  public static Number[] castComparableNumber(Number left, Number right) {
+  /**
+   * Moves two numbers to their common class for an equality or an ordering. A pair that lands on {@link BigDecimal} is
+   * stripped of its trailing zeros, so that {@link BigDecimal#equals} (scale-sensitive) agrees with
+   * {@link BigDecimal#compareTo} (#7613). A caller that answers one of the two operands as a value, rather than only
+   * comparing them, uses {@link #castOrderableNumber(Number, Number)} instead.
+   */
+  public static Number[] castComparableNumber(final Number left, final Number right) {
+    final Number[] pair = castOrderableNumber(left, right);
+    if (pair[0] instanceof BigDecimal bigDecimal && pair[1] instanceof BigDecimal bigDecimal1) {
+      // BigDecimal.equals() is scale-sensitive (BigDecimal("5").equals(BigDecimal("5.0")) is false, even though
+      // compareTo() answers 0), so a couple that lands here with different scales makes every equals()-based
+      // caller (QueryOperatorEquals, BinaryComparator.equals()) disagree with the compareTo()-based operators
+      // on the identical pair of values (issue #7613). Stripping both to their canonical scale, the same
+      // treatment normalizeNumberForKey already applies for GROUP BY/DISTINCT keys, makes equals() agree with
+      // compareTo() by construction for every caller at once.
+      pair[0] = bigDecimal.stripTrailingZeros();
+      pair[1] = bigDecimal1.stripTrailingZeros();
+    }
+    return pair;
+  }
+
+  /**
+   * Moves two numbers to their common class, as {@link #castComparableNumber(Number, Number)} does, without stripping a
+   * pair of decimals of their trailing zeros: for a caller that orders the two numbers and answers one of them as a value
+   * (min(), max(), the STATS facet). An operand that stays in its own class comes back as it was given, and one widened to
+   * {@link BigDecimal} keeps the natural scale of its conversion ({@code 200} stays {@code 200}). The strip made the answer
+   * a DECIMAL with a scale no row holds, {@code 200} coming back as {@code 2E+2} (#14932). {@link BigDecimal#compareTo}
+   * ignores the scale, so the order of the pair is the same.
+   *
+   * @param left  the first operand
+   * @param right the second operand
+   *
+   * @return the pair in a common class
+   */
+  public static Number[] castOrderableNumber(Number left, Number right) {
     // CHECK FOR CONVERSION
     if (left instanceof Short) {
       // SHORT
@@ -2771,17 +2858,6 @@ public enum Type {
         left = new BigDecimal(left.intValue());
         right = new BigDecimal(bigInteger1);
       }
-    }
-
-    if (left instanceof BigDecimal bigDecimal && right instanceof BigDecimal bigDecimal1) {
-      // BigDecimal.equals() is scale-sensitive (BigDecimal("5").equals(BigDecimal("5.0")) is false, even though
-      // compareTo() answers 0), so a couple that lands here with different scales makes every equals()-based
-      // caller (QueryOperatorEquals, BinaryComparator.equals()) disagree with the compareTo()-based operators
-      // on the identical pair of values (issue #7613). Stripping both to their canonical scale, the same
-      // treatment normalizeNumberForKey already applies for GROUP BY/DISTINCT keys, makes equals() agree with
-      // compareTo() by construction for every caller at once.
-      left = bigDecimal.stripTrailingZeros();
-      right = bigDecimal1.stripTrailingZeros();
     }
 
     return new Number[] { left, right };
