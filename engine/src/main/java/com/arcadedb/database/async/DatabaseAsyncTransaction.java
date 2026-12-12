@@ -182,10 +182,10 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         if (database.getTransaction().isActive())
           database.rollback();
 
-        async.onError(e);
+        // NOT reported to the executor-wide onError() here: the exception is rethrown below and the worker loop reports it
+        // there (AsyncThread#runTask), so calling it here too told that callback about the one failure twice
 
-        if (onErrorCallback != null)
-          onErrorCallback.call(e);
+        reportToTask(e);
 
         throw e;
       }
@@ -194,9 +194,23 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
     if (lastException != null) {
       if (database.isTransactionActive())
         database.rollback();
-      if (onErrorCallback != null)
-        onErrorCallback.call(lastException);
+      reportToTask(lastException);
       throw lastException;
+    }
+  }
+
+  /**
+   * Tells the task's own callback about the failure. A callback that throws must not replace the failure: the caller rethrows
+   * it for the worker loop to report to the executor-wide onError, so the callback's own exception is kept as suppressed.
+   */
+  private void reportToTask(final Throwable failure) {
+    if (onErrorCallback == null)
+      return;
+    try {
+      onErrorCallback.call(failure);
+    } catch (final Throwable callbackFailure) {
+      if (callbackFailure != failure)
+        failure.addSuppressed(callbackFailure);
     }
   }
 
