@@ -2322,10 +2322,25 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
 
   /**
    * {@link #searchMoreLikeThis(Set, MoreLikeThisConfig)} stopping through {@code guard} while it walks the postings of the
-   * selected terms, when the statement it runs for is terminated or past its deadline (issue #9894).
+   * selected terms, when the statement it runs for is terminated or past its deadline (issue #9894). This answers for this bucket
+   * alone, its terms selected from this bucket's document frequencies and document count, as {@link #resolveTotalDocs()} does for
+   * a bucket-level lookup: the logical index is searched through {@link FullTextSearch#searchMoreLikeThis}.
    */
   public IndexCursor searchMoreLikeThis(final Set<RID> sourceRids, final MoreLikeThisConfig config, final WorkGuard guard) {
-    // Once per bucket on entry, then every 1024 postings: a bucket's walk can be shorter than the interval
+    // A bucket the caller may not read answers nothing: its matches are not the caller's, and its size is not either
+    return searchMoreLikeThis(isBucketReadable() ? List.of(this) : List.of(), sourceRids, config, guard);
+  }
+
+  /**
+   * More Like This over the bucket indexes of one logical index. The terms are selected once, from each term's document frequency
+   * summed over every bucket and from the documents of every bucket, and then matched in each bucket (issue #14748): selecting them
+   * per bucket made minDocFreq, maxDocFreqPercent, the TF-IDF ranking and maxQueryTerms depend on how the records are spread over
+   * the buckets, as the BM25 statistics did before #5267 and the fuzzy expansions before #12478. The caller hands only the buckets
+   * the user may read, so both counts are those of the documents the user may read.
+   */
+  static IndexCursor searchMoreLikeThis(final List<LSMTreeFullTextIndex> bucketIndexes, final Set<RID> sourceRids,
+      final MoreLikeThisConfig config, final WorkGuard guard) {
+    // Once on entry and once per term and bucket looked up, then every 1024 postings: a walk can be shorter than the interval
     guard.check();
     if (sourceRids == null)
       throw new IllegalArgumentException("sourceRids cannot be null");
@@ -2335,69 +2350,61 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
       throw new IllegalArgumentException(
           "Number of source documents (" + sourceRids.size() + ") exceeds maxSourceDocs (" + config.getMaxSourceDocs() + ")");
 
-    // A bucket the caller may not read answers nothing: its matches are not the caller's, and its size is not either
-    if (!isBucketReadable())
+    if (bucketIndexes.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
 
-    // Step 1 & 2: Extract terms from source documents and count term frequencies
-    final Map<String, Integer> termFreqs = new HashMap<>();
-    final List<String> propertyNames = getPropertyNames();
-
-    if (propertyNames != null && !propertyNames.isEmpty()) {
-      final DatabaseInternal db = underlyingIndex.getComponent().getDatabase();
-      for (final RID sourceRid : sourceRids) {
-        final Identifiable identifiable = db.lookupByRID(sourceRid, true);
-        if (identifiable == null)
-          continue;
-
-        // The terms the index holds for the document, from the keys the writers put: a BY ITEM property is read from its list,
-        // not as a property called "tags by item" that no document has (issue #10209)
-        db.getIndexer().forEachIndexKey(this, (Document) identifiable, keys -> {
-          for (final String token : analyzeText(indexAnalyzer, keys))
-            if (token != null)
-              termFreqs.merge(token, 1, Integer::sum);
-        });
-      }
-    }
-
+    // Step 1 & 2: Extract terms from source documents and count term frequencies. Every bucket index of a logical index shares its
+    // properties and analyzers, so any of them reads the terms of a source the same way
+    final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
+    final Map<String, Integer> termFreqs = first.sourceTermFrequencies(sourceRids);
     if (termFreqs.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
 
-    // Step 3: Get document frequencies for each term
+    final List<String> propertyNames = first.getPropertyNames();
+
+    // Step 3: Get the document frequency of each term over every bucket
     final Map<String, Integer> docFreqs = new HashMap<>();
     int ticks = 0;
     for (final String term : termFreqs.keySet()) {
+      final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
       int docCount = 0;
-      try (final IndexCursor termCursor = underlyingIndex.get(new String[] { FullTextKeys.unqualifiedKey(propertyNames, term) })) {
-        while (termCursor.hasNext()) {
-          guard.checkPeriodically(++ticks);
-          termCursor.next();
-          docCount++;
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        // Once per lookup: a term no bucket holds has no posting to tick on, and the sources can hold many of them
+        guard.check();
+        try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
+          while (termCursor.hasNext()) {
+            guard.checkPeriodically(++ticks);
+            // a deletion marker carries a negative bucket id: it is not a live document
+            if (termCursor.next().getIdentity().getBucketId() >= 0)
+              docCount++;
+          }
         }
       }
       docFreqs.put(term, docCount);
     }
 
-    // Total documents in this bucket, consistent with the per-bucket document frequencies above. The live bucket record count is
-    // exact and always >= any term's df, unlike the previous max-df proxy which understated IDF for terms shared by many
-    // documents (the most common term defined totalDocs, forcing its IDF toward zero and skewing term selection).
-    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, resolveTotalDocs());
+    // The documents of the same buckets the frequencies above count, so every df is at most N. The live record count is exact,
+    // unlike the max-df proxy used once, which understated the IDF of a term shared by many documents
+    final int totalDocs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, FullTextSearch.documentsOf(bucketIndexes)));
 
     // Step 4: Select top terms using MoreLikeThisQueryBuilder
-    final MoreLikeThisQueryBuilder queryBuilder = new MoreLikeThisQueryBuilder(config);
-    final List<String> topTerms = queryBuilder.selectTopTerms(termFreqs, docFreqs, totalDocs);
-
+    final List<String> topTerms = new MoreLikeThisQueryBuilder(config).selectTopTerms(termFreqs, docFreqs, totalDocs);
     if (topTerms.isEmpty())
       return new TempIndexCursor(Collections.emptyList());
 
-    // Step 5: Execute OR query and accumulate scores
+    // Step 5: Execute OR query in every bucket and accumulate scores
     final Map<RID, Integer> scoreMap = new HashMap<>();
     for (final String term : topTerms) {
-      try (final IndexCursor termCursor = underlyingIndex.get(new String[] { FullTextKeys.unqualifiedKey(propertyNames, term) })) {
-        while (termCursor.hasNext()) {
-          guard.checkPeriodically(++ticks);
-          final RID rid = termCursor.next().getIdentity();
-          scoreMap.merge(rid, 1, Integer::sum);
+      final String key = FullTextKeys.unqualifiedKey(propertyNames, term);
+      for (final LSMTreeFullTextIndex ftIndex : bucketIndexes) {
+        guard.check();
+        try (final IndexCursor termCursor = ftIndex.getPostings(key)) {
+          while (termCursor.hasNext()) {
+            guard.checkPeriodically(++ticks);
+            final RID rid = termCursor.next().getIdentity();
+            if (rid.getBucketId() >= 0)
+              scoreMap.merge(rid, 1, Integer::sum);
+          }
         }
       }
     }
@@ -2424,5 +2431,31 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     }
 
     return new TempIndexCursor(results);
+  }
+
+  /**
+   * The terms the index holds for the source documents, each with the number of times the sources hold it, from the keys the
+   * writers put: a BY ITEM property is read from its list, not as a property called "tags by item" that no document has (issue
+   * #10209).
+   */
+  private Map<String, Integer> sourceTermFrequencies(final Set<RID> sourceRids) {
+    final Map<String, Integer> termFreqs = new HashMap<>();
+    final List<String> propertyNames = getPropertyNames();
+    if (propertyNames == null || propertyNames.isEmpty())
+      return termFreqs;
+
+    final DatabaseInternal db = underlyingIndex.getComponent().getDatabase();
+    for (final RID sourceRid : sourceRids) {
+      final Identifiable identifiable = db.lookupByRID(sourceRid, true);
+      if (identifiable == null)
+        continue;
+
+      db.getIndexer().forEachIndexKey(this, (Document) identifiable, keys -> {
+        for (final String token : analyzeText(indexAnalyzer, keys))
+          if (token != null)
+            termFreqs.merge(token, 1, Integer::sum);
+      });
+    }
+    return termFreqs;
   }
 }
