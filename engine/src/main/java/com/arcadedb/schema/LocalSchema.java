@@ -3057,11 +3057,14 @@ public class LocalSchema implements Schema {
 
       final Trigger trigger = bindToTypeName(definition);
 
-      // Store trigger
-      triggers.put(trigger.getName(), trigger);
+      // The listener is built BEFORE the trigger is stored (issue #14333): building it is what refuses a JAVA trigger whose class
+      // cannot be loaded or initialized, which can be an Error (ExceptionInInitializerError, NoClassDefFoundError) as well as a
+      // TriggerExecutionException. Refused after the put, the trigger stayed in the map: the name was taken and nothing was saved.
+      // Nothing that follows the put can refuse it
+      final TriggerListenerAdapter adapter = newTriggerListenerAdapter(trigger);
 
-      // Register event listener
-      registerTriggerListener(trigger);
+      triggers.put(trigger.getName(), trigger);
+      registerTriggerListener(adapter);
 
       return null;
     });
@@ -3382,12 +3385,18 @@ public class LocalSchema implements Schema {
    * Register a trigger as an event listener on the appropriate type.
    */
   private void registerTriggerListener(final Trigger trigger) {
+    registerTriggerListener(newTriggerListenerAdapter(trigger));
+  }
+
+  /**
+   * Builds the listener of a trigger without registering it. Every check that can refuse a trigger is made here (its type exists,
+   * its executor can be built), so a caller that builds it before changing the schema has nothing to undo when it is refused.
+   */
+  private TriggerListenerAdapter newTriggerListenerAdapter(final Trigger trigger) {
     // typeMap(): triggers are restored from inside readConfiguration(), so during a load the type they bind to is
     // one of the graph being assembled, not one of the graph still being served (issue #7961).
-    final LocalDocumentType type = typeMap().get(trigger.getTypeName());
-    if (type == null) {
+    if (!typeMap().containsKey(trigger.getTypeName()))
       throw new SchemaException("Type '" + trigger.getTypeName() + "' not found");
-    }
 
     // Create executor
     final TriggerExecutor executor;
@@ -3401,9 +3410,17 @@ public class LocalSchema implements Schema {
       throw new SchemaException("Unknown trigger action type: " + trigger.getActionType());
     }
 
-    // Create adapter
-    final TriggerListenerAdapter adapter =
-        new TriggerListenerAdapter(database, trigger, executor);
+    return new TriggerListenerAdapter(database, trigger, executor);
+  }
+
+  /**
+   * Registers a listener built by {@link #newTriggerListenerAdapter(Trigger)} on the type of its trigger.
+   */
+  private void registerTriggerListener(final TriggerListenerAdapter adapter) {
+    final Trigger trigger = adapter.getTrigger();
+    final LocalDocumentType type = typeMap().get(trigger.getTypeName());
+    if (type == null)
+      throw new SchemaException("Type '" + trigger.getTypeName() + "' not found");
 
     // Register listener based on timing and event. On the type's TRIGGER registry, not on getEvents(): a trigger fires for
     // the records of every subtype as well, which the type's lineage does at dispatch (issue #10207)
