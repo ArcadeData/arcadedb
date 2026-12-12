@@ -19,6 +19,7 @@
 package com.arcadedb.function.sql.math;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.function.sql.SQLAggregatedFunction;
@@ -38,9 +39,23 @@ public class SQLFunctionMode extends SQLAggregatedFunction {
 
   public static final String NAME = "mode";
 
-  private final Map<Object, Integer> seen     = new HashMap<Object, Integer>();
-  private       int                  max      = 0;
-  private final List<Object>         maxElems = new ArrayList<Object>();
+  /**
+   * Keyed by {@link DistinctNumericKey#canonicalize(Object)}, so values that compare equal are one value (1, 1L and 1.0, 19.9 and
+   * 19.90), as in GROUP BY, DISTINCT and count(DISTINCT) (issue #14264).
+   */
+  private final Map<Object, Occurrences> seen     = new HashMap<>();
+  private       int                      max      = 0;
+  private final List<Object>             maxElems = new ArrayList<>();
+
+  /** How many times a value was seen, and the first value seen under its key: the one reported in the result. */
+  private static final class Occurrences {
+    private final Object first;
+    private       int    times;
+
+    private Occurrences(final Object first) {
+      this.first = first;
+    }
+  }
 
   public SQLFunctionMode() {
     super(NAME);
@@ -61,12 +76,10 @@ public class SQLFunctionMode extends SQLAggregatedFunction {
       final CommandContext context) {
 
     if (MultiValue.isMultiValue(params[0])) {
-      for (final Object o : MultiValue.getMultiValueIterable(params[0])) {
-        max = evaluate(o, 1, seen, maxElems, max);
-      }
-    } else {
-      max = evaluate(params[0], 1, seen, maxElems, max);
-    }
+      for (final Object o : MultiValue.getMultiValueIterable(params[0]))
+        evaluate(o);
+    } else
+      evaluate(params[0]);
     return getResult();
   }
 
@@ -85,22 +98,24 @@ public class SQLFunctionMode extends SQLAggregatedFunction {
     return true;
   }
 
-  private int evaluate(final Object value, final int times, final Map<Object, Integer> iSeen, final List<Object> iMaxElems, int iMax) {
-    if (value != null) {
-      if (iSeen.containsKey(value)) {
-        iSeen.put(value, iSeen.get(value) + times);
-      } else {
-        iSeen.put(value, times);
-      }
-      if (iSeen.get(value) > iMax) {
-        iMax = iSeen.get(value);
-        iMaxElems.clear();
-        iMaxElems.add(value);
-      } else if (iSeen.get(value) == iMax) {
-        iMaxElems.add(value);
-      }
+  private void evaluate(final Object value) {
+    if (value == null)
+      return;
+
+    final Object key = DistinctNumericKey.canonicalize(value);
+    Occurrences occurrences = seen.get(key);
+    if (occurrences == null) {
+      occurrences = new Occurrences(value);
+      seen.put(key, occurrences);
     }
-    return iMax;
+
+    final int count = ++occurrences.times;
+    if (count > max) {
+      max = count;
+      maxElems.clear();
+      maxElems.add(occurrences.first);
+    } else if (count == max)
+      maxElems.add(occurrences.first);
   }
 
   /** Keeps every value it aggregates until the aggregation ends (issue #8591). */
