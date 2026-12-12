@@ -4,7 +4,7 @@
   <div class="d-flex align-items-center px-3 py-2" style="border-bottom: 1px solid var(--border-light);">
     <div class="flex-grow-1 d-flex align-items-center gap-3">
       <span style="font-size: 0.88rem; color: var(--text-secondary);">
-        <i class="fa fa-server" style="color: var(--color-brand); margin-right: 6px;"></i>
+        <i class="fa fa-server" style="color: var(--color-brand-text); margin-right: 6px;"></i>
         Cluster <b id="clusterNameLabel"></b>
         <span id="clusterRoleBadge" class="badge ms-2" style="font-size: 0.7rem;"></span>
         <span id="clusterHealthBadge" class="badge ms-2" style="font-size: 0.7rem;"></span>
@@ -114,7 +114,7 @@
           <div class="card text-center" style="border: 1px solid var(--border-light); border-radius: 10px;">
             <div class="card-body py-2">
               <div style="font-size: 0.72rem; color: var(--text-secondary);">Elections</div>
-              <div id="metricElectionCount" style="font-size: 1.4rem; font-weight: 700; color: var(--color-brand);">-</div>
+              <div id="metricElectionCount" style="font-size: 1.4rem; font-weight: 700; color: var(--color-brand-text);">-</div>
             </div>
           </div>
         </div>
@@ -149,7 +149,7 @@
           <div class="card mb-3" style="border: 1px solid var(--border-light); border-radius: 10px;">
             <div class="card-header py-2 d-flex align-items-center justify-content-between" style="background: var(--bg-hover); border-bottom: 1px solid var(--border-light); border-radius: 10px 10px 0 0;">
               <span>
-                <i class="fas fa-network-wired" style="color: var(--color-brand);"></i>
+                <i class="fas fa-network-wired" style="color: var(--color-brand-text);"></i>
                 <span style="font-weight: 600; font-size: 0.88rem; margin-left: 6px;">Cluster Membership</span>
               </span>
               <button id="btnAddPeer" class="btn btn-sm db-action-btn" data-on-click="addPeerPrompt" style="display:none;" title="Add a new peer to the cluster (leader only)">
@@ -170,7 +170,7 @@
                BOOTSTRAP_FINGERPRINT_ENTRY; the studio-cluster.js script toggles visibility. -->
           <div class="card mb-3" id="clusterBootstrapBaselinesCard" style="display:none; border: 1px solid var(--border-light); border-radius: 10px;">
             <div class="card-header py-2" style="background: var(--bg-secondary); border-bottom: 1px solid var(--border-light); border-radius: 10px 10px 0 0;">
-              <i class="fas fa-fingerprint" style="color: var(--color-brand);"></i>
+              <i class="fas fa-fingerprint" style="color: var(--color-brand-text);"></i>
               <span style="font-weight: 600; font-size: 0.88rem; margin-left: 6px;">Bootstrap Baselines</span>
               <span style="font-size: 0.72rem; color: var(--text-secondary); margin-left: 8px;">
                 — committed at first cluster formation
@@ -210,7 +210,7 @@
                down. Shown on the leader; followers see a hint. Toggled by renderLeadershipControls. -->
           <div class="card mb-3" id="clusterLeadershipCard" style="border: 1px solid var(--border-light); border-radius: 10px;">
             <div class="card-header py-2" style="background: var(--bg-hover); border-bottom: 1px solid var(--border-light); border-radius: 10px 10px 0 0;">
-              <i class="fas fa-crown" style="color: var(--color-brand);"></i>
+              <i class="fas fa-crown" style="color: var(--color-brand-text);"></i>
               <span style="font-weight: 600; font-size: 0.88rem; margin-left: 6px;">Leadership</span>
             </div>
             <div class="card-body py-3">
@@ -238,7 +238,7 @@
                across all peers. Runs from the leader; toggled by renderVerifyConsistency. -->
           <div class="card mb-3" id="clusterVerifyCard" style="display:none; border: 1px solid var(--border-light); border-radius: 10px;">
             <div class="card-header py-2" style="background: var(--bg-hover); border-bottom: 1px solid var(--border-light); border-radius: 10px 10px 0 0;">
-              <i class="fas fa-check-double" style="color: var(--color-brand);"></i>
+              <i class="fas fa-check-double" style="color: var(--color-brand-text);"></i>
               <span style="font-weight: 600; font-size: 0.88rem; margin-left: 6px;">Database Consistency</span>
             </div>
             <div class="card-body py-3">
