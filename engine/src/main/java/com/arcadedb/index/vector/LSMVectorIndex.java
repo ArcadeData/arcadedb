@@ -963,6 +963,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     int newFileId = -1;
     // Whether an HA compaction took over the commit lock of the new file, to keep it until the entry creating the file is accepted
     boolean newFileLockKept = false;
+    // Whether the schema naming the new file could not be written, so the files it replaces must stay (issue #15351)
+    boolean swapNotPersisted = false;
     LSMVectorIndexMutable previousMutable = null;
     LSMVectorIndexCompacted previousCompacted = null;
 
@@ -1119,13 +1121,25 @@ public class LSMVectorIndex implements Index, IndexInternal {
         ((LocalSchema) database.getSchema()).indexRenamed(previousIndexName, this);
 
         ((LocalSchema) database.getSchema()).setMigratedFileId(oldFileId, newFileId);
-        database.getSchema().getEmbedded().saveConfiguration();
+        // Issue #15351: the files replaced below are dropped only once the schema on disk names the new one, as the LSM tree
+        // compaction does (issue #11240). A save that fails or is postponed leaves the schema dirty, so the next transaction end
+        // or the close writes the swap; until then a crash reopens the index on the old file, which therefore has to stay
+        try {
+          database.getSchema().getEmbedded().saveConfigurationOrThrow();
+        } catch (final IOException e) {
+          swapNotPersisted = true;
+          LogManager.instance().log(this, Level.WARNING,
+              "The schema naming the compacted file of vector index '%s' could not be saved (%s): the replaced files are kept",
+              indexName, e.getMessage());
+        }
 
         // Issue #14213: the PQ is named after the data file, and an open looks for it under the name of the file it finds, so it
         // follows the data file once the schema names it (a crash before this point reopens on the old file and finds its PQ).
         // The on-disk path, not getFilePath(): that one keeps the temporary name the file was created under. The graphBuildLock
-        // this build holds serializes every PQ write, so no write races the move.
-        if (pqFile != null)
+        // this build holds serializes every PQ write, so no write races the move. Not moved while the schema on disk still
+        // names the old data file (issue #15351): an open finds the PQ under the old name then, and under the new one the PQ
+        // is only missing, which a rebuild retrains
+        if (pqFile != null && !swapNotPersisted)
           pqFile.relocate(newMutable.getOSFile().getPath());
 
         LogManager.instance().log(this, Level.INFO,
@@ -1142,8 +1156,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // Drop the replaced files OUTSIDE the write lock, as the LSM-tree compaction does: deleteFile also purges
       // their pages from the page cache, and a reader that captured the old component must be able to finish.
-      dropReplacedComponent(previousMutable);
-      dropReplacedComponent(previousCompacted);
+      if (swapNotPersisted)
+        // The schema on disk still names the old data file: a restart reopens the index on it, so it stays (issue #15351)
+        LogManager.instance().log(this, Level.WARNING,
+            "Keeping the files replaced by the compaction of vector index '%s': the schema that replaces them could not be saved",
+            indexName);
+      else {
+        dropReplacedComponent(previousMutable);
+        dropReplacedComponent(previousCompacted);
+      }
 
       return true;
     } finally {
