@@ -22,6 +22,7 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.queryparser.charstream.FastCharStream;
 import org.apache.lucene.queryparser.classic.MultiFieldQueryParser;
+import org.apache.lucene.queryparser.classic.ParseException;
 import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.queryparser.classic.QueryParserConstants;
 import org.apache.lucene.queryparser.classic.QueryParserTokenManager;
@@ -38,6 +39,9 @@ import org.apache.lucene.search.TermRangeQuery;
 import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Builds the parsers of the full-text query syntax. They are Lucene's classic parsers but for two clauses, the regexp
@@ -146,6 +150,136 @@ final class FullTextQueryParsers {
   }
 
   /**
+   * Compiles the pattern of a {@code /pattern/} clause.
+   *
+   * @throws FullTextQueryParseException when the pattern is malformed: it is the caller's mistake, the same as any other query
+   *                                     that does not parse, and a clause that silently matched nothing would also change the
+   *                                     answer of the query around it (issue #14673)
+   */
+  static Pattern compileRegexp(final String regexp) {
+    return compileRegexp(regexp, regexp);
+  }
+
+  /**
+   * Compiles the pattern of a {@code /pattern/} clause once the analyzer folded its literal text (see
+   * {@link #foldRegexpLiterals}).
+   *
+   * @param folded    the pattern to compile
+   * @param asWritten the pattern of the query, which is the one the error names: the caller wrote that one
+   *
+   * @throws FullTextQueryParseException when the pattern is malformed
+   */
+  static Pattern compileRegexp(final String folded, final String asWritten) {
+    try {
+      return Pattern.compile(folded);
+    } catch (final PatternSyntaxException e) {
+      final String foldedTo = folded.equals(asWritten) ? "" : " (folded by the analyzer to /" + folded + "/)";
+      throw new FullTextQueryParseException(
+          "Invalid search query: malformed regular expression /" + asWritten + "/" + foldedTo + ": " + e.getDescription(), e);
+    }
+  }
+
+  /**
+   * Folds the literal text of a regular expression and leaves its syntax as written. The analyzer folds a pattern the way it
+   * folds the tokens it stores (lower-casing, for the standard one), and in a regular expression the case of a letter is syntax
+   * in three places: after a backslash ({@code \D} is the opposite of {@code \d}, {@code \p{L}} is a class and {@code \p{l}} is
+   * none), in the name of a group ({@code (?<Name>} and {@code \k<Name>}) and in the inline flags ({@code (?U)}). Folding the
+   * whole text turned a well-formed pattern into another one, or into one that does not compile (issue #14673). The text between
+   * {@code \Q} and {@code \E} is literal, and is folded.
+   *
+   * @param fold what the analyzer does to a literal text
+   */
+  static String foldRegexpLiterals(final String regexp, final UnaryOperator<String> fold) {
+    if (regexp.indexOf('\\') < 0 && !regexp.contains("(?"))
+      // no syntax a folding can change: the usual pattern
+      return fold.apply(regexp);
+
+    final int length = regexp.length();
+    final StringBuilder folded = new StringBuilder(length);
+    int literalFrom = 0;
+    int i = 0;
+    // a parenthesis is a literal inside a character class: [(?I] is three characters, and the I is folded
+    int classDepth = 0;
+    int firstOfClass = -1;
+    while (i < length) {
+      final char current = regexp.charAt(i);
+      if (current == '[') {
+        classDepth++;
+        // a ] that comes first in a class, or first after its ^, is a literal and does not close it
+        firstOfClass = i + 1 < length && regexp.charAt(i + 1) == '^' ? i + 2 : i + 1;
+      } else if (current == ']' && classDepth > 0 && i != firstOfClass)
+        classDepth--;
+
+      final int end = current == '(' && classDepth > 0 ? i : caseSensitiveSyntaxEnd(regexp, i);
+      if (end == i) {
+        i++;
+        continue;
+      }
+      if (i > literalFrom)
+        folded.append(fold.apply(regexp.substring(literalFrom, i)));
+      folded.append(regexp, i, end);
+      // the escapes before this one were read in pairs, so this backslash is not the second of an escaped backslash
+      final boolean quotation = regexp.charAt(i) == '\\' && end == i + 2 && regexp.charAt(i + 1) == 'Q';
+      i = end;
+      if (quotation) {
+        // literal up to \E, or to the end of the pattern
+        final int closing = regexp.indexOf("\\E", end);
+        final int quotedTo = closing < 0 ? length : closing;
+        if (quotedTo > end)
+          folded.append(fold.apply(regexp.substring(end, quotedTo)));
+        if (closing >= 0)
+          folded.append("\\E");
+        i = closing < 0 ? length : closing + 2;
+      }
+      literalFrom = i;
+    }
+    if (length > literalFrom)
+      folded.append(fold.apply(regexp.substring(literalFrom)));
+    return folded.toString();
+  }
+
+  /**
+   * Where the construct that starts at {@code from} ends, when its letters are syntax: an escape sequence with its argument, the
+   * name of a named group, the inline flags. Answers {@code from} for anything else.
+   */
+  private static int caseSensitiveSyntaxEnd(final String regexp, final int from) {
+    final int length = regexp.length();
+    final char first = regexp.charAt(from);
+    if (first == '\\') {
+      if (from + 1 >= length)
+        return length;
+      final char escaped = regexp.charAt(from + 1);
+      final boolean braced = from + 2 < length && regexp.charAt(from + 2) == '{';
+      return switch (escaped) {
+        case 'p', 'P' -> braced ? endAfter(regexp, '}', from + 3) : Math.min(from + 3, length);
+        case 'x' -> braced ? endAfter(regexp, '}', from + 3) : Math.min(from + 4, length);
+        case 'N' -> braced ? endAfter(regexp, '}', from + 3) : from + 2;
+        case 'k' -> from + 2 < length && regexp.charAt(from + 2) == '<' ? endAfter(regexp, '>', from + 3) : from + 2;
+        case 'u' -> Math.min(from + 6, length);
+        case 'c' -> Math.min(from + 3, length);
+        default -> Character.isHighSurrogate(escaped) ? Math.min(from + 3, length) : from + 2;
+      };
+    }
+    if (first == '(' && from + 1 < length && regexp.charAt(from + 1) == '?') {
+      int end = from + 2;
+      if (end + 1 < length && regexp.charAt(end) == '<' && regexp.charAt(end + 1) != '=' && regexp.charAt(end + 1) != '!')
+        // (?<name>, and not the look-behinds (?<= and (?<!
+        return endAfter(regexp, '>', end + 1);
+      // (?idmsuxU-idmsuxU) and (?idmsuxU-idmsuxU: ; none for (?: (?= (?! (?>
+      while (end < length && (regexp.charAt(end) == '-' || Character.isLetter(regexp.charAt(end))))
+        end++;
+      return end;
+    }
+    return from;
+  }
+
+  /** The position after the first {@code closing} found from {@code from}, or the end of the text when there is none. */
+  private static int endAfter(final String text, final char closing, final int from) {
+    final int found = text.indexOf(closing, from);
+    return found < 0 ? text.length() : found + 1;
+  }
+
+  /**
    * @param defaultField     the field a clause targets when it is not field-qualified
    * @param restrictedFields the fields an unqualified clause is expanded over, or null to leave it on {@code defaultField}
    */
@@ -158,9 +292,13 @@ final class FullTextQueryParsers {
       super(defaultField, analyzer);
     }
 
+    /**
+     * Keeps the pattern as written. Lucene's own method folds the whole text with the analyzer first, the letters of the syntax
+     * included (see {@link #foldRegexpLiterals}): the executor folds the literal text when it matches.
+     */
     @Override
-    protected Query newRegexpQuery(final Term regexp) {
-      return new RegexpClause(regexp);
+    protected Query getRegexpQuery(final String field, final String termStr) {
+      return new RegexpClause(new Term(field, termStr));
     }
 
     @Override
@@ -174,9 +312,11 @@ final class FullTextQueryParsers {
       super(fields, analyzer);
     }
 
+    /** Keeps the pattern as written, as the single-field parser does, once the clause is on one field. */
     @Override
-    protected Query newRegexpQuery(final Term regexp) {
-      return new RegexpClause(regexp);
+    protected Query getRegexpQuery(final String field, final String termStr) throws ParseException {
+      // an unqualified clause: the parent expands it over the fields, and calls back here with each of them
+      return field == null ? super.getRegexpQuery(null, termStr) : new RegexpClause(new Term(field, termStr));
     }
 
     @Override
@@ -221,6 +361,9 @@ final class FullTextQueryParsers {
   static final class RegexpClause extends TermPatternClause {
     private RegexpClause(final Term term) {
       super(term);
+      // Refused while the query is parsed, before any index work. The compiled pattern is not kept: the executor matches
+      // another one, this text with its literals folded by the analyzer of the field the clause is matched on
+      compileRegexp(term.text());
     }
 
     @Override
