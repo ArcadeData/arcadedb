@@ -918,7 +918,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           try {
             final String auth = authorization.getFirst();
 
-            if (auth.startsWith(AUTHORIZATION_BEARER)) {
+            if (hasAuthorizationScheme(auth, AUTHORIZATION_BEARER)) {
               // Bearer token authentication
               final String token = auth.substring(AUTHORIZATION_BEARER.length()).trim();
 
@@ -967,11 +967,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 user = sessionUser;
               }
 
-            } else if (auth.startsWith(AUTHORIZATION_BASIC)) {
+            } else if (hasAuthorizationScheme(auth, AUTHORIZATION_BASIC)) {
               // Basic authentication
               final String authPairClear;
               try {
-                final String authPairCypher = auth.substring(AUTHORIZATION_BASIC.length() + 1);
+                final String authPairCypher = auth.substring(AUTHORIZATION_BASIC.length()).trim();
                 authPairClear = new String(Base64.getDecoder().decode(authPairCypher), DatabaseFactory.getDefaultCharset());
               } catch (final IllegalArgumentException | IndexOutOfBoundsException e) {
                 // A header the client mistyped is a CLIENT error, answered exactly as a header that decodes to
@@ -3004,9 +3004,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   static boolean authenticationNeedsWorkerThread(final HttpServerExchange exchange) {
     final String authorization = exchange.getRequestHeaders().getFirst(Headers.AUTHORIZATION);
-    // Matched the same way the authentication below does - startsWith, not equalsIgnoreCase on a split scheme - so
-    // the dispatch decision and the branch it is taken for cannot drift apart.
-    return authorization != null && authorization.startsWith(AUTHORIZATION_BASIC);
+    // Matched the same way the authentication below does, so the dispatch decision and the branch it is taken for cannot
+    // drift apart.
+    return authorization != null && hasAuthorizationScheme(authorization, AUTHORIZATION_BASIC);
+  }
+
+  /**
+   * Whether an {@code Authorization} header value uses {@code scheme}: the scheme is a token the value starts with, followed by
+   * whitespace or by nothing, and it is matched without regard to case ({@code RFC 9110 11.1}: "the authentication scheme is
+   * case-insensitive"). {@code startsWith("Basic")} refused {@code basic <credentials>}, which many clients send, as an
+   * unsupported scheme, and took {@code BasicX} for Basic.
+   */
+  static boolean hasAuthorizationScheme(final String authorization, final String scheme) {
+    final int length = scheme.length();
+    return authorization != null && authorization.regionMatches(true, 0, scheme, 0, length)
+        && (authorization.length() == length || authorization.charAt(length) == ' ' || authorization.charAt(length) == '\t');
   }
 
   /**
@@ -3029,7 +3041,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   boolean sessionTokenNeedsWorkerThread(final HttpServerExchange exchange) {
     final String authorization = exchange.getRequestHeaders().getFirst(Headers.AUTHORIZATION);
-    if (authorization == null || !authorization.startsWith(AUTHORIZATION_BEARER))
+    if (authorization == null || !hasAuthorizationScheme(authorization, AUTHORIZATION_BEARER))
       return false;
     // Read exactly as the Bearer branch of handleRequest reads it, API tokens first.
     final String token = authorization.substring(AUTHORIZATION_BEARER.length()).trim();
