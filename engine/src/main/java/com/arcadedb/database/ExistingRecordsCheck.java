@@ -33,6 +33,7 @@ import com.arcadedb.utility.TimeBoundRegex;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -231,6 +232,67 @@ public final class ExistingRecordsCheck {
           DocumentValidator.validateStoredValue(document, property, constraints[i]);
         } catch (final ValidationException e) {
           throw new ValidationException(e.getKind(), inheritRefusal(type, superTypeName, document, e.getMessage()));
+        }
+      }
+    }
+  }
+
+  /** The text of the refusal of a change, from the first stored record that violates a declaration it would be held to afterwards. */
+  @FunctionalInterface
+  public interface RefusalMessage {
+    /**
+     * @param document the first violating record
+     * @param violated the declaration it violates
+     * @param reason   what it violates, as the write path says it
+     */
+    String of(Document document, Property violated, String reason);
+  }
+
+  /**
+   * The declarations the records of {@code type} would start being held to if a schema change were made, held against its stored
+   * records (issue #13177): the declaration a property of the type shadowed, once the property is dropped or renamed, or the link that
+   * makes it shadow is severed. A write to a record that violates a declaration it is held to fails whatever it touches, so the change
+   * is refused instead, as the change that declares the same constraint over those records is (#8943, #9112, #12030).
+   * <p>
+   * Only the records of {@code type} itself, not of its sub types: the caller asks each type below it for the declarations of its own,
+   * which differ with what the sub type declares itself. Stops at the first record violating any of {@code properties}.
+   *
+   * @param properties the declarations the records of {@code type} are not held to now
+   * @param message    builds the refusal for the first violating record
+   *
+   * @throws ValidationException naming the first violating record
+   */
+  public static void requireDeclarationsHeld(final Database db, final DocumentType type, final Collection<Property> properties,
+      final RefusalMessage message) {
+    final Property[] checked = new Property[properties.size()];
+    final DocumentValidator.StoredValueConstraints[] constraints = new DocumentValidator.StoredValueConstraints[checked.length];
+    int count = 0;
+    for (final Property property : properties) {
+      final DocumentValidator.StoredValueConstraints c = DocumentValidator.StoredValueConstraints.of(db, property);
+      // Nothing a stored record holds can violate this declaration (e.g. a plain LINK with no flags)
+      if (!property.isMandatory() && !property.isNotNull() && !c.canBeViolatedOn(property))
+        continue;
+      checked[count] = property;
+      constraints[count++] = c;
+    }
+    if (count == 0)
+      return;
+
+    final Iterator<Record> records = db.iterateType(type.getName(), false);
+    while (records.hasNext()) {
+      if (!(records.next() instanceof Document document))
+        continue;
+
+      for (int i = 0; i < count; i++) {
+        final Property property = checked[i];
+        final DocumentValidator.ExistenceConstraint unmet = DocumentValidator.unmetExistenceConstraint(document, property);
+        if (unmet != null)
+          throw new ValidationException(kindOf(unmet),
+              message.of(document, property, DocumentValidator.describeUnmetExistenceConstraint(document, property)));
+        try {
+          DocumentValidator.validateStoredValue(document, property, constraints[i]);
+        } catch (final ValidationException e) {
+          throw new ValidationException(e.getKind(), message.of(document, property, e.getMessage()), e);
         }
       }
     }

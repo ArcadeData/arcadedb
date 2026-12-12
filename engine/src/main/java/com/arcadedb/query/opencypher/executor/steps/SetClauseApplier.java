@@ -51,8 +51,6 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.Property;
-import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -394,7 +392,7 @@ public final class SetClauseApplier {
           final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
           // Assigned on every pass: a re-evaluation after a reload (#8538) can turn a null key into a real one
           keyIsNull[i] = keyValue == null;
-          keys[i] = keyIsNull[i] ? null : keyValue.toString();
+          keys[i] = keyIsNull[i] ? null : propertyKey(keyValue);
         }
         // Coerce and validate HERE so an invalid value rejects the group before any of it has been written (the
         // earlier groups are undone by the rollback of the failed statement's transaction, see apply()).
@@ -468,6 +466,19 @@ public final class SetClauseApplier {
       return;
     throw new TypeMismatchException("TypeError: Type mismatch: expected " + (label ? "Node" : "Node or Relationship") + " but was "
         + CypherFunctionHelper.cypherTypeName(bound));
+  }
+
+  /**
+   * The property name a dynamic key of {@code SET n[key]} or {@code REMOVE n[key]} gives, which only a string can be: a number, a
+   * boolean or a list used to name a property after its {@code toString()} (issue #14510). Neo4j refuses them with this type error.
+   *
+   * @param key the evaluated key, not null
+   */
+  static String propertyKey(final Object key) {
+    if (key instanceof String name)
+      return name;
+    throw new TypeMismatchException("TypeError: Type mismatch: node or relationship property key must be given as String, but was "
+        + CypherFunctionHelper.cypherTypeName(key));
   }
 
   /**
@@ -702,27 +713,7 @@ public final class SetClauseApplier {
   private static boolean writesProperty(final Document doc, final String propertyName, final Object value) {
     if (value == null)
       return doc.has(propertyName);
-    return !CypherValues.equalValues(doc.get(propertyName), asStored(doc, propertyName, value));
-  }
-
-  /**
-   * A number written to a property declared with a type is stored as that type ({@code SET n.price = 1} over a DOUBLE
-   * column stores 1.0), so it is compared in the form the write will give it: the INTEGER 1 is no new value for a stored
-   * 1.0 of a DOUBLE column, while it is for an undeclared property, whose kind the write keeps (issue #12981).
-   */
-  private static Object asStored(final Document doc, final String propertyName, final Object value) {
-    if (!(value instanceof Number))
-      return value;
-    final DocumentType type = doc.getType();
-    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
-    if (property == null)
-      return value;
-    try {
-      return Type.convert(doc.getDatabase(), value, property.getType().getJavaImplementation(doc.getDatabase()), property);
-    } catch (final RuntimeException e) {
-      // a value the declared type cannot take: the write reports why
-      return value;
-    }
+    return !CypherValues.equalValues(doc.get(propertyName), CypherValues.asStored(doc, propertyName, value));
   }
 
   private void applyPropertySet(final SetClause.SetItem item, final Result result,

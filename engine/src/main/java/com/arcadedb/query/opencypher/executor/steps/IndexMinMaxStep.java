@@ -18,16 +18,17 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -134,22 +135,25 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
     // would pass for a label with no values, so fail instead
     final TypeIndex index = type.getIndexByProperties(propertyName);
     if (!(index instanceof RangeIndex))
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "The index on '" + typeName + "." + propertyName + "' is no longer available: re-plan the query");
     // The planner refuses a case-insensitive index, whose key is the folded value (issue #8698): so must a plan that
     // predates one
     if (SelectExecutionPlanner.isIndexCaseInsensitive(index, 0))
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "The index on '" + typeName + "." + propertyName + "' is case-insensitive now: re-plan the query");
 
     if (filter != null)
       return readEndOfRange(context, index, propertyName, max);
 
-    final IndexCursor cursor = index.iterator(!max);
+    // The first entry from the end is the answer, so the stream is never read to its end: the guarded cursor refuses an index a
+    // concurrent DDL is changing instead of answering from the sub-indexes it still has (issue #14062)
+    final IndexCursor cursor = index.iteratorForQuery(!max);
     try {
       while (cursor.hasNext()) {
         try {
-          final Object value = cursor.next().asVertex().get(propertyName);
+          // read as every other openCypher property read: a native temporal is its Cypher temporal (issue #14730)
+          final Object value = TemporalUtil.convertFromStorage(cursor.next().asVertex(), propertyName);
           if (value != null)
             return value;
         } catch (final RecordNotFoundException e) {
@@ -184,7 +188,7 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
         try {
           if (!Boolean.TRUE.equals(filter.evaluateTernary(row, context)))
             continue;
-          final Object value = row.<Vertex>getProperty(variable).get(propertyName);
+          final Object value = TemporalUtil.convertFromStorage(row.<Vertex>getProperty(variable), propertyName);
           if (value != null)
             return value;
         } catch (final RecordNotFoundException e) {

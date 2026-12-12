@@ -56,7 +56,6 @@ import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * Executes Lucene queries against an LSMTreeFullTextIndex.
@@ -1560,16 +1559,14 @@ public class FullTextQueryExecutor {
 
   private void collectRegexpMatches(final RegexpClause query, final Map<RID, AtomicInteger> scoreMap) {
     final String field = query.getTerm().field();
-    final String regexText = normalizeText(field, query.getTerm().text());
+    final String asWritten = query.getTerm().text();
+    // Only the literal text is folded as the stored tokens are: a letter of the syntax keeps its case, or \D would read \d
+    // and \p{L} would not compile (issue #14673)
+    final String regexText = FullTextQueryParsers.foldRegexpLiterals(asWritten, literal -> normalizeText(field, literal));
     if (regexText.isEmpty())
       return;
 
-    final Pattern regex;
-    try {
-      regex = Pattern.compile(regexText);
-    } catch (final PatternSyntaxException e) {
-      return;
-    }
+    final Pattern regex = FullTextQueryParsers.compileRegexp(regexText, asWritten);
 
     // A user-supplied regexp query (/pattern/ syntax) is matched against every token in what is, absent a literal
     // prefix, a full index scan (issue #5886) - one shared deadline for the whole scan, not a fresh one per token,
@@ -1742,7 +1739,8 @@ public class FullTextQueryExecutor {
    * fold identically whatever the analyzer: lower-casing for the standard analyzer, nothing at all for a
    * case-preserving one such as {@code WhitespaceAnalyzer}, where an unconditional {@code toLowerCase} turned
    * {@code Fo*} into a prefix the stored {@code Foo} could never match (issue #7000). This is also what the Lucene
-   * QueryParser itself does for the prefix, wildcard and fuzzy forms; the regexp form it hands over untouched.
+   * QueryParser itself does for the prefix, wildcard and fuzzy forms. The regexp form reaches the executor as written, and
+   * only its literal text goes through here (see {@link FullTextQueryParsers#foldRegexpLiterals}).
    */
   private String normalizeText(final String field, final String text) {
     if (text == null || text.isEmpty())
@@ -1779,26 +1777,39 @@ public class FullTextQueryExecutor {
 
   /**
    * Converts a Lucene-style wildcard pattern (using {@code *} and {@code ?}) to a {@link Pattern}.
-   * Other regex metacharacters in the input are escaped so they match literally.
+   * Other regex metacharacters in the input are escaped so they match literally. As in Lucene's WildcardQuery, the pattern is read
+   * by code point, so a character above U+FFFF is quoted whole instead of as two halves that never match a token, and {@code ?} and
+   * {@code *} match any character, a line terminator included (issue #14672).
    */
   private static Pattern wildcardToRegex(final String wildcard) {
     final StringBuilder sb = new StringBuilder(wildcard.length() + 8);
+    final StringBuilder literal = new StringBuilder();
     sb.append('^');
-    for (int i = 0; i < wildcard.length(); i++) {
-      final char c = wildcard.charAt(i);
-      if (c == '*') {
-        sb.append(".*");
-      } else if (c == '?') {
-        sb.append('.');
-      } else if (c == '\\' && i + 1 < wildcard.length()) {
-        sb.append(Pattern.quote(String.valueOf(wildcard.charAt(i + 1))));
-        i++;
+    for (int i = 0; i < wildcard.length(); ) {
+      int c = wildcard.codePointAt(i);
+      i += Character.charCount(c);
+      if (c == '*' || c == '?') {
+        appendQuoted(sb, literal);
+        sb.append(c == '*' ? ".*" : ".");
       } else {
-        sb.append(Pattern.quote(String.valueOf(c)));
+        if (c == '\\' && i < wildcard.length()) {
+          c = wildcard.codePointAt(i);
+          i += Character.charCount(c);
+        }
+        literal.appendCodePoint(c);
       }
     }
+    appendQuoted(sb, literal);
     sb.append('$');
-    return Pattern.compile(sb.toString());
+    return Pattern.compile(sb.toString(), Pattern.DOTALL);
+  }
+
+  /** Appends the pending literal run of a wildcard pattern as one quoted block, then empties it. */
+  private static void appendQuoted(final StringBuilder sb, final StringBuilder literal) {
+    if (literal.isEmpty())
+      return;
+    sb.append(Pattern.quote(literal.toString()));
+    literal.setLength(0);
   }
 
   @FunctionalInterface

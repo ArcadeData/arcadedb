@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
@@ -94,12 +95,18 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private static final byte   SLOT_FIRST_ITEM              = 2;
   /** A CONTAINS over items that can nest: a one-item operand is its item and also the nested list it spells (issue #11730). */
   private static final byte   SLOT_ITEM_OR_WHOLE           = 3;
+  /** An IN: a multi-value slot whose sub-query rows are read like the scan reads them (issue #14743). */
+  private static final byte   SLOT_IN                      = 4;
   /** {@link #scalarsAsSingletonLists} answer for a scalar no element of the declared type equals: the seek matches nothing. */
   private static final Object[] NO_KEY                     = new Object[0];
 
   protected final String                                         indexName;
-  /** Package-private so a test can observe that a restart released them instead of only dropping the references. */
-  final           List<IndexCursor>                              nextCursors = new ArrayList<>();
+  /**
+   * Package-private so a test can observe that a restart released them instead of only dropping the references. A deque, as the
+   * cursors are taken from the head: an {@code IN} list of m values opens m cursors, and to take each one from the head of an
+   * ArrayList shifted all the others, m * m / 2 copies in total (issue #14564).
+   */
+  final           ArrayDeque<IndexCursor>                        nextCursors = new ArrayDeque<>();
   /**
    * The per-value cursors an {@code IN} condition opens ({@link #processInCondition()} hands each to
    * {@code customIterator} rather than to {@code nextCursors}). Held here only so {@link #releaseCursors()} can close
@@ -686,52 +693,59 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final EqualsCompareOperator equals = new EqualsCompareOperator();
     if (MultiValue.isMultiValue(rightValue)) {
       customIterator = new MultiIterator<>();
-      for (final Object item : MultiValue.getMultiValueIterable(rightValue)) {
-        final IndexCursor localCursor = createCursor(equals, unwrapSubQueryResult(item), context);
-        if (localCursor == null)
-          // This IN-list item has no defined ordering against the index's declared key type (e.g. a non-numeric
-          // String item against a numeric column): it matches no indexed row, consistent with the other operators
-          // (#5900). Skip it rather than adding a cursor-less sub-iterator that NPEs on the first hasNext()/close().
-          continue;
-        customCursors.add(localCursor);
-
-        customIterator.addIterator(new Iterator<Map.Entry>() {
-          @Override
-          public boolean hasNext() {
-            return localCursor.hasNext();
-          }
-
-          @Override
-          public Map.Entry next() {
-            if (!localCursor.hasNext()) {
-              throw new NoSuchElementException();
-            }
-            final Identifiable value = localCursor.next();
-            return new Map.Entry() {
-
-              @Override
-              public Object getKey() {
-                return item;
-              }
-
-              @Override
-              public Object getValue() {
-                return value;
-              }
-
-              @Override
-              public Object setValue(final Object value) {
-                return null;
-              }
-            };
-          }
-        });
-      }
+      // A sub-query row is read as the type-target path reads it (issue #14743). The items of a list row are keys of their own on
+      // a single-property index only: on a composite index a list is the key, one item per indexed property
+      final boolean expandItems = index.getPropertyNames().size() == 1;
+      final Consumer<Object> lookUp = key -> addInCursor(equals, key);
+      for (final Object item : MultiValue.getMultiValueIterable(rightValue))
+        forEachInKey(item, expandItems, lookUp);
       customIterator.reset();
     } else {
       cursor = createCursor(equals, unwrapSubQueryResult(rightValue), context);
     }
     fetchNextEntry();
+  }
+
+  private void addInCursor(final EqualsCompareOperator equals, final Object key) {
+    final IndexCursor localCursor = createCursor(equals, key, context);
+    if (localCursor == null)
+      // This IN-list item has no defined ordering against the index's declared key type (e.g. a non-numeric
+      // String item against a numeric column): it matches no indexed row, consistent with the other operators
+      // (#5900). Skip it rather than adding a cursor-less sub-iterator that NPEs on the first hasNext()/close().
+      return;
+    customCursors.add(localCursor);
+
+    customIterator.addIterator(new Iterator<Map.Entry>() {
+      @Override
+      public boolean hasNext() {
+        return localCursor.hasNext();
+      }
+
+      @Override
+      public Map.Entry next() {
+        if (!localCursor.hasNext()) {
+          throw new NoSuchElementException();
+        }
+        final Identifiable value = localCursor.next();
+        return new Map.Entry() {
+
+          @Override
+          public Object getKey() {
+            return key;
+          }
+
+          @Override
+          public Object getValue() {
+            return value;
+          }
+
+          @Override
+          public Object setValue(final Object value) {
+            return null;
+          }
+        };
+      }
+    });
   }
 
   /**
@@ -776,6 +790,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       return SLOT_ITEM_OR_WHOLE;
     if (exp instanceof ContainsAllCondition || exp instanceof ContainsCondition)
       return SLOT_FIRST_ITEM;
+    if (exp instanceof InCondition)
+      return SLOT_IN;
     return SLOT_MULTI_VALUE;
   }
 
@@ -1569,7 +1585,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final boolean firstItem = slotKind == SLOT_FIRST_ITEM || slotKind == SLOT_ITEM_OR_WHOLE;
     Object value = firstItem ? unwrapSubQueryResult(ContainsAllCondition.firstLookupItem(keyValue)) : keyValue;
     final Expression nextElementInKey = firstItem ? toExpression(value) : keyExpression;
-    boolean expand = slotKind == SLOT_MULTI_VALUE && !(value instanceof Identifiable) && MultiValue.isMultiValue(value);
+    boolean expand = (slotKind == SLOT_MULTI_VALUE || slotKind == SLOT_IN) && !(value instanceof Identifiable) && MultiValue.isMultiValue(value);
     if (slotKind == SLOT_ITEM_OR_WHOLE && (keyValue instanceof Collection || MultiValue.isSequenceArray(keyValue))) {
       // `tags CONTAINS [3]` holds for the element 3 and for the element [3], which the index keys apart: one lookup each. The
       // planner hands a one-item operand only; a sub-query row stays one lookup, as it was (a link held in a nested list is keyed
@@ -1590,14 +1606,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       // element count (#6640: a 15,000-value IN() on an indexed property took ~10s here alone).
       final PCollection tail = key.copy();
       tail.getExpressions().removeFirst();
-      for (final Object elemInKey : MultiValue.getMultiValueIterable(value)) {
-        final PCollection newHead = new PCollection();
-        for (final Expression exp : head.getExpressions())
-          newHead.add(exp.copy());
-
-        newHead.add(toExpression(unwrapSubQueryResult(elemInKey)));
-        result.addAll(cartesianProduct(newHead, tail, slotKinds));
-      }
+      if (slotKind == SLOT_IN) {
+        // A sub-query row of an IN is read the way the scan reads it: its first column and, for a list, each item (issue #14743)
+        final Consumer<Object> lookUp = inKey -> result.addAll(cartesianProduct(withKey(head, inKey), tail, slotKinds));
+        for (final Object elemInKey : MultiValue.getMultiValueIterable(value))
+          forEachInKey(elemInKey, true, lookUp);
+      } else
+        for (final Object elemInKey : MultiValue.getMultiValueIterable(value))
+          result.addAll(cartesianProduct(withKey(head, unwrapSubQueryResult(elemInKey)), tail, slotKinds));
       return result;
     } else {
       final PCollection newHead = new PCollection();
@@ -1616,14 +1632,56 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return new ValueExpression(value);
   }
 
+  private PCollection withKey(final PCollection head, final Object keyValue) {
+    final PCollection newHead = new PCollection();
+    for (final Expression exp : head.getExpressions())
+      newHead.add(exp.copy());
+    newHead.add(toExpression(keyValue));
+    return newHead;
+  }
+
   /**
-   * Unwraps a Result object from a subquery when it has exactly one property.
+   * Hands {@code action} every index key one value of the right side of an {@code IN} stands for, read the way the scan reads it
+   * ({@code QueryOperatorEquals.comparesValues}), so that the answer does not depend on whether the property is indexed (issue
+   * #14743). A record row of a sub-query is its record (issue #14255). A projection row is the value of its first column, whatever
+   * the other columns hold, and also each non-null item of that value when it is a list or an array and {@code expandItems} is
+   * set: the scan matches a list row item by item. A map stays one value (#14729). A row with no column, or whose first column is
+   * null, matches nothing on the scan and has no key. Any other value (a literal or a parameter item) is its own key.
+   */
+  private static void forEachInKey(final Object value, final boolean expandItems, final Consumer<Object> action) {
+    if (!(value instanceof Result row)) {
+      action.accept(value);
+      return;
+    }
+    if (row.isElement()) {
+      action.accept(row.getElement().get());
+      return;
+    }
+    final Set<String> propertyNames = row.getPropertyNames();
+    if (propertyNames.isEmpty())
+      return;
+    final Object first = row.getProperty(propertyNames.iterator().next());
+    if (first == null)
+      return;
+    action.accept(first);
+    if (expandItems && (first instanceof Collection || MultiValue.isSequenceArray(first)))
+      for (final Object item : MultiValue.getMultiValueIterable(first))
+        if (item != null)
+          action.accept(item);
+  }
+
+  /**
+   * Unwraps a Result object from a subquery: an element to its record, a projection when it has exactly one property.
    * This is needed when IN (SELECT ...) results are used as index keys: the index stores
    * the raw property value (e.g. "hello"), but the subquery returns Result objects like
    * {name: "hello"}. Without unwrapping, the index lookup would fail to find any match.
    */
   private static Object unwrapSubQueryResult(final Object item) {
-    if (item instanceof Result result && !result.isElement()) {
+    if (item instanceof Result result) {
+      // a record of the subquery (IN (SELECT FROM Target)) is the record a LINK key holds: the Result around it is no key
+      // of any type and matched nothing, while the scan compares the record (issue #14255)
+      if (result.isElement())
+        return result.getElement().get();
       final Set<String> propertyNames = result.getPropertyNames();
       if (propertyNames.size() == 1)
         return result.getProperty(propertyNames.iterator().next());
@@ -1712,6 +1770,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if (!"key".equalsIgnoreCase(key.toString()))
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
 
+    if (!index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
+
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
@@ -1788,6 +1849,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object value, final CommandContext context) {
     // TODO: WHAT TO DO WITH ASC ORDER?
+    final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
+    final boolean upper = operator instanceof LeOperator || operator instanceof LtOperator;
+    // refused before the bound is read, so the statement is refused whatever its value is. Any other operator than a range keeps
+    // its own answer below (issue #14523)
+    if ((lower || upper) && !index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
 
     final Object[] values = indexKeyOf(index, value);
 
@@ -1795,8 +1862,6 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     // the same keys, item by item for a composite key (issue #14522). Before the conversion check, which refuses a bound past the
     // range of the key type
     final byte[] keyTypes = binaryKeyTypes();
-    final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
-    final boolean upper = operator instanceof LeOperator || operator instanceof LtOperator;
     if (namesNoKey(keyTypes, values))
       return null;
     if (!(lower || upper)) {
@@ -1839,6 +1904,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    */
   static boolean namesNoKey(final byte[] keyTypes, final Object[] key) {
     return keyTypes != null && key != null && key.length > keyTypes.length;
+  }
+
+  /**
+   * A range on an index without ordered iterations (a HASH index) is the statement's error, as the index target without a
+   * condition is, not a server error (issue #14523).
+   */
+  static CommandSemanticException rangeNotSupported(final Index index) {
+    // the condition is not quoted: a SELECT holds it with its literals already replaced by internal parameters
+    return new CommandSemanticException("Index " + index.getName() + " (" + index.getType()
+        + ") does not support a range condition on key (>, >=, <, <=, BETWEEN): it has no ordered iterations");
   }
 
   /**

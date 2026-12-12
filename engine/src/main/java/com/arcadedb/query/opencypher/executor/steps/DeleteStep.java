@@ -522,8 +522,13 @@ public class DeleteStep extends AbstractExecutionStep {
     if (!deletedVars.isEmpty() && inputResult instanceof ResultInternal mutableResult) {
       // The marker keeps the identity the entity had, which id() and elementId() still answer (issue #13582), and
       // the type of a relationship, which type() still answers
-      for (final String var : deletedVars)
-        mutableResult.setProperty(var, DeletedEntityMarker.of(mutableResult.getProperty(var)));
+      for (final String var : deletedVars) {
+        final Object value = mutableResult.getProperty(var);
+        // A path stays a path: its length and structure still answer, and its members read as deleted through the view the row
+        // is served with (issue #14545), as they do through another alias of it
+        if (!(value instanceof TraversalPath))
+          mutableResult.setProperty(var, DeletedEntityMarker.of(value));
+      }
     }
   }
 

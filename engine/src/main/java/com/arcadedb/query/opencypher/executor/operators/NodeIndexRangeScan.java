@@ -28,7 +28,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IntegralKeyBound;
-import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -57,9 +57,11 @@ import com.arcadedb.serializer.BinaryTypes;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.Consumer;
 
@@ -560,7 +562,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         if (nullKeysDone)
           return true;
         if (nullKeyCursor == null)
-          nullKeyCursor = range.index().iterator(true);
+          nullKeyCursor = range.index().iteratorForQuery(true);
         boolean reachedValues = false;
         while (buffer.size() < n && nullKeyCursor.hasNext()) {
           guard.check();
@@ -842,7 +844,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /** The index a pass over the range reads and the bounds it reads between, with the parameters bound. */
-  private record Range(RangeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
+  private record Range(TypeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
                        boolean upperInclusive) {
   }
 
@@ -868,16 +870,13 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     if (typeIndex == null)
       // The planner picked an index the schema no longer offers. An empty result set here would
       // silently drop rows the query must return, so fail instead.
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
-
-    if (!(typeIndex instanceof RangeIndex rangeIndex))
-      return null;
 
     // A hash index is a RangeIndex by type only: the planner never offers one to a range (issue #8835), so a plan that
     // reaches it was built before the schema changed
     if (!typeIndex.supportsOrderedIterations())
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' cannot be read in key order now: re-plan the query");
 
     // Resolve bounds from predicates (may involve parameter resolution)
@@ -885,7 +884,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     // No bound is a range of a case-insensitive index, whose keys are case-folded (issues #8666, #8699), and the scan
     // does not re-check what it consumes: the planner never anchors on one, so this plan predates the index
     if (foldedKeys && !predicates.isEmpty())
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is case-insensitive now: re-plan the query");
     Object lowerBound = null;
     boolean lowerInclusive = false;
@@ -935,6 +934,22 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     // bound: it moves onto the key that bounds the same keys, inclusive, or matches none (issue #9021). The leading column of
     // a composite index takes it too, as a prefix bound
     final Type[] keyTypes = typeIndex.getKeyTypes();
+    // An infinite or NaN DOUBLE (FLOAT) bound has no DECIMAL key: the index would refuse to convert it and match nothing, where the
+    // comparison of the query orders it against every decimal (issue #13368). Negative infinity below and positive infinity above
+    // hold for every decimal and bound nothing, the opposite ones and NaN hold for none. A dropped bound reads the null keys no more
+    // than an absent one does
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
+      if (lowerBound instanceof Number lower && !Type.isFinite(lower)) {
+        if (lower.doubleValue() != Double.NEGATIVE_INFINITY)
+          return null;
+        lowerBound = null;
+      }
+      if (upperBound instanceof Number upper && !Type.isFinite(upper)) {
+        if (upper.doubleValue() != Double.POSITIVE_INFINITY)
+          return null;
+        upperBound = null;
+      }
+    }
     final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null);
     if (lowerBound != null && IntegralKeyBound.isInexact(leadingKeyType, lowerBound)) {
       final Number mapped = IntegralKeyBound.ceiling(leadingKeyType, (Number) lowerBound);
@@ -968,7 +983,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         && !IntegralKeyBound.isInexact(leadingKeyType, lower) && !IntegralKeyBound.isInexact(leadingKeyType, upper)
         && lower.longValue() > upper.longValue())
       return null;
-    return new Range(rangeIndex, Labels.isInheritedIndex(typeIndex, label), lowerBound, lowerInclusive, upperBound,
+    return new Range(typeIndex, Labels.isInheritedIndex(typeIndex, label), lowerBound, lowerInclusive, upperBound,
         upperInclusive);
   }
 
@@ -978,23 +993,25 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * on to compare it with the bound. A descending pass starts from the upper bound.
    */
   private IndexCursor openCursor(final Range range) {
-    final RangeIndex rangeIndex = range.index();
+    // Through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error,
+    // and a LIMIT or a max() stops at the first row it likes without ever reaching the end of the stream (issue #14062)
+    final TypeIndex index = range.index();
     final Object lowerBound = range.lower();
     final Object upperBound = range.upper();
     if (!ascending)
       return lowerBound == null && upperBound == null ?
-          rangeIndex.iterator(false) :
-          rangeIndex.range(false,
+          index.iteratorForQuery(false) :
+          index.rangeForQuery(false,
               upperBound != null ? new Object[] { upperBound } : null, range.upperInclusive(),
               lowerBound != null ? new Object[] { lowerBound } : null, range.lowerInclusive());
     if (lowerBound == null && upperBound == null)
       // Past the null keys that lead an index holding them (a null key sorts lowest), when they are not read here: the
       // first row is the first value. The skip in fetchMore is only a safety net for a comparator that disagrees
       return nullKeys == NullKeys.SKIPPED_IN_INDEX || nullKeys == NullKeys.PLACED_FROM_INDEX ?
-          rangeIndex.iterator(true, new Object[] { null }, false) : rangeIndex.iterator(true);
+          index.iteratorForQuery(true, new Object[] { null }, false) : index.iteratorForQuery(true);
     if (upperBound == null)
-      return rangeIndex.iterator(true, new Object[] { lowerBound }, range.lowerInclusive());
-    return rangeIndex.range(true,
+      return index.iteratorForQuery(true, new Object[] { lowerBound }, range.lowerInclusive());
+    return index.rangeForQuery(true,
         lowerBound != null ? new Object[] { lowerBound } : null, range.lowerInclusive(),
         new Object[] { upperBound }, range.upperInclusive());
   }
@@ -1007,9 +1024,9 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * bounds the entries READ: the scan reads every entry of the range, a sibling's included, to drop it, so a range the cap
    * stops is no cheaper than the label it would replace whoever its entries belong to.
    * <p>
-   * The refusals of {@link #resolveRange} ("re-plan the query", an index the schema no longer offers) and a timeout are not
-   * caught: the plan was built from the schema this call reads, so a failure here is a statement racing a DDL, which the scan
-   * refuses with the same exception.
+   * The refusals of {@link #resolveRange} ("re-plan the query", an index the schema no longer offers), the stale-index refusal of
+   * the guarded cursor (an index a DDL is changing, issue #14062) and a timeout are not caught: the plan was built from the schema
+   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception.
    *
    * @return the entries of the range, or {@code cap} when it reads that many or more
    */
@@ -1139,13 +1156,18 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * category is treated as compatible so existing typed-index paths are never over-restricted.
    */
   private static boolean boundMatchesIndexKey(final Type indexKeyType, final Object bound) {
-    if (bound == null || indexKeyType == null)
+    if (bound == null)
       return true;
     // A duration is stored as its ISO-8601 text and the index holds that text, so its keys order lexically (P10D before
-    // P2D) where durations compare component by component: no range of keys is the range of durations (issue #9348). The
-    // enclosing filter compares the real values
-    if (bound instanceof CypherDuration || bound instanceof TemporalAmount)
+    // P2D) where durations compare component by component: no range of keys is the range of durations (issue #9348). A list
+    // or a map of an undeclared property is held as its text too, and [] < [2] is no text order (issue #14521); a declared
+    // LIST or MAP key is never a range in SQL either (SelectExecutionPlanner.isWholeCollectionKey). The enclosing filter
+    // compares the real values. Checked before the key type, so an index that reports none cannot let one through
+    if (bound instanceof CypherDuration || bound instanceof TemporalAmount || bound instanceof Collection<?>
+        || bound instanceof Map<?, ?> || bound.getClass().isArray())
       return false;
+    if (indexKeyType == null)
+      return true;
     final int keyCategory = categoryOf(indexKeyType);
     final int boundCategory = categoryOfBound(bound);
     if (keyCategory == 0 || boundCategory == 0)

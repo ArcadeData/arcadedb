@@ -21,6 +21,8 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.opencypher.rewriter.ProjectedOrderByNormalizer;
+
 import java.util.*;
 
 /**
@@ -62,6 +64,23 @@ final class AggregationValidator {
           final WithClause withClause = entry.getTypedClause();
           if (withClause.getWhereClause() != null)
             checkAggregationInWhere(withClause.getWhereClause());
+        } else if (entry.getType() == ClauseEntry.ClauseType.UNWIND) {
+          // The list of an UNWIND is evaluated once per incoming row, with no group to fold: UNWIND collect(n.id) AS m answered
+          // no row and UNWIND [count(*)] AS x answered 1 for every row. Neo4j refuses it (issue #14327)
+          final UnwindClause unwindClause = entry.getTypedClause();
+          if (unwindClause.getListExpression() != null && unwindClause.getListExpression().containsAggregation())
+            throw new CommandParsingException(
+                "InvalidAggregation: Aggregation functions are not allowed in UNWIND, project the aggregate in a WITH before it");
+        } else if (entry.getType() == ClauseEntry.ClauseType.CALL) {
+          // The arguments of a procedure call are evaluated once per incoming row, with no group to fold, and the WHERE after
+          // its YIELD filters rows as the one of a MATCH does. Neo4j refuses an aggregate in both (TCK Call1 [16], issue #14304)
+          final CallClause callClause = entry.getTypedClause();
+          if (callClause.getArguments() != null)
+            for (final Expression argument : callClause.getArguments())
+              if (argument != null && argument.containsAggregation())
+                throw new CommandParsingException(
+                    "InvalidAggregation: Procedure call cannot take an aggregating function as argument, please add a 'WITH' to your statement");
+          checkAggregationInWhere(callClause.getYieldWhere());
         }
       }
     }
@@ -90,46 +109,32 @@ final class AggregationValidator {
 
     // Check for ambiguous aggregation in ORDER BY for aggregating RETURN
     if (statement.getReturnClause() != null && statement.getReturnClause().hasAggregations()
-        && statement.getOrderByClause() != null) {
-      final GroupingScope groupingVars = collectGroupingScope(statement.getReturnClause().getReturnItems(), true);
-      for (final OrderByClause.OrderByItem item : statement.getOrderByClause().getItems()) {
-        final Expression expr = item.getExpressionAST();
-        if (expr != null && expr.containsAggregation())
-          checkMixedAggregation(expr, groupingVars);
-      }
-    }
+        && statement.getOrderByClause() != null)
+      checkAggregatingOrderBy(statement.getOrderByClause(), statement.getReturnClause().getReturnItems());
 
     // Check for ambiguous aggregation in ORDER BY for aggregating WITH
-    for (final WithClause withClause : statement.getWithClauses()) {
-      if (withClause.hasAggregations() && withClause.getOrderByClause() != null) {
-        final GroupingScope groupingVars = collectGroupingScope(withClause.getItems(), true);
-        // Collect projected names and expression texts for non-projected aggregation check
-        final Set<String> projectedNames = new HashSet<>();
-        for (final ReturnClause.ReturnItem projItem : withClause.getItems()) {
-          projectedNames.add(projItem.getOutputName());
-          if (projItem.getAlias() != null)
-            projectedNames.add(projItem.getAlias());
-          // Also add the expression text so ORDER BY sum(x) matches WITH sum(x) AS s
-          if (projItem.getExpression() != null) {
-            final String exprText = projItem.getExpression().getText();
-            if (exprText != null)
-              projectedNames.add(exprText);
-          }
-        }
-        for (final OrderByClause.OrderByItem item : withClause.getOrderByClause().getItems()) {
-          final Expression expr = item.getExpressionAST();
-          if (expr == null)
-            continue;
-          // Check for non-projected aggregation function in ORDER BY
-          if (expr instanceof FunctionCallExpression && ((FunctionCallExpression) expr).isAggregation()) {
-            final String exprText = expr.getText();
-            if (exprText != null && !projectedNames.contains(exprText))
-              throw new CommandSemanticException("UndefinedVariable: Aggregation in ORDER BY is not projected");
-          }
-          if (expr.containsAggregation())
-            checkMixedAggregation(expr, groupingVars);
-        }
-      }
+    for (final WithClause withClause : statement.getWithClauses())
+      if (withClause.hasAggregations() && withClause.getOrderByClause() != null)
+        checkAggregatingOrderBy(withClause.getOrderByClause(), withClause.getItems());
+  }
+
+  /**
+   * The ORDER BY of an aggregating projection: a key that holds an aggregate may mix it only with grouping keys, and each of its
+   * aggregates must be computed by an item of the projection on its own, as Neo4j requires ("If an aggregation expression is used
+   * in order by, it also needs to be a projection item on its own"). After the projection such an aggregate has no group value
+   * to sort on: it used to be accepted after a RETURN, and after a WITH unless it was the whole key, and sorted nothing (issue
+   * #14543). Function names match whatever their case: {@code ORDER BY COUNT(*) + 0} reads the projected {@code count(*)}.
+   */
+  private static void checkAggregatingOrderBy(final OrderByClause orderBy, final List<ReturnClause.ReturnItem> items) {
+    final GroupingScope groupingVars = collectGroupingScope(items, true);
+    for (final OrderByClause.OrderByItem item : orderBy.getItems()) {
+      final Expression expr = item.getExpressionAST();
+      if (expr == null || !expr.containsAggregation())
+        continue;
+      checkMixedAggregation(expr, groupingVars);
+      if (ProjectedOrderByNormalizer.hasUnresolvedAggregate(expr, items))
+        throw new CommandSemanticException("UndefinedVariable: Aggregation in ORDER BY is not projected: '" + expr.getText()
+            + "'. An aggregation used in ORDER BY must also be a projection item on its own");
     }
   }
 

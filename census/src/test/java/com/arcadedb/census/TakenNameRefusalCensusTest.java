@@ -81,6 +81,7 @@ class TakenNameRefusalCensusTest {
       Map.entry("query/opencypher/parser/VariableBindingValidator#checkCreateRebinding", VARIABLE),//
       Map.entry("query/opencypher/parser/VariableBindingValidator#checkMergeRebinding", VARIABLE),//
       Map.entry("query/opencypher/parser/VariableBindingValidator#checkRelationshipAndPathVariablesAreNew", VARIABLE),//
+      Map.entry("query/opencypher/parser/VariableBindingValidator#checkNoRepeatRedefinedInPath", VARIABLE),//
       Map.entry("query/opencypher/parser/CypherSemanticValidator#declareVar", VARIABLE),//
       Map.entry("query/opencypher/parser/FunctionArgumentValidator$FunctionArgumentChecks#checkUsedAs", VARIABLE),//
       Map.entry("query/opencypher/procedures/db/VectorSearchClauseProcedure#execute", "SEARCH ... SCORE AS naming a variable an "

@@ -77,7 +77,7 @@ final class FlatVectorCache {
   /**
    * Largest chunk of components, in floats (4 MB). Bounds every allocation the cache makes, whatever its capacity, and is
    * the granularity the heap is claimed in: an index of a few hundred wide vectors costs one chunk, not the slots its
-   * capacity floor provides for (8,192 slots of 1536 dimensions would be 50 MB).
+   * capacity floor provides for (1,024 slots of 1536 dimensions would be 6 MB).
    */
   static final int MAX_CHUNK_FLOATS = 1 << 20;
   /** Largest capacity, in vectors: a slot is up to two longs of {@link #slots}, whose length must fit an int. */

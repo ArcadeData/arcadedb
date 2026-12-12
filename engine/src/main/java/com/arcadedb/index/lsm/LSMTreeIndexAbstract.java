@@ -30,6 +30,7 @@ import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.SourceText;
@@ -705,6 +706,9 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     if (keys == null)
       return null;
 
+    final LSMTreeIndex main = mainIndex;
+    final String typeName = main != null ? main.getTypeName() : null;
+    final List<String> propertyNames = main != null ? main.getPropertyNames() : null;
     final Object[] convertedKeys = new Object[keys.length];
     for (int i = 0; i < keys.length; ++i) {
       if (keys[i] == null)
@@ -716,17 +720,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       // record fail CREATE INDEX outright (issue #8090, which made convert() itself strict). NOT convertOrNull():
       // that would extend the same mercy to every other mismatch, silently indexing a non-numeric string under a
       // null LONG key where it has always failed the build.
-      final Object key = keys[i];
-      if (keyTypes[i] == BinaryTypes.TYPE_STRING && (key instanceof Double || key instanceof Float || key instanceof BigDecimal)
-          && isUndeclaredProperty(i))
-        // one number is one key whatever type it was written with, on a property whose values keep their own types (issue #8993)
-        convertedKeys[i] = Type.canonicalNumberKey(key);
-      else if (keyTypes[i] == BinaryTypes.TYPE_STRING && (key instanceof Collection || key.getClass().isArray())
-          && isUndeclaredProperty(i))
-        // the same for the numbers in a list or an array, nested ones too: [1.0] and [1] are one key (issue #11578)
-        convertedKeys[i] = Type.canonicalListKey(key);
-      else
-        convertedKeys[i] = Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyTypes[i]));
+      convertedKeys[i] = convertKey(database, keys[i], keyTypes[i], typeName, propertyNames, i);
 
       if (convertedKeys[i] instanceof String string && caseInsensitiveKeys != null && i < caseInsensitiveKeys.length
           && caseInsensitiveKeys[i])
@@ -869,13 +863,36 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return c >= '0' && c <= '9';
   }
 
+  /**
+   * One key converted to the key type of an index, the same for the LSM_TREE and the HASH index (issue #14794). On a STRING key of
+   * a property whose values keep their own types (a list or a map with no declared item type, a Cypher property nothing declares),
+   * one number is one key whatever type it was written with (issue #8993), and so are the numbers in a list or an array, nested
+   * ones too: [1.0] and [1] are one key (issue #11578). The cheap type tests come before the schema lookup.
+   */
+  public static Object convertKey(final DatabaseInternal database, final Object key, final byte keyType, final String typeName,
+      final List<String> propertyNames, final int keyIndex) {
+    if (keyType == BinaryTypes.TYPE_STRING) {
+      if ((key instanceof Double || key instanceof Float || key instanceof BigDecimal) && isUndeclaredProperty(database, typeName,
+          propertyNames, keyIndex))
+        return Type.canonicalNumberKey(key);
+      if ((key instanceof Collection || key.getClass().isArray()) && isUndeclaredProperty(database, typeName, propertyNames, keyIndex))
+        return Type.canonicalListKey(key);
+    }
+    return Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
+  }
+
   /** True when the schema declares no property for the i-th key: the Cypher fallback of an index created before any value existed. */
   private boolean isUndeclaredProperty(final int keyIndex) {
     final LSMTreeIndex main = mainIndex;
-    if (main == null || main.getTypeName() == null || main.getPropertyNames() == null || keyIndex >= main.getPropertyNames().size())
+    return main != null && isUndeclaredProperty(database, main.getTypeName(), main.getPropertyNames(), keyIndex);
+  }
+
+  private static boolean isUndeclaredProperty(final DatabaseInternal database, final String typeName,
+      final List<String> propertyNames, final int keyIndex) {
+    if (typeName == null || propertyNames == null || keyIndex >= propertyNames.size())
       return false;
-    final DocumentType type = database.getSchema().getTypeOrNull(main.getTypeName());
-    return type != null && type.getPolymorphicPropertyIfExists(main.getPropertyNames().get(keyIndex)) == null;
+    final DocumentType type = database.getSchema().getTypeOrNull(typeName);
+    return type != null && type.getPolymorphicPropertyIfExists(propertyNames.get(keyIndex)) == null;
   }
 
   protected Object[] getPageKeyRange(final BasePage currentPage) {
@@ -1186,6 +1203,20 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return currentPage.readByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE) == 1;
   }
 
+  /**
+   * True when the page reads as one that was never written (issue #14428): the free position of its values, the first integer of
+   * the page, is 0. Every page of an index file is created with {@code getMaxContentSize()} there and only moves down to the end of
+   * its header, so the file has no never-written holes, and a page that reads as blank means the storage returned zeros for a region
+   * that held data.
+   * <p>
+   * The version is NOT a criterion: a zero image copied into a new file by the swap of a compaction takes a version there, and the
+   * last data page of every compacted series is written with version 0 (only the root page of a series is versioned by
+   * {@link LSMTreeIndexCompactedStreamWriter#finishSeries}).
+   */
+  protected boolean isBlankPage(final BasePage currentPage) {
+    return getValuesFreePosition(currentPage) == 0;
+  }
+
   protected void setMutable(final MutablePage currentPage, final boolean mutable) {
     currentPage.writeByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE, (byte) (mutable ? 1 : 0));
   }
@@ -1205,7 +1236,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     if (keys != null)
       for (int i = 0; i < keys.length; ++i)
         if (keys[i] == null)
-          throw new IllegalArgumentException(
+          throw new NullIndexKeyException(
               "Indexed key " + typeName + propertyNames + " cannot be NULL (" + Arrays.toString(keys) + ")");
   }
 

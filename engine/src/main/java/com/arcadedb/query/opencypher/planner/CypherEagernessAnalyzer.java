@@ -23,10 +23,13 @@ import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CollectExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.DeleteClause;
+import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
@@ -60,6 +63,8 @@ import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
 
 import java.util.AbstractSet;
 import java.util.ArrayList;
@@ -101,6 +106,10 @@ import java.util.function.Consumer;
  * {@code MATCH (a)-[:KNOWS]->(b) CREATE (a)-[:SCORED]->(b)} writes a type no pattern reads, so both keep
  * their streaming, bounded-memory profile. A write procedure is opaque - it can create anything - so it
  * conflicts with any read at all.
+ * <p>
+ * <b>A read of a label reads the types under it.</b> A node of a type that extends {@code A}, or of a label combination that
+ * holds such a type, is a node of {@code A}, so the label a write gives a node is weighed with the types it extends and not by
+ * its name only (see {@link #isReadNodeLabel}).
  * <p>
  * <b>Read state is never narrowed by a WITH.</b> Rows out of a MATCH still flow one at a time through a
  * plain {@code WITH n, m}, so the enumeration behind it is just as open as before; only a WITH that
@@ -189,6 +198,8 @@ public final class CypherEagernessAnalyzer {
   // The parameters of the execution being planned, or null: an UNWIND of a parameter that holds no record binds a variable no
   // record write can change, as an UNWIND of a literal list does (issue #12640)
   private final Map<String, Object> parameters;
+  // The schema of the database the statement runs on, or null: it says which labels a node of a given label holds besides it
+  private final Schema              schema;
   // Whether observeClause() collects anything: what it collects is read only to weigh a property write against, and a statement
   // with no write clause has none, so for it the walk of every clause's expressions is pure planning cost (issue #11323)
   private final boolean             tracksPropertyReads;
@@ -206,12 +217,13 @@ public final class CypherEagernessAnalyzer {
 
   /** An analyzer that weighs every write it is asked about: the shape of a statement it is not told about. */
   public CypherEagernessAnalyzer() {
-    this(true, null);
+    this(true, null, null);
   }
 
-  private CypherEagernessAnalyzer(final boolean tracksPropertyReads, final Map<String, Object> parameters) {
+  private CypherEagernessAnalyzer(final boolean tracksPropertyReads, final Map<String, Object> parameters, final Schema schema) {
     this.tracksPropertyReads = tracksPropertyReads;
     this.parameters = parameters;
+    this.schema = schema;
     // Only observeClause() adds to these: an analyzer that tracks nothing shares the empty collections, which read as empty
     // and clear as a no-op, instead of allocating five per planning (issue #11323)
     if (tracksPropertyReads) {
@@ -243,9 +255,11 @@ public final class CypherEagernessAnalyzer {
    * execution paid about 1.2 KB and 13% of its time for it (issue #11323).
    *
    * @param parameters the parameters of the execution being planned, or null when the plan does not depend on them
+   * @param schema     the schema of the database the statement runs on, or null to weigh the labels by their names only
    */
-  public static CypherEagernessAnalyzer forStatement(final CypherStatement statement, final Map<String, Object> parameters) {
-    return new CypherEagernessAnalyzer(statement == null || !statement.isReadOnly(), parameters);
+  public static CypherEagernessAnalyzer forStatement(final CypherStatement statement, final Map<String, Object> parameters,
+      final Schema schema) {
+    return new CypherEagernessAnalyzer(statement == null || !statement.isReadOnly(), parameters, schema);
   }
 
   /**
@@ -1164,9 +1178,13 @@ public final class CypherEagernessAnalyzer {
     return variable != null && boundVariables != null && boundVariables.contains(variable);
   }
 
-  /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */
+  /**
+   * A FOREACH whose body, at any nesting depth, writes, creates or deletes what a MERGE before it matches on. Each clause of the
+   * body is weighed as the same clause of the outer statement would be: its own check answers whether the MERGE reads what it
+   * touches, so a MERGE that reads no key nor label (an unlabelled node) is still weighed against what a body creates.
+   */
   public boolean needsBarrierAfterMerge(final ForeachClause foreachClause) {
-    if (foreachClause == null || !mergeReadsAnything())
+    if (foreachClause == null || !mergePending)
       return false;
     for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
       final boolean conflicts = switch (innerClause.getType()) {
@@ -1174,6 +1192,8 @@ public final class CypherEagernessAnalyzer {
         case REMOVE -> needsBarrierAfterMerge((RemoveClause) innerClause.getClause());
         case MERGE -> needsBarrierAfterMerge((MergeClause) innerClause.getClause());
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) innerClause.getClause());
+        // what the body of a row creates is matched by the MERGE of a later one (issue #14473)
+        case CREATE -> needsBarrierAfterMerge((CreateClause) innerClause.getClause(), null);
         // the DELETE of a row removes what the MERGE of a later one looks up (issue #14502)
         case DELETE -> needsBarrierAfterMerge((DeleteClause) innerClause.getClause());
         default -> false;
@@ -1378,21 +1398,19 @@ public final class CypherEagernessAnalyzer {
    * that names it as a creation only ever keeps a barrier that is not strictly needed, never drops one.
    */
   public boolean needsBarrier(final ForeachClause foreachClause, final Set<String> boundVariables) {
-    return needsBarrier(foreachClause, boundVariables, Set.of(), false);
+    return needsBarrier(foreachClause, boundVariables, Set.of());
   }
 
   /**
-   * @param shadowed       the names a {@code CALL} body binds itself, so a label write through one of them is not a write through the
-   *                       outer variable of the same name
-   * @param mergeInFlight  whether the label actions of a MERGE in the body conflict with any read in flight, as a SET does: a body
-   *                       of a {@code CALL} subquery is weighed so, a MERGE of the outer statement by its own pattern
+   * @param shadowed the names a {@code CALL} body binds itself, so a label write through one of them is not a write through the
+   *                 outer variable of the same name
    */
-  private boolean needsBarrier(final ForeachClause foreachClause, final Set<String> boundVariables, final Set<String> shadowed,
-      final boolean mergeInFlight) {
+  private boolean needsBarrier(final ForeachClause foreachClause, final Set<String> boundVariables, final Set<String> shadowed) {
     if (foreachClause == null)
       return false;
-    // a label write of the body rewrites the vertex as a SET or a REMOVE of the outer query does (issue #13655)
-    if (foreachWritesConflictingLabel(foreachClause, shadowed, mergeInFlight))
+    // a label write of the body rewrites the vertex as a SET or a REMOVE of the outer query does (issue #13655), and so does the
+    // label action of a MERGE of the body (issue #14873)
+    if (foreachWritesConflictingLabel(foreachClause, shadowed))
       return true;
     if (!anyRead)
       return false;
@@ -1407,7 +1425,7 @@ public final class CypherEagernessAnalyzer {
           return true;
         break;
       case FOREACH:
-        if (needsBarrier((ForeachClause) innerClause.getClause(), boundVariables, shadowed, mergeInFlight))
+        if (needsBarrier((ForeachClause) innerClause.getClause(), boundVariables, shadowed))
           return true;
         break;
       default:
@@ -1431,9 +1449,9 @@ public final class CypherEagernessAnalyzer {
    * kept no clause order cannot be weighed and conflicts with every read in flight.
    * <p>
    * A label write is a rewrite of the vertex under another type, so any read in flight conflicts with it, whether it is a SET,
-   * a REMOVE or the {@code ON CREATE SET} / {@code ON MATCH SET} of a MERGE of the body: unlike the MERGE of the outer
-   * statement, whose pattern is weighed on its own, the label action of a body MERGE can rewrite the node that the read in flight
-   * enumerates ({@code MATCH (n:A) CALL { WITH n MERGE (:B {k: 1}) ON MATCH SET n:C }} answered 2899 rows for 1500 nodes).
+   * a REMOVE or the {@code ON CREATE SET} / {@code ON MATCH SET} of a MERGE of the body: the label action of a body MERGE can
+   * rewrite the node that the read in flight enumerates ({@code MATCH (n:A) CALL { WITH n MERGE (:B {k: 1}) ON MATCH SET n:C }}
+   * answered 2899 rows for 1500 nodes).
    */
   public boolean needsBarrier(final SubqueryClause subqueryClause) {
     return needsBarrier(subqueryClause, Set.of());
@@ -1479,11 +1497,11 @@ public final class CypherEagernessAnalyzer {
           // its actions run after the pattern bound its names, so a name the pattern introduces is the body's own by then
           if (merged != null)
             bindNames(List.of(merged), bound, own);
-          yield patternConflicts || mergeWritesConflictingLabel(merge, own, true);
+          yield patternConflicts || mergeWritesConflictingLabel(merge, own);
         }
-        case SET -> setWritesConflictingLabel(clause.getTypedClause(), own, true);
-        case REMOVE -> removeWritesConflictingLabel(clause.getTypedClause(), own, true);
-        case FOREACH -> needsBarrier((ForeachClause) clause.getClause(), bound, own, true);
+        case SET -> setWritesConflictingLabel(clause.getTypedClause(), own);
+        case REMOVE -> removeWritesConflictingLabel(clause.getTypedClause(), own);
+        case FOREACH -> needsBarrier((ForeachClause) clause.getClause(), bound, own);
         case SUBQUERY -> needsBarrier((SubqueryClause) clause.getClause(), own);
         case CALL -> SimpleCypherStatement.isWriteProcedureCall((CallClause) clause.getClause()) && needsBarrierForWriteProcedure();
         default -> false;
@@ -1594,57 +1612,49 @@ public final class CypherEagernessAnalyzer {
    * l9 and 555 without). A property-only REMOVE rewrites the record in place and needs nothing.
    */
   public boolean needsBarrier(final RemoveClause removeClause) {
-    return removeWritesConflictingLabel(removeClause, Set.of(), true);
+    return removeWritesConflictingLabel(removeClause, Set.of());
   }
 
   /** True when a SET needs the barrier, i.e. when it writes a label: see {@link #needsBarrier(RemoveClause)}. */
   public boolean needsBarrier(final SetClause setClause) {
-    return setWritesConflictingLabel(setClause, Set.of(), true);
+    return setWritesConflictingLabel(setClause, Set.of());
   }
 
   /**
    * Whether a REMOVE writes a label while a read is in flight, or a label a clause ahead of it read for another row: the
    * write rewrites the vertex under another type, and a later row reads the replacement (issue #13655, see
    * {@link #observeClause}).
-   *
-   * @param inFlight whether a read in flight conflicts too: not for the actions of a MERGE, whose pattern is weighed instead
    */
-  private boolean removeWritesConflictingLabel(final RemoveClause removeClause, final Set<String> shadowed, final boolean inFlight) {
-    if (removeClause == null || !(inFlight && anyRead) && pendingLabelReads.isEmpty())
+  private boolean removeWritesConflictingLabel(final RemoveClause removeClause, final Set<String> shadowed) {
+    if (removeClause == null || !anyRead && pendingLabelReads.isEmpty())
       return false;
     for (final RemoveClause.RemoveItem item : removeClause.getItems())
-      if (item.getType() == RemoveClause.RemoveItem.RemoveType.LABELS && labelWriteConflicts(item.getVariable(), shadowed, inFlight))
+      if (item.getType() == RemoveClause.RemoveItem.RemoveType.LABELS && labelWriteConflicts(item.getVariable(), shadowed, true))
         return true;
     return false;
   }
 
   /** The SET counterpart of {@link #removeWritesConflictingLabel}. */
-  private boolean setWritesConflictingLabel(final SetClause setClause, final Set<String> shadowed, final boolean inFlight) {
-    if (setClause == null || setClause.isEmpty() || !(inFlight && anyRead) && pendingLabelReads.isEmpty())
+  private boolean setWritesConflictingLabel(final SetClause setClause, final Set<String> shadowed) {
+    if (setClause == null || setClause.isEmpty() || !anyRead && pendingLabelReads.isEmpty())
       return false;
     for (final SetClause.SetItem item : setClause.getItems())
-      if (item.getType() == SetClause.SetType.LABELS && labelWriteConflicts(item.getVariable(), shadowed, inFlight))
+      if (item.getType() == SetClause.SetType.LABELS && labelWriteConflicts(item.getVariable(), shadowed, true))
         return true;
     return false;
   }
 
   /**
-   * @param inFlight whether a read in flight conflicts with the label actions of the MERGE: not for the MERGE of the outer
-   *                 statement, which is weighed by its own pattern, but for the one of a {@code CALL} body, whose action can relabel
-   *                 a node that the read in flight enumerates
+   * The label actions of a MERGE in the body of a FOREACH or of a {@code CALL} subquery, weighed as a SET: any read in flight
+   * conflicts, since the action can relabel a node that the read enumerates.
    */
-  private boolean mergeWritesConflictingLabel(final MergeClause mergeClause, final Set<String> shadowed, final boolean inFlight) {
-    return setWritesConflictingLabel(mergeClause.getOnCreateSet(), shadowed, inFlight)
-        || setWritesConflictingLabel(mergeClause.getOnMatchSet(), shadowed, inFlight);
+  private boolean mergeWritesConflictingLabel(final MergeClause mergeClause, final Set<String> shadowed) {
+    return setWritesConflictingLabel(mergeClause.getOnCreateSet(), shadowed)
+        || setWritesConflictingLabel(mergeClause.getOnMatchSet(), shadowed);
   }
 
-  /**
-   * A FOREACH whose body, at any nesting depth, writes a label that conflicts, see {@link #removeWritesConflictingLabel}.
-   *
-   * @param mergeInFlight see {@link #mergeWritesConflictingLabel}
-   */
-  private boolean foreachWritesConflictingLabel(final ForeachClause foreachClause, final Set<String> shadowed,
-      final boolean mergeInFlight) {
+  /** A FOREACH whose body, at any nesting depth, writes a label that conflicts, see {@link #removeWritesConflictingLabel}. */
+  private boolean foreachWritesConflictingLabel(final ForeachClause foreachClause, final Set<String> shadowed) {
     if (!anyRead && pendingLabelReads.isEmpty())
       return false;
     // the loop variable is a name of the body: a write through it is not a write through the outer variable it may shadow
@@ -1652,10 +1662,10 @@ public final class CypherEagernessAnalyzer {
     bodyShadowed.add(foreachClause.getVariable());
     for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
       final boolean conflicts = switch (innerClause.getType()) {
-        case SET -> setWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, true);
-        case REMOVE -> removeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, true);
-        case MERGE -> mergeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, mergeInFlight);
-        case FOREACH -> foreachWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, mergeInFlight);
+        case SET -> setWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
+        case REMOVE -> removeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
+        case MERGE -> mergeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
+        case FOREACH -> foreachWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
         default -> false;
       };
       if (conflicts)
@@ -1679,12 +1689,63 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
-   * True when the {@code ON CREATE SET} / {@code ON MATCH SET} of a MERGE writes a label a clause ahead of it read for another
-   * row, see {@link #removeWritesConflictingLabel}. A label write of a MERGE action while a read is in flight is weighed by the
-   * MERGE's own pattern, as before.
+   * True when the {@code ON CREATE SET} / {@code ON MATCH SET} of a MERGE writes a label while a read is in flight, or a label a
+   * clause ahead of it read for another row: it is weighed as a SET is (see {@link #removeWritesConflictingLabel}). The pattern of
+   * the MERGE says nothing about the node an action relabels, so it cannot stand in for the action (issue #14873:
+   * {@code MATCH (n:A) MERGE (m:B {k: 1}) ON MATCH SET n:C} answered 2899 rows for 1500 :A nodes, the scan of :A meeting the
+   * nodes the action had rewritten under the type of :A:C). The one action no read in flight can meet is the {@code ON CREATE SET}
+   * label of a node the MERGE creates, when the read names none of the labels that node ends with, see
+   * {@link #createdNodeStaysUnread}.
+   *
+   * @param boundVariables the names bound before the MERGE runs: a node of its pattern that names one of them is not created
    */
-  public boolean needsBarrierForLabelWrites(final MergeClause mergeClause) {
-    return mergeClause != null && !pendingLabelReads.isEmpty() && mergeWritesConflictingLabel(mergeClause, Set.of(), false);
+  public boolean needsBarrierForLabelWrites(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (mergeClause == null || !anyRead && pendingLabelReads.isEmpty())
+      return false;
+    if (setWritesConflictingLabel(mergeClause.getOnMatchSet(), Set.of()))
+      return true;
+    final SetClause onCreate = mergeClause.getOnCreateSet();
+    if (onCreate == null)
+      return false;
+    for (final SetClause.SetItem item : onCreate.getItems())
+      if (item.getType() == SetClause.SetType.LABELS && labelWriteConflicts(item.getVariable(), Set.of(),
+          !createdNodeStaysUnread(item, mergeClause.getPathPattern(), boundVariables)))
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether the {@code ON CREATE SET} label {@code item} relabels a node its MERGE creates, and no read in flight can meet that
+   * node with the labels it ends with. A created node holds the labels its pattern names and the ones their types inherit, so with
+   * the labels of the action it holds a set the planner knows, which is weighed as the labels of a created node are
+   * ({@link #isReadNodeLabel}). The node the MERGE matches instead ({@code ON MATCH SET}) can carry any label besides the ones
+   * of its pattern, so its relabelling is never exempt. Without this, the common shape of a MATCH feeding a MERGE that tags what
+   * it creates ({@code MATCH (p:Person) MERGE (c:City {name: p.city}) ON CREATE SET c:New}) would materialise every row of the
+   * MATCH for a write that the MATCH cannot see.
+   */
+  private boolean createdNodeStaysUnread(final SetClause.SetItem item, final PathPattern pathPattern, final Set<String> boundVariables) {
+    final String variable = item.getVariable();
+    if (variable == null || pathPattern == null || boundVariables == null || boundVariables.contains(variable)
+        || item.hasLabelExpressions() || readsAnyNodeLabel)
+      return false;
+    boolean created = false;
+    for (final NodePattern node : pathPattern.getNodes()) {
+      if (!variable.equals(node.getVariable()))
+        continue;
+      if (node.hasDynamicLabels() || !node.hasLabels())
+        return false;
+      for (final String label : node.getLabels())
+        if (isReadNodeLabel(label))
+          return false;
+      created = true;
+    }
+    // a name the pattern gives no node (a relationship, the path) is not a created node of a known label set
+    if (!created || item.getLabels() == null)
+      return false;
+    for (final String label : item.getLabels())
+      if (isReadNodeLabel(label))
+        return false;
+    return true;
   }
 
   /**
@@ -1834,7 +1895,8 @@ public final class CypherEagernessAnalyzer {
     if (statement != null && (statement.getLimit() != null || statement.getWhereClause() != null))
       return true;
     final ClauseEntry write = clauses.get(writeIndex);
-    final CypherEagernessAnalyzer reads = new CypherEagernessAnalyzer(true, parameters);
+    // asked only when no graph read follows the write, so there is no label read to weigh against the schema
+    final CypherEagernessAnalyzer reads = new CypherEagernessAnalyzer(true, parameters, null);
     // what the clauses up to the write bind (the variables that hold no record), without the reads they make
     for (int i = 0; i <= writeIndex; i++)
       reads.observeClause(clauses.get(i), false, EVERY_NAME_BOUND);
@@ -1869,6 +1931,10 @@ public final class CypherEagernessAnalyzer {
 
     if (reads.anyRead)
       return true;
+    // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+    // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them, whatever
+    // the write (issues #14476, #15218)
+    reads.rowUniqueVariables.clear();
     return switch (write.getType()) {
       case SET -> reads.setIsRead(write.getTypedClause());
       case REMOVE -> {
@@ -1879,7 +1945,7 @@ public final class CypherEagernessAnalyzer {
         final MergeClause mergeClause = write.getTypedClause();
         // a SET right after the MERGE can be absorbed by its step, which then writes it too
         final ClauseEntry next = writeIndex + 1 < clauses.size() ? clauses.get(writeIndex + 1) : null;
-        yield reads.needsBarrierForPropertyWrites(mergeClause) || reads.needsBarrierForLabelWrites(mergeClause)
+        yield reads.needsBarrierForPropertyWrites(mergeClause) || reads.needsBarrierForLabelWrites(mergeClause, EVERY_NAME_BOUND)
             || reads.setIsRead(mergeClause.getOnCreateSet()) || reads.setIsRead(mergeClause.getOnMatchSet())
             || (next != null && next.getType() == ClauseEntry.ClauseType.SET && reads.setIsRead(next.getTypedClause()));
       }
@@ -1888,9 +1954,6 @@ public final class CypherEagernessAnalyzer {
         final ForeachClause foreachClause = write.getTypedClause();
         if (!bodyOnlySetsAndRemoves(foreachClause))
           yield true;
-        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
-        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
-        reads.rowUniqueVariables.clear();
         yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
       }
       default -> true;
@@ -2274,6 +2337,50 @@ public final class CypherEagernessAnalyzer {
           && (!(row instanceof Map) || row instanceof Identifiable))
         return false;
     return true;
+  }
+
+  /**
+   * True when a SET evaluates a value that reads the graph (an {@code EXISTS} / {@code COUNT} / {@code COLLECT} subquery, a
+   * pattern predicate or a pattern comprehension) behind a write no barrier has drained. The clause before the SET runs for
+   * every row first, so the value sees what that clause wrote for all of them: folded into the CREATE or MERGE before it the
+   * value saw only the nodes of the earlier rows, and streamed behind it only those of the first pull batches (issue #14943).
+   */
+  public boolean needsBarrierForGraphReads(final SetClause setClause) {
+    if (!writePending || setClause == null)
+      return false;
+    for (final SetClause.SetItem item : setClause.getItems())
+      if (readsGraph(item.getValueExpression()))
+        return true;
+    return false;
+  }
+
+  /**
+   * True when evaluating {@code expression} reads the graph: it holds an {@code EXISTS} / {@code COUNT} / {@code COLLECT}
+   * subquery, a pattern predicate, a pattern comprehension or a shortest path. Such a value depends on which records exist
+   * when it runs, so it is not the same before a node's first save as after it (issue #14943).
+   */
+  public static boolean readsGraph(final Expression expression) {
+    if (expression == null)
+      return false;
+    final GraphReadDetector detector = new GraphReadDetector();
+    CypherExpressionWalker.walk(expression, detector);
+    return detector.reads;
+  }
+
+  /** Whether a walk met a graph read: a pattern, or a subquery expression whatever its body. */
+  private static final class GraphReadDetector implements CypherExpressionWalker.Visitor {
+    private boolean reads = false;
+
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof ExistsExpression || expression instanceof CountExpression || expression instanceof CollectExpression)
+        reads = true;
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      reads = true;
+    }
   }
 
   /** True when a SET writes a key a clause ahead of it read for another row, see {@link #observeClause}. */
@@ -2994,6 +3101,24 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
+  /**
+   * Whether a node written with {@code label} is one a read in flight names: it names the label itself, or a type the label's type
+   * extends ({@code MATCH (n:A)} enumerates the nodes of a type {@code B} that extends {@code A}). A label with no type yet is
+   * created with no super type.
+   */
+  private boolean isReadNodeLabel(final String label) {
+    if (readNodeLabels.contains(label))
+      return true;
+    if (schema == null || readNodeLabels.isEmpty())
+      return false;
+    final DocumentType type = schema.getTypeOrNull(label);
+    if (type != null)
+      for (final String read : readNodeLabels)
+        if (type.instanceOf(read))
+          return true;
+    return false;
+  }
+
   private boolean pathPatternsConflict(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
     return pathPatternsConflict(pathPatterns, boundVariables, false);
   }
@@ -3016,7 +3141,7 @@ public final class CypherEagernessAnalyzer {
         if (!node.hasLabels())
           return true; // an unlabelled creation could land in any type a read pattern scans
         for (final String label : node.getLabels())
-          if (readNodeLabels.contains(label))
+          if (isReadNodeLabel(label))
             return true;
       }
       for (final RelationshipPattern relationship : pathPattern.getRelationships()) {

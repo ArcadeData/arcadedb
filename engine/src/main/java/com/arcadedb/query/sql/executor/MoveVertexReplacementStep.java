@@ -19,7 +19,10 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.parser.Bucket;
@@ -35,7 +38,8 @@ import com.arcadedb.query.sql.parser.Identifier;
  * type, which refused them or changed them (a DATETIME cut to its date), or the target type refused the record before the statement
  * could complete it. The second half, {@link MoveVertexStep}, saves the record in place of the vertex.
  * <p>
- * Rows that are not vertices pass through: the statement updates them where they are.
+ * A row that is not a vertex (an edge, a document) is refused with a {@link TypeMismatchException} before any operation writes to it
+ * (#14810).
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -63,8 +67,11 @@ public class MoveVertexReplacementStep extends AbstractExecutionStep {
       public Result next() {
         final Result item = upstream.next();
         final Vertex source = item.getVertex().orElse(null);
+        // A ROW THAT IS NOT A VERTEX IS REFUSED HERE, BEFORE THE SET / REMOVE / MERGE / CONTENT STEPS THAT FOLLOW WRITE TO IT: PASSED
+        // THROUGH, IT TOOK THE STATEMENT'S OPERATIONS WHERE IT WAS (A CONTENT WIPED A DOCUMENT) AND THE STATEMENT ANSWERED SUCCESS
+        // WITHOUT MOVING ANYTHING (#14810). THE STATEMENT'S TRANSACTION ROLLS BACK THE VERTICES MOVED BEFORE IT
         if (source == null)
-          return item;
+          throw new TypeMismatchException(notAVertexMessage(item));
 
         final String typeName = targetBucket != null ? database.getGraphEngine().typeOfMoveToBucket(source, targetBucket) : targetType;
         final MutableVertex replacement = database.newVertex(typeName);
@@ -77,6 +84,14 @@ public class MoveVertexReplacementStep extends AbstractExecutionStep {
         upstream.close();
       }
     };
+  }
+
+  private static String notAVertexMessage(final Result item) {
+    final Document record = item.getElement().orElse(null);
+    if (record == null)
+      return "MOVE VERTEX cannot move " + item + ": it is not a vertex";
+    return "MOVE VERTEX cannot move the " + (record instanceof Edge ? "edge " : "document ") + record.getIdentity() + " of type '"
+        + record.getTypeName() + "': it is not a vertex";
   }
 
   @Override

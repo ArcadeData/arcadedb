@@ -30,6 +30,7 @@ import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
@@ -38,6 +39,7 @@ import com.arcadedb.exception.ConstraintDropFailedException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.UnknownProcedureException;
@@ -95,6 +97,7 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.index.vector.LSMVectorIndex;
@@ -139,6 +142,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
   private static final String EXPLAIN_COMMAND_HEADER       = "OpenCypher Query Plan\n=====================\n";
   private static final String EXPLAIN_COMMAND_NOT_EXECUTED = "\nThe command is described, not executed: EXPLAIN runs nothing.\n";
 
+  /** The plan keywords the engine strips before parsing; both are 7 characters long. */
+  public static final  String EXPLAIN             = "EXPLAIN";
+  public static final  String PROFILE             = "PROFILE";
+  private static final int    PLAN_KEYWORD_LENGTH = 7;
+
   /** Columns of {@code SHOW USERS} and {@code SHOW CURRENT USER}. */
   private static final List<String> USER_COLUMNS = List.of("user", "databases");
 
@@ -161,8 +169,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // it stays idempotent while still reporting the wrapped statement's operation types (issue #9313), unless planning
       // evaluates a call to a function that is not confirmed to be a built-in one (see isPlanOnly()).
       final String stripped = stripLeadingComments(query);
-      final boolean explain = stripped.regionMatches(true, 0, "EXPLAIN ", 0, 8);
-      final String actual = explain || stripped.regionMatches(true, 0, "PROFILE ", 0, 8) ?
+      final boolean explain = startsWithPlanKeyword(stripped, EXPLAIN);
+      final String actual = explain || startsWithPlanKeyword(stripped, PROFILE) ?
           wrappedByPlanKeyword(stripped) :
           stripCypherPreparser(query);
 
@@ -244,14 +252,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
     try {
       // Check for EXPLAIN or PROFILE prefix
       String actualQuery = stripLeadingComments(query);
-      final String upperQuery = actualQuery.toUpperCase(Locale.ROOT);
       boolean explain = false;
       boolean profile = false;
 
-      if (upperQuery.startsWith("EXPLAIN ")) {
+      if (startsWithPlanKeyword(actualQuery, EXPLAIN)) {
         explain = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
-      } else if (upperQuery.startsWith("PROFILE ")) {
+      } else if (startsWithPlanKeyword(actualQuery, PROFILE)) {
         profile = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
       }
@@ -424,11 +431,25 @@ public class OpenCypherQueryEngine implements QueryEngine {
   }
 
   /**
-   * The statement an {@code EXPLAIN } or a {@code PROFILE } wraps: what follows the 8 characters of the keyword, without the
+   * Whether {@code statement}, already past its leading comments and preparser prefix ({@link #stripLeadingComments}), starts with
+   * the plan keyword {@code EXPLAIN} or {@code PROFILE} given, in any case, as a whole word: followed by whitespace of any kind or
+   * by a comment, as Neo4j reads it and as its manual writes it, on a line of its own (issue #14355). Only a plain space used to be
+   * recognised. The whitespace is the lexer's, which also counts the no-break spaces and the next line character.
+   */
+  public static boolean startsWithPlanKeyword(final String statement, final String keyword) {
+    final int length = keyword.length();
+    if (statement.length() <= length || !statement.regionMatches(true, 0, keyword, 0, length))
+      return false;
+    final char next = statement.charAt(length);
+    return Character.isWhitespace(next) || Character.isSpaceChar(next) || next == '\u0085' || startsComment(statement, length);
+  }
+
+  /**
+   * The statement an {@code EXPLAIN} or a {@code PROFILE} wraps: what follows the 7 characters of the keyword, without the
    * preparser prefix Neo4j accepts there too ({@code EXPLAIN CYPHER 5 MATCH ...}).
    */
-  private static String wrappedByPlanKeyword(final String planStatement) {
-    return stripCypherPreparser(planStatement.substring(8)).trim();
+  public static String wrappedByPlanKeyword(final String planStatement) {
+    return stripCypherPreparser(planStatement.substring(PLAN_KEYWORD_LENGTH)).trim();
   }
 
   /** Whether a line or a block comment starts at {@code i}. */
@@ -530,8 +551,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (query == null)
       return null;
     String actual = stripLeadingComments(query);
-    final boolean explain = actual.regionMatches(true, 0, "EXPLAIN ", 0, 8);
-    final boolean profile = !explain && actual.regionMatches(true, 0, "PROFILE ", 0, 8);
+    final boolean explain = startsWithPlanKeyword(actual, EXPLAIN);
+    final boolean profile = !explain && startsWithPlanKeyword(actual, PROFILE);
     if (explain || profile)
       actual = wrappedByPlanKeyword(actual);
 
@@ -546,14 +567,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
     try {
       // Check for EXPLAIN or PROFILE prefix
       String actualQuery = stripLeadingComments(query);
-      final String upperQuery = actualQuery.toUpperCase(Locale.ROOT);
       boolean explain = false;
       boolean profile = false;
 
-      if (upperQuery.startsWith("EXPLAIN ")) {
+      if (startsWithPlanKeyword(actualQuery, EXPLAIN)) {
         explain = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
-      } else if (upperQuery.startsWith("PROFILE ")) {
+      } else if (startsWithPlanKeyword(actualQuery, PROFILE)) {
         profile = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
       }
@@ -773,57 +793,27 @@ public class OpenCypherQueryEngine implements QueryEngine {
       return new InternalResultSet();
     }
 
-    // Try to get cached physical plan first (saves optimization time: 200-500ms)
-    final CypherExecutionPlan plan;
     final DatabaseInternal execDb = executionDatabase(statement);
-
-    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
-    // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
-    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
-    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
-        && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
-      // Only use plan cache for normal execution (not explain/profile)
-      final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
-      // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
-      // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache
-      if (physicalPlan != null && !physicalPlan.readsAnUnavailableView() && !physicalPlan.passesOverAReadyView()) {
-        // Reuse cached physical plan (avoids expensive statistics collection and optimization)
-        plan = new CypherExecutionPlan(
-            execDb, statement, parameters, configuration, physicalPlan, EXPRESSION_EVALUATOR);
-      } else {
-        // Create new plan from scratch and cache it. planningEpoch is read before planning begins so put() can
-        // detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated the cache concurrently with this
-        // planning and skip caching a plan already built against stale schema/index state (issue #6671).
-        final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
-        final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-            EXPRESSION_EVALUATOR);
-        try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
-          plan = planner.createExecutionPlan(configuration);
-
-          // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
-          if (plan.getPhysicalPlan() != null) {
-            plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
-            database.getCypherPlanCache().put(queryString, plan.getPhysicalPlan(), planningEpoch);
-          }
-        }
-      }
-    } else {
-      // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
-      final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-          EXPRESSION_EVALUATOR);
-      plan = planner.createExecutionPlan(configuration);
-    }
-
-    if (explain)
-      return plan.explain();
 
     // A read-only statement writes nothing, so there is no half-written record for the scope to hold and no reason
     // to pay for one. A write statement is drained to completion inside plan.profile()/plan.execute(), so the line
     // after the call is the end of the statement and the moment Neo4j - and now we - enforce existence constraints
     // (issue #7945). A nested plan (CALL subquery, FOREACH body, UNION branch) joins this scope rather than opening
     // one of its own, so the whole statement is covered by this single pair.
-    if (statement.isReadOnly())
-      return profile ? plan.profile() : plan.execute(null, timeExecution);
+    if (statement.isReadOnly() && !explain)
+      // A plan that reads an index a concurrent DDL drops or rebuilds before the first row is planned again (issue #14060, and
+      // #9331, #9615 for SQL): the request was fine and the same statement succeeds once the schema has settled. The planning is
+      // inside the retry too, since the planner reads the indexes it picks more than once. The first attempt may take a cached plan
+      // that predates the DDL, so the next attempts plan afresh, past the cache
+      return new StaleIndexRetryResultSet(attempt -> {
+        final CypherExecutionPlan plan = planStatement(attempt == 1 ? queryString : null, statement, configuration, parameters, execDb,
+            false, profile);
+        return profile ? plan.profile() : plan.execute(null, timeExecution);
+      });
+
+    final CypherExecutionPlan plan = planStatement(queryString, statement, configuration, parameters, execDb, explain, profile);
+    if (explain)
+      return plan.explain();
 
     if (execDb.isTransactionActive()) {
       return executeWrite(plan, execDb, profile, timeExecution);
@@ -860,6 +850,53 @@ public class OpenCypherQueryEngine implements QueryEngine {
     return result[0];
   }
 
+  /**
+   * Plans a statement, from the plan cache when {@code queryString} is its key and the statement may use the cache (a bulk text
+   * has no key, and nothing is cached for EXPLAIN, PROFILE or while a view is withheld).
+   */
+  private CypherExecutionPlan planStatement(final String queryString, final CypherStatement statement,
+      final ContextConfiguration configuration, final Map<String, Object> parameters, final DatabaseInternal execDb, final boolean explain,
+      final boolean profile) {
+    final CypherExecutionPlan plan;
+    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
+    // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
+    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
+    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
+        && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
+      // Only use plan cache for normal execution (not explain/profile)
+      final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
+      // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
+      // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache
+      if (physicalPlan != null && !physicalPlan.readsAnUnavailableView() && !physicalPlan.passesOverAReadyView()) {
+        // Reuse cached physical plan (avoids expensive statistics collection and optimization)
+        plan = new CypherExecutionPlan(
+            execDb, statement, parameters, configuration, physicalPlan, EXPRESSION_EVALUATOR);
+      } else {
+        // Create new plan from scratch and cache it. planningEpoch is read before planning begins so put() can
+        // detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated the cache concurrently with this
+        // planning and skip caching a plan already built against stale schema/index state (issue #6671).
+        final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
+        final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
+            EXPRESSION_EVALUATOR);
+        try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
+          plan = planner.createExecutionPlan(configuration);
+
+          // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
+          if (plan.getPhysicalPlan() != null) {
+            plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
+            database.getCypherPlanCache().put(queryString, plan.getPhysicalPlan(), planningEpoch);
+          }
+        }
+      }
+    } else {
+      // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
+      final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
+          EXPRESSION_EVALUATOR);
+      plan = planner.createExecutionPlan(configuration);
+    }
+    return plan;
+  }
+
   /** Closes the result set an attempt of a write statement left, if any, which gives back the heap of its rows. */
   private static void discard(final ResultSet[] result) {
     if (result[0] != null) {
@@ -888,6 +925,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // so the discard below is a no-op then, not a second deletion of the records check() just removed.
       if (deferredChecks != null)
         deferredChecks.discard();
+      // A write is not planned again on a stale index as a read is, it may already have written: it is refused with the retryable
+      // conflict, and the retry of the auto-commit transaction runs the whole statement again (issues #11835, #14062). A step may
+      // have wrapped it (a CommandExecutionException naming the clause), which must not turn it back into a plain failure
+      final StaleIndexException stale = e instanceof RuntimeException && !(e instanceof NeedRetryException) ?
+          CauseChain.find(e, StaleIndexException.class) : null;
+      if (stale != null)
+        throw stale.asWriteConflict();
       throw e;
     } finally {
       if (deferredChecks != null)
@@ -1003,6 +1047,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
       final boolean matches = switch (kind) {
         case TEXT -> TextTrigramAnalyzer.isTextIndex(index);
         case FULLTEXT -> fullText && !TextTrigramAnalyzer.isTextIndex(index);
+        // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type it is on, which is a
+        // parent type for an inherited one (issue #14107)
+        case POINT -> !fullText && CypherIndexKinds.isOfKind(schema.getType(index.getTypeName()), index.getName(), kind);
         case RANGE, VECTOR -> !fullText;
       };
       if (matches)
@@ -1234,9 +1281,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
   private static final String NUMERIC_MEASURE = DocumentValidator.boundMeasure(Type.LONG);
 
-  private static CommandExecutionException refuseRetype(final String typeName, final Property existing, final Type newType,
+  /**
+   * The refusal of a retype the property's own declaration cannot follow: a well-formed statement refused for what the schema holds
+   * now, so an {@link ObjectInUseException} (a client error, HTTP 409) and not a plain {@link CommandExecutionException}, which every
+   * protocol answered as a server fault (issue #14109).
+   */
+  private static ObjectInUseException refuseRetype(final String typeName, final Property existing, final Type newType,
       final List<String> notCarried, final Throwable cause) {
-    return new CommandExecutionException(
+    return new ObjectInUseException(
         "Cannot change the type of property '" + typeName + "." + existing.getName() + "' from "
             + existing.getType() + " to " + newType + ": " + String.join(", ", notCarried)
             + " cannot be carried over to the new type. Change or remove them with ALTER PROPERTY first", cause);
@@ -1281,13 +1333,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     // A vector's dimension is the MIN and MAX of its declaration (an item count): bounds already there that say something else
-    // cannot hold it, and are not this statement's to replace. Checked before anything is created (#10862)
+    // cannot hold it, and are not this statement's to replace. Checked before anything is created (#10862). Refused for what the
+    // schema holds, as a retype the declaration cannot follow is (#14109)
     if (isTyped && explicitPropertyType.isVector() && schema.existsType(typeName))
       for (final String propName : propertyNames) {
         final Property existing = schema.getType(typeName).getPropertyIfExists(propName);
         if (existing != null && (existing.getMin() != null || existing.getMax() != null) && !hasDimensionBounds(existing,
             explicitPropertyType.dimension()))
-          throw new CommandExecutionException("Cannot require " + typeName + "." + propName + " IS :: " + ddl.getTypedName()
+          throw new ObjectInUseException("Cannot require " + typeName + "." + propName + " IS :: " + ddl.getTypedName()
               + ": the property already carries MIN " + existing.getMin() + " and MAX " + existing.getMax()
               + ", and a vector's dimension is enforced through them. Change or remove them with ALTER PROPERTY first");
       }
@@ -2000,7 +2053,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           () -> dimensionsOfExistingVectors(schema, typeName, propertyNames[0]), database.getConfiguration());
       case FULLTEXT -> CypherIndexOptions.fullTextMetadata(evaluateIndexOptions(ddl, parameters), typeName, propertyNames);
       case TEXT -> CypherIndexOptions.textMetadata();
-      case RANGE -> null;
+      case RANGE, POINT -> null;
     };
 
     final BuiltIndex built = buildTypeIndex(ddl, schema, typeName, propertyNames, indexName, indexMetadata);
@@ -2045,7 +2098,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         case VECTOR -> CypherIndexOptions.vectorMetadata(options, label, propertyNames,
             () -> dimensionsOfExistingVectors(schema, label, propertyNames[0]), database.getConfiguration());
         case FULLTEXT -> CypherIndexOptions.fullTextMetadata(options, label, propertyNames);
-        case RANGE, TEXT -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
+        case RANGE, TEXT, POINT -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
       });
 
     final List<String> indexNames = new ArrayList<>(labels.size());
@@ -2154,8 +2207,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     final boolean existedBefore = indexOfKindExistsOnProperties(schema, typeName, propertyNames, ddl.getIndexKind());
-    // a marker left by an index dropped outside Cypher must not be revived by this one, even when it declares nothing (#13725)
+    // a marker left by an index dropped outside Cypher must not be revived by this one, even when it declares nothing (#13725),
+    // and neither must the kind such an index was created with (#14107)
     CypherConstraintRegistry.clearStaleIndexDeclarations(type);
+    CypherIndexKinds.clearStale(type);
     final TypeIndexBuilder generic = schema.buildTypeIndex(typeName, propertyNames);
     generic.withUnique(false);
     generic.withIgnoreIfExists(ddl.isIfNotExists());
@@ -2197,7 +2252,16 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (!declaredHere.isEmpty())
       CypherConstraintRegistry.recordIndexDeclaration(type, created.getName(), declaredHere);
 
-    return new BuiltIndex(created, existedBefore, typeName, declaredHere);
+    // The kind a point index was asked for is not in the physical index (an LSM_TREE, the only index ArcadeDB holds over a
+    // property set), so it is recorded on the type, under the name of the index (issue #14107). Only for an index this
+    // statement BUILT: an IF NOT EXISTS answered with the index already on the properties (a range one, say) is not
+    // relabelled by the request it satisfied
+    if (builder.isBuilt())
+      CypherIndexKinds.record(type, created.getName(), ddl.getIndexKind());
+
+    // an index the builder did not build was there before the statement, whatever kind the statement asked for: it is not
+    // counted as added, and a failure later in the statement does not drop it
+    return new BuiltIndex(created, existedBefore || !builder.isBuilt(), typeName, declaredHere);
   }
 
   /**
@@ -2460,6 +2524,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     schema.dropIndex(indexName);
     // a declaration the index made for itself goes with it (issue #13725)
     CypherConstraintRegistry.releaseIndexDeclaration(schema, indexTypeName, indexName);
+    // and so does the kind it was created with, recorded on the type it was on (issue #14107)
+    CypherIndexKinds.forget(schema, indexTypeName, indexName);
     stats.incIndexesRemoved();
   }
 

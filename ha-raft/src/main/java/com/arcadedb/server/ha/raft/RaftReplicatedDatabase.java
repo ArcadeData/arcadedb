@@ -66,9 +66,11 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExternalResourceException;
+import com.arcadedb.exception.LeaderNotAvailableException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.ReadConsistencyNotConfirmedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -85,6 +87,7 @@ import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
@@ -507,6 +510,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       Map.entry(UnknownFunctionException.class.getName(), message -> new UnknownFunctionException(null, message)),
       // #11803: a statement refused for what the database holds now, the caller's to resolve and not a server fault
       Map.entry(ObjectInUseException.class.getName(), ObjectInUseException::new),
+      // #14115: an index build refused for the definition or a key the caller wrote (400); without an entry the forwarded refusal fell through
+      // to the plain TransactionException and this node answered its client 500
+      Map.entry(IndexBuildRefusedException.class.getName(), message -> new IndexBuildRefusedException(message, null)),
       // #11974: an openCypher statement that uses an entity it deleted itself (404), and a LOAD CSV URL that cannot be read (400):
       // the caller's to fix, where a TransactionException would answer the client 500 "Error on transaction commit"
       Map.entry(DeletedEntityException.class.getName(), DeletedEntityException::new),
@@ -3299,10 +3305,19 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     } else if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE) {
       refuseReadWhileRemovedFromConfiguration(consistency);
-      if (isLeader())
-        raftHAServer.ensureLinearizableRead(getName());
-      else
-        raftHAServer.ensureLinearizableFollowerRead(getName());
+      // A read index that could not be obtained, a leadership lost under the read and a local apply that timed out are
+      // ReplicationExceptions, which the HTTP layer answers 500 "Internal error". Nothing was served and the same read
+      // can succeed on the next try, so the caller is told to retry (503). Not a NeedRetryException: the transaction an
+      // HTTP request runs in retries those in place, and every attempt would wait the quorum timeout again
+      try {
+        if (isLeader())
+          raftHAServer.ensureLinearizableRead(getName());
+        else
+          raftHAServer.ensureLinearizableFollowerRead(getName());
+      } catch (final ReplicationException e) {
+        throw new ReadConsistencyNotConfirmedException(
+            "A LINEARIZABLE read of database '" + getName() + "' could not be confirmed against the quorum: " + e.getMessage(), e);
+      }
     }
   }
 
@@ -5286,6 +5301,17 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
   }
 
+  /** The schema session marker stands for the whole rename, not only for the session that publishes it (issue #14585). */
+  @Override
+  public void runFileRenames(final Runnable renames) {
+    schemaSessionMarker.fileRenamesStarted();
+    try {
+      renames.run();
+    } finally {
+      schemaSessionMarker.fileRenamesEnded(schemaSessionMarkerStillOwed);
+    }
+  }
+
   /**
    * Issue #9762: a type rename moves its files before it opens the session that publishes them, so what that session would
    * refuse is refused here, before anything moves. A replica cannot publish a schema change at all; and a peer that has
@@ -6260,7 +6286,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return raft.getLeaderHttpAddress();
     }, leaderWaitMs, LEADER_WAIT_POLL_INTERVAL_MS);
     if (leaderHttpAddress == null)
-      throw new TransactionException("Cannot forward command to leader: leader HTTP address is not available "
+      // Nothing was executed and an election clears the condition: retryable (503), not an internal error (500)
+      throw new LeaderNotAvailableException("Cannot forward command to leader: leader HTTP address is not available "
           + "(no leader elected within " + leaderWaitMs + "ms; tune " + GlobalConfiguration.HA_FORWARD_LEADER_WAIT_TIMEOUT_MS.getKey() + ")");
 
     // The scheme the write travels on: the leader's HTTPS endpoint when the cluster has one for it, the

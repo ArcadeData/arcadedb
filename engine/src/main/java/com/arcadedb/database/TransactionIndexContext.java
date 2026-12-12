@@ -59,7 +59,7 @@ public class TransactionIndexContext {
    * A lane is keyed by the name the index answered to when its first entry was queued, and an {@code LSM_VECTOR}
    * index renames itself when it is compacted - it is named after the component file it holds, and a compaction
    * swaps that file in. That compaction runs on the async executor, so it can land between an entry being queued
-   * and this transaction committing. Resolving the lane by its name would then find nothing, and {@link #commit()}
+   * and this transaction committing. Resolving the lane by its name would then find nothing, and {@link #commit(TransactionContext)}
    * would discard it under the rule that drops the lanes of indexes dropped mid-transaction (TYPE DROP): the record
    * is written, the index entry is silently lost.
    * <p>
@@ -224,7 +224,7 @@ public class TransactionIndexContext {
      * the receiving structure wants. It is not what a structure that holds ONE value per RID wants: a dense vector
      * index that is handed two embeddings of the same record - two different keys, so nothing dedups them - would
      * otherwise keep whichever key sorted last, i.e. a hash of the vector's contents rather than the rewrite the
-     * application actually ran last. Carrying the write order on the entry lets {@link #commit()} pick the last
+     * application actually ran last. Carrying the write order on the entry lets {@link #commit(TransactionContext)} pick the last
      * write for a RID instead of the last key.
      * <p>
      * Zero on every entry a lane restored wholesale by {@link #setKeys} carries, which records no write order. The
@@ -358,7 +358,8 @@ public class TransactionIndexContext {
           return 1;
         } else if (v1 instanceof List<?> list && v2 instanceof List<?> list1) {
 
-          return CollectionUtils.compare(list, list1);
+          // the order the index keys have on disk (BinaryComparator.compare), total over unorderable elements (issue #13425)
+          return CollectionUtils.compareIndexKeys(list, list1);
 
         } else if (v1 instanceof List<?> l1) {
           for (int j = 0; j < l1.size(); j++) {
@@ -635,12 +636,12 @@ public class TransactionIndexContext {
     return entries.size();
   }
 
-  public void commit() {
+  public void commit(final TransactionContext tx) {
     // REMOVE ENTRIES FOR INDEXES DROPPED DURING THE TRANSACTION (e.g. TYPE DROP)
     indexEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
     unorderedEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
 
-    checkUniqueIndexKeys();
+    checkUniqueIndexKeys(tx);
 
     // APPEND-ONLY LANE FIRST: ITS ENTRIES CARRY NO UNIQUENESS CONSTRAINT AND REPLAY STRICTLY IN
     // INSERTION ORDER, SO A REMOVE FOLLOWED BY AN ADD ON THE SAME KEY ENDS WITH THE ADD (AND VICE
@@ -801,7 +802,7 @@ public class TransactionIndexContext {
 
   /**
    * The LAST entry written for each RID within one lane, whatever it was. Merged across the lanes of one index by
-   * {@link #commit()}, which is where "last write wins" actually has to hold.
+   * {@link #commit(TransactionContext)}, which is where "last write wins" actually has to hold.
    * <p>
    * {@code REMOVE} entries are weighed in, not filtered out (PR #8001 review). The commit replays every
    * {@code REMOVE} before any {@code ADD}, so a removal cancels an addition only by DISPLACING it in the per-key
@@ -1285,7 +1286,7 @@ public class TransactionIndexContext {
   }
 
   /**
-   * Every lane belonging to {@code index}, in the order {@link #commit()} replays them - regardless of the names
+   * Every lane belonging to {@code index}, in the order {@link #commit(TransactionContext)} replays them - regardless of the names
    * those lanes were opened under (issue #7378).
    * <p>
    * A lane is keyed by the name the index answered to when its FIRST entry was queued, and an {@code LSM_VECTOR}
@@ -1295,7 +1296,7 @@ public class TransactionIndexContext {
    * <p>
    * It also means one index can own MORE THAN ONE lane. {@code addIndexKeyLock} opens a fresh lane whenever
    * {@code index.getName()} is a name this transaction has not seen, so a transaction that writes, is renamed
-   * under it, and writes again leaves two lanes for one index - one under each name. {@link #commit()} replays
+   * under it, and writes again leaves two lanes for one index - one under each name. {@link #commit(TransactionContext)} replays
    * both, because it resolves every lane through {@link #laneIndexName}. A reader that stopped at the first
    * match would see only one of them and would answer a search with part of the transaction's own writes
    * missing, which is precisely the defect the overlay in {@code LSMVectorIndex} exists to close. So this returns
@@ -1381,7 +1382,7 @@ public class TransactionIndexContext {
 
   /**
    * The append-only lane of an index that opted out of the key-ordered map, in the order its entries were queued -
-   * which is the order {@link #commit()} replays them in, and therefore the order anything reading its own writes
+   * which is the order {@link #commit(TransactionContext)} replays them in, and therefore the order anything reading its own writes
    * back has to apply them in (issue #7966).
    * <p>
    * Returned live rather than copied: the caller is the transaction's own thread, the only thread that can append
@@ -1549,8 +1550,11 @@ public class TransactionIndexContext {
 
   /**
    * Checks unique indexes integrity. Since a type index is composed by multiple bucket indexes, the deleted keys are first collected across all the indexes.
+   * <p>
+   * The check reads the committed state, whatever the isolation level of {@code tx} ({@link TransactionContext#releaseSnapshot()}),
+   * and the file locks of the commit keep the indexes it reads unchanged until it ends.
    */
-  private void checkUniqueIndexKeys() {
+  private void checkUniqueIndexKeys(final TransactionContext tx) {
     // WALKED ONLY WHEN A KEY IS FOUND IN THE INDEX: A COMMIT OF NEW KEYS NEVER NEEDS IT
     final TxDeletedKeys deletedKeys = new TxDeletedKeys();
     // one probe per type index for the whole commit: the pages it probes are not written by anyone else until the commit ends
@@ -1563,6 +1567,8 @@ public class TransactionIndexContext {
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> indexEntries : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(indexEntries.getKey());
       if (index.isUnique() && !isUniqueCheckDeferred(index)) {
+        // BEFORE THE FIRST PAGE THE CHECK READS (#14899). A commit that touches no unique index keeps its snapshot
+        tx.releaseSnapshot();
         final TypeIndex typeIndex = index.getTypeIndex();
         // once per index and commit: null, and no cost per key, unless an index of the type was written by an older build
         final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);

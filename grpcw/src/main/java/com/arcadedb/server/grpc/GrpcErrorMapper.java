@@ -328,10 +328,16 @@ public final class GrpcErrorMapper {
     if (conceal)
       logConcealed(GrpcErrorMapper.class, contextPrefix, cause);
 
-    // A taken name keeps its label when concealed, as the HTTP body's 'error' field does: it names the kind, never the content
+    // A taken name keeps its label when concealed, as the HTTP body's 'error' field does: it names the kind, never the content.
+    // Otherwise the failure the status is classified from speaks, as a Bolt FAILURE does (#11973): a query engine wraps every
+    // failure of a statement ("Error executing Cypher command: <statement>"), and the wrapper only repeats the statement (#14528).
+    // The frame is the one Bolt picks (ErrorConcealment.reasonOf) and it is written with its own causes, as the HTTP 'detail' is:
+    // a parse failure under an engine's parsing wrapper is the innermost one, and a failure no rule classifies is the whole
+    // chain, since its head is the same wrapper. The two verdicts that outrank the category keep their own sentence
+    final Throwable reason = refusal != null ? refusal : inProgress != null ? inProgress : ErrorConcealment.reasonOf(cause);
     final String msg = conceal ?
         taken != null ? taken.getLabel() : CONCEALED_DESCRIPTION :
-        cause.getMessage() != null ? cause.getMessage() : cause.toString();
+        ErrorConcealment.detailChain(reason);
     final String prefixed = contextPrefix != null && !contextPrefix.isBlank() ? contextPrefix + ": " + msg : msg;
     // THE LEADER-REDIRECT SENTENCE SURVIVES CONCEALMENT: IT IS AN ADDRESS THIS SERVER PUT THERE, NOT INTERNAL
     // DETAIL FROM AN EXCEPTION, AND IT IS THE ONLY THING THAT MAKES A FOLLOWER'S REFUSAL ACTIONABLE

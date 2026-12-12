@@ -35,9 +35,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Issue #13963: {@code map CONTAINSVALUE (condition)} applies its condition to every map value, as {@code CONTAINS
- * (condition)} does to every item, and remembers the verdict per record the same way. The parser does not build the
- * condition form yet (it reads the parenthesized condition as an expression, #14957), so this test builds the node from
- * parsed parts and evaluates it on every row as the WHERE filter would.
+ * (condition)} does to every item, and remembers the verdict per record the same way. The test takes the
+ * node the parser builds for the condition form (#14957) and evaluates it on every row as the WHERE filter would, so it can
+ * read the cache of the context it passes.
  */
 class ContainsValueConditionVerdictCacheTest extends TestHelper {
   private static final int RECORDS           = 30;
@@ -118,25 +118,19 @@ class ContainsValueConditionVerdictCacheTest extends TestHelper {
     return context;
   }
 
-  /** {@code links CONTAINSVALUE (condition)}, assembled from parsed parts: the parser reads only the expression form. */
+  /** {@code links CONTAINSVALUE (condition)} as the parser builds it (#14957), copied as the statement cache hands it out. */
   private ContainsValueCondition containsValue(final String condition) {
-    final ContainsValueCondition containsValue = (ContainsValueCondition) find(
-        "SELECT FROM Chunk WHERE links CONTAINSVALUE 1", ContainsValueCondition.class).copy();
-    final Modifier filter = (Modifier) find("SELECT FROM Chunk WHERE links.values()[" + condition + "].size() > 0", Modifier.class);
-    containsValue.condition = filter.condition.copy();
-    containsValue.expression = null;
-    return containsValue;
-  }
-
-  private SimpleNode find(final String sql, final Class<? extends SimpleNode> type) {
+    final String sql = "SELECT FROM Chunk WHERE links CONTAINSVALUE (" + condition + ")";
     final Statement statement = ((DatabaseInternal) database).getStatementCache().get(sql);
-    final SimpleNode[] found = new SimpleNode[1];
+    final ContainsValueCondition[] found = new ContainsValueCondition[1];
     SqlAstInspector.allNodesMatch(statement, (SimpleNode node) -> {
-      if (found[0] == null && type.isInstance(node) && (!(node instanceof Modifier modifier) || modifier.condition != null))
-        found[0] = node;
+      if (found[0] == null && node instanceof ContainsValueCondition containsValue)
+        found[0] = containsValue;
       return true;
     });
-    assertThat(found[0]).as(type.getSimpleName() + " in " + sql).isNotNull();
-    return found[0];
+    assertThat(found[0]).as("ContainsValueCondition in " + sql).isNotNull();
+    assertThat(found[0].condition).as("the parenthesized condition is parsed as a condition").isNotNull();
+    assertThat(found[0].expression).isNull();
+    return found[0].copy();
   }
 }

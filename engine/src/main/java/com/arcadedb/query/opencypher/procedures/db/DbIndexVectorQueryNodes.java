@@ -144,7 +144,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
     if (args[0] == null)
       throw new InvalidArgumentException(DISPLAY_NAME + "(): indexName cannot be null");
     return search(args[0].toString(), args[1], args[2], args.length > 3 ? args[3] : null, null, context,
-        "db.index.vector.queryNodes()").stream();
+        "db.index.vector.queryNodes()", false).stream();
   }
 
   /**
@@ -162,7 +162,18 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    */
   public static List<Result> search(final String indexSpec, final Object kArg, final Object vectorArg,
       final Predicate<Document> filter, final CommandContext context, final String caller) {
-    return search(indexSpec, kArg, vectorArg, null, filter, context, caller);
+    return search(indexSpec, kArg, vectorArg, null, filter, context, caller, false);
+  }
+
+  /**
+   * The search of the {@code SEARCH} clause, where a query vector that evaluates to null matches nothing, as in Neo4j: no
+   * rows for that input row rather than a failed statement (issue #14793). Everything else the search checks is checked
+   * first, so a null vector answers no rows only where another vector would have been searched: {@code k}, the index and the
+   * read permission of its buckets are refused as they are for any vector.
+   */
+  static List<Result> searchOfClause(final String indexSpec, final Object kArg, final Object vectorArg,
+      final Predicate<Document> filter, final CommandContext context, final String caller) {
+    return search(indexSpec, kArg, vectorArg, null, filter, context, caller, true);
   }
 
   /**
@@ -170,13 +181,16 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * (issue #10782). Each becomes the allow-list the indexes test every candidate against; given together, a candidate must
    * satisfy both.
    *
-   * @param options the {@code {where, filter, efSearch, rerank}} map of the procedure's fourth argument, {@code null} for none
+   * @param options               the {@code {where, filter, efSearch, rerank}} map of the procedure's fourth argument,
+   *                              {@code null} for none
+   * @param nullVectorMatchesNone whether a null query vector answers no rows (the {@code SEARCH} clause, issue #14793)
+   *                              instead of being refused (the procedures)
    */
   static List<Result> search(final String indexSpec, final Object kArg, Object vectorArg, final Object options,
-      final Predicate<Document> filter, final CommandContext context, final String caller) {
+      final Predicate<Document> filter, final CommandContext context, final String caller, final boolean nullVectorMatchesNone) {
     final int limit = extractLimit(kArg, caller);
 
-    if (vectorArg == null)
+    if (vectorArg == null && !nullVectorMatchesNone)
       throw new CommandSQLParsingException("Vector parameter is null");
     if (vectorArg instanceof List<?> list)
       vectorArg = list.toArray();
@@ -186,6 +200,11 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
 
     // The read permission of every bucket searched, asked before any of them is
     SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), vectorIndexes);
+
+    // Only now, so that a null vector answers no rows exactly where another vector would have been searched: a bad k, a wrong
+    // index and a bucket the user may not read stay the errors they are for any vector (issue #14793)
+    if (vectorArg == null)
+      return List.of();
 
     // Resolved after the index, so a bad index spec stays loud. A filter that matched nothing is not "no filter": no record can
     // satisfy it (issue #8959)
@@ -304,6 +323,15 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
       } catch (final RecordNotFoundException e) {
         // Deleted between the index search and this load: a candidate lost, not a failed query (issue #9858)
         staleSkipped[0]++;
+        continue;
+      }
+      // Deleted since the search scored it, and its RID given to the record just read: the score is that of another record, so
+      // it is a candidate lost as well (issue #15392). Asked after the read
+      if (LSMVectorIndex.followRankedRecord(neighbor) == null) {
+        staleSkipped[0]++;
+        // the record that is there has a vector of its own: a new pass ranks it by that one
+        if (LSMVectorIndex.canBeRankedAgain(neighbor))
+          saturated[0] = true;
         continue;
       }
       final float distance = neighbor.getSecond();
@@ -442,33 +470,18 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   }
 
   /**
-   * Extracts a float[] query vector from the key parameter.
+   * Extracts a float[] query vector from the key parameter: any array (a list arrives here as an {@code Object[]}) is the
+   * vector itself, read as the vector functions read it, so an INT8 / INT16 / INT32 {@code VECTOR} is one too (issue #14792).
+   * Anything else is the key of the record whose vector to search with.
    */
   private static float[] extractQueryVector(final Object key, final LSMVectorIndex lsmIndex, final CommandContext context) {
-    if (key instanceof float[] floatArray)
-      return floatArray;
-
-    if (key instanceof long[] src) {
-      // Issue #4148: integer-only JSON arrays now arrive as long[] from the HTTP path.
-      final float[] queryVector = new float[src.length];
-      for (int i = 0; i < src.length; i++)
-        queryVector[i] = src[i];
-      return queryVector;
-    }
-
-    if (key instanceof double[] src) {
-      final float[] queryVector = new float[src.length];
-      for (int i = 0; i < src.length; i++)
-        queryVector[i] = (float) src[i];
-      return queryVector;
-    }
-
-    if (key instanceof Object[] objArray && objArray.length > 0 && objArray[0] instanceof Number) {
-      final float[] queryVector = new float[objArray.length];
-      for (int i = 0; i < objArray.length; i++)
-        queryVector[i] = ((Number) objArray[i]).floatValue();
-      return queryVector;
-    }
+    if (key.getClass().isArray())
+      try {
+        return VectorUtils.toFloatArrayOfCoordinates(key);
+      } catch (final IllegalArgumentException e) {
+        // A client error under OPTIONAL CALL too, and without the identity string of the array
+        throw new CommandSQLParsingException("Invalid query vector: " + e.getMessage(), e);
+      }
 
     // Key is a vertex identifier - fetch the vertex and get its vector
     final String keyStr = key.toString();

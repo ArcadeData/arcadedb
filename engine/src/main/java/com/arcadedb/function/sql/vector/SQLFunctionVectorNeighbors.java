@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.sql.vector;
 
+import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -66,7 +67,8 @@ import java.util.Set;
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
-  public static final String NAME = "vector.neighbors";
+  public static final  String NAME     = "vector.neighbors";
+  private static final String DISTANCE = "distance";
 
   private static final Set<String> OPTIONS = Set.of("efSearch", "filter", "where", "groupBy", "groupSize", "maxDistance",
       "rerank");
@@ -438,21 +440,25 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       if (!emitted.add(rid))
         continue;
 
-      final LSMVectorIndex deferredBy = deferringIndexOf(rid, deferring);
-      final Document record = neighbourRecord(db, rid, deferredBy);
-      if (record == null) {
+      final ScoredRecordRow row = neighbourRow(db, neighbor, deferringIndexOf(rid, deferring));
+      if (row == null) {
         // Skip records that no longer exist in the bucket (issue #3717).
         // This can happen when the vector index has stale entries pointing to deleted records,
         // e.g., after crash recovery, backup restore, or index/storage inconsistencies. A deferred row only lands here when the
         // index itself no longer holds the vector: one the bucket lost behind its back is emitted (see deferredRecordReads).
+        // So does a record that is there but is not the one the search ranked: it took the RID since (issue #15392).
         staleSkipped[0]++;
         if (staleRids != null)
           staleRids.add(rid);
+        // The record that is there took the RID and has a vector of its own: a new pass ranks it by that one, whatever the
+        // index had left to give
+        if (saturated != null && LSMVectorIndex.followRankedRecord(neighbor) == null && LSMVectorIndex.canBeRankedAgain(neighbor))
+          saturated[0] = true;
         continue;
       }
 
       if (groupBy != null) {
-        final Object groupKey = readNestedField(record, groupBy);
+        final Object groupKey = readNestedField(row.getRecord(), groupBy);
         // A commit since the search ranked it updated the field, or gave the RID to a record it inserted (issue
         // #10002): the row would open a group the searches never filled, so it costs a candidate, as a deleted one does
         if (!groupKeyResolver.rankedUnder(rid, groupKey)) {
@@ -465,11 +471,9 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
           continue;
       }
 
-      final float distance = neighbor.getSecond();
-
       // The row exposes the record's properties so they are accessible in outer queries after expand() (e.g., SELECT
       // name, distance FROM (SELECT expand(...))), reading them off the record on demand (issue #10129)
-      result.add(new ScoredRecordRow(record, "distance", distance, deferredBy));
+      result.add(row);
     }
 
     return result;
@@ -493,15 +497,24 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
    * reports it ({@link StaleVectorEntryReporter}), naming the repair, when the index still holds the vector: a delete committed
    * between the search and the read takes the vector out of the index too, and is no damage.
    * <p>
+   * A delete committed between the search and the read can also free the RID for an insert that commits before the read, and the
+   * read then loads the inserted record (issue #14881). The neighbour the search answers remembers the vector it was scored by, and
+   * the row asks once after its first read whether that vector is still the record's ({@link LSMVectorIndex#isStillRanked}): a
+   * record that took the RID has a vector of its own, and the row answers no property, as for a delete, rather than the properties
+   * of another record next to the distance of the one ranked. The question starts at the search, not at the row (issue #15392): a
+   * record that took the RID between the two is no row of the answer (it costs a candidate, as a committed delete does), whether
+   * its record is read later or when the row is made ({@link LSMVectorIndex#followRankedRecord}). A compaction in between
+   * renumbers the vector, and the question follows it.
+   * <p>
    * The record is read as before where reading it does more than load it: a read listener or trigger on the database or on the
    * type sees (and can veto) every record the search hands out, and an index the calling transaction wrote to answers its own
    * rows from the transaction, not from the committed locations. The permission to read the buckets is asked before they are
-   * searched ({@link SecurityHelper#checkReadOnIndexedBuckets}), and again by {@link #neighbourRecord} for each row it makes,
+   * searched ({@link SecurityHelper#checkReadOnIndexedBuckets}), and again by {@link #neighbourRow} for each row it makes,
    * as the read did, since no read will ask it for a row that is never loaded.
    * <p>
    * A commit puts its vectors in the index before it publishes its record pages, so a vector the search answers can be of a record
    * that cannot be read yet (issue #13323), and a row made without the read would answer it with no properties. The record of such a
-   * row is read when the row is made, see {@link #neighbourRecord}: only the rows of a commit in flight, every other row is still
+   * row is read when the row is made, see {@link #neighbourRow}: only the rows of a commit in flight, every other row is still
    * handed on unread.
    * <p>
    * The record is read as well for an index that a replicated entry is being applied to ({@link LSMVectorIndex#hasReplicatedApplyInFlight},
@@ -541,25 +554,46 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
   }
 
   /**
-   * The record of a neighbour, read now unless {@code deferredBy} defers the read (see {@link #deferredRecordReads}), or null when
-   * the record is gone.
+   * The row of a neighbour, its record read now unless {@code deferredBy} defers the read (see {@link #deferredRecordReads}), or null
+   * when the record is gone, or is no longer the one the search ranked.
    */
-  private static Document neighbourRecord(final BasicDatabase db, final RID rid, final LSMVectorIndex deferredBy) {
+  private static ScoredRecordRow neighbourRow(final BasicDatabase db, final Pair<RID, Float> neighbor, final LSMVectorIndex deferredBy) {
+    final RID rid = neighbor.getFirst();
+    final float distance = neighbor.getSecond();
     try {
       if (deferredBy == null)
-        return (Document) db.lookupByRID(rid, true);
+        return rankedRow(new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance), neighbor);
       // The check the read makes (LocalBucket.getRecord), for a row that is made without it
       ((DatabaseInternal) db).checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
       // A record whose vector a commit in flight put may not be published yet (issue #13323): read now, one that cannot be read is no
       // row of the answer (it costs a candidate, as a committed delete does). Asked first: once the commit concludes the mark goes, after
       // the pages are published or the vector is taken back, so the vector of an unmarked record is live only when the record is there
       if (deferredBy.isPutByCommitInFlight(rid))
-        return (Document) db.lookupByRID(rid, true);
-      // Under REPEATABLE_READ the lookup reads the record all the same, and a record that is gone throws as it always did
-      return deferredBy.hasLiveVector(rid) ? (Document) db.lookupByRID(rid, false) : null;
+        return rankedRow(new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance, deferredBy, null), neighbor);
+      // The record the search ranked, not whichever the RID names now: a delete and an insert since the search can have given the
+      // RID to another record (issue #15392). One an update re-embedded since is still the record ranked (issue #13229), and
+      // the row asks its first read about the vector it has now
+      final Pair<RID, Float> ranked = LSMVectorIndex.followRankedRecord(neighbor);
+      if (ranked == null)
+        return null;
+      // Under REPEATABLE_READ the lookup reads the record all the same, and a record that is gone throws as it always did. A record read
+      // now is asked now, and has nothing to ask later (issue #14881)
+      final Document record = (Document) db.lookupByRID(rid, false);
+      return ((BaseRecord) record).getBuffer() == null ?
+          new ScoredRecordRow(record, DISTANCE, distance, deferredBy, ranked) :
+          rankedRow(new ScoredRecordRow(record, DISTANCE, distance, deferredBy, null), neighbor);
     } catch (final RecordNotFoundException e) {
       return null;
     }
+  }
+
+  /**
+   * {@code row}, whose record was read when it was made, or null when the record read is not the one the search ranked: it took
+   * the RID of {@code neighbor} since the search scored its vector (issue #15392). Asked after the read, see
+   * {@link LSMVectorIndex#followRankedRecord}.
+   */
+  private static ScoredRecordRow rankedRow(final ScoredRecordRow row, final Pair<RID, Float> neighbor) {
+    return LSMVectorIndex.followRankedRecord(neighbor) != null ? row : null;
   }
 
   /**

@@ -36,6 +36,7 @@ import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -51,7 +52,9 @@ import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
+import com.arcadedb.server.security.UserNameCheck;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
@@ -76,6 +79,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -128,6 +132,19 @@ public class ServerControlPlane {
   public static final  long               DEFAULT_TERMINATE_WAIT_MS = 5_000L;
   /** The longest a terminate waits, whatever the caller asks: the wait holds a request thread, and a client that needs longer polls "list queries". */
   public static final  long               MAX_TERMINATE_WAIT_MS     = 10_000L;
+
+  /**
+   * The database-level access names a group may carry: the three the engine knows, the same three the built-in
+   * {@code admin} group carries.
+   */
+  private static final List<String> DATABASE_ACCESS_NAMES = Arrays.stream(SecurityDatabaseUser.DATABASE_ACCESS.values())
+      .map(v -> v.name).toList();
+
+  /**
+   * The record-level access names a group's {@code types} or a token's permissions may carry: the four the permission
+   * map reads.
+   */
+  private static final List<String> RECORD_ACCESS_NAMES = List.of("createRecord", "readRecord", "updateRecord", "deleteRecord");
 
   private final ArcadeDBServer server;
 
@@ -1496,11 +1513,12 @@ public class ServerControlPlane {
 
     final JSONObject json = new JSONObject(user.toString());
 
-    final String userPassword = json.getString("password");
+    final String name = json.getString("name");
+    // A body without a password is refused by the validation below, like any other password a user cannot be created with
+    final String userPassword = json.getString("password", null);
 
-    // Enforce the single shared credentials policy (min length 8, correct message) used by the REST
-    // create-user path, instead of a divergent off-by-one length check.
-    server.getSecurity().getCredentialsValidator().validateCredentials(json.getString("name"), userPassword);
+    // The same validation both routes that create a user apply, so they cannot drift apart (issue #14075).
+    validateNewUser(name, userPassword);
 
     json.put("password", server.getSecurity().encodePassword(userPassword));
 
@@ -1508,6 +1526,46 @@ public class ServerControlPlane {
     // The HA-vs-local decision, and the read-compute-submit serialisation it needs, live in ServerSecurity
     // so the REST /api/v1/server/users handlers replicate through exactly the same path (issue #6808).
     server.getSecurity().createUserClusterWide(json);
+  }
+
+  /**
+   * The name and the password a new user must have, checked the same way by the two routes that create a user: the REST route
+   * ({@code POST /api/v1/server/users}) and the {@code create user} server command ({@code POST /api/v1/server}).
+   * <p>
+   * They are one operation with two spellings, so they must answer the same thing for the same request: a name shorter than the
+   * policy allows, a name in the reserved {@code apitoken:} namespace, a name the whitespace rules refuse - all of them were
+   * accepted by one route and refused by the other, and the one that accepted them created a user the server itself refuses to
+   * create (issue #14075).
+   * <p>
+   * Every refusal is an {@link IllegalArgumentException}, so every protocol answers it as the caller's mistake and not as a
+   * server fault.
+   *
+   * @throws IllegalArgumentException when the name or the password is not one a user can be created with
+   */
+  public void validateNewUser(final String name, final String password) {
+    if (name == null || name.isBlank())
+      throw new IllegalArgumentException("User name is required");
+
+    // The whitespace rules, the control characters and the reserved 'apitoken:' prefix: one place, so every route that
+    // stores a user name refuses the same ones.
+    final String nameProblem = UserNameCheck.storedNameProblem(name);
+    if (nameProblem != null)
+      throw new IllegalArgumentException("The user name " + nameProblem);
+
+    // Not left to the policy below, which is pluggable: a user is never created without a password, whatever the
+    // validator in force accepts.
+    if (password == null || password.isEmpty())
+      throw new IllegalArgumentException("User password is required");
+
+    try {
+      // The server's own credentials policy - the length of the name and of the password among it - is a pluggable validator,
+      // so it is asked here and not re-implemented.
+      server.getSecurity().getCredentialsValidator().validateCredentials(name, password);
+    } catch (final ServerSecurityException e) {
+      // A credential the shared policy refuses is a malformed request, not a permission the caller lacks: the caller can fix
+      // it and send it again. 400, like every other malformed body, and the same answer on both routes.
+      throw new IllegalArgumentException(e.getMessage(), e);
+    }
   }
 
   public void dropUser(final String userName) {
@@ -1624,11 +1682,40 @@ public class ServerControlPlane {
     final JSONObject normalized = new JSONObject();
     normalized.put("resultSetLimit", groupConfig.getLong("resultSetLimit", -1L));
     normalized.put("readTimeout", groupConfig.getLong("readTimeout", -1L));
-    normalized.put("access", groupConfig.has("access") ? groupConfig.getJSONArray("access") : new JSONArray());
+    normalized.put("access", validateDatabaseAccess(groupConfig.has("access") ? groupConfig.getJSONArray("access") : new JSONArray()));
     normalized.put("types", groupConfig.has("types") ? groupConfig.getJSONObject("types") : new JSONObject());
 
     server.getSecurity().saveGroupClusterWide(database, name, normalized);
     refreshPermissionsOf(database);
+  }
+
+  /**
+   * Refuses a group whose access names the engine does not know.
+   * <p>
+   * The names are read as they are written, so a name outside the known ones is a caller mistake - and a silent
+   * one: the group was stored as it was written, listed back as a valid group, and only failed when it was used,
+   * because the permission map built from it looked the name up and had no answer for it. Every request of every
+   * member of the group then failed with an internal error instead of a message naming the bad value (issue #14077).
+   * <p>
+   * The record-level accesses belong under the group's {@code types} key, and the database-level ones under
+   * {@code access}: saying {@code "read"} under {@code access} is the natural mistake, so the message says where the
+   * name belongs.
+   *
+   * @param access the database-level access names of the group
+   *
+   * @return the same array, when every name is known
+   */
+  private static JSONArray validateDatabaseAccess(final JSONArray access) {
+    for (int i = 0; i < access.length(); i++) {
+      // NOT getString(): it answers a JSON object or a null with a JSONException about the array position, and turns a
+      // number into its text. Anything that is not one of the known names is the same mistake and gets the same message
+      final Object value = access.get(i);
+      if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
+        throw new IllegalArgumentException("Unknown database access '" + value + "': the allowed values are "
+            + String.join(", ", DATABASE_ACCESS_NAMES) + ". The record-level accesses (" + String.join(", ", RECORD_ACCESS_NAMES)
+            + ") belong under the 'types' key of the group");
+    }
+    return access;
   }
 
   /**
@@ -1779,9 +1866,6 @@ public class ServerControlPlane {
       throw new NotFoundException("Token not found");
   }
 
-  private static final Set<String> VALID_TOKEN_ACCESS_VALUES = Set.of(
-      "createRecord", "readRecord", "updateRecord", "deleteRecord");
-
   /**
    * Checks the shape of a token's permission document, returning the complaint or null. It is a
    * shape check, not a semantic one: an unknown type name is allowed - the type may be created later -
@@ -1803,9 +1887,9 @@ public class ServerControlPlane {
 
           for (int i = 0; i < access.length(); i++) {
             final String value = access.getString(i);
-            if (!VALID_TOKEN_ACCESS_VALUES.contains(value))
+            if (!RECORD_ACCESS_NAMES.contains(value))
               return "Invalid access value '" + value + "' in permissions.types." + typeName
-                  + ". Valid values: " + VALID_TOKEN_ACCESS_VALUES;
+                  + ". Valid values: " + RECORD_ACCESS_NAMES;
           }
         }
       }

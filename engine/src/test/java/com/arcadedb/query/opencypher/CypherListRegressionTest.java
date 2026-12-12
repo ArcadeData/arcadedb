@@ -470,6 +470,61 @@ class CypherListRegressionTest {
       assertRefused("MATCH (n:Node) WHERE true OR [1, 2] RETURN n.id");
     }
 
+    // Regression: #14913
+    /**
+     * A {@code NOT} of a list literal nested in a value (a function argument, a list or map element, a CASE result, the operand
+     * of IS NULL) is refused in every clause, as Neo4j refuses it. The WHERE walk used to look into AND/OR/XOR/NOT, comparisons
+     * and IN only, so {@code WHERE coalesce(null, NOT [10])} ran as list truthiness.
+     */
+    @Test
+    void aNotOfAListLiteralNestedInAWhereValueIsRefused() {
+      assertRefused("MATCH (n:Node) RETURN coalesce(null, NOT [10]) AS r");
+      assertRefused("MATCH (n:Node) WHERE coalesce(null, NOT [10]) RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE coalesce(null, NOT []) RETURN n.id");
+      assertRefused("MATCH (n:Node) WITH n WHERE coalesce(null, NOT [10]) RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE head([NOT [10]]) RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE toBoolean(NOT []) RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE {a: NOT [10]}.a RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE CASE WHEN true THEN NOT [10] END RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE (NOT [10]) IS NULL RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE coalesce(null, NOT [10]) = false RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE coalesce(null, [10] AND true) RETURN n.id");
+      assertRefused("MATCH (n:Node) RETURN {a: NOT [10]} AS r");
+      // nor in the other clauses: an ORDER BY, an UNWIND, a subquery body
+      assertRefused("MATCH (n:Node) RETURN n.id ORDER BY coalesce(null, NOT [10])");
+      assertRefused("MATCH (n:Node) UNWIND [NOT [10]] AS x RETURN x");
+      assertRefused("MATCH (n:Node) WHERE EXISTS { MATCH (m:Node) WHERE coalesce(null, NOT [10]) } RETURN n.id");
+      // a list read from a property keeps its coercion by emptiness there too
+      assertThat(ids("MATCH (n:Node) WHERE coalesce(null, NOT n.l) RETURN n.id AS id ORDER BY id")).containsExactly(2L);
+    }
+
+    // Regression: #14913
+    /** A SET, and the ON CREATE / ON MATCH SET of a MERGE, are refused before they write anything. */
+    @Test
+    void aNotOfAListLiteralInASetIsRefused() {
+      assertCommandRefused("MATCH (n:Node) SET n.f = coalesce(null, NOT [10])");
+      assertCommandRefused("MERGE (n:Node {id: 1}) ON MATCH SET n.f = NOT [10]");
+      assertCommandRefused("MERGE (n:Node {id: 99}) ON CREATE SET n.f = coalesce(null, NOT [10])");
+      assertThat(ids("MATCH (n:Node) WHERE n.f IS NOT NULL OR n.id = 99 RETURN n.id AS id")).isEmpty();
+    }
+
+    // Regression: #14913
+    /**
+     * The WHERE of a WITH is checked as written, before the boolean simplifier folds {@code true OR x} into {@code true}: it was
+     * checked only after it, so the operand it had to refuse was gone, while the same condition after a MATCH was refused.
+     */
+    @Test
+    void aWithWhereIsCheckedBeforeItIsSimplified() {
+      assertRefused("WITH 1 AS x WHERE true OR coalesce(null, NOT [10]) RETURN x");
+      assertRefused("MATCH (n:Node) WITH n WHERE true OR (1 AND false) RETURN n.id");
+      assertRefused("MATCH (n:Node) WITH n WHERE false AND NOT [10] RETURN n.id");
+      // the same conditions after a MATCH were already refused
+      assertRefused("MATCH (n:Node) WHERE true OR coalesce(null, NOT [10]) RETURN n.id");
+      assertRefused("MATCH (n:Node) WHERE true OR (1 AND false) RETURN n.id");
+      // a WITH WHERE over a projected column still runs
+      assertThat(ids("MATCH (n:Node) WITH n.id AS id WHERE true OR id = 1 RETURN id ORDER BY id")).containsExactly(1L, 2L, 3L);
+    }
+
     // Regression: #12975
     /** The inline WHERE of a node or of a relationship pattern is a predicate position too. */
     @Test
@@ -569,6 +624,12 @@ class CypherListRegressionTest {
 
     private void assertRefused(final String query) {
       assertThatThrownBy(() -> rows(query)).as(query)
+          .isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("Expected Boolean");
+    }
+
+    private void assertCommandRefused(final String command) {
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", command).close())).as(command)
           .isInstanceOf(CommandParsingException.class)
           .hasMessageContaining("Expected Boolean");
     }

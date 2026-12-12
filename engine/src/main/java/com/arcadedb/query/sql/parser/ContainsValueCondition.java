@@ -20,12 +20,14 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -34,7 +36,7 @@ import java.util.Map;
 public class ContainsValueCondition extends BooleanExpression {
   public Expression            left;
   protected ContainsValueOperator operator;
-  protected OrBlock               condition;
+  public BooleanExpression     condition;
   public Expression            expression;
   // DERIVED FROM condition ON FIRST USE: WHETHER ITS VERDICT ON A RECORD CAN BE REMEMBERED (FilterVerdictCache, ISSUE #13963).
   // TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
@@ -45,13 +47,12 @@ public class ContainsValueCondition extends BooleanExpression {
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    final Object leftValue = left.execute(currentRecord, context);
+    final Object leftValue = asMap(left.execute(currentRecord, context));
     if (leftValue instanceof Map map) {
       if (condition != null) {
         final FilterVerdictCache verdicts = verdictCache(context);
         for (final Object o : map.values()) {
-          if (o instanceof Identifiable identifiable ? FilterVerdictCache.matches(condition, identifiable, verdicts, context)
-              : isTrue(condition.evaluate(o, context))) {
+          if (matches(o, verdicts, context)) {
             return true;
           }
         }
@@ -67,13 +68,12 @@ public class ContainsValueCondition extends BooleanExpression {
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    final Object leftValue = left.execute(currentRecord, context);
+    final Object leftValue = asMap(left.execute(currentRecord, context));
     if (leftValue instanceof Map map) {
       if (condition != null) {
         final FilterVerdictCache verdicts = verdictCache(context);
         for (final Object o : map.values()) {
-          if (o instanceof Identifiable identifiable ? FilterVerdictCache.matches(condition, identifiable, verdicts, context)
-              : isTrue(condition.evaluate(o, context))) {
+          if (matches(o, verdicts, context)) {
             return true;
           }
         }
@@ -88,6 +88,22 @@ public class ContainsValueCondition extends BooleanExpression {
   }
 
   /**
+   * Evaluates the condition on one map value the way {@code CONTAINS (condition)} reads a list item: a record or a map is the
+   * current record, any other value is {@code @this}. The verdict on a record is remembered in {@code verdicts} for the
+   * execution (issue #13963).
+   */
+  @SuppressWarnings("unchecked")
+  private boolean matches(final Object value, final FilterVerdictCache verdicts, final CommandContext context) {
+    if (value instanceof Identifiable identifiable)
+      return FilterVerdictCache.matches(condition, identifiable, verdicts, context);
+    if (value instanceof Result result)
+      return isTrue(condition.evaluate(result, context));
+    if (value instanceof Map map)
+      return isTrue(condition.evaluate(new ResultInternal((Map<String, Object>) map), context));
+    return isTrue(condition.evaluate(new ResultInternal(value), context));
+  }
+
+  /**
    * Compares the values the way CONTAINS compares list items, so {@code 7} finds a stored {@code 7.0} as the index
    * over the declared {@code OF} type does (issue #8890); {@link Map#containsValue} answered by plain
    * {@code equals()}, where an Integer never equals a Double.
@@ -98,6 +114,11 @@ public class ContainsValueCondition extends BooleanExpression {
         return true;
     }
     return false;
+  }
+
+  /** A document (an embedded one, or {@code @this}) is the map of its properties, as {@code values()} reads it (issue #14948). */
+  private static Object asMap(final Object value) {
+    return value instanceof Document document ? document.toMap(false) : value;
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {

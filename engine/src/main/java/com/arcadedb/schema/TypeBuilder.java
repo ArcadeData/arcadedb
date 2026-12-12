@@ -44,6 +44,9 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class TypeBuilder<T> {
+  /** The most buckets a new type can be created with, and so the ceiling of {@link GlobalConfiguration#TYPE_DEFAULT_BUCKETS}. */
+  public static final int MAX_BUCKETS = 32;
+
   /** What {@link #create()} holds when nothing it does waits for the async workers to drain. */
   private static final AsyncQuiesce NOTHING_TO_QUIESCE = () -> {
   };
@@ -329,11 +332,10 @@ public class TypeBuilder<T> {
 
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
-    if (buckets > 32)
-      throw new IllegalArgumentException("Cannot create " + buckets + " buckets: maximum is 32");
+    if (buckets > MAX_BUCKETS)
+      throw new IllegalArgumentException("Cannot create " + buckets + " buckets: maximum is " + MAX_BUCKETS);
 
-    if (typeName.contains(","))
-      throw new IllegalArgumentException("Type name '" + typeName + "' contains non valid characters");
+    LocalSchema.checkValidTypeName(typeName);
 
     return schema.recordFileChanges(() -> {
       // BEFORE ANYTHING IS CREATED: the type is registered in the schema, because the buckets and the indexes that follow find it

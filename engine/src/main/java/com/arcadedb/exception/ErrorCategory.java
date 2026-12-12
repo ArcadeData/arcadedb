@@ -160,6 +160,10 @@ public enum ErrorCategory {
       new Rule(TimeSeriesWalkCoarsenedException.class, RETRY),
       new Rule(QueryHeapBudgetExceededException.class, RETRY),
       new Rule(QueryAdmissionException.class, RETRY),
+      // Nothing ran and an election or a reachable quorum clears them (issue #14300). Not NeedRetryExceptions, so no commit loop
+      // repeats the wait they already made
+      new Rule(LeaderNotAvailableException.class, RETRY),
+      new Rule(ReadConsistencyNotConfirmedException.class, RETRY),
       // Right above DatabaseNotAvailableException, which it extends and whose verdict it reverses: the name is no database (issue #10795)
       new Rule(DatabaseNotFoundException.class, DATABASE_NOT_FOUND),
       // After RETRY, which a driver acts on first, and before everything that classifies the CALLER: a wrapper that parses or
@@ -181,6 +185,10 @@ public enum ErrorCategory {
       new Rule(SecurityException.class, SECURITY),
       new Rule(CommandParsingException.class, PARSING),
       new Rule(FullTextQueryParseException.class, PARSING),
+      // a failure of the caller's own script (a JavaScript one, say): the caller's mistake, not a server fault, and a
+      // CommandExecutionException, which no rule classifies (issue #14073). The engine raises it only for what the guest
+      // itself raised: a failure of what the script called (a duplicated key, a conflict, a refusal) is never under it.
+      new Rule(CommandScriptException.class, VALIDATION),
       // a CommandExecutionException, which no rule classifies, so a misspelled SQL function was a server fault (issue #11314)
       new Rule(UnknownFunctionException.class, PARSING),
       new Rule(ValidationException.class, VALIDATION),
@@ -189,6 +197,8 @@ public enum ErrorCategory {
       new Rule(ObjectInUseException.class, VALIDATION),
       // a CommandExecutionException too: CALL { ... } IN TRANSACTIONS inside the caller's own transaction (issue #12161)
       new Rule(ImplicitTransactionRequiredException.class, VALIDATION),
+      // a TransactionException: a write to a resource the transaction's explicit lock did not name (issue #14955)
+      new Rule(ExplicitLockViolationException.class, VALIDATION),
       new Rule(QueryNotIdempotentException.class, VALIDATION),
       // every runtime type error, InvalidPropertyTypeException among them (issue #11211)
       new Rule(TypeMismatchException.class, VALIDATION),

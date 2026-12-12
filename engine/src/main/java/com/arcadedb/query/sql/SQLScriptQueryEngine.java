@@ -235,13 +235,36 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   }
 
   /**
-   * Plans the statements of a closed {@code BEGIN ...} block one after the other and answers the empty list the next block collects
-   * into. Issue #8633: the block is planned, so it must not be planned again by the next one.
+   * BREAK leaves the innermost FOREACH or WHILE: one that is in none (at the top of the script, of an IF or of a COMMIT RETRY ... ELSE
+   * block outside any loop) is the script's mistake (issue #14409). Every statement that holds a body of statements is walked here.
    */
-  private static List<Statement> planBlock(final ScriptExecutionPlan plan, final List<Statement> block,
-      final CommandContext scriptContext) {
+  private static void refuseBreakOutsideALoop(final List<Statement> statements, final boolean inLoop) {
+    if (statements == null)
+      return;
+
+    for (final Statement statement : statements) {
+      if (statement instanceof BreakStatement) {
+        if (!inLoop)
+          throw new CommandSQLParsingException("Found BREAK statement outside of a FOREACH or WHILE loop");
+      } else if (statement instanceof IfStatement ifStatement) {
+        refuseBreakOutsideALoop(ifStatement.statements, inLoop);
+        refuseBreakOutsideALoop(ifStatement.elseStatements, inLoop);
+      } else if (statement instanceof ForEachBlock forEach)
+        refuseBreakOutsideALoop(forEach.statements, true);
+      else if (statement instanceof WhileBlock whileBlock)
+        refuseBreakOutsideALoop(whileBlock.statements, true);
+      else if (statement instanceof CommitStatement commit)
+        refuseBreakOutsideALoop(commit.getElseStatements(), inLoop);
+    }
+  }
+
+  /**
+   * Chains the statements of a closed {@code BEGIN ...} block one after the other and answers the empty list the next block collects
+   * into. Issue #8633: the block is chained, so it must not be chained again by the next one.
+   */
+  private static List<Statement> planBlock(final ScriptExecutionPlan plan, final List<Statement> block) {
     for (final Statement statement : block)
-      plan.chain(statement.createExecutionPlan(scriptContext));
+      plan.chain(statement);
     return new ArrayList<>();
   }
 
@@ -250,7 +273,14 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
    *               statement of the script answers, so that statement is the only one it bounds: a statement before it feeds the
    *               script and is not an answer to the caller
    */
-  private ResultSet executeInternal(final List<Statement> statements, final CommandContext scriptContext, final int rowCap) {
+  private ResultSet executeInternal(final List<Statement> statements, final BasicCommandContext scriptContext, final int rowCap) {
+    refuseBreakOutsideALoop(statements, false);
+
+    // The transactions open now are the caller's: a COMMIT or ROLLBACK in an IF, WHILE or FOREACH body that finds only these open
+    // has no BEGIN of its own and is refused, as one at the top level is below (issue #14961)
+    final DatabaseInternal db = scriptContext.getDatabase();
+    scriptContext.setScriptCallerTransactionLevels(db.isTransactionActive() ? db.getNestedTransactions() : 0);
+
     final ScriptExecutionPlan plan = new ScriptExecutionPlan(scriptContext);
 
     plan.setStatements(statements);
@@ -268,10 +298,9 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         nestedTxLevel++;
 
       if (nestedTxLevel <= 0) {
-        final InternalExecutionPlan sub = stm.createExecutionPlan(scriptContext);
-        if (rowCap > 0 && stm == statements.getLast() && (stm instanceof SelectStatement || stm instanceof MatchStatement))
-          sub.applyRowCap(rowCap);
-        plan.chain(sub);
+        // Planned when the script reaches it, so it sees what the statements before it changed in the schema (issue #14779)
+        final boolean capped = rowCap > 0 && stm == statements.getLast() && (stm instanceof SelectStatement || stm instanceof MatchStatement);
+        plan.chain(stm, false, capped ? rowCap : 0);
       } else
         lastRetryBlock.add(stm);
 
@@ -294,7 +323,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
               plan.chain(retryPlan);
               lastRetryBlock = new ArrayList<>();
             } else {
-              lastRetryBlock = planBlock(plan, lastRetryBlock, scriptContext);
+              lastRetryBlock = planBlock(plan, lastRetryBlock);
             }
           }
         } else
@@ -304,11 +333,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         // Left open, the count never returned to 0 and every statement from the BEGIN on was dropped without a word
         nestedTxLevel--;
         if (nestedTxLevel == 0)
-          lastRetryBlock = planBlock(plan, lastRetryBlock, scriptContext);
-      }
-
-      if (stm instanceof LetStatement letStatement) {
-        scriptContext.declareScriptVariable(letStatement.getVariableName().getStringValue());
+          lastRetryBlock = planBlock(plan, lastRetryBlock);
       }
     }
 

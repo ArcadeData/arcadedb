@@ -123,8 +123,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -229,10 +227,6 @@ public class BoltNetworkExecutor extends Thread {
   private static final long OMITTED_QID = -1;
   /** What an empty query is analyzed as: a read. */
   private static final CypherStatement EMPTY_STATEMENT = () -> true;
-  /** The prefixes that ask for a plan, each with the space that follows it: the engine strips them before it parses. */
-  private static final String PLAN_PREFIX_EXPLAIN = "EXPLAIN ";
-  private static final String PLAN_PREFIX_PROFILE = "PROFILE ";
-  private static final int    PLAN_PREFIX_LENGTH  = PLAN_PREFIX_EXPLAIN.length();
   /** What a COMMIT or a RUN past the explicit transaction's tx_timeout is refused with (issue #11392). */
   private static final String TRANSACTION_TIMED_OUT_MESSAGE =
       "The transaction has been terminated because it ran longer than the timeout it was begun with (tx_timeout)";
@@ -1059,14 +1053,15 @@ public class BoltNetworkExecutor extends Thread {
       // and to pick the correct metadata key. Read as the engine reads it, past the comments that precede the keyword: a commented
       // EXPLAIN is run as an EXPLAIN by the engine, so it has to answer its plan here too
       final String trimmedQuery = query == null ? "" : OpenCypherQueryEngine.stripLeadingComments(query);
-      final boolean explainMode = trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_EXPLAIN, 0, PLAN_PREFIX_LENGTH);
-      final boolean profileMode = !explainMode && trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_PROFILE, 0, PLAN_PREFIX_LENGTH);
+      // Followed by any whitespace or a comment, as the engine reads the keyword (issue #14355)
+      final boolean explainMode = OpenCypherQueryEngine.startsWithPlanKeyword(trimmedQuery, OpenCypherQueryEngine.EXPLAIN);
+      final boolean profileMode = !explainMode && OpenCypherQueryEngine.startsWithPlanKeyword(trimmedQuery, OpenCypherQueryEngine.PROFILE);
 
       // The summary's query type is the one of the statement an EXPLAIN or a PROFILE wraps, as Neo4j reports it (issue #11972).
       // The grammar does not parse the prefix, so the analysis above fails for them and reads as a write: what to run, and in
       // which access mode, stays decided by it, but a PROFILE of a read must not report a write
       final CypherStatement typedStatement = explainMode || profileMode ?
-          analyzeStatement(OpenCypherQueryEngine.stripCypherPreparser(trimmedQuery.substring(PLAN_PREFIX_LENGTH)).trim()) :
+          analyzeStatement(OpenCypherQueryEngine.wrappedByPlanKeyword(trimmedQuery)) :
           statement;
       stream.writeOperation = typedStatement == null || !typedStatement.isReadOnly();
       stream.schemaOperation = typedStatement instanceof CypherDDLStatement;
@@ -2225,8 +2220,8 @@ public class BoltNetworkExecutor extends Thread {
           false, "online", "online", "", false, false, List.of()));
       return true;
 
-    } else if (normalized.startsWith("show current user") || BoltSystemProcedures.isSystemCall(normalized, "dbms.showcurrentuser")) {
-      // SHOW CURRENT USER or CALL dbms.showCurrentUser()
+    } else if (normalized.startsWith("show current user")) {
+      // SHOW CURRENT USER
       stream.fields = List.of("user", "roles", "passwordChangeRequired", "suspended", "home");
       stream.syntheticResults = new ArrayList<>();
       final List<Object> userRecord = new ArrayList<>(5);
@@ -2236,6 +2231,20 @@ public class BoltNetworkExecutor extends Thread {
       userRecord.add(false);
       userRecord.add(false);
       userRecord.add(null); // home database (null = use default)
+      stream.syntheticResults.add(userRecord);
+      return true;
+
+    } else if (BoltSystemProcedures.isSystemCall(normalized, "dbms.showcurrentuser")) {
+      // CALL dbms.showCurrentUser(): the procedure is not the SHOW CURRENT USER command and does not answer its columns. Neo4j's
+      // yields exactly (username, roles, flags), which is what a client names in its YIELD (issue #13921) and what SHOW PROCEDURES
+      // lists for it, from the same constant
+      stream.fields = BoltSystemProcedures.CURRENT_USER_PROCEDURE_COLUMNS;
+      stream.syntheticResults = new ArrayList<>();
+      final List<Object> userRecord = new ArrayList<>(3);
+      userRecord.add(user != null ? user.getName() : "anonymous");
+      userRecord.add(currentUserRoles());
+      // The flags Neo4j lists are password_change_required and is_suspended: ArcadeDB has neither state, so none is set
+      userRecord.add(List.of());
       stream.syntheticResults.add(userRecord);
       return true;
 
@@ -2823,22 +2832,13 @@ public class BoltNetworkExecutor extends Thread {
    * #11785). A failure no rule classifies is the whole chain, as HTTP answers it. {@code fallback} when there is no failure.
    */
   static String failureText(final Throwable error, final String fallback) {
-    if (error == null)
-      return fallback;
-    Throwable source = ErrorCategory.of(error) == ErrorCategory.PARSING ? innermostParsingFailure(error) : null;
-    if (source == null)
-      source = ErrorCategory.classifiedCause(error);
-    return ErrorConcealment.detailChain(source != null ? source : error);
+    // The frame is picked where gRPC picks it too (ErrorConcealment.reasonOf, issue #14528), so the surfaces cannot drift apart
+    return error == null ? fallback : ErrorConcealment.detailChain(ErrorConcealment.reasonOf(error));
   }
 
   /** The innermost {@link CommandParsingException} of the cause chain of {@code error}, or null when it has none. */
   static CommandParsingException innermostParsingFailure(final Throwable error) {
-    CommandParsingException innermost = null;
-    final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (Throwable current = error; current != null && visited.add(current); current = current.getCause())
-      if (current instanceof CommandParsingException parsing)
-        innermost = parsing;
-    return innermost;
+    return ErrorConcealment.innermostParsingFailure(error);
   }
 
   /**

@@ -1066,9 +1066,9 @@ class CypherMergeSetRegressionTest {
       // a WITH can rebind the map variable
       assertThat(explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) WITH n, row AS r, {uuid: 'x'} AS row SET n = row"))
           .contains("EAGER");
-      // an UNWIND binds the map variable anew
-      assertThat(explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) UNWIND [{uuid: 'x'}] AS row SET n = row"))
-          .contains("EAGER");
+      // an UNWIND cannot bind the map variable anew: the name is already declared, as in Neo4j (#13889)
+      assertThatThrownBy(() -> explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) UNWIND [{uuid: 'x'}] AS row SET n = row"))
+          .hasMessageContaining("VariableAlreadyBound");
       // the FOREACH variable shadows the row the key came from
       assertThat(explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) FOREACH (row IN [{uuid: 'x'}] | SET n = row)"))
           .contains("EAGER");
@@ -1177,16 +1177,15 @@ class CypherMergeSetRegressionTest {
 
     // Regression: #12640
     @Test
-    void aReadThroughANameAnUnwindRebindsKeepsTheBarrier() {
+    void aNameAnUnwindWouldRebindIsRefused() {
       final Vertex[] entity = new Vertex[1];
       database.transaction(() -> entity[0] = database.newVertex("Entity").set("uuid", "u").save());
-      // r is a relationship for the MATCH, and a node of the list after the UNWIND: the SET of n can change what r.uuid reads for
-      // the next row
+      // r is a relationship for the MATCH: an UNWIND cannot declare it again as a node of the list, as in Neo4j (#13889), so the
+      // statement never reaches the barrier it used to need
       final String query = "EXPLAIN MATCH ()-[r:RELATES_TO]->() UNWIND $nodes AS r MATCH (n:Entity) WITH n, r, r.uuid AS id "
           + "SET n.uuid = 'x' RETURN id";
-      try (final ResultSet rs = database.command("opencypher", query, Map.of("nodes", List.of(entity[0])))) {
-        assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("EAGER");
-      }
+      assertThatThrownBy(() -> database.command("opencypher", query, Map.of("nodes", List.of(entity[0]))).close())
+          .hasMessageContaining("VariableAlreadyBound");
     }
 
     // Regression: #12640

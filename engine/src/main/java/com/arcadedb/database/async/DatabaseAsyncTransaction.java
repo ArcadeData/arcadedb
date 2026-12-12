@@ -163,7 +163,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
           break;
         }
 
-        // THE SAME RULES AS LocalDatabase.transaction: ONE RETRY FOR A DUPLICATED KEY (#4959), NONE FOR A REFUSAL THAT HOLDS ON
+        // THE SAME RULES AS LocalDatabase.transaction: ONE RETRY PER DUPLICATED KEY (#4959, #14189), NONE FOR A REFUSAL THAT HOLDS ON
         // THIS NODE (#9995). THE CONFLICT GOES TO THE CALLER THROUGH THE TAIL BELOW, AS AN EXHAUSTED BUDGET DOES
         if (!retryPolicy.mayRetry(e))
           break;

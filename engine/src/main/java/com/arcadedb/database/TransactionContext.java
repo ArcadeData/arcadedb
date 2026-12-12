@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFile;
@@ -36,6 +37,7 @@ import com.arcadedb.engine.WALFile;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ExplicitLockViolationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
@@ -310,9 +312,9 @@ public class TransactionContext implements Transaction {
   private       long                                 slotRebaseTrackedBytes;
   // The durability settings of the THREAD this context belongs to, set through the Transaction API: null follows the
   // database's own setting (Database.setUseWAL()/setWALFlush()/setAsyncFlush()), which in turn falls back to the
-  // configuration this context was created with (issue #8352)
+  // database's configuration (issue #8352), as it is NOW: see refreshConfiguredDurability() (issue #15265)
   private       Boolean                              useWAL;
-  private final boolean                              configuredUseWAL;
+  private       boolean                              configuredUseWAL;
   /**
    * Overrides {@link #useWAL} for THIS transaction only when set; {@code null} to follow the session's setting.
    * <p>
@@ -373,10 +375,12 @@ public class TransactionContext implements Transaction {
   // durable, so its WAL record is written without a flush (issue #11746)
   private       boolean                              replicatedPublication;
   private       long                                 deferredWALSyncTicket;
-  private final boolean                              configuredGroupCommit;
+  private       boolean                              configuredGroupCommit;
   private       Boolean                              asyncFlush;
   private       WALFile.FlushType                    walFlush;
-  private final WALFile.FlushType                    configuredWALFlush;
+  private       WALFile.FlushType                    configuredWALFlush;
+  // The modification count of the database's configuration the three configured* fields above were read at (issue #15265)
+  private       long                                 configuredAtModification;
   // The embedded database, whose setters hold the database-wide durability settings; null only for a context not
   // backed by one
   private final LocalDatabase                        embedded;
@@ -558,6 +562,8 @@ public class TransactionContext implements Transaction {
   // save, and refused the record a restore completed and put back to that value. Only a restore fills it
   private       Map<RID, Map<String, Object>>        readonlyValuesOfDeferredWrites = null;
   private       Database.TRANSACTION_ISOLATION_LEVEL isolationLevel              = Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
+  // #14899: the commit of this REPEATABLE_READ transaction reached its unique-key check, see releaseSnapshot()
+  private       boolean                              snapshotReleased;
   // INVARIANT (#4941/#4959): this field is written by exactly two paths. (1) setRequester(), the explicit
   // protocol-session identity, which always wins. (2) captureRequester(), the lazy owner-thread capture,
   // called ONLY from the lock-ACQUISITION paths (lockFilesInOrder's tryLockFiles, LocalDatabase's
@@ -619,9 +625,12 @@ public class TransactionContext implements Transaction {
 
   public TransactionContext(final DatabaseInternal database) {
     this.database = database;
-    this.configuredWALFlush = WALFile.getWALFlushType(database.getConfiguration());
-    this.configuredUseWAL = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_WAL);
-    this.configuredGroupCommit = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
+    final ContextConfiguration configuration = database.getConfiguration();
+    // read before the values, as refreshConfiguredDurability() does: a write in between moves it past what is kept here
+    this.configuredAtModification = configuration.getModificationCount();
+    this.configuredWALFlush = WALFile.getWALFlushType(configuration);
+    this.configuredUseWAL = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL);
+    this.configuredGroupCommit = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
     this.embedded = database.getEmbedded() instanceof LocalDatabase local ? local : null;
     this.indexChanges = new TransactionIndexContext(database);
   }
@@ -639,6 +648,7 @@ public class TransactionContext implements Transaction {
 
     // #10712: THE COUNTERS A REPEATABLE_READ TRANSACTION PINS ARE ITS OWN, AS reset() ALSO SAYS
     snapshotBucketCounts = null;
+    snapshotReleased = false;
 
     status = STATUS.BEGUN;
     replicationBasePosition = -1L;
@@ -693,6 +703,7 @@ public class TransactionContext implements Transaction {
       // Group commit: the WAL write and flush move out of the file locks, to resetAndFireCallbacks(). Only on this path, which is the
       // one that waits for it, and only with the asynchronous page flush: a synchronous one writes the pages to their data
       // files inside the 2nd phase, before any flush could have run
+      refreshConfiguredDurability();
       deferWALSync = configuredGroupCommit && embedded != null && isAsyncFlush();
       try {
         commit2ndPhase(phase1);
@@ -911,9 +922,36 @@ public class TransactionContext implements Transaction {
    * keeps its level after the transaction ended (a session restarts its transaction at it), so a read outside a transaction must not
    * pin pages or snapshots as a {@code REPEATABLE_READ} transaction does: nothing would ever release them, and every later read of the
    * thread, the next transaction's included, would answer from them.
+   * <p>
+   * A commit ends it before the transaction does, at its unique-key check: see {@link #releaseSnapshot()}.
    */
   public boolean isRepeatableRead() {
-    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive();
+    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive() && !snapshotReleased;
+  }
+
+  /**
+   * Ends the snapshot of a {@code REPEATABLE_READ} transaction that is committing: the pages it pinned are released and nothing is
+   * pinned any more, so every read from here on answers as under {@code READ_COMMITTED}. The commit calls it before its unique-key
+   * check, which asks about the state the commit is going to change, not about the one the application read (#14899): a key another
+   * transaction committed into the bucket index of another bucket is only in the current pages, and this transaction writes none of
+   * that index, so no page-version check would refuse it. Releasing everything, rather than the files the check is known to read,
+   * covers the records it loads too (a holder of the key, in whichever bucket).
+   * <p>
+   * The pages the transaction wrote are not released and keep the version they were read at, so the commit still refuses a
+   * concurrent change to a record it wrote. Every record is written by the time this runs: what follows writes index pages, on
+   * their current version as a {@code READ_COMMITTED} commit does, and the commit-time merges replay on a newer page only the
+   * record writes they can check byte for byte.
+   */
+  void releaseSnapshot() {
+    if (status != STATUS.COMMIT_1ST_PHASE)
+      return;
+    // CHECKED AT EVERY ISOLATION LEVEL, SO ANY COMMIT OF A UNIQUE KEY IN THE TESTS CATCHES A WRITE MOVED PAST THIS POINT
+    assert updatedRecords == null : "records must be written before the unique-key check of the commit (#14899)";
+    if (!isRepeatableRead())
+      return;
+    // NOT clear(): reset() tells an oversized table to replace by its size, which would be 0 by then
+    immutablePages = clearOrReplace(immutablePages, PAGES_CACHE_CAPACITY);
+    snapshotReleased = true;
   }
 
   /** #5064: see the {@code remotelyCommitted} field - HA-layer only, call after quorum commit, before phase 2. */
@@ -1005,6 +1043,21 @@ public class TransactionContext implements Transaction {
       for (final RID rid : updatedRecords.keySet())
         target.add(rid);
     deletedRecordsInTx.forEach(target::add);
+  }
+
+  /**
+   * Adds to {@code target} the identity of every vertex this transaction created, has not deleted since and has not committed
+   * yet, in creation order (issue #14803). Costs one pass over the records the transaction created.
+   */
+  public void collectCreatedVertexIds(final List<RID> target) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    for (int i = 0; i < newRecords.size(); i++) {
+      final RID rid = newRecords.getIdentity(i);
+      if (rid == null || rid.getPosition() < 0 || isDeletedInTransaction(rid))
+        continue;
+      if (schema.getTypeByBucketId(rid.getBucketId()) instanceof VertexType)
+        target.add(rid);
+    }
   }
 
   /**
@@ -1649,7 +1702,10 @@ public class TransactionContext implements Transaction {
     if (thread != null)
       return thread;
     final Boolean database = embedded != null ? embedded.getUseWALSetting() : null;
-    return database != null ? database : configuredUseWAL;
+    if (database != null)
+      return database;
+    refreshConfiguredDurability();
+    return configuredUseWAL;
   }
 
   /**
@@ -1662,7 +1718,41 @@ public class TransactionContext implements Transaction {
     if (thread != null)
       return thread;
     final WALFile.FlushType database = embedded != null ? embedded.getWALFlushSetting() : null;
-    return database != null ? database : configuredWALFlush;
+    if (database != null)
+      return database;
+    refreshConfiguredDurability();
+    return configuredWALFlush;
+  }
+
+  /**
+   * Reads {@link GlobalConfiguration#TX_WAL}, {@link GlobalConfiguration#TX_WAL_FLUSH} and
+   * {@link GlobalConfiguration#TX_WAL_GROUP_COMMIT} from the database's configuration again when it changed since they were
+   * last read. This context lives as long as its thread works on the database, so the values read when it was built held
+   * for every later commit of that thread: {@code ALTER DATABASE `arcadedb.txWalFlush` 1} was stored and read back, and the
+   * commits went on without a flush until the database was reopened (issue #15265). One volatile read when nothing changed.
+   * <p>
+   * Called from the commit path, past the WAL point of no return included, so it never throws: a value that cannot be read
+   * (the constructor refuses it, issue #12817) keeps the previous one, reported once per change of the configuration.
+   */
+  private void refreshConfiguredDurability() {
+    final ContextConfiguration configuration = database.getConfiguration();
+    final long modification = configuration.getModificationCount();
+    if (modification == configuredAtModification)
+      return;
+    // stored first: a value that cannot be read is reported once, not at every commit until the setting is fixed
+    configuredAtModification = modification;
+    try {
+      final WALFile.FlushType walFlush = WALFile.getWALFlushType(configuration);
+      final boolean useWAL = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL);
+      final boolean groupCommit = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
+      configuredWALFlush = walFlush;
+      configuredUseWAL = useWAL;
+      configuredGroupCommit = groupCommit;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot read the WAL settings of database '%s' after a change of its configuration, keeping WAL=%s, flush=%s: %s",
+          database.getName(), configuredUseWAL, configuredWALFlush, e.toString());
+    }
   }
 
   /** Releases the explicit and the commit file locks this transaction holds. Idempotent. */
@@ -5015,7 +5105,7 @@ public class TransactionContext implements Transaction {
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
-      indexChanges.commit();
+      indexChanges.commit(this);
 
       // #11526: the index replay writes only the files addFilesToLock named, so what this finds is a file an enclosing frame of this
       // requester already holds (tryLockFiles leaves those out of lockedFiles: a sparse vector index flushing its own transaction
@@ -5997,6 +6087,7 @@ public class TransactionContext implements Transaction {
     snapshotChunkChains = null;
     snapshotRecordContents = null;
     snapshotBucketCounts = null;
+    snapshotReleased = false;
     bucketRecordDelta.clear();
     if (deletedRecordsInTx.size() > DELETED_SET_CAPACITY * 3 / 4)
       deletedRecordsInTx = new RidHashSet(DELETED_SET_CAPACITY);
@@ -7252,6 +7343,12 @@ public class TransactionContext implements Transaction {
     if (unidirectionalEdgeTargets != null && explicitLockedFiles == null)
       unidirectionalEdgeTargets.forEach(target -> modifiedFiles.add((int) (target >>> UNIDIRECTIONAL_TARGET_BUCKET_SHIFT)));
 
+    // #15359: the same holds for the vertices this transaction named by a RID it read (#15007). A delete is published before the
+    // deleting commit records it (TransactionManager.recordsDeleted), while it holds the lock of the vertex's bucket: without that
+    // lock the check could run in between, find nothing recorded, and commit a relationship to the RID of a vertex that is gone
+    if (verticesReadByRid != null && explicitLockedFiles == null)
+      verticesReadByRid.forEach((bucketId, position) -> modifiedFiles.add(bucketId));
+
     for (final Integer fid : newPageCounters.keySet())
       modifiedFiles.add(fid);
 
@@ -7392,7 +7489,7 @@ public class TransactionContext implements Transaction {
       // TreeSet: deterministic name ordering, so a multi-file violation always reads the same.
       final Set<String> resourceNames = left.stream().map(fileId -> database.getSchema().getFileById(fileId).getName())
           .collect(Collectors.toCollection(TreeSet::new));
-      throw new TransactionException(
+      throw new ExplicitLockViolationException(
           "Cannot commit transaction because not all the modified resources were locked: " + resourceNames);
     }
   }
@@ -7445,7 +7542,7 @@ public class TransactionContext implements Transaction {
       final Set<String> resourceNames = left.stream().map(fileId -> database.getSchema().getFileById(fileId).getName())
           .collect(Collectors.toSet());
 
-      throw new TransactionException(
+      throw new ExplicitLockViolationException(
           "Cannot commit transaction because not all the modified resources were locked: " + resourceNames);
     }
 
@@ -7562,7 +7659,8 @@ public class TransactionContext implements Transaction {
    * deleted by a commit after this transaction began, unless this transaction created the vertex there. For a write that names a
    * vertex by a RID it read (the other end of a relationship it re-creates): once that vertex is deleted, its RID can be taken by a
    * vertex created since, and the commit would join the relationship to it. Checked under the commit lock, with the deletes
-   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too.
+   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too. The commit locks the
+   * bucket of the vertex for the check (#15359), so a delete that is published but not yet recorded is waited for.
    */
   public void requireVertexNotDeletedSinceBegin(final RID rid) {
     if (verticesReadByRid == null)
