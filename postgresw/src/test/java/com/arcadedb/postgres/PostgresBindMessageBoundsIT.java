@@ -263,6 +263,28 @@ class PostgresBindMessageBoundsIT extends PostgresWireProtocolTestBase {
     assertServerStillServesANewClient();
   }
 
+  /** A statement text past the default limit whose message ends before its terminator is not terminated: 08P01, not the 54000 of a text too long. */
+  @Test
+  void aParseTextPastTheLimitWithNoTerminatorIsAProtocolViolation() throws Exception {
+    try (final Socket socket = connectedSocket()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      authenticate(out, in);
+
+      final ByteArrayOutputStream body = new ByteArrayOutputStream();
+      writeCString(body, ""); // statement name
+      final byte[] text = new byte[16 * 1024 * 1024 + 10];
+      Arrays.fill(text, (byte) 'a');
+      body.writeBytes(text);
+      out.write(framed('P', body.toByteArray()));
+      out.flush();
+
+      assertRefusedAndClosed(in, SQLSTATE_PROTOCOL);
+    }
+
+    assertServerStillServesANewClient();
+  }
+
   @Test
   void aStatementNameOneByteShorterThanTheReadBufferIsAccepted() throws Exception {
     try (final Socket socket = connectedSocket()) {
