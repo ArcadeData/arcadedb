@@ -92,6 +92,27 @@ public final class VectorUtils {
     return norm >= 0x1p-63f && norm <= 0x1p63f;
   }
 
+  /**
+   * Whether a dot product against a vector of the same kind stays a finite float. {@code |a . b| <= |a| |b|}, so a squared norm
+   * (summed in double here, as JVector's float sum could already have overflowed) that fits a float keeps the product of two of
+   * them finite; a vector over it makes every score {@code (1 + dot) / 2} an Infinity or, between two of them, a NaN. Unlike
+   * {@link #hasCosineScorableNorm(float[])} there is no lower bound: a tiny vector has a well-defined (if flat) dot product.
+   */
+  public static boolean hasDotProductScorableNorm(final float[] vector) {
+    double norm = 0;
+    for (final float v : vector)
+      norm += (double) v * v;
+    return norm <= Float.MAX_VALUE;
+  }
+
+  /** {@link #hasDotProductScorableNorm(float[])} of a JVector vector, without a {@code float[]} copy. */
+  public static boolean hasDotProductScorableNorm(final VectorFloat<?> vector) {
+    double norm = 0;
+    for (int i = 0; i < vector.length(); i++)
+      norm += (double) vector.get(i) * vector.get(i);
+    return norm <= Float.MAX_VALUE;
+  }
+
   /** {@link #hasCosineScorableNorm(float[])} of a JVector vector, without a {@code float[]} copy. */
   public static boolean hasCosineScorableNorm(final VectorFloat<?> vector) {
     float norm = 0f;
