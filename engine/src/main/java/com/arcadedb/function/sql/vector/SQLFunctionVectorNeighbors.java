@@ -109,30 +109,31 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       key = list.toArray();
 
     final int limit = parseNeighborCount(params[2]);
-    if (limit == 0)
-      return new ArrayList<>(0);
 
     // Optional 4th parameter. Either:
     //   - a number: efSearch (backward-compatible positional form)
     //   - a map: options {efSearch, filter, where, groupBy, groupSize, maxDistance, rerank}
+    // The scalar options are read and checked before the k = 0 answer, so an invalid one is refused whatever k is (#14489);
+    // only the pre-filter, which can run a query, waits for a k that needs it
     int efSearch = -1;
     int rerank = -1;
     Set<RID> allowedRIDs = null;
     String groupBy = null;
     int groupSize = 1;
     float maxDistance = Float.POSITIVE_INFINITY;
+    FunctionOptions opts = null;
 
     if (params.length >= 4 && params[3] != null) {
       if (params[3] instanceof Map<?, ?> rawMap) {
-        final FunctionOptions opts = new FunctionOptions(NAME, rawMap, OPTIONS);
-        efSearch = opts.getInt("efSearch", -1);
+        opts = new FunctionOptions(NAME, rawMap, OPTIONS);
+        // -1 is the internal "unset" sentinel, so an explicit value below 1 is refused rather than read as the default (#14489)
+        efSearch = readEfSearch(opts, NAME);
         // `rerank` is the number of candidates per requested neighbour that a PRODUCT (issue #10514) or BINARY (issue #10968)
         // index scores again on the stored vectors after walking its graph on its codes: absent is the default of the index,
         // 0 keeps the PQ scores
         rerank = opts.getInt("rerank", -1);
         if (opts.get("rerank") != null && rerank < 0)
           throw new CommandSQLParsingException(NAME + " rerank must be >= 0, got " + rerank);
-        allowedRIDs = parsePreFilter(opts.getList("filter"), opts.get("where"), NAME, context);
         groupBy = opts.getString("groupBy", null);
         groupSize = opts.getInt("groupSize", 1);
         if (groupSize < 1)
@@ -147,10 +148,15 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
         maxDistance = (float) opts.getDouble("maxDistance", Double.POSITIVE_INFINITY);
         if (Float.isNaN(maxDistance))
           throw new CommandSQLParsingException(NAME + " maxDistance must be a number, not NaN");
-      } else {
-        efSearch = parseInteger(params[3], "efSearch");
-      }
+      } else
+        efSearch = checkEfSearch(parseInteger(params[3], "efSearch"), NAME);
     }
+
+    if (limit == 0)
+      return new ArrayList<>(0);
+
+    if (opts != null)
+      allowedRIDs = parsePreFilter(opts.getList("filter"), opts.get("where"), NAME, context);
 
     // Parse the index specification: TYPE[property] or just index name
     final String specifiedTypeName;

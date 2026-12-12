@@ -144,7 +144,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
     if (args[0] == null)
       throw new InvalidArgumentException(DISPLAY_NAME + "(): indexName cannot be null");
     return search(args[0].toString(), args[1], args[2], args.length > 3 ? args[3] : null, null, context,
-        "db.index.vector.queryNodes()", false).stream();
+        DISPLAY_NAME + "()", false).stream();
   }
 
   /**
@@ -208,7 +208,7 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
 
     // Resolved after the index, so a bad index spec stays loud. A filter that matched nothing is not "no filter": no record can
     // satisfy it (issue #8959)
-    final SearchOptions searchOptions = parseOptions(options, context);
+    final SearchOptions searchOptions = parseOptions(options, context, caller);
     final Set<RID> optionRIDs = searchOptions.allowedRIDs();
     if (optionRIDs != null && optionRIDs.isEmpty())
       return List.of();
@@ -254,20 +254,26 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
    * Reads the optional options map exactly as {@code vector.neighbors} reads the same keys of its own: {@code where} and
    * {@code filter} into the allow-list the index tests each candidate against (issue #10685), {@code efSearch} and
    * {@code rerank} into the breadth of the search (issue #11829). {@code null} or an empty map is the three-argument form.
+   *
+   * @param caller the procedure the caller wrote ({@code db.index.vector.queryNodes()} or
+   *               {@code db.index.vector.queryRelationships()}), named by the error messages
    */
-  private static SearchOptions parseOptions(final Object options, final CommandContext context) {
+  private static SearchOptions parseOptions(final Object options, final CommandContext context, final String caller) {
     if (options == null)
       return SearchOptions.NONE;
     if (!(options instanceof Map<?, ?> map))
       throw new CommandSQLParsingException(
-          DISPLAY_NAME + "(): options must be a map such as {where: {tenant: $tenant}}, got " + options.getClass().getSimpleName());
-    final FunctionOptions opts = new FunctionOptions(DISPLAY_NAME, map, OPTIONS);
-    final int efSearch = opts.getInt("efSearch", -1);
+          caller + ": options must be a map such as {where: {tenant: $tenant}}, got " + options.getClass().getSimpleName());
+    // the messages of FunctionOptions and of the pre-filter quote a bare function name: 'db.index.vector.queryRelationships'
+    final String procedure = caller.endsWith("()") ? caller.substring(0, caller.length() - 2) : caller;
+    final FunctionOptions opts = new FunctionOptions(procedure, map, OPTIONS);
+    // -1 is the internal "unset" sentinel, so an explicit value below 1 is refused rather than read as the default (#14489)
+    final int efSearch = SQLFunctionVectorAbstract.readEfSearch(opts, caller);
     // 0 is meaningful (the quantized scores alone), so only a negative value given explicitly is refused, as vector.neighbors does
     final int rerank = opts.getInt("rerank", -1);
     if (opts.get("rerank") != null && rerank < 0)
-      throw new CommandSQLParsingException(DISPLAY_NAME + "() rerank must be >= 0, got " + rerank);
-    final Set<RID> allowedRIDs = SQLFunctionVectorAbstract.parsePreFilter(opts.getList("filter"), opts.get("where"), DISPLAY_NAME,
+      throw new CommandSQLParsingException(caller + " rerank must be >= 0, got " + rerank);
+    final Set<RID> allowedRIDs = SQLFunctionVectorAbstract.parsePreFilter(opts.getList("filter"), opts.get("where"), procedure,
         context);
     return new SearchOptions(allowedRIDs, efSearch, rerank);
   }
