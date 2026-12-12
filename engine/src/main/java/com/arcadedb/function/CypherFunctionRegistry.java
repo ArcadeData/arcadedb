@@ -28,6 +28,9 @@ import com.arcadedb.function.create.CreateVNode;
 import com.arcadedb.function.create.CreateVRelationship;
 import com.arcadedb.function.date.*;
 import com.arcadedb.function.map.*;
+import com.arcadedb.function.meta.MetaCypherIsType;
+import com.arcadedb.function.meta.MetaCypherType;
+import com.arcadedb.function.meta.MetaCypherTypes;
 import com.arcadedb.function.math.*;
 import com.arcadedb.function.node.*;
 import com.arcadedb.function.number.*;
@@ -268,6 +271,8 @@ public final class CypherFunctionRegistry {
     registerPathFunctions();
     // Create functions
     registerCreateFunctions();
+    // Meta functions
+    registerMetaFunctions();
   }
 
   private static void registerCollFunctions() {
@@ -349,6 +354,12 @@ public final class CypherFunctionRegistry {
     register(new MathMinLong());
     register(new MathMaxDouble());
     register(new MathRound());
+  }
+
+  private static void registerMetaFunctions() {
+    register(new MetaCypherType());
+    register(new MetaCypherTypes());
+    register(new MetaCypherIsType());
   }
 
   private static void registerConvertFunctions() {
