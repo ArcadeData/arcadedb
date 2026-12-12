@@ -818,8 +818,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       asyncLock.lock();
       try {
         executor = async;
-        if (executor == null && !closing.get())
-          async = executor = new DatabaseAsyncExecutorImpl(wrappedDatabaseInstance, getConfiguration());
+        if (executor == null) {
+          // A CLOSED DATABASE GETS NO EXECUTOR: its close already ran and passed this field, so nothing is left to stop the
+          // workers this would start, and they would poll the queue of a database that cannot run a task for ever (daemon
+          // threads, a full pool of them for every database touched by a call made after its close). `closing` is set for
+          // good by the first close and `open` is cleared by its teardown; a database still opening has neither
+          if (closing.get() && !open)
+            throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+          if (!closing.get())
+            async = executor = new DatabaseAsyncExecutorImpl(wrappedDatabaseInstance, getConfiguration());
+        }
       } finally {
         asyncLock.unlock();
       }
