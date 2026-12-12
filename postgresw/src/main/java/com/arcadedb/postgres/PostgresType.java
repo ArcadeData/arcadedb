@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -1891,6 +1892,30 @@ public enum PostgresType {
   }
 
   /**
+   * A parameter value the client sent that is no value of the type it bound the parameter under: text that is not a literal of the
+   * type, or binary data whose length or layout is not the type's. PostgreSQL answers {@code 22P02} invalid_text_representation and
+   * {@code 22P03} invalid_binary_representation, a data exception of the client; the decoders used to let the failure out as it
+   * came, so a buffer that ran out ({@code null} as the message), a boolean, uuid, bytea, json or array literal that is not one, and
+   * every other decoder failure with no classification of its own answered {@code XX000} internal_error, which reads as a server
+   * fault. The message is the decoder's own, with at most the text the client sent in it.
+   */
+  public static final class MalformedValueException extends PostgresProtocolException {
+    public static final String INVALID_TEXT_REPRESENTATION   = "22P02";
+    public static final String INVALID_BINARY_REPRESENTATION = "22P03";
+
+    public final String sqlState;
+
+    MalformedValueException(final String sqlState, final String message, final Throwable cause) {
+      super(message, cause);
+      this.sqlState = sqlState;
+    }
+
+    static MalformedValueException binary(final String message) {
+      return new MalformedValueException(INVALID_BINARY_REPRESENTATION, message, null);
+    }
+  }
+
+  /**
    * Deserializes a value based on the PostgreSQL type code and format code.
    *
    * @param code         The PostgreSQL type code
@@ -1900,13 +1925,24 @@ public enum PostgresType {
    * @return The deserialized object
    *
    * @throws PostgresProtocolException if the type or format is not supported
+   * @throws MalformedValueException   if the value is not a value of the type
    */
   public static Object deserialize(final long code, final int formatCode, final byte[] valueAsBytes) {
-    return switch (formatCode) {
-      case 0 -> deserializeText(code, valueAsBytes);
-      case 1 -> deserializeBinary(code, valueAsBytes);
-      default -> throw new PostgresProtocolException("Invalid format code " + formatCode);
-    };
+    if (formatCode != 0 && formatCode != 1)
+      throw new PostgresProtocolException("Invalid format code " + formatCode);
+    try {
+      return formatCode == 0 ? deserializeText(code, valueAsBytes) : deserializeBinary(code, valueAsBytes);
+    } catch (final UnsupportedTypeException | MalformedValueException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      // What the engine classifies keeps its own code (a number out of range, a date that is not one). Whatever is left is the
+      // decoder failing on the bytes it was given: a client's value that is no value of its type, never a server fault
+      if (ErrorCategory.of(e) != ErrorCategory.SERVER)
+        throw e;
+      throw new MalformedValueException(
+          formatCode == 0 ? MalformedValueException.INVALID_TEXT_REPRESENTATION : MalformedValueException.INVALID_BINARY_REPRESENTATION,
+          e.getMessage() != null ? e.getMessage() : formatCode == 0 ? "invalid input syntax for the type" : "incorrect binary data format: insufficient data left in the value", e);
+    }
   }
 
   private static Object deserializeText(final long code, final byte[] valueAsBytes) {
@@ -1995,6 +2031,7 @@ public enum PostgresType {
     final PostgresType type = CODE_MAP.get((int) code);
     if (type == null)
       throw new UnsupportedTypeException(code);
+    requireBinaryWidth(type, valueAsBytes.length);
 
     return switch (type) {
       case VARCHAR, TEXT, BPCHAR -> {
@@ -2033,7 +2070,8 @@ public enum PostgresType {
       case NUMERIC -> parseNumericBinary(buffer);
       // "char" is one UNSIGNED byte: a bare (char) cast sign-extends, and 'é' (0xE9) came back as '￩'
       case CHAR -> (char) (buffer.get() & 0xFF);
-      case BOOLEAN -> buffer.get() == 1;
+      // one byte, and any value but 0 is true, as boolrecv reads it (the elements of a bool[] below read it so already)
+      case BOOLEAN -> buffer.get() != 0;
       case JSON -> {
         // In PostgreSQL binary format, json is the raw UTF-8 text with no inner length prefix
         // (json_send emits it verbatim); the length is already provided by the Bind message.
@@ -2108,7 +2146,35 @@ public enum PostgresType {
     return result;
   }
 
+  /**
+   * The bytes the binary format of {@code type} takes when it has a fixed width, as PostgreSQL's receive functions read it, or -1
+   * when its width varies. The receive function of a fixed-width type ends with a check that nothing is left of the value
+   * ({@code pq_getmsgend}), and runs out of bytes with {@code insufficient data left in message}: both are {@code 22P03}.
+   */
+  private static int binaryWidth(final PostgresType type) {
+    return switch (type) {
+      case BOOLEAN, CHAR -> 1;
+      case SMALLINT -> 2;
+      case INTEGER, REAL, DATE, OID -> 4;
+      case LONG, DOUBLE, TIMESTAMP, TIMESTAMPTZ, TIME -> 8;
+      case TIMETZ -> 12;
+      case INTERVAL -> 16;
+      default -> -1;
+    };
+  }
+
+  /** Refuses a binary value that is not as wide as its fixed-width type: its leading bytes would be read as the value otherwise. */
+  private static void requireBinaryWidth(final PostgresType type, final int length) {
+    final int width = binaryWidth(type);
+    if (width >= 0 && length != width)
+      throw MalformedValueException.binary(
+          "incorrect binary data format: the binary format of " + type.typeName + " is " + width + " bytes, got " + length);
+  }
+
   private static Object deserializeBinaryElement(final int elemOid, final byte[] bytes) {
+    final PostgresType elementType = CODE_MAP.get(elemOid);
+    if (elementType != null)
+      requireBinaryWidth(elementType, bytes.length);
     final ByteBuffer buf = ByteBuffer.wrap(bytes);
     if (elemOid == BOOLEAN.code)
       return buf.get() != 0;
