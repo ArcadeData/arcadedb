@@ -223,12 +223,14 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       return;
     }
 
+    // Every check of the caller's data, the conversions of the two properties included, refuses it as the dense index does,
+    // with an IllegalArgumentException that the server answers as the caller's mistake (issue #14526), not as an internal error
     final int[]   indices = dimensionsToIndex(keys[0], rids);
     final float[] values  = toFloatArray(keys[1]);
     if (indices == null || values == null)
       return;
     if (indices.length != values.length)
-      throw new IndexException(
+      throw new IllegalArgumentException(
           "Sparse vector indices and weights must have the same length (got " + indices.length + " and " + values.length + ")");
 
     // dimensions=0 leaves the index open ended (informational metadata only).
@@ -237,9 +239,9 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     for (int i = 0; i < indices.length; i++) {
       final int dim = indices[i];
       if (dim < 0)
-        throw new IndexException("Sparse vector dimension must be >= 0, found: " + dim);
+        throw new IllegalArgumentException("Sparse vector dimension must be >= 0, found: " + dim);
       if (declaredDimensions > 0 && dim >= declaredDimensions)
-        throw new IndexException(
+        throw new IllegalArgumentException(
             "Sparse vector dimension " + dim + " is out of range for index '" + getName()
                 + "' with declared dimensions=" + declaredDimensions);
       final float w = values[i];
@@ -249,7 +251,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       // bound is the maximum stored weight, used as a pruning ceiling). Reject anything else at
       // write time so a misconfigured client cannot silently corrupt scoring.
       if (w < 0.0f || Float.isNaN(w) || Float.isInfinite(w))
-        throw new IndexException(
+        throw new IllegalArgumentException(
             "Sparse vector weight must be a non-negative finite number, found: " + w + " at dimension " + dim);
 
       for (final RID rid : rids)
@@ -1859,7 +1861,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     try {
       return toIntArray(value, true);
     } catch (final ArithmeticException e) {
-      throw new IndexException(
+      throw new IllegalArgumentException(
           "Sparse vector index '" + getName() + "' cannot index record " + (rids.length == 1 ? rids[0] : Arrays.toString(rids))
               + ": property '" + getPropertyNames().getFirst() + "' holds " + e.getMessage()
               + ", but a dimension must be a whole number in the int range");
@@ -1867,6 +1869,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * A value that is not a list of numbers is the caller's data, refused with an {@link IllegalArgumentException} (issue #14526).
+   *
    * @param exact true to refuse with an {@link ArithmeticException} an element that is not a whole number in the int range;
    *              false to truncate it as {@link Number#intValue()} does, which is how every record stored before issue
    *              #10789 was indexed, and therefore how its postings are found again
@@ -1880,7 +1884,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       final int[] out = new int[arr.length];
       for (int i = 0; i < arr.length; i++) {
         if (arr[i] == null)
-          throw new IndexException("Sparse vector indices must be numbers, found: null");
+          throw new IllegalArgumentException("Sparse vector indices must be numbers, found: null");
         out[i] = arr[i];
       }
       return out;
@@ -1896,12 +1900,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       for (int i = 0; i < out.length; i++) {
         final Object e = list.get(i);
         if (!(e instanceof Number n))
-          throw new IndexException("Sparse vector indices must be numbers, found: " + e);
+          throw new IllegalArgumentException("Sparse vector indices must be numbers, found: " + e);
         out[i] = exact ? toDimension(n) : n.intValue();
       }
       return out;
     }
-    throw new IndexException(
+    throw new IllegalArgumentException(
         "Sparse vector indices must be int[], Integer[], long[] or List<Number>, found: " + o.getClass().getName());
   }
 
@@ -1914,6 +1918,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     }
   }
 
+  /** A value that is not a list of numbers is the caller's data, refused with an {@link IllegalArgumentException} (issue #14526). */
   private static float[] toFloatArray(final Object o) {
     if (o == null)
       return null;
@@ -1921,8 +1926,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       return arr;
     if (o instanceof Float[] arr) {
       final float[] out = new float[arr.length];
-      for (int i = 0; i < arr.length; i++)
+      for (int i = 0; i < arr.length; i++) {
+        // Unboxed blindly, a null element was a NullPointerException
+        if (arr[i] == null)
+          throw new IllegalArgumentException("Sparse vector weights must be numbers, found: null");
         out[i] = arr[i];
+      }
       return out;
     }
     if (o instanceof List<?> list) {
@@ -1930,11 +1939,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       for (int i = 0; i < out.length; i++) {
         final Object e = list.get(i);
         if (!(e instanceof Number n))
-          throw new IndexException("Sparse vector weights must be numbers, found: " + e);
+          throw new IllegalArgumentException("Sparse vector weights must be numbers, found: " + e);
         out[i] = n.floatValue();
       }
       return out;
     }
-    throw new IndexException("Sparse vector weights must be float[], Float[] or List<Number>, found: " + o.getClass().getName());
+    throw new IllegalArgumentException(
+        "Sparse vector weights must be float[], Float[] or List<Number>, found: " + o.getClass().getName());
   }
 }
