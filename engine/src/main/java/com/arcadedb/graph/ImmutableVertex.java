@@ -68,12 +68,15 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
   private void parseEdgePointers(final Binary content) {
     checkEdgePointersPrefix(content, rid);
     content.position(1); // SKIP RECORD TYPE
-    outEdges = new RID(content.getInt(), content.getLong());
-    if (outEdges.getBucketId() == -1)
-      outEdges = null;
-    inEdges = new RID(content.getInt(), content.getLong());
-    if (inEdges.getBucketId() == -1)
-      inEdges = null;
+    // THE BUCKET ID IS READ BEFORE THE RID IS BUILT: A VERTEX WITH NO EDGE LIST ON THAT SIDE HAS A BUCKET ID OF -1, AND
+    // THE RID THAT WOULD CARRY IT IS THROWN AWAY RIGHT AFTER - A READ OF EVERY VERTEX IN A SCAN ALLOCATED TWO OF THEM
+    // (#14033)
+    final int outBucketId = content.getInt();
+    final long outPosition = content.getLong();
+    outEdges = outBucketId == -1 ? null : new RID(outBucketId, outPosition);
+    final int inBucketId = content.getInt();
+    final long inPosition = content.getLong();
+    inEdges = inBucketId == -1 ? null : new RID(inBucketId, inPosition);
     propertiesStartingPosition = content.position();
   }
 
