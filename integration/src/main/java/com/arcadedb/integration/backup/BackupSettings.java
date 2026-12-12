@@ -18,6 +18,7 @@
  */
 package com.arcadedb.integration.backup;
 
+import com.arcadedb.integration.backup.format.FullBackupFormat;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 
@@ -105,6 +106,13 @@ public class BackupSettings {
         throw new IllegalArgumentException("Backup file cannot contain path change because the directory is specified", e);
       }
     }
+
+    // THE NAME FullBackupFormat PUBLISHES UNDER: java.io.File DROPS A TRAILING SEPARATOR, SO "weekly.partial/" BECOMES "weekly.partial"
+    if (file != null && new File(file.startsWith("file://") ? file.substring("file://".length()) : file).getName()
+        .endsWith(FullBackupFormat.PARTIAL_SUFFIX))
+      throw new IllegalArgumentException(
+          "Backup file name cannot end in '%s': that suffix marks an incomplete backup, which is deleted when stale".formatted(
+              FullBackupFormat.PARTIAL_SUFFIX));
 
     if (file == null)
       // ASSIGN DEFAULT FILENAME. THE SERVER REPEATS THIS "<db>-backup-<timestamp>.zip" CONVENTION IN BackupCoordinator -
