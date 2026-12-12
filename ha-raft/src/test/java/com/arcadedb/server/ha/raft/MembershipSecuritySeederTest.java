@@ -987,4 +987,79 @@ class MembershipSecuritySeederTest {
     assertThat(MembershipSecuritySeeder.remedyOf(false)).contains("stops here").contains("any other member")
         .doesNotContain("runs the seed again");
   }
+
+  // -- a node that must not publish its own documents runs no seed -------------------------------------------------
+
+  /** Stands in for {@code ArcadeStateMachine.securitySeedRefusal}: null while this node may seed. */
+  private static final class Refusal implements Supplier<String> {
+    volatile String reason;
+
+    @Override
+    public String get() {
+      return reason;
+    }
+  }
+
+  private MembershipSecuritySeeder seeder(final RecordingSeed seed, final AtomicBoolean leader,
+      final Withholding withholding, final Refusal refusal) {
+    return new MembershipSecuritySeeder(leader::get, () -> BUDGET_MS, seed, withholding, refusal, SAME_THREAD);
+  }
+
+  /** A configuration change that adds a peer schedules a seed, which does not run while it is refused. */
+  @Test
+  void aMembershipChangeRunsNoSeedWhileSeedingIsRefused() {
+    final RecordingSeed seed = new RecordingSeed();
+    final Refusal refusal = new Refusal();
+    final MembershipSecuritySeeder seeder = seeder(seed, new AtomicBoolean(true), new Withholding(), refusal);
+    refusal.reason = "documents not confirmed";
+
+    seeder.onConfigurationChanged(1, 10, peers("arcadedb-0", "arcadedb-1"));
+    seeder.onConfigurationChanged(1, 11, peers("arcadedb-0", "arcadedb-1", "arcadedb-2"));
+
+    assertThat(seed.calls()).isZero();
+    assertThat(seeder.owedSeedReasonForTest()).as("a refused seed is not a failed one").isNull();
+  }
+
+  /** A caller waiting for the outcome is told the seed did not run, never that nothing failed. */
+  @Test
+  void aReportingCallerIsToldTheSeedWasNotRun() {
+    final RecordingSeed seed = new RecordingSeed();
+    final Refusal refusal = new Refusal();
+    final MembershipSecuritySeeder seeder = seeder(seed, new AtomicBoolean(true), new Withholding(), refusal);
+    refusal.reason = "documents not confirmed";
+
+    assertThatThrownBy(() -> seeder.seedNowAndReport("a catch-up", 1_000L, false))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("documents not confirmed");
+    assertThat(seed.calls()).isZero();
+
+    refusal.reason = null;
+    seeder.forgetCompletedSeedForTest();
+    assertThat(seeder.seedNowAndReport("a catch-up", 1_000L, false)).isEmpty();
+    assertThat(seed.calls()).as("seeds again once allowed").isEqualTo(1);
+  }
+
+  /** An owed seed is not re-run while seeding is refused, and the refusal does not count as one of its re-runs. */
+  @Test
+  void anOwedSeedIsNotReRunWhileSeedingIsRefused() {
+    final RecordingSeed seed = new RecordingSeed();
+    final Refusal refusal = new Refusal();
+    final MembershipSecuritySeeder seeder = seeder(seed, new AtomicBoolean(true), new Withholding(), refusal);
+
+    seed.failures = List.of("groups");
+    seeder.seedNowAndReport("a catch-up", 1_000L, false);
+    assertThat(seeder.owedSeedReasonForTest()).isEqualTo("a catch-up");
+
+    refusal.reason = "documents not confirmed";
+    for (int i = 0; i < MembershipSecuritySeeder.OWED_SEED_RERUNS + 2; i++)
+      assertThat(seeder.rerunOwedSeedIfDue()).isFalse();
+    assertThat(seed.calls()).isEqualTo(1);
+    assertThat(seeder.owedSeedReasonForTest()).as("still owed").isEqualTo("a catch-up");
+
+    refusal.reason = null;
+    seed.failures = List.of();
+    assertThat(seeder.rerunOwedSeedIfDue()).isTrue();
+    assertThat(seed.calls()).isEqualTo(2);
+    assertThat(seeder.owedSeedReasonForTest()).isNull();
+  }
 }

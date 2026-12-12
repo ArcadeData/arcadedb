@@ -19,7 +19,7 @@
 package com.arcadedb.function.convert;
 
 import com.arcadedb.database.Document;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.graph.Edge;
@@ -72,19 +72,19 @@ public class ToStringFunction implements StatelessFunction {
     if (args[0] instanceof Map<?, ?> map) {
       if (CypherValues.isPointShaped(map))
         return CypherPointFunction.renderPoint(map);
-      throw new CommandSemanticException("TypeError: InvalidArgumentValue - toString() cannot convert Map");
+      throw new TypeMismatchException("TypeError: InvalidArgumentValue - toString() cannot convert Map");
     }
     // Unsupported types: List, Node, Relationship, Path. This is a client-side type error (the
     // query passes the wrong value type to a scalar function), classified by the openCypher TCK as a
-    // runtime TypeError/InvalidArgumentValue. Throw a CommandSemanticException so the transport layer
-    // reports it as a 400 client error with the descriptive message, not a 500 transaction-commit
+    // runtime TypeError/InvalidArgumentValue. Throw a TypeMismatchException so every protocol reports it as a client error
+    // (HTTP 400, Neo4j's Statement.TypeError over Bolt, issue #13726) with the descriptive message, not a 500 transaction-commit
     // failure. See issue #5203. A list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES is a primitive array, a LIST all the
     // same: it used to answer the Java identity string "[J@..." (issue #11582). A byte[] (BINARY) has no string form
     // either and used to answer "[B@..." (issue #12780).
     if (args[0] instanceof List || MultiValue.isSequenceArray(args[0]) || args[0] instanceof byte[]
         || args[0] instanceof Vertex || args[0] instanceof Edge
         || args[0] instanceof Document || args[0] instanceof TraversalPath)
-      throw new CommandSemanticException("TypeError: InvalidArgumentValue - toString() cannot convert " + args[0].getClass().getSimpleName());
+      throw new TypeMismatchException("TypeError: InvalidArgumentValue - toString() cannot convert " + args[0].getClass().getSimpleName());
     return args[0].toString();
   }
 }

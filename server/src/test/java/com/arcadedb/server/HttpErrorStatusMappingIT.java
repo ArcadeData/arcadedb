@@ -548,8 +548,7 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
       final JSONObject updated = postCommand(serverIndex, "sql", "UPDATE S11850D SET self = @this RETURN AFTER", 200);
       assertThat(updated.toString()).contains("\"self\"");
       for (final String cypher : new String[] { "MATCH (n:S11850P {i: 20}) SET n.z = n RETURN n.z",
-          "MATCH (n:S11850P {i: 20}) SET n.z = [1, n] RETURN n.z", "MATCH (n:S11850P {i: 20}) SET n += {z: n} RETURN n.z",
-          "MATCH p = (n:S11850P {i: 20})-[:S11850K]->() SET n.z = p RETURN n.z" })
+          "MATCH (n:S11850P {i: 20}) SET n.z = [1, n] RETURN n.z", "MATCH (n:S11850P {i: 20}) SET n += {z: n} RETURN n.z" })
         postCommand(serverIndex, "opencypher", cypher, 200);
 
       // 400: the statement's error
@@ -563,7 +562,9 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
         assertThat(error.getString("detail", "")).as(sql).isNotEmpty();
       }
       for (final String cypher : new String[] { "RETURN duration(1) AS d", "RETURN duration(true) AS d",
-          "WITH null AS x MERGE (n:S11850P {i: x}) RETURN n" })
+          "WITH null AS x MERGE (n:S11850P {i: x}) RETURN n",
+          // a path is no property value: refused as a type error, as in Neo4j (issue #15012)
+          "MATCH p = (n:S11850P {i: 20})-[:S11850K]->() SET n.z = p RETURN n.z" })
         postCommand(serverIndex, "opencypher", cypher, 400);
     });
   }
