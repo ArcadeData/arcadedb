@@ -58,6 +58,7 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.RidHashSet;
 
 import java.math.BigDecimal;
@@ -318,6 +319,8 @@ public class SubqueryStep extends AbstractExecutionStep {
       return syncPullInTransactions(context, nRecords);
     }
 
+    if (innerMayWrite)
+      servedHeapLimit = OperationHeapLimit.of(context, "CALL subquery read/write barrier");
     return syncPullNormal(context, nRecords);
   }
 
@@ -392,7 +395,13 @@ public class SubqueryStep extends AbstractExecutionStep {
           }
         }
 
-        while (buffer.size() < n) {
+        // A body that writes runs for every outer row before the first row is served, as a SET does (issue #12656): a row
+        // merged before a later row's body wrote a node it binds reads that write too, as on Neo4j (issue #14508). The
+        // drain is one region the statement-level deadline check cannot reach (#6266)
+        final WorkGuard guard = innerMayWrite ? WorkGuard.forCommandDeadline(context) : null;
+        while (innerMayWrite || buffer.size() < n) {
+          if (guard != null)
+            guard.check();
           // If we have inner results from a previous outer row, continue consuming them
           if (currentInnerResults != null && currentInnerResults.hasNext()) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -401,7 +410,7 @@ public class SubqueryStep extends AbstractExecutionStep {
                 rowCount++;
 
               final Result innerRow = currentInnerResults.next();
-              buffer.add(mergeResults(currentOuterRow, innerRow));
+              serve(mergeResults(currentOuterRow, innerRow));
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - begin;
@@ -436,7 +445,7 @@ public class SubqueryStep extends AbstractExecutionStep {
               } else {
                 closeStreamedBody();
                 if (subqueryClause.isOptional())
-                  buffer.add(withReturnedColumnsNull(currentOuterRow));
+                  serve(withReturnedColumnsNull(currentOuterRow));
               }
               continue;
             }
@@ -448,7 +457,7 @@ public class SubqueryStep extends AbstractExecutionStep {
             if (innerResults.isEmpty()) {
               // OPTIONAL CALL - produce the outer row with nulls for inner columns (issue #11632)
               if (subqueryClause.isOptional())
-                buffer.add(withReturnedColumnsNull(currentOuterRow));
+                serve(withReturnedColumnsNull(currentOuterRow));
               // Non-optional: no output rows for this outer row
               currentInnerResults = null;
             } else {
@@ -459,6 +468,15 @@ public class SubqueryStep extends AbstractExecutionStep {
               cost += System.nanoTime() - begin;
           }
         }
+        // A row holding its own copy of a record a later row's body wrote is lined up with the copy the transaction wrote
+        if (innerMayWrite)
+          WrittenCopy.resolveRows(context, buffer);
+      }
+
+      private void serve(final Result row) {
+        buffer.add(row);
+        if (innerMayWrite)
+          servedHeapLimit.add(buffer.size(), row);
       }
 
       @Override
