@@ -230,14 +230,12 @@ public class BinaryTypes {
   }
 
   private static Object asStoredList(final Collection<?> elements, final int size, final Object original) {
+    // IDENTITY, NOT EQUALITY: asStored() ANSWERS THE SAME INSTANCE WHEN NOTHING NEEDS REPLACING
     int changedAt = -1;
-    Object changedTo = null;
     int index = 0;
     for (final Object element : elements) {
-      final Object stored = asStored(element);
-      if (stored != element) {
+      if (asStored(element) != element) {
         changedAt = index;
-        changedTo = stored;
         break;
       }
       ++index;
@@ -247,15 +245,8 @@ public class BinaryTypes {
 
     final List<Object> copy = new ArrayList<>(size);
     index = 0;
-    for (final Object element : elements) {
-      if (index < changedAt)
-        copy.add(element);
-      else if (index == changedAt)
-        copy.add(changedTo);
-      else
-        copy.add(asStored(element));
-      ++index;
-    }
+    for (final Object element : elements)
+      copy.add(index++ < changedAt ? element : asStored(element));
     return copy;
   }
 
