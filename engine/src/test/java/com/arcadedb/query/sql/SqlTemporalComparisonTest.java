@@ -45,6 +45,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.time.format.TextStyle;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -752,6 +753,16 @@ class SqlTemporalComparisonTest {
       assertThat(count("SELECT count(*) AS c FROM E WHERE ds = ['05/06/2020']")).isEqualTo(1L);
     }
 
+    /** The filter of a collection keeps the items a string reads as in the database format, with IN as with "=". */
+    @Test
+    void collectionFilterReadsTheDatabaseFormat() {
+      assertThat(filtered("ds[= '05/06/2020']")).hasSize(1);
+      assertThat(filtered("ds[IN ['05/06/2020']]")).hasSize(1);
+      assertThat(filtered("ds[IN ['01/01/2001', '05/06/2020']]")).hasSize(1);
+      assertThat(filtered("ds[NOT IN ['05/06/2020']]")).isEmpty();
+      assertThat(filtered("ds[IN ['07/06/2020']]")).isEmpty();
+    }
+
     @Test
     void simpleCaseReadsTheDatabaseFormat() {
       assertThat(projection("CASE d WHEN '05/06/2020' THEN true ELSE false END")).isTrue();
@@ -829,6 +840,12 @@ class SqlTemporalComparisonTest {
     private long count(final String sql, final Object... args) {
       try (final ResultSet rs = database.query("sql", sql, args)) {
         return ((Number) rs.next().getProperty("c")).longValue();
+      }
+    }
+
+    private Collection<?> filtered(final String expression) {
+      try (final ResultSet rs = database.query("sql", "SELECT " + expression + " AS r FROM E WHERE s <> 'x'")) {
+        return rs.next().getProperty("r");
       }
     }
   }

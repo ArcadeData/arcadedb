@@ -301,9 +301,12 @@ public class InCondition extends BooleanExpression {
   /**
    * Two-valued membership test (kept for callers that do not implement SQL three-valued logic).
    * Maps UNKNOWN to {@code false}.
+   *
+   * @param database the database the execution runs in, which reads a string item compared with a date in its format, as
+   *                 {@code =} does (issue #14885), or null
    */
-  protected static boolean evaluateExpression(final Object iLeft, final Object iRight) {
-    return Boolean.TRUE.equals(evaluateExpressionThreeValued(iLeft, iRight));
+  protected static boolean evaluateExpression(final Object iLeft, final Object iRight, final Database database) {
+    return Boolean.TRUE.equals(evaluateExpressionThreeValued(iLeft, iRight, true, null, database));
   }
 
   /**
