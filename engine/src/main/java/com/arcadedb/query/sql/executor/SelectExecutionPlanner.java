@@ -1818,6 +1818,15 @@ public class SelectExecutionPlanner {
           break;
         }
 
+    // The same holds for a projected item that is not a GROUP BY key (SELECT g, v GROUP BY g): the aggregated row of the unsplit path
+    // holds only the keys, so the item answered null, where the split gives it a value of the group as an aggregate beside it does (#14843)
+    if (!isSplitted && info.groupBy != null && info.groupBy.getItems() != null)
+      for (final ProjectionItem item : info.projection.getItems())
+        if (!item.isAll() && !item.exclude && !isGroupByKey(item, info.groupBy)) {
+          isSplitted = true;
+          break;
+        }
+
     // AN AGGREGATE ONLY IN ORDER BY (SELECT k ... GROUP BY k ORDER BY count(*)) ALSO NEEDS THE SPLIT (WITHOUT A GROUP BY THE QUERY KEEPS ITS PER-RECORD SHAPE), addOrderByProjections() ADDS ITS PARTS (#8973)
     if (!isSplitted && info.groupBy != null && canAddOrderByProjections(info))
       for (final OrderByItem orderItem : info.orderBy.getItems())
@@ -1866,6 +1875,9 @@ public class SelectExecutionPlanner {
           continue;
         }
         preAggregate.getItems().add(item);
+        // AN EXCLUDED ITEM (!secret) IS NEVER WRITTEN: FORWARDING ITS ALIAS WOULD READ IT BACK AS A NULL COLUMN OF THE OUTPUT
+        if (item.exclude)
+          continue;
         //also push the alias forward in the chain
         final ProjectionItem aggItem = new ProjectionItem();
         aggItem.setExpression(new Expression(alias));
@@ -1898,7 +1910,7 @@ public class SelectExecutionPlanner {
 
     for (Expression exp : info.groupBy.getItems()) {
       if (exp.isAggregate(context))
-        throw new CommandExecutionException("Cannot group by an aggregate function");
+        throw new CommandSemanticException("Cannot group by an aggregate function");
 
       final ProjectionItem newItem = new ProjectionItem();
       newItem.setExpression(exp);
@@ -1910,6 +1922,17 @@ public class SelectExecutionPlanner {
 
       info.aggregateProjection.getItems().add(newItem);
     }
+  }
+
+  private static boolean isGroupByKey(final ProjectionItem item, final GroupBy groupBy) {
+    final Expression expression = item.getExpression();
+    if (expression == null || !expression.isBaseIdentifier())
+      return false;
+    final String name = expression.getDefaultAlias().getStringValue();
+    for (final Expression key : groupBy.getItems())
+      if (name.equals(key.getDefaultAlias().getStringValue()))
+        return true;
+    return false;
   }
 
   private static boolean isAggregate(final ProjectionItem item, final CommandContext context) {
@@ -1935,7 +1958,7 @@ public class SelectExecutionPlanner {
     int nextAliasCount = 0;
     for (final Expression exp : info.groupBy.getItems()) {
       if (exp.isAggregate(context)) {
-        throw new CommandExecutionException("Cannot group by an aggregate function");
+        throw new CommandSemanticException("Cannot group by an aggregate function");
       }
       boolean found = false;
       // A PROJECTION ALIAS WINS OVER THE EXPRESSION OF A CARRIED COLUMN, AS IT DID BEFORE THE $ COLUMNS WERE CARRIED (#14875): FIRST
@@ -6156,18 +6179,40 @@ public class SelectExecutionPlanner {
     if (projection == null || projection.getItems() == null)
       return name;
 
-    ProjectionItem match = null;
-    for (final ProjectionItem projectionItem : projection.getItems()) {
-      if (projectionItem.isAll() || !name.equals(projectionItem.getProjectionAliasAsString()))
-        continue;
-      if (match != null)
-        // two items under one name: which one the sort sees is not for the index to guess
-        return null;
-      match = projectionItem;
-    }
+    final ProjectionItem match = uniqueItemByAlias(projection, name);
     if (match == null)
       return name;
-    final Expression expression = match.getExpression();
+    if (match == AMBIGUOUS_ITEM)
+      return null;
+    final String resolved = baseIdentifierName(match);
+    if (resolved == null || info.preAggregateProjection == null)
+      return resolved;
+
+    // A projection split for the aggregation (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of the
+    // pre-aggregate projection, not a stored property, and only resolves to one through the item that computes it there
+    final ProjectionItem preMatch = uniqueItemByAlias(info.preAggregateProjection, resolved);
+    return preMatch == null || preMatch == AMBIGUOUS_ITEM ? null : baseIdentifierName(preMatch);
+  }
+
+  /** Answered by {@link #uniqueItemByAlias} for two items under one name: which one the sort sees is not for the index to guess. */
+  private static final ProjectionItem AMBIGUOUS_ITEM = new ProjectionItem();
+
+  private static ProjectionItem uniqueItemByAlias(final Projection projection, final String alias) {
+    if (projection.getItems() == null)
+      return null;
+    ProjectionItem match = null;
+    for (final ProjectionItem projectionItem : projection.getItems()) {
+      if (projectionItem.isAll() || !alias.equals(projectionItem.getProjectionAliasAsString()))
+        continue;
+      if (match != null)
+        return AMBIGUOUS_ITEM;
+      match = projectionItem;
+    }
+    return match;
+  }
+
+  private static String baseIdentifierName(final ProjectionItem item) {
+    final Expression expression = item.getExpression();
     return expression != null && expression.isBaseIdentifier() ? expression.getDefaultAlias().getStringValue() : null;
   }
 
