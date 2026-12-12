@@ -217,6 +217,36 @@ class ProfilerMetricsTest {
       }
     }
 
+    /**
+     * A database leaves the registry at the END of its close, but {@code getFileManager()} refuses from the START of it, so a
+     * {@code toJSON()} (a scrape of {@code /prometheus}, {@code GET /api/v1/server}) that ran in between threw
+     * {@code DatabaseIsClosedException} and failed for a database it was only counting. The window is the whole close - the page
+     * flush, the file and WAL close - so it is not a rare instant on a database with much to flush. The test stands in for the
+     * window by registering an instance that is already closed.
+     */
+    @Test
+    void aDatabaseThatIsClosingDoesNotFailTheSnapshot() {
+      final DatabaseInternal closing;
+      try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH)) {
+        closing = (DatabaseInternal) factory.create();
+        closing.getSchema().createDocumentType("Doc");
+        closing.query("sql", "select from Doc").close();
+        closing.close();
+      }
+
+      Profiler.INSTANCE.registerDatabase(closing);
+      try {
+        assertThat(closing.isOpen()).isFalse();
+        assertThat(Profiler.INSTANCE.toJSON().has("totalOpenFiles")).isTrue();
+      } finally {
+        Profiler.INSTANCE.unregisterDatabase(closing);
+      }
+
+      try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH)) {
+        factory.open().drop();
+      }
+    }
+
     private static long profilerCount(final String key) {
       final JSONObject json = Profiler.INSTANCE.toJSON();
       return json.getJSONObject(key).getLong("count", 0L);
