@@ -20,6 +20,7 @@ package com.arcadedb.server;
 
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
@@ -566,6 +567,28 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
           // a path is no property value: refused as a type error, as in Neo4j (issue #15012)
           "MATCH p = (n:S11850P {i: 20})-[:S11850K]->() SET n.z = p RETURN n.z" })
         postCommand(serverIndex, "opencypher", cypher, 400);
+    });
+  }
+
+  /**
+   * A negative SKIP is the caller's mistake: the statement is refused (issue #12683) and the refusal must be a client
+   * error. The SKIP step raised a plain execution exception, which the remote protocols can only answer with the
+   * generic internal error, so a negative SKIP was a 500 where openCypher refuses the same mistake with a 400
+   * (issue #14081). It is now refused as an invalid argument: the statement is well-formed, its value is not.
+   */
+  @Test
+  void negativeSkipReturns400() throws Exception {
+    testEachServer(serverIndex -> {
+      postCommand(serverIndex, "sql", "CREATE VERTEX TYPE NegSkip14081V", 200);
+      for (final String sql : new String[] { "SELECT id FROM NegSkip14081V SKIP -1",
+          "SELECT id FROM NegSkip14081V OFFSET -1",
+          "SELECT id FROM NegSkip14081V ORDER BY id SKIP -1 LIMIT 2",
+          "SELECT count(*) FROM NegSkip14081V SKIP -1",
+          "MATCH {type: NegSkip14081V, as: a} RETURN a SKIP -1" }) {
+        final JSONObject error = executeSql(serverIndex, sql, 400);
+        assertThat(error.getString("exception", "")).as(sql).isEqualTo(InvalidArgumentException.class.getName());
+        assertThat(error.getString("detail", "")).as(sql).contains("negative SKIP");
+      }
     });
   }
 
