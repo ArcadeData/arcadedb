@@ -109,7 +109,8 @@ public class DropBucketStatement extends DDLStatement {
     if (vertexBucket != null)
       throw new InvalidArgumentException(
           "Bucket '" + bucketName + "' holds the edge lists of the vertices of bucket '" + vertexBucket.getName()
-              + "' and cannot be dropped on its own. Use 'DROP BUCKET " + vertexBucket.getName() + "' to drop it with that bucket");
+              + "' and cannot be dropped on its own. Use 'DROP BUCKET " + Identifier.quote(vertexBucket.getName())
+              + "' to drop it with that bucket");
 
     // REMOVE CACHE OF COMMAND RESULTS IF ACTIVE
     schema.dropBucket(bucketName);

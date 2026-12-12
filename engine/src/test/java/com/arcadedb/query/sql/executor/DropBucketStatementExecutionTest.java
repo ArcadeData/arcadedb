@@ -171,7 +171,8 @@ class DropBucketStatementExecutionTest extends TestHelper {
     assertThat(schema.getTypeByBucketId(detached.getFileId())).isNull();
 
     assertThatThrownBy(() -> database.command("sql", "DROP BUCKET `" + outEdges + "`")).isInstanceOf(InvalidArgumentException.class)
-        .hasMessageContaining(outEdges).hasMessageContaining("'" + detached.getName() + "'");
+        .hasMessageContaining(outEdges).hasMessageContaining("'" + detached.getName() + "'")
+        .hasMessageContaining("DROP BUCKET `" + detached.getName() + "`");
     // the same bucket selected by its id
     final int outEdgesId = schema.getBucketByName(outEdges).getFileId();
     assertThatThrownBy(() -> database.command("sql", "DROP BUCKET " + outEdgesId)).isInstanceOf(InvalidArgumentException.class)
