@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -70,10 +71,8 @@ public class InsertExecutionPlanner {
 
   public InsertExecutionPlan createExecutionPlan(final CommandContext context) {
 
-    if (targetType != null && targetType.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(targetType.getStringValue());
-      targetType = new Identifier(variable);
-    }
+    if (targetType != null)
+      targetType = resolveTypeVariable(targetType, context);
 
     final InsertExecutionPlan result = new InsertExecutionPlan(context);
 
@@ -96,6 +95,22 @@ public class InsertExecutionPlanner {
     handleReturn(result, returnStatement, context);
 
     return result;
+  }
+
+  /**
+   * Resolves a {@code $variable} naming the target type of INSERT, CREATE VERTEX and CREATE EDGE (issue #14836). The variable holds
+   * whatever the script bound: its text is the type name, so a value that is not text names a type the schema then reports as not
+   * existing. An undefined variable is refused naming it, as CREATE TYPE and CREATE INDEX do. Any other identifier is returned as is.
+   */
+  static Identifier resolveTypeVariable(final Identifier typeName, final CommandContext context) {
+    final String name = typeName.getStringValue();
+    if (!name.startsWith("$"))
+      return typeName;
+
+    final Object resolved = context.getVariable(name);
+    if (resolved == null)
+      throw new CommandSemanticException("Variable '" + name + "' naming the target type is not defined");
+    return new Identifier(resolved.toString());
   }
 
   private void handleSave(final InsertExecutionPlan result, final Identifier targetClusterName, final CommandContext context) {
