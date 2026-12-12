@@ -2340,8 +2340,14 @@ public class ArcadeDBServer {
         closedByCommand.remove(databaseName);
     }
 
-    if (removed != null)
+    if (removed != null) {
+      // A database that left the registry for good, not one a close command closed: its series would otherwise stay in every scrape
+      if (!keepClosedByCommandMark) {
+        MicrometerQueryMetricsRecorder.removeDatabase(databaseName);
+        AbstractServerHttpHandler.removeDatabaseTimers(databaseName);
+      }
       notifyUnregistered(databaseName);
+    }
   }
 
   /**

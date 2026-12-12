@@ -2109,6 +2109,22 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Removes the {@code arcadedb.http.requests} timers of a database that no longer exists, from the cache and from the registries:
+   * nothing else removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the
+   * JVM. A database created again under the name registers its timers again.
+   */
+  public static void removeDatabaseTimers(final String database) {
+    if (OVERFLOW_DB_TAG.equals(database) || UNKNOWN_DB_TAG.equals(database) || "none".equals(database))
+      return;
+    HTTP_REQUEST_TIMERS.values().removeIf(timer -> {
+      if (!database.equals(timer.getId().getTag("db")))
+        return false;
+      Metrics.globalRegistry.remove(timer);
+      return true;
+    });
+  }
+
+  /**
    * Returns the bounded {@code method} tag for a request: the method itself when it is one of the standard HTTP
    * methods, {@link #OTHER_METHOD_TAG} for any other token. Idempotent. Package-private for direct unit testing.
    */
