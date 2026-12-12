@@ -2099,14 +2099,14 @@ public enum GlobalConfiguration {
       plugin starts""", Long.class, 60_000L),
 
   SERVER_METRICS_TRACING_ENABLED("arcadedb.serverMetrics.tracing.enabled", SCOPE.SERVER,
-      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
+      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Spans are produced for every HTTP request (continuing an incoming W3C traceparent header) and, as its children, for every query and command at the engine boundary, whatever the protocol; there is no span per gRPC call or per transaction, and requests ArcadeDB sends to other servers (for example a follower forwarding to the leader) carry no traceparent. Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
       Boolean.class, false),
 
   SERVER_METRICS_TRACING_ENDPOINT("arcadedb.serverMetrics.tracing.endpoint", SCOPE.SERVER, "OTLP trace export endpoint", String.class,
       "http://localhost:4317"),
 
   SERVER_METRICS_TRACING_SAMPLING_RATE("arcadedb.serverMetrics.tracing.samplingRate", SCOPE.SERVER,
-      "Parent-based trace sampling ratio in [0.0,1.0]", Float.class, 0.0f),
+      "Parent-based trace sampling ratio in [0.0,1.0]: 0 samples no new trace (a trace an upstream caller sampled is still continued), 1 samples every one. A value outside the range is clamped to it, with a WARNING, when the tracing plugin starts", Float.class, 0.0f),
 
   SERVER_METRICS_TRACING_EXCLUDED_PATHS("arcadedb.serverMetrics.tracing.excludedPaths", SCOPE.SERVER, """
       Comma-separated HTTP request paths that never produce a trace span, matched exactly against the request path \
