@@ -259,10 +259,13 @@ public class ImporterSettings {
 
   protected void parseParameters(final String[] args) {
     if (args != null)
-      for (int i = 0; i < args.length - 1; i += 2) {
-        final char begin = args[i].charAt(0);
-        if (begin != '-')
-          throw new IllegalArgumentException("Arguments must begin with '-'");
+      for (int i = 0; i < args.length; i += 2) {
+        if (args[i].isEmpty() || args[i].charAt(0) != '-')
+          throw new IllegalArgumentException("Arguments must begin with '-', found '" + args[i] + "'");
+        // THE LOOP STOPPED ONE ARGUMENT SHORT, SO A LAST OPTION WITH NO VALUE (-forceDatabaseCreate, -parsingLimitEntries) WAS DROPPED
+        // WITHOUT A WORD; A VALUE THAT IS ITSELF AN OPTION ("-documents -database x") WAS TAKEN FOR THE VALUE
+        if (i + 1 >= args.length || (args[i + 1].length() > 1 && args[i + 1].charAt(0) == '-' && SETTINGS.contains(args[i + 1].substring(1))))
+          throw new IllegalArgumentException("Missing value for " + args[i]);
         parseParameter(args[i].substring(1), args[i + 1]);
       }
   }
