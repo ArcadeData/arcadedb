@@ -1494,6 +1494,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       throw new ImportException("Error on importing CSV", e);
     }
 
+    if (!fieldNames.isEmpty())
+      analyzedSchema.setHeaderNames(entityName, fieldNames);
+
     // END OF PARSING. THIS DETERMINES THE TYPE
     analyzedSchema.endParsing();
 

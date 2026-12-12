@@ -387,6 +387,10 @@ public class SourceDiscovery {
           throw htmlPageRefusal();
         return knownFormat;
       }
+      // A FILE TYPE THE USER NAMED IS NOT A GUESS: AN UNKNOWN ONE (fileType = csvx) WAS LOGGED AND REPLACED BY THE SNIFFING, SO THE
+      // IMPORT RAN AS THE USER DID NOT ASK AND ANSWERED OK. ONLY A TYPE TAKEN FROM THE NAME OF THE SOURCE FALLS BACK TO THE SNIFFING
+      if (!fileTypeFromExtension)
+        throw new ImportException("File type '" + knownFileType + "' is not supported. Supported file types: " + String.join(", ", SUPPORTED_FILE_TYPES));
       LogManager.instance()
           .log(this, Level.WARNING, "File type '%s' is not supported. Trying to understand file type...", knownFileType);
     }
@@ -401,8 +405,11 @@ public class SourceDiscovery {
     return analyzeText(parser, settings, logger, userDelimiter, sourceUrl);
   }
 
+  /** The file types {@link #formatOfFileType} knows, in the order of its cases. ImporterSettingValuesTest checks each resolves. */
+  static final List<String> SUPPORTED_FILE_TYPES = List.of("csv", "json", "jsonl", "xml", "graphml", "graphson");
+
   /** The importer of a file type the user named or the extension gave, or null for one that is not supported. */
-  private static FormatImporter formatOfFileType(final String fileType, final String userDelimiter) {
+  static FormatImporter formatOfFileType(final String fileType, final String userDelimiter) {
     return switch (fileType.toLowerCase(Locale.ENGLISH)) {
       case "csv" -> new CSVImporterFormat(userDelimiter);
       case "json" -> new JSONImporterFormat();
