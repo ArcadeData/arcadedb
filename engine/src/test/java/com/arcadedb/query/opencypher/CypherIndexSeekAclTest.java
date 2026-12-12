@@ -217,6 +217,28 @@ class CypherIndexSeekAclTest {
     assertThat(drain("MATCH (p:Base {id: $v}) RETURN id(p) AS r", 8)).isEqualTo(1);
   }
 
+  // Regression: #15432
+  @Test
+  void aConstantFalseWhereStillRefusesATypeTheUserMayNotRead() {
+    // the plan of a WHERE that no row satisfies reads nothing, and must refuse the user as the scan of the type did
+    final String[] statements = { "MATCH (p:Secret) WHERE false RETURN id(p) AS r",
+        "MATCH (p:Open) WHERE false MATCH (q:Secret) RETURN id(q) AS r",
+        "MATCH (p:Secret) MATCH (q:Open) WHERE 1 = 2 RETURN id(q) AS r",
+        "MATCH (p:Secret)-[:K]->(q:Open) WHERE false RETURN id(q) AS r",
+        // the steps of the ordinary pipeline
+        "UNWIND [1] AS x MATCH (p:Secret) WHERE false RETURN id(p) AS r", "OPTIONAL MATCH (p:Secret) WHERE false RETURN id(p) AS r" };
+
+    deny("Secret", "SecretPair");
+    final List<String> notRefused = new ArrayList<>();
+    for (final String statement : statements)
+      if (!refused(statement, 1))
+        notRefused.add(statement);
+    assertThat(notRefused).as("a denied type refuses the statement even when the WHERE cannot hold").isEmpty();
+
+    // a type the user may read, and a statement of it alone, are answered (empty)
+    assertThat(drain("MATCH (p:Open) WHERE false RETURN id(p) AS r", 1)).isZero();
+  }
+
   // Regression: #12663
   @Test
   void aStatementWithNoBoundUserIsAnswered() {

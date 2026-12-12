@@ -361,12 +361,14 @@ public class InCondition extends BooleanExpression {
   /**
    * The scalar a sub-query row stands for, or the item itself. QueryOperatorEquals compares a row through its first property
    * converting either way, which would convert a record property on the left to the row's value type: unwrapped, the property is
-   * compared one way like {@code =} and the list forms (#8913). A row holding a collection keeps the IN-over-items behavior.
+   * compared one way like {@code =} and the list forms (#8913). A row holding a collection keeps the IN-over-items behavior; a map
+   * or a BINARY {@code byte[]} is one value, as it is in the list forms, and is unwrapped like a scalar (#14729).
    */
   private static Object subQueryRowScalar(final Object item) {
     if (item instanceof Result row) {
       final Object value = singleRowValue(row);
-      if (value != NOT_A_SINGLE_VALUE_ROW && value != null && !MultiValue.isMultiValue(value))
+      if (value != NOT_A_SINGLE_VALUE_ROW && value != null && (!MultiValue.isMultiValue(value) || value instanceof Map
+          || value instanceof byte[]))
         return value;
     }
     return item;

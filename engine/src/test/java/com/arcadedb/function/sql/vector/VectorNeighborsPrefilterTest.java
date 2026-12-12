@@ -1494,8 +1494,8 @@ class VectorNeighborsPrefilterTest {
     }
 
     /**
-     * The check of issue #14881 compares ids of one numbering only: a rebuild that published the locations anew between the row and
-     * its read leaves the row answering its record.
+     * The check of issue #14881 follows the vector the search scored into the locations a rebuild published anew between the row
+     * and its read (issue #15392): the rebuild keeps the ids, and the row answers its record.
      */
     @Test
     void aRowReadsItsRecordAfterARebuildPublishedTheLocationsAnew() {
@@ -1514,8 +1514,8 @@ class VectorNeighborsPrefilterTest {
     }
 
     /**
-     * The check of issue #14881 does not mistake a compaction for a replacement: it renumbers every vector id (issue #5870), so the ids
-     * the row was made with are not the ones its record has afterwards.
+     * The check of issue #14881 does not mistake a compaction for a replacement: it renumbers every vector id (issue #5870), so the id
+     * the row was scored by is not the one its record has afterwards, and the check follows it (issue #15392).
      */
     @Test
     void aRowReadsItsRecordAfterACompactionRenumberedTheIds() throws Exception {

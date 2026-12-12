@@ -140,7 +140,15 @@ final class MatchStepBuilder {
     // CypherExecutionPlanner.shouldUseOptimizer() keeps such a clause off the optimizer, so this is its only plan.
     final String repeatedRelationshipVariable = matchClause.unsatisfiableRepeatedRelationshipVariable();
     if (repeatedRelationshipVariable != null)
-      return buildUnsatisfiableMatchStep(matchClause, repeatedRelationshipVariable, currentStep, context, boundVariables);
+      return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.repeatedRelationshipVariable(repeatedRelationshipVariable,
+          context), currentStep, context, boundVariables);
+
+    // A conjunct of the WHERE made of literals that is never true (WHERE false) leaves the clause nothing to match, whichever rows
+    // reach it: no scan is opened to filter every vertex it reads away (issue #15432)
+    if (matchClause.hasWhereClause() && RowIndependentPredicates.hasConjunctThatNeverHolds(
+        matchClause.getWhereClause().getConditionExpression(), context))
+      return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.whereNeverHolds(labelsOf(matchClause), context),
+          currentStep, context, boundVariables);
 
     final AbstractExecutionStep stepBeforeMatch = currentStep;
     // Handed to every relationship step of this clause BY REFERENCE, never copied: a step built for an early
@@ -701,11 +709,11 @@ final class MatchStepBuilder {
   }
 
   /**
-   * Plans a MATCH clause that cannot match by its semantics (issue #13867): one {@link UnsatisfiableMatchStep} in place of
+   * Plans a MATCH clause that cannot match by its semantics (issues #13867, #15432): the {@link UnsatisfiableMatchStep} in place of
    * the scans and expansions of its patterns, which would only produce rows to throw away. Under OPTIONAL MATCH it is the
    * whole optional chain, so each input row comes out once with the clause's variables null; under MATCH no row comes out.
    */
-  private AbstractExecutionStep buildUnsatisfiableMatchStep(final MatchClause matchClause, final String repeatedVariable,
+  private AbstractExecutionStep buildUnsatisfiableMatchStep(final MatchClause matchClause, final UnsatisfiableMatchStep noMatch,
       final AbstractExecutionStep currentStep, final CommandContext context, final Set<String> boundVariables) {
     final Set<String> matchVariables = new HashSet<>();
     for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
@@ -724,7 +732,6 @@ final class MatchStepBuilder {
           matchVariables.add(relationship.getVariable());
     }
 
-    final UnsatisfiableMatchStep noMatch = new UnsatisfiableMatchStep(repeatedVariable, context);
     final AbstractExecutionStep step;
     if (matchClause.isOptional())
       step = new OptionalMatchStep(noMatch, noMatch, matchVariables, context);
@@ -735,6 +742,16 @@ final class MatchStepBuilder {
 
     boundVariables.addAll(matchVariables);
     return step;
+  }
+
+  /** The labels the nodes of the patterns of {@code matchClause} are written with. */
+  private static List<String> labelsOf(final MatchClause matchClause) {
+    final List<String> labels = new ArrayList<>();
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.hasLabels())
+          labels.addAll(node.getLabels());
+    return labels;
   }
 
   /**

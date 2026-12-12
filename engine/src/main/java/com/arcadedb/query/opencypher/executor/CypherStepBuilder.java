@@ -345,11 +345,11 @@ final class CypherStepBuilder {
           final SetClause setClause = entry.getTypedClause();
           // A SET of what a MERGE before it matches on runs after the MERGE of every row (issue #10889), and one of a key a
           // clause before it read for another row after that read of every row (issue #11005): it gets the barrier, so the
-          // MERGE step must not absorb it
+          // MERGE step must not absorb it. Nor one whose value reads the graph behind a write (issue #14943)
           // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
           final boolean barrierFirst = !setClause.isEmpty()
               && (eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause)
-              || eagerness.needsBarrier(setClause));
+              || eagerness.needsBarrier(setClause) || eagerness.needsBarrierForGraphReads(setClause));
           if (!setClause.isEmpty() && (barrierFirst || !EagerBarriers.absorbsSet(currentStep, setClause))) {
             if (currentStep != null && (barrierFirst || eagerness.needsBarrier(setClause)))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
@@ -1014,8 +1014,10 @@ final class CypherStepBuilder {
           // A SET of a key a clause before it read for another row runs after that read of every row (issue #11005): the same
           // barrier, so the step before it must not absorb it either.
           // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
+          // A SET whose value reads the graph (COUNT { }, EXISTS { }, a pattern) behind a write sees what that write did for every
+          // row (issue #14943): the same barrier, and the same reason not to absorb it.
           final boolean barrierFirst = eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause)
-              || eagerness.needsBarrier(setClause);
+              || eagerness.needsBarrier(setClause) || eagerness.needsBarrierForGraphReads(setClause);
           if (barrierFirst || !EagerBarriers.absorbsSet(currentStep, setClause)) {
             if (barrierFirst || eagerness.needsBarrier(setClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
@@ -2145,12 +2147,14 @@ final class CypherStepBuilder {
     }
 
     // Step 5: SET clause - update properties
-    // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
-    final boolean setAfterMerge = eagerness.needsBarrierAfterMerge(statement.getSetClause())
-        || statement.getSetClause() != null && eagerness.needsBarrier(statement.getSetClause());
+    // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481),
+    // and so does a SET whose value reads the graph behind a write (issue #14943)
+    final boolean setBarrierFirst = eagerness.needsBarrierAfterMerge(statement.getSetClause())
+        || statement.getSetClause() != null && eagerness.needsBarrier(statement.getSetClause())
+        || eagerness.needsBarrierForGraphReads(statement.getSetClause());
     if (statement.getSetClause() != null && !statement.getSetClause().isEmpty() && currentStep != null
-        && (setAfterMerge || !EagerBarriers.absorbsSet(currentStep, statement.getSetClause()))) {
-      if (setAfterMerge || eagerness.needsBarrier(statement.getSetClause()))
+        && (setBarrierFirst || !EagerBarriers.absorbsSet(currentStep, statement.getSetClause()))) {
+      if (setBarrierFirst || eagerness.needsBarrier(statement.getSetClause()))
         currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
       final SetStep setStep = new SetStep(
           statement.getSetClause(), context, functionFactory);
