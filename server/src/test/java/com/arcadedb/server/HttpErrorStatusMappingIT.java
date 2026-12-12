@@ -570,6 +570,27 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
     });
   }
 
+  // Regression: #14123 a TIMESERIES statement the caller's input refuses is a 400 with its message, not a 500 (an NPE for an
+  // unknown column type)
+  @Test
+  void timeSeriesStatementsRefusedByTheCallersInputReturn400() throws Exception {
+    testEachServer(serverIndex -> {
+      executeSql(serverIndex, "CREATE TIMESERIES TYPE Issue14123 TIMESTAMP ts FIELDS (a DOUBLE) TAGS (h STRING)", 200);
+
+      final String[][] refusals = {
+          { "CREATE TIMESERIES TYPE Issue14123b TIMESTAMP ts FIELDS (a BOGUS)", "Unknown type 'BOGUS' for the column 'a'" },
+          { "CREATE TIMESERIES TYPE Issue14123c TIMESTAMP ts FIELDS (a DOUBLE CODEC BOGUS)", "unknown codec 'BOGUS'" },
+          { "INSERT INTO Issue14123 SET a = 1", "Cannot convert to timestamp" },
+          { "UPDATE Issue14123 SET a = 5", "cannot be updated once written" },
+          { "DELETE FROM Issue14123 WHERE a > 5", "Cannot DELETE from the TIMESERIES type 'Issue14123'" } };
+
+      for (final String[] refusal : refusals) {
+        final JSONObject json = executeSql(serverIndex, refusal[0], 400);
+        assertThat(json.getString("detail", "")).as(refusal[0]).contains(refusal[1]);
+      }
+    });
+  }
+
   /**
    * A negative SKIP is the caller's mistake: the statement is refused (issue #12683) and the refusal must be a client
    * error. The SKIP step raised a plain execution exception, which the remote protocols can only answer with the
