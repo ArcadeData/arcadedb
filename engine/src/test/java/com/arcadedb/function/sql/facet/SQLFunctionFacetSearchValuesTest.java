@@ -28,6 +28,7 @@ import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
@@ -190,6 +191,20 @@ class SQLFunctionFacetSearchValuesTest extends TestHelper {
         .hasMessageContaining("no COLUMNAR index on Asset.nope");
     // a name is never concatenated into the counting query unchecked
     assertThatThrownBy(() -> search("Asset FACETS x: tags TERMS", "tags", "run", 5)).isInstanceOf(SchemaException.class);
+  }
+
+  // Regression: #13418
+  @Test
+  @Timeout(300)
+  void propertyThatIsNotADictionaryColumnIsTheCallersMistake() {
+    database.command("sql", "CREATE DOCUMENT TYPE Measure");
+    database.command("sql", "CREATE PROPERTY Measure.size LONG");
+    database.command("sql", "CREATE INDEX ON Measure (size) COLUMNAR");
+    database.transaction(() -> database.newDocument("Measure").set("size", 5L).save());
+    FacetOracle.awaitCaughtUp(database);
+    // a bad argument (HTTP 400) as a property without a COLUMNAR index is, never an execution failure (HTTP 500)
+    assertThatThrownBy(() -> search("Measure", "size", "5", 5)).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining("facet.searchValues: Measure.size is not a dictionary column");
   }
 
   @Test

@@ -844,8 +844,17 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     ensureCounters();
   }
 
+  /**
+   * The type-wide document count, inside a transaction including the documents it indexed or removed and has not committed yet: the
+   * counters move only at commit, while the document frequencies count the transaction's postings, and an N below df turns the idf
+   * negative (issue #14746).
+   */
   long getTypeWideDocumentCount() {
-    return ftMetadata != null ? ftMetadata.getTotalDocs() : 0L;
+    if (ftMetadata == null)
+      return 0L;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    final long docs = ftMetadata.getTotalDocs();
+    return pending != null ? Math.max(0L, docs + pending.pendingDocs(ftMetadata)) : docs;
   }
 
   double getTypeWideAverageDocumentLength() {
@@ -935,11 +944,27 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * or the corpus is empty (no documents means no meaningful average; 1.0 makes the length-normalization term a no-op).
    */
   private double resolveAvgDocLength() {
-    if (ftMetadata != null && ftMetadata.getTotalDocs() > 0)
+    if (ftMetadata == null)
+      return 1.0;
+    final FullTextCorpusDeltas pending = pendingCorpusDeltas();
+    if (pending == null)
       // A count with no length (every document analyzes to no token, or a pair torn by a clamp) averages 0.0, which the scorer
       // replaces with the neutral 1.0: answer what it normalizes by, so EXPLAIN does not report a divisor nothing uses
-      return BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength());
-    return 1.0;
+      return ftMetadata.getTotalDocs() > 0 ? BM25Scorer.lengthNormalizer(ftMetadata.avgDocLength()) : 1.0;
+
+    // Inside a transaction the average is the one its commit leaves, as the document frequencies are (issue #14746)
+    final long docs = ftMetadata.getTotalDocs() + pending.pendingDocs(ftMetadata);
+    final long length = ftMetadata.getSumDocLength() + pending.pendingLength(ftMetadata);
+    return docs > 0 ? BM25Scorer.lengthNormalizer((double) length / docs) : 1.0;
+  }
+
+  /**
+   * What the transaction of this thread did to the corpus counters and has not committed, or null outside a transaction or when it
+   * wrote no full-text index. Only while the transaction is BEGUN: from the publish of its pages the effect is in the counters.
+   */
+  private FullTextCorpusDeltas pendingCorpusDeltas() {
+    final TransactionContext tx = underlyingIndex.getMutableIndex().getDatabase().getTransactionIfExists();
+    return tx != null && tx.getStatus() == TransactionContext.STATUS.BEGUN ? FullTextCorpusDeltas.peek(tx) : null;
   }
 
   /**
@@ -1550,8 +1575,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * <p>
    * Inside a transaction the effect is only accumulated, and applied once the transaction commits (see
    * {@link FullTextCorpusDeltas}): a rolled-back insert, or one retried after a {@code ConcurrentModificationException}, never
-   * touches the counters, and a BM25 query issued later in the SAME open transaction scores with the committed statistics. Without
-   * a transaction the index write is immediate, and so is the count.
+   * touches the counters. A BM25 query issued later in the SAME open transaction adds the accumulated effect to the committed
+   * counters (see {@link #getTypeWideDocumentCount}), so it scores with the statistics its commit will leave, as its document
+   * frequencies already count its own postings (issue #14746). Without a transaction the index write is immediate, and so is the
+   * count.
    */
   private void countDocuments(final int numDocs, final int docLen) {
     // Counted at once only when the transaction is not in BEGUN, which is exactly when LSMTreeIndex.put() writes the postings at

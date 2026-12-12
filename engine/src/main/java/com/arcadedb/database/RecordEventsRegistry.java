@@ -26,6 +26,7 @@ import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.schema.MaterializedViewChangeListener;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -51,6 +52,11 @@ public class RecordEventsRegistry implements RecordEvents {
   private final AtomicInteger                    databaseBeforeReadListeners;
   // Guarded by changeLock. Set when this registry's type left the schema: its listeners are no longer counted
   private       boolean                          detached;
+  /**
+   * The BEFORE UPDATE listeners that may write the record they are handed: every one but the engine's own, which only read it
+   * (see {@link #mayWriteTheRecord(BeforeRecordUpdateListener)}). Written under changeLock, read without it. Issue #14976.
+   */
+  private volatile int                           recordWritingBeforeUpdateListeners;
 
   /** The registry of a database: the root of the count its types' registries share. */
   public RecordEventsRegistry() {
@@ -119,8 +125,12 @@ public class RecordEventsRegistry implements RecordEvents {
   @Override
   public RecordEventsRegistry registerListener(final BeforeRecordUpdateListener listener) {
     synchronized (changeLock) {
-      if (!beforeUpdateListeners.contains(listener))
+      if (!beforeUpdateListeners.contains(listener)) {
+        // COUNTED BEFORE IT IS VISIBLE: AN UPDATE THAT FINDS THE COUNT AT ZERO HAS NO LISTENER'S WRITE TO VALIDATE
+        if (mayWriteTheRecord(listener))
+          ++recordWritingBeforeUpdateListeners;
         beforeUpdateListeners.add(listener);
+      }
     }
     return this;
   }
@@ -190,7 +200,8 @@ public class RecordEventsRegistry implements RecordEvents {
   @Override
   public RecordEventsRegistry unregisterListener(final BeforeRecordUpdateListener listener) {
     synchronized (changeLock) {
-      beforeUpdateListeners.remove(listener);
+      if (beforeUpdateListeners.remove(listener) && mayWriteTheRecord(listener))
+        --recordWritingBeforeUpdateListeners;
     }
     return this;
   }
@@ -272,6 +283,24 @@ public class RecordEventsRegistry implements RecordEvents {
   /** See {@link #hasBeforeReadListeners()}. */
   public boolean hasBeforeUpdateListeners() {
     return !beforeUpdateListeners.isEmpty();
+  }
+
+  /**
+   * Whether a BEFORE UPDATE listener that may write the record is registered: what it wrote has to be validated before it is
+   * stored (issue #14976). False while the only listeners are the engine's own read-only ones, so the source types of a grouped
+   * materialized view do not validate every update twice. One volatile read.
+   */
+  public boolean hasRecordWritingBeforeUpdateListeners() {
+    return recordWritingBeforeUpdateListeners > 0;
+  }
+
+  /**
+   * False only for a listener of the engine known to leave the record it is handed as it is: the capture of a materialized view
+   * reads the state before the update and nothing else. Any other listener, a trigger or one registered through the API, is
+   * arbitrary code and counts as a writer.
+   */
+  private static boolean mayWriteTheRecord(final BeforeRecordUpdateListener listener) {
+    return !(listener instanceof MaterializedViewChangeListener);
   }
 
   /** See {@link #hasBeforeReadListeners()}. */

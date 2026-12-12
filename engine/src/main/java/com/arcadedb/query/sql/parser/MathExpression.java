@@ -1287,6 +1287,16 @@ public class MathExpression extends SimpleNode {
     return false;
   }
 
+  /**
+   * @see Expression#isPlainMemberRead()
+   */
+  public boolean isPlainMemberRead() {
+    if (this.childExpressions != null && childExpressions.size() == 1)
+      return childExpressions.getFirst().isPlainMemberRead();
+
+    return false;
+  }
+
   public boolean isExpand() {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {
@@ -1305,6 +1315,17 @@ public class MathExpression extends SimpleNode {
   public boolean isEarlyCalculated(final CommandContext context) {
     for (final MathExpression exp : childExpressions) {
       if (!exp.isEarlyCalculated(context))
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    for (final MathExpression exp : childExpressions) {
+      if (!exp.isIndexKeyResolvable(context))
         return false;
     }
     return true;
@@ -1361,7 +1382,9 @@ public class MathExpression extends SimpleNode {
 
         final SimpleNode splitResult = expr.splitForAggregation(aggregateProj, context);
         if (splitResult instanceof MathExpression res) {
-          if (res.isEarlyCalculated(context) || res.isAggregate(context)) {
+          // an operand that was split read an aggregate and now reads its alias, even when the alias is read through a
+          // CASE or a condition that does not count as early calculated: CASE WHEN count(*) = 2 THEN 1 ELSE 0 END + 1 (#14846)
+          if (res != expr || res.isEarlyCalculated(context) || res.isAggregate(context)) {
             result.childExpressions.add(res);
           } else {
             throw new CommandExecutionException("Cannot mix aggregate and single record attribute values in the same projection");

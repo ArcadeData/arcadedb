@@ -21,8 +21,8 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DeletedEntityException;
-import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Vertex;
@@ -85,6 +85,7 @@ final class WritePatternChecks {
    */
   static void checkMergePropertyNotNull(final String key, final Object value) {
     if (value == null)
-      throw new InvalidArgumentException(CypherSemanticValidator.NULL_MERGE_PROPERTY + " (property `" + key + "`)");
+      // A client error, reported as Neo.ClientError.Statement.SemanticError as in Neo4j, not as an argument error (issue #13844)
+      throw new CommandSemanticException(CypherSemanticValidator.NULL_MERGE_PROPERTY + " (property `" + key + "`)");
   }
 }

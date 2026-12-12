@@ -33,6 +33,7 @@ import com.arcadedb.utility.TimeBoundRegex;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -224,6 +225,103 @@ public class DocumentValidator {
     return false;
   }
 
+  // The innermost existence deferral the thread has open (issue #14509). Read only where a constraint is unmet, which is the refusal
+  // path, so it needs no counter of the threads that hold one: a thread that never opens a scope allocates nothing
+  private static final ThreadLocal<ExistenceScope> EXISTENCE_DEFERRALS = new ThreadLocal<>();
+
+  /**
+   * The scope returned by {@link #deferExistenceChecks(MutableDocument)}. Closing it ends the scope once, on the thread that opened it,
+   * exactly as {@link LinkTargetTypeDeferral} does: a second close is ignored, a close from another thread throws
+   * {@link IllegalStateException} and leaves the scope open.
+   */
+  public interface ExistenceDeferral extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  private static final class ExistenceScope implements ExistenceDeferral {
+    private final Thread          owner = Thread.currentThread();
+    private final MutableDocument document;
+    private final ExistenceScope  enclosing;
+    // Plain: only the owner thread reads and writes it, close() refuses any other thread before touching it
+    private       boolean         closed;
+
+    private ExistenceScope(final MutableDocument document, final ExistenceScope enclosing) {
+      this.document = document;
+      this.enclosing = enclosing;
+    }
+
+    @Override
+    public void close() {
+      if (closed)
+        return;
+      if (Thread.currentThread() != owner)
+        throw new IllegalStateException("An existence deferral has to be closed on the thread that opened it ('" + owner.getName()
+            + "'), not on '" + Thread.currentThread().getName() + "'");
+      closed = true;
+      // An enclosing scope that was closed first is skipped: only the scopes still open are left on the thread
+      ExistenceScope open = enclosing;
+      while (open != null && open.closed)
+        open = open.enclosing;
+      if (EXISTENCE_DEFERRALS.get() == this) {
+        if (open != null)
+          EXISTENCE_DEFERRALS.set(open);
+        else
+          EXISTENCE_DEFERRALS.remove();
+      }
+    }
+
+    private boolean covers(final MutableDocument candidate) {
+      if (candidate == document)
+        return true;
+      // The record the scope was opened for, found again by another instance once it has an identity (an edge written to it loads it)
+      final RID rid = document.getIdentity();
+      return rid != null && rid.equals(candidate.getIdentity());
+    }
+  }
+
+  /**
+   * Suspends, on the calling thread until the returned scope is closed, the refusal of an existence constraint ({@code MANDATORY},
+   * {@code NOTNULL}) that one record does not satisfy yet: the record {@code document} names, whether it is created or written while
+   * the scope is open (an edge attached to it, found again by its identity). For a write that stores the record in two steps and
+   * supplies the property in the second, and that owes the check back: it ends the scope and asks {@link
+   * #requireExistenceConstraints(Document)} once the record is complete, so that a record left incomplete is still refused (issue
+   * #14509, a label write that moves a node under the type of the new label before the items that follow it have been applied).
+   * <p>
+   * Nothing else is relaxed: every other constraint of the record is checked as always, and so is every other record the thread writes
+   * while the scope is open, one written by a listener or a trigger of that write included. Scopes nest.
+   * <p>
+   * The scope belongs to the thread that opened it: close it on that thread, in the same try-with-resources.
+   */
+  public static ExistenceDeferral deferExistenceChecks(final MutableDocument document) {
+    Objects.requireNonNull(document, "document");
+    final ExistenceScope scope = new ExistenceScope(document, EXISTENCE_DEFERRALS.get());
+    EXISTENCE_DEFERRALS.set(scope);
+    return scope;
+  }
+
+  private static boolean existenceCheckDeferred(final MutableDocument document) {
+    for (ExistenceScope scope = EXISTENCE_DEFERRALS.get(); scope != null; scope = scope.enclosing)
+      if (!scope.closed && scope.covers(document))
+        return true;
+    return false;
+  }
+
+  /**
+   * Refuses {@code document} when it does not satisfy an existence constraint ({@code MANDATORY}, {@code NOTNULL}) of its type: the
+   * check an {@link #deferExistenceChecks(MutableDocument) existence deferral} owes, made on the record as it is once the write that
+   * completes it has been applied.
+   */
+  public static void requireExistenceConstraints(final Document document) throws ValidationException {
+    for (final Property p : existenceConstrainedProperties(document.getType())) {
+      final ExistenceConstraint unmet = unmetExistenceConstraint(document, p);
+      if (unmet == ExistenceConstraint.MANDATORY)
+        throwValidationException(document.getType(), p, ValidationException.Kind.MANDATORY, "is mandatory, but not found on record: " + document);
+      else if (unmet != null)
+        throwValidationException(document.getType(), p, ValidationException.Kind.NOT_NULL, "cannot be null, record: " + document);
+    }
+  }
+
   public static void validate(final MutableDocument document) throws ValidationException {
     document.checkForLazyLoadingProperties();
     // One shared deadline for every REGEXP-constrained property on this document (issue #5886 follow-up): each
@@ -317,10 +415,13 @@ public class DocumentValidator {
       throws ValidationException {
     if (type == null || propertyName == null)
       return;
-    final Property p = type.getPolymorphicPropertyIfExists(propertyName);
-    if (p != null && p.isNotNull())
-      throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
-          record != null ? "cannot be null, record: " + record : "cannot be null");
+    if (type.getPolymorphicPropertyIfExists(propertyName) == null)
+      return;
+    // every declaration the record is held to, not only the first one: two super types can both declare the name (#14766)
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isNotNull() && propertyName.equals(p.getName()))
+        throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
+            record != null ? "cannot be null, record: " + record : "cannot be null");
   }
 
   /**
@@ -383,8 +484,10 @@ public class DocumentValidator {
   /**
    * Checks the value a record ALREADY HOLDS for a property against constraints that are about to be declared, and throws
    * a {@link ValidationException} naming the property and the value when it does not satisfy them (#9112). The value is
-   * first read the way the write path would read it, so the string {@code '12'} stored before an INTEGER declaration is
-   * a legal INTEGER, while {@code 'abc'} or {@code true} is not.
+   * first read the way the write path would read it, so an INTEGER stored before a LONG declaration is a legal LONG, while
+   * {@code 'abc'} or {@code true} is not under an INTEGER one. A value that reads as the declared type but is not of it in the
+   * way a scan compares it, a text under any type but STRING or a number under a BOOLEAN, is refused too: the record would keep
+   * it as it is and an index on the property would disagree with a scan (issues #10204, #14795).
    * <p>
    * Existence (MANDATORY / NOTNULL) is not part of this: it has its own rule, {@link #unmetExistenceConstraint}.
    * A LIST, MAP, EMBEDDED or LINK declaration (with or without {@code OF}) holds the stored value to exactly the check the save path
@@ -401,10 +504,9 @@ public class DocumentValidator {
     // text, while a scan compares the stored number, date or boolean natively, and the two disagree on ranges and order
     // (issue #10204)
     if (type == Type.STRING && constraints.checkType() && !(stored instanceof String)) {
-      final String text = String.valueOf(stored);
       final String property = Identifier.quote(p.getName());
       throwValidationException(document.getType(), p, ValidationException.Kind.TYPE, "is declared as STRING but a stored value is a " + stored.getClass()
-          .getSimpleName() + ", not a string: " + (text.length() > 100 ? text.substring(0, 100) + "..." : text)
+          .getSimpleName() + ", not a string: " + truncatedValue(stored)
           + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
           + property + " = " + property + ".asString())");
     }
@@ -424,7 +526,7 @@ public class DocumentValidator {
       if (!readable) {
         if (constraints.checkType())
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
-              "is declared as " + type + " but a stored value cannot be read as such: " + stored);
+              "is declared as " + type + " but a stored value cannot be read as such: " + truncatedValue(stored));
         return;
       }
       if (converted instanceof Number narrowed && stored instanceof Number original && isIntegralType(type)
@@ -434,6 +536,17 @@ public class DocumentValidator {
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
               "is declared as " + type + " but a stored value does not fit it without loss: " + stored);
         return;
+      }
+      if (constraints.checkType() && (stored instanceof String || type == Type.BOOLEAN && !(stored instanceof Boolean))) {
+        // Readable is not enough: the record keeps the text (or the number under a BOOLEAN), an index on the property keys the
+        // converted value while a scan compares the stored one, and the two disagree on equality, ranges and order. The mirror of
+        // the STRING refusal above (issues #10204, #14795)
+        final String property = Identifier.quote(p.getName());
+        throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
+            "is declared as " + type + " but a stored value is a " + stored.getClass().getSimpleName()
+                + ", which an index on it would not compare as a scan does: " + truncatedValue(stored)
+                + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
+                + property + " = " + property + ".convert('" + type + "'))");
       }
       value = converted;
     }
@@ -464,6 +577,15 @@ public class DocumentValidator {
 
     if (constraints.max() != null)
       validateMaxValue(document, p, value, constraints.max());
+  }
+
+  /**
+   * The text form of a stored value for a refusal message, capped at 100 characters: the value can be a multi-MB text, which would
+   * otherwise be copied whole into the exception and the log
+   */
+  private static String truncatedValue(final Object stored) {
+    final String text = String.valueOf(stored);
+    return text.length() > 100 ? text.substring(0, 100) + "..." : text;
   }
 
   /** NaN and the infinities have no integral value at all, so they never survive a narrowing */
@@ -1004,7 +1126,7 @@ public class DocumentValidator {
 
     final ExistenceConstraint unmetExistence = unmetExistenceConstraint(document, p);
     if (unmetExistence != null) {
-      if (DeferredExistenceChecks.defer(document))
+      if (existenceCheckDeferred(document) || DeferredExistenceChecks.defer(document))
         deferred = true;
       else if (unmetExistence == ExistenceConstraint.MANDATORY)
         throwValidationException(document.getType(), p, ValidationException.Kind.MANDATORY, "is mandatory, but not found on record: " + document);
@@ -1055,6 +1177,18 @@ public class DocumentValidator {
         if (!sameReadonlyValue(fieldValue, originalFieldValue) && !isReadonlyValueOfDeferredWrite(embedded, document, p, fieldValue))
           throwValidationException(document.getType(), p, ValidationException.Kind.READONLY,
               "is immutable and cannot be altered. Field value is: " + printableValue(fieldValue));
+      } else if (document.isDirty() && document instanceof EmbeddedDocument && document.getBuffer() != null) {
+        // #14768: an embedded document has no identity, but one read from the stored content of its owner keeps that image as its
+        // buffer (ImmutableEmbeddedDocument.modify() copies it in), and that image holds the original value. One created now has no
+        // buffer: its values are its first ones, as a record's are on create. getBuffer() and not getStoredBuffer() on purpose: when an
+        // after-read listener rewrote the owner (#12579) this image is the listener's content, the same one the current values were
+        // decoded from, so both sides of the comparison are values of one rendering (the stored bytes would differ on every check)
+        final Binary stored = document.getBuffer().slice();
+        final Document originalDocument = (Document) ((DatabaseInternal) document.getDatabase()).getRecordFactory()
+            .newImmutableRecord(document.getDatabase(), document.getType(), null, stored, null);
+        if (!sameReadonlyValue(fieldValue, originalDocument.get(p.getName())))
+          throwValidationException(document.getType(), p, ValidationException.Kind.READONLY,
+              "is immutable and cannot be altered. Field value is: " + printableValue(fieldValue));
       }
     }
 
@@ -1080,11 +1214,20 @@ public class DocumentValidator {
       return;
     for (ReadonlyScope scope = READONLY_DEFERRALS.get(); scope != null; scope = scope.enclosing)
       if (scope.document == document)
-        for (final String name : scope.properties) {
-          final Property p = document.getType().getPolymorphicPropertyIfExists(name);
-          if (p != null && p.isReadonly())
+        for (final String name : scope.properties)
+          if (isDeclaredReadonly(document.getType(), name))
             tx.setReadonlyValueOfDeferredWrite(document.getIdentity(), name, readonlySnapshot(document.get(name)));
-        }
+  }
+
+  /**
+   * Whether any declaration of {@code name} the records of {@code type} are held to is READONLY: two super types can both declare the
+   * name, and the validation checks each declaration, not only the first one along the lineage (#14766).
+   */
+  private static boolean isDeclaredReadonly(final DocumentType type, final String name) {
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isReadonly() && name.equals(p.getName()))
+        return true;
+    return false;
   }
 
   /**
@@ -1120,16 +1263,8 @@ public class DocumentValidator {
           copy.put(entry.getKey(), readonlySnapshot(entry.getValue()));
         yield copy;
       }
-      case EmbeddedDocument embedded -> {
-        // a document of its own, holding no buffer and bound to no record: only compared, never saved
-        final MutableEmbeddedDocument copy = new MutableEmbeddedDocument(embedded.getDatabase(), embedded.getType(), null);
-        final Map<String, Object> properties = embedded.toMap(false);
-        final Map<String, Object> copied = new LinkedHashMap<>(properties.size());
-        for (final Map.Entry<String, Object> entry : properties.entrySet())
-          copied.put(entry.getKey(), readonlySnapshot(entry.getValue()));
-        copy.map = copied;
-        yield copy;
-      }
+      // a document of its own, holding no buffer and bound to no record: only compared, never saved
+      case EmbeddedDocument embedded -> MutableEmbeddedDocument.detachedCopyOf(embedded, DocumentValidator::readonlySnapshot);
       default -> value;
     };
   }
@@ -1234,6 +1369,36 @@ public class DocumentValidator {
     }
   }
 
+  /**
+   * The value of a DECIMAL property as a {@link BigDecimal}. A record keeps the value it was written with, and a DECIMAL
+   * declared after the record was written (or a bound added to one) finds a DOUBLE, FLOAT or integer there: every other numeric bound
+   * reads the value as a {@link Number}, and this one cast it, so every later save of such a record failed with a
+   * {@link ClassCastException} (issue #14469).
+   * <p>
+   * Any other value is read as the declaration of the property read it ({@link #validateStoredValue}, through
+   * {@link Type#convert}), so a value accepted there is compared the same way here. One that has no decimal (NaN, an infinity, a value
+   * of no numeric kind), which a database written before the declaration was held to its records can hold, is refused as a value of
+   * the wrong type, not with the {@link NumberFormatException} the conversion raises.
+   */
+  private static BigDecimal asDecimal(final Document document, final Property p, final Object value) {
+    if (value instanceof BigDecimal decimal)
+      return decimal;
+    if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte)
+      // the common stored shape of a number, and an allocation-light one: no text to print and parse
+      return BigDecimal.valueOf(((Number) value).longValue());
+
+    Object converted;
+    try {
+      converted = Type.convert(document.getDatabase(), value, BigDecimal.class, p);
+    } catch (final RuntimeException e) {
+      converted = null;
+    }
+    if (converted instanceof BigDecimal decimal)
+      return decimal;
+    throw validationException(document.getType(), p, ValidationException.Kind.TYPE,
+        "is declared as DECIMAL but a stored value cannot be read as such: " + printableValue(value));
+  }
+
   private static void validateMaxValue(final Document document, final Property p, final Object fieldValue, final String max) {
     // CHECK MAX VALUE
     final Type type = p.getType();
@@ -1260,17 +1425,25 @@ public class DocumentValidator {
     }
     case FLOAT -> {
       final float maxAsFloat = Float.parseFloat(max);
-      if (((Number) fieldValue).floatValue() > maxAsFloat)
+      final float value = ((Number) fieldValue).floatValue();
+      if (value > maxAsFloat)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
+      // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
+      if (Float.isNaN(value))
+        throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
     case DOUBLE -> {
       final double maxAsDouble = Double.parseDouble(max);
-      if (((Number) fieldValue).doubleValue() > maxAsDouble)
+      final double value = ((Number) fieldValue).doubleValue();
+      if (value > maxAsDouble)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
+      // as for FLOAT: NaN is within no range (#14251)
+      if (Double.isNaN(value))
+        throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value NaN is not less than or equal to " + max);
     }
     case DECIMAL -> {
       final BigDecimal maxAsDecimal = new BigDecimal(max);
-      if (((BigDecimal) fieldValue).compareTo(maxAsDecimal) > 0)
+      if (asDecimal(document, p, fieldValue).compareTo(maxAsDecimal) > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
     }
     case STRING -> {
@@ -1279,9 +1452,7 @@ public class DocumentValidator {
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX_LENGTH, "contains more characters than " + max + " requested");
     }
     case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
-      final Date maxAsDate = boundAsDate(document, p, max, "max");
-      final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
-      if (fieldValueAsDate.compareTo(maxAsDate) > 0)
+      if (compareToDateBound(document, p, fieldValue, max, "max") > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX,
             "contains the date " + fieldValue + " which is after the last acceptable date (" + max + ")");
     }
@@ -1342,19 +1513,27 @@ public class DocumentValidator {
       }
       case FLOAT -> {
         final float minAsFloat = Float.parseFloat(min);
-        if (((Number) fieldValue).floatValue() < minAsFloat)
+        final float value = ((Number) fieldValue).floatValue();
+        if (value < minAsFloat)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        // every comparison with NaN is false, so the check above never refuses it: NaN is within no range (#14251)
+        if (Float.isNaN(value))
+          yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
       }
       case DOUBLE -> {
         final double minAsDouble = Double.parseDouble(min);
-        if (((Number) fieldValue).doubleValue() < minAsDouble)
+        final double value = ((Number) fieldValue).doubleValue();
+        if (value < minAsDouble)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        // as for FLOAT: NaN is within no range (#14251)
+        if (Double.isNaN(value))
+          yield new ValidationResult(true, "value NaN is not greater than or equal to " + min);
         yield new ValidationResult(false, null);
       }
       case DECIMAL -> {
         final BigDecimal minAsDecimal = new BigDecimal(min);
-        if (((BigDecimal) fieldValue).compareTo(minAsDecimal) < 0)
+        if (asDecimal(document, p, fieldValue).compareTo(minAsDecimal) < 0)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
         yield new ValidationResult(false, null);
       }
@@ -1365,9 +1544,7 @@ public class DocumentValidator {
         yield new ValidationResult(false, null);
       }
       case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
-        final Date minAsDate = boundAsDate(document, p, min, "min");
-        final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
-        if (fieldValueAsDate.compareTo(minAsDate) < 0)
+        if (compareToDateBound(document, p, fieldValue, min, "min") < 0)
           yield new ValidationResult(true,
               "contains the date " + fieldValue + " which precedes the first acceptable date (" + min + ")");
         yield new ValidationResult(false, null);
@@ -1461,7 +1638,7 @@ public class DocumentValidator {
                   + "' is used. Value: " + fieldValue);
       }
       if (fieldValue instanceof MutableEmbeddedDocument embeddedDocument)
-        embeddedDocument.validate();
+        validateEmbeddedDocument(embeddedDocument);
     }
     break;
 
@@ -1476,7 +1653,7 @@ public class DocumentValidator {
         validateCollectionElement(document, p, ofType, embType, item, false, fieldValue);
 
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
-          embeddedDocument.validate();
+          validateEmbeddedDocument(embeddedDocument);
       }
     }
     break;
@@ -1492,11 +1669,20 @@ public class DocumentValidator {
         validateCollectionElement(document, p, ofType, embType, item, true, fieldValue);
 
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
-          embeddedDocument.validate();
+          validateEmbeddedDocument(embeddedDocument);
       }
     }
     break;
     }
+  }
+
+  /**
+   * Validates an embedded document held by a declared property of the document being saved. One created by this write, not read from
+   * its owner's stored content, first takes its type's defaults, as a record create does (issue #14767).
+   */
+  private static void validateEmbeddedDocument(final MutableEmbeddedDocument embeddedDocument) {
+    embeddedDocument.applyDefaultValuesOnCreation();
+    embeddedDocument.validate();
   }
 
   private static String declaredAs(final boolean isMap, final String ofType) {
@@ -1584,9 +1770,10 @@ public class DocumentValidator {
    * into {@code LocalDateTime} instead does NOT agree: that conversion is a wall clock for one side and a UTC
    * rendering for the other, and the comparison comes out skewed by the offset.
    * <p>
-   * The cost is that a bound is compared at millisecond precision even on a {@code DATETIME_MICROS} property.
-   * Tightening that means settling which frame a date bound is written in, which is a question of its own and not
-   * one this fix answers.
+   * A {@code Date} holds milliseconds only, so on a {@code DATETIME_MICROS} or {@code DATETIME_NANOS} property the
+   * digits below the millisecond are compared apart, by {@link #compareToDateBound} (issue #14249), and only when the
+   * milliseconds tie. That does not bring the frame skew above back: a zone offset is a whole number of seconds, so
+   * the part of an instant below the millisecond is the same in every frame either side may be read in.
    */
   private static Date boundAsDate(final Document document, final Property p, final Object value, final String side) {
     try {
@@ -1600,12 +1787,46 @@ public class DocumentValidator {
   }
 
   /**
+   * Orders a date value against the MIN or MAX bound of its property: by milliseconds, which is what a {@link Date} holds, and, for
+   * a type that stores finer digits (DATETIME_MICROS, DATETIME_NANOS), by those digits when both fall in the same millisecond.
+   * Comparing {@link Date}s alone let any value within a millisecond of its bound through on either side of it.
+   */
+  private static int compareToDateBound(final Document document, final Property p, final Object fieldValue, final String bound,
+      final String side) {
+    final int byMillis = boundAsDate(document, p, fieldValue, "value").compareTo(boundAsDate(document, p, bound, side));
+    final Type type = p.getType();
+    if (byMillis != 0 || (type != Type.DATETIME_MICROS && type != Type.DATETIME_NANOS))
+      return byMillis;
+    return Integer.compare(nanosBelowTheMillisecond(document, fieldValue), nanosBelowTheMillisecond(document, bound));
+  }
+
+  /**
+   * The nanoseconds of a date value below its millisecond, 0 for a form that carries none. Only asked on a millisecond tie of
+   * a DATETIME_MICROS/DATETIME_NANOS property, so the conversion it allocates stays off the common validation path.
+   */
+  private static int nanosBelowTheMillisecond(final Document document, final Object value) {
+    try {
+      return Type.convert(document.getDatabase(), value, LocalDateTime.class) instanceof LocalDateTime time ?
+          time.getNano() % 1_000_000 :
+          0;
+    } catch (final IllegalArgumentException e) {
+      // a form with no digits below the millisecond to read (the date part alone, a number of milliseconds): the milliseconds decided
+      return 0;
+    }
+  }
+
+  /**
    * @param kind the constraint the value violates (issue #11314), which a protocol answers with its own code for it, or
    *             {@code null} when the refusal is the schema's own fault rather than the value's (a REGEXP that does not
    *             compile, a bound that is no date): passed explicitly at every call so no new refusal forgets it
    */
   private static void throwValidationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
       final String message) throws ValidationException {
-    throw new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
+    throw validationException(type, p, kind, message);
+  }
+
+  private static ValidationException validationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
+      final String message) {
+    return new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
   }
 }

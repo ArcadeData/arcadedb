@@ -169,7 +169,8 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
         continue;
       indexed = true;
       if (bucketColumn.kind() != ColumnKind.ORDINAL && bucketColumn.kind() != ColumnKind.ORDINAL_LIST)
-        throw new CommandExecutionException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
+        // the caller named a property that holds no strings: its mistake, as the missing index below
+        throw new InvalidArgumentException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
             + "): only string values can be searched by prefix");
       if (column == null)
         column = bucketColumn;

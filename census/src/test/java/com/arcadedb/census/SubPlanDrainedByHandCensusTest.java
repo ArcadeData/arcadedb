@@ -67,7 +67,9 @@ class SubPlanDrainedByHandCensusTest {
       "query/sql/parser/TraverseProjectionItem#handleStar", "reads the elements of a value a record already holds",//
       "query/sql/parser/FindReferencesStatement#collectTargetRids",
       "keeps the RID of each row of an administrative statement, not the row",//
-      "query/opencypher/ast/CountExpression#countRows", "counts the rows of a COUNT { ... } subquery and keeps none"));
+      "query/opencypher/ast/CountExpression#countRows", "counts the rows of a COUNT { ... } subquery and keeps none",//
+      "query/opencypher/procedures/merge/MergeNode#findMatchingNodeInType",
+      "walks the candidates lazily and returns at the first one that passes, keeping none of the rows (#14660)"));
 
   @Test
   void onlyOperationHeapLimitDrainsASubPlanIntoAList() throws Exception {

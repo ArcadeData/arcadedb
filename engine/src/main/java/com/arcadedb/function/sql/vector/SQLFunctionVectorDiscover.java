@@ -67,7 +67,7 @@ import java.util.Set;
  * </pre>
  * Options: {@code efSearch} (forwarded to the candidate-generation HNSW search),
  * {@code overfetch} (multiplier on {@code k} for the candidate pool, default 5).
- * Example RIDs are excluded from the result automatically.
+ * Example RIDs are excluded from the result automatically, and do not count against the candidate pool.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -189,8 +189,10 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
     final LinkedHashMap<String, Object> innerOpts = new LinkedHashMap<>();
     if (efSearch > 0) innerOpts.put("efSearch", efSearch);
 
+    // The examples are dropped from the pool below, so it is widened by their count: they would take its places otherwise, and
+    // a small pool came back short or empty although other records exist (issue #14911)
     final Object rawResult = neighbors.execute(self, currentRecord, currentResult,
-        new Object[] { indexSpec, seedVector, candidatePool, innerOpts },
+        new Object[] { indexSpec, seedVector, candidatePool + embeddingCache.size(), innerOpts },
         context);
     if (!(rawResult instanceof List<?> rawList))
       return rawResult;

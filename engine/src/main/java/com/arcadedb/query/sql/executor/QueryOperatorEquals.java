@@ -162,6 +162,15 @@ public class QueryOperatorEquals {
   }
 
   /**
+   * Whether the first property of a sub-query row is matched item by item: a collection, an iterable or an array. A map is one
+   * value, not a collection of its values (#14729), and a {@code byte[]} is a BINARY scalar, not a sequence of bytes, as the literal
+   * list and LET forms read them.
+   */
+  private static boolean isMatchedItemByItem(final Object fieldValue) {
+    return MultiValue.isMultiValue(fieldValue) && !(fieldValue instanceof Map) && !(fieldValue instanceof byte[]);
+  }
+
+  /**
    * Two collections or arrays under the element rule of {@code =}: two sets hold no order and are equal when their elements pair off,
    * any other pair is compared in iteration order, a set against a list in the order the set iterates, as when it was converted into
    * a list before (issue #10736).
@@ -213,7 +222,7 @@ public class QueryOperatorEquals {
       if (!firstFieldName.isEmpty()) {
         final Object fieldValue = document.get(firstFieldName.iterator().next());
         if (fieldValue != null) {
-          if (iConsiderIn && MultiValue.isMultiValue(fieldValue)) {
+          if (iConsiderIn && isMatchedItemByItem(fieldValue)) {
             for (final Object o : MultiValue.getMultiValueIterable(fieldValue, false)) {
               if (o != null && valueEquals(o, value))
                 return true;
@@ -245,7 +254,7 @@ public class QueryOperatorEquals {
     if (!firstFieldName.isEmpty()) {
       final Object fieldValue = iRecord.getProperty(firstFieldName.iterator().next());
       if (fieldValue != null) {
-        if (iConsiderIn && MultiValue.isMultiValue(fieldValue)) {
+        if (iConsiderIn && isMatchedItemByItem(fieldValue)) {
           for (final Object o : MultiValue.getMultiValueIterable(fieldValue, false)) {
             if (o != null && valueEquals(o, iValue))
               return true;

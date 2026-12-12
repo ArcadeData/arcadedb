@@ -20,6 +20,7 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.security.LocalSourceAccess;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -95,6 +96,16 @@ public class Importer extends AbstractImporter {
     return this;
   }
 
+  /**
+   * Overrides {@link com.arcadedb.GlobalConfiguration#SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS} for this import. The SQL
+   * statement calls this reflectively with the value of the configuration its command runs with, which for a command a server
+   * runs is the server's own: a database the server opens inherits none of it.
+   */
+  public Importer setAllowedLocalPaths(final String allowedLocalPaths) {
+    settings.allowedLocalPaths = allowedLocalPaths;
+    return this;
+  }
+
   public Map<String, Object> load() {
     source = null;
     loadingUrl = null;
@@ -105,6 +116,10 @@ public class Importer extends AbstractImporter {
     // ANSWERED OK HAVING READ NOTHING (ISSUE #11311)
     if (namedSources() == 0)
       throw new IllegalArgumentException("Nothing to import: none of url, documents, vertices, edges is set");
+
+    // ALSO BEFORE THE TRY: THE OPTION PARSING BELOW CAN THROW BEFORE openDatabase() RECORDS WHETHER THE CALLER HAD A TRANSACTION
+    // OPEN, AND A FAILED IMPORT ROLLS BACK ONLY THE LEVELS ABOVE THE ONES THE CALLER HAD (ISSUE #14234)
+    final int callerTransactionDepth = callerTransactionDepth();
 
     try {
       final int cfgValue = settings.getIntValue("maxValueSampling", 100);
@@ -139,6 +154,7 @@ public class Importer extends AbstractImporter {
         database.commit();
 
     } catch (final Exception e) {
+      discardTransactionOfFailedImport(e, callerTransactionDepth);
       if (settings.probeOnly)
         throw new IllegalArgumentException(e);
       else
@@ -151,6 +167,46 @@ public class Importer extends AbstractImporter {
     }
 
     return context.toMap();
+  }
+
+  /**
+   * A transaction the import began on a database it did not create and leaves open for {@code load()} to commit once every source
+   * is loaded (the lazy creation of a type, the vertices pass) is still on the caller's thread when a LATER source fails: a
+   * refused edges file, an edges source that is missing. Each row loop rolls back its own transaction, none of them can roll back
+   * one an earlier source left, so the caller kept an active transaction it never began (and could not even drop the database,
+   * "Cannot drop the database in transaction"). Only the levels above {@code callerDepth}, the nesting the caller had on entry, are
+   * rolled back: a transaction the caller had open is the caller's and stays, while a level the import nested on top of it goes.
+   */
+  private void discardTransactionOfFailedImport(final Exception failure, final int callerDepth) {
+    if (callerDepth < 0 || database == null)
+      return;
+
+    try {
+      for (int depth = transactionDepth(); depth > callerDepth; ) {
+        database.rollback();
+        final int after = transactionDepth();
+        if (after >= depth)
+          break;
+        depth = after;
+      }
+    } catch (final Exception rollbackFailure) {
+      failure.addSuppressed(rollbackFailure);
+    }
+  }
+
+  /**
+   * The transaction nesting the caller has on the database it handed to the import, taken before anything in the import can throw;
+   * -1 when the import opens or creates the database itself, which it then owns along with every transaction on it.
+   */
+  private int callerTransactionDepth() {
+    if (databaseCreatedDuringImporting || database == null || !database.isOpen())
+      return -1;
+    return transactionDepth();
+  }
+
+  /** The active transaction levels on this thread: 0 without a transaction, otherwise the nesting depth. */
+  private int transactionDepth() {
+    return database.isTransactionActive() ? database.getNestedTransactions() : 0;
   }
 
   /**
@@ -280,7 +336,9 @@ public class Importer extends AbstractImporter {
     return new SourceDiscovery(url, settings.allowLocalUrls)
         // SO A REMOTE FETCH IS BOUNDED BY THE TIMEOUT THE OPERATOR CONFIGURED, WHICH LIVES IN THIS OVERLAY AND NOT
         // IN THE GlobalConfiguration ENUM (PR #7755 REVIEW)
-        .setConfiguration(database != null ? database.getConfiguration() : null);
+        .setConfiguration(database != null ? database.getConfiguration() : null)
+        // THE USER THE IMPORT RUNS AS, BOUND TO THIS THREAD: IT DECIDES WHICH LOCAL FILES THE SOURCES MAY BE
+        .setLocalAccess(settings.allowedLocalPaths, LocalSourceAccess.currentUser(database));
   }
 
   protected void closeDatabase() {

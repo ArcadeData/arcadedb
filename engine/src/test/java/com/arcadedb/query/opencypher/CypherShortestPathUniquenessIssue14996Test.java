@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #14996: a named shortestPath() / allShortestPaths() path took part in relationship uniqueness against the hops
@@ -86,6 +87,46 @@ class CypherShortestPathUniquenessIssue14996Test extends TestHelper {
         "CREATE (a:N {id: 0})-[:R {k: 1}]->(b:N {id: 1}), (a)-[:R {k: 2}]->(b)"));
     assertThat(rows(ENDS + "MATCH p = allShortestPaths((x)-[*]->(y)), (x)-[r]->(y) "
         + "RETURN r.k AS k, relationships(p)[0].k AS l ORDER BY k, l")).containsExactly("1/1", "1/2", "2/1", "2/2");
+  }
+
+  /** The relationship list of an UNNAMED shortest path is kept out of the scope too: only the path variable used to be. */
+  @Test
+  void aHopAfterAnUnnamedShortestPathWithARelationshipVariableCanBindAnEdgeOfThePath() {
+    oneEdge();
+    assertThat(rows(ENDS + "MATCH shortestPath((x)-[rs*]->(y)), (x)-[r]->(y) RETURN r.k AS k, size(rs) AS l"))
+        .containsExactly("1/1");
+    assertThat(rows(ENDS + "MATCH p = allShortestPaths((x)-[rs*]->(y)), (x)-[r]->(y) RETURN r.k AS k, size(rs) AS l"))
+        .containsExactly("1/1");
+  }
+
+  /** A later pattern's WHERE and inline map that read the path or its relationship list still see them bound. */
+  @Test
+  void aPredicateOfALaterPatternReadsTheShortestPath() {
+    oneEdge();
+    assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y) WHERE r.k = length(p) "
+        + "RETURN r.k AS k, length(p) AS l")).containsExactly("1/1");
+    assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[rs*]->(y)), (x)-[r {k: size(rs)}]->(y) "
+        + "RETURN r.k AS k, length(p) AS l")).containsExactly("1/1");
+    assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[rs*]->(y)), (x)-[r]->(y) WHERE r IN rs "
+        + "RETURN r.k AS k, length(p) AS l")).containsExactly("1/1");
+  }
+
+  /** The relationship variable of a shortest path stays bound in its clause: a second shortest path cannot name it again. */
+  @Test
+  void aRelationshipVariableOfAShortestPathIsStillBoundInItsClause() {
+    oneEdge();
+    assertThatThrownBy(() -> rows(ENDS + "MATCH p = shortestPath((x)-[rs*]->(y)), q = shortestPath((x)-[rs*]->(y)) "
+        + "RETURN 1 AS k, 1 AS l")).hasMessageContaining("VariableAlreadyBound");
+  }
+
+  /** The hops of the other patterns keep relationship uniqueness among themselves when the clause has a shortest path. */
+  @Test
+  void theOtherPatternsKeepRelationshipUniquenessAmongThemselves() {
+    oneEdge();
+    assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y), (x)-[s]->(y) RETURN r.k AS k, s.k AS l"))
+        .isEmpty();
+    assertThat(rows(ENDS + "MATCH (x)-[r]->(y), p = shortestPath((x)-[*]->(y)), (x)-[s]->(y) RETURN r.k AS k, s.k AS l"))
+        .isEmpty();
   }
 
   /** An ordinary named path keeps relationship uniqueness with the other patterns of its clause, as on Neo4j. */

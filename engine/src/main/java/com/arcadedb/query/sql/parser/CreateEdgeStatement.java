@@ -208,8 +208,19 @@ public class CreateEdgeStatement extends Statement {
     return new Object[] { targetType, targetBucketName, leftExpression, rightExpression, unidirectional, ifNotExists, body, retry, wait };
   }
 
+  /** Its plan is the one of an INSERT, which runs on its first pull: nested, it runs once, or once per outer row when it names it. */
+  @Override
+  public boolean refersToParent() {
+    return namesParentVariable();
+  }
+
   @Override
   public boolean executingPlanCanBeCached() {
+    // a CREATE EDGE nested in another statement ((CREATE EDGE ...) as a LET or in a projection) never went through the cache lookup
+    // that sets it, and the plan cache is keyed by it
+    if (originalStatement == null)
+      setOriginalStatement(this);
+
     if (this.leftExpression != null && !this.leftExpression.isCacheable())
       return false;
 

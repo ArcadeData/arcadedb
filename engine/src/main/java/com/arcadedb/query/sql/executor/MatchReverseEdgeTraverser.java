@@ -49,6 +49,11 @@ public class MatchReverseEdgeTraverser extends MatchEdgeTraverser {
     return edge.getLeftClass();
   }
 
+  @Override
+  protected boolean endpointBindsScore() {
+    return edge.edge.out.bindsScore;
+  }
+
   /**
    * This walk starts at the hop's target and ends at its source, so the vertices it crosses come in the opposite direction of
    * the pattern: its {@code $matchPath} is built the other way round, the source excluded and the target included, as a forward

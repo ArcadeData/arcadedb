@@ -24,10 +24,13 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.query.sql.parser.Batch;
 import com.arcadedb.query.sql.parser.Bucket;
+import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.Limit;
 import com.arcadedb.query.sql.parser.Projection;
+import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.query.sql.parser.SubQueryCollector;
 import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.UpdateItem;
 import com.arcadedb.query.sql.parser.UpdateOperations;
@@ -37,6 +40,7 @@ import com.arcadedb.schema.LocalTimeSeriesType;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -57,8 +61,10 @@ public class UpdateExecutionPlanner {
   public final    Batch                  batch;
   public final    Timeout                timeout;
   private final   DmlSourcePlanKey       sourcePlanKey;
+  private final   boolean                answerCappedAtProfiledQuota;
 
   public UpdateExecutionPlanner(final UpdateStatement oUpdateStatement) {
+    this.answerCappedAtProfiledQuota = oUpdateStatement.isAnswerCappedAtProfiledQuota();
 
     this.sourcePlanKey = oUpdateStatement.getSourcePlanKey();
     this.target = oUpdateStatement.getTarget().copy();
@@ -83,14 +89,18 @@ public class UpdateExecutionPlanner {
     refuseTimeSeriesTarget(target, context, "UPDATE");
     if (upsert)
       UpsertStep.refuseEdgeType(target, context);
-    final int limitValue = limit != null ? limit.getValue(context) : 0;
+    final int limitValue = limit != null ? limit.getPlanningValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it writes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
     // RETURN BEFORE/AFTER answers a row per record, all of them held before the first one is served
     if (returnBefore || returnAfter)
       result.limitAnswer(context);
     // Taken from the statement as written, before the source plan is built from it (issue #12593)
     final SubquerySourceSelection sourceSelection = SubquerySourceSelection.of(target, whereClause, context);
 
+    liftSetSubQueries(result, context);
     handleTarget(result, context, this.target, this.whereClause, this.timeout, limitValue);
 
     handleUpsert(result, context, this.target, this.whereClause, this.upsert);
@@ -280,8 +290,55 @@ public class UpdateExecutionPlanner {
     // #8814 (Halloween problem): a statement that rewrites a key it walks must not read its own output, so the addresses
     // are read first. An UPSERT is an equality lookup on a unique index, which cannot walk a range, and UpsertStep looks
     // for that index in the step right before it.
-    if (!upsert && operations != null && !operations.isEmpty() && readsIndex(sourcePlan, modifiedProperties()))
+    // #14870: so must a WHERE whose $parent sub-query reads the target, or it sees the records the statement already wrote
+    if (!upsert && operations != null && !operations.isEmpty() && (readsIndex(sourcePlan, modifiedProperties())
+        || holdsCorrelatedSubQuery(whereClause)))
       result.chain(new MaterializeRecordsStep(context, limitValue));
+  }
+
+  /**
+   * #14870: an uncorrelated sub-query of a SET item runs once, before the source is read and anything is written, as the one of
+   * the WHERE does (#13179). Every record is then set from the state before the statement, not from the records it already
+   * wrote, and n records no longer run it n times. An item holding a $parent sub-query is left as it is, evaluated per record.
+   */
+  private void liftSetSubQueries(final UpdateExecutionPlan plan, final CommandContext context) {
+    if (operations == null)
+      return;
+    // its own alias names: the source plan sets the ones of the WHERE on the same context
+    final SubQueryCollector collector = new SubQueryCollector("SET_");
+    for (final UpdateOperations op : operations) {
+      if (op.getType() != UpdateOperations.TYPE_SET || op.getUpdateItems() == null)
+        continue;
+      for (final UpdateItem item : op.getUpdateItems()) {
+        final Expression right = item.getRight().copy();
+        right.extractSubQueries(collector);
+        if (!anyRefersToParent(collector)) {
+          item.setRight(right);
+          for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet())
+            plan.chain(new GlobalLetQueryStep(entry.getKey(), entry.getValue(), context, null));
+        }
+        collector.reset();
+      }
+    }
+  }
+
+  /**
+   * Whether the WHERE holds a sub-query the planner computes per record ($parent), which reads the target while the statement
+   * writes it. Probed on a copy: the planner lifts the sub-queries of its own copy.
+   */
+  static boolean holdsCorrelatedSubQuery(final WhereClause where) {
+    if (where == null)
+      return false;
+    final SubQueryCollector collector = new SubQueryCollector();
+    where.copy().extractSubQueries(collector);
+    return anyRefersToParent(collector);
+  }
+
+  private static boolean anyRefersToParent(final SubQueryCollector collector) {
+    for (final Statement query : collector.getSubQueries().values())
+      if (query.refersToParent())
+        return true;
+    return false;
   }
 
   /**

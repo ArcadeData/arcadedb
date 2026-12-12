@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
@@ -34,6 +35,9 @@ public class ContainsAllCondition extends BooleanExpression {
   public Expression left;
   public Expression right;
   public BooleanExpression rightBlock;
+  // DERIVED FROM rightBlock ON FIRST USE: WHETHER ITS VERDICT ON A RECORD CAN BE REMEMBERED (FilterVerdictCache, ISSUE #13963).
+  // TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean rightBlockCacheable;
 
   /** The left and right operands as last met, and their lookups (issue #11703); see {@link ContainsLookup.Memo}. */
   private transient volatile ContainsLookup.Memo leftMemo;
@@ -208,9 +212,10 @@ public class ContainsAllCondition extends BooleanExpression {
     if (!MultiValue.isMultiValue(leftValue))
       return false;
 
+    final FilterVerdictCache verdicts = verdictCache(context);
     final Iterator<?> iter = MultiValue.getMultiValueIterator(leftValue);
     while (iter.hasNext()) {
-      if (!isTrue(evaluateItem(iter.next(), context)))
+      if (!evaluateItem(iter.next(), verdicts, context))
         return false;
     }
     return true;
@@ -222,14 +227,24 @@ public class ContainsAllCondition extends BooleanExpression {
    * other value as a value row that {@code @this} answers.
    */
   @SuppressWarnings("unchecked")
-  private Boolean evaluateItem(final Object item, final CommandContext context) {
+  private boolean evaluateItem(final Object item, final FilterVerdictCache verdicts, final CommandContext context) {
     if (item instanceof Identifiable identifiable)
-      return rightBlock.evaluate(identifiable, context);
+      return FilterVerdictCache.matches(rightBlock, identifiable, verdicts, context);
     if (item instanceof Result result)
-      return rightBlock.evaluate(result, context);
+      return isTrue(rightBlock.evaluate(result, context));
     if (item instanceof Map<?, ?> map)
-      return rightBlock.evaluate(new ResultInternal((Map<String, Object>) map), context);
-    return rightBlock.evaluate(new ResultInternal(item), context);
+      return isTrue(rightBlock.evaluate(new ResultInternal((Map<String, Object>) map), context));
+    return isTrue(rightBlock.evaluate(new ResultInternal(item), context));
+  }
+
+  /** The verdicts of {@code rightBlock} on records, remembered for the execution, or {@code null} when they cannot be. */
+  private FilterVerdictCache verdictCache(final CommandContext context) {
+    Boolean cacheable = rightBlockCacheable;
+    if (cacheable == null) {
+      cacheable = FilterVerdictCache.isCacheable(rightBlock);
+      rightBlockCacheable = cacheable;
+    }
+    return cacheable ? FilterVerdictCache.of(context) : null;
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
