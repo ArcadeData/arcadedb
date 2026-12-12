@@ -23,6 +23,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.ImmutableLightEdge;
@@ -504,8 +505,12 @@ public class RemoteVertex {
   @Deprecated
   public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional,
       final Object... properties) {
-    if (!bidirectional && ((EdgeType) remoteDatabase.getSchema().getType(edgeType)).isBidirectional())
-      throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
+    // A type that is no edge type is a SchemaException, as the embedded GraphEngine answers it, not a ClassCastException
+    if (!bidirectional && remoteDatabase.getSchema().getType(edgeType) instanceof EdgeType type) {
+      if (type.isBidirectional())
+        throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
+    } else if (!bidirectional)
+      throw new SchemaException("Type '" + edgeType + "' is not an edge type");
 
     return newEdge(edgeType, toVertex, properties);
   }
