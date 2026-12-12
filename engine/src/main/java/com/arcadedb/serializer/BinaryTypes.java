@@ -43,8 +43,13 @@ import java.time.Period;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -201,6 +206,70 @@ public class BinaryTypes {
     if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
       return true;
     return getTypeFromValueOrUnknown(value, null) != -1;
+  }
+
+  /**
+   * Returns {@code value} as the record serializer stores it, at any depth: {@code null} for a value it cannot store, and a
+   * collection, an object array or a map whose elements, keys or values it cannot store with them replaced as it replaces them
+   * (a list element or a map value becomes {@code null}, a map entry whose key it cannot store is dropped). An index keys this,
+   * so its key is the one a reload of the record yields (issues #14855, #15391). An embedded document is returned as it is: its
+   * own properties are not part of a key. A collection, array or map that holds nothing to replace is returned as the same
+   * instance, so the ordinary key costs one walk and no allocation; only one that does is copied (as an {@link ArrayList} or a
+   * {@link LinkedHashMap}, the shapes a reload answers).
+   */
+  public static Object asStored(final Object value) {
+    if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
+      return value;
+    if (value instanceof Collection<?> collection)
+      return asStoredList(collection, collection.size(), value);
+    if (value instanceof Object[] array)
+      return asStoredList(Arrays.asList(array), array.length, value);
+    if (value instanceof Map<?, ?> map)
+      return asStoredMap(map);
+    return getTypeFromValueOrUnknown(value, null) != -1 ? value : null;
+  }
+
+  private static Object asStoredList(final Collection<?> elements, final int size, final Object original) {
+    // IDENTITY, NOT EQUALITY: asStored() ANSWERS THE SAME INSTANCE WHEN NOTHING NEEDS REPLACING
+    int changedAt = -1;
+    int index = 0;
+    for (final Object element : elements) {
+      if (asStored(element) != element) {
+        changedAt = index;
+        break;
+      }
+      ++index;
+    }
+    if (changedAt < 0)
+      return original;
+
+    final List<Object> copy = new ArrayList<>(size);
+    index = 0;
+    for (final Object element : elements)
+      copy.add(index++ < changedAt ? element : asStored(element));
+    return copy;
+  }
+
+  private static Object asStoredMap(final Map<?, ?> map) {
+    boolean changed = false;
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      final Object key = entry.getKey();
+      final Object value = entry.getValue();
+      if (!isStorable(key) || asStored(key) != key || asStored(value) != value) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed)
+      return map;
+
+    final Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      final Object key = entry.getKey();
+      if (isStorable(key))
+        copy.put(asStored(key), asStored(entry.getValue()));
+    }
+    return copy;
   }
 
   /**
