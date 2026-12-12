@@ -4707,7 +4707,7 @@ public class LocalDocumentType implements DocumentType {
           IndexBuilder.dropPartiallyBuiltIndex(schema, subIndex);
 
         // THE LINK GOES BACK, which is what makes the refusal reach the caller at all: LocalDatabase.transaction
-        // retries a DuplicatedKeyException once (#4959), and a retry that found the super type already linked would
+        // retries a DuplicatedKeyException once per key (#4959), and a retry that found the super type already linked would
         // return early, propagate nothing, and COMMIT - handing back a subtype whose index holds no entry for any of
         // its records.
         //
@@ -4858,7 +4858,7 @@ public class LocalDocumentType implements DocumentType {
       // leave the schema pointing at a file with no pages, which fails on the next write with "the file is invalid".
       database.transaction(() -> {
         // Emptied on entry, not on declaration: this transaction retries on its own (a NeedRetryException from a
-        // concurrent schema mutation, and one retry of a DuplicatedKeyException, #4959), and a retry re-runs this
+        // concurrent schema mutation, and one retry per key of a DuplicatedKeyException, #4959), and a retry re-runs this
         // lambda from scratch. What a failed attempt created is already gone by then, see dropFailedAttempt below.
         created.clear();
         toBuild.clear();

@@ -149,7 +149,7 @@ public class RetryStep extends AbstractExecutionStep {
           return finished;
       } catch (final DuplicatedKeyException ex) {
         endConflictedAttempt(ctx, attempt, txAtStart, commitCountAtStart, callerLevels, ex);
-        // A duplicated key gets one retry, for a commit that raced the attempt (an UPSERT that lost to a concurrent insert becomes
+        // Each duplicated key gets one retry (#14189), for a commit that raced the attempt (an UPSERT that lost to a concurrent insert becomes
         // an update), as in every other retry loop (#4959, #10759). The retry the policy refuses leaves the block out of attempts,
         // whatever n says: the ELSE body runs, as it does with RETRY 1 (#14549). Not a refusal like the one above, which the block
         // never had a chance at: the block ran and the key is taken
@@ -197,7 +197,7 @@ public class RetryStep extends AbstractExecutionStep {
    *
    * @param attempt       zero-based index of the attempt that just failed
    * @param outOfAttempts whether the block gives up: {@code n} attempts were made, or the retry policy refuses another one for
-   *                      {@code ex} (a duplicated key is retried once, whatever {@code n} says)
+   *                      {@code ex} (the same duplicated key is retried once, whatever {@code n} says)
    *
    * @return the result set the block finished with, or {@code null} when another attempt is due
    */
