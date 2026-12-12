@@ -187,6 +187,20 @@ public class CypherPointFunction implements StatelessFunction {
     return respelled;
   }
 
+  /**
+   * Reads {@code name} off a map for a property access ({@code p.X}, {@code p.loc.Latitude}). Neo4j reads the field names of a
+   * point case-insensitively, so on a point-shaped map whose exact key is absent the lower-case spelling of a point field is
+   * answered; a plain map keeps case-sensitive keys (issue #15385). Ceiling: "point-shaped" is the {@link CypherValues#isPointShaped}
+   * heuristic, so a plain map with a non-null {@code crs} and numeric {@code x}/{@code y} is read like a point too.
+   */
+  public static Object readField(final Map<?, ?> map, final String name) {
+    final Object value = map.get(name);
+    if (value != null || name == null || map.containsKey(name) || !CypherValues.isPointShaped(map))
+      return value;
+    final String lowerCase = name.toLowerCase(Locale.ROOT);
+    return !lowerCase.equals(name) && FIELDS.contains(lowerCase) ? map.get(lowerCase) : null;
+  }
+
   private static Map<String, Object> fromXY(final Map<?, ?> map) {
     final Object xv = map.get("x");
     final Object yv = map.get("y");
