@@ -686,6 +686,24 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * What {@link #removedSince} compares with, taken before a search scores (issue #15430). A search scores the postings of a RID
+   * and reads its record afterwards: a commit in between can delete the record and give its RID to an inserted one, or give the
+   * record another vector, and the record read is then not the one scored.
+   */
+  public long removalMark() {
+    return engine.removalStamps().mark();
+  }
+
+  /**
+   * Whether a commit may have taken the postings of {@code rid} out of this index after {@code mark} ({@link #removalMark()}) was
+   * taken: the record read under {@code rid} may then not be the one a search that took the mark scored. "No" is exact, "yes" can
+   * be the removal of another RID, and is answered by searching again (issue #15430).
+   */
+  public boolean removedSince(final RID rid, final long mark) {
+    return engine.removalStamps().removedSince(rid, mark);
+  }
+
+  /**
    * What the transaction bound to THIS thread has queued for this index, or {@code null} when it has queued nothing
    * - which is every read-only query, and costs one map lookup (issue #7966).
    * <p>
