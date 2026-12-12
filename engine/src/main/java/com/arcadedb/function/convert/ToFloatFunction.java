@@ -49,8 +49,13 @@ public class ToFloatFunction implements StatelessFunction {
     if (args[0] instanceof Number)
       return ((Number) args[0]).doubleValue();
     if (args[0] instanceof String) {
+      final String trimmed = ((String) args[0]).trim();
+      // the hexadecimal form the reference reads: '0x10' is 16.0 (issue #14084)
+      final Long hexadecimal = ToIntegerFunction.parseHexadecimal(trimmed);
+      if (hexadecimal != null)
+        return hexadecimal.doubleValue();
       try {
-        return Double.parseDouble((String) args[0]);
+        return Double.parseDouble(trimmed);
       } catch (final NumberFormatException e) {
         return null;
       }
