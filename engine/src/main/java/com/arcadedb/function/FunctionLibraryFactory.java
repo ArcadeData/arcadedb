@@ -19,6 +19,9 @@
 package com.arcadedb.function;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.cypher.CypherFunctionDefinition;
 import com.arcadedb.function.cypher.CypherFunctionLibraryDefinition;
 import com.arcadedb.function.polyglot.JavascriptFunctionDefinition;
@@ -27,6 +30,7 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.function.sql.SQLFunctionDefinition;
 import com.arcadedb.function.sql.SQLFunctionLibraryDefinition;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
+import com.arcadedb.query.sql.SQLScriptQueryEngine;
 
 import java.util.Locale;
 
@@ -119,6 +123,48 @@ public class FunctionLibraryFactory {
       case CypherFunctionDefinition ignored -> "opencypher";
       case null, default -> null;
     };
+  }
+
+  /**
+   * Refuses an SQL or a Cypher function whose body does not parse, where it is defined (issue #14692): accepted, it failed every
+   * call, and only there. The body is parsed by the parser of the engine that runs it, which is what every call does first: what
+   * it refuses here is what it refuses at each call. For Cypher that includes the checks its parser makes on the text alone (a
+   * variable that is not defined). Nothing is resolved against the schema, so a body may name a type or call a function that is
+   * defined after it. A JavaScript body is compiled by its library when it is registered.
+   * <p>
+   * Asked by {@code LocalSchema.defineFunction} only, never when a schema is loaded: a function stored before the check existed
+   * still loads, and still fails when it is called.
+   *
+   * @throws CommandParsingException when the body does not parse
+   */
+  public static void checkBodyParses(final DatabaseInternal database, final String libraryName, final FunctionDefinition function) {
+    switch (function) {
+      case SQLFunctionDefinition sql when sql.getImplementation() != null -> {
+        try {
+          SQLScriptQueryEngine.parseScript(sql.getImplementation(), database);
+        } catch (final CommandSQLParsingException e) {
+          throw new CommandSQLParsingException(
+              "SQL function '" + libraryName + "." + function.getName() + "' does not parse: " + e.getMessage(), e,
+              sql.getImplementation());
+        }
+      }
+      case CypherFunctionDefinition cypher when cypher.getImplementation() != null -> {
+        try {
+          database.getQueryEngine("opencypher").analyze(cypher.getImplementation());
+        } catch (final CommandParsingException e) {
+          throw new CommandParsingException(
+              "Cypher function '" + libraryName + "." + function.getName() + "' does not parse: " + parseErrorOf(e), e);
+        }
+      }
+      case null, default -> {
+      }
+    }
+  }
+
+  /** The message of the parser, which the Cypher engine reports as the cause of its own "Error analyzing" one. */
+  private static String parseErrorOf(final CommandParsingException e) {
+    final Throwable cause = e.getCause();
+    return cause != null && cause.getMessage() != null ? cause.getMessage() : e.getMessage();
   }
 
   private static String languageOrFail(final String language) {
