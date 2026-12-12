@@ -62,6 +62,27 @@ public final class MicrometerQueryTracer implements QueryTracer {
   }
 
   /**
+   * The observation open on the calling thread (the one of the HTTP request that submits an asynchronous command), reopened as the
+   * current one on the thread that runs the work. The span of that work then has it as its parent, in the request's trace, and is
+   * sampled as the request was. The observation may have been stopped by then - the request answered 202 and returned - which a
+   * scope can still be opened on: the span it carries is an ended span the child only needs for its ids.
+   */
+  @Override
+  public Handoff capture() {
+    if (observationRegistry.isNoop())
+      return null;
+
+    final Observation current = observationRegistry.getCurrentObservation();
+    if (current == null || current.isNoop())
+      return null;
+
+    return () -> {
+      final Observation.Scope scope = current.openScope();
+      return scope::close;
+    };
+  }
+
+  /**
    * The span of one execution. A failure is recorded on the observation before it stops (issue #11638): the tracing handler turns
    * it into the ERROR status and the exception event of the exported span, which a span stopped with no error never carries.
    */
