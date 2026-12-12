@@ -19,6 +19,7 @@
 package com.arcadedb.mcp;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -151,10 +152,29 @@ class Issue9772MCPMalformedArgumentsInProductionTest extends BaseGraphServerTest
         .put("queryVector", new JSONArray().put("a").put("b")), "'queryVector' must contain only numbers");
   }
 
+  /**
+   * Issue #14151: only an index that measures COSINE cannot score the all-zero vector, so the refusal is made once the index is
+   * known, after the database resolved, and is still answered in full.
+   */
   @Test
   void vectorSearchWithAnAllZeroDenseQueryVectorIsAnsweredInFull() throws Exception {
+    createCosineIndex();
     assertRefused("vector_search", new JSONObject().put("database", getDatabaseName()).put("indexName", "Doc[embedding]")
         .put("queryVector", new JSONArray().put(0.0f).put(0.0f)), "non-zero");
+  }
+
+  @Test
+  void hybridSearchWithAnAllZeroDenseQueryVectorIsAnsweredInFull() throws Exception {
+    createCosineIndex();
+    assertRefused("hybrid_search", new JSONObject().put("database", getDatabaseName()).put("vectorIndexName", "Doc[embedding]")
+        .put("queryVector", new JSONArray().put(0.0f).put(0.0f)), "non-zero");
+  }
+
+  private void createCosineIndex() {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("sql", "CREATE DOCUMENT TYPE Doc IF NOT EXISTS");
+    database.command("sql", "CREATE PROPERTY Doc.embedding IF NOT EXISTS ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX IF NOT EXISTS ON Doc (embedding) LSM_VECTOR METADATA { dimensions: 2, similarity: 'COSINE' }");
   }
 
   @Test

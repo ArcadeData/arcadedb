@@ -34,6 +34,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -65,6 +66,8 @@ public final class VectorLeg {
   public static final int FILTER_OVERFETCH      = 8;
   public static final int MAX_FILTER_CANDIDATES = 8_000;
   public static final int MAX_FILTER_EXPRESSION = 4_096;
+  /** The refusal of a dense query of all zeros by an index that measures COSINE, which cannot score it (issue #14151). */
+  public static final String ZERO_QUERY_REFUSAL = "Dense 'queryVector' must contain at least one non-zero value";
 
   /**
    * @param typeIndex  the index, or the first of the per-type indexes a logical index spans
@@ -109,10 +112,9 @@ public final class VectorLeg {
     // other argument faults and not after the index has resolved. What needs the index - the dimension count - stays in build.
     // A dimension count of 0 turns the checks against the index off in buildSparseQuery.
     final float[] queryVector = readFloatArray(args.getJSONArray("queryVector", null), "queryVector");
+    // A dense query of all zeros is refused in build, where the index is known: only COSINE cannot score it
     if (sparse)
       buildSparseQuery(args, queryVector, 0);
-    else
-      requireNonZeroDenseVector(queryVector);
   }
 
   /**
@@ -155,7 +157,10 @@ public final class VectorLeg {
         throw new IllegalArgumentException(
             "'queryVector' has " + queryVector.length + " dimensions, but index '" + indexName + "' requires "
                 + resolved.dimensions());
-      requireNonZeroDenseVector(queryVector);
+      // The all-zero vector has no direction, so COSINE cannot score it (vector.neighbors refuses it too). Under EUCLIDEAN it is the
+      // origin, a regular point, and DOT_PRODUCT scores it
+      if (usesCosine(resolved))
+        requireNonZeroDenseVector(queryVector);
       parameters.put("queryVector", queryVector);
       functionCall = "`vector.neighbors`(:indexName, :queryVector, :candidateLimit, :options)";
     }
@@ -329,11 +334,44 @@ public final class VectorLeg {
     return result;
   }
 
+  /**
+   * True when any index the search reaches measures COSINE. A logical index over several labels (issue #11137) is searched member by
+   * member, and one COSINE member is enough for {@code vector.neighbors} to refuse the zero query, so every member is asked, not only
+   * the first one {@code typeIndex} names.
+   */
+  private static boolean usesCosine(final ResolvedVectorIndex resolved) {
+    for (final TypeIndex member : resolved.members())
+      for (final IndexInternal bucketIndex : member.getIndexesOnBuckets())
+        if (bucketIndex instanceof final LSMVectorIndex denseIndex) {
+          if (denseIndex.getSimilarityFunction() == VectorSimilarityFunction.COSINE)
+            return true;
+          break;
+        }
+    return false;
+  }
+
+  /**
+   * Whether {@link #build} refuses the query as a dense query of all zeros on an index that measures COSINE (issue #14151), with
+   * {@link #ZERO_QUERY_REFUSAL}. For a caller that answers a refusal worded about the request apart from the failures of the
+   * search, once the database is known (MCP, issue #9772): only a query of all zeros resolves the index here, and what the
+   * resolution refuses (a missing index, an index of another kind) is raised as {@link #build} raises it.
+   */
+  public static boolean isUnscorableDenseQuery(final Database database, final JSONObject args, final String indexNameField) {
+    if (args.getBoolean("sparse", false) || !isAllZeros(readFloatArray(args.getJSONArray("queryVector", null), "queryVector")))
+      return false;
+    return usesCosine(resolveIndex(database, VectorArgs.requireString(args, indexNameField), false));
+  }
+
   private static void requireNonZeroDenseVector(final float[] queryVector) {
+    if (isAllZeros(queryVector))
+      throw new IllegalArgumentException(ZERO_QUERY_REFUSAL);
+  }
+
+  private static boolean isAllZeros(final float[] queryVector) {
     for (final float value : queryVector)
       if (value != 0.0f)
-        return;
-    throw new IllegalArgumentException("Dense 'queryVector' must contain at least one non-zero value");
+        return false;
+    return true;
   }
 
   private static SparseQuery buildSparseQuery(final JSONObject args, final float[] queryVector, final int dimensions) {
