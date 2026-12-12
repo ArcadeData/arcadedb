@@ -59,6 +59,11 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   public static final  int    MAX_DB_TAG_VALUES        = 1_000;
   // The one value above and beyond a database name that the tag can carry: OVERFLOW_DB_TAG.
   public static final  int    RESERVED_DB_TAG_VALUES   = 1;
+  // The names the "db" tag takes. ArcadeDBServer.startMetrics() installs a MeterFilter with this same limit that DENIES a meter
+  // whose db would be one name too many, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to engage
+  // at this number of names and not only at MAX_QUERY_TIMERS cached tuples: between the two every sample of a new database was
+  // dropped, the "other" series included. Kept for the life of the JVM, like the filter's own count of names.
+  private static final DatabaseTagBudget DATABASE_BUDGET = new DatabaseTagBudget(MAX_DB_TAG_VALUES);
   // Ceiling on the number of cached tuples: a MeterFilter can deny the meter but cannot stop computeIfAbsent
   // from retaining the key, so the cache needs a bound of its own. Sized as a multiple of MAX_DB_TAG_VALUES
   // so a deployment with the maximum admissible number of databases still gets per-database RED visibility
@@ -97,6 +102,14 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   }
 
   /**
+   * Forgets the database names admitted to the {@code db} tag. For tests only: a running server never releases one, because the
+   * registry filter it pairs with does not either.
+   */
+  public static void resetDatabaseBudget() {
+    DATABASE_BUDGET.reset();
+  }
+
+  /**
    * Resolves (and caches) the {@code arcadedb.query.duration} timer for the given tag tuple, bounding the
    * two halves of it that are not small enumerations.
    * <p>
@@ -118,6 +131,10 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
     final String boundedLanguage = languageTag(language);
     if (!boundedLanguage.equals(language))
       return queryTimer(protocol, database, boundedLanguage, type);
+
+    // A name past the budget is collapsed here, before anything is cached or registered: the registry filter would deny its meter
+    if (!OVERFLOW_DB_TAG.equals(database) && !DATABASE_BUDGET.admit(database))
+      return queryTimer(protocol, OVERFLOW_DB_TAG, language, type);
 
     if (QUERY_TIMERS.size() >= MAX_QUERY_TIMERS && !OVERFLOW_DB_TAG.equals(database))
       return queryTimer(protocol, OVERFLOW_DB_TAG, language, type);

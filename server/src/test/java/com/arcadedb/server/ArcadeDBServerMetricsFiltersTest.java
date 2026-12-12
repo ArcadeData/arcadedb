@@ -20,10 +20,15 @@ package com.arcadedb.server;
 
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -74,6 +79,47 @@ class ArcadeDBServerMetricsFiltersTest {
     assertThat(registry.find("arcadedb.query.duration").tag("db", "one-database-too-many").timer())
         .as("database-name churn must not grow the registry without bound").isNull();
     assertThat(registry.find("arcadedb.query.duration").timers()).hasSize(budget);
+  }
+
+  /**
+   * The filter above DENIES a meter whose db would be one name too many, and a denied meter records nothing. The recorder has to
+   * collapse the names past the budget onto "other" before it gets there, or every sample of the 1,002nd database and of every one
+   * after it is dropped: neither its own series nor the "other" one carries it. The registry here is the one the server installs the
+   * filters on, added to the global one the recorder registers its timers in.
+   */
+  @Test
+  void theQueriesOfDatabasesPastTheBudgetAreRecordedOnTheOverflowSeriesNotDropped() {
+    final String protocol = "db-budget-test";
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    ArcadeDBServer.installCardinalityMeterFilters(registry.config());
+    MicrometerQueryMetricsRecorder.resetDatabaseBudget();
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    Metrics.addRegistry(registry);
+    try {
+      final MicrometerQueryMetricsRecorder recorder = new MicrometerQueryMetricsRecorder();
+      final int extra = 50;
+      final int databases = MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + extra;
+      for (int i = 0; i < databases; i++)
+        recorder.record(protocol, "db" + i, "sql", "query", 1_000L);
+
+      long recorded = 0;
+      for (final Timer timer : registry.find("arcadedb.query.duration").tag("protocol", protocol).timers())
+        recorded += timer.count();
+      assertThat(recorded).as("every query is counted on some series").isEqualTo(databases);
+
+      final Timer overflow = registry.find("arcadedb.query.duration").tag("protocol", protocol).tag("db", "other").timer();
+      assertThat(overflow).as("the names past the budget share the overflow series").isNotNull();
+      assertThat(overflow.count()).isEqualTo(extra);
+
+      // The names inside the budget keep their own series
+      assertThat(registry.find("arcadedb.query.duration").tag("protocol", protocol).tag("db", "db0").timer()).isNotNull();
+    } finally {
+      Metrics.removeRegistry(registry);
+      MicrometerQueryMetricsRecorder.invalidateTimerCache();
+      MicrometerQueryMetricsRecorder.resetDatabaseBudget();
+      for (final Meter meter : new ArrayList<>(Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", protocol).meters()))
+        Metrics.globalRegistry.remove(meter);
+    }
   }
 
   @Test
