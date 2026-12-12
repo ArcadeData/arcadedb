@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * Splits a string using a delimiter.
@@ -52,7 +53,8 @@ public class SQLMethodSplit extends AbstractSQLMethod {
     // through AbstractSQLMethod.listReceiverOrNull().
     // The one split of the engine, shared with the other three (issue #10485): the empty trailing pieces are kept, as
     // openCypher split() keeps them ('a,'.split(',') is ['a', '']), and a surrogate pair is never cut, however the
-    // delimiter is written.
-    return CypherFunctionHelper.splitLiteral(value.toString(), params[0].toString());
+    // delimiter is written. The delimiter is read as the receiver is: a BINARY argument is its text, not "[B@..."
+    // (issue #14950).
+    return CypherFunctionHelper.splitLiteral(SQLMethodAsString.toText(value), SQLMethodAsString.toText(params[0]));
   }
 }

@@ -25,6 +25,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
@@ -406,7 +407,8 @@ public class MathExpression extends SimpleNode {
           }
           return mapLeft;
         }
-        return String.valueOf(left) + right;
+        // A BINARY or ARRAY_OF_* operand is its text as asString() reads it, never the JVM identity "[B@..." (issue #14950)
+        return SQLMethodAsString.toText(left) + SQLMethodAsString.toText(right);
       }
     },
 

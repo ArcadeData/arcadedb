@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.sql.SQLAggregatedFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 public class SQLFunctionConcat extends SQLAggregatedFunction {
   public static final String        NAME                 = "concat";
@@ -56,9 +57,10 @@ public class SQLFunctionConcat extends SQLAggregatedFunction {
       sb = new StringBuilder();
     } else {
       if (params.length > 1)
-        sb.append(params[1]);
+        sb.append(SQLMethodAsString.toText(params[1]));
     }
-    sb.append(params[0]);
+    // A BINARY or ARRAY_OF_* value is its text as asString() reads it, never the JVM identity "[B@..." (issue #14950)
+    sb.append(SQLMethodAsString.toText(params[0]));
     ++held;
     return null;
   }

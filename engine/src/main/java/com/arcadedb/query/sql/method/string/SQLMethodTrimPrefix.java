@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.method.string;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -39,8 +40,9 @@ public class SQLMethodTrimPrefix extends AbstractSQLMethod {
     if (value == null || null == params || null == params[0])
       return value;
 
-    final String strval = value.toString();
-    final String prefix = params[0].toString();
+    final String strval = SQLMethodAsString.toText(value);
+    // The prefix is read as the receiver is: a BINARY argument is its text, not "[B@..." (issue #14950)
+    final String prefix = SQLMethodAsString.toText(params[0]);
 
     if (strval.startsWith(prefix))
       return strval.substring(prefix.length());
