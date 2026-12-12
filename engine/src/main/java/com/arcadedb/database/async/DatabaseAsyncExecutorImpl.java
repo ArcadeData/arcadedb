@@ -31,6 +31,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.WALFile;
@@ -2151,10 +2152,24 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
     if (record.getIdentity() == null) {
       // NEW
+      final boolean partitioned = type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy;
+      if (partitioned)
+        // The key a DEFAULT sets is part of the record's partition key (issue #14697). Applied here, as the create would apply it
+        // (only on the properties the record does not carry, so the create applies nothing more), it picks the worker of the bucket
+        // the record lands in, and an async update or delete of the record chained from the create's callback, routed by the new
+        // RID, runs on that same worker after the create
+        type.applyDefaultValues(record);
+
       final Bucket bucket = type.getBucketIdByRecord(record, false);
       final int slot = getSlot(bucket.getFileId());
 
-      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback), true,
+      // The caller named no bucket: on a partitioned type the record is routed again by its key once the before-create listeners
+      // ran, since one can still set the key (issue #14697). Other strategies keep the bucket picked here, so each worker keeps
+      // writing its own buckets. Only a key a listener sets moves a record to another bucket than the one picked here, possibly one
+      // another worker writes too: bucket ownership by slot is an affinity, not an invariant (async transactions and commands write
+      // any bucket already). Concurrent inserts into one bucket take different insert slots, the commit merges them per slot, and a
+      // batch that still conflicts is replayed by commitBatch (AsyncBatchCommitRetryTest)
+      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback, partitioned), true,
           backPressurePercentage);
 
     } else
