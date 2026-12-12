@@ -30,6 +30,7 @@ import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.SourceText;
@@ -1235,7 +1236,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     if (keys != null)
       for (int i = 0; i < keys.length; ++i)
         if (keys[i] == null)
-          throw new IllegalArgumentException(
+          throw new NullIndexKeyException(
               "Indexed key " + typeName + propertyNames + " cannot be NULL (" + Arrays.toString(keys) + ")");
   }
 

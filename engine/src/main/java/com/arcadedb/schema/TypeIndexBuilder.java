@@ -30,14 +30,18 @@ import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.InvalidIndexDefinitionException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
@@ -789,8 +793,16 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // without the reason a configuration mistake (a missing vector 'dimensions', an incompatible property
       // type, ...) reaches the user as a bare "Error on creating index" with nowhere to go (issue #5607). The whole
       // cause chain is read, not one level, so no wrapper in between can hide the reason again (issue #10382).
-      throw new IndexException("Error on creating index on type '" + metadata.typeName + "', properties " + metadata.propertyNames
-          + describeFailure(e), e);
+      final String failure = "Error on creating index on type '" + metadata.typeName + "', properties " + metadata.propertyNames
+          + describeFailure(e);
+      // A refusal of the definition (an InvalidIndexDefinitionException, which an index factory raises for what only it can
+      // check, such as an analyzer class that cannot be instantiated) or of a stored key (a null one under NULL_STRATEGY ERROR) is
+      // not a failed build. Both are dedicated types, so they are looked for in the whole cause chain: a wrapper added between the
+      // factory and this catch cannot turn the refusal back into a server fault. Any other IllegalArgumentException under the
+      // build may be an invariant of the build and keeps the plain IndexException
+      final boolean refused = CauseChain.find(e, InvalidIndexDefinitionException.class) != null
+          || CauseChain.find(e, NullIndexKeyException.class) != null;
+      throw refused ? new IndexBuildRefusedException(failure, e) : new IndexException(failure, e);
     } finally {
       // A build that failed holds the deferral still (a finished one gave it back under the lock): the index it was filling is
       // being cleaned up, and giving the check back only costs the commits that reach it meanwhile a lookup

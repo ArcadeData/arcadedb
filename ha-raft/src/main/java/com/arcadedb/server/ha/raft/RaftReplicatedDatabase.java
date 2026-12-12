@@ -87,6 +87,7 @@ import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
@@ -509,6 +510,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       Map.entry(UnknownFunctionException.class.getName(), message -> new UnknownFunctionException(null, message)),
       // #11803: a statement refused for what the database holds now, the caller's to resolve and not a server fault
       Map.entry(ObjectInUseException.class.getName(), ObjectInUseException::new),
+      // #14115: an index build refused for the definition or a key the caller wrote (400); without an entry the forwarded refusal fell through
+      // to the plain TransactionException and this node answered its client 500
+      Map.entry(IndexBuildRefusedException.class.getName(), message -> new IndexBuildRefusedException(message, null)),
       // #11974: an openCypher statement that uses an entity it deleted itself (404), and a LOAD CSV URL that cannot be read (400):
       // the caller's to fix, where a TransactionException would answer the client 500 "Error on transaction commit"
       Map.entry(DeletedEntityException.class.getName(), DeletedEntityException::new),
