@@ -564,8 +564,19 @@ public final class TemporalUtil {
       return new CypherDateTime(zoned);
     if (value instanceof String text)
       return restoreLegacyText(document, propertyName, text);
+    // A DATETIME column holds an instant: against a zoned datetime it compares as one (issue #10200). A property written
+    // from a localdatetime() holds a local datetime instead, and that is a local datetime and not an instant: it never
+    // equals a zoned datetime, as in Neo4j 5.26, where the two are two types (issue #13816). A declared DATETIME column
+    // keeps comparing by instant; a schemaless property holding a LocalDateTime is a local datetime.
     // A DATE is a Cypher Date whatever Java class arcadedb.dateImplementation reads it into (issue #9647)
-    return convertFromStorage(asDeclaredDate(document, propertyName, value));
+    final Object declared = asDeclaredDate(document, propertyName, value);
+    // A DATETIME column holds an instant: against a zoned datetime it compares as one (issue #10200). A property written
+    // from a localdatetime() holds a local datetime instead, and that is a local datetime and not an instant: it never
+    // equals a zoned datetime, as in Neo4j 5.26, where the two are two types (issue #13816). A declared DATETIME column
+    // keeps comparing by instant; a schemaless property holding a LocalDateTime is a local datetime.
+    if (declared instanceof LocalDateTime ldt && !holdsInstant(document, propertyName))
+      return new CypherLocalDateTime(ldt);
+    return convertFromStorage(declared);
   }
 
   /**
@@ -815,6 +826,22 @@ public final class TemporalUtil {
     final DocumentType type = document.getType();
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
     return property == null || property.getType() == Type.ZONED_DATETIME;
+  }
+
+  /**
+   * Whether the property holds an instant: a declared DATETIME column does, whatever Java class
+   * {@code arcadedb.dateTimeImplementation} reads it into (the default reads it as a {@code LocalDateTime}). A
+   * schemaless property holding a {@code LocalDateTime} does not: it holds a local datetime, which is a different type
+   * from a zoned datetime (issue #13816).
+   */
+  private static boolean holdsInstant(final Document document, final String propertyName) {
+    final DocumentType type = document.getType();
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null)
+      return false;
+    final Type propertyType = property.getType();
+    return propertyType == Type.DATETIME || propertyType == Type.DATETIME_MICROS || propertyType == Type.DATETIME_NANOS
+        || propertyType == Type.DATETIME_SECOND;
   }
 
   /**
