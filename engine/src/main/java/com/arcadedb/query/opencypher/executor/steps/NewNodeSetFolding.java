@@ -320,10 +320,8 @@ final class NewNodeSetFolding {
     return 1;
   }
 
-  /** {@code SET n = map}, as {@code SetClauseApplier.applyReplaceMap} writes it. A null map is a no-op. */
+  /** {@code SET n = map}, as {@code SetClauseApplier.applyReplaceMap} writes it. A null map was refused when it was read. */
   private static int replaceMap(final PropertyTarget target, final Map<String, Object> map) {
-    if (map == null)
-      return 0;
     final Set<String> existing = new HashSet<>(target.names());
     for (final String property : existing)
       if (!MutableDocument.isReservedName(property))
@@ -338,10 +336,8 @@ final class NewNodeSetFolding {
     return counted + CypherStatisticsHelper.countRemovedProperties(existing, map);
   }
 
-  /** {@code SET n += map}, as {@code SetClauseApplier.applyMergeMap} writes it. A null map is a no-op. */
+  /** {@code SET n += map}, as {@code SetClauseApplier.applyMergeMap} writes it. A null map was refused when it was read. */
   private static int mergeMap(final PropertyTarget target, final Map<String, Object> map) {
-    if (map == null)
-      return 0;
     int counted = 0;
     for (final Map.Entry<String, Object> entry : map.entrySet())
       counted += setOrRemove(target, entry.getKey(), entry.getValue());
