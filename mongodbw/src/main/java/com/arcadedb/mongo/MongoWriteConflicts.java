@@ -79,7 +79,8 @@ final class MongoWriteConflicts {
           throw e;
         backoff(database, held, attempt);
       } catch (final DuplicatedKeyException e) {
-        // ONE more attempt for the whole loop, however many conflicts it also goes through: the policy remembers it has given it
+        // ONE more attempt per duplicated key for the whole loop, however many conflicts it also goes through: the policy
+        // remembers the keys it has retried (#14189)
         if (!upserts || attempt >= MAX_ATTEMPTS || !policy.mayRetry(e))
           throw e;
         backoff(database, held, attempt);

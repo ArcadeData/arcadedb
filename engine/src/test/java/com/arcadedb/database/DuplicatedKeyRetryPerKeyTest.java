@@ -93,6 +93,26 @@ class DuplicatedKeyRetryPerKeyTest extends TestHelper {
   }
 
   @Test
+  void asyncTransactionRacedOnDifferentKeysByEveryAttempt() {
+    final AtomicInteger attempts = new AtomicInteger();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicInteger committed = new AtomicInteger();
+
+    database.async().transaction(() -> {
+      final int attempt = attempts.incrementAndGet();
+      database.command("sql", "UPDATE UpsertDoc SET k = 1 UPSERT WHERE k = 1").close();
+      database.command("sql", "UPDATE UpsertDoc SET k = 2 UPSERT WHERE k = 2").close();
+      raceCommit(attempt == 1 ? 1 : attempt == 2 ? 2 : -1);
+    }, 10, committed::incrementAndGet, failure::set);
+    database.async().waitCompletion();
+
+    assertThat(failure.get()).as("the async transaction raced on another key by every attempt").isNull();
+    assertThat(committed.get()).isEqualTo(1);
+    assertThat(attempts.get()).isEqualTo(3);
+    assertOneRowPerKey(1, 2);
+  }
+
+  @Test
   void aGenuineDuplicateOfTwoKeysStillStopsAtTheSecondAttempt() {
     database.transaction(() -> {
       database.newVertex("UpsertDoc").set("k", 1).save();
