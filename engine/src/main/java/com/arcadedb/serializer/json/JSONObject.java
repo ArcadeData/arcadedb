@@ -280,15 +280,32 @@ public class JSONObject implements Map<String, Object> {
   /**
    * Returns the integer value of the property with the given name.
    *
-   * @throws JSONException if the property is not found or is null.
+   * @throws JSONException if the property is not found, is null, is not a number, or is a number outside the {@code int} range.
    */
   public int getInt(final String name) {
     final JsonElement value = getNotNullElement(name);
     try {
-      return value.getAsNumber().intValue();
+      return toInt(value.getAsNumber());
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(name, "int", value, e);
     }
+  }
+
+  /**
+   * The int a number stands for. A number outside the int range is refused: {@code Number.intValue()} keeps its low 32 bits, so
+   * {@code 4294967297} would be read as {@code 1} and {@code 3000000000} as a negative number, and a caller that bounds the value it
+   * read (a {@code limit} of 1 to 100000) would take the wrapped value for one that is in range. A fraction is truncated, as before.
+   *
+   * @throws NumberFormatException when the number is NaN or outside the int range
+   */
+  static int toInt(final Number number) {
+    if (number instanceof Integer || number instanceof Short || number instanceof Byte)
+      return number.intValue();
+
+    final double magnitude = number.doubleValue();
+    if (!(magnitude >= Integer.MIN_VALUE && magnitude <= Integer.MAX_VALUE))
+      throw new NumberFormatException("The number is outside the int range");
+    return number.intValue();
   }
 
   /**
