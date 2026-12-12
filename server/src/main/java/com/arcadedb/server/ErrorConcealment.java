@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.log.LogManager;
 
@@ -136,6 +137,33 @@ public final class ErrorConcealment {
       current = current.getCause();
     }
     return buffer.toString();
+  }
+
+  /**
+   * The frame of the cause chain of {@code error} that says why it failed, which is what a surface words its answer from (Bolt
+   * since issue #11973, gRPC since #14528), so they name the same reason for the same failure. A query engine wraps every failure
+   * of a statement ("Error executing Cypher command: &lt;statement&gt;"), and the wrapper's message only repeats the statement. A
+   * parsing failure is the innermost one of the chain, the analysis failure a wrapper of the analyzer hides (issue #11785); any
+   * other is the frame its category is classified from ({@link ErrorCategory#classifiedCause}); one no rule classifies is
+   * {@code error} itself, whose {@link #detailChain} carries its causes. Null for a null {@code error}.
+   */
+  public static Throwable reasonOf(final Throwable error) {
+    if (error == null)
+      return null;
+    Throwable reason = ErrorCategory.of(error) == ErrorCategory.PARSING ? innermostParsingFailure(error) : null;
+    if (reason == null)
+      reason = ErrorCategory.classifiedCause(error);
+    return reason != null ? reason : error;
+  }
+
+  /** The innermost {@link CommandParsingException} of the cause chain of {@code error}, or null when it has none. */
+  public static CommandParsingException innermostParsingFailure(final Throwable error) {
+    CommandParsingException innermost = null;
+    final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable current = error; current != null && visited.add(current); current = current.getCause())
+      if (current instanceof CommandParsingException parsing)
+        innermost = parsing;
+    return innermost;
   }
 
   /**

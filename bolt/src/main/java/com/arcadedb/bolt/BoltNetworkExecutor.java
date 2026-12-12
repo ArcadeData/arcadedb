@@ -123,8 +123,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -2834,22 +2832,13 @@ public class BoltNetworkExecutor extends Thread {
    * #11785). A failure no rule classifies is the whole chain, as HTTP answers it. {@code fallback} when there is no failure.
    */
   static String failureText(final Throwable error, final String fallback) {
-    if (error == null)
-      return fallback;
-    Throwable source = ErrorCategory.of(error) == ErrorCategory.PARSING ? innermostParsingFailure(error) : null;
-    if (source == null)
-      source = ErrorCategory.classifiedCause(error);
-    return ErrorConcealment.detailChain(source != null ? source : error);
+    // The frame is picked where gRPC picks it too (ErrorConcealment.reasonOf, issue #14528), so the surfaces cannot drift apart
+    return error == null ? fallback : ErrorConcealment.detailChain(ErrorConcealment.reasonOf(error));
   }
 
   /** The innermost {@link CommandParsingException} of the cause chain of {@code error}, or null when it has none. */
   static CommandParsingException innermostParsingFailure(final Throwable error) {
-    CommandParsingException innermost = null;
-    final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (Throwable current = error; current != null && visited.add(current); current = current.getCause())
-      if (current instanceof CommandParsingException parsing)
-        innermost = parsing;
-    return innermost;
+    return ErrorConcealment.innermostParsingFailure(error);
   }
 
   /**
