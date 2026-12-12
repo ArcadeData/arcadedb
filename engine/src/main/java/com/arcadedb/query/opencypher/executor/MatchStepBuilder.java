@@ -741,10 +741,13 @@ final class MatchStepBuilder {
     return shortestPathVariables == null ? matchVariables : new HashSet<>();
   }
 
-  /** Fills a scope {@link #uniquenessScopeOf} returned, once the clause it belongs to is planned. */
+  /**
+   * Fills a scope {@link #uniquenessScopeOf} returned, once the clause it belongs to is planned. Nothing to do when the clause has
+   * no shortest path ({@code shortestPathVariables} null): the scope is then {@code matchVariables} itself.
+   */
   static void publishUniquenessScope(final Set<String> uniquenessScope, final Set<String> matchVariables,
       final List<String> shortestPathVariables) {
-    if (uniquenessScope == matchVariables)
+    if (shortestPathVariables == null)
       return;
     uniquenessScope.addAll(matchVariables);
     uniquenessScope.removeAll(shortestPathVariables);
