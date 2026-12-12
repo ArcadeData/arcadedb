@@ -114,6 +114,11 @@ public class CreatePropertyStatement extends DDLStatement {
     // must not leave the property it was declared on behind, and a user expression never runs under the write lock the frame below holds
     final Map<String, Object> customValues = evaluateCustomProperties(context);
     final String ofTypeAsString = ofType != null ? ofType.getStringValue() : null;
+    // An OF naming no type is refused before the frame below opens: the frame publishes the schema when it closes, even after a refusal,
+    // so a statement refused before it changed anything published an unchanged schema, one Raft schema entry for nothing (issue #12958)
+    if (ofTypeAsString != null && isOfATypeTheSchemaDoesNotDefine(db, type, ofTypeAsString))
+      throw new SchemaException("Error on set property " + typeName + "." + propertyName.getStringValue() + " " + type + " type to '"
+          + ofTypeAsString + "' because the type is not defined");
     // The values of the attributes are computed here too, for the same reason: an expression of an attribute can be a registered function,
     // which may wait for work that needs the write lock the frame below holds
     final List<Object> attributeValues = new ArrayList<>(attributes.size());
@@ -169,6 +174,19 @@ public class CreatePropertyStatement extends DDLStatement {
       if (!customValues.isEmpty())
         result.setProperty("custom", new LinkedHashMap<>(customValues));
     });
+  }
+
+  /**
+   * The rule {@code LocalProperty.resolveOfType} applies when the property is created: the OF of a LINK or an EMBEDDED names a type, the
+   * OF of a LIST or a MAP names a scalar type or a type. Any other kind keeps its OF as it is.
+   */
+  private static boolean isOfATypeTheSchemaDoesNotDefine(final Database db, final Type type, final String ofType) {
+    if (type == Type.LIST || type == Type.MAP) {
+      if (Type.getTypeByName(ofType) != null)
+        return false;
+    } else if (type != Type.LINK && type != Type.EMBEDDED)
+      return false;
+    return !db.getSchema().existsType(ofType);
   }
 
   /** The {@code CUSTOM} values of the statement, computed, in the order they were declared. */
