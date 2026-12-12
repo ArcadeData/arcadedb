@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.FilterVerdictCache;
@@ -45,7 +46,7 @@ public class ContainsValueCondition extends BooleanExpression {
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    final Object leftValue = left.execute(currentRecord, context);
+    final Object leftValue = asMap(left.execute(currentRecord, context));
     if (leftValue instanceof Map map) {
       if (condition != null) {
         final FilterVerdictCache verdicts = verdictCache(context);
@@ -67,7 +68,7 @@ public class ContainsValueCondition extends BooleanExpression {
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    final Object leftValue = left.execute(currentRecord, context);
+    final Object leftValue = asMap(left.execute(currentRecord, context));
     if (leftValue instanceof Map map) {
       if (condition != null) {
         final FilterVerdictCache verdicts = verdictCache(context);
@@ -98,6 +99,11 @@ public class ContainsValueCondition extends BooleanExpression {
         return true;
     }
     return false;
+  }
+
+  /** A document (an embedded one, or {@code @this}) is the map of its properties, as {@code values()} reads it (issue #14948). */
+  private static Object asMap(final Object value) {
+    return value instanceof Document document ? document.toMap(false) : value;
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {

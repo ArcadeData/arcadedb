@@ -433,11 +433,24 @@ public class StripedEdgeList extends EdgeLinkedList {
       }
   }
 
+  /**
+   * Only the stripe of each generation that can hold {@code neighbor} ({@link #chainsForNeighbour}): the other stripes
+   * hold no entry for it, and loading their heads cost a page each on every probe of a bound pair (issue #14851). Newest
+   * generation first, the order of the read walks and of {@link #removeEdge}.
+   * <p>
+   * STRICT, like {@link #containsVertex}: this walk answers the same question for {@code GraphEngine.getEdgesConnectedTo},
+   * which feeds MERGE dedup and the bound-pair expand, so a stripe head that is not visible yet is a retryable conflict and
+   * not a missing edge. Before, it walked every stripe best-effort and skipped such a head silently.
+   */
   @Override
   public Iterator<Edge> edgeIteratorConnectedTo(final RID neighbor, final String... edgeTypes) {
+    final List<EdgeLinkedList> chains = chainsForNeighbour(neighbor);
+    final int size = chains.size();
+    if (size == 1)
+      return chains.getFirst().edgeIteratorConnectedTo(neighbor, edgeTypes);
     final MultiIterator<Edge> iterator = new MultiIterator<>();
-    for (final EdgeLinkedList chain : allChains(false))
-      iterator.addIterator(chain.edgeIteratorConnectedTo(neighbor, edgeTypes));
+    for (int i = size - 1; i >= 0; i--)
+      iterator.addIterator(chains.get(i).edgeIteratorConnectedTo(neighbor, edgeTypes));
     return iterator;
   }
 
@@ -577,8 +590,13 @@ public class StripedEdgeList extends EdgeLinkedList {
     // first chain that removed an entry: a regular edge's RID is in one chain only, and a lightweight edge is located by
     // (edge type bucket, neighbour), which every generation holding a twin matches - walking on would remove one twin per
     // generation instead of the single entry the classic layout removes (#10314).
-    for (final EdgeLinkedList chain : chainsForNeighbour(direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut())) {
-      final int removed = chain.removeEdge(edge);
+    // NEWEST generation first, the order of the read walks (#14685): a twin has no identity of its own, so the entry removed is
+    // the first match in this order. A delete during a walk of this list then removes the twin the walk gave, as the classic
+    // layout does from its newest segment. Oldest first removed a twin the walk had not reached yet, and the walk then missed
+    // the twin it gave.
+    final List<EdgeLinkedList> chains = chainsForNeighbour(direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut());
+    for (int i = chains.size() - 1; i >= 0; i--) {
+      final int removed = chains.get(i).removeEdge(edge);
       if (removed > 0)
         return removed;
     }

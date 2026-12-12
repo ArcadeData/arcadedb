@@ -484,8 +484,10 @@ public class DocumentValidator {
   /**
    * Checks the value a record ALREADY HOLDS for a property against constraints that are about to be declared, and throws
    * a {@link ValidationException} naming the property and the value when it does not satisfy them (#9112). The value is
-   * first read the way the write path would read it, so the string {@code '12'} stored before an INTEGER declaration is
-   * a legal INTEGER, while {@code 'abc'} or {@code true} is not.
+   * first read the way the write path would read it, so an INTEGER stored before a LONG declaration is a legal LONG, while
+   * {@code 'abc'} or {@code true} is not under an INTEGER one. A value that reads as the declared type but is not of it in the
+   * way a scan compares it, a text under any type but STRING or a number under a BOOLEAN, is refused too: the record would keep
+   * it as it is and an index on the property would disagree with a scan (issues #10204, #14795).
    * <p>
    * Existence (MANDATORY / NOTNULL) is not part of this: it has its own rule, {@link #unmetExistenceConstraint}.
    * A LIST, MAP, EMBEDDED or LINK declaration (with or without {@code OF}) holds the stored value to exactly the check the save path
@@ -502,10 +504,9 @@ public class DocumentValidator {
     // text, while a scan compares the stored number, date or boolean natively, and the two disagree on ranges and order
     // (issue #10204)
     if (type == Type.STRING && constraints.checkType() && !(stored instanceof String)) {
-      final String text = String.valueOf(stored);
       final String property = Identifier.quote(p.getName());
       throwValidationException(document.getType(), p, ValidationException.Kind.TYPE, "is declared as STRING but a stored value is a " + stored.getClass()
-          .getSimpleName() + ", not a string: " + (text.length() > 100 ? text.substring(0, 100) + "..." : text)
+          .getSimpleName() + ", not a string: " + truncatedValue(stored)
           + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
           + property + " = " + property + ".asString())");
     }
@@ -525,7 +526,7 @@ public class DocumentValidator {
       if (!readable) {
         if (constraints.checkType())
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
-              "is declared as " + type + " but a stored value cannot be read as such: " + stored);
+              "is declared as " + type + " but a stored value cannot be read as such: " + truncatedValue(stored));
         return;
       }
       if (converted instanceof Number narrowed && stored instanceof Number original && isIntegralType(type)
@@ -535,6 +536,17 @@ public class DocumentValidator {
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
               "is declared as " + type + " but a stored value does not fit it without loss: " + stored);
         return;
+      }
+      if (constraints.checkType() && (stored instanceof String || type == Type.BOOLEAN && !(stored instanceof Boolean))) {
+        // Readable is not enough: the record keeps the text (or the number under a BOOLEAN), an index on the property keys the
+        // converted value while a scan compares the stored one, and the two disagree on equality, ranges and order. The mirror of
+        // the STRING refusal above (issues #10204, #14795)
+        final String property = Identifier.quote(p.getName());
+        throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
+            "is declared as " + type + " but a stored value is a " + stored.getClass().getSimpleName()
+                + ", which an index on it would not compare as a scan does: " + truncatedValue(stored)
+                + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
+                + property + " = " + property + ".convert('" + type + "'))");
       }
       value = converted;
     }
@@ -565,6 +577,15 @@ public class DocumentValidator {
 
     if (constraints.max() != null)
       validateMaxValue(document, p, value, constraints.max());
+  }
+
+  /**
+   * The text form of a stored value for a refusal message, capped at 100 characters: the value can be a multi-MB text, which would
+   * otherwise be copied whole into the exception and the log
+   */
+  private static String truncatedValue(final Object stored) {
+    final String text = String.valueOf(stored);
+    return text.length() > 100 ? text.substring(0, 100) + "..." : text;
   }
 
   /** NaN and the infinities have no integral value at all, so they never survive a narrowing */
@@ -1156,6 +1177,18 @@ public class DocumentValidator {
         if (!sameReadonlyValue(fieldValue, originalFieldValue) && !isReadonlyValueOfDeferredWrite(embedded, document, p, fieldValue))
           throwValidationException(document.getType(), p, ValidationException.Kind.READONLY,
               "is immutable and cannot be altered. Field value is: " + printableValue(fieldValue));
+      } else if (document.isDirty() && document instanceof EmbeddedDocument && document.getBuffer() != null) {
+        // #14768: an embedded document has no identity, but one read from the stored content of its owner keeps that image as its
+        // buffer (ImmutableEmbeddedDocument.modify() copies it in), and that image holds the original value. One created now has no
+        // buffer: its values are its first ones, as a record's are on create. getBuffer() and not getStoredBuffer() on purpose: when an
+        // after-read listener rewrote the owner (#12579) this image is the listener's content, the same one the current values were
+        // decoded from, so both sides of the comparison are values of one rendering (the stored bytes would differ on every check)
+        final Binary stored = document.getBuffer().slice();
+        final Document originalDocument = (Document) ((DatabaseInternal) document.getDatabase()).getRecordFactory()
+            .newImmutableRecord(document.getDatabase(), document.getType(), null, stored, null);
+        if (!sameReadonlyValue(fieldValue, originalDocument.get(p.getName())))
+          throwValidationException(document.getType(), p, ValidationException.Kind.READONLY,
+              "is immutable and cannot be altered. Field value is: " + printableValue(fieldValue));
       }
     }
 
@@ -1230,16 +1263,8 @@ public class DocumentValidator {
           copy.put(entry.getKey(), readonlySnapshot(entry.getValue()));
         yield copy;
       }
-      case EmbeddedDocument embedded -> {
-        // a document of its own, holding no buffer and bound to no record: only compared, never saved
-        final MutableEmbeddedDocument copy = new MutableEmbeddedDocument(embedded.getDatabase(), embedded.getType(), null);
-        final Map<String, Object> properties = embedded.toMap(false);
-        final Map<String, Object> copied = new LinkedHashMap<>(properties.size());
-        for (final Map.Entry<String, Object> entry : properties.entrySet())
-          copied.put(entry.getKey(), readonlySnapshot(entry.getValue()));
-        copy.map = copied;
-        yield copy;
-      }
+      // a document of its own, holding no buffer and bound to no record: only compared, never saved
+      case EmbeddedDocument embedded -> MutableEmbeddedDocument.detachedCopyOf(embedded, DocumentValidator::readonlySnapshot);
       default -> value;
     };
   }
@@ -1613,7 +1638,7 @@ public class DocumentValidator {
                   + "' is used. Value: " + fieldValue);
       }
       if (fieldValue instanceof MutableEmbeddedDocument embeddedDocument)
-        embeddedDocument.validate();
+        validateEmbeddedDocument(embeddedDocument);
     }
     break;
 
@@ -1628,7 +1653,7 @@ public class DocumentValidator {
         validateCollectionElement(document, p, ofType, embType, item, false, fieldValue);
 
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
-          embeddedDocument.validate();
+          validateEmbeddedDocument(embeddedDocument);
       }
     }
     break;
@@ -1644,11 +1669,20 @@ public class DocumentValidator {
         validateCollectionElement(document, p, ofType, embType, item, true, fieldValue);
 
         if (item instanceof MutableEmbeddedDocument embeddedDocument)
-          embeddedDocument.validate();
+          validateEmbeddedDocument(embeddedDocument);
       }
     }
     break;
     }
+  }
+
+  /**
+   * Validates an embedded document held by a declared property of the document being saved. One created by this write, not read from
+   * its owner's stored content, first takes its type's defaults, as a record create does (issue #14767).
+   */
+  private static void validateEmbeddedDocument(final MutableEmbeddedDocument embeddedDocument) {
+    embeddedDocument.applyDefaultValuesOnCreation();
+    embeddedDocument.validate();
   }
 
   private static String declaredAs(final boolean isMap, final String ofType) {

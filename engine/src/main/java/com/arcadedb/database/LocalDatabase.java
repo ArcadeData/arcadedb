@@ -1025,16 +1025,22 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
+      final TransactionContext committing = current.getLastTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
-        final Binary result = current.getLastTransaction().commit();
+        final Binary result = committing.commit();
         if (result != null) {
           stats.writeTx.incrementAndGet();
           markModified();
         } else
           stats.readTx.incrementAndGet();
       } finally {
-        current.popIfNotLastTransaction();
+        // A COMMIT REFUSED BEFORE IT STARTED (ROLLBACK-ONLY AFTER A STATEMENT THAT COULD NOT BE TAKEN BACK, A TERMINATED QUERY, A NODE
+        // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A
+        // NESTED ONE POPPED HERE WAS DROPPED LIVE: NEVER ROLLED BACK, ITS EXPLICIT LOCKS AND COMPLETION CALLBACKS NEVER RELEASED, AND
+        // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
+        if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
+          current.popIfNotLastTransaction();
         // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). WRITTEN WITH THE INTERRUPT FLAG
         // CLEARED AND HANDED BACK AFTER: A COMMIT CANCELLED IN ITS 2ND PHASE CARRIES THE FLAG OUT (#10416), AND A CHANNEL WRITTEN
         // BY A THREAD WITH THE FLAG SET IS CLOSED UNDER THE WRITE
@@ -1741,8 +1747,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       doc.validate();
 
     // INVOKE EVENT CALLBACKS
-    final int edgeAppend = suspendEdgeAppendForListeners(events.hasBeforeCreateListeners()
-        || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasBeforeCreateListeners());
+    final boolean beforeListened = events.hasBeforeCreateListeners()
+        || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeCreateListeners();
+    final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
     try {
       if (!events.onBeforeCreate(record))
         return false;
@@ -1752,6 +1759,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     } finally {
       resumeEdgeAppendAfterListeners(edgeAppend);
     }
+
+    // #14976: WHAT A BEFORE CREATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO. The validation above stays first, so an invalid record
+    // never reaches the listeners
+    if (beforeListened && record instanceof MutableDocument doc)
+      doc.validate();
 
     boolean success = false;
     final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
@@ -1984,6 +1996,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
                 "Cannot restore record at position " + position + " in bucket '" + bucket.getName()
                     + "': a beforeCreate listener on type '" + doc.getTypeName() + "' vetoed it");
 
+        // #14976: what the listeners wrote is validated too, as createRecordNoLock does
+        if (record instanceof MutableDocument doc && (events.hasBeforeCreateListeners()
+            || ((LocalDocumentType) doc.getType()).hasBeforeCreateListeners()))
+          doc.validate();
+
         final RID restoredRid = restoreRecordInTransaction(record, bucket, position);
         success = true;
         countCreatedRecord(record);
@@ -2127,8 +2144,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       // INVOKE EVENT CALLBACKS
       if (fireEvents) {
-        final int edgeAppend = suspendEdgeAppendForListeners(events.hasBeforeUpdateListeners()
-            || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasBeforeUpdateListeners());
+        final boolean beforeListened = events.hasBeforeUpdateListeners()
+            || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeUpdateListeners();
+        final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
         try {
           if (!events.onBeforeUpdate(record))
             return refusedUpdateOfQueuedRecordDoomsCommit(record);
@@ -2138,6 +2156,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         } finally {
           resumeEdgeAppendAfterListeners(edgeAppend);
         }
+
+        // #14976: WHAT A BEFORE UPDATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO, READONLY against the stored image as above. Only
+        // when a listener that may write the record ran: the capture of a grouped materialized view, which every update of its
+        // source type goes through, only reads it, and a second validation there (in a database that has a trigger on any type)
+        // would double the cost of the update for nothing
+        if (beforeListened && record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record)
+            && (events.hasRecordWritingBeforeUpdateListeners()
+            || ((LocalDocumentType) document.getType()).hasRecordWritingBeforeUpdateListeners()))
+          document.validate();
       }
     } catch (final RuntimeException | Error e) {
       // Whatever refused the update, a validation, a listener, even an Error: the values are on the queued instance, and over-refusing

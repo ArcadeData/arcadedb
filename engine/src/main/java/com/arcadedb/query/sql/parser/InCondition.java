@@ -361,12 +361,14 @@ public class InCondition extends BooleanExpression {
   /**
    * The scalar a sub-query row stands for, or the item itself. QueryOperatorEquals compares a row through its first property
    * converting either way, which would convert a record property on the left to the row's value type: unwrapped, the property is
-   * compared one way like {@code =} and the list forms (#8913). A row holding a collection keeps the IN-over-items behavior.
+   * compared one way like {@code =} and the list forms (#8913). A row holding a collection keeps the IN-over-items behavior; a map
+   * or a BINARY {@code byte[]} is one value, as it is in the list forms, and is unwrapped like a scalar (#14729).
    */
   private static Object subQueryRowScalar(final Object item) {
     if (item instanceof Result row) {
       final Object value = singleRowValue(row);
-      if (value != NOT_A_SINGLE_VALUE_ROW && value != null && !MultiValue.isMultiValue(value))
+      if (value != NOT_A_SINGLE_VALUE_ROW && value != null && (!MultiValue.isMultiValue(value) || value instanceof Map
+          || value instanceof byte[]))
         return value;
     }
     return item;
@@ -613,7 +615,20 @@ public class InCondition extends BooleanExpression {
 
   @Override
   protected SimpleNode[] getCacheableElements() {
-    return new SimpleNode[] { left, rightStatement, rightMathExpression };
+    return new SimpleNode[] { left, rightStatement, rightMathExpression, right };
+  }
+
+  /**
+   * {@code rightMathExpression} is a {@link MathExpression}, whose split may come back as an {@link Expression} (an aggregate
+   * read back under its alias), so it is replaced here before the inherited walk splits the other operands (issue #14846).
+   */
+  @Override
+  protected void splitOperandsForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (rightMathExpression != null && rightMathExpression.isAggregate(context)) {
+      final SimpleNode split = rightMathExpression.splitForAggregation(aggregateSplit, context);
+      rightMathExpression = split instanceof Expression expression ? expression.mathExpression : (MathExpression) split;
+    }
+    super.splitOperandsForAggregation(aggregateSplit, context);
   }
 
   public Expression getLeft() {

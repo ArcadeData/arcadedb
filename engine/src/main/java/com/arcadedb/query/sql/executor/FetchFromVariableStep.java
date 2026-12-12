@@ -93,12 +93,12 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
     if (value instanceof RID rid)
       sources.add(rid);
     else if (value instanceof Identifiable identifiable)
-      sources.add(identifiable.getIdentity());
+      sources.add(SelectExecutionPlanner.savedIdentity(identifiable));
     else if (value instanceof Result result) {
       if (keepRows && isProjectionRow(result))
         sources.add(result);
       else if (result.isElement())
-        sources.add(result.toElement().getIdentity());
+        sources.add(SelectExecutionPlanner.savedIdentity(result.toElement()));
       else
         result.getIdentity().ifPresent(sources::add);
     } else if (value instanceof Collection<?> collection) {

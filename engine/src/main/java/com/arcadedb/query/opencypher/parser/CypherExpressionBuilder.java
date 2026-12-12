@@ -1721,6 +1721,10 @@ class CypherExpressionBuilder {
       default -> throw new CommandParsingException("Unsupported vector_distance metric: " + metric);
     };
 
-    return new FunctionCallExpression(functionName, args, false);
+    final FunctionCallExpression call = new FunctionCallExpression(functionName, args, false);
+    // DOT is a distance like the other metrics, the negated dot product: the smaller, the more similar (issue #14791)
+    if ("DOT".equals(metric))
+      return new ArithmeticExpression(new LiteralExpression(0L, "0"), ArithmeticExpression.Operator.SUBTRACT, call, ctx.getText());
+    return call;
   }
 }

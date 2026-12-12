@@ -18,15 +18,9 @@
  */
 package com.arcadedb.query.sql.executor;
 
-import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.query.sql.parser.MatchPathItem;
-import com.arcadedb.query.sql.parser.MatchPathItemFirst;
-import com.arcadedb.query.sql.parser.MethodCall;
 import com.arcadedb.query.sql.parser.MultiMatchPathItem;
-import com.arcadedb.query.sql.parser.WhereClause;
 
 import java.util.*;
 
@@ -38,21 +32,13 @@ public class MatchMultiEdgeTraverser extends MatchEdgeTraverser {
     super(lastUpstreamRecord, edge);
   }
 
+  /**
+   * Walks the items of the nested path one after the other, each from every vertex the previous one reached. Every item is
+   * walked as the flat form walks it, by {@link #executeTraversal}, so its {@code where:}, {@code type:}, {@code bucket:},
+   * {@code rid:}, {@code while:} and {@code maxDepth:} are applied, reading {@code $matched} from this hop's partial match
+   * (issue #14861).
+   */
   protected Iterable<ResultInternal> traversePatternEdge(final Identifiable startingPoint, final CommandContext iCommandContext) {
-
-    final Iterable possibleResults = null;
-    //    if (this.edge.edge.item.getFilter() != null) {
-    //      String alias = this.edge.edge.item.getFilter().getAlias();
-    //      Object matchedNodes = iCommandContext.getVariable(MatchPrefetchStep.PREFETCHED_MATCH_ALIAS_PREFIX + alias);
-    //      if (matchedNodes != null) {
-    //        if (matchedNodes instanceof Iterable) {
-    //          possibleResults = (Iterable) matchedNodes;
-    //        } else {
-    //          possibleResults = Collections.singleton(matchedNodes);
-    //        }
-    //      }
-    //    }
-
     final MultiMatchPathItem item = (MultiMatchPathItem) this.item;
     List<ResultInternal> result = new ArrayList<>();
 
@@ -60,76 +46,28 @@ public class MatchMultiEdgeTraverser extends MatchEdgeTraverser {
     nextStep.add(startingPoint);
 
     OperationHeapLimit pathsLimit = null;
-    final Object oldCurrent = iCommandContext.getVariable("current");
     for (final MatchPathItem sub : item.getItems()) {
+      final boolean recursive = sub.getFilter() != null && (sub.getFilter().getWhileCondition() != null
+          || sub.getFilter().getMaxDepth() != null);
+      // THE NEXT SUB-ITEM STARTS FROM EVERY PATH, SO THEY ARE COLLECTED: A WHILE WALK CAN MEET EXPONENTIALLY MANY, SO
+      // THE LIST IS HELD UNDER THE ELEMENT CAP RATHER THAN UNTIL THE HEAP IS GONE (ISSUE #11501). ITS BYTES ARE NOT CHARGED
+      // TO THE QUERY BUDGET: THE LIST IS HANDED TO THE CALLER AS THIS HOP'S RESULT, WHICH HAS NO POINT AT WHICH TO RELEASE THEM
+      if (recursive && pathsLimit == null)
+        pathsLimit = OperationHeapLimit.of(iCommandContext, "paths", "MATCH while/maxDepth traversal");
+
+      final MatchEdgeTraverser subtraverser = new MatchEdgeTraverser(sourceRecord, sub);
       final List<ResultInternal> rightSide = new ArrayList<>();
       for (final Object o : nextStep) {
-        final WhereClause whileCond = sub.getFilter() == null ? null : sub.getFilter().getWhileCondition();
-
-        MethodCall method = sub.getMethod();
-        if (sub instanceof MatchPathItemFirst first) {
-          method = first.getFunction().toMethod();
-        }
-
-        if (whileCond != null) {
-          Object current = o;
-          if (current instanceof Result result1) {
-            current = result1.getElement().orElse(null);
-          }
-          final MatchEdgeTraverser subtraverser = new MatchEdgeTraverser(null, sub);
-          // THE NEXT SUB-ITEM STARTS FROM EVERY PATH, SO THEY ARE COLLECTED: A WHILE WALK CAN MEET EXPONENTIALLY MANY, SO
-          // THE LIST IS HELD UNDER THE ELEMENT CAP RATHER THAN UNTIL THE HEAP IS GONE (ISSUE #11501). ITS BYTES ARE NOT CHARGED
-          // TO THE QUERY BUDGET: THE LIST IS HANDED TO THE CALLER AS THIS HOP'S RESULT, WHICH HAS NO POINT AT WHICH TO RELEASE THEM
-          if (pathsLimit == null)
-            pathsLimit = OperationHeapLimit.of(iCommandContext, "paths", "MATCH while/maxDepth traversal");
-          for (final ResultInternal x : subtraverser.executeTraversal(iCommandContext, sub, (Identifiable) current, 0, null)) {
-            rightSide.add(x);
+        final Identifiable current = o instanceof Result r ? r.getElement().orElse(null) : (Identifiable) o;
+        for (final ResultInternal x : subtraverser.executeTraversal(iCommandContext, sub, current, 0, null)) {
+          rightSide.add(x);
+          if (recursive)
             pathsLimit.check(rightSide.size());
-          }
-
-        } else {
-          iCommandContext.setVariable("current", o);
-          final MethodCall walk = method;
-          final Object nextSteps = IncomingEdgeLookup.walkingPattern(() -> walk.execute(o, possibleResults, iCommandContext));
-          if (nextSteps instanceof Collection collection) {
-            collection.stream().map(x -> toOResultInternal(x)).filter(Objects::nonNull).forEach(i -> rightSide.add((ResultInternal) i));
-          } else if (nextSteps instanceof Document document) {
-            rightSide.add(new ResultInternal(document));
-          } else if (nextSteps instanceof ResultInternal internal) {
-            rightSide.add(internal);
-          } else if (nextSteps instanceof Iterable iterable) {
-            for (final Object step : iterable) {
-              final ResultInternal converted = toOResultInternal(step);
-              if (converted != null) {
-                rightSide.add(converted);
-              }
-            }
-          } else if (nextSteps instanceof Iterator iterator) {
-            while (iterator.hasNext()) {
-              final ResultInternal converted = toOResultInternal(iterator.next());
-              if (converted != null) {
-                rightSide.add(converted);
-              }
-            }
-          }
         }
       }
       nextStep = (List) rightSide;
       result = rightSide;
     }
-
-    iCommandContext.setVariable("current", oldCurrent);
-    //    return (qR instanceof Iterable) ? (Iterable) qR : Collections.singleton((PIdentifiable) qR);
     return result;
-  }
-
-  private ResultInternal toOResultInternal(final Object x) {
-    if (x instanceof ResultInternal internal) {
-      return internal;
-    }
-    if (x instanceof Document document) {
-      return new ResultInternal(document);
-    }
-    throw new CommandExecutionException("Cannot execute traversal on " + x);
   }
 }
