@@ -116,7 +116,10 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
 
     final ContextConfiguration configuration = database.getConfiguration();
     final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.onThisNode();
-    for (int retry = 0; retry < retries + 1; ++retry) {
+    // The block always gets its first attempt, whatever was asked: `retries + 1` was zero for -1 and wrapped negative for
+    // Integer.MAX_VALUE ("retry until it commits"), and the loop then never ran, so the block was dropped without a word
+    final int lastRetry = Math.max(0, retries);
+    for (int retry = 0; retry <= lastRetry; ++retry) {
       // Declared OUTSIDE the try so the catch can read them; sampled just after begin(), so they refer to the
       // transaction this attempt's block actually runs in. See the guard in the catch below (#7916).
       TransactionContext txAtStart = null;
@@ -171,7 +174,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         // AND THE SAME JITTERED BACKOFF: RETRYING AT ONCE RACES THE WORKERS THAT HAVE JUST CAUSED THE CONFLICT (#9529). IT IS
         // SLEPT ON THIS WORKER, SO THE TASKS QUEUED BEHIND THIS ONE WAIT TOO, AT MOST arcadedb.txRetryDelay PER RETRY, AS THEY
         // ALREADY WAIT OUT THE BATCH COMMIT'S REPLAY BACKOFF
-        if (retry < retries)
+        if (retry < lastRetry)
           RetryBackoff.sleep(retry, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
               configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
 
