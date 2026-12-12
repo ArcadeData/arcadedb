@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Tests a document against a MongoDB query filter with the rules of {@code mongod} (issue #12074). The plugin used the
@@ -527,9 +528,32 @@ final class MongoQueryMatcher {
 
   /** A pattern matches a string it is found in, and a stored regular expression with the same pattern and options, as in mongod. */
   private static boolean regexMatches(final Object value, final BsonRegularExpression regex) {
-    if (value instanceof String string)
+    if (value instanceof String string) {
+      // java's ^ does not match in the empty input once MULTILINE is on, PCRE's does: {$regex: '^$', $options: 'm'} selects ''
+      if (string.isEmpty() && regex.getOptions() != null && regex.getOptions().indexOf('m') >= 0)
+        return matchesEmptyInputWithoutMultiline(regex);
       return regex.matcher(string).find();
+    }
     return value instanceof BsonRegularExpression stored && sameRegex(stored, regex);
+  }
+
+  /** The most multiline expressions whose answer on the empty input is remembered: a client's queries must not grow it without end. */
+  private static final int                      EMPTY_INPUT_ANSWERS_MAX = 1024;
+  private static final Map<String, Boolean>     EMPTY_INPUT_ANSWERS     = new ConcurrentHashMap<>();
+
+  /**
+   * What the empty input answers to {@code regex} without its multiline option, which is the answer of mongod. Compiling the pattern
+   * again for every empty string of every document is what this remembers, for the expressions of the latest queries.
+   */
+  private static boolean matchesEmptyInputWithoutMultiline(final BsonRegularExpression regex) {
+    final String key = regex.getOptions() + '/' + regex.getPattern();
+    final Boolean known = EMPTY_INPUT_ANSWERS.get(key);
+    if (known != null)
+      return known;
+    final boolean matches = new BsonRegularExpression(regex.getPattern(), regex.getOptions().replace("m", "")).matcher("").find();
+    if (EMPTY_INPUT_ANSWERS.size() < EMPTY_INPUT_ANSWERS_MAX)
+      EMPTY_INPUT_ANSWERS.put(key, matches);
+    return matches;
   }
 
   /** A range predicate: NaN is neither greater nor less than anything, and is greater or less than or equal to NaN only. */
@@ -562,6 +586,9 @@ final class MongoQueryMatcher {
       return value instanceof Number;
     final BsonType bsonType = bsonTypeOf(type);
     if (bsonType == BsonType.DATE && value instanceof Date)
+      return true;
+    // the library's type matches a java Pattern, and a regular expression is stored as a BsonRegularExpression
+    if (bsonType == BsonType.REGEX && value instanceof BsonRegularExpression)
       return true;
     return bsonType.matches(value);
   }
@@ -733,6 +760,11 @@ final class MongoQueryMatcher {
       return 0;
     if (bracketA == 9)
       return ((Instant) instantOf(a)).compareTo((Instant) instantOf(b));
+    // the library's comparator does not compare two regular expressions ("can't compare"): by pattern, then by options, as mongod does
+    if (a instanceof BsonRegularExpression ra && b instanceof BsonRegularExpression rb) {
+      final int byPattern = compareStrings(ra.getPattern(), rb.getPattern());
+      return byPattern != 0 ? byPattern : compareStrings(sortedOptions(ra.getOptions()), sortedOptions(rb.getOptions()));
+    }
     return ValueComparator.ascWithoutListHandling().compare(a, b);
   }
 
