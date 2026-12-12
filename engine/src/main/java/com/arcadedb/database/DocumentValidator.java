@@ -28,11 +28,14 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.RegexOverAlphabet;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1763,17 +1766,13 @@ public class DocumentValidator {
    * property failed every subsequent write to it whatever the value was - on the very type issue #8090 was reported
    * on.
    * <p>
-   * {@link Date} is the frame deliberately, not for convenience: the two sides arrive by different routes - the
-   * bound is always a String out of the schema, the value is whatever the write path stored - and {@code Date} is
-   * where those routes agree. A stored {@code LocalDateTime} converts back through the same UTC convention that
-   * produced it, and a bound String is read in the database's own zone, so both name the same instant. Reading both
-   * into {@code LocalDateTime} instead does NOT agree: that conversion is a wall clock for one side and a UTC
-   * rendering for the other, and the comparison comes out skewed by the offset.
-   * <p>
-   * A {@code Date} holds milliseconds only, so on a {@code DATETIME_MICROS} or {@code DATETIME_NANOS} property the
-   * digits below the millisecond are compared apart, by {@link #compareToDateBound} (issue #14249), and only when the
-   * milliseconds tie. That does not bring the frame skew above back: a zone offset is a whole number of seconds, so
-   * the part of an instant below the millisecond is the same in every frame either side may be read in.
+   * {@link Date} is the frame only for a value held WITH an instant ({@code Date}, {@code Calendar}, {@code Instant},
+   * {@code ZonedDateTime}): the write path stores a String into those classes as the instant the text names in the
+   * database's zone, which is how this conversion reads the bound. A value held WITHOUT a zone ({@code LocalDateTime},
+   * {@code LocalDate}) is not compared here but by {@link #boundAsWallClock}: the write path stores the text as its
+   * wall clock, and converting it to a {@code Date} reads that wall clock as UTC while the bound is read in the
+   * database's zone, so the same text named two instants an offset apart on every database whose zone is not UTC
+   * (issue #15352).
    */
   private static Date boundAsDate(final Document document, final Property p, final Object value, final String side) {
     try {
@@ -1787,12 +1786,23 @@ public class DocumentValidator {
   }
 
   /**
-   * Orders a date value against the MIN or MAX bound of its property: by milliseconds, which is what a {@link Date} holds, and, for
-   * a type that stores finer digits (DATETIME_MICROS, DATETIME_NANOS), by those digits when both fall in the same millisecond.
-   * Comparing {@link Date}s alone let any value within a millisecond of its bound through on either side of it.
+   * Orders a date value against the MIN or MAX bound of its property, in the frame the value is held in.
+   * <p>
+   * A value held without a zone ({@link LocalDateTime}: DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS, and DATETIME or DATE
+   * under that implementation; {@link LocalDate}: DATE by default) is compared with the bound read as the write path reads the
+   * same text into it, a wall clock, to the nanosecond (issue #15352).
+   * <p>
+   * Any other value is compared as a {@link Date}: by milliseconds and, for a type that stores finer digits (DATETIME_MICROS,
+   * DATETIME_NANOS), by those digits when both fall in the same millisecond (issue #14249). A zone offset is a whole number of
+   * seconds, so the part of an instant below the millisecond is the same in every frame either side may be read in.
    */
   private static int compareToDateBound(final Document document, final Property p, final Object fieldValue, final String bound,
       final String side) {
+    if (fieldValue instanceof LocalDateTime time)
+      return time.compareTo(boundAsWallClock(document, p, bound, side, false));
+    if (fieldValue instanceof LocalDate date)
+      return date.atStartOfDay().compareTo(boundAsWallClock(document, p, bound, side, true));
+
     final int byMillis = boundAsDate(document, p, fieldValue, "value").compareTo(boundAsDate(document, p, bound, side));
     final Type type = p.getType();
     if (byMillis != 0 || (type != Type.DATETIME_MICROS && type != Type.DATETIME_NANOS))
@@ -1812,6 +1822,28 @@ public class DocumentValidator {
     } catch (final IllegalArgumentException e) {
       // a form with no digits below the millisecond to read (the date part alone, a number of milliseconds): the milliseconds decided
       return 0;
+    }
+  }
+
+  /**
+   * Reads a MIN or MAX bound as the wall clock a value held without a zone is stored as when the write path is given the same
+   * text (issue #15352): the {@link LocalDateTime} conversion of {@link Type#convert} for a {@code LocalDateTime}, the one that
+   * keeps the wall clock of an offset-bearing text for a {@link LocalDate}, which has no zone to convert it to. An all-digits
+   * bound stays the instant it has always been read as, epoch milliseconds, as the UTC wall clock a stored value is held in.
+   * <p>
+   * The bound was accepted by {@link #unreadableBound}, which reads it with the schema's date patterns. A text only those read
+   * is taken from that reading, at its wall clock in the database's zone, the zone it was read in, so a bound accepted then never
+   * fails a write now.
+   */
+  private static LocalDateTime boundAsWallClock(final Document document, final Property p, final String bound, final String side,
+      final boolean keepWallClock) {
+    final Database database = document.getDatabase();
+    if (FileUtils.isLong(bound))
+      return DateUtils.localDateTimeFromEpochMillis(Long.parseLong(bound));
+    try {
+      return keepWallClock ? DateUtils.parseDateTimeKeepingWallClock(database, bound) : DateUtils.parseDateTime(database, bound);
+    } catch (final RuntimeException e) {
+      return LocalDateTime.ofInstant(boundAsDate(document, p, bound, side).toInstant(), database.getSchema().getZoneId());
     }
   }
 
