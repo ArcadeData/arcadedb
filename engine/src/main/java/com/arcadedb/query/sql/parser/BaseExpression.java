@@ -790,8 +790,9 @@ public class BaseExpression extends MathExpression {
           buffer.append('\t');
         else if (c == 'r')
           buffer.append('\r');
-        else if (c == '%')
-          buffer.append("\\%");
+        else if (c == '%' || c == '?')
+          // KEPT AS WRITTEN: THE BACKSLASH IS THE ESCAPE OF THE LIKE WILDCARDS % AND ?, WHICH THE OPERATOR RESOLVES ITSELF
+          buffer.append('\\').append(c);
         else if (c == 'u' && i + 4 < textSize) {
           // Unicode escape sequence (backslash-u followed by 4 hex digits)
           final String hex = iText.substring(i + 1, i + 5);

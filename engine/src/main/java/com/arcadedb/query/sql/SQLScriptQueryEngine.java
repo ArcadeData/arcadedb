@@ -259,13 +259,12 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   }
 
   /**
-   * Plans the statements of a closed {@code BEGIN ...} block one after the other and answers the empty list the next block collects
-   * into. Issue #8633: the block is planned, so it must not be planned again by the next one.
+   * Chains the statements of a closed {@code BEGIN ...} block one after the other and answers the empty list the next block collects
+   * into. Issue #8633: the block is chained, so it must not be chained again by the next one.
    */
-  private static List<Statement> planBlock(final ScriptExecutionPlan plan, final List<Statement> block,
-      final CommandContext scriptContext) {
+  private static List<Statement> planBlock(final ScriptExecutionPlan plan, final List<Statement> block) {
     for (final Statement statement : block)
-      plan.chain(statement.createExecutionPlan(scriptContext));
+      plan.chain(statement);
     return new ArrayList<>();
   }
 
@@ -299,10 +298,9 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         nestedTxLevel++;
 
       if (nestedTxLevel <= 0) {
-        final InternalExecutionPlan sub = stm.createExecutionPlan(scriptContext);
-        if (rowCap > 0 && stm == statements.getLast() && (stm instanceof SelectStatement || stm instanceof MatchStatement))
-          sub.applyRowCap(rowCap);
-        plan.chain(sub);
+        // Planned when the script reaches it, so it sees what the statements before it changed in the schema (issue #14779)
+        final boolean capped = rowCap > 0 && stm == statements.getLast() && (stm instanceof SelectStatement || stm instanceof MatchStatement);
+        plan.chain(stm, false, capped ? rowCap : 0);
       } else
         lastRetryBlock.add(stm);
 
@@ -325,7 +323,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
               plan.chain(retryPlan);
               lastRetryBlock = new ArrayList<>();
             } else {
-              lastRetryBlock = planBlock(plan, lastRetryBlock, scriptContext);
+              lastRetryBlock = planBlock(plan, lastRetryBlock);
             }
           }
         } else
@@ -335,14 +333,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
         // Left open, the count never returned to 0 and every statement from the BEGIN on was dropped without a word
         nestedTxLevel--;
         if (nestedTxLevel == 0)
-          lastRetryBlock = planBlock(plan, lastRetryBlock, scriptContext);
-      }
-
-      if (stm instanceof LetStatement letStatement) {
-        // every variable a LET assigns is declared, not only the first one: `LET $a = 1, $b = 2` declares both
-        // (issue #14045)
-        for (final String varName : letStatement.getVariableNames())
-          scriptContext.declareScriptVariable(varName);
+          lastRetryBlock = planBlock(plan, lastRetryBlock);
       }
     }
 
