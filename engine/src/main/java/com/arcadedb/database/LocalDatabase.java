@@ -324,8 +324,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private volatile boolean                                     closedForReopen           = false;
   private            boolean                                   readYourWrites            = true;
-  // Database-wide durability settings (issue #8352): null until set, so every thread follows the configuration its
-  // transaction context was created with. A thread's own setting (Transaction.setUseWAL() and siblings) wins.
+  // Database-wide durability settings (issue #8352): null until set, so every thread follows the database's
+  // configuration as it is at its commit (issue #15265). A thread's own setting (Transaction.setUseWAL() and siblings) wins.
   private volatile   Boolean                                   useWALSetting;
   private volatile   WALFile.FlushType                         walFlushSetting;
   private volatile   boolean                                   asyncFlush                = true;

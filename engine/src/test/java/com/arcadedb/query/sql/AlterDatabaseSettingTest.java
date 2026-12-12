@@ -25,6 +25,8 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.WALFile;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -37,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.io.IOException;
 import java.util.Date;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -596,6 +599,125 @@ class AlterDatabaseSettingTest {
       database.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, 0);
       database.transaction(() -> database.newDocument("D").set("x", 1).save());
       assertThat(database.countType("D", true)).isEqualTo(1);
+    }
+  }
+
+  /**
+   * Regression for #15265: the WAL settings were read once, when the thread's transaction context was built, and that context
+   * lives as long as the thread works on the database. ALTER DATABASE stored the new value and read it back, while the commits of
+   * a thread that had already committed went on with the old one until the database was reopened.
+   */
+  @Nested
+  class WalSettingsReachAThreadThatAlreadyCommitted extends TestHelper {
+
+    @Test
+    void alterDatabaseTxWalFlushReachesTheNextCommitOfTheSameThread() {
+      database.getSchema().createDocumentType("D");
+      database.command("sql", "ALTER DATABASE `arcadedb.txWalFlush` 0").close();
+      database.transaction(() -> database.newDocument("D").set("x", 0).save());
+
+      final TransactionContext context = ((DatabaseInternal) database).getTransactionIfExists();
+      assertThat(context).isNotNull();
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.NO);
+
+      database.command("sql", "ALTER DATABASE `arcadedb.txWalFlush` 1").close();
+
+      // the same context, not a new one built from the changed configuration
+      assertThat(((DatabaseInternal) database).getTransactionIfExists()).isSameAs(context);
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.YES_NOMETADATA);
+
+      // and the commit does flush the WAL, in its own write or through the group commit
+      final long forcedBefore = flushedWALCommits();
+      for (int i = 1; i <= 3; i++) {
+        final int x = i;
+        database.transaction(() -> database.newDocument("D").set("x", x).save());
+      }
+      assertThat(flushedWALCommits() - forcedBefore).isGreaterThanOrEqualTo(3);
+
+      database.command("sql", "ALTER DATABASE `arcadedb.txWalFlush` 2").close();
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.YES_FULL);
+      database.command("sql", "ALTER DATABASE `arcadedb.txWalFlush` 0").close();
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.NO);
+    }
+
+    @Test
+    void alterDatabaseTxWalReachesTheNextCommitOfTheSameThread() {
+      database.getSchema().createDocumentType("D");
+      database.transaction(() -> database.newDocument("D").set("x", 0).save());
+      final TransactionContext context = ((DatabaseInternal) database).getTransactionIfExists();
+      assertThat(context.isUseWAL()).isTrue();
+
+      database.command("sql", "ALTER DATABASE `arcadedb.txWal` false").close();
+      assertThat(context.isUseWAL()).isFalse();
+      assertThat(context.isSessionUseWAL()).isFalse();
+      database.transaction(() -> database.newDocument("D").set("x", 1).save());
+
+      database.command("sql", "ALTER DATABASE `arcadedb.txWal` true").close();
+      assertThat(context.isUseWAL()).isTrue();
+      database.transaction(() -> database.newDocument("D").set("x", 2).save());
+      assertThat(database.countType("D", true)).isEqualTo(3);
+    }
+
+    @Test
+    void aSettingWrittenThroughTheConfigurationApiReachesTheThreadToo() {
+      database.transaction(() -> database.getSchema().createDocumentType("D"));
+      database.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, 0);
+      final TransactionContext context = ((DatabaseInternal) database).getTransaction();
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.NO);
+
+      database.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, 2);
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.YES_FULL);
+
+      // a removal falls back to the global value
+      database.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, null);
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.getWALFlushType(GlobalConfiguration.TX_WAL_FLUSH.getValueAsInteger()));
+    }
+
+    @Test
+    void theThreadAndTheDatabaseSettingsStillComeFirst() {
+      database.transaction(() -> database.getSchema().createDocumentType("D"));
+      final TransactionContext context = ((DatabaseInternal) database).getTransaction();
+
+      database.setWALFlush(WALFile.FlushType.YES_FULL);
+      try {
+        database.command("sql", "ALTER DATABASE `arcadedb.txWalFlush` 1").close();
+        assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.YES_FULL);
+
+        context.setWALFlush(WALFile.FlushType.NO);
+        database.command("sql", "ALTER DATABASE `arcadedb.txWalFlush` 2").close();
+        assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.NO);
+      } finally {
+        context.setWALFlush(null);
+        database.setWALFlush(null);
+      }
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.YES_FULL);
+      database.command("sql", "ALTER DATABASE `arcadedb.txWalFlush` 0").close();
+    }
+
+    /**
+     * The values are read again on the commit path, past the WAL point of no return included, so a value that cannot be read must
+     * not fail the commit: the context keeps what it had, as a context built from that value would have refused to be built.
+     */
+    @Test
+    void anUnreadableValueWrittenAfterTheContextExistsKeepsThePreviousOneInsteadOfFailingTheCommit() {
+      database.getSchema().createDocumentType("D");
+      database.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, 1);
+      database.transaction(() -> database.newDocument("D").set("x", 0).save());
+      final TransactionContext context = ((DatabaseInternal) database).getTransactionIfExists();
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.YES_NOMETADATA);
+
+      database.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, "abc");
+      database.transaction(() -> database.newDocument("D").set("x", 1).save());
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.YES_NOMETADATA);
+      assertThat(database.countType("D", true)).isEqualTo(2);
+
+      database.getConfiguration().setValue(GlobalConfiguration.TX_WAL_FLUSH, 0);
+      assertThat(context.getWALFlush()).isEqualTo(WALFile.FlushType.NO);
+    }
+
+    private long flushedWALCommits() {
+      final Map<String, Object> stats = ((DatabaseInternal) database).getTransactionManager().getStats();
+      return (Long) stats.get("forcedWALWrites") + (Long) stats.get("groupCommits");
     }
   }
 }
