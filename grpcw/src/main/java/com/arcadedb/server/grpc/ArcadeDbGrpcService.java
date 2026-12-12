@@ -2917,7 +2917,24 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
         // The row, not the record behind it: a SELECT *, !name row must not stream the excluded column back and a
         // SELECT *, x AS y row must keep its alias, exactly as ExecuteQuery answers them (issue #11942)
-        batch.addRecords(convertResultToGrpcRecord(r, db, projectionConfig, encodingBudget));
+        GrpcRecord converted;
+        try {
+          converted = convertResultToGrpcRecord(r, db, projectionConfig, encodingBudget);
+        } catch (final StatusRuntimeException e) {
+          // The rows of the batch so far leave no room for this one in a message: the batch is sent as it is and the row opens the next,
+          // so a stream of large rows answers in batches smaller than batch_size instead of failing. A row that does not fit a message
+          // on its own fails again below, with the same refusal
+          if (inBatch == 0 || e.getStatus().getCode() != Status.Code.RESOURCE_EXHAUSTED)
+            throw e;
+          safeOnNext(scso, cancelled, batch.setTotalRecordsInBatch(inBatch).setRunningTotalEmitted(running).setIsLastBatch(false).build());
+          if (cancelled.get())
+            return;
+          batch = QueryResult.newBuilder().addAllColumnNames(columns);
+          inBatch = 0;
+          encodingBudget = newEncodingBudget();
+          converted = convertResultToGrpcRecord(r, db, projectionConfig, encodingBudget);
+        }
+        batch.addRecords(converted);
 
         inBatch++;
         running++;
