@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.grpc.GrpcArrayCodec;
 import com.arcadedb.server.grpc.GrpcDecimal;
 import com.arcadedb.server.grpc.GrpcEmbedded;
@@ -37,7 +38,6 @@ import com.arcadedb.server.grpc.GrpcTemporalCodec;
 import com.arcadedb.server.grpc.GrpcValue;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.ToNumberPolicy;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 import com.arcadedb.log.LogManager;
@@ -59,8 +59,13 @@ import java.util.Map;
 public class ProtoUtils {
 
 
+  // A number of a record sent as JSON (a vertex inside a map, a list or a path) is read by the decoder every JSON reader of ArcadeDB
+  // shares: a whole number is a Long, a DECIMAL or a double token that a double cannot hold digit for digit stays a BigDecimal
   private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().
-      setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE).create();
+      setObjectToNumberStrategy(in -> {
+        final Number number = JSONObject.parseNumber(in.nextString());
+        return number instanceof Integer ? (Number) number.longValue() : number;
+      }).create();
 
   // Logging config via system properties (optional)
   private static final int     LOG_STR_PREVIEW       = Integer.getInteger("arcadedb.grpc.log.preview", 96);
