@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.parser.BreakStatement;
+import com.arcadedb.query.sql.parser.LetStatement;
 import com.arcadedb.query.sql.parser.ReturnStatement;
 import com.arcadedb.query.sql.parser.Statement;
 
@@ -31,17 +32,55 @@ import java.util.NoSuchElementException;
  * This step represents the execution plan of an instruction instide a batch script
  */
 public class ScriptLineStep extends AbstractExecutionStep {
-  protected final InternalExecutionPlan plan;
+  // Null until the script reaches the line when it is built from its statement, see plan(). Assigned only by the thread that runs
+  // the script, as every other state of a script line
+  protected     InternalExecutionPlan plan;
+  private final Statement             statement;
+  private final boolean               noCache;
+  private final int                   rowCap;
 
   boolean executed = false;
 
   public ScriptLineStep(final InternalExecutionPlan nextPlan, final CommandContext context) {
     super(context);
     this.plan = nextPlan;
+    this.statement = null;
+    this.noCache = false;
+    this.rowCap = 0;
+  }
+
+  /**
+   * A line planned when the script reaches it, not when the script is built (issue #14779): the statements before it have run by
+   * then, so its plan sees the types, buckets and indexes they created or dropped, as the same statement sent on its own does.
+   *
+   * @param noCache plans without the execution plan cache
+   * @param rowCap  the rows the caller reads at most from this line, {@code 0} for none (see {@link InternalExecutionPlan#applyRowCap})
+   */
+  public ScriptLineStep(final Statement statement, final boolean noCache, final int rowCap, final CommandContext context) {
+    super(context);
+    this.statement = statement;
+    this.noCache = noCache;
+    this.rowCap = rowCap;
+  }
+
+  /** The plan of the line, made on the first call when the line was built from its statement. */
+  InternalExecutionPlan plan() {
+    if (plan == null && statement != null) {
+      plan = noCache ? statement.createExecutionPlanNoCache(context) : statement.createExecutionPlan(context);
+      if (rowCap > 0)
+        plan.applyRowCap(rowCap);
+      // The statements planned after a LET read its variables as script variables: every variable it assigns, not only the
+      // first one, so `LET $a = 1, $b = 2` declares both (issue #14045)
+      if (statement instanceof LetStatement let)
+        for (final String varName : let.getVariableNames())
+          context.declareScriptVariable(varName);
+    }
+    return plan;
   }
 
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
+    final InternalExecutionPlan plan = plan();
     if (!executed) {
       if (plan instanceof InsertExecutionPlan executionPlan)
         executionPlan.executeInternal();
@@ -63,6 +102,10 @@ public class ScriptLineStep extends AbstractExecutionStep {
   }
 
   public boolean containsReturn() {
+    // Not planned yet: the statement answers without the plan, which the line must not make before the script reaches it
+    if (plan == null && statement != null)
+      return statement.containsReturn();
+
     if (plan instanceof ScriptExecutionPlan executionPlan)
       return executionPlan.containsReturn();
 
@@ -121,6 +164,7 @@ public class ScriptLineStep extends AbstractExecutionStep {
   }
 
   public ExecutionStepInternal executeUntilReturn(final CommandContext context) {
+    final InternalExecutionPlan plan = plan();
     if (plan instanceof ScriptExecutionPlan executionPlan)
       return executionPlan.executeUntilReturn();
     else if (plan instanceof SingleOpExecutionPlan executionPlan) {
