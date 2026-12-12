@@ -631,6 +631,15 @@ class WholeNumberArgumentsTest {
         Map.entry("function/convert/ToBooleanFunction#execute: java/lang/Number.longValue", 1),
         // facet.searchValues(): the sign check of the limit only, which is then read through requireIntArgument (a whole number, issue #13596)
         Map.entry("function/sql/facet/SQLFunctionFacetSearchValues#execute: java/lang/Number.longValue", 1),
+        // apoc.coll.* (issue #13803): the argument is read through requireWholeNumberArgument (a whole number or an error) and every int cast
+        // below follows a test of the value against the size of the list (or Integer.MAX_VALUE for fill), so nothing wraps
+        Map.entry("function/coll/CollFill#execute: l2i", 1), Map.entry("function/coll/CollInsertAll#execute: l2i", 1),
+        Map.entry("function/coll/CollPairWithOffset#execute: l2i", 1), Map.entry("function/coll/CollPartition#execute: l2i", 2),
+        Map.entry("function/coll/CollSet#execute: l2i", 1),
+        // a running total / deviation that is a whole number in the range of a long is answered as an integer, as APOC does: the cast follows an equality test
+        Map.entry("function/coll/CollRunningTotal#execute: d2l", 2), Map.entry("function/coll/CollStdev#execute: d2l", 2),
+        // sumLongs adds every number cast to an integer: the truncation IS the function (sumLongs([1.5, 2.5]) is 3 in APOC)
+        Map.entry("function/coll/CollSumLongs#execute: java/lang/Number.longValue", 1),
         // year/month/day of a temporal value the engine built: components a LocalDate already holds as ints
         Map.entry("function/temporal/DateConstructorFunction#execute: java/lang/Number.intValue", 3)));
 
