@@ -192,9 +192,12 @@ public class SparsePostingLog extends PaginatedComponent {
    * Decodes the committed entries past the cursor into {@code target}, in the order they were committed, and moves the cursor
    * after them. Nothing when no generation is being decoded.
    *
+   * @param removedSlots receives the slot of every RID a tombstone decoded names ({@link SparseRemovalStamps#add}), stamped by the
+   *                     caller once {@code target} is visible to the searches (issue #15430)
+   *
    * @return the entries decoded
    */
-  long decodeInto(final Memtable target) throws IOException {
+  long decodeInto(final Memtable target, final long[] removedSlots) throws IOException {
     if (decodedGeneration == 0L)
       return 0L;
     long decoded = 0L;
@@ -216,9 +219,10 @@ public class SparsePostingLog extends PaginatedComponent {
         offset += Binary.FLOAT_SERIALIZED_SIZE;
 
         final RID rid = new RID(bucketId, position);
-        if (Float.isNaN(weight))
+        if (Float.isNaN(weight)) {
           target.remove(dim, rid);
-        else
+          SparseRemovalStamps.add(removedSlots, rid);
+        } else
           target.put(dim, rid, weight);
         ++decoded;
       }

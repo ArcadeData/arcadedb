@@ -294,6 +294,15 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
     // inside the transaction would go unseen. The engine refuses to split its own traversal for the same reason.
     final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(databaseRef.getDatabasePath());
 
+    // Taken before any search scores: a record read below under a RID whose postings a commit took out since is not answered with
+    // the score of the postings, which may be another record's (issue #15430)
+    final int[] bucketIds = new int[indexes.size()];
+    final long[] removalMarks = new long[indexes.size()];
+    for (int i = 0; i < indexes.size(); i++) {
+      bucketIds[i] = indexes.get(i).getAssociatedBucketId();
+      removalMarks[i] = indexes.get(i).removalMark();
+    }
+
     // The weights actually scored, resolved ONCE for the pass and shared by every search below, the top-ups included.
     final float[] weights = indexes.isEmpty() ? queryValues : indexes.get(0).effectiveWeights(queryIndices, queryValues, guard);
 
@@ -396,6 +405,19 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
         continue;
       }
 
+      // A commit since the search scored the RID took its postings out: it deleted the record and gave the RID to the record
+      // read, or gave the record another vector (issue #15430). The score is of postings the record read may not have, so the
+      // row would pair one record with the score of another. It costs a candidate, and a new pass, whose search ranks the
+      // record by the vector it has, whatever the index had left to give
+      if (removedSinceScored(neighbor.rid(), indexes, bucketIds, removalMarks)) {
+        staleSkipped[0]++;
+        if (staleRids != null)
+          staleRids.add(neighbor.rid());
+        if (saturated != null)
+          saturated[0] = true;
+        continue;
+      }
+
       if (groupBy != null) {
         final Object groupKey = readNestedField(record, groupBy);
         // A commit since the search ranked it updated the field, or gave the RID to a record it inserted (issue
@@ -414,6 +436,19 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
     }
 
     return result;
+  }
+
+  /**
+   * Whether the sub-index of {@code rid} took its postings out after the mark the pass took before scoring
+   * ({@link LSMSparseVectorIndex#removedSince}).
+   */
+  private static boolean removedSinceScored(final RID rid, final List<LSMSparseVectorIndex> indexes, final int[] bucketIds,
+      final long[] removalMarks) {
+    final int bucketId = rid.getBucketId();
+    for (int i = 0; i < bucketIds.length; i++)
+      if (bucketIds[i] == bucketId)
+        return indexes.get(i).removedSince(rid, removalMarks[i]);
+    return false;
   }
 
   private static int[] sparseToIntArray(final Object o) {
