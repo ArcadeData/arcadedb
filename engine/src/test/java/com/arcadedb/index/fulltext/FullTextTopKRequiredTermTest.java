@@ -20,12 +20,17 @@ package com.arcadedb.index.fulltext;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DefaultDataEncryption;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.function.sql.vector.RecordPredicateRidSet;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.RIDFilter;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
@@ -34,10 +39,13 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.function.Predicate;
 import javax.crypto.KeyGenerator;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -431,6 +439,148 @@ class FullTextTopKRequiredTermTest extends TestHelper {
         WorkGuard.forCommandDeadline(null), null, null, unboundedLookups);
     assertThat(all).hasSize(matches).isEqualTo(general(index, q.toString(), -1, null));
     assertThat(unboundedLookups[0]).as("documents looked up token by token without a limit").isZero();
+  }
+
+  // Regression: #15355
+  @Test
+  void aPredicateOnTheRecordsKeepsTheTopKPath() {
+    disableBackgroundCompaction();
+    createCorpus("Doc", 4, 4_000, 31);
+    final TypeIndex index = FullTextSearch.resolveFullTextIndex(database, "Doc[body]");
+    final StringBuilder q = new StringBuilder();
+    for (int i = 0; i < 30; i++)
+      q.append(WORDS[i]).append(' ');
+    final Map<RID, Float> unfiltered = general(index, q.toString(), -1, null);
+
+    // predicates no index lists: one that keeps half the matches, one that rejects the best of them, one that rejects all
+    final List<RID> bestFirst = rankedDisjunction(unfiltered, unfiltered.size());
+    final Set<RID> best = new HashSet<>(bestFirst.subList(0, unfiltered.size() / 2));
+    final List<Predicate<Document>> predicates = List.of(record -> record.getIdentity().getPosition() % 2 == 0,
+        record -> !best.contains(record.getIdentity()), record -> false);
+    for (final Predicate<Document> predicate : predicates) {
+      final Map<RID, Float> expected = new HashMap<>();
+      for (final Map.Entry<RID, Float> match : unfiltered.entrySet())
+        if (predicate.test(database.lookupByRID(match.getKey(), true).asDocument()))
+          expected.put(match.getKey(), match.getValue());
+
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      final RIDFilter filter = RIDFilter.resolve(List.of(), RecordPredicateRidSet.matching(predicate, context), context);
+      final Map<RID, Float> top = FullTextTopKSearch.search(FullTextSearch.getBucketIndexes(index), q.toString(), 10,
+          WorkGuard.forCommandDeadline(null), null, filter);
+
+      // the best matches the predicate accepts, with the scores of the unfiltered search
+      assertThat(top).as("a predicate on the records is answered by the top-k path").isNotNull();
+      assertThat(rankedEntries(top, 10)).isEqualTo(rankedEntries(expected, 10));
+    }
+  }
+
+  // Regression: #15355
+  @Test
+  void aPredicateAnIndexListsLoadsNoRecordItDecides() {
+    disableBackgroundCompaction();
+    create("DocListed", 4, 3_000, 41);
+    database.transaction(() -> database.command("sql", "CREATE INDEX ON DocListed (grp) NOTUNIQUE"));
+    final TypeIndex index = FullTextSearch.resolveFullTextIndex(database, "DocListed[body,grp]");
+    final List<LSMTreeFullTextIndex> bucketIndexes = FullTextSearch.getBucketIndexes(index);
+    final String q = word(0) + " " + word(1) + " " + word(2) + " " + word(3);
+    final Map<RID, Float> unfiltered = general(index, q, -1, null);
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+
+    int inGroup = 0;
+    final Map<RID, Float> expectedExact = new HashMap<>();
+    final Map<RID, Float> expectedSuperset = new HashMap<>();
+    for (final Map.Entry<RID, Float> match : unfiltered.entrySet()) {
+      final Document record = database.lookupByRID(match.getKey(), true).asDocument();
+      if (!"g1".equals(record.getString("grp")))
+        continue;
+      ++inGroup;
+      expectedExact.put(match.getKey(), match.getValue());
+      if (record.getString("body").contains(word(1)))
+        expectedSuperset.put(match.getKey(), match.getValue());
+    }
+    assertThat(expectedSuperset.size()).isBetween(10, expectedExact.size() - 1);
+
+    // the index answers the whole predicate: every bucket is decided by its listing, and the search loads no record
+    final RIDFilter exact = RIDFilter.resolve(List.of(), RecordPredicateRidSet.of(Map.of("grp", "g1"), null, "test", context), context);
+    long before = readRecords();
+    Map<RID, Float> top = FullTextTopKSearch.search(bucketIndexes, q, 10, WorkGuard.forCommandDeadline(null), null, exact);
+    assertThat(readRecords() - before).as("records loaded with an exact listing").isZero();
+    assertThat(top).isNotNull();
+    assertThat(rankedEntries(top, 10)).isEqualTo(rankedEntries(expectedExact, 10));
+    for (final LSMTreeFullTextIndex bucketIndex : bucketIndexes)
+      assertThat(exact.decidesBucket(bucketIndex.getAssociatedBucketId())).isTrue();
+
+    // the index answers one conjunct only: the listing is a superset, and only records it holds are loaded to be tested
+    final RIDFilter superset = RIDFilter.resolve(List.of(),
+        RecordPredicateRidSet.of("grp = 'g1' AND body LIKE '%" + word(1) + "%'", null, "test", context), context);
+    before = readRecords();
+    top = FullTextTopKSearch.search(bucketIndexes, q, 10, WorkGuard.forCommandDeadline(null), null, superset);
+    assertThat(readRecords() - before).as("records loaded with a superset listing").isBetween(1L, (long) inGroup);
+    assertThat(top).isNotNull();
+    assertThat(rankedEntries(top, 10)).isEqualTo(rankedEntries(expectedSuperset, 10));
+    for (final LSMTreeFullTextIndex bucketIndex : bucketIndexes)
+      assertThat(superset.decidesBucket(bucketIndex.getAssociatedBucketId())).isFalse();
+  }
+
+  // Regression: #15355
+  @Test
+  void acceptsLoadingLoadsARecordOnlyWhereNoListingDecides() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Item BUCKETS 1");
+      database.command("sql", "CREATE PROPERTY Item.grp STRING");
+      database.command("sql", "CREATE PROPERTY Item.n INTEGER");
+      database.command("sql", "CREATE INDEX ON Item (grp) NOTUNIQUE");
+      for (int i = 0; i < 20; i++)
+        database.newDocument("Item").set("grp", i % 2 == 0 ? "even" : "odd").set("n", i).save();
+    });
+    final int bucketId = database.getSchema().getType("Item").getBuckets(false).getFirst().getFileId();
+    final Map<RID, Integer> numbers = new HashMap<>();
+    database.iterateType("Item", false).forEachRemaining(record -> numbers.put(record.getIdentity(), record.asDocument().getInteger("n")));
+    assertThat(numbers).hasSize(20);
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+
+    // no predicate: the RID decides, as accepts() does
+    final RIDFilter none = RIDFilter.resolve(List.of(), context);
+    long before = readRecords();
+    for (final RID rid : numbers.keySet())
+      assertThat(none.acceptsLoading(rid)).isTrue();
+    assertThat(readRecords() - before).isZero();
+
+    // a predicate no index lists: every record is loaded to be tested
+    final RIDFilter unlisted = RIDFilter.resolve(List.of(),
+        RecordPredicateRidSet.matching(record -> record.getInteger("n") % 2 == 0, context), context);
+    unlisted.listBucket(bucketId, numbers.size());
+    assertThat(unlisted.decidesBucket(bucketId)).isFalse();
+    before = readRecords();
+    for (final Map.Entry<RID, Integer> entry : numbers.entrySet())
+      assertThat(unlisted.acceptsLoading(entry.getKey())).isEqualTo(entry.getValue() % 2 == 0);
+    assertThat(readRecords() - before).isEqualTo(numbers.size());
+
+    // an exact listing decides the bucket: no record is loaded
+    final RIDFilter exact = RIDFilter.resolve(List.of(), RecordPredicateRidSet.of(Map.of("grp", "even"), null, "test", context), context);
+    exact.listBucket(bucketId, numbers.size());
+    assertThat(exact.decidesBucket(bucketId)).isTrue();
+    before = readRecords();
+    for (final Map.Entry<RID, Integer> entry : numbers.entrySet())
+      assertThat(exact.acceptsLoading(entry.getKey())).isEqualTo(entry.getValue() % 2 == 0);
+    assertThat(readRecords() - before).isZero();
+
+    // a superset listing rejects what it does not hold without a load, and loads what it holds to test it
+    final RIDFilter superset = RIDFilter.resolve(List.of(), RecordPredicateRidSet.of("grp = 'even' AND n >= 10", null, "test", context),
+        context);
+    superset.listBucket(bucketId, numbers.size());
+    assertThat(superset.decidesBucket(bucketId)).isFalse();
+    before = readRecords();
+    for (final Map.Entry<RID, Integer> entry : numbers.entrySet())
+      assertThat(superset.acceptsLoading(entry.getKey())).isEqualTo(entry.getValue() % 2 == 0 && entry.getValue() >= 10);
+    assertThat(readRecords() - before).isEqualTo(10);
+  }
+
+  private long readRecords() {
+    return ((Number) ((DatabaseInternal) database).getStats().get("readRecord")).longValue();
   }
 
   // Regression: #12458

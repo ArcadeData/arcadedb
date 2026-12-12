@@ -98,9 +98,9 @@ final class FullTextTopKSearch {
   private static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final long[] exactScores,
       final FullTextPostingsReuse reuse) {
-    // a predicate on the records decides some buckets only once their records are loaded, which no limit here can wait for
-    if (ridFilter != null && ridFilter.hasRecordPredicate())
-      return null;
+    // A predicate on the records does not leave the top-k path (issue #15355). A candidate is tested, loading its record when no
+    // index listing decides its bucket, only once its score would enter the heap (see Scorer.scoreBucket), so the threshold
+    // rises on accepted records alone and the pruning stays exact.
     final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
     if (!first.isBM25())
       return null;
@@ -175,6 +175,23 @@ final class FullTextTopKSearch {
       final int bucketId = ftIndex.getAssociatedBucketId();
       if (ridFilter != null && !ridFilter.acceptsBucket(bucketId))
         continue;
+      if (ridFilter != null && ridFilter.hasRecordPredicate()) {
+        // Lets an index list the predicate's candidates of the bucket, as the general path does, so that none of them is loaded.
+        // The general path passes the bucket's matches, which are not counted here. The bound only limits how much of the index
+        // the listing may read, never which records are accepted, so an estimate is safe: the shortest required list (no fewer
+        // than the matches), or without a required token the longest list (no more than the matches)
+        long shortestRequired = Long.MAX_VALUE;
+        long longest = 0;
+        for (int t = 0; t < tokenCount; ++t) {
+          final long size = postings[bucket][t].size();
+          if (required[t])
+            shortestRequired = Math.min(shortestRequired, size);
+          else
+            longest = Math.max(longest, size);
+        }
+        final long matchesBound = shortestRequired != Long.MAX_VALUE ? shortestRequired : longest;
+        ridFilter.listBucket(bucketId, (int) Math.min(Integer.MAX_VALUE, matchesBound));
+      }
       scorer.scoreBucket(ftIndex, bucketId, postings[bucket]);
     }
     if (exactScores != null)
@@ -398,7 +415,7 @@ final class FullTextTopKSearch {
             final float score = (float) (nonEssential == 0 && !hasRequired ? partial : exactScore(document));
             if (!top.beats(score, bucketId, document))
               continue;
-            if (ridFilter != null && !ridFilter.accepts(new DatabaseRID(ftIndex.getDatabase(), bucketId, document)))
+            if (ridFilter != null && !ridFilter.acceptsLoading(new DatabaseRID(ftIndex.getDatabase(), bucketId, document)))
               continue;
             top.add(score, bucketId, document);
           }
