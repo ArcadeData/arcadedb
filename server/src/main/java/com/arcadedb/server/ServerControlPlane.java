@@ -1979,6 +1979,18 @@ public class ServerControlPlane {
     if (configJson.has("backupDirectory"))
       validateBackupDirectory(configJson.getString("backupDirectory"));
 
+    // THE WHOLE DOCUMENT IS VALIDATED THE WAY THE SERVER READS IT, BEFORE ANYTHING IS WRITTEN. THE FILE IS WHAT THE AUTO-BACKUP
+    // PLUGIN LOADS WHEN THE SERVER STARTS, AND A FILE IT REFUSES (A FREQUENCY BELOW ONE MINUTE, A CRON EXPRESSION THAT DOES NOT
+    // PARSE, A RETENTION OF ZERO FILES) STOPS THE SERVER FROM STARTING AT ALL: "Error starting plugin". WRITTEN FIRST, A DOCUMENT
+    // THE RELOAD BELOW THEN REFUSED WAS ANSWERED WITH AN ERROR AND STAYED ON DISK, REPLACING THE LAST GOOD ONE
+    try {
+      AutoBackupConfig.fromJSON(configJson);
+    } catch (final IllegalArgumentException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      throw new IllegalArgumentException("Invalid backup configuration: " + e.getMessage(), e);
+    }
+
     // Save configuration to file
     final Path configPath = Paths.get(server.getConfigPath(), AutoBackupConfig.CONFIG_FILE_NAME);
 
