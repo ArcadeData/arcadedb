@@ -2695,6 +2695,10 @@ public class LocalSchema implements Schema {
 
       // COPY PROPERTIES
       for (final String propName : oldType.getPropertyNames()) {
+        if (MutableDocument.isReservedName(propName))
+          // declared by an earlier release under a record metadata name (issue #14467): no record holds a value under it, and the copy is
+          // never an edge type, so there is nothing to copy and the declaration would be refused
+          continue;
         final Property prop = oldType.getProperty(propName);
         newType.createProperty(propName, prop.getType(), prop.getOfType());
       }

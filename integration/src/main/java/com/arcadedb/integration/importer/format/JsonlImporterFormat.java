@@ -460,6 +460,15 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                           + "and no write could ever populate it", typeName, propertyName);
                   return;
                 }
+                if (MutableDocument.isReservedName(propertyName) && !(docType instanceof EdgeType && (
+                    Property.IN_PROPERTY.equals(propertyName) || Property.OUT_PROPERTY.equals(propertyName)))) {
+                  // Declared by a release before issue #14467 under a record metadata name, which CREATE PROPERTY now refuses.
+                  // No record can hold a value under it, so skipping it loses nothing and keeps the restore from failing.
+                  LogManager.instance().log(this, Level.WARNING,
+                      "Skipped property '%s.%s' from the export: '%s' is a name of the record metadata and no record can hold a "
+                          + "property under it", typeName, propertyName, propertyName);
+                  return;
+                }
                 docType.createProperty(propertyName, property);
               });
 
