@@ -141,12 +141,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * The codes of a refusal mongod reports as an entry of {@code writeErrors} of an {@code insert} or {@code update}, going on with the
    * other statements (issue #11444): the statement's own documents or values are refused (BadValue, FailedToParse, TypeMismatch,
    * PathNotViable, ImmutableField, DocumentValidationFailure, NotImplemented, DuplicateKey, a malformed {@code $and}/{@code $or},
-   * ConflictingUpdateOperators, and NotSingleValueField of an upsert whose filter cannot infer the document it would insert, issue
-   * #12071).
+   * ConflictingUpdateOperators, EmptyFieldName and DollarPrefixedFieldName of an update path, and NotSingleValueField of an upsert whose
+   * filter cannot infer the document it would insert, issue #12071).
    */
   private static final Set<Integer> STATEMENT_ERROR_CODES           = Set.of(ErrorCode.BadValue.getValue(), ErrorCode.FailedToParse.getValue(),
       TYPE_MISMATCH, PATH_NOT_VIABLE, IMMUTABLE_FIELD, DOCUMENT_VALIDATION_FAILURE, NOT_IMPLEMENTED, ErrorCode.DuplicateKey.getValue(),
-      MALFORMED_LOGICAL_OPERATOR, CONFLICTING_UPDATE_OPERATORS, ErrorCode.NotSingleValueField.getValue());
+      MALFORMED_LOGICAL_OPERATOR, CONFLICTING_UPDATE_OPERATORS, MongoUpdatePaths.EMPTY_FIELD_NAME, MongoUpdatePaths.DOLLAR_PREFIXED_FIELD_NAME,
+      ErrorCode.NotSingleValueField.getValue());
 
   // THE INSTANCE THE SERVER SERVES UNDER THIS NAME: REPLACED BY bind() WHEN A RESTORE, A CLOSE + OPEN OR A DROP + CREATE SWAPS IT
   protected volatile Database                        database;
@@ -1746,8 +1747,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final String path = field.getKey();
         // first: nothing else reads a path that is deeper than the limit
         MongoUpdatePaths.checkDepth(path);
-        // a key property is the plugin's, not the client's (issue #12073)
+        // a key property is the plugin's, not the client's (issue #12073): checked before the field names, as its own name starts with a
+        // dollar sign
         MongoKeys.checkNotKey(path);
+        MongoUpdatePaths.checkFieldNames(path);
         if ("$inc".equals(op) && !(field.getValue() instanceof Number))
           throw new MongoServerError(TYPE_MISMATCH, "TypeMismatch", "Cannot increment with non-numeric argument: {" + path + ": " + field.getValue() + "}");
         paths.add(path);
@@ -1780,16 +1783,30 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * An operator may set the {@code _id} to the value it already has, but never change or remove it (error 66).
+   * An operator may set the {@code _id} to the value it already has, of the type it already has (1 is not 1L, nor 1.0: mongod compares
+   * the BSON types of the two), but never change or remove it (error 66). A replacement is another rule, see {@link #replaceContent}.
    */
   private static void checkIdUntouched(final MutableDocument record, final Document u) {
     final Object stored = record.get("_id");
     for (final Map.Entry<String, Object> op : u.entrySet()) {
       if (!(op.getValue() instanceof Document fields) || !fields.containsKey("_id"))
         continue;
-      if (!"$set".equals(op.getKey()) || (stored != null && !sameId(stored, idValue(fields.get("_id")))))
-        throw new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
+      // the operand of another operator is refused as it is, not converted: a value that cannot be converted would answer BadValue first
+      if (!"$set".equals(op.getKey()))
+        throw immutableId();
+      final Object value = idValue(fields.get("_id"));
+      if (stored != null && !(sameId(stored, value) && (!(stored instanceof Number) || bsonNumberClass(stored) == bsonNumberClass(value))))
+        throw immutableId();
     }
+  }
+
+  private static MongoServerError immutableId() {
+    return new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
+  }
+
+  /** The class of the BSON number a stored one is read back as: a Short or a Byte is an int32 and a Float a double, see the translator. */
+  private static Class<?> bsonNumberClass(final Object number) {
+    return number instanceof Short || number instanceof Byte ? Integer.class : number instanceof Float ? Double.class : number.getClass();
   }
 
   private UpdateCount executeUpdateOnRecords(final String collectionName, final MongoFilter filter, final Document u, final boolean multi) {
