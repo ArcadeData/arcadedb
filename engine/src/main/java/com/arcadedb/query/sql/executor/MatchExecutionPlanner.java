@@ -144,6 +144,7 @@ public class MatchExecutionPlanner {
     buildPatterns(context);
     splitDisjointPatterns(context);
     final String scoreAlias = scoreAlias(context);
+    final String similarityAlias = similarityAlias(context);
 
     final SelectExecutionPlan result = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
     final Map<String, Long> estimatedRootEntries = estimateRootEntries(aliasTypes, aliasBuckets, aliasRids, aliasFilters, context);
@@ -164,11 +165,11 @@ public class MatchExecutionPlanner {
       // NO ROW CAN MATCH, BUT THE RETURN STILL RUNS OVER THE EMPTY INPUT: A SCALAR AGGREGATE (count(*), sum(), ...) ANSWERS ITS ONE ROW, AS
       // ON A SELECT OF AN EMPTY TYPE, AND THE SKIP STEP STILL REFUSES A NEGATIVE SKIP (ISSUE #12683)
       result.chain(new EmptyStep(context));
-      addReturnSteps(result, context, scoreAlias);
+      addReturnSteps(result, context, scoreAlias, similarityAlias);
       return result;
     }
 
-    addPrefetchSteps(result, aliasesToPrefetch, context, scoreAlias);
+    addPrefetchSteps(result, aliasesToPrefetch, context, scoreAlias, similarityAlias);
 
     if (subPatterns.size() > 1) {
       final CartesianProductStep step = new CartesianProductStep(context);
@@ -198,7 +199,7 @@ public class MatchExecutionPlanner {
       result.chain(new RemoveEmptyOptionalsStep(context));
     }
 
-    addReturnSteps(result, context, scoreAlias);
+    addReturnSteps(result, context, scoreAlias, similarityAlias);
     return result;
   }
 
@@ -207,8 +208,9 @@ public class MatchExecutionPlanner {
    * or the {@code $elements}/{@code $paths} rows, {@code DISTINCT}, {@code GROUP BY}, {@code ORDER BY}, {@code SKIP}, {@code LIMIT} and the
    * timeout. Shared by a plan that matches and by one that knows no row can: the aggregate of an empty input still answers its row.
    */
-  private void addReturnSteps(final SelectExecutionPlan result, final CommandContext context, final String scoreAlias) {
-    result.chain(new MatchBindMatchedStep(context, scoreAlias));
+  private void addReturnSteps(final SelectExecutionPlan result, final CommandContext context, final String scoreAlias,
+      final String similarityAlias) {
+    result.chain(new MatchBindMatchedStep(context, scoreAlias, similarityAlias));
 
     if (returnElements || returnPaths || returnPatterns || returnPathElements) {
       addReturnStep(result, context);
@@ -1402,9 +1404,10 @@ public class MatchExecutionPlanner {
   }
 
   private void addPrefetchSteps(final SelectExecutionPlan result, final Set<String> aliasesToPrefetch,
-      final CommandContext context, final String scoreAlias) {
+      final CommandContext context, final String scoreAlias, final String similarityAlias) {
     for (final String alias : aliasesToPrefetch)
-      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias, alias.equals(scoreAlias)));
+      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias, alias.equals(scoreAlias),
+          alias.equals(similarityAlias)));
   }
 
   /**
@@ -1425,6 +1428,24 @@ public class MatchExecutionPlanner {
     if (scoreAlias != null)
       pattern.getAliasToNode().get(scoreAlias).bindsScore = true;
     return scoreAlias;
+  }
+
+  /**
+   * The alias whose {@code where:} gives the rows their {@code $similarity} (issue #15398), by the rule of {@link #scoreAlias}: of
+   * the aliases whose {@code where:} sets it (a more-like-this function), the last one the pattern writes, as the last operand of an
+   * AND that sets it gives it in SELECT. It is not always the scoring alias, since a later {@code SEARCH_INDEX} gives
+   * {@code $score} and no {@code $similarity}. Its node is marked; null when no {@code where:} sets one.
+   */
+  private String similarityAlias(final CommandContext context) {
+    String similarityAlias = null;
+    for (final Map.Entry<String, WhereClause> entry : aliasFilters.entrySet()) {
+      final BooleanExpression where = entry.getValue().getBaseExpression();
+      if (where != null && where.setsSimilarity(context))
+        similarityAlias = entry.getKey();
+    }
+    if (similarityAlias != null)
+      pattern.getAliasToNode().get(similarityAlias).bindsSimilarity = true;
+    return similarityAlias;
   }
 
   /**

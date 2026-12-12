@@ -195,7 +195,7 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
       return result;
     }
     result.setProperty(getEndpointAlias(), reached.getElement().map(this::toResult).orElse(null));
-    if (endpointBindsScore())
+    if (scoringEndpoint() != null)
       MatchBindMatchedStep.copyScore(reached, result);
     return result;
   }
