@@ -20,6 +20,7 @@ package com.arcadedb.function;
 
 import com.arcadedb.log.LogManager;
 import com.arcadedb.function.agg.*;
+import com.arcadedb.function.bitwise.BitwiseOp;
 import com.arcadedb.function.coll.*;
 import com.arcadedb.function.convert.*;
 import com.arcadedb.function.create.CreateUuid;
@@ -27,10 +28,13 @@ import com.arcadedb.function.create.CreateUuidBase64;
 import com.arcadedb.function.create.CreateVNode;
 import com.arcadedb.function.create.CreateVRelationship;
 import com.arcadedb.function.date.*;
+import com.arcadedb.function.label.LabelExists;
 import com.arcadedb.function.map.*;
 import com.arcadedb.function.math.*;
 import com.arcadedb.function.node.*;
 import com.arcadedb.function.number.*;
+import com.arcadedb.function.scoring.ScoringExistence;
+import com.arcadedb.function.scoring.ScoringPareto;
 import com.arcadedb.function.path.PathCombine;
 import com.arcadedb.function.path.PathCreate;
 import com.arcadedb.function.path.PathElements;
@@ -349,6 +353,10 @@ public final class CypherFunctionRegistry {
     register(new MathMinLong());
     register(new MathMaxDouble());
     register(new MathRound());
+    register(new BitwiseOp());
+    register(new ScoringExistence());
+    register(new ScoringPareto());
+    register(new LabelExists());
   }
 
   private static void registerConvertFunctions() {
