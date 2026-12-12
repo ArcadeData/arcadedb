@@ -103,6 +103,18 @@ import com.arcadedb.query.opencypher.procedures.algo.AlgoTopologicalSort;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoTriangleCount;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoVoteRank;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoWCC;
+import com.arcadedb.query.opencypher.procedures.create.CreateAddLabels;
+import com.arcadedb.query.opencypher.procedures.create.CreateNode;
+import com.arcadedb.query.opencypher.procedures.create.CreateNodes;
+import com.arcadedb.query.opencypher.procedures.create.CreateRelationship;
+import com.arcadedb.query.opencypher.procedures.create.CreateRemoveLabels;
+import com.arcadedb.query.opencypher.procedures.create.CreateRemoveProperties;
+import com.arcadedb.query.opencypher.procedures.create.CreateRemoveRelProperties;
+import com.arcadedb.query.opencypher.procedures.create.CreateSetLabels;
+import com.arcadedb.query.opencypher.procedures.create.CreateSetProperties;
+import com.arcadedb.query.opencypher.procedures.create.CreateSetProperty;
+import com.arcadedb.query.opencypher.procedures.create.CreateSetRelProperties;
+import com.arcadedb.query.opencypher.procedures.create.CreateSetRelProperty;
 import com.arcadedb.query.opencypher.procedures.create.CreateVNodeProcedure;
 import com.arcadedb.query.opencypher.procedures.create.CreateVRelationshipProcedure;
 import com.arcadedb.query.opencypher.procedures.control.DoWhen;
@@ -331,6 +343,18 @@ public final class CypherProcedureRegistry {
   private static void registerCreateProcedures() {
     register(new CreateVNodeProcedure());
     register(new CreateVRelationshipProcedure());
+    register(new CreateAddLabels());
+    register(new CreateNode());
+    register(new CreateNodes());
+    register(new CreateRelationship());
+    register(new CreateRemoveLabels());
+    register(new CreateRemoveProperties());
+    register(new CreateRemoveRelProperties());
+    register(new CreateSetLabels());
+    register(new CreateSetProperties());
+    register(new CreateSetProperty());
+    register(new CreateSetRelProperties());
+    register(new CreateSetRelProperty());
   }
 
   private static void registerAlgorithmProcedures() {
