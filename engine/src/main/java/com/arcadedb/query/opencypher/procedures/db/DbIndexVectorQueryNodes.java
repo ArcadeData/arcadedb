@@ -325,6 +325,15 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
         staleSkipped[0]++;
         continue;
       }
+      // Deleted since the search scored it, and its RID given to the record just read: the score is that of another record, so
+      // it is a candidate lost as well (issue #15392). Asked after the read
+      if (LSMVectorIndex.followRankedRecord(neighbor) == null) {
+        staleSkipped[0]++;
+        // the record that is there has a vector of its own: a new pass ranks it by that one
+        if (LSMVectorIndex.canBeRankedAgain(neighbor))
+          saturated[0] = true;
+        continue;
+      }
       final float distance = neighbor.getSecond();
 
       final float score = toNeo4jScore(similarityFunction, distance);

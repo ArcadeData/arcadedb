@@ -150,8 +150,8 @@ public class SQLFunctionVectorMmr extends SQLFunctionVectorAbstract {
       // The record the row carries (the output of `vector.neighbors`, `vector.fuse`, ...) is read as the transaction sees it
       // now (issue #10217); only a row carrying just a RID is loaded here (issue #10170). A candidate whose record was deleted
       // between the upstream scoring and now, or that is not a document, is dropped
-      final Document carried = rc.record() != null ? currentState(db, rc.record()) : null;
-      final Document rec = carried != null ? carried : candidateRecord(db, null, rc.rid());
+      // nor is one whose record is no longer the one a vector search ranked for the row (issue #15392)
+      final Document rec = candidateRecord(db, rc.row(), rc.rid());
       if (rec == null)
         continue;
       final Object raw = rec.get(embeddingProperty);
@@ -244,9 +244,9 @@ public class SQLFunctionVectorMmr extends SQLFunctionVectorAbstract {
   private record Candidate(float score, float[] vector, Document record) {}
 
   /**
-   * One upstream row: its RID, its score and the record it carries, null when it carries none.
+   * One upstream row: its RID, its score and the row itself when it carries its record, null when it carries none.
    */
-  private record RawCandidate(RID rid, float score, Document record) {}
+  private record RawCandidate(RID rid, float score, Object row) {}
 
   private static List<RawCandidate> materializeCandidates(final Object src) {
     if (src == null)
@@ -267,7 +267,7 @@ public class SQLFunctionVectorMmr extends SQLFunctionVectorAbstract {
       if (Float.isNaN(score))
         throw new CommandSQLParsingException(
             NAME + " requires every source row to carry a numeric 'score' or 'distance' field; missing on row " + rid);
-      out.add(new RawCandidate(rid, score, heldRecord(row, rid)));
+      out.add(new RawCandidate(rid, score, carriesRecord(row, rid) ? row : null));
     }
     return out;
   }

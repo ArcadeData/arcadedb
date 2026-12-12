@@ -149,6 +149,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
@@ -1099,7 +1100,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // The entries above already carry their new offsets; leaving the swap to the caller would open a window in
         // which the index answers offsets into a file that no longer exists - a search landing there reads another
         // entry's bytes, or the dropped compacted component through a null reference.
-        publishLocationIndex(liveEntries);
+        publishLocationIndex(liveEntries, oldVectorIds);
 
         // The renumbering reissued every id, and what is resident still speaks the old ones until the graph this build is about
         // to make is published: the resident graph's ordinal map and the pending entries of the delta buffer. Both are
@@ -1351,8 +1352,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    *
    * @param liveEntries the live set the index must hold, already pointing at the file that is current now
    */
-  private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries) {
-    publishLocationIndex(liveEntries, null, Integer.MAX_VALUE);
+  private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries, final int[] renumberedFrom) {
+    publishLocationIndex(liveEntries, null, Integer.MAX_VALUE, null, renumberedFrom);
   }
 
   /**
@@ -1377,6 +1378,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
     publishLocationIndex(liveEntries, replaced, idsFrom, null);
   }
 
+  private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries, final VectorLocationIndex replaced,
+      final int idsFrom, final IntHashSet mintedIds) {
+    publishLocationIndex(liveEntries, replaced, idsFrom, mintedIds, null);
+  }
+
   /**
    * {@link #publishLocationIndex(Collection, VectorLocationIndex, int)} for a live set that also holds ids no location index ever
    * had: the ones the build minted for records it found by scanning them and nowhere else. A commit tombstones the ids its
@@ -1387,10 +1393,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * them, see {@link #removedDuringRebuild}), or when the location index has meanwhile been given an id of its own for it, which
    * is the one that stands for the record from here on (the loops below carry it over).
    *
-   * @param mintedIds the ids of {@code liveEntries} minted by the build, or null when it minted none
+   * @param mintedIds      the ids of {@code liveEntries} minted by the build, or null when it minted none
+   * @param renumberedFrom the ids the live set had before a compaction renumbered it, ascending, the position of each being its
+   *                       new id; null when the ids are the ones the replaced location index knows them by. Handed to the
+   *                       replaced index, so an id a search result kept can be followed into this one (issue #15392)
    */
   private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries, final VectorLocationIndex replaced,
-      final int idsFrom, final IntHashSet mintedIds) {
+      final int idsFrom, final IntHashSet mintedIds, final int[] renumberedFrom) {
     // The location index never evicts, so it will hold every live entry and is sized for exactly that: the hint is
     // the live count itself, NOT the classic size*4/3 load-factor pre-adjustment. ConcurrentHashMap's constructor
     // argument is an element-count estimate that it divides by the load factor itself (`initialCapacity +
@@ -1453,6 +1462,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // A renumbering compaction (issue #5870) already reset `nextId` to the dense live count before calling this,
     // so on that path the two operands are equal and the max is a no-op - the dense count IS the carried sequence.
     rebuilt.setNextId(Math.max(rebuilt.getNextId(), nextId.get()));
+    // before the swap: a reader that finds the new generation current finds the way to it from the one it holds ids of
+    residentLocations.replacedBy(rebuilt, renumberedFrom);
     residentLocations = rebuilt;
     // The search vector cache is keyed by vector id, and a renumbering compaction (issue #5870) hands every id to a
     // different record: a surviving entry would score graph nodes against the vector of whichever record held that
@@ -9727,7 +9738,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       if (anyDeleted && isTombstoned(delta.vectorId, locations))
         continue;
 
-      best.add(new Pair<>(bindRid(delta.rid), distance));
+      best.add(scoredNeighbor(delta.rid, delta.vectorId, locations, distance));
       if (best.size() > k)
         best.poll();
       heapFull = best.size() >= k;
@@ -9893,8 +9904,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final ScoreFunction.ApproximateScoreFunction pqScore = pqScoreFunction(scratch, queryVectorFloat);
     for (int j = 0; j < rescored; j++) {
       final int position = positions[j];
-      results.set(position, new Pair<>(results.get(position).getFirst(),
-          scoreToDistance(metadata.similarityFunction, pqScore.similarityTo(j))));
+      results.set(position, rescored(results.get(position), scoreToDistance(metadata.similarityFunction, pqScore.similarityTo(j))));
     }
 
     // Re-sort: rescoring moved rows on the axis the list is ordered by, so the ascending-distance contract this
@@ -10024,7 +10034,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final List<Pair<RID, Float>> results, final int[] ordinalMap, final RidHashSet seenRIDs,
       final TransactionVectorOverlay overlay) {
     final int vectorId = ordinalMap[ordinal];
-    final RID rid = vectorIndex().getRid(vectorId);
+    final VectorLocationIndex locations = vectorIndex();
+    final RID rid = locations.getRid(vectorId);
     if (rid == null)
       return false;
     if (seenRIDs.contains(rid))
@@ -10044,7 +10055,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (Float.isNaN(score))
       return false;
 
-    results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, score)));
+    results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, score)));
     return true;
   }
 
@@ -10059,7 +10070,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final int[] ordinalMap, final RidHashSet seenRIDs,
       final TransactionVectorOverlay overlay) {
     final int vectorId = ordinalMap[ordinal];
-    final RID rid = vectorIndex().getRid(vectorId);
+    final VectorLocationIndex locations = vectorIndex();
+    final RID rid = locations.getRid(vectorId);
     if (rid == null)
       return false;
     if (seenRIDs.contains(rid))
@@ -10071,7 +10083,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return false;
 
     final float score = scoreFunction.similarityTo(ordinal);
-    results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, score)));
+    results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, score)));
     return true;
   }
 
@@ -10473,7 +10485,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
     List<Pair<RID, Float>> reranked = List.of();
     for (int attempt = 0; attempt < BINARY_RERANK_MAX_ATTEMPTS; attempt++) {
       final List<Pair<RID, Float>> candidates = searchNeighbors(queryVector, candidatesToFetch, efSearch, allowedRIDs, guard);
-      reranked = rerankOnStoredVectors(queryVector, candidates, k, guard);
+      final boolean[] rankAgain = new boolean[1];
+      reranked = rerankOnStoredVectors(queryVector, candidates, k, guard, rankAgain);
+      // A candidate whose record was replaced by one that took its RID since the walk scored it is dropped, and the record that is
+      // there now has a vector of its own: the same walk again ranks it by that one (issue #15392)
+      if (rankAgain[0] && attempt + 1 < BINARY_RERANK_MAX_ATTEMPTS)
+        continue;
 
       final boolean answeredK = reranked.size() >= k;
       // The graph had fewer than the budget and none of them was dropped: the index simply holds fewer than k.
@@ -10502,7 +10519,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * whole record and a new array per candidate, for the {@code k * rerankOversample} candidates of every search.
    */
   private List<Pair<RID, Float>> rerankOnStoredVectors(final float[] queryVector, final List<Pair<RID, Float>> candidates, final int k,
-      final WorkGuard guard) {
+      final WorkGuard guard, final boolean[] rankAgain) {
     if (candidates.isEmpty())
       return candidates;
 
@@ -10520,8 +10537,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // (issue #11635): it is dropped here, where the stored vector is first scored as it is
         if (stored == null || isUnscorable(stored))
           continue;
-        reranked.add(new Pair<>(candidate.getFirst(),
-            FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored))));
+        // The stored vector is read by RID: one of a record that took the RID since the walk scored the candidate is the vector
+        // of another record, and the candidate goes as one whose record is gone does (issue #15392). A record re-embedded since
+        // stays, at the distance of the vector just read
+        final Pair<RID, Float> ranked = followRankedRecord(candidate);
+        if (ranked == null) {
+          rankAgain[0] |= canBeRankedAgain(candidate);
+          continue;
+        }
+        reranked.add(rescored(ranked, FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored))));
       }
       return null;
     });
@@ -10859,7 +10883,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
           final int ordinal = nodeScore.node;
           if (ordinal >= 0 && ordinal < ordinalMap.length) {
             final int vectorId = ordinalMap[ordinal];
-            final RID rid = vectorIndex().getRid(vectorId);
+            final VectorLocationIndex locations = vectorIndex();
+            final RID rid = locations.getRid(vectorId);
             if (rid != null) {
               // Post-filter by allowed RIDs (JVector may include entry node despite Bits filter)
               if (allowedRIDs != null && !allowedRIDs.isEmpty() && !allowedRIDs.contains(rid))
@@ -10869,7 +10894,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
               if (overlay != null && overlay.supersedes(rid))
                 continue;
 
-              results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, nodeScore.score)));
+              results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, nodeScore.score)));
             } else {
               skippedDeletedOrNull++;
             }
@@ -11245,15 +11270,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Read in place into one reused array, under one acquisition of the read lock, as the ungrouped rerank (issue #11298)
       final StoredVectorReader reader = storedVectorReader();
       final float[] scratch = new float[metadata.dimensions];
+      final boolean[] rankAgain = new boolean[1];
       final int rescored = getDatabase().executeInReadLock(() -> {
         int scored = 0;
         for (int i = 0; i < total; i++) {
           guard.checkPeriodically(i);
           final float[] stored = readRecordVectorArray(reader, approximate.get(i).getFirst(), scratch);
           // the record is gone, or its vector is one the index never scores (see rerankOnStoredVectors): its approximate distance
-          // cannot be ranked against the exact ones
+          // cannot be ranked against the exact ones. Nor can that of a record that took the RID since the walk scored the
+          // candidate (issue #15392)
           if (stored == null || isUnscorable(stored))
             continue;
+          final Pair<RID, Float> ranked = followRankedRecord(approximate.get(i));
+          if (ranked == null) {
+            rankAgain[0] |= canBeRankedAgain(approximate.get(i));
+            continue;
+          }
+          if (ranked != approximate.get(i))
+            approximate.set(i, ranked);
           distances[scored] = FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored));
           positions[scored] = i;
           scored++;
@@ -11271,12 +11305,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
           break;
         final int position = exact.poll();
         if (groups.admit(candidates.groupKeys.get(position)))
-          answer.add(new Pair<>(approximate.get(position).getFirst(), distance));
+          answer.add(rescored(approximate.get(position), distance));
       }
 
       // Short only because rescoring dropped records the widened walk had found: ask again past them. A walk that saw
       // everything it could reach already gave every candidate there is, and a wider cap would not add one.
       final boolean dropped = rescored < total;
+      // A dropped candidate whose RID another record took is ranked by the vector of that one by the same walk again (issue #15392)
+      if (rankAgain[0] && attempt + 1 < BINARY_RERANK_MAX_ATTEMPTS)
+        continue;
       if (groups.isFull() || !candidates.truncated || !dropped || oversample > Integer.MAX_VALUE / BINARY_RERANK_OVERSAMPLE)
         break;
       // Caps that already cover every vector of the index cannot be widened into more candidates, as in findNeighborsFromVector
@@ -11652,7 +11689,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Defensive post-filter: JVector may include the entry node despite Bits, and the LiveVectorBitsFilter has
       // already enforced the liveness + RID-whitelist contract, so we only need to re-check the RID whitelist here
       // for parity with findNeighborsFromVector.
-      state.admit(rid, distance);
+      state.admit(rid, vectorId, distance);
     }
   }
 
@@ -11700,7 +11737,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       state.drainDeltaUpTo(candidate.getSecond());
       if (state.isFull())
         break;
-      state.admit(candidate.getFirst(), candidate.getSecond());
+      state.admit(candidate.getFirst(), scoredVectorIdOf(candidate), candidate.getSecond());
     }
     // Whatever the allow-list still has in the delta buffer is further away than every ordinal scored above, so it
     // comes last - the same place the graph-walk plan puts it.
@@ -11841,7 +11878,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
      * pre-filter plans cannot answer the same grouped query differently depending only on which one a narrow
      * allow-list happened to route to.
      */
-    private void admit(final RID rid, final float distance) {
+    private void admit(final RID rid, final int vectorId, final float distance) {
       if (distance >= maxDistance)
         return;
       // Redundant for two of the three sources - scoreDeltaCandidates filters the cursor on the way in, and
@@ -11891,7 +11928,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       if (admitted != null)
         admitted.add(rid);
-      results.add(new Pair<>(bindRid(rid), distance));
+      results.add(scoredNeighbor(rid, vectorId, vectorIndex(), distance));
       if (rerankCandidates != null)
         rerankCandidates.groupKeys.add(groupKey);
     }
@@ -11910,7 +11947,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
           return;
         final float candidateDistance = deltaCursor.peekDistance();
         final int before = results.size();
-        admit(deltaSnapshot.get(deltaCursor.poll()).rid, candidateDistance);
+        final DeltaVectorEntry entry = deltaSnapshot.get(deltaCursor.poll());
+        admit(entry.rid, entry.vectorId, candidateDistance);
         if (results.size() > before)
           fromDelta++;
       }
@@ -12319,7 +12357,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
             final int ordinal = nodeScore.node;
             if (ordinal >= 0 && ordinal < pinnedOrdinalMap.length) {
               final int vectorId = pinnedOrdinalMap[ordinal];
-              final RID rid = vectorIndex().getRid(vectorId);
+              final VectorLocationIndex locations = vectorIndex();
+              final RID rid = locations.getRid(vectorId);
               if (rid != null) {
                 // The same parity re-check the exact path applies, for the rows the calling transaction
                 // superseded (issue #7378).
@@ -12329,7 +12368,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
                 }
                 // With a reranker the node score is the exact engine score; without one it is the PQ approximate score,
                 // on the engine's scale as well (issue #15216)
-                results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, nodeScore.score)));
+                results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, nodeScore.score)));
               } else {
                 skippedDeletedOrNull++;
               }
@@ -12582,9 +12621,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /**
    * An opaque token naming the numbering the ids {@link #liveVectorIdsOf} answers are in: the location index they are read from.
    * Every publication of the locations (a compaction, which renumbers every id, issue #5870, or a rebuild) puts in a new one, so
-   * two id sets are comparable only under the same token (issue #14881). A caller that keeps ids reads the token BEFORE them, and
-   * one that compares reads it AFTER the ids it compares: the field only moves forward, so an unchanged token proves both sets
-   * came from the same location index. The data file id does not: a compaction swaps the file before it publishes the new ids.
+   * two id sets are comparable only under the same token (issue #14881). The data file id does not tell: a compaction swaps the
+   * file before it publishes the new ids. A search result does not compare ids itself: it remembers the id it was scored by and
+   * {@link #isStillRanked} follows it across the publications (issue #15392).
    */
   public Object vectorIdNumbering() {
     return vectorIndex();
@@ -12592,10 +12631,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   /**
    * The ids of the live vectors of {@code rid} in the committed index, empty when it holds none, under the same rules as
-   * {@link #hasLiveVector(RID)}. They tell a record from one that took its RID later (issue #14881): a delete takes the ids of its
-   * record out of the index in the commit that deletes it, and an insert is given ids of its own, so a caller that hands a search
-   * result on without reading its record keeps them, reads the record, and compares them again. A compaction renumbers every id
-   * (issue #5870), so the caller keeps {@link #vectorIdNumbering()} as well and compares only ids of one numbering.
+   * {@link #hasLiveVector(RID)}. A delete takes the ids of its record out of the index in the commit that deletes it, and an
+   * insert is given ids of its own, so the ids tell a record from one that took its RID later (issue #14881); a search result is
+   * told so by the id it was scored by ({@link #isStillRanked}), not by these. A compaction renumbers every id (issue #5870),
+   * so ids are comparable only under one {@link #vectorIdNumbering()}.
    */
   public int[] liveVectorIdsOf(final RID rid) {
     final int[] ids = vectorIndex().getVectorIdsForRid(rid);
@@ -12852,11 +12891,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
     lock.writeLock().lock();
     try {
+      // A removed record that the batch gives a vector again is re-embedded, not gone: its RID stays its own (issue #15392)
+      final RidHashSet replaced = new RidHashSet(ridsList.size());
+      for (int i = 0; i < ridsList.size(); i++)
+        replaced.add(ridsList.get(i));
+      replacedInReplay = replaced;
       // the write lock is reentrant: each removal takes it again, and finds the locations materialised above
       for (int i = 0; i < removedRids.size(); i++)
         remove(null, removedRids.get(i), true);
       putBatchUnderLock(keysList, ridsList);
     } finally {
+      replacedInReplay = null;
       lock.writeLock().unlock();
     }
 
@@ -13698,7 +13743,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         final VectorLocationIndex locations = vectorIndex();
         // Whatever ids it finds: a record whose vector a rebuild recovered from the record alone has no id here to find (issue #13148)
         trackRemovalForRebuild(rid);
-        for (final int vectorId : locations.getVectorIdsForRid(rid)) {
+        final int[] removedIds = locations.getVectorIdsForRid(rid);
+        // Before the tombstones: the RID is free for another record once this commit concludes, unless the same replay gives the
+        // record its new vector (issue #15392)
+        if (removedIds.length > 0 && (replacedInReplay == null || !replacedInReplay.contains(rid)))
+          recordVacated(rid);
+        for (final int vectorId : removedIds) {
           if (locations.isLocationOf(vectorId, rid)) {
             // Read the location BEFORE the tombstone releases it: un-tombstoning has to restore the exact offset,
             // and after markDeleted() it is no longer readable from the index (issue #7931).
@@ -13957,6 +14007,195 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private RID bindRid(final RID rid) {
     return rid instanceof DatabaseRID ? rid : getDatabase().newRID(rid.getBucketId(), rid.getPosition());
+  }
+
+  /**
+   * A neighbour that remembers the vector the search scored for it (issue #15392): its id, and the generation of the location
+   * index the id was read from. The generation and not the location index: a caller can keep a neighbour for as long as it
+   * likes, and must not keep a replaced location index, and through it every later one, alive with it. The search maps the vector to its RID while it holds the read lock, and the caller reads the record later: a
+   * commit in between can delete the record and give its RID to another, or give the record another vector, and the RID alone
+   * cannot tell. {@link #isStillRanked} can, from the id. To every other reader it is the pair it always was.
+   */
+  private static final class ScoredNeighbor extends Pair<RID, Float> {
+    private final LSMVectorIndex                 index;
+    private final VectorLocationIndex.Generation generation;
+    private final int                            vectorId;
+    /** {@link #vacancies} when the vector was scored: a RID vacated later is of another record, see {@link #recordVacated}. */
+    private final long                           vacanciesWhenScored;
+
+    private ScoredNeighbor(final RID rid, final Float distance, final LSMVectorIndex index,
+        final VectorLocationIndex.Generation generation, final int vectorId, final long vacanciesWhenScored) {
+      super(rid, distance);
+      this.index = index;
+      this.generation = generation;
+      this.vectorId = vectorId;
+      this.vacanciesWhenScored = vacanciesWhenScored;
+    }
+  }
+
+  /** Slots of {@link #vacatedAt}: a power of two. 8 KB an index, and a false "vacated" for one RID in 1024 vacated meanwhile. */
+  private static final int VACANCY_SLOTS = 1024;
+
+  /**
+   * Counts the times a record left this index for good: its vectors tombstoned by a commit that gives its RID no new one (a
+   * delete, or an update that takes the vector away), as opposed to an update that replaces the vector, where the record stays.
+   * With {@link #vacatedAt} it tells, for a search result whose scored vector is no longer live, a record an update re-embedded
+   * (the RID still names the record the search ranked, issue #13229) from a RID that was freed and can have been taken by another
+   * record since (issue #15392). The two cannot be told from the locations: both leave the RID with a vector of another id.
+   * <p>
+   * Kept by the index and not by the location index, so it runs on across a compaction or a rebuild. Never persisted: a search
+   * result does not outlive the process.
+   */
+  private final AtomicLong      vacancies = new AtomicLong();
+  /**
+   * For each slot a RID hashes to, the value {@link #vacancies} took when a RID of the slot was last vacated; 0 for never. A
+   * RID whose slot holds a value above the one a search result was scored at may have been vacated since: the answer is exact
+   * for "not vacated" and errs to "vacated" when another RID of the slot was, which costs the result a new search and never a
+   * wrong record. Written with the write lock held, BEFORE the tombstone, so a lock-free reader that finds the vector gone
+   * finds the stamp.
+   */
+  private final AtomicLongArray vacatedAt = new AtomicLongArray(VACANCY_SLOTS);
+  /** The RIDs the commit replay in progress gives a new vector to, so their removal is no vacancy. Guarded by the write lock. */
+  private RidHashSet            replacedInReplay;
+
+  private static int vacancySlot(final RID rid) {
+    return rid.hashCode() & (VACANCY_SLOTS - 1);
+  }
+
+  /**
+   * Notes that the vectors of {@code rid} are about to be tombstoned and the RID given no new one, see {@link #vacancies}.
+   * Called with the write lock held, before the first tombstone.
+   */
+  private void recordVacated(final RID rid) {
+    vacatedAt.set(vacancySlot(rid), vacancies.incrementAndGet());
+  }
+
+  private boolean mayHaveBeenVacatedSince(final RID rid, final long vacanciesThen) {
+    return vacatedAt.get(vacancySlot(rid)) > vacanciesThen;
+  }
+
+  /**
+   * The neighbour of a search for the vector {@code vectorId} of {@code locations}. A row the calling transaction has queued and
+   * not committed has no id in the committed index and nothing to be told from: it is a plain pair.
+   */
+  private Pair<RID, Float> scoredNeighbor(final RID rid, final int vectorId, final VectorLocationIndex locations,
+      final float distance) {
+    final RID bound = bindRid(rid);
+    return vectorId < 0 ? new Pair<>(bound, distance) : new ScoredNeighbor(bound, distance, this, locations.generation(), vectorId, vacancies.get());
+  }
+
+  /** {@code neighbor} at another distance (a rerank, a score on another scale): the same vector, so it keeps what it remembers. */
+  private static Pair<RID, Float> rescored(final Pair<RID, Float> neighbor, final float distance) {
+    return neighbor instanceof final ScoredNeighbor scored ?
+        new ScoredNeighbor(scored.getFirst(), distance, scored.index, scored.generation, scored.vectorId, scored.vacanciesWhenScored) :
+        new Pair<>(neighbor.getFirst(), distance);
+  }
+
+  /** The id of the vector the search scored for {@code neighbor}, or {@link TransactionVectorOverlay#PENDING_VECTOR_ID}. */
+  private static int scoredVectorIdOf(final Pair<RID, Float> neighbor) {
+    return neighbor instanceof final ScoredNeighbor scored ? scored.vectorId : TransactionVectorOverlay.PENDING_VECTOR_ID;
+  }
+
+  /**
+   * Whether the vector a search scored for {@code neighbor} is still the live vector of its RID (issue #15392). Asked AFTER the
+   * record was read: a delete takes the vector of its record out of the index in the commit that deletes it, and an update that
+   * gives the record another vector tombstones the old one, so a vector still live after the read proves the read found the
+   * record the search ranked, with the vector it was ranked by. A "no" means the distance of the neighbour is that of no vector
+   * the record at the RID has: the record was deleted, replaced by one that took its RID, or re-embedded.
+   * <p>
+   * The id is followed through every publication of the locations since the search: a compaction renumbers it (issue #5870), a
+   * rebuild keeps it. Only locations replaced by ones that cannot be reached from them (an index dropped, a load started over)
+   * tell nothing, and the neighbour is then taken as ranked, as it was before the check existed.
+   * <p>
+   * True for a neighbour that remembers no vector: a row the calling transaction wrote, which is answered from the transaction,
+   * or a pair no search of an {@code LSMVectorIndex} made.
+   */
+  public static boolean isStillRanked(final Pair<RID, Float> neighbor) {
+    return !(neighbor instanceof final ScoredNeighbor scored) || scored.index.holdsScoredVector(scored);
+  }
+
+  /**
+   * {@code neighbor} as long as its RID names the record the search ranked, or null once it may not (issue #15392). Asked AFTER
+   * the record was read, by whoever answers the record with the distance of the neighbour:
+   * <ul>
+   *   <li>the vector the search scored is still the live vector of the RID ({@link #isStillRanked}): the neighbour itself;</li>
+   *   <li>an update gave the record another vector since: the record is the one ranked, and is not dropped from an answer for
+   *   having been re-embedded while it was searched (issue #13229). The neighbour comes back bound to the vector the record has
+   *   now, at the distance it was ranked by, so a later {@link #isStillRanked} is asked of that one;</li>
+   *   <li>the vectors of the RID were tombstoned and the RID given no new one in the same commit (a delete), whatever holds the
+   *   RID now, or the index holds no vector for it: null. The record read is gone, or is another one that took the RID, and
+   *   its content must not be answered under this distance. See {@link #canBeRankedAgain}.</li>
+   * </ul>
+   * A neighbour that remembers no vector is answered as it is.
+   * <p>
+   * On a node that applies replicated pages every tombstone reads as a delete: the pages do not say which commit wrote them, so
+   * a record re-embedded there is searched again ({@link #canBeRankedAgain}) instead of followed.
+   */
+  public static Pair<RID, Float> followRankedRecord(final Pair<RID, Float> neighbor) {
+    return neighbor instanceof final ScoredNeighbor scored ? scored.index.follow(scored) : neighbor;
+  }
+
+  private Pair<RID, Float> follow(final ScoredNeighbor neighbor) {
+    if (holdsScoredVectorNow(neighbor))
+      return neighbor;
+    // Under the read lock: a commit replaces a vector, and a rebuild fills the generation it publishes, with the write lock held
+    lock.readLock().lock();
+    try {
+      if (holdsScoredVectorNow(neighbor))
+        return neighbor;
+      final RID rid = neighbor.getFirst();
+      final VectorLocationIndex locations = vectorIndex();
+      final int[] ids = locations.getVectorIdsForRid(rid);
+      if (ids.length == 0 || mayHaveBeenVacatedSince(rid, neighbor.vacanciesWhenScored))
+        return null;
+      int latest = ids[0];
+      for (int i = 1; i < ids.length; i++)
+        latest = Math.max(latest, ids[i]);
+      return new ScoredNeighbor(rid, neighbor.getSecond(), this, locations.generation(), latest, vacancies.get());
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /**
+   * Whether a new search can rank the record at the RID of {@code neighbor}, which {@link #followRankedRecord} just refused: the
+   * index holds a vector for the RID, of a record that took it (or of the record itself, where a re-embedding cannot be told from
+   * a delete). A search that drops the neighbour asks this to tell it from a record that is simply gone, and searches again
+   * instead of answering without a record that is there, by the distance of the vector it has.
+   */
+  public static boolean canBeRankedAgain(final Pair<RID, Float> neighbor) {
+    return neighbor instanceof final ScoredNeighbor scored && scored.index.hasLiveVector(scored.getFirst());
+  }
+
+  private boolean holdsScoredVector(final ScoredNeighbor neighbor) {
+    if (holdsScoredVectorNow(neighbor))
+      return true;
+    // A "no" is asked again under the read lock, as in hasLiveVector: a commit moves the locations while it holds the write lock,
+    // and a rebuild publishes a generation it is still filling from the one it replaces
+    lock.readLock().lock();
+    try {
+      return holdsScoredVectorNow(neighbor);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  private boolean holdsScoredVectorNow(final ScoredNeighbor neighbor) {
+    // read first: the generations only move forward, so the walk from the neighbour's own reaches this one or a later one
+    final VectorLocationIndex current = vectorIndex();
+    final VectorLocationIndex.Generation currentGeneration = current.generation();
+    VectorLocationIndex.Generation generation = neighbor.generation;
+    int vectorId = neighbor.vectorId;
+    while (generation != currentGeneration) {
+      final VectorLocationIndex.Succession succession = generation.succession();
+      if (succession == null)
+        return true;
+      vectorId = succession.idOf(vectorId);
+      if (vectorId < 0)
+        return false;
+      generation = succession.successor();
+    }
+    return current.isLocationOf(vectorId, neighbor.getFirst());
   }
 
   public String getComponentName() {
@@ -15917,8 +16156,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
           // A tombstone is the removal of the record on a node that does not replay the commit itself: a rebuild running here
           // must know it as remove() lets it know (issue #13148)
-          if (deleted)
+          if (deleted) {
             trackRemovalForRebuild(rid);
+            // Before the tombstone. A page does not say whether the commit that wrote it gave the record another vector, so a
+            // tombstone that takes a live vector away reads as a delete here (issue #15392, see followRankedRecord)
+            if (locations.isLive(id))
+              recordVacated(rid);
+          }
 
           // Update VectorLocationIndex with this entry's absolute file offset
           // LSM semantics: later entries override earlier ones
