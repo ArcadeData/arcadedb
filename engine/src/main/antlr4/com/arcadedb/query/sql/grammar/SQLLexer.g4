@@ -89,6 +89,14 @@ DESC: D E S C;
 LIMIT: L I M I T;
 SKIP_KW: S K I P;
 OFFSET: O F F S E T;
+// the SQL:2008 row-limiting clause, FETCH { FIRST | NEXT } [n] { ROW | ROWS } ONLY (issue #13772). The parser's identifier rule
+// takes every one of them, so a property, an alias or a function (first()) spelled like one keeps working
+FETCH: F E T C H;
+FIRST: F I R S T;
+NEXT: N E X T;
+ROW: R O W;
+ROWS: R O W S;
+ONLY: O N L Y;
 TIMEOUT: T I M E O U T;
 
 // Control Flow Keywords

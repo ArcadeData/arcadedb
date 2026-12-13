@@ -26,6 +26,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.ResultRowCapScope;
 import com.arcadedb.query.facet.FacetResults;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
@@ -89,9 +90,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
   /**
    * A SQL {@code IMPORT DATABASE} commits its own batches, so it runs without the auto-commit wrapper (issue #11728): inside it
    * the importer took the wrapper for its caller's transaction, which it never commits piecemeal (#6561), and held the whole
-   * import in memory until it ended. The text is probed first, so every other command pays a prefix test and nothing more; the
-   * parsed statement then decides, through the statement cache the execution reads too (both parse the trimmed text). A command that does not parse is left to
-   * the execution, which reports its error.
+   * import in memory until it ended. {@code REBUILD TYPE ... WITH repartition} and {@code ALTER TYPE ... WITH repartition} go
+   * without it too (#14703): they clear {@code needsRepartition} only in a transaction of their own. The text is probed first, so
+   * every other command pays a prefix test and nothing more; the parsed statement then decides, through the statement cache the
+   * execution reads too (both parse the trimmed text). A command that does not parse is left to the execution, which reports its
+   * error.
    */
   @Override
   protected boolean managesItsOwnTransactions(final DatabaseInternal database, final JSONObject payload) {
@@ -102,7 +105,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
     if (command == null)
       return false;
 
-    if (!command.regionMatches(true, skipLeadingSpaceAndComments(command), "import", 0, 6))
+    // A repartition (REBUILD TYPE or ALTER TYPE ... WITH repartition) clears needsRepartition only outside a caller's
+    // transaction (#14703)
+    final int start = skipLeadingSpaceAndComments(command);
+    if (!command.regionMatches(true, start, "import", 0, 6) && !command.regionMatches(true, start, "rebuild", 0, 7)
+        && !command.regionMatches(true, start, "alter", 0, 5))
       return false;
 
     try {
@@ -260,7 +267,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
     final QueryProfile profile = new QueryProfile();
     QueryProfile.pushCurrent(profile);
-    try {
+    // The heap the buffered answer takes, charged to the budget the queries share: given back here, or when the answer has been sent
+    try (final ResponseHeap heap = new ResponseHeap("HTTP response")) {
 
     // Issue #3864 follow-up: use the optimized toMap so JSON numeric arrays (e.g. vector
     // embeddings inside `params.batch[*].vector`) are returned as primitive double[]/long[]
@@ -425,7 +433,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
           final long serializationStart = System.nanoTime();
           outcome = serializeResultSetBounded(database, serializer, limit, maxResultRows, response, qResult,
-              includeTypeHints);
+              includeTypeHints, heap);
           reportExplainPlan(response, executionPlan);
           profile.addSerializationNanos(System.nanoTime() - serializationStart);
         } else {
@@ -439,7 +447,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
             // which is left as written and therefore gets no pushed-down bound - could materialize an
             // arbitrary number of rows here (issue #5719). One row above the cap, as the pushdown does, so
             // the truncation stays detectable.
-            qResult = materializeResultSet(qResult, truncationProbeLimit(applyMaxResultRows(limit, maxResultRows)));
+            qResult = materializeResultSet(qResult, truncationProbeLimit(applyMaxResultRows(limit, maxResultRows)), heap);
           }
           profile.addEngineNanos(System.nanoTime() - engineStart);
 
@@ -460,7 +468,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
           }
 
           outcome = serializeResultSetBounded(database, serializer, limit, maxResultRows, response, qResult,
-              includeTypeHints);
+              includeTypeHints, heap);
 
           if (qResult != null) {
             final var qStats = qResult.getStatistics();
@@ -470,7 +478,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
           if (qResult != null && qResult.getExecutionPlan().isPresent() &&
               (profileExecution != null ||
-                  command.regionMatches(true, 0, "PROFILE ", 0, 8))) {
+                  OpenCypherQueryEngine.startsWithPlanKeyword(command, OpenCypherQueryEngine.PROFILE))) {
             final var executionPlan = qResult.getExecutionPlan().get();
             response.put("explain", executionPlan.prettyPrint(0, 2));
             response.put("explainPlan", executionPlan.toResult().toJSON());
@@ -489,7 +497,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
         recordServerProfile(database.getName(), language, command, profile, qResult);
 
-        return new ExecutionResponse(200, response.toString());
+        return new ExecutionResponse(200, response.toString()).holding(heap, exchange);
       } finally {
         if (qResult != null)
           qResult.close();
@@ -535,12 +543,16 @@ public class PostCommandHandler extends AbstractQueryHandler {
    * @param maxRows how many rows to drain at most, {@code 0} or less for all of them. Rows past it are dropped
    *                with the source, which is safe only because the caller sizes it above the cap the response
    *                will honor: what is dropped here would have been dropped by the serializer anyway.
+   * @param heap    what the rows held are charged to, until the response is gone
    */
-  private static ResultSet materializeResultSet(final ResultSet source, final int maxRows) {
+  private static ResultSet materializeResultSet(final ResultSet source, final int maxRows, final ResponseHeap heap) {
     try {
       final List<Result> rows = new ArrayList<>();
-      while (source.hasNext() && (maxRows <= 0 || rows.size() < maxRows))
-        rows.add(source.next());
+      while (source.hasNext() && (maxRows <= 0 || rows.size() < maxRows)) {
+        final Result row = source.next();
+        heap.add(row);
+        rows.add(row);
+      }
 
       final Optional<ExecutionPlan> plan = source.getExecutionPlan();
       final int statementLimit = source.getStatementLimit();

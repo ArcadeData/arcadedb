@@ -32,9 +32,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.ProfiledLimitScope;
-import com.arcadedb.query.sql.executor.IteratorResultSet;
-import com.arcadedb.query.sql.executor.Result;
-import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.DocumentType;
@@ -80,7 +78,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.logging.Level;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static de.bwaldvogel.mongo.backend.Utils.markOkay;
@@ -130,6 +127,17 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   private static final Set<String>  MONGO_UPDATE_OPERATORS          = Set.of("$currentDate", "$min", "$max", "$mul", "$rename",
       "$setOnInsert", "$addToSet", "$pop", "$pull", "$push", "$pullAll", "$bit");
   /**
+   * The stages the bundled library offers and this database cannot run soundly, refused as not implemented:
+   * <ul>
+   *   <li>{@code $out} and {@code $merge} write a collection through {@code createCollectionOrThrowIfExists} and
+   *   {@code moveCollection}, which this wrapper does not implement;</li>
+   *   <li>{@code $graphLookup} walks the field it follows from the document and not the {@code startWith} the pipeline gives, and
+   *   remembers no document it has visited: a document that names itself, or any cycle, recurses until the stack of the server runs
+   *   out, and a document reached by two paths is answered twice.</li>
+   * </ul>
+   */
+  private static final Set<String>  UNSUPPORTED_STAGES                = Set.of("$out", "$merge", "$graphLookup");
+  /**
    * The codes of a refusal mongod reports as an entry of {@code writeErrors} of an {@code insert} or {@code update}, going on with the
    * other statements (issue #11444): the statement's own documents or values are refused (BadValue, FailedToParse, TypeMismatch,
    * PathNotViable, ImmutableField, DocumentValidationFailure, NotImplemented, DuplicateKey, a malformed {@code $and}/{@code $or},
@@ -145,7 +153,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   protected final MongoDBProtocolPlugin              plugin;
   protected final MongoBackend                       backend;
   protected final Map<String, MongoCollection<Long>> collections    = new ConcurrentHashMap();
-  protected final Map<Channel, List<Document>>       lastResults    = new ConcurrentHashMap();
   protected final CursorRegistry                     cursorRegistry = new CursorRegistry();
   /** The cursors of the {@code find} commands that left rows for a {@code getMore}, by id. */
   private final Map<Long, MongoFindCursor>           findCursors    = new ConcurrentHashMap<>();
@@ -209,13 +216,52 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   @Override
   public void handleClose(final Channel channel) {
     // THIS IS CALLED FROM THE CLIENT TO FREE CONNECTION RESOURCES. DO NOT CLOSE THE DATABASE BECAUSE OTHER CONNECTIONS MAY
-    // NEED IT. ONLY THE CLOSING CHANNEL'S STATE MUST BE REMOVED: THE COLLECTION CACHE AND OTHER CONNECTIONS' RESULTS ARE
-    // SHARED ACROSS ALL CLIENTS (THIS WRAPPER IS CACHED PER-DATABASE IN THE BACKEND).
-    lastResults.remove(channel);
+    // NEED IT: THE COLLECTION CACHE IS SHARED ACROSS ALL CLIENTS (THIS WRAPPER IS CACHED PER-DATABASE IN THE BACKEND), AND THE
+    // WRAPPER KEEPS NO STATE OF ITS OWN PER CONNECTION.
     // THE CURSORS OF A FIND ARE NOT TIED TO A CONNECTION, AS MONGOD'S ARE NOT: A DRIVER CLOSES CONNECTIONS OF ITS POOL WHILE A CLIENT
     // IS STILL READING A CURSOR (A POOL CLEARED BY AN ERROR ON ANOTHER CONNECTION, maxIdleTimeMS), AND READS THE NEXT BATCH ON
     // ANOTHER ONE. WHAT A CLIENT ABANDONS IS CLOSED BY THE IDLE TIMEOUT, WHICH A CLOSED CONNECTION IS A CHANCE TO CHECK
     purgeIdleCursorsOnce(System.nanoTime());
+  }
+
+  /** What runs a command of the database. */
+  @FunctionalInterface
+  private interface CommandHandler {
+    Document run(MongoDBDatabaseWrapper wrapper, Channel channel, Document document, Oplog opLog, long quota) throws MongoServerException;
+  }
+
+  /** A command and its handler: the name is the one {@code mongod} spells, which is also the key of its {@link MongoCommandFields} table. */
+  private record Route(String name, CommandHandler handler) {
+  }
+
+  /**
+   * The commands this database runs itself, by name whatever its case. {@link #handleCommand} checks the fields of each against
+   * its {@link MongoCommandFields} table before the handler runs, so a command cannot be added here and acknowledge the fields it
+   * does not read (issue #12625: {@code insert} and {@code createIndexes} were dispatched and never checked).
+   */
+  private static final Map<String, Route> ROUTES = routes(
+      new Route("find", (wrapper, channel, document, opLog, quota) -> wrapper.find(document, quota)),
+      new Route("create", (wrapper, channel, document, opLog, quota) -> wrapper.createCollection(document)),
+      new Route("count", (wrapper, channel, document, opLog, quota) -> wrapper.countCollection(document)),
+      new Route("insert", (wrapper, channel, document, opLog, quota) -> wrapper.insertDocument(document)),
+      new Route("delete", (wrapper, channel, document, opLog, quota) -> wrapper.deleteDocuments(document)),
+      new Route("update", (wrapper, channel, document, opLog, quota) -> wrapper.updateDocuments(document)),
+      new Route("aggregate", (wrapper, channel, document, opLog, quota) -> wrapper.aggregateCollection(document, opLog, quota)),
+      new Route("createIndexes", (wrapper, channel, document, opLog, quota) -> wrapper.createIndexes(document)));
+
+  private static Map<String, Route> routes(final Route... routes) {
+    final Map<String, Route> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    for (final Route route : routes)
+      byName.put(route.name, route);
+    return Collections.unmodifiableMap(byName);
+  }
+
+  /** The commands {@link #handleCommand} dispatches: read by the census of their field tables (issue #12625). */
+  static Set<String> commands() {
+    final Set<String> names = new HashSet<>();
+    for (final Route route : ROUTES.values())
+      names.add(route.name);
+    return names;
   }
 
   @Override
@@ -231,31 +277,21 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // THE SQL STATEMENTS THE COMMAND READS THROUGH ARE A PART OF IT: NONE TAKES THE QUOTA AS ITS LIMIT (ISSUE #13087)
     ProfiledLimitScope.enter();
     try {
-      if ("find".equalsIgnoreCase(command))
-        return find(document, quota);
-      else if ("create".equalsIgnoreCase(command))
-        return createCollection(document);
-      else if ("count".equalsIgnoreCase(command))
-        return countCollection(document);
-      else if ("insert".equalsIgnoreCase(command))
-        return insertDocument(channel, document);
-      else if ("delete".equalsIgnoreCase(command))
-        return deleteDocuments(document);
-      else if ("update".equalsIgnoreCase(command))
-        return updateDocuments(document);
-      else if ("aggregate".equalsIgnoreCase(command))
-        return aggregateCollection(command, document, opLog, quota);
-      else if ("createIndexes".equalsIgnoreCase(command))
-        return createIndexes(document);
-      else {
+      final Route route = ROUTES.get(command);
+      if (route == null) {
         // a client's request, not a server fault: the operator learns which commands clients ask for, without the document, which can
-        // carry stored data
-        LogManager.instance().log(this, Level.INFO, "Received unsupported command '%s' from MongoDB client", null, command);
+        // carry stored data. The name is the client's own, shown with printable characters only
+        final String shown = MongoWireText.clean(command);
+        LogManager.instance().log(this, Level.INFO, "Received unsupported command '%s' from MongoDB client", null, shown);
         // what mongod answers a command it does not have, and what drivers detect a command missing from a server by (issue #11449)
-        throw new MongoServerError(COMMAND_NOT_FOUND, "CommandNotFound", "no such command: '" + command + "'");
+        throw new MongoServerError(COMMAND_NOT_FOUND, "CommandNotFound", "no such command: '" + shown + "'");
       }
+      // a field the command would not read is refused, not ignored: the answer would be the one of another command (issue #11778).
+      // Refused here, before any handler runs, so that no command can be routed without its fields being checked (issue #12625)
+      MongoCommandFields.check(route.name, document);
+      return route.handler.run(this, channel, document, opLog, quota);
     } catch (final Exception e) {
-      throw wireException("Error on executing MongoDB '" + command + "' command", e);
+      throw wireException("Error on executing MongoDB '" + MongoWireText.clean(command) + "' command", e);
     } finally {
       ProfiledLimitScope.exit();
     }
@@ -277,11 +313,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return database instanceof DatabaseInternal internal ? internal.getResultSetLimit() : -1L;
   }
 
-  /** The documents of an answer, cut at the quota of the user's groups: {@code documents} itself when it holds no more. */
-  private static List<Document> capped(final List<Document> documents, final long quota) {
-    return quota < 0 || documents.size() <= quota ? documents : new ArrayList<>(documents.subList(0, (int) quota));
-  }
-
+  /**
+   * The documents a query of the {@code mongo} query language selects, read from the collection as the caller consumes the rows: a
+   * caller that stops early (the row limit of an HTTP request) never reads the rest, and the rows are not held in memory together.
+   */
   public ResultSet query(final String query) throws MongoServerException {
     final JSONObject queryJson = new JSONObject(query);
 
@@ -295,18 +330,39 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final MongoQuery mongoQuery = new MongoQuery(null, null, getFullCollectionNamespace(collection), numberToSkip, numberToReturn,
         transformedQuery, null);
 
-    final QueryResult result = handleQuery(mongoQuery);
+    return new MongoCursorResultSet(openQueryCursor(mongoQuery));
+  }
 
-    // TRANSFORM THE RESULT INTO ARCADEDB RESULT SET
-    final IteratorResultSet resultset = new IteratorResultSet(result.iterator()) {
-      @Override
-      public Result next() {
-        final Map doc = (Map) ResultInternal.wrap(super.next().getProperty("value"));
-        return new ResultInternal(doc);
+  /**
+   * The cursor over the documents a query selects, for a caller that consumes them as it goes: what {@link #runQuery} answers whole,
+   * under the same quota. Opened inside the {@link ProfiledLimitScope}, as the cursor of a {@code find} is: the SQL statement it runs
+   * must not take the quota as its LIMIT.
+   */
+  private MongoFindCursor openQueryCursor(final MongoQuery query) throws MongoServerException {
+    purgeIdleCursorsOnce(System.nanoTime());
+    final long quota = profiledLimit();
+    ProfiledLimitScope.enter();
+    try {
+      if (!(getCollection(query.getCollectionName()) instanceof MongoDBCollectionWrapper collection))
+        return MongoFindCursor.empty();
+
+      final int numSkip = query.getNumberToSkip();
+      if (quota == 0) {
+        // NO DOCUMENT IS ANSWERED, AND 0 MEANS NO LIMIT TO THE COLLECTION: THE QUERY STILL RUNS, FOR ONE ROW, SO A MALFORMED ONE IS REFUSED
+        final MongoFindCursor probe = collection.openCursor(new QueryParameters(query.getQuery(), numSkip, 1), null);
+        try {
+          probe.takeBatch(1, MongoFindCursor.MAX_BATCH_BYTES);
+        } finally {
+          probe.close();
+        }
+        return MongoFindCursor.empty();
       }
-    };
-
-    return resultset;
+      return collection.openCursor(new QueryParameters(query.getQuery(), numSkip, tighterLimit(query.getNumberToReturn(), quota)), null);
+    } catch (final Exception e) {
+      throw wireException("Error on executing MongoDB query", e);
+    } finally {
+      ProfiledLimitScope.exit();
+    }
   }
 
   private Document json2Document(final JSONObject map) {
@@ -354,7 +410,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    */
   private QueryResult runQuery(final MongoQuery query, final long quota) throws MongoServerException {
     try {
-      this.clearLastStatus(query.getChannel());
       final String collectionName = query.getCollectionName();
       final MongoCollection<Long> collection = getCollection(collectionName);
       if (collection == null) {
@@ -387,7 +442,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
   /**
    * Wraps a failure so the client is told whose fault it was (issue #5628). Every failure used to become a bare
-   * {@link MongoServerException}, and {@link #putLastError} can only emit {@code code}/{@code codeName} for a
+   * {@link MongoServerException}, and a reply can only carry {@code code}/{@code codeName} of a
    * {@link MongoServerError} - so a caller who divided by zero or hit a unique index got an uncoded error
    * indistinguishable from the server having broken.
    * <p>
@@ -447,14 +502,18 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     };
   }
 
-  private Document aggregateCollection(final String command, final Document document, final Oplog oplog, final long quota)
-      throws MongoServerException {
-    MongoCommandFields.check("aggregate", document);
+  private Document aggregateCollection(final Document document, final Oplog oplog, final long quota) throws MongoServerException {
     final String collectionName = document.get("aggregate").toString();
-    // like MongoDB, a pipeline over a collection that does not exist is answered with no documents (countDocuments is one). A
-    // pipeline that writes ($out, $merge) is not read-only: it keeps failing on the missing collection, as it always did
+    // a stage this database cannot run is refused before the collection or any document is looked at, so the answer is the same whether
+    // the collection exists or not, and a stage nested in a $facet or in the pipeline of a $lookup is refused as one at the top is
+    final String unsupported = unsupportedStage(document.get("pipeline"));
+    if (unsupported != null)
+      throw new MongoServerError(NOT_IMPLEMENTED, "NotImplemented", "The " + unsupported + " stage is not supported by ArcadeDB");
+
+    // like MongoDB, a pipeline over a collection that does not exist is answered with no documents (countDocuments is one). A change
+    // stream is not a read of what is there: it keeps failing on the missing collection, as it always did
     if (!database.getSchema().existsType(collectionName)) {
-      if (writesTo(document.get("pipeline")) || startsWithChangeStream(document.get("pipeline")))
+      if (startsWithChangeStream(document.get("pipeline")))
         throw new MongoServerError(26, "NamespaceNotFound", "ns does not exist: " + getFullCollectionNamespace(collectionName));
       // accepted deviation: a stage that needs no input collection ($documents, $collStats) answers empty here
       // the pipeline is still validated: a malformed stage is an error whether or not the collection exists
@@ -478,9 +537,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Aggregation aggregation = Aggregation.fromPipeline(pipeline, plugin, this, collection, oplog);
     aggregation.validate(document);
 
-    // THE PIPELINE RUNS OVER EVERY DOCUMENT, A STAGE THAT WRITES ($out, $merge) INCLUDED: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
-    return firstBatchCursorResponse(collectionName, "firstBatch", capped(computeResult(aggregation, pipeline, collection, oplog), quota),
-        0);
+    // THE PIPELINE RUNS OVER EVERY DOCUMENT: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
+    return firstBatchCursorResponse(collectionName, "firstBatch", computeResult(aggregation, pipeline, collection, oplog, quota), 0);
   }
 
   /**
@@ -489,36 +547,53 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * two {@code $match} run as the library runs them, on the stream the previous part produced; the failures are reported as
    * {@link Aggregation#computeResult()} reports them. A {@code $match} nested in a sub-pipeline ({@code $facet}, {@code $lookup},
    * {@code $unionWith}) is still the library's.
+   * <p>
+   * The collection is read as the stages consume it, so a pipeline that keeps little (a count, a group, a limit) never holds the
+   * collection. What is held is counted against the heap limits, as the buffers of the SQL operations are: the documents a
+   * {@code $sort} takes in, which it all holds, and the documents of the answer. The pipeline runs over every document: only the
+   * answer is cut at the quota.
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
-      final Oplog oplog) {
-    boolean matches = false;
-    for (final Document stage : pipeline)
-      if (stage.get("$match") instanceof Document) {
-        matches = true;
-        break;
-      }
-    if (!matches)
-      return aggregation.computeResult();
-
+      final Oplog oplog, final long quota) {
     // a malformed $match is refused before any document is read, as mongod refuses it when it parses the pipeline
     for (final Document stage : pipeline)
       if (stage.size() == 1 && stage.get("$match") instanceof Document query)
         new MongoQueryMatcher().validate(query);
 
+    final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
+    final Stream<Document> input = collection.queryAllAsStream();
     try {
-      Stream<Document> stream = collection.queryAllAsStream();
+      Stream<Document> stream = input;
       List<Document> segment = new ArrayList<>();
+      boolean split = false;
       for (final Document stage : pipeline) {
         if (stage.size() == 1 && stage.get("$match") instanceof Document query) {
           stream = runSegment(segment, stream, collection, oplog);
           segment = new ArrayList<>();
+          split = true;
           final MongoQueryMatcher matcher = new MongoQueryMatcher();
           stream = stream.filter(candidate -> matcher.matches(candidate, query));
-        } else
+        } else {
+          if (stage.size() == 1 && stage.containsKey("$sort")) {
+            // the documents that reach the sort are all held until it has seen the last one
+            stream = runSegment(segment, stream, collection, oplog);
+            segment = new ArrayList<>();
+            split = true;
+            stream = heldBy(stream, heap);
+          }
           segment.add(stage);
+        }
       }
-      return runSegment(segment, stream, collection, oplog).collect(Collectors.toList());
+      stream = split ? runSegment(segment, stream, collection, oplog) : aggregation.runStagesAsStream(stream);
+
+      final List<Document> result = new ArrayList<>();
+      stream.forEach(document -> {
+        if (quota < 0 || result.size() < quota) {
+          result.add(document);
+          MongoResultHeap.add(heap, result.size(), document);
+        }
+      });
+      return result;
     } catch (final TypeMismatchException | FailedToOptimizePipelineError | ProjectStage.InvalidProjectException e) {
       throw e;
     } catch (final MongoServerError e) {
@@ -526,7 +601,21 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         throw e;
       throw new MongoServerError(e.getCode(), e.getCodeName(),
           "PlanExecutor error during aggregation :: caused by :: " + e.getMessageWithoutErrorCode(), e);
+    } finally {
+      // the list is the answer by now: the limits count what a query buffers, not a reply on its way out
+      heap.release();
+      input.close();
     }
+  }
+
+  /**
+   * The documents of {@code stream}, each counted against {@code heap} as a stage that holds them all takes it in. The documents of the
+   * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
+   * both.
+   */
+  private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
+    final long[] held = { 0L };
+    return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));
   }
 
   private Stream<Document> runSegment(final List<Document> segment, final Stream<Document> stream, final MongoCollection<?> collection,
@@ -547,12 +636,39 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         && first.containsKey("$changeStream");
   }
 
-  private static boolean writesTo(final Object pipeline) {
-    if (pipeline instanceof List<?> stages)
-      for (final Object stage : stages)
-        if (stage instanceof Document document && (document.containsKey("$out") || document.containsKey("$merge")))
-          return true;
-    return false;
+  /**
+   * The first stage of {@code pipeline} that is in {@link #UNSUPPORTED_STAGES}, looked for in the sub-pipelines of the stages that hold
+   * one ({@code $facet}, {@code $lookup}, {@code $unionWith}) as well; {@code null} when there is none. A pipeline that is not a list of
+   * documents is none either: it is refused for what it is when it is parsed.
+   */
+  private static String unsupportedStage(final Object pipeline) {
+    if (!(pipeline instanceof List<?> stages))
+      return null;
+
+    for (final Object stage : stages) {
+      if (!(stage instanceof Document document))
+        continue;
+      for (final Map.Entry<String, Object> entry : document.entrySet()) {
+        final String name = entry.getKey();
+        if (UNSUPPORTED_STAGES.contains(name))
+          return name;
+
+        String nested = null;
+        if (entry.getValue() instanceof Document options) {
+          if ("$facet".equals(name)) {
+            for (final Object branch : options.values()) {
+              nested = unsupportedStage(branch);
+              if (nested != null)
+                break;
+            }
+          } else if ("$lookup".equals(name) || "$unionWith".equals(name))
+            nested = unsupportedStage(options.get("pipeline"));
+        }
+        if (nested != null)
+          return nested;
+      }
+    }
+    return null;
   }
 
   private Document firstBatchCursorResponse(final String ns, final String key, final List<Document> documents,
@@ -582,9 +698,22 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return null;
   }
 
+  /**
+   * The collection a stage of a pipeline names ({@code $lookup}, {@code $graphLookup}): the library resolves its {@code from} through
+   * this method, and answering {@code null} would make every join an empty one. The documents are read through the collection like
+   * those of a {@code find}, so the engine refuses them to a user who may not read the collection.
+   *
+   * @return the collection, or {@code null} when there is none and {@code throwExceptionIfNotFound} is not set
+   */
   @Override
   public MongoCollection<?> resolveCollection(final String collectionName, final boolean throwExceptionIfNotFound) {
-    return null;
+    final MongoCollection<Long> collection = getCollection(collectionName);
+    if (collection == null) {
+      if (throwExceptionIfNotFound)
+        throw new MongoServerError(26, "NamespaceNotFound", "ns does not exist: " + getFullCollectionNamespace(collectionName));
+      return null;
+    }
+    return collection;
   }
 
   @Override
@@ -623,8 +752,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   private Document createCollection(final Document document) {
-    // refused before anything is created: a capped, validated or collated collection would be an ordinary one (issue #11778)
-    MongoCommandFields.check("create", document);
+    // the options of the collection were refused before this ran: a capped, validated or collated one would be an ordinary one
+    // (issue #11778)
     database.getSchema().buildDocumentType().withName((String) document.get("create")).withTotalBuckets(1).create();
     return responseOk();
   }
@@ -635,25 +764,35 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * property list. MongoDB collections are schemaless, so properties not yet declared on the type
    * are left free-form and the index falls back to {@code STRING} key serialisation (the same
    * approach the native OpenCypher engine uses for {@code CREATE INDEX}, issue #4222), preserving
-   * the stored Java type. Re-creating an existing index is a no-op, matching MongoDB semantics.
+   * the stored Java type. Re-creating an existing index is a no-op, matching MongoDB semantics. The command names at least one index,
+   * as {@code mongod} requires.
    */
   private Document createIndexes(final Document document) {
     final String collectionName = document.get("createIndexes").toString();
 
+    // The permissions are checked first, as CREATE INDEX of SQL does, before anything of the collection is read: the schema permission,
+    // and the read permission when the collection exists. A collection that does not exist is created below, which the schema
+    // permission covers
+    ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.READ_RECORD);
+
     final Object indexesValue = document.get("indexes");
-    if (indexesValue != null && !(indexesValue instanceof List))
+    if (indexesValue == null)
+      throw new MongoServerError(MISSING_FIELD, "Location" + MISSING_FIELD, "BSON field 'createIndexes.indexes' is missing but a required field");
+    if (!(indexesValue instanceof List))
       throw new MongoServerError(ErrorCode.FailedToParse.getValue(), ErrorCode.FailedToParse.name(),
           "The 'indexes' field of createIndexes must be an array of index specifications");
     final List<Document> indexes = (List<Document>) indexesValue;
+    if (indexes.isEmpty())
+      throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(), "Must specify at least one index to create");
     // VALIDATE EVERY SPECIFICATION BEFORE TOUCHING THE SCHEMA: A REFUSED BATCH CREATES NEITHER THE COLLECTION NOR ANY OF ITS
     // INDEXES, SO THE CLIENT IS NOT LEFT WITH HALF OF WHAT IT ASKED FOR (ISSUE #11446)
-    if (indexes != null)
-      for (final Object index : indexes) {
-        if (!(index instanceof Document specification))
-          throw new MongoServerError(ErrorCode.FailedToParse.getValue(), ErrorCode.FailedToParse.name(),
-              "Each element of the 'indexes' field of createIndexes must be a document, found: " + index);
-        validateIndexSpecification(specification);
-      }
+    for (final Object index : indexes) {
+      if (!(index instanceof Document specification))
+        throw new MongoServerError(ErrorCode.FailedToParse.getValue(), ErrorCode.FailedToParse.name(),
+            "Each element of the 'indexes' field of createIndexes must be a document, found: " + index);
+      validateIndexSpecification(specification);
+    }
 
     final boolean createdCollectionAutomatically;
     if (!database.getSchema().existsType(collectionName)) {
@@ -667,9 +806,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // <new indexes> stays consistent for clients that check it.
     final int numIndexesBefore = countIndexes(collectionName);
 
-    if (indexes != null)
-      for (final Document index : indexes)
-        createSingleIndex(collectionName, index);
+    for (final Document index : indexes)
+      createSingleIndex(collectionName, index);
 
     final int numIndexesAfter = countIndexes(collectionName);
 
@@ -731,6 +869,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       // value to one key type, so 1 and "1" would be one key. The documents already stored get their keys first, under the
       // collection's exclusive lock so no write of the plugin goes in between
       final String property = MongoKeys.propertyOf(propertyNames);
+      // before the exclusive lock is asked for: building an index is a schema change, as it is for the other indexes
+      ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
       final Lock lock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).writeLock();
       lock.lock();
       try {
@@ -770,7 +910,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * documents than an int counts, and the reply carries it as {@code mongod} does, an int32 while it fits and an int64 past it.
    */
   private Document countCollection(final Document document) throws MongoServerException {
-    MongoCommandFields.check("count", document);
     final String collectionName = document.get("count").toString();
     final Document queryObject = documentField(document, "query");
     // read first: an invalid option is an error whether or not the collection exists
@@ -794,8 +933,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   private Document find(final Document document, final long quota) throws MongoServerException {
-    // a field this would not read is refused, not ignored: the answer would be the one of another command (issue #11778)
-    MongoCommandFields.check("find", document);
     final Document filter = documentField(document, "filter");
     final Document sort = documentField(document, "sort");
     // A missing/0 limit means "no limit" (a -1 sentinel here would be interpreted as a legacy single-batch limit of 1)
@@ -1089,7 +1226,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         "BSON field '" + field + "' is the wrong type '" + typeName(value) + "', expected type 'object'");
   }
 
-  private Document insertDocument(final Channel channel, final Document query) throws MongoServerException {
+  private Document insertDocument(final Document query) throws MongoServerException {
     final String collectionName = query.get("insert").toString();
     // MongoDB's default is an ordered insert: it stops at the first failing document
     final boolean isOrdered = query.get("ordered") == null || Utils.isTrue(query.get("ordered"));
@@ -1098,49 +1235,38 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
     int n = 0;
     try {
-      this.clearLastStatus(channel);
+      if (collectionName.startsWith("system.")) {
+        throw new MongoServerError(16459, "attempt to insert in system namespace");
+      } else if (database.getSchema().getTypeOrNull(collectionName) instanceof TimeSeriesType timeSeries) {
+        // its samples are not records, so there is no _id index to keep: they go to the engine of the type (issue #10476)
+        n = MongoTimeSeriesInserts.insert(database, timeSeries, documents, isOrdered, writeErrors);
+      } else {
+        final MongoDBCollectionWrapper collection = getOrCreateCollection(collectionName);
+        try {
+          // FAST PATH: the whole batch in one transaction. n is what the engine stored, not what it was given (issue #9974)
+          n = collection.insertDocumentsCountingStored(documents);
+        } catch (final RuntimeException e) {
+          // a document refused on its own (a duplicated key, a declared constraint, a value that cannot be stored) is reported in
+          // writeErrors with the others kept, as mongod does (issue #11444): anything else is the command's failure
+          if (statementErrorCode(e) == null)
+            throw e;
 
-      try {
-        if (collectionName.startsWith("system.")) {
-          throw new MongoServerError(16459, "attempt to insert in system namespace");
-        } else if (database.getSchema().getTypeOrNull(collectionName) instanceof TimeSeriesType timeSeries) {
-          // its samples are not records, so there is no _id index to keep: they go to the engine of the type (issue #10476)
-          n = MongoTimeSeriesInserts.insert(database, timeSeries, documents, isOrdered, writeErrors);
-          this.putLastResult(channel, new Document("n", n));
-        } else {
-          final MongoDBCollectionWrapper collection = getOrCreateCollection(collectionName);
-          try {
-            // FAST PATH: the whole batch in one transaction. n is what the engine stored, not what it was given (issue #9974)
-            n = collection.insertDocumentsCountingStored(documents);
-          } catch (final RuntimeException e) {
-            // a document refused on its own (a duplicated key, a declared constraint, a value that cannot be stored) is reported in
-            // writeErrors with the others kept, as mongod does (issue #11444): anything else is the command's failure
-            if (statementErrorCode(e) == null)
-              throw e;
-
-            // The batch was rolled back. MongoDB is not atomic across a batch, so insert the documents one by one to
-            // report each refusal by index and keep the others (ordered: only the ones before the first failure)
-            for (int i = 0; i < documents.size(); i++) {
-              final Document doc = documents.get(i);
-              try {
-                n += collection.insertDocumentsCountingStored(List.of(doc));
-              } catch (final RuntimeException refused) {
-                final Document error = writeError(i, collectionName, refused);
-                if (error == null)
-                  throw refused;
-                writeErrors.add(error);
-                if (isOrdered)
-                  break;
-              }
+          // The batch was rolled back. MongoDB is not atomic across a batch, so insert the documents one by one to
+          // report each refusal by index and keep the others (ordered: only the ones before the first failure)
+          for (int i = 0; i < documents.size(); i++) {
+            final Document doc = documents.get(i);
+            try {
+              n += collection.insertDocumentsCountingStored(List.of(doc));
+            } catch (final RuntimeException refused) {
+              final Document error = writeError(i, collectionName, refused);
+              if (error == null)
+                throw refused;
+              writeErrors.add(error);
+              if (isOrdered)
+                break;
             }
           }
-
-          final Document result = new Document("n", n);
-          this.putLastResult(channel, result);
         }
-      } catch (final MongoServerError var7) {
-        this.putLastError(channel, var7);
-        throw var7;
       }
     } catch (final MongoServerError e) {
       final Document error = new Document();
@@ -1196,7 +1322,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * the whole command with nothing deleted.
    */
   private Document deleteDocuments(final Document document) {
-    MongoCommandFields.check("delete", document);
     final String collectionName = document.get("delete").toString();
     final List<Document> deletes = (List<Document>) document.get("deletes");
     if (deletes != null)
@@ -1208,36 +1333,15 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
     int n = 0;
     if (database.getSchema().existsType(collectionName) && deletes != null) {
+      // before the lock of the unique indexes is taken and before any record is read
+      MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.DELETE_RECORD);
       final Lock indexLock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).readLock();
       indexLock.lock();
-      // the command's OWN transaction: a failure rolls back this one, never one the caller holds (issue #9977)
-      final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
       try {
         // one regex budget for the whole command, whatever the number of entries
         final MongoFilter.RegexBudget budget = MongoFilter.RegexBudget.of(database);
-        // the samples of a TIMESERIES type have no identity for the record path to select: they are deleted by the engine of the type,
-        // by time range and tags, or the delete is refused naming the type (issue #10464)
-        if (database.getSchema().getTypeOrNull(collectionName) instanceof TimeSeriesType timeSeries)
-          n = deleteSamples(timeSeries, deletes, budget);
-        else
-          for (final Document del : deletes) {
-            final Document q = (Document) del.get("q");
-            final boolean single = deletesOne(del);
-
-            final MongoFilter filter = new MongoFilter(database, q, budget);
-            if (filter.isEmpty()) {
-              final Map<String, Object> params = new HashMap<>();
-              final StringBuilder sql = new StringBuilder("DELETE FROM ").append(Identifier.quote(collectionName));
-              if (single)
-                sql.append(" LIMIT 1");
-
-              n += executeCount(sql.toString(), params);
-            } else
-              n += deleteMatching(collectionName, filter, single);
-          }
-        tx.commit();
+        n = MongoWriteConflicts.retry(database, indexLock, false, () -> deleteInOwnTransaction(collectionName, deletes, budget));
       } finally {
-        tx.rollbackIfMine();
         indexLock.unlock();
       }
     } else if (deletes != null) {
@@ -1250,6 +1354,39 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document response = new Document("n", n);
     markOkay(response);
     return response;
+  }
+
+  /** The deletes of a command in a transaction of their own, committed all together or left undone: {@link MongoWriteConflicts} can run it again. */
+  private int deleteInOwnTransaction(final String collectionName, final List<Document> deletes, final MongoFilter.RegexBudget budget) {
+    // the command's OWN transaction: a failure rolls back this one, never one the caller holds (issue #9977)
+    final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
+    try {
+      int n = 0;
+      // the samples of a TIMESERIES type have no identity for the record path to select: they are deleted by the engine of the type,
+      // by time range and tags, or the delete is refused naming the type (issue #10464)
+      if (database.getSchema().getTypeOrNull(collectionName) instanceof TimeSeriesType timeSeries)
+        n = deleteSamples(timeSeries, deletes, budget);
+      else
+        for (final Document del : deletes) {
+          final Document q = (Document) del.get("q");
+          final boolean single = deletesOne(del);
+
+          final MongoFilter filter = new MongoFilter(database, q, budget);
+          if (filter.isEmpty()) {
+            final Map<String, Object> params = new HashMap<>();
+            final StringBuilder sql = new StringBuilder("DELETE FROM ").append(Identifier.quote(collectionName));
+            if (single)
+              sql.append(" LIMIT 1");
+
+            n += executeCount(sql.toString(), params);
+          } else
+            n += deleteMatching(collectionName, filter, single);
+        }
+      tx.commit();
+      return n;
+    } finally {
+      tx.rollbackIfMine();
+    }
   }
 
   /**
@@ -1322,7 +1459,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * nothing matched, a new document seeded from the filter's equalities and the update is inserted.
    */
   private Document updateDocuments(final Document document) {
-    MongoCommandFields.check("update", document);
     final String collectionName = document.get("update").toString();
     final List<Document> updates = (List<Document>) document.get("updates");
     // every statement is checked before any runs, as mongod parses the command before it executes it: a field the plugin would
@@ -1349,32 +1485,33 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           new MongoFilter(database, (Document) upd.get("q"), budget);
         throw MongoTimeSeriesWrites.updateRefusal(timeSeries);
       }
+      // before the lock of the unique indexes is taken and before any record is read
+      MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
       // a schema change cannot happen inside the transaction: an upsert creates the collection with its _id index up front
-      prepareUpsertIdIndex(collectionName, updates);
+      final boolean upserts = prepareUpsertIdIndex(collectionName, updates);
 
-      // the transaction maintains the unique _id index, which must not be dropped and rebuilt under it
-      final Lock indexLock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).readLock();
-      indexLock.lock();
+      // the transaction maintains the unique _id index, which must not be dropped and rebuilt under it. A collection that does not
+      // exist has none: its name is the client's, so it gets no lock, and its statements are only validated and answer nothing matched
+      final boolean locked = upserts || database.getSchema().existsType(collectionName);
+      final Lock indexLock = locked ? MongoDBCollectionWrapper.idIndexLock(database, collectionName).readLock() : null;
+      if (locked)
+        indexLock.lock();
       try {
         // FAST PATH: every statement in the command's OWN transaction, so a failure rolls back this one, never one the caller holds
         // (issue #9977)
         RuntimeException refused = null;
-        final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
         try {
-          for (int i = 0; i < updates.size(); i++) {
-            final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted);
-            n += updated.matched();
-            nModified += updated.modified();
-          }
-          tx.commit();
+          final Applied applied = MongoWriteConflicts.retry(database, indexLock, upserts,
+              () -> applyInOwnTransaction(collectionName, updates, 0, updates.size(), budget, locked));
+          n = applied.n();
+          nModified = applied.modified();
+          upserted.addAll(applied.upserted());
         } catch (final RuntimeException e) {
           // a statement refused on its own documents is reported in writeErrors with the others kept, as mongod does (issue #11444):
           // anything else is the command's failure
           if (statementErrorCode(e) == null)
             throw e;
           refused = e;
-        } finally {
-          tx.rollbackIfMine();
         }
 
         if (refused != null) {
@@ -1385,32 +1522,27 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           // has always done the same)
           n = 0;
           nModified = 0;
-          upserted.clear();
           for (int i = 0; i < updates.size(); i++) {
-            final int upsertedBefore = upserted.size();
-            final OwnTransaction statementTx = OwnTransaction.begin((DatabaseInternal) database);
+            final int index = i;
             try {
-              final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted);
-              statementTx.commit();
-              n += updated.matched();
-              nModified += updated.modified();
+              final Applied applied = MongoWriteConflicts.retry(database, indexLock, upserts,
+                  () -> applyInOwnTransaction(collectionName, updates, index, index + 1, budget, locked));
+              n += applied.n();
+              nModified += applied.modified();
+              upserted.addAll(applied.upserted());
             } catch (final RuntimeException e) {
               final Document error = writeError(i, collectionName, e);
               if (error == null)
                 throw e;
-              // the statement's upsert, if any, went with its transaction
-              while (upserted.size() > upsertedBefore)
-                upserted.removeLast();
               writeErrors.add(error);
               if (ordered)
                 break;
-            } finally {
-              statementTx.rollbackIfMine();
             }
           }
         }
       } finally {
-        indexLock.unlock();
+        if (locked)
+          indexLock.unlock();
       }
     }
 
@@ -1425,18 +1557,46 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return response;
   }
 
+  /** What the statements of an {@code update} that ran in one transaction matched, changed and upserted. */
+  private record Applied(int n, int modified, List<Document> upserted) {
+  }
+
+  /**
+   * The statements {@code from} up to {@code to} of an {@code update} in a transaction of their own, committed all together or left
+   * undone: a failed attempt leaves nothing behind, so {@link MongoWriteConflicts} can run it again.
+   */
+  private Applied applyInOwnTransaction(final String collectionName, final List<Document> updates, final int from, final int to,
+      final MongoFilter.RegexBudget budget, final boolean locked) {
+    final List<Document> upserted = new ArrayList<>();
+    int n = 0;
+    int modified = 0;
+    final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
+    try {
+      for (int i = from; i < to; i++) {
+        final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted, locked);
+        n += updated.matched();
+        modified += updated.modified();
+      }
+      tx.commit();
+      return new Applied(n, modified, upserted);
+    } finally {
+      tx.rollbackIfMine();
+    }
+  }
+
   /**
    * Runs one statement of an {@code update} command in the transaction the caller holds: the update of the documents its filter
-   * selects or, when it matched none and asks for it, the upsert, added to {@code upserted}.
+   * selects or, when it matched none and asks for it, the upsert, added to {@code upserted}. {@code locked} tells whether the caller
+   * holds the collection's lock: without it nothing is read or written, the statement is only validated.
    */
   private UpdateCount executeUpdateStatement(final String collectionName, final Document statement, final int index,
-      final MongoFilter.RegexBudget budget, final List<Document> upserted) {
+      final MongoFilter.RegexBudget budget, final List<Document> upserted, final boolean locked) {
     final Document q = (Document) statement.get("q");
     final Document u = updateOf(statement.get("u"));
     final boolean multi = Utils.isTrue(statement.get("multi"));
     final boolean upsert = Utils.isTrue(statement.get("upsert"));
 
-    final UpdateCount updated = executeUpdate(collectionName, q, u, multi, budget);
+    final UpdateCount updated = executeUpdate(collectionName, q, u, multi, budget, locked);
 
     // only a filter that matched nothing upserts: a match whose update a listener vetoed is not "no match", or the upsert would insert
     // a second document for it (issue #9974)
@@ -1521,15 +1681,20 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
   /**
    * A schema change cannot happen inside the transaction, so an upsert creates the collection and its {@code _id} index up front.
+   *
+   * @return whether a statement asks for an upsert, in which case the collection exists now
    */
-  private void prepareUpsertIdIndex(final String collectionName, final List<Document> updates) {
+  private boolean prepareUpsertIdIndex(final String collectionName, final List<Document> updates) {
     for (final Document upd : updates)
       if (Utils.isTrue(upd.get("upsert"))) {
         database.getSchema().getOrCreateDocumentType(collectionName);
+        // an upsert inserts: asked before the _id index is built under the exclusive lock
+        MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
         if (!MongoDBCollectionWrapper.idIndexReady(database, collectionName))
           MongoDBCollectionWrapper.ensureIdIndexLocked(database, collectionName);
-        return;
+        return true;
       }
+    return false;
   }
 
   /**
@@ -1542,13 +1707,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   private UpdateCount executeUpdate(final String collectionName, final Document q, final Document u, final boolean multi,
-      final MongoFilter.RegexBudget budget) {
+      final MongoFilter.RegexBudget budget, final boolean locked) {
     // built first: an invalid filter is an error whether or not the collection exists
     final MongoFilter filter = new MongoFilter(database, q, budget);
     // so is an invalid update, whether or not a document would be updated (issue #12070)
     if (u != null)
       checkUpdate(u);
-    if (!database.getSchema().existsType(collectionName) || u == null)
+    // no lock means the collection did not exist when the command started: one created meanwhile is not touched either
+    if (!locked || !database.getSchema().existsType(collectionName) || u == null)
       return UpdateCount.NONE;
 
     // Every update, with or without a filter, is applied to each record the filter selects (the matcher verifies the candidates, so
@@ -1562,14 +1728,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * Refuses an operator update {@code mongod} refuses when it parses it, before any document is touched (issue #12070): an operand
    * that is not a document, an {@code $inc} by an amount that is not a number, and two paths of which one is the other or lies below
    * it ({@code {$set: {a: 1}, $unset: {a: ''}}}, {@code {$set: {a: 1}, $inc: {'a.b': 1}}}), which would otherwise be applied one after
-   * the other, the last one winning.
+   * the other, the last one winning. A path names at most {@link MongoUpdatePaths#MAX_DEPTH} fields.
    */
   private static void checkUpdate(final Document u) {
     if (isReplacement(u))
       return;
-    // every path named so far, and every proper prefix of them: a conflict is a path met in either set
-    final Set<String> paths = new HashSet<>();
-    final Set<String> prefixes = new HashSet<>();
+    // every path named: the conflicts are looked for once all are known, by comparing neighbours in order, so that no prefix of a path
+    // is copied
+    final List<String> paths = new ArrayList<>();
     for (final Map.Entry<String, Object> entry : u.entrySet()) {
       final String op = entry.getKey();
       if (!(entry.getValue() instanceof Document operand))
@@ -1578,22 +1744,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
                 + op + ": " + entry.getValue() + "}");
       for (final Map.Entry<String, Object> field : operand.entrySet()) {
         final String path = field.getKey();
+        // first: nothing else reads a path that is deeper than the limit
+        MongoUpdatePaths.checkDepth(path);
         // a key property is the plugin's, not the client's (issue #12073)
         MongoKeys.checkNotKey(path);
         if ("$inc".equals(op) && !(field.getValue() instanceof Number))
           throw new MongoServerError(TYPE_MISMATCH, "TypeMismatch", "Cannot increment with non-numeric argument: {" + path + ": " + field.getValue() + "}");
-
-        if (paths.contains(path) || prefixes.contains(path))
-          throw conflict(path, path);
-        for (int dot = path.indexOf('.'); dot > 0; dot = path.indexOf('.', dot + 1)) {
-          final String prefix = path.substring(0, dot);
-          if (paths.contains(prefix))
-            throw conflict(path, prefix);
-          prefixes.add(prefix);
-        }
         paths.add(path);
       }
     }
+
+    final String[] conflict = MongoUpdatePaths.findConflict(paths);
+    if (conflict != null)
+      throw conflict(conflict[0], conflict[1]);
   }
 
   private static MongoServerError conflict(final String path, final String at) {
@@ -1837,9 +2000,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   /**
    * The fields an upsert that matches nothing copies from its filter, by path, as mongod infers them (issue #12071): the equality of
    * each path, dotted or not, at the top level, under {@code $and} and under an {@code $or} of a single branch. An equality is a plain
-   * value (an embedded document and a list included, a regular expression not), {@code $eq}, or an {@code $in} of a single value, or
-   * a value of an {@code $all} (see {@link #equalityOf}). A path matched twice, or a path and one below it, is refused with mongod's
-   * error 54, as is an {@code $all} of several values.
+   * value (an embedded document and a list included, a regular expression not), {@code $eq} (a regular expression included), or an
+   * {@code $in} of a single value, or a value of an {@code $all} (see {@link #equalityOf}). A path matched twice, or a path and one
+   * below it, is refused with mongod's error 54, as is an {@code $all} of several values.
    * <p>
    * mongod infers these fields only for a statement that inserts, so the refusal is the insert's: it is raised here and reaches the
    * client from {@link #executeUpsert} as an entry of {@code writeErrors}, while a filter that matches a document updates it.
@@ -1872,8 +2035,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   /**
    * The value the conditions of one path infer, {@link #NO_EQUALITY} when none of them is an equality. {@code $eq}, an {@code $in} of
    * one value and each value of an {@code $all} are equalities of their own, and mongod refuses two of them on a path. A regular
-   * expression is a pattern to match, never a value (this plugin's matcher does not match a stored one back, so the next run of the
-   * upsert would insert again), and an {@code $elemMatch} document of an {@code $all} says nothing about a value either.
+   * expression is a pattern to match as the value of the path, in an {@code $in} or in an {@code $all}, and infers nothing there; the
+   * operand of {@code $eq} is a value even when it is a regular expression, which the matcher compares with the stored one (issue
+   * #12594), so it is seeded as mongod seeds it. An {@code $elemMatch} document of an {@code $all} says nothing about a value either.
    */
   private static Object equalityOf(final String path, final Object value) {
     if (value instanceof BsonRegularExpression)
@@ -1885,15 +2049,15 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     for (final Map.Entry<String, Object> operator : operators.entrySet()) {
       final Object operand = operator.getValue();
       switch (operator.getKey()) {
-      case "$eq" -> equality = addEquality(path, equality, operand);
+      case "$eq" -> equality = addEquality(path, equality, operand, true);
       case "$in" -> {
         if (operand instanceof List<?> in && in.size() == 1)
-          equality = addEquality(path, equality, in.getFirst());
+          equality = addEquality(path, equality, in.getFirst(), false);
       }
       case "$all" -> {
         if (operand instanceof List<?> all)
           for (final Object item : all)
-            equality = addEquality(path, equality, item);
+            equality = addEquality(path, equality, item, false);
       }
       default -> {
         // any other operator is no equality
@@ -1903,9 +2067,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return equality;
   }
 
-  /** {@code found} with the equality {@code candidate} added: it is refused when the path has one already, ignored when it is a pattern. */
-  private static Object addEquality(final String path, final Object found, final Object candidate) {
-    if (candidate instanceof BsonRegularExpression || candidate instanceof Document operators && MongoFilter.isOperatorDocument(operators))
+  /**
+   * {@code found} with the equality {@code candidate} added: it is refused when the path has one already, ignored when it is a pattern.
+   *
+   * @param regexIsValue true for the operand of {@code $eq}, where a regular expression is a value to compare and not a pattern
+   */
+  private static Object addEquality(final String path, final Object found, final Object candidate, final boolean regexIsValue) {
+    if (candidate instanceof BsonRegularExpression && !regexIsValue
+        || candidate instanceof Document operators && MongoFilter.isOperatorDocument(operators))
       return found;
     if (found != NO_EQUALITY)
       throw notSingleValue("path '" + path + "' is matched twice");
@@ -1913,6 +2082,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   private static void addSeed(final Document seed, final String path, final Object value) {
+    // the path becomes embedded documents of the inserted one, like the path of a $set
+    MongoUpdatePaths.checkDepth(path);
     for (final String other : seed.keySet()) {
       if (other.equals(path))
         throw notSingleValue("path '" + path + "' is matched twice");
@@ -1969,14 +2140,18 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       record.set(path, value);
     else {
       final String head = path.substring(0, dot);
-      record.set(head, setNested(record.get(head), path.substring(dot + 1), value));
+      record.set(head, setNested(record.get(head), path, dot + 1, value));
     }
   }
 
+  /**
+   * Sets {@code value} at the fields of {@code path} from offset {@code from}: the path is read in place, never copied from field to
+   * field.
+   */
   @SuppressWarnings("unchecked")
-  private static Object setNested(final Object container, final String path, final Object value) {
-    final int dot = path.indexOf('.');
-    final String head = dot < 0 ? path : path.substring(0, dot);
+  private static Object setNested(final Object container, final String path, final int from, final Object value) {
+    final int dot = path.indexOf('.', from);
+    final String head = dot < 0 ? path.substring(from) : path.substring(from, dot);
 
     if (container instanceof List<?> list && isArrayIndex(head)) {
       final int index = Integer.parseInt(head);
@@ -1986,14 +2161,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       final List<Object> copy = new ArrayList<>(list);
       while (copy.size() <= index)
         copy.add(null);
-      copy.set(index, dot < 0 ? value : setNested(copy.get(index), path.substring(dot + 1), value));
+      copy.set(index, dot < 0 ? value : setNested(copy.get(index), path, dot + 1, value));
       return copy;
     }
 
     requireEmbedded(container, head);
     final Map<Object, Object> copy = copyOfEmbedded(container);
     final Object key = keyNamed(copy, head);
-    copy.put(key, dot < 0 ? value : setNested(copy.get(key), path.substring(dot + 1), value));
+    copy.put(key, dot < 0 ? value : setNested(copy.get(key), path, dot + 1, value));
     return copy;
   }
 
@@ -2005,14 +2180,15 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       final String head = path.substring(0, dot);
       final Object container = record.get(head);
       if (container != null)
-        record.set(head, unsetNested(container, path.substring(dot + 1)));
+        record.set(head, unsetNested(container, path, dot + 1));
     }
   }
 
+  /** Removes what is at the fields of {@code path} from offset {@code from}, read in place like {@link #setNested}. */
   @SuppressWarnings("unchecked")
-  private static Object unsetNested(final Object container, final String path) {
-    final int dot = path.indexOf('.');
-    final String head = dot < 0 ? path : path.substring(0, dot);
+  private static Object unsetNested(final Object container, final String path, final int from) {
+    final int dot = path.indexOf('.', from);
+    final String head = dot < 0 ? path.substring(from) : path.substring(from, dot);
 
     if (container instanceof List<?> list) {
       if (!isArrayIndex(head) || Integer.parseInt(head) >= list.size())
@@ -2020,7 +2196,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       // MongoDB sets an unset array element to null instead of shifting the others
       final List<Object> copy = new ArrayList<>(list);
       final int index = Integer.parseInt(head);
-      copy.set(index, dot < 0 ? null : unsetNested(copy.get(index), path.substring(dot + 1)));
+      copy.set(index, dot < 0 ? null : unsetNested(copy.get(index), path, dot + 1));
       return copy;
     }
 
@@ -2033,7 +2209,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     if (dot < 0)
       copy.remove(key);
     else if (copy.get(key) != null)
-      copy.put(key, unsetNested(copy.get(key), path.substring(dot + 1)));
+      copy.put(key, unsetNested(copy.get(key), path, dot + 1));
     return copy;
   }
 
@@ -2051,7 +2227,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       return MISSING;
     Object current = record.get(head);
     for (final String segment : path.substring(dot + 1).split("\\.")) {
-      if (current instanceof Map<?, ?> map) {
+      if (current instanceof Map<?, ?> map && !MongoBsonValues.isTagged(map)) {
         final Object key = keyNamed(map, segment);
         if (!map.containsKey(key))
           return MISSING;
@@ -2101,9 +2277,11 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * the client in production mode too, and the value is stored data.
    */
   private static void requireEmbedded(final Object container, final String field) {
-    if (container != null && !isEmbedded(container))
+    if (container != null && !isEmbedded(container)) {
+      final Object value = MongoBsonValues.isTagged(container) ? MongoBsonValues.toBson(container) : container;
       throw new MongoServerError(PATH_NOT_VIABLE, "PathNotViable",
-          "Cannot create field '" + field + "' in an element of type " + (container instanceof List ? "array" : container.getClass().getSimpleName()));
+          "Cannot create field '" + field + "' in an element of type " + (value instanceof List ? "array" : value.getClass().getSimpleName()));
+    }
   }
 
   /**
@@ -2128,8 +2306,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return add(current, delta, record);
   }
 
+  /**
+   * Whether a stored value is an embedded document a path can enter. A value stored tagged (a regular expression, a binary, a
+   * timestamp...) is a map in the record but a scalar to MongoDB: a path below it reaches nothing, and a field created in it would be
+   * lost when the value is read back (issue #12594).
+   */
   private static boolean isEmbedded(final Object value) {
-    return value instanceof Map || value instanceof com.arcadedb.database.Document;
+    return value instanceof Map && !MongoBsonValues.isTagged(value) || value instanceof com.arcadedb.database.Document;
   }
 
   private static boolean isArrayIndex(final String segment) {
@@ -2263,36 +2446,5 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       return number.longValue();
     throw new MongoServerError(TYPE_MISMATCH, "TypeMismatch",
         "BSON field '" + fieldName + "' is the wrong type '" + typeName(value) + "', expected type 'number'");
-  }
-
-  private synchronized void clearLastStatus(final Channel channel) {
-    if (channel == null)
-      // EMBEDDED CALL WITHOUT THE SERVER
-      return;
-
-    final List<Document> results = this.lastResults.computeIfAbsent(channel, k -> new ArrayList<>(10));
-    results.add(null);
-  }
-
-  private synchronized void putLastResult(final Channel channel, final Document result) {
-    final List<Document> results = this.lastResults.get(channel);
-    final Document last = results.getLast();
-    if (last != null)
-      throw new IllegalStateException("last result already set: " + last);
-    results.set(results.size() - 1, result);
-  }
-
-  private void putLastError(final Channel channel, final MongoServerException ex) {
-    final Document error = new Document();
-    if (ex instanceof MongoServerError err) {
-      error.put("err", err.getMessage());
-      error.put("code", err.getCode());
-      error.putIfNotNull("codeName", err.getCodeName());
-    } else {
-      error.put("err", ex.getMessage());
-    }
-
-    error.put("connectionId", channel.id().asShortText());
-    this.putLastResult(channel, error);
   }
 }

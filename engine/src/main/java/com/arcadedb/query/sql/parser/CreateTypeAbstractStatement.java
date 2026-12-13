@@ -22,7 +22,6 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.AlreadyExistsException;
@@ -253,7 +252,7 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
       return Map.of();
     final Map<String, Object> evaluated = new LinkedHashMap<>();
     for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
-      evaluated.put(entry.getKey().getStringValue(), entry.getValue().execute((Identifiable) null, context));
+      evaluated.put(entry.getKey().getStringValue(), PropertyAttributeValues.evaluateConstant(entry.getValue(), context));
     return evaluated;
   }
 

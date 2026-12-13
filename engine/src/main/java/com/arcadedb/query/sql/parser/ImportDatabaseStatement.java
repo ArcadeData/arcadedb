@@ -30,18 +30,23 @@ import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.query.OperationType;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.FileNotFoundException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.NoSuchFileException;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public class ImportDatabaseStatement extends SimpleExecStatement {
 
@@ -62,6 +67,16 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
   @Override
   public boolean managesItsOwnTransactions() {
     return true;
+  }
+
+  /**
+   * An import writes records and recreates the schema of the source it reads (types, properties, indexes, and for a JSONL export its
+   * settings, triggers, views, function libraries and extensions), so it is a schema change besides a write: a caller that gates the
+   * two apart (the MCP configuration) must see both.
+   */
+  @Override
+  protected Set<OperationType> getOperationTypesItself() {
+    return Set.of(OperationType.SCHEMA, OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
   }
 
   @Override
@@ -121,11 +136,16 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
         final boolean blockLocalNetworks = context.getConfiguration().getValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_BLOCK_LOCAL_NETWORKS);
         clazz.getMethod("setAllowLocalUrls", boolean.class).invoke(importer, !blockLocalNetworks);
 
+        // The directories local sources may be read from, resolved the same way: from the configuration this command runs with,
+        // which for a command a server runs is the server's own. Not settable from the 'WITH ...' settings below either.
+        clazz.getMethod("setAllowedLocalPaths", String.class).invoke(importer,
+            context.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS));
+
         // TRANSFORM SETTINGS
         final Map<String, String> settingsToString = new HashMap<>();
         for (final Map.Entry<Expression, Expression> entry : settings.entrySet()) {
           final Object valueResult = entry.getValue().execute((Identifiable) null, context);
-          final String valueStr = valueResult != null ? valueResult.toString() : entry.getValue().toString();
+          final String valueStr = settingValueToString(valueResult, entry.getValue());
           settingsToString.put(settingName(entry.getKey()), valueStr);
         }
 
@@ -177,6 +197,22 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
+  }
+
+  /**
+   * The text of a setting value, as the importer reads it. A JSON literal ({@code WITH mapping = {...}}) evaluates to a
+   * {@link Map} or a {@link Collection}, whose {@code toString()} is not JSON ({@code {F=[{@type=a b}]}}): the importer's lenient
+   * parser read that back only while no key or value held a space, '/', ',', ':', '=', '#', ';' or a bracket, so the mapping of
+   * the documentation ({@code "id": "<../ManagerID>"}) was refused as malformed JSON (issue #14240). Both are written as the
+   * JSON they were; any other value keeps its {@code toString()}, and a value that evaluates to {@code null} the text of its
+   * expression.
+   */
+  static String settingValueToString(final Object value, final Expression expression) {
+    if (value instanceof Map<?, ?> map)
+      return new JSONObject(map).toString();
+    if (value instanceof Collection<?> collection)
+      return new JSONArray(collection).toString();
+    return value != null ? value.toString() : expression.toString();
   }
 
   /** The frame of the chain that says a source does not exist, or {@code null}. */

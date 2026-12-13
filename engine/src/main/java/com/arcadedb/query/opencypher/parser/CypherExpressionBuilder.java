@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.opencypher.executor.CypherTrimFunction;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 
@@ -452,6 +453,9 @@ class CypherExpressionBuilder {
     // Handle Expression1 (atom level: literals, variables, function calls, list predicates, etc.)
     if (node instanceof Cypher25Parser.Expression1Context) {
       final Cypher25Parser.Expression1Context e1 = (Cypher25Parser.Expression1Context) node;
+      final Expression nonFinite = parseNonFiniteLiteral(e1);
+      if (nonFinite != null)
+        return nonFinite;
       if (e1.listItemsPredicate() != null)
         return parseListItemsPredicate(e1.listItemsPredicate());
       if (e1.functionInvocation() != null)
@@ -574,6 +578,22 @@ class CypherExpressionBuilder {
   }
 
   /**
+   * {@code Infinity}, {@code Inf} and {@code NaN} (any case) are keyword literals of the grammar. Read back from their text they
+   * were a variable: undefined, or worse, one the query bound under that name (issue #13885).
+   *
+   * @return the literal, or null when the atom is not one of those keywords
+   */
+  static Expression parseNonFiniteLiteral(final Cypher25Parser.Expression1Context e1) {
+    if (e1.literal() instanceof Cypher25Parser.KeywordLiteralContext keyword) {
+      if (keyword.INF() != null || keyword.INFINITY() != null)
+        return new LiteralExpression(Double.POSITIVE_INFINITY, keyword.getText());
+      if (keyword.NAN() != null)
+        return new LiteralExpression(Double.NaN, keyword.getText());
+    }
+    return null;
+  }
+
+  /**
    * Parse expression text into an Expression AST node.
    * Shared logic for parsing expressions from text.
    */
@@ -620,9 +640,10 @@ class CypherExpressionBuilder {
     }
 
     // Check for function call: functionName(args)
-    // This handles cases like ID(n), count(n), etc. in WHERE clauses
-    if (text.contains("(") && text.endsWith(")")) {
-      final int openParen = text.indexOf('(');
+    // This handles cases like ID(n), count(n), etc. in WHERE clauses. A parenthesis or a comma inside a backtick-quoted
+    // name is part of the name, not of a call (issue #13751)
+    final int openParen = ParserUtils.indexOfOutsideBackticks(text, '(');
+    if (openParen > 0 && text.endsWith(")")) {
       final String functionName = text.substring(0, openParen).trim();
 
       // Make sure it's a valid function name (letters, numbers, underscores)
@@ -630,29 +651,27 @@ class CypherExpressionBuilder {
         final String argsText = text.substring(openParen + 1, text.length() - 1).trim();
         final List<Expression> args = new ArrayList<>();
 
-        if (!argsText.isEmpty()) {
-          // Parse arguments (simple split by comma - doesn't handle nested calls)
-          // For nested calls, we'd need the full parse tree
-          final String[] argParts = argsText.split(",");
-          for (final String argPart : argParts) {
+        if (!argsText.isEmpty())
+          for (final String argPart : ParserUtils.splitOutsideNesting(argsText, ','))
             args.add(parseExpressionText(argPart.trim()));
-          }
-        }
 
         return new FunctionCallExpression(functionName, args, false);
       }
     }
 
-    // Check for property access: variable.property
-    if (text.contains(".") && !text.contains("(")) {
-      final String[] parts = text.split("\\.", 2);
-      return new PropertyAccessExpression(CypherASTBuilder.stripBackticks(parts[0]), CypherASTBuilder.stripBackticks(parts[1]));
+    // Check for property access: variable.property. The dot is the first one outside a backtick-quoted name: `a.b`.p is
+    // the property p of the variable `a.b`, and a bare `a.b` is the variable itself (issue #13751)
+    if (openParen < 0) {
+      final int dot = ParserUtils.indexOfOutsideBackticks(text, '.');
+      if (dot >= 0)
+        return new PropertyAccessExpression(CypherASTBuilder.stripBackticks(text.substring(0, dot)),
+            CypherASTBuilder.stripBackticks(text.substring(dot + 1)), ParserUtils.isQuotedIdentifier(text.substring(0, dot)));
     }
 
     // Simple variable (strip backticks so escaped keywords like `match` match the name bound by the pattern)
     if (activeCaseOperand != null && CaseOperandExpression.PLACEHOLDER.equals(text))
       return activeCaseOperand;
-    return new VariableExpression(CypherASTBuilder.stripBackticks(text));
+    return new VariableExpression(CypherASTBuilder.stripBackticks(text), ParserUtils.isQuotedIdentifier(text));
   }
 
   /**
@@ -817,15 +836,17 @@ class CypherExpressionBuilder {
       else if (ctx.TRAILING() != null)
         mode = "TRAILING";
 
-      args.add(new LiteralExpression(mode, mode));
-
       // trimCharacterString may be absent (e.g., trim(LEADING FROM source) - trim whitespace)
-      // vs explicitly null (e.g., trim(null FROM source) - return null per Cypher spec).
-      // Use empty string to signal "default whitespace" when no character is provided.
-      if (ctx.trimCharacterString != null)
+      // vs explicitly null (e.g., trim(null FROM source) - return null per Cypher spec)
+      // vs explicitly empty (e.g., trim(BOTH '' FROM source) - an argument error, issue #13949).
+      // The absence is said by the mode, which no user value can spell; the text stays the one written.
+      if (ctx.trimCharacterString != null) {
+        args.add(new LiteralExpression(mode, mode));
         args.add(parseExpression(ctx.trimCharacterString));
-      else
+      } else {
+        args.add(new LiteralExpression(mode + CypherTrimFunction.WHITESPACE_MODE_SUFFIX, mode));
         args.add(new LiteralExpression("", "''"));
+      }
 
       args.add(parseExpression(ctx.trimSource));
     } else {
@@ -898,7 +919,8 @@ class CypherExpressionBuilder {
    */
   private Expression createPropertyAccessFromExpression(final Expression baseExpr, final String propertyName) {
     if (baseExpr instanceof VariableExpression) {
-      return new PropertyAccessExpression(((VariableExpression) baseExpr).getVariableName(), propertyName);
+      return new PropertyAccessExpression(((VariableExpression) baseExpr).getVariableName(), propertyName,
+          ((VariableExpression) baseExpr).isQuoted());
     }
     // For other base expressions (like list[index]), we need to wrap in a property access
     // that evaluates the base expression first, then accesses the property
@@ -937,11 +959,14 @@ class CypherExpressionBuilder {
     final boolean distinct = ctx.DISTINCT() != null;
     final List<Expression> arguments = new ArrayList<>();
 
-    // Function-style pattern predicate: exists((a)-[:R]->(b)) -> pattern existence check.
+    // Function-style pattern predicate: exists((a)-[:R]->(b)) -> pattern existence check. Only when the pattern is the
+    // whole argument of THIS call: one found deeper (exists([(a)-->()]), or the argument of an exists() nested in this
+    // one) belongs to a larger expression, and returning the pattern predicate alone would silently drop that expression
+    // (issue #13466).
     if (!distinct && "exists".equalsIgnoreCase(functionName) && ctx.functionArgument().size() == 1) {
       final Cypher25Parser.ExpressionContext argExpr = ctx.functionArgument(0).expression();
       final Cypher25Parser.PatternExpressionContext patternExpr = ParseTreeSearch.findPatternExpressionRecursive(argExpr);
-      if (patternExpr != null)
+      if (patternExpr != null && BooleanExpressionBuilder.existsFunctionOf(patternExpr) == ctx)
         return parsePatternPredicate(patternExpr);
     }
 
@@ -980,6 +1005,8 @@ class CypherExpressionBuilder {
     // Parse each WHEN...THEN alternative
     for (final Cypher25Parser.CaseAlternativeContext altCtx : ctx.caseAlternative()) {
       final Expression whenExpr = parseExpression(altCtx.expression(0)); // First expression is WHEN
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(whenExpr);
       final Expression thenExpr = parseExpression(altCtx.expression(1)); // Second expression is THEN
       alternatives.add(new CaseAlternative(whenExpr, thenExpr));
     }
@@ -1219,9 +1246,10 @@ class CypherExpressionBuilder {
     TypePredicateBuilder.rejectDirectedPredicate(labelExprCtx);
 
     // A negation, the wildcard or a mix of '&' and '|' is evaluated as the tree it is (issue #8992).
+    final String text = labelPredicateText(ctx.expression6(), labelCtx);
     final LabelPredicate predicate = ParserUtils.buildLabelPredicate(labelExprCtx, this::parseExpression);
     if (predicate != null)
-      return new BooleanWrapperExpression(new LabelCheckExpression(leftExpr, predicate, ctx.getText()));
+      return labelPredicateOperand(new LabelCheckExpression(leftExpr, predicate, text), labelCtx);
 
     // See parseLabelCheckExpression in CypherASTBuilder: extract through the grammar so backticks
     // are stripped and a quoted label is never split on a character of its own name. This also
@@ -1232,8 +1260,52 @@ class CypherExpressionBuilder {
         LabelCheckExpression.LabelOperator.AND;
 
     // The dynamic $(expr) labels are evaluated per row with the static ones; dropped, the check was always true (issue #11776)
-    return new BooleanWrapperExpression(new LabelCheckExpression(leftExpr, labels,
-        ParserUtils.parseDynamicLabels(labelExprCtx, this::parseExpression), operator, ctx.getText()));
+    return labelPredicateOperand(new LabelCheckExpression(leftExpr, labels,
+        ParserUtils.parseDynamicLabels(labelExprCtx, this::parseExpression), operator, text), labelCtx);
+  }
+
+  /** The text of a label predicate alone, without the null or list predicate that may follow it (issue #13452). */
+  static String labelPredicateText(final Cypher25Parser.Expression6Context operand,
+      final Cypher25Parser.LabelComparisonContext labelCtx) {
+    return operand.getText() + labelCtx.labelExpression().getText();
+  }
+
+  /**
+   * The value of a label predicate, or of the null or list predicate it is the left operand of: {@code c:Chunk IS NULL},
+   * {@code c:Chunk IN [true]} (issue #13452).
+   */
+  private Expression labelPredicateOperand(final LabelCheckExpression labelCheck,
+      final Cypher25Parser.LabelComparisonContext labelCtx) {
+    final BooleanExpression applied = applyLabelPredicateComparison(labelCheck, labelCtx);
+    return new BooleanWrapperExpression(applied);
+  }
+
+  /**
+   * Applies the null or list predicate that follows a label predicate, when there is one, to the boolean of the label
+   * predicate (issue #13452). Shared by the expression path and the predicate path.
+   */
+  BooleanExpression applyLabelPredicateComparison(final LabelCheckExpression labelCheck,
+      final Cypher25Parser.LabelComparisonContext labelCtx) {
+    final Cypher25Parser.LabelPredicateComparisonContext comparison = labelCtx.labelPredicateComparison();
+    if (comparison == null)
+      return labelCheck;
+    // x IS NULL and x IS NORMALIZED are the null and the normal form predicate, never a label named NULL or NORMALIZED,
+    // so "x IS NULL IS NULL" stays the syntax error it is for every operand but a label predicate
+    final Cypher25Parser.LabelExpressionContext label = labelCtx.labelExpression();
+    final String labelText = label.labelExpression4().getText();
+    if (label.IS() != null && ("NULL".equalsIgnoreCase(labelText) || "NORMALIZED".equalsIgnoreCase(labelText))) {
+      final Token unexpected = comparison.getStart();
+      throw new CommandParsingException(
+          String.format(Locale.ROOT, "Unexpected input '%s' at line %d, column %d", unexpected.getText(), unexpected.getLine(),
+              unexpected.getCharPositionInLine() + 1));
+    }
+    final Expression operand = new BooleanWrapperExpression(labelCheck);
+    if (comparison.NULL() != null)
+      return new IsNullExpression(operand, comparison.NOT() != null);
+    // The right side is one expression, not a list literal, as for any other IN
+    final List<Expression> listItems = new ArrayList<>(1);
+    listItems.add(parseExpressionFromText(comparison.expression6()));
+    return new InExpression(operand, listItems);
   }
 
   // ============================================================================
@@ -1398,8 +1470,11 @@ class CypherExpressionBuilder {
 
     // Optional WHERE clause
     Expression whereExpression = null;
-    if (ctx.whereExp != null)
+    if (ctx.whereExp != null) {
       whereExpression = parseExpression(ctx.whereExp);
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(whereExpression);
+    }
 
     // Optional mapping expression after |
     Expression mapExpression = null;
@@ -1429,8 +1504,11 @@ class CypherExpressionBuilder {
 
     // Optional WHERE clause
     Expression whereExpression = null;
-    if (ctx.whereExp != null)
+    if (ctx.whereExp != null) {
       whereExpression = parseExpression(ctx.whereExp);
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(whereExpression);
+    }
 
     // Required mapping expression after |
     final Expression mapExpression = parseExpression(ctx.barExp);
@@ -1464,8 +1542,11 @@ class CypherExpressionBuilder {
     final Expression listExpression = parseExpression(ctx.inExp);
 
     Expression whereExpression = null;
-    if (ctx.whereExp != null)
+    if (ctx.whereExp != null) {
       whereExpression = parseExpression(ctx.whereExp);
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(whereExpression);
+    }
 
     return new ListPredicateExpression(predicateType, variable, listExpression, whereExpression, ctx.getText());
   }
@@ -1515,6 +1596,8 @@ class CypherExpressionBuilder {
 
       final Expression reduceExpression = parseExpression(expressions.get(2));
       final Expression predicateExpression = parseExpression(expressions.get(3));
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(predicateExpression);
 
       return new AllReduceExpression(accumulatorVariable, initialValue, iteratorVariable,
           listExpression, reduceExpression, predicateExpression, ctx.getText());
@@ -1553,7 +1636,8 @@ class CypherExpressionBuilder {
       } else if (elemCtx.variable() != null) {
         // variable (include another variable's value)
         final String varName = CypherASTBuilder.stripBackticks(elemCtx.variable().getText());
-        elements.add(new MapProjectionExpression.ProjectionElement(varName, new VariableExpression(varName)));
+        elements.add(new MapProjectionExpression.ProjectionElement(varName,
+            new VariableExpression(varName, ParserUtils.isQuotedIdentifier(elemCtx.variable().getText()))));
       } else if (elemCtx.DOT() != null && elemCtx.TIMES() != null) {
         // .* (all properties)
         elements.add(new MapProjectionExpression.ProjectionElement(true));
@@ -1592,7 +1676,7 @@ class CypherExpressionBuilder {
         spelling.append(' ');
       spelling.append(ctx.vectorCoordinateType().getChild(i).getText().toUpperCase(Locale.ROOT));
     }
-    final String coordinateType = CypherTypeName.canonical(spelling.toString());
+    final String coordinateType = CypherTypeName.canonicalCoordinate(spelling.toString());
     args.add(new LiteralExpression(coordinateType, coordinateType));
     return new FunctionCallExpression("vector.create", args, false);
   }
@@ -1637,6 +1721,10 @@ class CypherExpressionBuilder {
       default -> throw new CommandParsingException("Unsupported vector_distance metric: " + metric);
     };
 
-    return new FunctionCallExpression(functionName, args, false);
+    final FunctionCallExpression call = new FunctionCallExpression(functionName, args, false);
+    // DOT is a distance like the other metrics, the negated dot product: the smaller, the more similar (issue #14791)
+    if ("DOT".equals(metric))
+      return new ArithmeticExpression(new LiteralExpression(0L, "0"), ArithmeticExpression.Operator.SUBTRACT, call, ctx.getText());
+    return call;
   }
 }

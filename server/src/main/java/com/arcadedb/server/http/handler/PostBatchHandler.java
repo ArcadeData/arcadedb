@@ -206,7 +206,8 @@ import javax.net.ssl.SSLHandshakeException;
  * base-handler status (409/503/403/404/500) and are best-effort for partial-commit reporting.
  * <p>
  * Query parameters (all optional, map to GraphBatch.Builder):
- * - batchSize (int, default 100000)
+ * - batchSize (int, default 100000, at most 5000000: a larger value is lowered to it): edges buffered before a flush.
+ *   The buffers grow as edges arrive
  * - lightEdges (boolean, default false)
  * - wal (boolean, default false)
  * - parallelFlush (boolean, default true)
@@ -224,7 +225,8 @@ import javax.net.ssl.SSLHandshakeException;
  * - vertexBatchSize (int, default 10000): vertices accumulated before they are created and committed in
  *   one transaction. On a replicated database that transaction becomes a single Raft entry, so this is the
  *   knob to lower when the server warns that a replicated entry approaches the maximum entry size
- *   (issue #5470); on an embedded/standalone database it only trades memory for throughput
+ *   (issue #5470); on an embedded/standalone database it only trades memory for throughput. At most 1000000: a
+ *   larger value is lowered to it
  * - idMapping (auto|true|false, default auto): whether the response returns the temporary-id to RID mapping. On
  *   the buffered encoding it is echoed in the terminal object under a size cap - see {@link #echoIdMapping}; on
  *   the streaming one it is handed back one committed chunk at a time and there is no cap, because nothing is
@@ -248,6 +250,8 @@ import javax.net.ssl.SSLHandshakeException;
 public class PostBatchHandler extends AbstractServerHttpHandler {
 
   private static final int        VERTEX_BATCH_SIZE     = 10_000;
+  /** Largest {@code vertexBatchSize} honoured, the same as the gRPC graph batch load. */
+  private static final int        MAX_VERTEX_BATCH_SIZE = 1_000_000;
   private static final HttpString SESSION_ID_HEADER     = new HttpString(HttpSessionManager.ARCADEDB_SESSION_ID);
   /** Value of the {@code phase} field of a progress line while vertices are being committed. */
   private static final String     VERTEX_PHASE          = "vertices";
@@ -262,8 +266,11 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   private static final int        MAX_ID_MAPPING_IN_RESPONSE = 10_000;
   /** Temporary ids mapped before the first heap warning; every following warning doubles the threshold. */
   private static final int        ID_MAP_WARNING_THRESHOLD   = 250_000;
-  /** Ceiling for the {@code expectedVertexCount} hint, so a wrong one costs a doubling and not the whole heap. */
-  private static final int        MAX_PRESIZED_VERTICES      = 1 << 24;
+  /**
+   * Ceiling for the {@code expectedVertexCount} hint: the vertex references are sized before the first record of the
+   * payload is read, so the hint is honoured up to here (about 16MB) and the references grow by doubling past it.
+   */
+  private static final int        MAX_PRESIZED_VERTICES      = 1 << 20;
   /** How far the tail of a short body is drained before deciding it is a live client rather than a cut upload. */
   private static final int        TRUNCATION_PROBE_BYTES     = 64 * 1024;
   /**
@@ -620,8 +627,10 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
 
       // Phase 1: Vertices — accumulate by type for batch creation
       String currentTypeName = null;
-      final List<Object[]> vertexPropsBatch = new ArrayList<>(vertexBatchSize);
-      final List<String> vertexTempIds = new ArrayList<>(vertexBatchSize);
+      // Sized to the default at most: past it the lists grow with the vertices that arrive
+      final int initialVertexCapacity = Math.min(vertexBatchSize, VERTEX_BATCH_SIZE);
+      final List<Object[]> vertexPropsBatch = new ArrayList<>(initialVertexCapacity);
+      final List<String> vertexTempIds = new ArrayList<>(initialVertexCapacity);
       int nextIdMapWarning = ID_MAP_WARNING_THRESHOLD;
 
       while (stream.hasNext()) {
@@ -1717,7 +1726,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       if (expectedVertices < 0)
         throw new IllegalArgumentException("expectedVertexCount cannot be negative, but was " + expectedVertices);
       // A hint must never be able to allocate the server out of memory on its own: past this the structure simply
-      // grows by doubling, which costs one copy.
+      // grows by doubling.
       expectedVertices = Math.min(expectedVertices, MAX_PRESIZED_VERTICES);
     }
 
@@ -1757,7 +1766,16 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
     final int vertexBatchSize = Integer.parseInt(value);
     if (vertexBatchSize < 1)
       throw new IllegalArgumentException("vertexBatchSize must be greater than 0, but was " + vertexBatchSize);
-    return vertexBatchSize;
+    return atMost("vertexBatchSize", vertexBatchSize, MAX_VERTEX_BATCH_SIZE);
+  }
+
+  /** The requested value of a sizing parameter, lowered to {@code maximum} with a WARNING when it is above it. */
+  private int atMost(final String parameter, final int requested, final int maximum) {
+    if (requested <= maximum)
+      return requested;
+    LogManager.instance().log(this, Level.WARNING, "Batch load: requested %s %d is above the maximum of %d, using the maximum",
+        null, parameter, requested, maximum);
+    return maximum;
   }
 
   /**
@@ -1901,7 +1919,7 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
   private void configureBuilder(final HttpServerExchange exchange, final GraphBatch.Builder builder) {
     final String batchSize = getQueryParameter(exchange, "batchSize");
     if (batchSize != null)
-      builder.withBatchSize(Integer.parseInt(batchSize));
+      builder.withBatchSize(atMost("batchSize", Integer.parseInt(batchSize), GraphBatch.Builder.MAX_BATCH_SIZE));
 
     // Deprecated: declare LIGHTWEIGHT on the edge type instead. A type that declares it is stored lightweight
     // regardless of this parameter, which now only covers types that declare nothing.

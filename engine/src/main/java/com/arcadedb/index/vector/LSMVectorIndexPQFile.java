@@ -75,7 +75,7 @@ public class LSMVectorIndexPQFile {
   static final long CODEBOOK_STATS_MAGIC = 0x5051434F44454231L; // "PQCODEB1"
   static final int  CODEBOOK_STATS_BYTES = 24;
 
-  private final Path pqFilePath;
+  private volatile Path pqFilePath;
 
   /**
    * What a codebook was trained on, which decides whether a rebuild may keep it (issue #10847).
@@ -113,6 +113,31 @@ public class LSMVectorIndexPQFile {
    */
   public LSMVectorIndexPQFile(final String indexFilePath) {
     this.pqFilePath = Path.of(indexFilePath + "." + FILE_EXT);
+  }
+
+  /**
+   * Follows the data file of the index to the name a compaction gave it: the file moves to the PQ path of {@code indexFilePath},
+   * when there is one, and the handler keeps what it has loaded. An open looks for the PQ under the name of the data file it
+   * finds, so a PQ left under the name of the file the compaction replaced was never found again: the first open after the
+   * compaction rebuilt the graph and trained a new codebook for want of it, and the file stayed on the disk for good.
+   * <p>
+   * A move that fails leaves the handler and the file where they were, which is what they did before the compaction.
+   *
+   * @param indexFilePath base path of the data file the index now writes, as the constructor takes it
+   */
+  public void relocate(final String indexFilePath) {
+    final Path source = pqFilePath;
+    final Path target = Path.of(indexFilePath + "." + FILE_EXT);
+    if (source.equals(target))
+      return;
+    try {
+      if (Files.exists(source))
+        FileUtils.publishAtomically(source, target, true);
+      pqFilePath = target;
+      deleteLeftoverTemporariesOf(source);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Could not move the PQ file %s to %s: %s", source, target, e.getMessage());
+    }
   }
 
   /**
@@ -413,6 +438,10 @@ public class LSMVectorIndexPQFile {
   }
 
   private void deleteLeftoverTemporaries() {
+    deleteLeftoverTemporariesOf(pqFilePath);
+  }
+
+  private void deleteLeftoverTemporariesOf(final Path pqFilePath) {
     final Path parent = pqFilePath.getParent();
     if (parent == null || !Files.isDirectory(parent))
       return;

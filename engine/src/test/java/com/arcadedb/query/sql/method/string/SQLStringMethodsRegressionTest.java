@@ -422,4 +422,54 @@ class SQLStringMethodsRegressionTest {
       return map;
     }
   }
+
+  /**
+   * Issue #12836: {@code append()}, {@code indexOf()}, {@code lastIndexOf()} and {@code normalize()} removed one pair of
+   * surrounding quotes from the VALUE of their argument, which the SQL parser had already unquoted: text that legitimately starts
+   * and ends with a quote character was silently changed ({@code 'x'.append("'q'")} was {@code xq}).
+   */
+  @Nested
+  class ArgumentQuotes extends TestHelper {
+    // Regression: #12836
+    @Test
+    void appendKeepsTheQuotesOfItsArgument() {
+      assertThat(value("SELECT 'x'.append(\"'q'\") AS v")).isEqualTo("x'q'");
+      assertThat(value("SELECT 'x'.append('a', \"\\\"b\\\"\") AS v")).isEqualTo("xa\"b\"");
+      // the same value reaches the method as a bound parameter
+      assertThat(value("SELECT 'x'.append(:s) AS v", Map.of("s", "`q`"))).isEqualTo("x`q`");
+      // the siblings that never stripped
+      assertThat(value("SELECT 'x'.prefix(\"'q'\") AS v")).isEqualTo("'q'x");
+    }
+
+    // Regression: #12836
+    @Test
+    void indexOfAndLastIndexOfSearchTheExactText() {
+      assertThat(value("SELECT \"'q'\".indexOf(\"'q'\") AS v")).isEqualTo(0);
+      assertThat(value("SELECT \"'q'\".lastIndexOf(\"'q'\") AS v")).isEqualTo(0);
+      assertThat(value("SELECT \"it's 'x'\".indexOf(:n) AS v", Map.of("n", "'x'"))).isEqualTo(5);
+      assertThat(value("SELECT \"it's 'x'\".lastIndexOf(:n) AS v", Map.of("n", "'x'"))).isEqualTo(5);
+      // a text that is not quoted is searched as before
+      assertThat(value("SELECT 'abcabc'.indexOf('c') AS v")).isEqualTo(2);
+      assertThat(value("SELECT 'abcabc'.lastIndexOf('c') AS v")).isEqualTo(5);
+    }
+
+    // Regression: #12836
+    @Test
+    void normalizeReadsItsRemovalPatternAsGiven() {
+      // the pattern 'b' (quotes included) matches nothing in "abc"
+      assertThat(value("SELECT 'abc'.normalize('NFC', \"'b'\") AS v")).isEqualTo("abc");
+      assertThat(value("SELECT 'abc'.normalize('NFC', 'b') AS v")).isEqualTo("ac");
+      assertThat(value("SELECT 'é'.normalize('NFD') AS v")).isEqualTo("e");
+    }
+
+    private Object value(final String sql) {
+      return value(sql, Map.of());
+    }
+
+    private Object value(final String sql, final Map<String, Object> params) {
+      try (final ResultSet rs = database.query("sql", sql, params)) {
+        return rs.next().getProperty("v");
+      }
+    }
+  }
 }
