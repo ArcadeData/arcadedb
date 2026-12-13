@@ -159,6 +159,10 @@ final class MatchStepBuilder {
     final Set<String> matchVariables = new HashSet<>();
     // The other half of the relationship-uniqueness scope: see HopEdgeTrackingAnalyzer.clauseRelationshipVariables().
     final Set<String> clauseRelVariables = HopEdgeTrackingAnalyzer.clauseRelationshipVariables(matchClause);
+    // The variables the shortestPath() / allShortestPaths() patterns of this clause bind (the path and its relationship list), and
+    // the relationship-uniqueness scope the hop steps check: see uniquenessScopeOf()
+    final List<String> shortestPathVariables = hasShortestPathPattern(matchClause) ? new ArrayList<>(2) : null;
+    final Set<String> uniquenessScope = uniquenessScopeOf(matchVariables, shortestPathVariables);
     final boolean isOptional = matchClause.isOptional();
     // The WHERE conjuncts a node step of this clause already decides on every row it passes on: a later node step does not take
     // them again, and the clause's filter applies only the rest (issue #11102). By identity: the conjuncts are the parsed nodes.
@@ -331,10 +335,14 @@ final class MatchStepBuilder {
           shortestStep.setPrevious(currentStep);
         }
         currentStep = shortestStep;
-        if (pathVariable != null)
+        if (pathVariable != null) {
           matchVariables.add(pathVariable);
-        if (relationshipVariable != null)
+          shortestPathVariables.add(pathVariable);
+        }
+        if (relationshipVariable != null) {
           matchVariables.add(relationshipVariable);
+          shortestPathVariables.add(relationshipVariable);
+        }
 
         if (isOptional && matchChainStart == null) {
           matchChainStart = shortestStep;
@@ -619,7 +627,7 @@ final class MatchStepBuilder {
                 if (hidden != null)
                   matchVariables.add(hidden);
             nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
-                quantified, effectiveTargetNode, matchVariables,
+                quantified, effectiveTargetNode, uniquenessScope,
                 clauseRelVariables, anonymousRelationships, context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
@@ -628,7 +636,7 @@ final class MatchStepBuilder {
             // way around that. A MATCH's result order is unspecified without ORDER BY, so this is
             // a pure implementation-strategy change, not a semantic one (#6097).
             final ExpandPathStep expandPath = new ExpandPathStep(effectiveSourceVar, pathVariable, relVar, effectiveTargetVar,
-                relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), matchVariables,
+                relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), uniquenessScope,
                 clauseRelVariables, directionOverride, reversed, context);
             // Nothing downstream can tell two paths between the same pair apart: report each end vertex once (#10062)
             if (VariableLengthDistinctEndpoints.applies(statement, pathPattern, relPattern,
@@ -655,7 +663,7 @@ final class MatchStepBuilder {
             // answers it through the query's lookup (issue #8625), so the hop is walked as written. The
             // relationship-uniqueness scope is published once the clause is complete.
             nextStep = new MatchRelationshipStep(effectiveSourceVar, relVar, effectiveTargetVar, relPattern,
-                pathVariable, effectiveTargetNode, targetIdentityVars, matchVariables, clauseRelVariables,
+                pathVariable, effectiveTargetNode, targetIdentityVars, uniquenessScope, clauseRelVariables,
                 directionOverride, reversed, context);
           }
 
@@ -704,8 +712,45 @@ final class MatchStepBuilder {
 
     // Update bound variables with newly bound variables from this MATCH
     boundVariables.addAll(matchVariables);
+    publishUniquenessScope(uniquenessScope, matchVariables, shortestPathVariables);
 
     return currentStep;
+  }
+
+  /** Whether a pattern of {@code matchClause} is a shortestPath() / allShortestPaths() pattern. */
+  static boolean hasShortestPathPattern(final MatchClause matchClause) {
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      if (pathPattern instanceof ShortestPathPattern)
+        return true;
+    return false;
+  }
+
+  /**
+   * The relationship-uniqueness scope the hop steps of a MATCH clause check (their {@code clauseVariables}), handed to them by
+   * reference like {@code matchVariables}: the variables the clause binds, less the path and relationship variables of its
+   * shortestPath() / allShortestPaths() patterns. A shortest path takes part in no relationship uniqueness with the other patterns
+   * of its clause, in either order, so a hop written after it must still be able to bind an edge of the path (issue #14996).
+   * <p>
+   * {@code matchVariables} itself when the clause has no shortest path ({@code shortestPathVariables} null), so the commonest plan
+   * allocates nothing. Otherwise an empty set, which {@link #publishUniquenessScope} fills once the clause is planned: that is
+   * before any row is pulled, and {@code matchVariables} keeps meaning "what this clause binds" for every other reader (filter
+   * pushdown, the OPTIONAL MATCH null list, the refusal of a relationship variable bound twice, the variables bound for later
+   * clauses).
+   */
+  static Set<String> uniquenessScopeOf(final Set<String> matchVariables, final List<String> shortestPathVariables) {
+    return shortestPathVariables == null ? matchVariables : new HashSet<>();
+  }
+
+  /**
+   * Fills a scope {@link #uniquenessScopeOf} returned, once the clause it belongs to is planned. Nothing to do when the clause has
+   * no shortest path ({@code shortestPathVariables} null): the scope is then {@code matchVariables} itself.
+   */
+  static void publishUniquenessScope(final Set<String> uniquenessScope, final Set<String> matchVariables,
+      final List<String> shortestPathVariables) {
+    if (shortestPathVariables == null)
+      return;
+    uniquenessScope.addAll(matchVariables);
+    uniquenessScope.removeAll(shortestPathVariables);
   }
 
   /**

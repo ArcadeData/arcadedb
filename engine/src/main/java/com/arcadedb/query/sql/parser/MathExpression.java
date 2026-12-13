@@ -24,7 +24,9 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
@@ -406,7 +408,8 @@ public class MathExpression extends SimpleNode {
           }
           return mapLeft;
         }
-        return String.valueOf(left) + right;
+        // A BINARY or ARRAY_OF_* operand is its text as asString() reads it, never the JVM identity "[B@..." (issue #14950)
+        return SQLMethodAsString.toText(left) + SQLMethodAsString.toText(right);
       }
     },
 
@@ -1387,7 +1390,7 @@ public class MathExpression extends SimpleNode {
           if (res != expr || res.isEarlyCalculated(context) || res.isAggregate(context)) {
             result.childExpressions.add(res);
           } else {
-            throw new CommandExecutionException("Cannot mix aggregate and single record attribute values in the same projection");
+            throw new CommandSemanticException("Cannot mix aggregate and single record attribute values in the same projection");
           }
         } else if (splitResult instanceof Expression expression) {
           result.childExpressions.add(expression.mathExpression);//this comes from a splitted aggregate function

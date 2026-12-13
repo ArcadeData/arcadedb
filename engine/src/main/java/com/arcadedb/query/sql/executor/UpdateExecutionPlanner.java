@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.query.sql.parser.Batch;
@@ -89,7 +90,7 @@ public class UpdateExecutionPlanner {
     refuseTimeSeriesTarget(target, context, "UPDATE");
     if (upsert)
       UpsertStep.refuseEdgeType(target, context);
-    final int limitValue = limit != null ? limit.getValue(context) : 0;
+    final int limitValue = limit != null ? limit.getPlanningValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
     // A statement of a script: the quota of the user caps the rows it answers, not the records it writes (issue #12888)
     if (answerCappedAtProfiledQuota)
@@ -279,7 +280,7 @@ public class UpdateExecutionPlanner {
     final Identifier identifier = target != null && target.getItem() != null ? target.getItem().getIdentifier() : null;
     if (identifier != null && context.getDatabase().getSchema()
         .getTypeOrNull(identifier.getStringValue()) instanceof LocalTimeSeriesType tsType)
-      throw new CommandExecutionException(tsType.immutableSamplesRefusal(statement));
+      throw new InvalidArgumentException(tsType.immutableSamplesRefusal(statement));
   }
 
   private void handleTarget(final UpdateExecutionPlan result, final CommandContext context, final FromClause target,

@@ -27,6 +27,7 @@ import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.schema.MaterializedViewChangeListener;
+import com.arcadedb.schema.trigger.TriggerListenerAdapter;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -100,11 +101,31 @@ public class RecordEventsRegistry implements RecordEvents {
     }
   }
 
+  /**
+   * Appends the listener, or, for the listener of a trigger, inserts it before the first trigger listener with a greater trigger
+   * name: the triggers of one event on one type fire in alphabetical order by name (issue #14382), whatever the order they were
+   * created or loaded from the schema in. The order is {@link String#compareTo(String)}: by Unicode code point, so case sensitive
+   * ("Z1" fires before "a1"), the same byte order PostgreSQL fires its triggers in. Any other listener (one an application
+   * registers through the API, the engine's own) keeps its registration order. Called under {@code changeLock}; linear in the
+   * listeners of the event, as the copy-on-write insert already is.
+   */
+  private static <L> void addInOrder(final List<L> listeners, final L listener) {
+    if (listener instanceof TriggerListenerAdapter trigger) {
+      final String name = trigger.getTrigger().getName();
+      for (int i = 0; i < listeners.size(); i++)
+        if (listeners.get(i) instanceof TriggerListenerAdapter other && other.getTrigger().getName().compareTo(name) > 0) {
+          listeners.add(i, listener);
+          return;
+        }
+    }
+    listeners.add(listener);
+  }
+
   @Override
   public RecordEventsRegistry registerListener(final BeforeRecordCreateListener listener) {
     synchronized (changeLock) {
       if (!beforeCreateListeners.contains(listener))
-        beforeCreateListeners.add(listener);
+        addInOrder(beforeCreateListeners, listener);
     }
     return this;
   }
@@ -116,7 +137,7 @@ public class RecordEventsRegistry implements RecordEvents {
         // COUNTED BEFORE IT IS VISIBLE: A READ THAT FINDS THE COUNT AT ZERO HAS NO LISTENER TO MISS
         if (!detached)
           databaseBeforeReadListeners.incrementAndGet();
-        beforeReadListeners.add(listener);
+        addInOrder(beforeReadListeners, listener);
       }
     }
     return this;
@@ -129,7 +150,7 @@ public class RecordEventsRegistry implements RecordEvents {
         // COUNTED BEFORE IT IS VISIBLE: AN UPDATE THAT FINDS THE COUNT AT ZERO HAS NO LISTENER'S WRITE TO VALIDATE
         if (mayWriteTheRecord(listener))
           ++recordWritingBeforeUpdateListeners;
-        beforeUpdateListeners.add(listener);
+        addInOrder(beforeUpdateListeners, listener);
       }
     }
     return this;
@@ -139,7 +160,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final BeforeRecordDeleteListener listener) {
     synchronized (changeLock) {
       if (!beforeDeleteListeners.contains(listener))
-        beforeDeleteListeners.add(listener);
+        addInOrder(beforeDeleteListeners, listener);
     }
     return this;
   }
@@ -148,7 +169,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordCreateListener listener) {
     synchronized (changeLock) {
       if (!afterCreateListeners.contains(listener))
-        afterCreateListeners.add(listener);
+        addInOrder(afterCreateListeners, listener);
     }
     return this;
   }
@@ -157,7 +178,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordReadListener listener) {
     synchronized (changeLock) {
       if (!afterReadListeners.contains(listener))
-        afterReadListeners.add(listener);
+        addInOrder(afterReadListeners, listener);
     }
     return this;
   }
@@ -166,7 +187,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordUpdateListener listener) {
     synchronized (changeLock) {
       if (!afterUpdateListeners.contains(listener))
-        afterUpdateListeners.add(listener);
+        addInOrder(afterUpdateListeners, listener);
     }
     return this;
   }
@@ -175,7 +196,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordDeleteListener listener) {
     synchronized (changeLock) {
       if (!afterDeleteListeners.contains(listener))
-        afterDeleteListeners.add(listener);
+        addInOrder(afterDeleteListeners, listener);
     }
     return this;
   }

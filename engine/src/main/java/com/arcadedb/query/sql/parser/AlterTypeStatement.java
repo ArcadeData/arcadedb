@@ -225,10 +225,24 @@ public class AlterTypeStatement extends DDLStatement {
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
+    return !hasRepartitionSetting();
+  }
+
+  /**
+   * With a {@code repartition} setting the chained rebuild clears {@code needsRepartition} only when it owns its transaction
+   * (#14703), so the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it: inside the wrapper the flag
+   * would stay set. Run as the embedded API runs it, with no transaction of the caller.
+   */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return hasRepartitionSetting();
+  }
+
+  private boolean hasRepartitionSetting() {
     for (final Identifier key : settings.keySet())
       if ("repartition".equalsIgnoreCase(key.getStringValue()))
-        return false;
-    return true;
+        return true;
+    return false;
   }
 
   @Override
@@ -307,21 +321,20 @@ public class AlterTypeStatement extends DDLStatement {
       // Construct a RebuildTypeStatement and invoke its rebuild loop directly. This avoids
       // serialising the type name back into a SQL string (which would otherwise need a
       // defence-in-depth quoting guard and re-parse), keeping a zero-injection surface for the
-      // chained command. Atomic across the ALTER + REBUILD as far as the caller is concerned:
-      // a failure in either half throws and surfaces the boundary.
+      // chained command. NOT atomic across the ALTER + REBUILD: the items above are schema changes
+      // no rollback takes back, and a failure of the rebuild throws and surfaces the boundary.
       // <p>
-      // <b>Transaction-scope limitation.</b> DDL statements run inside the caller's transaction
-      // (the SQL command pipeline opens one before {@code executeDDL}), so
-      // {@code RebuildTypeStatement.executeRebuild} sees {@code db.isTransactionActive() == true}
-      // and takes the {@code implicitTx == false} branch: no intermediate batch commits fire and
-      // the entire scan + move phase runs inside one transaction. That is the correct contract -
-      // committing inside a caller-supplied transaction would leak the user's writes prematurely
-      // and break the "atomic ALTER + REBUILD" guarantee surfaced to the operator. For
-      // multi-million-record types this can grow the transaction past memory or WAL-size limits.
-      // Operators repartitioning very large types should run an explicit
-      // {@code REBUILD TYPE <name> WITH repartition = true} as a standalone command (which takes
-      // the {@code implicitTx == true} branch and commits in {@code DEFAULT_BATCH_SIZE} chunks),
-      // and then issue the bare {@code ALTER TYPE ...} without {@code WITH repartition = true}.
+      // <b>Transaction scope.</b> The SQL command pipeline opens no transaction around a DDL
+      // statement, so the rebuild runs in whatever the caller has. With none (the embedded API,
+      // a plain {@code POST /api/v1/command}, see {@link #managesItsOwnTransactions()})
+      // {@code RebuildTypeStatement.executeRebuild} owns its transaction: it commits in
+      // {@code DEFAULT_BATCH_SIZE} chunks and clears {@code needsRepartition} at the end. Inside
+      // a transaction of the caller (an explicit {@code begin()}, an HTTP session, a wire
+      // protocol that opens one around the statement) no intermediate commit fires, since
+      // committing there would leak the caller's writes prematurely, the whole scan + move phase
+      // is one transaction that can outgrow memory or the WAL on a multi-million-record type,
+      // and the flag stays set, with a warning in the result, until a rebuild outside a
+      // transaction clears it (#14703).
       final RebuildTypeStatement rebuild = new RebuildTypeStatement();
       // The live name, not the one the statement was written with: a NAME item in the same statement has already
       // renamed the type by now, and rebuilding the name it used to have would fail with "type not found".
@@ -341,6 +354,9 @@ public class AlterTypeStatement extends DDLStatement {
             result.setProperty("repartitionVisited", rebuildRow.<Long>getProperty("recordsRebuilt"));
           if (rebuildRow.getProperty("recordsMoved") != null)
             result.setProperty("repartitionMoved", rebuildRow.<Long>getProperty("recordsMoved"));
+          // In a caller's transaction the rebuild keeps needsRepartition set and says why (#14703)
+          if (rebuildRow.getProperty("warning") != null)
+            result.setProperty("warning", rebuildRow.<String>getProperty("warning"));
         }
       }
     }

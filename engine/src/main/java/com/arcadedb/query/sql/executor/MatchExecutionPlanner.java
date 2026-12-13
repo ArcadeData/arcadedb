@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -60,6 +61,7 @@ import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.Unwind;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.Pair;
@@ -142,8 +144,9 @@ public class MatchExecutionPlanner {
     buildPatterns(context);
     splitDisjointPatterns(context);
     final String scoreAlias = scoreAlias(context);
+    final String similarityAlias = similarityAlias(context);
 
-    final SelectExecutionPlan result = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
+    final SelectExecutionPlan result = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
     final Map<String, Long> estimatedRootEntries = estimateRootEntries(aliasTypes, aliasBuckets, aliasRids, aliasFilters, context);
     // A NODE WHOSE where: READS ANOTHER ALIAS THROUGH $matched CANNOT BE PREFETCHED: THE PREFETCH RUNS BEFORE ANY ALIAS IS
     // BOUND, SO THE PREDICATE WOULD BE FALSE FOR EVERY CANDIDATE AND THE STATEMENT WOULD SILENTLY ANSWER NOTHING (ISSUE #7434)
@@ -159,14 +162,14 @@ public class MatchExecutionPlanner {
         .map(x -> x.getKey()).collect(Collectors.toSet());
     // AN OPTIONAL NODE WITH NOTHING TO MATCH IS BOUND TO null, IT DOES NOT EMPTY THE RESULT (ISSUE #12749)
     if (hasMandatoryEmptyAlias(estimatedRootEntries)) {
+      // NO ROW CAN MATCH, BUT THE RETURN STILL RUNS OVER THE EMPTY INPUT: A SCALAR AGGREGATE (count(*), sum(), ...) ANSWERS ITS ONE ROW, AS
+      // ON A SELECT OF AN EMPTY TYPE, AND THE SKIP STEP STILL REFUSES A NEGATIVE SKIP (ISSUE #12683)
       result.chain(new EmptyStep(context));
-      // the SKIP step is what refuses a negative SKIP, also when no row can come (issue #12683), as on a SELECT folded empty
-      if (skip != null)
-        result.chain(new SkipExecutionStep(skip, context));
+      addReturnSteps(result, context, scoreAlias, similarityAlias);
       return result;
     }
 
-    addPrefetchSteps(result, aliasesToPrefetch, context, scoreAlias);
+    addPrefetchSteps(result, aliasesToPrefetch, context, scoreAlias, similarityAlias);
 
     if (subPatterns.size() > 1) {
       final CartesianProductStep step = new CartesianProductStep(context);
@@ -196,7 +199,18 @@ public class MatchExecutionPlanner {
       result.chain(new RemoveEmptyOptionalsStep(context));
     }
 
-    result.chain(new MatchBindMatchedStep(context, scoreAlias));
+    addReturnSteps(result, context, scoreAlias, similarityAlias);
+    return result;
+  }
+
+  /**
+   * Chains the steps that turn the matched rows into the {@code RETURN} of the statement: the binding of {@code $matched}, the projection
+   * or the {@code $elements}/{@code $paths} rows, {@code DISTINCT}, {@code GROUP BY}, {@code ORDER BY}, {@code SKIP}, {@code LIMIT} and the
+   * timeout. Shared by a plan that matches and by one that knows no row can: the aggregate of an empty input still answers its row.
+   */
+  private void addReturnSteps(final SelectExecutionPlan result, final CommandContext context, final String scoreAlias,
+      final String similarityAlias) {
+    result.chain(new MatchBindMatchedStep(context, scoreAlias, similarityAlias));
 
     if (returnElements || returnPaths || returnPatterns || returnPathElements) {
       addReturnStep(result, context);
@@ -222,7 +236,7 @@ public class MatchExecutionPlanner {
       // a negative SKIP is refused by the step, as on the projection branch below (issue #12683)
       if (this.skip != null)
         result.chain(new SkipExecutionStep(skip, context));
-      if (this.limit != null && limit.getValue(context) >= 0) {
+      if (this.limit != null && limit.getPlanningValue(context) >= 0) {
         result.chain(new LimitExecutionStep(limit, context));
       }
     } else {
@@ -254,9 +268,6 @@ public class MatchExecutionPlanner {
     }
 
     handleTimeout(result, context);
-
-    return result;
-
   }
 
   /**
@@ -375,7 +386,7 @@ public class MatchExecutionPlanner {
    */
   private InternalExecutionPlan createPlanForPattern(final Pattern pattern, final CommandContext context,
       final Map<String, Long> estimatedRootEntries, final Set<String> prefetchedAliases, final boolean correlated) {
-    final SelectExecutionPlan plan = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
+    final SelectExecutionPlan plan = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
     final Map<Integer, List<PatternNode>> loneStarts = new HashMap<>();
     final List<EdgeTraversal> sortedEdges = getTopologicalSortedSchedule(estimatedRootEntries, pattern,
         context.getDatabase().getSchema(), loneStarts);
@@ -644,9 +655,15 @@ public class MatchExecutionPlanner {
     // Sort the possible root vertices in order of estimated size, since we want to start with a small vertex set.
     final List<Pair<Long, String>> rootWeights = new ArrayList<>();
     // AN UNKNOWN ESTIMATE IS AN INDEXED FUNCTION: A BETTER ENTRY POINT THAN A SCAN OF A LARGE TYPE, BUT NOT BETTER THAN A RID OR A
-    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908)
+    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908). THE UNKNOWN ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES
+    // IS THE OPPOSITE: ITS FETCH WALKS THE EDGE LISTS OF EVERY VERTEX, SO IT RANKS LAST (ISSUE #14904)
     for (final Map.Entry<String, Long> root : estimatedRootEntries.entrySet()) {
-      rootWeights.add(new Pair<>(root.getValue() < 0 ? threshold : root.getValue(), root.getKey()));
+      final long estimate = root.getValue();
+      final String typeName = aliasTypes.get(root.getKey());
+      final long weight = estimate >= 0 ?
+          estimate :
+          typeName != null && EdgeType.holdsLightweightEdges(schema.getType(typeName)) ? Long.MAX_VALUE : threshold;
+      rootWeights.add(new Pair<>(weight, root.getKey()));
     }
     rootWeights.sort(Comparator.comparing(Pair::getFirst));
     preferRootsWalkingFromStoringSides(rootWeights, pattern, schema);
@@ -677,9 +694,11 @@ public class MatchExecutionPlanner {
       // Start a new depth-first pass, adding all nodes with satisfied dependencies.
       // 1. Find a starting vertex for the depth-first pass. A node that an edge walked only forward leads to waits for that
       //    edge's source when the source can be a root itself: started from, the node would have to walk the edge backwards
-      //    (issue #10216). The first pass prefers a start from which the schedule reaches every node; when none does (edges walked
-      //    only forward that converge on one node, issue #15140) the cheapest start that does not wait is taken, and only when
-      //    nothing else can start one that waits. A source left to a later pass is joined to the rows matched before it
+      //    (issue #10216). So does an untyped node an outE()/inE()/bothE() hop leads to: it only ever binds an edge, and an
+      //    untyped root scans the vertices (issue #14712). The first pass prefers a start from which the schedule reaches every
+      //    node; when none does (edges walked only forward that converge on one node, issue #15140) the cheapest start that does
+      //    not wait is taken, and only when nothing else can start one that waits. A source left to a later pass is joined to the
+      //    rows matched before it
       PatternNode startingNode = null;
       for (int pass = 0; pass < 3 && startingNode == null; pass++) {
         final List<String> startsToRemove = new ArrayList<>();
@@ -694,6 +713,7 @@ public class MatchExecutionPlanner {
             startsToRemove.add(currentAlias);
           } else if ((remainingDependencies.get(currentAlias) == null || remainingDependencies.get(currentAlias).isEmpty())
               && (pass > 1 || (!waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates, declaredDependencies)
+              && !isUntypedEdgeNode(currentNode)
               && (pass > 0 || !visitedNodes.isEmpty()
               || reachesEveryNodeKeepingForwardOnlyEdgesForward(currentNode, pattern, remainingDependencies, rootCandidates))))) {
             // If it hasn't been visited, and has all dependencies satisfied, visit it.
@@ -1085,6 +1105,28 @@ public class MatchExecutionPlanner {
   }
 
   /**
+   * Whether {@code node} has no {@code rid:}, {@code type:} or {@code bucket:} and a non-recursive {@code outE()}/{@code inE()}/
+   * {@code bothE()} hop leads to it: it binds an edge, which the vertex scan of an untyped root never finds (issue #14712). A node
+   * that is only the source of an {@code inV()}-like hop is not one: written first, an untyped node is a vertex (issue #12743). Nor
+   * is the target of a recursive hop ({@code while:} or {@code maxDepth:}): at depth 0 it binds the source vertex itself.
+   */
+  private boolean isUntypedEdgeNode(final PatternNode node) {
+    if (aliasRids.get(node.alias) != null || aliasTypes.get(node.alias) != null || aliasBuckets.get(node.alias) != null)
+      return false;
+    for (final PatternEdge edge : node.in) {
+      if (edge.item instanceof MultiMatchPathItem || edge.item instanceof FieldMatchPathItem || edge.item.getMethod() == null)
+        continue;
+      final MatchFilter filter = edge.item.getFilter();
+      if (filter != null && (filter.getWhileCondition() != null || filter.getMaxDepth() != null))
+        continue;
+      final String methodName = edge.item.getMethod().methodName.getStringValue();
+      if ("outE".equalsIgnoreCase(methodName) || "inE".equalsIgnoreCase(methodName) || "bothE".equalsIgnoreCase(methodName))
+        return true;
+    }
+    return false;
+  }
+
+  /**
    * The start of a pass that scheduled no edge to bind by a root of its own: the first one not visited yet that is not optional and
    * reads no alias left to bind. Null when there is none, and the schedule is stuck.
    */
@@ -1362,9 +1404,10 @@ public class MatchExecutionPlanner {
   }
 
   private void addPrefetchSteps(final SelectExecutionPlan result, final Set<String> aliasesToPrefetch,
-      final CommandContext context, final String scoreAlias) {
+      final CommandContext context, final String scoreAlias, final String similarityAlias) {
     for (final String alias : aliasesToPrefetch)
-      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias, alias.equals(scoreAlias)));
+      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias, alias.equals(scoreAlias),
+          alias.equals(similarityAlias)));
   }
 
   /**
@@ -1385,6 +1428,24 @@ public class MatchExecutionPlanner {
     if (scoreAlias != null)
       pattern.getAliasToNode().get(scoreAlias).bindsScore = true;
     return scoreAlias;
+  }
+
+  /**
+   * The alias whose {@code where:} gives the rows their {@code $similarity} (issue #15398), by the rule of {@link #scoreAlias}: of
+   * the aliases whose {@code where:} sets it (a more-like-this function), the last one the pattern writes, as the last operand of an
+   * AND that sets it gives it in SELECT. It is not always the scoring alias, since a later {@code SEARCH_INDEX} gives
+   * {@code $score} and no {@code $similarity}. Its node is marked; null when no {@code where:} sets one.
+   */
+  private String similarityAlias(final CommandContext context) {
+    String similarityAlias = null;
+    for (final Map.Entry<String, WhereClause> entry : aliasFilters.entrySet()) {
+      final BooleanExpression where = entry.getValue().getBaseExpression();
+      if (where != null && where.setsSimilarity(context))
+        similarityAlias = entry.getKey();
+    }
+    if (similarityAlias != null)
+      pattern.getAliasToNode().get(similarityAlias).bindsSimilarity = true;
+    return similarityAlias;
   }
 
   /**
@@ -1526,7 +1587,8 @@ public class MatchExecutionPlanner {
     if (this.pattern != null) {
       return;
     }
-    assignDefaultAliases(this.matchExpressions);
+    // ONE COUNTER FOR BOTH LISTS: A NOT NODE MUST NOT REUSE THE DEFAULT ALIAS OF A POSITIVE NODE (ISSUE #14857)
+    assignDefaultAliases(this.notMatchExpressions, assignDefaultAliases(this.matchExpressions, 0));
     pattern = new Pattern();
     for (final MatchExpression expr : this.matchExpressions) {
       // NOT A COPY: rebindFilters() below gives every occurrence of an alias the where: of the others, and it has to reach the items
@@ -1693,10 +1755,11 @@ public class MatchExecutionPlanner {
   /**
    * assigns default aliases to pattern nodes that do not have an explicit alias
    *
-   * @param matchExpressions
+   * @param counter the first free default alias number, so that two lists numbered one after the other never share an alias
+   *
+   * @return the next free counter value
    */
-  private void assignDefaultAliases(final List<MatchExpression> matchExpressions) {
-    int counter = 0;
+  private int assignDefaultAliases(final List<MatchExpression> matchExpressions, int counter) {
     for (final MatchExpression expression : matchExpressions) {
       if (expression.getOrigin().getAlias() == null) {
         expression.getOrigin().setAlias(DEFAULT_ALIAS_PREFIX + (counter++));
@@ -1711,6 +1774,7 @@ public class MatchExecutionPlanner {
         }
       }
     }
+    return counter;
   }
 
   private Map<String, Long> estimateRootEntries(final Map<String, String> aliasUserTypes, final Map<String, String> aliasClusters,
@@ -1750,15 +1814,22 @@ public class MatchExecutionPlanner {
 
       if (typeName != null) {
         final DocumentType oClass = schema.getType(typeName);
-        final long upperBound;
+        long upperBound;
         final WhereClause filter = aliasFilters.get(alias);
+        // A LIGHT EDGE KEEPS NO RECORD, SO NEITHER THE RECORD COUNT NOR A where: ESTIMATE SEES IT: THEIR 0 IS NOT AN EMPTY TYPE,
+        // AND AN ESTIMATE OF 0 EMPTIES THE WHOLE MATCH (ISSUE #14904). THE ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES IS UNKNOWN,
+        // AND SO IS A 0 ON ANY EDGE TYPE: A LIGHT EDGE CAN BE CREATED IN A TYPE NOT DECLARED LIGHTWEIGHT (AS CypherExecutionPlan
+        // .typeIsProvablyEmpty, ISSUE #9389)
+        if (EdgeType.holdsLightweightEdges(oClass))
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         // A FILTER THAT READS $matched CANNOT BE ESTIMATED BEFORE THE ALIASES IT READS ARE BOUND (ISSUE #7434), NOR ONE THAT READS
         // $depth BEFORE A TRAVERSAL GIVES IT A VALUE (ISSUE #10216)
-        if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter)) {
+        else if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter))
           upperBound = filter.estimate(oClass, threshold, context);
-        } else {
+        else
           upperBound = context.getDatabase().countType(oClass.getName(), true);
-        }
+        if (upperBound == 0L && oClass.getType() == Edge.RECORD_TYPE)
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         result.put(alias, upperBound);
       } else if (bucketName != null) {
         final Database db = context.getDatabase();

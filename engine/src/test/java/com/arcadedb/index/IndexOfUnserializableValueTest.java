@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryTypes;
@@ -36,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The record serializer stores null for a list element or a map value it cannot store (a StringBuilder, an Optional) and drops a
@@ -210,6 +212,141 @@ class IndexOfUnserializableValueTest extends TestHelper {
       assertThat(lookup("ByPath", "n1")).isEqualTo(1);
       assertThat(lookup("ByPath", "sb")).isZero();
     });
+  }
+
+  @Test
+  void aListOrMapElementHoldingAnUnstorableValueIsIndexedAsStored() {
+    database.transaction(() -> database.getSchema().createDocumentType("Probe").createProperty("tags", Type.LIST));
+    database.command("sql", "CREATE INDEX ON Probe (tags BY ITEM) NOTUNIQUE").close();
+
+    final List<Object> tags = new ArrayList<>();
+    tags.add(List.of("a", new StringBuilder("sb")));
+    tags.add(Map.of("x", new StringBuilder("sb")));
+    tags.add("plain");
+    database.transaction(() -> database.newDocument("Probe").set("tags", tags).save());
+
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> {
+      final List<Object> stored = onlyRecord("Probe").getList("tags");
+      assertThat((List<Object>) stored.get(0)).containsExactly("a", null);
+      assertThat((Map<String, Object>) stored.get(1)).containsEntry("x", null);
+      assertThat(lookup("Probe", Arrays.asList("a", null))).isEqualTo(1);
+      assertThat(lookup("Probe", "plain")).isEqualTo(1);
+    });
+
+    // an update that keeps the same stored shape behind other in-memory values, then one that changes it
+    final List<Object> same = new ArrayList<>();
+    same.add(List.of("a", Optional.of("o")));
+    same.add(Map.of("x", new StringBuilder("other")));
+    same.add("plain");
+    database.transaction(() -> onlyRecord("Probe").modify().set("tags", same).save());
+    assertThat(checkDatabaseErrors()).isZero();
+
+    final List<Object> changed = new ArrayList<>();
+    changed.add(List.of("b", new StringBuilder("sb")));
+    changed.add(Map.of("y", List.of(new StringBuilder("deep"), "kept")));
+    database.transaction(() -> onlyRecord("Probe").modify().set("tags", changed).save());
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> {
+      assertThat(lookup("Probe", Arrays.asList("b", null))).isEqualTo(1);
+      assertThat(lookup("Probe", Arrays.asList("a", null))).isZero();
+      assertThat(lookup("Probe", "plain")).isZero();
+    });
+
+    database.transaction(() -> database.command("sql", "DELETE FROM Probe").close());
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> assertThat(lookup("Probe", Arrays.asList("b", null))).isZero());
+  }
+
+  @Test
+  void aMapValueHoldingAnUnstorableValueIsIndexedAsStored() {
+    database.transaction(() -> database.getSchema().createDocumentType("NestedValue").createProperty("m", Type.MAP));
+    database.command("sql", "CREATE INDEX ON NestedValue (m BY VALUE) NOTUNIQUE").close();
+
+    final Map<Object, Object> inner = new LinkedHashMap<>();
+    inner.put("k", new StringBuilder("sb"));
+    inner.put(new StringBuilder("dropped"), "v");
+    inner.put("n", 1);
+    final Map<Object, Object> values = new LinkedHashMap<>();
+    values.put("inner", inner);
+    values.put("list", List.of(1, Optional.empty()));
+    database.transaction(() -> database.newDocument("NestedValue").set("m", values).save());
+
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> {
+      final Map<String, Object> stored = onlyRecord("NestedValue").getMap("m");
+      assertThat((Map<String, Object>) stored.get("inner")).containsOnlyKeys("k", "n").containsEntry("k", null);
+      assertThat((List<Object>) stored.get("list")).containsExactly(1, null);
+    });
+
+    final Map<Object, Object> updated = new LinkedHashMap<>();
+    updated.put("list", List.of(2, new StringBuilder("x")));
+    database.transaction(() -> onlyRecord("NestedValue").modify().set("m", updated).save());
+    assertThat(checkDatabaseErrors()).isZero();
+
+    database.transaction(() -> database.command("sql", "DELETE FROM NestedValue").close());
+    assertThat(checkDatabaseErrors()).isZero();
+  }
+
+  @Test
+  void aWholeListKeyHoldingAnUnstorableValueIsIndexedAsStored() {
+    database.transaction(() -> database.getSchema().createDocumentType("WholeList").createProperty("tags", Type.LIST));
+    database.command("sql", "CREATE INDEX ON WholeList (tags) NOTUNIQUE").close();
+
+    database.transaction(() -> database.newDocument("WholeList").set("tags", List.of("a", new StringBuilder("sb"))).save());
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> {
+      assertThat(onlyRecord("WholeList").getList("tags")).containsExactly("a", null);
+      assertThat(lookup("WholeList", Arrays.asList("a", null))).isEqualTo(1);
+    });
+
+    // the same stored list from other in-memory values is no change, a different one moves the entry
+    database.transaction(() -> onlyRecord("WholeList").modify().set("tags", List.of("a", Optional.of("o"))).save());
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> onlyRecord("WholeList").modify().set("tags", List.of("b", new StringBuilder("sb"))).save());
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> {
+      assertThat(lookup("WholeList", Arrays.asList("b", null))).isEqualTo(1);
+      assertThat(lookup("WholeList", Arrays.asList("a", null))).isZero();
+    });
+
+    database.transaction(() -> database.command("sql", "DELETE FROM WholeList").close());
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> assertThat(lookup("WholeList", Arrays.asList("b", null))).isZero());
+  }
+
+  @Test
+  void twoListsStoredTheSameAreOneKeyOfAUniqueIndex() {
+    database.transaction(() -> database.getSchema().createDocumentType("UniqueList").createProperty("tags", Type.LIST));
+    database.command("sql", "CREATE INDEX ON UniqueList (tags) UNIQUE").close();
+
+    // both are stored as ['a', null]: a unique index must refuse the second, as it does across two transactions
+    assertThatThrownBy(() -> database.transaction(() -> {
+      database.newDocument("UniqueList").set("tags", List.of("a", new StringBuilder("x"))).save();
+      database.newDocument("UniqueList").set("tags", List.of("a", new StringBuilder("y"))).save();
+    })).isInstanceOf(DuplicatedKeyException.class);
+    assertThat(checkDatabaseErrors()).isZero();
+    database.transaction(() -> assertThat(database.countType("UniqueList", false)).isZero());
+  }
+
+  @Test
+  void asStoredReturnsTheSameInstanceWhenEverythingIsStorable() {
+    final List<Object> list = new ArrayList<>(List.of("a", 1, List.of("b"), Map.of("k", "v")));
+    assertThat(BinaryTypes.asStored(list)).isSameAs(list);
+    final Map<String, Object> map = new LinkedHashMap<>(Map.of("k", List.of(1, 2)));
+    assertThat(BinaryTypes.asStored(map)).isSameAs(map);
+    final Object[] array = { "a", 1 };
+    assertThat(BinaryTypes.asStored(array)).isSameAs(array);
+
+    assertThat(BinaryTypes.asStored(new StringBuilder("sb"))).isNull();
+    assertThat((List<Object>) BinaryTypes.asStored(List.of("a", List.of(new StringBuilder("sb"))))).containsExactly("a",
+        Arrays.asList((Object) null));
+    final Map<Object, Object> withBadKey = new LinkedHashMap<>();
+    withBadKey.put(new StringBuilder("k"), 1);
+    withBadKey.put("v", Optional.empty());
+    final Map<Object, Object> stored = (Map<Object, Object>) BinaryTypes.asStored(withBadKey);
+    assertThat(stored).containsOnlyKeys("v").containsEntry("v", null);
+    assertThat((List<Object>) BinaryTypes.asStored(new Object[] { "a", new StringBuilder("sb") })).containsExactly("a", null);
   }
 
   @Test

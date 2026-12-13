@@ -38,7 +38,10 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.function.FunctionExecutionException;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.InvalidIndexDefinitionException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.query.opencypher.parser.FeatureNotImplementedException;
@@ -208,7 +211,9 @@ class Issue11045RemoteExceptionTypeTest {
         outside.add(name);
 
     assertThat(outside).containsExactlyInAnyOrder(FunctionExecutionException.class.getName(), IndexException.class.getName(),
-        StaleIndexException.class.getName(), QuorumNotReachedException.class.getName(),
+        StaleIndexException.class.getName(), IndexBuildRefusedException.class.getName(),
+        InvalidIndexDefinitionException.class.getName(), NullIndexKeyException.class.getName(),
+        QuorumNotReachedException.class.getName(),
         FeatureNotImplementedException.class.getName(), TriggerExecutionException.class.getName(), LockException.class.getName(),
         IllegalArgumentException.class.getName(), NoSuchElementException.class.getName(), SecurityException.class.getName());
   }

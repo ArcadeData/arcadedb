@@ -250,8 +250,7 @@ public class PolyglotQueryEngine implements QueryEngine {
       return failure;
     }
 
-    if (polyglot.isInternalError() || polyglot.isCancelled() || polyglot.isInterrupted() || polyglot.isResourceExhausted()
-        || polyglot.isExit())
+    if (!GraalPolyglotEngine.isRaisedByGuest(polyglot))
       return new CommandExecutionException(message, cause);
 
     return new CommandScriptException(message, cause);
