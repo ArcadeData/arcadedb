@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
@@ -1769,6 +1770,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if (!"key".equalsIgnoreCase(key.toString()))
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
 
+    if (!index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
+
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
@@ -1845,6 +1849,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object value, final CommandContext context) {
     // TODO: WHAT TO DO WITH ASC ORDER?
+    final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
+    final boolean upper = operator instanceof LeOperator || operator instanceof LtOperator;
+    // refused before the bound is read, so the statement is refused whatever its value is. Any other operator than a range keeps
+    // its own answer below (issue #14523)
+    if ((lower || upper) && !index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
 
     final Object[] values = indexKeyOf(index, value);
 
@@ -1852,8 +1862,6 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     // the same keys, item by item for a composite key (issue #14522). Before the conversion check, which refuses a bound past the
     // range of the key type
     final byte[] keyTypes = binaryKeyTypes();
-    final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
-    final boolean upper = operator instanceof LeOperator || operator instanceof LtOperator;
     if (namesNoKey(keyTypes, values))
       return null;
     if (!(lower || upper)) {
@@ -1896,6 +1904,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    */
   static boolean namesNoKey(final byte[] keyTypes, final Object[] key) {
     return keyTypes != null && key != null && key.length > keyTypes.length;
+  }
+
+  /**
+   * A range on an index without ordered iterations (a HASH index) is the statement's error, as the index target without a
+   * condition is, not a server error (issue #14523).
+   */
+  static CommandSemanticException rangeNotSupported(final Index index) {
+    // the condition is not quoted: a SELECT holds it with its literals already replaced by internal parameters
+    return new CommandSemanticException("Index " + index.getName() + " (" + index.getType()
+        + ") does not support a range condition on key (>, >=, <, <=, BETWEEN): it has no ordered iterations");
   }
 
   /**

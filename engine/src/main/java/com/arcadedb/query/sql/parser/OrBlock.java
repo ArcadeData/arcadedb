@@ -134,6 +134,11 @@ public class OrBlock extends BooleanExpression {
     return arms != NO_SCORING_ARM && (arms[arms.length - 1] & SETS_SIMILARITY) != 0;
   }
 
+  /**
+   * Evaluates the condition on one item of a collection, as the square bracket filter {@code l[<condition>]} reads it: a record,
+   * a result or a map is the current record, and any other value (a string, a number, a nested list, null) is {@code @this}, as
+   * {@code CONTAINS (<condition>)} reads a list item.
+   */
   public Boolean evaluate(final Object currentRecord, final CommandContext context) {
     if (currentRecord instanceof Result result) {
       return evaluate(result, context);
@@ -143,7 +148,7 @@ public class OrBlock extends BooleanExpression {
       final ResultInternal result = new ResultInternal((Map<String, Object>) currentRecord);
       return evaluate(result, context);
     }
-    return false;
+    return evaluate(new ResultInternal(currentRecord), context);
   }
 
   /** Every arm is cheap and infallible, so the whole disjunction is (issue #13962). */

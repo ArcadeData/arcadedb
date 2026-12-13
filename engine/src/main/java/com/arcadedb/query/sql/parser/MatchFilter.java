@@ -20,7 +20,10 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.DocumentType;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -139,6 +142,13 @@ public class MatchFilter extends SimpleNode {
   }
 
   private static String typeNameOf(final Expression typeName, final CommandContext context) {
+    // A STRING LITERAL OR A PARAMETER NAMES THE TYPE BY ITS VALUE, NOT BY ITS SOURCE TEXT (ISSUE #14962)
+    if (typeName.mathExpression instanceof BaseExpression base && base.modifier == null) {
+      if (base.string != null)
+        return BaseExpression.decode(base.string.substring(1, base.string.length() - 1));
+      if (base.inputParam != null)
+        return typeNameParameter(base.inputParam, context);
+    }
     if (typeName.value instanceof String string)
       return string;
     else if (typeName.value instanceof SimpleNode node) {
@@ -150,6 +160,17 @@ public class MatchFilter extends SimpleNode {
     } else {
       return typeName.toString();
     }
+  }
+
+  private static String typeNameParameter(final InputParameter parameter, final CommandContext context) {
+    final Object value = parameter.getValue(context == null ? null : context.getInputParameters());
+    if (value instanceof String string)
+      return string;
+    if (value instanceof DocumentType type)
+      return type.getName();
+    final String kind = value != null ? " (" + value.getClass().getSimpleName() + ")" : "";
+    throw new TypeMismatchException("Invalid type: the parameter " + parameter + " is " + InvalidArgumentException.quote(value) + kind
+        + ", a MATCH type: parameter must be a type name");
   }
 
   public String getBucketName(final CommandContext context) {

@@ -175,7 +175,7 @@ public class DocumentIndexer {
       // Standard indexing - single entry per document
       final Object[] keyValues = new Object[keyNames.size()];
       for (int i = 0; i < keyValues.length; ++i)
-        keyValues[i] = getPropertyValue(record, propertyNamesArray[i]);
+        keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
       keyConsumer.accept(keyValues);
     } else
       // BY ITEM / BY KEY / BY VALUE: one entry per element, the cross product when more than one collection is expanded
@@ -250,7 +250,7 @@ public class DocumentIndexer {
       final Object[] tuple = new Object[propertyNames.length];
       for (int i = 0; i < propertyNames.length; ++i)
         if (expansions[i] == KeyExpansion.NONE)
-          tuple[i] = getPropertyValue(record, propertyNames[i]);
+          tuple[i] = indexKeyValue(record, propertyNames[i]);
       crossMapElements(tuple, mapPositions, mapElements, 0, keyConsumer);
     }
   }
@@ -301,11 +301,22 @@ public class DocumentIndexer {
   }
 
   /**
-   * Returns the value as the record serializer stores it: {@code null} for a value of a class it cannot store (it writes a null,
-   * or drops the entry), so the key an index holds is the one a reload of the record yields (issue #14855).
+   * Returns the value as the record serializer stores it, at any depth: {@code null} for a value of a class it cannot store (it
+   * writes a null, or drops the entry), and a list or a map holding such a value somewhere inside it as the serializer writes it,
+   * so the key an index holds is the one a reload of the record yields (issues #14855, #15391).
    */
   private static Object storable(final Object value) {
-    return BinaryTypes.isStorable(value) ? value : null;
+    return BinaryTypes.asStored(value);
+  }
+
+  /**
+   * The value a whole property (or a nested path) contributes to an index key: {@link #getPropertyValue} with a list, an array or a
+   * map taken as the serializer stores it (issue #15391), so two lists a reload answers as one are one key, in the transaction as in
+   * the index. A scalar is returned as it is: the record's property declaration already converted it, and it costs no check.
+   */
+  private static Object indexKeyValue(final Document record, final String propertyName) {
+    final Object value = getPropertyValue(record, propertyName);
+    return value instanceof Collection<?> || value instanceof Map<?, ?> || value instanceof Object[] ? BinaryTypes.asStored(value) : value;
   }
 
   private static boolean isFullText(final Index entry) {
@@ -351,7 +362,7 @@ public class DocumentIndexer {
         case LIST_ITEM -> collectListItemValues(record, propertyNames[i]);
         // mapElements() answers a collection of its own, never the map's live view: no copy needed
         case MAP_KEY, MAP_VALUE -> mapElements(record, propertyNames[i], expansions[i]);
-        case NONE -> getPropertyValue(record, propertyNames[i]);
+        case NONE -> indexKeyValue(record, propertyNames[i]);
       };
     return keyValues;
   }
@@ -414,7 +425,7 @@ public class DocumentIndexer {
           if (value != null)
             allListNull = false;
         } else if (expansions[i] == KeyExpansion.NONE)
-          keyValues[i] = getPropertyValue(record, propertyNames[i]);
+          keyValues[i] = indexKeyValue(record, propertyNames[i]);
       }
       if (!allListNull)
         tuples.add(keyValues);
@@ -855,8 +866,8 @@ public class DocumentIndexer {
 
         boolean keyValuesAreModified = false;
         for (int i = 0; i < keyNames.size(); ++i) {
-          oldKeyValues[i] = getPropertyValue(originalRecord, propertyNamesArray[i]);
-          newKeyValues[i] = getPropertyValue(modifiedRecord, propertyNamesArray[i]);
+          oldKeyValues[i] = indexKeyValue(originalRecord, propertyNamesArray[i]);
+          newKeyValues[i] = indexKeyValue(modifiedRecord, propertyNamesArray[i]);
 
           if (!keyValuesAreModified && !sameKeyValue(newKeyValues[i], oldKeyValues[i]))
             keyValuesAreModified = true;
@@ -981,8 +992,8 @@ public class DocumentIndexer {
           key = propertyNames[i];
 
         final boolean asProperty = expansion != KeyExpansion.NONE;
-        final Object indexed = asProperty ? baseline.get(key) : getPropertyValue(baseline, key);
-        if (sameKeyValue(asProperty ? document.get(key) : getPropertyValue(document, key), indexed))
+        final Object indexed = asProperty ? baseline.get(key) : indexKeyValue(baseline, key);
+        if (sameKeyValue(asProperty ? document.get(key) : indexKeyValue(document, key), indexed))
           continue;
 
         // a nested path (the value is part of a property, which the snapshot does not keep), record metadata, and a value that holds
@@ -1078,7 +1089,7 @@ public class DocumentIndexer {
           // Standard deletion
           final Object[] keyValues = new Object[keyNames.size()];
           for (int i = 0; i < keyNames.size(); ++i)
-            keyValues[i] = getPropertyValue(record, propertyNamesArray[i]);
+            keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
           index.remove(keyValues, record.getIdentity());
         } else
           // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put

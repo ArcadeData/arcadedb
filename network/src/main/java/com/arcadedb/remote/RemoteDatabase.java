@@ -353,8 +353,8 @@ public class RemoteDatabase extends RemoteHttpComponent implements BasicDatabase
         }
 
         // #4959, ported from LocalDatabase.transaction(): a genuine duplicate is deterministic and fails identically on
-        // every attempt. Only racing a commit that landed between attempts can succeed on a retry, and one retry is enough
-        // to tell: fail fast instead of burning the remaining attempts and their pauses (issue #8617). The client policy
+        // every attempt. Only racing a commit that landed between attempts can succeed on a retry, and one retry per key is
+        // enough to tell (#14189): fail fast instead of burning the remaining attempts and their pauses (issue #8617). The client policy
         // keeps retrying a node-bound refusal: the next attempt can reach another node. Shared with every retry loop (#10759)
         if (!retryPolicy.mayRetry(e))
           throw e;
