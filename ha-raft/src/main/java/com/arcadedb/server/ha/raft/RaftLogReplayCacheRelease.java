@@ -133,6 +133,7 @@ final class RaftLogReplayCacheRelease {
   }
 
   /** Visible for tests: the safe cache-eviction index of {@code log}, or null when it cannot be read. */
+  @SuppressWarnings("PMD.AvoidAccessibilityAlteration") // the two Ratis fields are private and have no accessor (see the class doc)
   static RaftLogIndex safeCacheEvictIndexOf(final RaftLog log) {
     if (!(log instanceof SegmentedRaftLog) || fieldsUnavailable)
       return null;
