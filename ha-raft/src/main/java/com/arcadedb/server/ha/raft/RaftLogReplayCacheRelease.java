@@ -48,7 +48,7 @@ import java.util.regex.Pattern;
  * <p>
  * A segment file named {@code log_<start>-<end>} is closed and fully written (Ratis renames the in-progress file only
  * once it has flushed it), which is exactly what {@code safeCacheEvictIndex} stands for, so it is raised here to the end
- * of the last such file, and the eviction thread is woken to trim what the replay may have loaded already. Evicting only
+ * of the last such file (never past the commit index, which a truncation cannot go below), and the eviction thread is woken to trim what the replay may have loaded already. Evicting only
  * drops a copy of entries that stay on disk: a later read decodes the segment again.
  * <p>
  * The fields are private, so they are read reflectively. A Ratis build without them (an upgrade that renamed them, or a
@@ -99,8 +99,8 @@ final class RaftLogReplayCacheRelease {
   }
 
   /**
-   * Raises the safe cache-eviction index of {@code log} to the last index of the closed segment files in {@code storage}
-   * and wakes its eviction thread.
+   * Raises the safe cache-eviction index of {@code log} to the last index of the closed segment files in {@code storage},
+   * at most to the commit index of {@code log}, and wakes its eviction thread.
    *
    * @return the safe cache-eviction index after the call, or -1 when {@code log} is not a {@link SegmentedRaftLog} or the
    * index cannot be read
@@ -110,7 +110,10 @@ final class RaftLogReplayCacheRelease {
     if (safeEvictIndex == null)
       return -1L;
 
-    final long closedEnd = lastIndexOfClosedSegmentFiles(storage);
+    // never past the commit index: the file scan does not run on the log worker, so a truncation between the scan and the
+    // update could leave a stale end that covers replacement entries whose closed file does not exist yet. A truncation
+    // only removes uncommitted entries, and the replay reads only committed ones, so the clamp costs the fix nothing
+    final long closedEnd = Math.min(lastIndexOfClosedSegmentFiles(storage), log.getLastCommittedIndex());
     if (safeEvictIndex.updateToMax(closedEnd, NO_LOG)) {
       HALog.log(RaftLogReplayCacheRelease.class, HALog.DETAILED,
           "Raft log %s: closed segments up to index %d made evictable from the entry cache (issue #15490)", log, closedEnd);

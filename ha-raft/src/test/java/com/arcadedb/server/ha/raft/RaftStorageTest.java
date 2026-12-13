@@ -569,8 +569,8 @@ class RaftStorageTest {
     void nativeImageRegistersTheEvictionField() throws Exception {
       assertThat(SegmentedRaftLog.class.getDeclaredField("cacheEviction").getType()).isEqualTo(AwaitToRun.class);
 
-      final Path metadata = Path.of("..", "native", "src", "main", "resources", "META-INF", "native-image", "com.arcadedb",
-          "arcadedb-native", "reachability-metadata.json");
+      final Path metadata = Path.of(System.getProperty("basedir", "."), "..", "native", "src", "main", "resources", "META-INF",
+          "native-image", "com.arcadedb", "arcadedb-native", "reachability-metadata.json");
       final JSONArray reflection = new JSONObject(Files.readString(metadata)).getJSONArray("reflection");
       final Set<String> fields = new HashSet<>();
       for (int i = 0; i < reflection.length(); i++) {
@@ -771,6 +771,7 @@ class RaftStorageTest {
         try {
           final List<long[]> closed = closedSegments(storage);
           log.open(closed.get(1)[1], null);
+          log.updateCommitIndex(Long.MAX_VALUE, 1, false); // the replay reads committed entries only
 
           assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(log, storage)).isEqualTo(closed.getLast()[1]);
           assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(log).get()).isEqualTo(closed.getLast()[1]);
@@ -799,6 +800,31 @@ class RaftStorageTest {
           });
 
           assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(log, storage)).isEqualTo(beyond);
+        } finally {
+          RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
+          log.close();
+        }
+      }
+    }
+
+    /**
+     * A truncation removes only uncommitted entries and can race the file scan, so a closed segment past the commit index
+     * is left to Ratis: its end may name entries a truncation is replacing, whose closed file is not written yet.
+     */
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void releaseStopsAtTheCommitIndex() throws Exception {
+      final RaftProperties props = writeLog();
+      try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.RECOVER)) {
+        final SegmentedRaftLog log = newLog(storage, props);
+        try {
+          final List<long[]> closed = closedSegments(storage);
+          final long committed = closed.get(5)[1] - 3;
+          log.open(closed.get(1)[1], null);
+          log.updateCommitIndex(committed, 1, false);
+
+          assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(log, storage)).isEqualTo(committed);
+          assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(log).get()).isEqualTo(committed);
         } finally {
           RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
           log.close();
@@ -872,8 +898,8 @@ class RaftStorageTest {
       final Class<?> workerType = SegmentedRaftLog.class.getDeclaredField("fileLogWorker").getType();
       assertThat(workerType.getDeclaredField("safeCacheEvictIndex").getType()).isEqualTo(RaftLogIndex.class);
 
-      final Path metadata = Path.of("..", "native", "src", "main", "resources", "META-INF", "native-image", "com.arcadedb",
-          "arcadedb-native", "reachability-metadata.json");
+      final Path metadata = Path.of(System.getProperty("basedir", "."), "..", "native", "src", "main", "resources", "META-INF",
+          "native-image", "com.arcadedb", "arcadedb-native", "reachability-metadata.json");
       final JSONArray reflection = new JSONObject(Files.readString(metadata)).getJSONArray("reflection");
       final Map<String, Set<String>> fields = new HashMap<>();
       for (int i = 0; i < reflection.length(); i++) {
