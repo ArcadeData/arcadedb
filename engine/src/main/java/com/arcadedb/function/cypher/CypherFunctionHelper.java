@@ -57,14 +57,16 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -223,14 +225,14 @@ public final class CypherFunctionHelper {
    * {@code LIST<INTEGER NOT NULL> NOT NULL} for {@code [1,2]}, {@code LIST<NOTHING> NOT NULL} for an empty list,
    * {@code LIST<INTEGER> NOT NULL} for {@code [1,null]} and {@code LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL}
    * for {@code [1,'a']} (issue #12395).
+   * <p>
+   * The union of the element types is normalized as Neo4j normalizes it (issue #14878): a member that another member
+   * encapsulates is absorbed, so {@code [[1,2],[]]} is a {@code LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL}.
    */
   public static String cypherValueType(final Object value) {
     if (value == null)
       return "NULL";
-    final List<?> list = listOrNull(value);
-    if (list != null)
-      return "LIST<" + listElementTypes(list).rendered + "> NOT NULL";
-    return cypherTypeName(value) + " NOT NULL";
+    return normalize(valueTypeOf(value)).description();
   }
 
   /**
@@ -245,119 +247,265 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * The types of the elements of a list, as Neo4j renders the union of them: the member types joined with
-   * {@code " | "}, each one carrying its own {@code " NOT NULL"} suffix unless the list holds a null element - a list
-   * holding one has a nullable element type, and so has every member of it.
-   * <p>
-   * The member types are rendered in the order Neo4j renders a union of them, which is not the order the elements
-   * come in: the union of the element types of {@code [1,'a']} is {@code "STRING NOT NULL | INTEGER NOT NULL"}, and
-   * the union of the element types of {@code [1,'a',true]} adds BOOLEAN before the other two.
+   * The type of a value before it is normalized: a list is the list of the union of the types of its elements, an empty
+   * list the list of NOTHING, as Neo4j's {@code CypherTypeValueMapper} maps a value.
    */
-  private static ElementTypes listElementTypes(final List<?> list) {
+  private static ValueType valueTypeOf(final Object value) {
+    if (value == null)
+      return ValueType.NULL;
+    final List<?> list = listOrNull(value);
+    if (list == null)
+      return ValueType.simple(cypherTypeName(value));
     if (list.isEmpty())
-      return new ElementTypes("NOTHING", List.of());
-
-    final List<Member> members = new ArrayList<>();
-    boolean nullable = false;
-    for (final Object element : list) {
-      if (element == null) {
-        nullable = true;
-        continue;
-      }
-      members.add(elementMember(element));
-    }
-
-    // A list of null elements only: the element type is the null type itself
-    if (members.isEmpty())
-      return new ElementTypes("NULL", List.of());
-
-    // The same type twice is one member of the union, and the members are the ones Neo4j renders, in its order
-    final Map<String, Member> distinct = new LinkedHashMap<>();
-    for (final Member member : members)
-      distinct.putIfAbsent(member.rendered, member);
-    final List<Member> ordered = new ArrayList<>(distinct.values());
-    // Two members can share a key and differ in what they render - [1] and [1,null] are both a list of INTEGER, one with a nullable
-    // element type - so the key alone leaves their order to the order the elements came in, and the union would depend on it. The
-    // rendered text breaks the tie: ' ' sorts before '>', so the member with the NOT NULL element comes first, as Neo4j renders
-    // [[[1]],[[1,null]]] and [[[1,null]],[[1]]] alike
-    ordered.sort((first, second) -> {
-      final int byKey = compareKeys(first.key, second.key);
-      return byKey != 0 ? byKey : first.rendered.compareTo(second.rendered);
-    });
-
-    final StringBuilder rendered = new StringBuilder();
-    final List<Integer> key = new ArrayList<>();
-    boolean first = true;
-    for (final Member member : ordered) {
-      if (!first)
-        rendered.append(" | ");
-      first = false;
-      rendered.append(member.rendered);
-      if (!nullable)
-        rendered.append(" NOT NULL");
-      key.addAll(member.key);
-    }
-    return new ElementTypes(rendered.toString(), key);
+      return ValueType.list(ValueType.NOTHING, false);
+    final Set<ValueType> members = new LinkedHashSet<>();
+    for (final Object element : list)
+      members.add(valueTypeOf(element));
+    return ValueType.list(ValueType.union(members), false);
   }
 
   /**
-   * The member a list element contributes to the union of the element types: the type it is rendered as, and the key
-   * that orders it. A list element is ordered by the types it holds, so that the union of the element types of
-   * {@code [[1],['a']]} renders {@code "LIST<STRING NOT NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL"}.
+   * Normalizes a type as Neo4j's {@code CypherType.normalizeTypes} does (CIP-100): the members of a union are normalized
+   * until they no longer change.
    */
-  private static Member elementMember(final Object element) {
-    final List<?> nested = listOrNull(element);
-    if (nested != null) {
-      final ElementTypes inner = listElementTypes(nested);
-      final List<Integer> key = new ArrayList<>();
-      key.add(typeOrderIndex(CypherTypeName.LIST));
-      key.addAll(inner.key);
-      return new Member("LIST<" + inner.rendered + ">", key);
+  private static ValueType normalize(final ValueType type) {
+    final ValueType simplified = type.simplify();
+    if (simplified.isUnion()) {
+      List<ValueType> updated = simplified.members();
+      List<ValueType> previous;
+      do {
+        previous = updated;
+        updated = normalizeMembers(previous);
+      } while (!previous.equals(updated));
+      return ValueType.union(updated).simplify();
     }
-    final String type = cypherTypeName(element);
-    return new Member(type, List.of(typeOrderIndex(type)));
+    if (simplified.isList())
+      return ValueType.list(normalize(simplified.inner()), simplified.nullable());
+    return simplified;
   }
 
   /**
-   * Compares two type keys: the one whose first type comes first in the order wins, and a key that is a prefix of the
-   * other comes first.
+   * One normalization step of the members of a union: each member is normalized, a member that a later one (in the order
+   * of the types) encapsulates is dropped, and when NOT NULL and nullable members are mixed every member becomes nullable.
    */
-  private static int compareKeys(final List<Integer> first, final List<Integer> second) {
-    final int shared = Math.min(first.size(), second.size());
-    for (int i = 0; i < shared; i++) {
-      final int comparison = Integer.compare(first.get(i), second.get(i));
-      if (comparison != 0)
-        return comparison;
+  private static List<ValueType> normalizeMembers(final List<ValueType> types) {
+    final List<ValueType> sorted = new ArrayList<>(types.size());
+    for (final ValueType type : types)
+      sorted.add(normalize(type));
+    sorted.sort(ValueType::compare);
+
+    final List<ValueType> combined = new ArrayList<>(sorted.size());
+    for (final ValueType current : sorted) {
+      combined.removeIf(kept -> kept.isSubtypeOf(current));
+      combined.add(current);
     }
-    return Integer.compare(first.size(), second.size());
+
+    boolean anyNullable = false;
+    boolean anyNotNull = false;
+    for (final ValueType type : combined)
+      if (type.nullable())
+        anyNullable = true;
+      else
+        anyNotNull = true;
+    if (anyNullable && anyNotNull)
+      combined.replaceAll(type -> type.withNullable(true));
+    combined.sort(ValueType::compare);
+    return combined;
   }
 
   /**
-   * The place a type name takes in the order Neo4j renders a union of types: BOOLEAN, STRING, INTEGER, FLOAT, DATE,
-   * LOCAL TIME, ZONED TIME, LOCAL DATETIME, ZONED DATETIME, DURATION, POINT, NODE, RELATIONSHIP, MAP, LIST and PATH. A
-   * type the order does not name keeps its place at the end.
+   * The place a type name takes in the order Neo4j sorts types: NOTHING, NULL, then BOOLEAN to PATH as
+   * {@link #TYPE_ORDER} lists them; a type the order does not name comes after them, and a union after every type.
    */
-  private static int typeOrderIndex(final String typeName) {
+  private static int typeOrder(final String typeName) {
     final Integer index = TYPE_ORDER_INDEX.get(typeName);
-    return index != null ? index : TYPE_ORDER.size();
+    return index != null ? index + 2 : TYPE_ORDER.size() + 2;
   }
 
   /**
-   * A member of the union of the element types of a list: the type it is rendered as, and the key that orders it.
+   * A type as valueType() sees it, a port of the part of Neo4j's type model a value can produce: NOTHING (the element type of
+   * an empty list), NULL, a simple type, a list of a type, or a union of types (kept sorted, without duplicates).
    *
-   * @param rendered the type, without the {@code " NOT NULL"} suffix the union adds to it
-   * @param key      the place the member takes in the order Neo4j renders a union of types
+   * @param order    the place of the type in the order Neo4j sorts types
+   * @param name     the name of a simple type, NULL or NOTHING; null for a list or a union
+   * @param nullable false when the type is rendered with " NOT NULL"
+   * @param inner    the element type of a list, null otherwise
+   * @param members  the members of a union, null otherwise
    */
-  private record Member(String rendered, List<Integer> key) {
-  }
+  private record ValueType(int order, String name, boolean nullable, ValueType inner, List<ValueType> members) {
+    private static final int       LIST_ORDER  = typeOrder(CypherTypeName.LIST);
+    private static final int       UNION_ORDER = TYPE_ORDER.size() + 3;
+    private static final ValueType NOTHING     = new ValueType(0, "NOTHING", false, null, null);
+    private static final ValueType NULL        = new ValueType(1, "NULL", true, null, null);
 
-  /**
-   * The types of the elements of a list, and the key that orders them in a union.
-   *
-   * @param rendered the types, joined the way Neo4j joins them
-   * @param key      the place the types take in the order Neo4j renders a union of types
-   */
-  private record ElementTypes(String rendered, List<Integer> key) {
+    /** One instance per type the order names, so that the elements of a long list do not allocate one type each. */
+    private static final Map<String, ValueType> SIMPLE_TYPES = TYPE_ORDER.stream()
+        .collect(Collectors.toUnmodifiableMap(name -> name, name -> new ValueType(typeOrder(name), name, false, null, null)));
+
+    /** The NOT NULL type of a value that is not a list, by its Cypher name. */
+    private static ValueType simple(final String name) {
+      final ValueType type = SIMPLE_TYPES.get(name);
+      return type != null ? type : new ValueType(typeOrder(name), name, false, null, null);
+    }
+
+    private static ValueType list(final ValueType inner, final boolean nullable) {
+      return new ValueType(LIST_ORDER, null, nullable, inner, null);
+    }
+
+    private static ValueType union(final Collection<ValueType> types) {
+      final List<ValueType> members = new ArrayList<>(new LinkedHashSet<>(types));
+      members.sort(ValueType::compare);
+      return new ValueType(UNION_ORDER, null, members.getFirst().nullable(), null, members);
+    }
+
+    private boolean isList() {
+      return inner != null;
+    }
+
+    private boolean isUnion() {
+      return members != null;
+    }
+
+    /** A union of one type is that type, and a union inside a union is flattened. */
+    private ValueType simplify() {
+      if (isUnion()) {
+        final Set<ValueType> flattened = new LinkedHashSet<>();
+        for (final ValueType member : members)
+          if (member.isUnion())
+            for (final ValueType nested : member.members)
+              flattened.add(nested.simplify());
+          else
+            flattened.add(member.simplify());
+        return flattened.size() == 1 ? flattened.iterator().next() : union(flattened);
+      }
+      if (isList() && (inner.isUnion() || inner.isList()))
+        return list(inner.simplify(), nullable);
+      return this;
+    }
+
+    private ValueType withNullable(final boolean value) {
+      if (isUnion()) {
+        final List<ValueType> updated = new ArrayList<>(members.size());
+        for (final ValueType member : members)
+          updated.add(member.withNullable(value));
+        return union(updated);
+      }
+      if (this == NOTHING || this == NULL || nullable == value)
+        return this;
+      return new ValueType(order, name, value, inner, null);
+    }
+
+    /**
+     * Whether this type is encapsulated by the other one, as Neo4j's {@code isSubtypeOf} answers it. A list of lists is
+     * compared with the whole other list rather than with its element type, as Neo4j does, so {@code [[[1]],[[1,null]]]}
+     * keeps both member types.
+     */
+    private boolean isSubtypeOf(final ValueType other) {
+      if (this == NOTHING)
+        return true;
+      if (this == NULL)
+        return other.nullable;
+      if (isUnion()) {
+        for (final ValueType member : members)
+          if (other.isUnion() ? !member.isSubtypeOfAnyOf(other.members) : !member.isSubtypeOf(other))
+            return false;
+        return true;
+      }
+      if (isList()) {
+        if (other.isUnion())
+          return isSubtypeOfAnyOf(other.members);
+        if (!other.isList())
+          return false;
+        if (inner.isUnion()) {
+          if (!other.inner.isUnion())
+            return false;
+          for (final ValueType member : inner.members)
+            if (!member.isSubtypeOfAnyOf(other.inner.members))
+              return false;
+          return true;
+        }
+        if (inner.isList())
+          return inner.isSubtypeOf(other);
+        if (inner == NOTHING || (inner == NULL && other.inner.nullable))
+          return true;
+        return inner.isSubtypeOf(other.inner) && nullableSubtypeOf(other);
+      }
+      if (other.isUnion()) {
+        for (final ValueType member : other.members)
+          if (isSubtypeOf(member) && nullableSubtypeOf(member))
+            return true;
+        return false;
+      }
+      return !other.isList() && name.equals(other.name) && nullableSubtypeOf(other);
+    }
+
+    private boolean isSubtypeOfAnyOf(final List<ValueType> types) {
+      for (final ValueType type : types)
+        if (isSubtypeOf(type))
+          return true;
+      return false;
+    }
+
+    private boolean nullableSubtypeOf(final ValueType other) {
+      return !nullable || other.nullable;
+    }
+
+    /**
+     * The order Neo4j sorts types in: by type, NOT NULL before nullable; a list by its element type, so a list of one
+     * type comes before a list of a union; a union by its members, the one with fewer first.
+     * <p>
+     * It answers 0 only for equal types, at every depth: two types Neo4j does not name share one place in the order and
+     * are told apart by their names, inside a list or a union as well. A tie left between two different types would make
+     * the union depend on the order of the elements, and would break the contract of the sort.
+     */
+    private static int compare(final ValueType x, final ValueType y) {
+      if (x.isList() && y.isList())
+        return compareLists(x, y);
+      if (x.isUnion() && y.isUnion())
+        return compareMembers(x.members, y.members);
+      if (x.order != y.order)
+        return Integer.compare(x.order, y.order);
+      final int comparison = Boolean.compare(x.nullable, y.nullable);
+      return comparison != 0 || x.name == null || y.name == null ? comparison : x.name.compareTo(y.name);
+    }
+
+    /** Two lists, by their element types first, then NOT NULL before nullable. */
+    private static int compareLists(final ValueType x, final ValueType y) {
+      final int comparison = compare(x.inner, y.inner);
+      return comparison != 0 ? comparison : Boolean.compare(x.nullable, y.nullable);
+    }
+
+    /**
+     * Neo4j's {@code compareInnerLists}: the union with fewer members first, then the first pair of members that differ
+     * decides.
+     */
+    private static int compareMembers(final List<ValueType> x, final List<ValueType> y) {
+      if (x.size() != y.size())
+        return Integer.compare(x.size(), y.size());
+      for (int i = 0; i < x.size(); i++) {
+        final int comparison = compare(x.get(i), y.get(i));
+        if (comparison != 0)
+          return comparison;
+      }
+      return 0;
+    }
+
+    /** The type as Neo4j renders it: a union joins its members with " | " and carries no suffix of its own. */
+    private String description() {
+      if (isUnion()) {
+        final StringBuilder rendered = new StringBuilder();
+        for (final ValueType member : members) {
+          if (!rendered.isEmpty())
+            rendered.append(" | ");
+          rendered.append(member.description());
+        }
+        return rendered.toString();
+      }
+      if (this == NOTHING || this == NULL)
+        return name;
+      final String type = isList() ? "LIST<" + inner.description() + ">" : name;
+      return nullable ? type : type + " NOT NULL";
+    }
   }
 
   /**

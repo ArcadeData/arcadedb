@@ -266,6 +266,21 @@ public class NodePattern implements PatternElement {
   }
 
   /**
+   * Returns a copy of this node pattern with the given inline property map, preserving every other attribute. Used by
+   * {@link com.arcadedb.query.opencypher.rewriter.SameClauseReferenceHoister} once the entries that read a variable of the
+   * same MATCH have been moved into its WHERE.
+   *
+   * @param newProperties the remaining inline property entries; null when none is left, so that the pattern no longer
+   *                      counts as having an explicit map (an empty map keeps it counting as one)
+   *
+   * @return a new node pattern
+   */
+  public NodePattern withProperties(final Map<String, Object> newProperties) {
+    return new NodePattern(variable, labels, dynamicLabels, newProperties, propertiesParameterName, labelDisjunction,
+        whereExpression);
+  }
+
+  /**
    * Returns the first label if present.
    *
    * @return first label or null

@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.procedures.merge;
 
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 
 import java.util.LinkedHashMap;
@@ -36,15 +37,25 @@ final class MergeProperties {
   private MergeProperties() {
   }
 
-  /** The identifying map as stored values; a null value is refused, as Neo4j refuses to merge on one (and a null never matches, so each call would create another). */
+  /**
+   * The identifying map as stored values; a null value is refused, as Neo4j refuses to merge on one (and a null never matches, so each call
+   * would create another). A NaN, or a list holding a null, never matches either (issues #14825, #14963), and is refused the same way, as
+   * the {@code MERGE} clause refuses it.
+   */
   static Map<String, Object> identifying(final Map<String, Object> raw, final String procedure, final String entity) {
     if (raw == null)
       return null;
     final Map<String, Object> result = new LinkedHashMap<>(raw.size() * 2);
     for (final Map.Entry<String, Object> entry : raw.entrySet()) {
-      if (entry.getValue() == null)
+      final Object value = entry.getValue();
+      if (value == null)
         throw new CommandSemanticException(procedure + "(): cannot merge a " + entity + " with a null value for the identifying property '" + entry.getKey() + "'");
-      result.put(entry.getKey(), CypherValues.coerceAndValidatePropertyValue(entry.getValue(), entry.getKey(), null));
+      if (InlineProperties.isNaN(value))
+        throw new CommandSemanticException(procedure + "(): cannot merge a " + entity + " with a NaN value for the identifying property '" + entry.getKey() + "'");
+      if (InlineProperties.holdsNull(value))
+        throw new CommandSemanticException(
+            procedure + "(): cannot merge a " + entity + " with a value holding a null for the identifying property '" + entry.getKey() + "'");
+      result.put(entry.getKey(), CypherValues.coerceAndValidatePropertyValue(value, entry.getKey(), null));
     }
     return result;
   }

@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -30,6 +31,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 
 import java.lang.reflect.Array;
+import java.time.Duration;
+import java.time.Period;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -864,7 +867,39 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       }
     }
 
+    // An undeclared property stores a java.time.Duration or Period as the CypherDuration a declared DURATION property converts it
+    // to (issue #13935): converting it here, where the declared one is converted, keeps the record and the keys of an index on the
+    // property (a STRING key is the text of the value) what is stored, instead of "P12M" indexed for a record that reads "P1Y"
+    if (value instanceof Duration || value instanceof Period)
+      return Type.convert(database, value, CypherDuration.class);
+
     return value;
+  }
+
+  /**
+   * The value an element written in place into the {@code LIST OF} or {@code MAP OF} property {@code name} (SQL
+   * {@code SET l[0] = v}, {@code SET m.k = v}) is stored as. That write lands in the collection the record already holds and never
+   * reaches {@link #set}, so the element is converted here, through the same path as an element of a whole-value write: a
+   * LIST OF DATE element at its precision, a number widened or narrowed to the declared one, a map into an embedded document of the
+   * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
+   */
+  public Object convertCollectionElement(final String name, final Object element) {
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
+    if (element == null || property == null || property.getOfType() == null)
+      return element;
+
+    if (property.getType() == Type.LIST) {
+      final List<Object> wrapper = new ArrayList<>(1);
+      wrapper.add(Type.toRecordValue(element));
+      return ((List<?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).getFirst();
+    }
+    if (property.getType() == Type.MAP) {
+      // the key is a placeholder: only the value is converted, and "" cannot be read as the map's own "@type" entry
+      final Map<String, Object> wrapper = new LinkedHashMap<>(1);
+      wrapper.put("", Type.toRecordValue(element));
+      return ((Map<?, ?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).get("");
+    }
+    return element;
   }
 
   private Object setTransformValue(final Object value, final String propertyName) {
@@ -1060,7 +1095,9 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     final Object explicitType = CollectionUtils.getOrNullIfKeyRefused(map, TYPE_PROPERTY);
     final String embType = explicitType != null ? explicitType.toString() : ofType;
     requireEmbeddedTypeCompatible(embType, ofType, propertyName);
-    final MutableEmbeddedDocument embedded = newEmbeddedDocument(embType, propertyName);
+    // created, not attached: the caller places it in the collection it is building. newEmbeddedDocument() would also add it to
+    // the collection the property holds now, which an in-place SET l[0] = {...} writes into too (issue #14979)
+    final MutableEmbeddedDocument embedded = createEmbeddedDocument(embType, propertyName);
     embedded.fromMap(map);
     return embedded;
   }

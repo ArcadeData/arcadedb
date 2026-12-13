@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.FilterVerdictCache;
@@ -47,12 +48,13 @@ public class ContainsAnyCondition extends BooleanExpression {
   }
 
   public boolean execute(final Object left, final Object right) {
-    return execute(left, right, null, null);
+    return execute(left, right, null, null, null);
   }
 
-  private boolean execute(Object left, final Object right, final ContainsLookup leftLookup, final ContainsLookup rightLookup) {
+  private boolean execute(Object left, final Object right, final ContainsLookup leftLookup, final ContainsLookup rightLookup,
+      final Database database) {
     if (left instanceof Collection<?> leftCollection)
-      return containsAny(leftCollection, right, leftLookup, rightLookup);
+      return containsAny(leftCollection, right, leftLookup, rightLookup, database);
 
     if (left instanceof Iterable<?> iterable)
       left = iterable.iterator();
@@ -65,12 +67,12 @@ public class ContainsAnyCondition extends BooleanExpression {
       final List<Object> leftItems = new ArrayList<>();
       while (leftIterator.hasNext())
         leftItems.add(leftIterator.next());
-      return containsAny(leftItems, right, leftLookup, rightLookup);
+      return containsAny(leftItems, right, leftLookup, rightLookup, database);
     }
 
     // A scalar left operand is the one-element collection it stands for, so 'u1' CONTAINSANY ['u1','u2'] answers like
     // 'u1' IN ['u1','u2'] instead of being silently false for every record (issue #8436). A missing value stays false.
-    return left != null && containsAny(Collections.singletonList(left), right, null, rightLookup);
+    return left != null && containsAny(Collections.singletonList(left), right, null, rightLookup, database);
   }
 
   /**
@@ -84,13 +86,13 @@ public class ContainsAnyCondition extends BooleanExpression {
    *     {@link ContainsAllCondition} already does.
    */
   private static boolean containsAny(final Collection<?> leftCollection, Object right, final ContainsLookup leftLookup,
-      final ContainsLookup rightLookup) {
+      final ContainsLookup rightLookup, final Database database) {
     // A right operand that is the same on every row (an ACL filter's :principals) is hashed once, and the row's own items are
     // probed against it, so a row costs its own size instead of its size times the operand's (issue #11703)
     if (rightLookup != null) {
       for (final Object o : leftCollection) {
         final Boolean found = rightLookup.contains(o);
-        if (found == null ? isItemOf(o, right) : found)
+        if (found == null ? isItemOf(o, right, database) : found)
           return true;
       }
       return false;
@@ -103,35 +105,36 @@ public class ContainsAnyCondition extends BooleanExpression {
 
     if (right instanceof Iterator<?> iterator) {
       while (iterator.hasNext())
-        if (containsItem(leftCollection, iterator.next(), leftLookup))
+        if (containsItem(leftCollection, iterator.next(), leftLookup, database))
           return true;
       return false;
     }
-    return containsItem(leftCollection, right, leftLookup);
+    return containsItem(leftCollection, right, leftLookup, database);
   }
 
   /** Whether the left item {@code o} equals an item of the right operand, which {@link ContainsLookup#of} accepted. */
-  private static boolean isItemOf(final Object o, final Object right) {
+  private static boolean isItemOf(final Object o, final Object right, final Database database) {
     final Iterator<?> items = MultiValue.getMultiValueIterator(right);
     while (items.hasNext()) {
       final Object item = items.next();
-      if (o == null ? item == null : QueryOperatorEquals.equals(o, item))
+      if (o == null ? item == null : QueryOperatorEquals.equals(database, o, item, null))
         return true;
     }
     return false;
   }
 
-  private static boolean containsItem(final Collection<?> collection, final Object item, final ContainsLookup lookup) {
+  private static boolean containsItem(final Collection<?> collection, final Object item, final ContainsLookup lookup,
+      final Database database) {
     final Boolean found = lookup != null ? lookup.contains(item) : null;
-    return found != null ? found : containsItem(collection, item);
+    return found != null ? found : containsItem(collection, item, database);
   }
 
-  private static boolean containsItem(final Collection<?> collection, final Object item) {
+  private static boolean containsItem(final Collection<?> collection, final Object item, final Database database) {
     for (final Object o : collection) {
       if (o == null) {
         if (item == null)
           return true;
-      } else if (QueryOperatorEquals.equals(o, item))
+      } else if (QueryOperatorEquals.equals(database, o, item, null))
         return true;
     }
     return false;
@@ -145,7 +148,7 @@ public class ContainsAnyCondition extends BooleanExpression {
       final Object leftValue = leftConstant != null ? leftConstant.value() : left.execute(currentRecord, context);
       final Object rightValue = rightConstant != null ? rightConstant.value() : right.execute(currentRecord, context);
       return execute(leftValue, rightValue, leftLookup(leftConstant, leftValue, context),
-          rightLookup(rightConstant, rightValue, context));
+          rightLookup(rightConstant, rightValue, context), context.getDatabase());
     }
     return evaluateBlock(left.execute(currentRecord, context), context);
   }
@@ -158,7 +161,7 @@ public class ContainsAnyCondition extends BooleanExpression {
       final Object leftValue = leftConstant != null ? leftConstant.value() : left.execute(currentRecord, context);
       final Object rightValue = rightConstant != null ? rightConstant.value() : right.execute(currentRecord, context);
       return execute(leftValue, rightValue, leftLookup(leftConstant, leftValue, context),
-          rightLookup(rightConstant, rightValue, context));
+          rightLookup(rightConstant, rightValue, context), context.getDatabase());
     }
     return evaluateBlock(left.execute(currentRecord, context), context);
   }
