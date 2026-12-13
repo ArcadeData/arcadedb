@@ -1224,15 +1224,20 @@ public class ServerControlPlane {
    * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
    * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
    * replicated log to tell.
+   * <p>
+   * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
+   * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
+   * unreadable copy on an HA node still fails here with the error of the open.
    */
   private void dropOpenedOrUnreadable(final String databaseName) {
     final ServerDatabase database;
     try {
       database = server.getDatabaseForOperator(databaseName);
     } catch (final RuntimeException e) {
-      if (server.getHA() == null && ArcadeDBServer.isUnreadableFilesFailure(e)) {
-        LogManager.instance().log(this, Level.WARNING, "Dropping database '%s', which cannot be opened: %s", null, databaseName,
-            e.getMessage());
+      final JSONException unreadable = ArcadeDBServer.unreadableFilesCause(e);
+      if (unreadable != null && server.getHA() == null && !server.isHARequested()) {
+        LogManager.instance().log(this, Level.WARNING, "Dropping database '%s', which cannot be opened: its files cannot be read (%s)",
+            null, databaseName, unreadable.getMessage());
         server.dropUnreadableDatabase(databaseName);
         return;
       }

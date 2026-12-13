@@ -45,6 +45,7 @@ import com.arcadedb.network.binary.ChannelBinary;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ai.AiConfiguration;
 import com.arcadedb.server.backup.BackupCoordinator;
@@ -91,13 +92,17 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -2892,50 +2897,113 @@ public class ArcadeDBServer {
             try {
               getDatabaseForOperator(f.getName());
             } catch (final RuntimeException e) {
-              // One database whose own files cannot be read (an empty or truncated configuration.json or schema.json) is not a
+              // One database whose own files cannot be read (an empty or truncated configuration.json) is not a
               // reason to keep every other database down: it stays closed, a request for it fails with the same error, and it can
               // be dropped or restored over. Anything else (a database locked by another process, an I/O error) still aborts the boot
-              if (!isUnreadableFilesFailure(e))
+              final JSONException unreadable = unreadableFilesCause(e);
+              if (unreadable == null)
                 throw e;
               LogManager.instance().log(this, Level.SEVERE,
                   "Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a "
-                      + "backup, or drop it with 'drop database %s'", null, f.getName(), rootMessage(e), f.getName());
+                      + "backup, or drop it with 'drop database %s'", null, f.getName(), unreadable.getMessage(), f.getName());
             }
           }
       }
     }
   }
 
-  /** Whether {@code failure} comes from a JSON file of the database (configuration.json, schema.json) that cannot be parsed. */
-  public static boolean isUnreadableFilesFailure(final Throwable failure) {
-    for (Throwable t = failure; t != null; t = t.getCause())
-      if (t instanceof com.arcadedb.serializer.json.JSONException)
-        return true;
-    return false;
+  // How far a cause chain is followed: an open failure is a handful of causes deep, and a chain that loops must not hang the boot
+  private static final int MAX_CAUSE_DEPTH = 32;
+
+  /**
+   * Whether {@code failure} comes from a JSON file of the database that cannot be parsed: its configuration.json (an unparseable
+   * schema.json does not fail the open: the schema load reports it and goes on). The only open failure the
+   * boot isolates and a drop works around: a lock held by another process, an I/O error or a WAL error is not one.
+   */
+  static boolean isUnreadableFilesFailure(final Throwable failure) {
+    return unreadableFilesCause(failure) != null;
   }
 
-  private static String rootMessage(final Throwable failure) {
+  /** The {@link JSONException} in the cause chain of {@code failure}, or null. Bounded, so a chain that loops ends. */
+  static JSONException unreadableFilesCause(final Throwable failure) {
     Throwable t = failure;
-    while (t.getCause() != null && t.getCause() != t)
-      t = t.getCause();
-    return t.getClass().getSimpleName() + ": " + t.getMessage();
+    for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause())
+      if (t instanceof JSONException jsonException)
+        return jsonException;
+    return null;
   }
 
   /**
-   * Drops a database whose files cannot be read, so it cannot be opened to be dropped: its directory is deleted under the same
-   * hold {@link #dropLocalDatabase} takes. Not for a replicated database, which is dropped through the replicated log.
+   * Drops a database whose files cannot be read, so it cannot be opened to be dropped: the twin of {@link #dropLocalDatabase}
+   * for a database that is not open. Its directory is deleted under the same hold, so no request opens it and no create builds
+   * a database in it while it is being emptied.
+   * <p>
+   * Unlike {@link #dropLocalDatabase}, the caller holds no open instance, so a load of the name can be in flight: the hold is
+   * taken under {@link #databasesLock}, the lock every load runs under, after checking that no open instance is registered. A
+   * load that won the race and opened the database (its files were repaired meanwhile) is not deleted behind its back.
+   * <p>
+   * {@code FileUtils.deleteRecursively} only logs what it cannot delete, so the directory is checked afterwards as
+   * {@code LocalDatabase.drop()} checks its own (issue #12865): a drop that left files behind fails instead of answering that
+   * the database is gone while the next request, or the next boot, finds it again.
+   * <p>
+   * Not for a replicated database, which is dropped through the replicated log: the caller checks.
+   *
+   * @throws ServerControlPlane.OperationInProgressException when the name is already being dropped
+   * @throws DatabaseOperationException                      when the database is open, or its files could not all be deleted
    */
-  public void dropUnreadableDatabase(final String databaseName) {
-    if (!beingDropped.add(databaseName))
-      throw new ServerControlPlane.OperationInProgressException(
-          "Cannot drop database '" + databaseName + "': it is already being dropped");
+  void dropUnreadableDatabase(final String databaseName) {
+    // The name becomes the directory deleted below
+    checkDatabaseNameIsValid(databaseName);
+    if (isReservedDatabaseName(databaseName))
+      throw new IllegalArgumentException("Database name '" + databaseName + "' is reserved");
+
+    synchronized (databasesLock) {
+      final ServerDatabase registered = databases.get(databaseName);
+      if (registered != null && registered.isOpen())
+        throw new DatabaseOperationException(
+            "Cannot drop database '" + databaseName + "' as unreadable: it has been opened in the meantime. Drop it again");
+      if (!beingDropped.add(databaseName))
+        throw new ServerControlPlane.OperationInProgressException(
+            "Cannot drop database '" + databaseName + "': it is already being dropped");
+    }
+
     try {
-      FileUtils.deleteRecursively(new File(databasePathOf(databaseName)));
+      final File directory = new File(databasePathOf(databaseName));
+      FileUtils.deleteRecursively(directory);
+      checkDatabaseDirectoryIsGone(databaseName, directory.toPath());
       removeDatabase(databaseName);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Drop of unreadable database '%s' failed: its files may be partly deleted", e, databaseName);
+      throw e;
     } finally {
+      // the files are gone, or what a failed delete left is still there: listed again either way (issue #10567)
       invalidateDatabaseDirectoryNames();
       beingDropped.remove(databaseName);
     }
+  }
+
+  /**
+   * Throws when {@code directory} is still there with any entry in it, or cannot be inspected: only a directory that is gone or
+   * empty holds no database. {@code File.exists()} is not asked, because it answers "absent" for a directory it is not allowed
+   * to look at, where the delete removed nothing either.
+   */
+  private static void checkDatabaseDirectoryIsGone(final String databaseName, final Path directory) {
+    final String leftOver;
+    try (final DirectoryStream<Path> entries = Files.newDirectoryStream(directory)) {
+      final Iterator<Path> iterator = entries.iterator();
+      if (!iterator.hasNext())
+        return;
+      leftOver = iterator.next().getFileName().toString();
+    } catch (final NoSuchFileException e) {
+      return;
+    } catch (final IOException | DirectoryIteratorException e) {
+      throw new DatabaseOperationException(
+          "Database '" + databaseName + "' could not be dropped: its directory cannot be inspected (" + e + ")", e);
+    }
+    throw new DatabaseOperationException(
+        "Database '" + databaseName + "' could not be dropped: its files could not all be deleted ('" + leftOver
+            + "' is still there)");
   }
 
   private void loadDefaultDatabases() {
