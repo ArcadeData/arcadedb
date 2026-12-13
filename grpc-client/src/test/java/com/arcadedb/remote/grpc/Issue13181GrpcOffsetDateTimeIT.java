@@ -101,13 +101,19 @@ class Issue13181GrpcOffsetDateTimeIT extends BaseGrpcClientServerTest {
     embedded.transaction(() -> embedded.newVertex("V13181").set("p", ODT).save());
     assertThat(grpc.query("sql", "SELECT p.type() AS t FROM V13181").next().<String>getProperty("t")).isEqualTo("DATETIME");
 
-    assertMatchedByTheParameter();
+    // openCypher reads that DATETIME of an undeclared property back as a local datetime, which never equals a zoned datetime
+    // (#13827, as in Neo4j 5.26), so the parameter does not match it there. The embedded OffsetDateTime parameter answers the same.
+    assertMatchedByTheParameter(0L);
   }
 
   private void assertMatchedByTheParameter() {
+    assertMatchedByTheParameter(1L);
+  }
+
+  private void assertMatchedByTheParameter(final long expectedInOpenCypher) {
     assertThat(grpc.query("sql", "SELECT count(*) AS c FROM V13181 WHERE p = :v", Map.of("v", ODT)).next().<Number>getProperty("c")
         .longValue()).as("sql").isEqualTo(1L);
     assertThat(grpc.query("opencypher", "MATCH (n:V13181) WHERE n.p = $v RETURN count(n) AS c", Map.of("v", ODT)).next()
-        .<Number>getProperty("c").longValue()).as("opencypher").isEqualTo(1L);
+        .<Number>getProperty("c").longValue()).as("opencypher").isEqualTo(expectedInOpenCypher);
   }
 }

@@ -1054,14 +1054,18 @@ class MaxMinFromIndexTest {
       assertThat(QueryOperatorEquals.equals(min, new Date(MS))).isTrue();
       assertThat(QueryOperatorEquals.equals(max, new Date(MS))).isTrue();
 
-      // and the same answers openCypher gives
-      assertThat(((Number) cypher("MATCH (n:V) RETURN count(DISTINCT n.v) AS m")).longValue()).isEqualTo(1L);
+      // openCypher keeps a local datetime and a zoned datetime apart, as Neo4j 5.26 does (#13827): what a schemaless property
+      // holds as a LocalDateTime (the java.util.Date and the LocalDateTime written here) is a local datetime there, and the
+      // zoned value is a group of its own. SQL has no local datetime type, so it keeps the three together as one instant.
+      assertThat(((Number) cypher("MATCH (n:V) RETURN count(DISTINCT n.v) AS m")).longValue()).isEqualTo(2L);
     }
 
     /**
      * Regression test for issue #10710.
      * <p>
-     * #10696: the seven-way probe. SQL answers the groups openCypher answers: the zone-less values join the instant in UTC.
+     * #10696: the seven-way probe. SQL groups the zone-less values with the instant in UTC. openCypher keeps what a schemaless
+     * property holds as a LocalDateTime apart from the zoned values since #13827, as Neo4j 5.26 does, so it answers one group
+     * more than SQL: the one of the values read back as local datetimes.
      */
     @Test
     void sevenRepresentationsGroupAsInOpenCypher() {
@@ -1077,11 +1081,15 @@ class MaxMinFromIndexTest {
         database.newVertex("W").set("k", "zdtParis", "v", ZonedDateTime.ofInstant(instant, ZoneId.of("Europe/Paris"))).save();
       });
 
+      // openCypher: the zoned values at the instant in UTC, the Paris one (a zone of its own, #8300) and the values a schemaless
+      // property reads back as a LocalDateTime (#13827)
       final long cypherGroups = ((Number) cypher("MATCH (n:W) RETURN count(DISTINCT n.v) AS m")).longValue();
-      assertThat(cypherGroups).isEqualTo(2L);
-      assertThat(((Number) single("SELECT count(DISTINCT v) AS m FROM W")).longValue()).isEqualTo(cypherGroups);
-      assertThat(count("SELECT DISTINCT v FROM W")).isEqualTo(cypherGroups);
-      assertThat(count("SELECT v, count(*) FROM W GROUP BY v")).isEqualTo(cypherGroups);
+      assertThat(cypherGroups).isEqualTo(3L);
+      // SQL: the instant in UTC and the Paris one
+      final long sqlGroups = 2L;
+      assertThat(((Number) single("SELECT count(DISTINCT v) AS m FROM W")).longValue()).isEqualTo(sqlGroups);
+      assertThat(count("SELECT DISTINCT v FROM W")).isEqualTo(sqlGroups);
+      assertThat(count("SELECT v, count(*) FROM W GROUP BY v")).isEqualTo(sqlGroups);
 
       assertThat(single("SELECT min(v) AS m FROM W")).isNotNull();
       assertThat(single("SELECT max(v) AS m FROM W")).isNotNull();
