@@ -21,6 +21,7 @@ package com.arcadedb.database.async;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -83,13 +84,14 @@ public class CreateEdgeByKeysAsyncTask extends CreateEdgeAsyncTask {
       if (dbContext != null)
         dbContext.perThreadBucketSelection = false;
 
-      Identifiable source = lookup(database, sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues);
+      Identifiable source = lookup(database, sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues, null);
       createdSource = source == null;
       if (createdSource)
         source = create(database, sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues);
 
       // AFTER THE SOURCE WAS CREATED, SO THE SAME KEY ON BOTH ENDS NAMES ONE VERTEX
-      Identifiable destination = lookup(database, destinationVertexType, destinationVertexKeyNames, destinationVertexKeyValues);
+      Identifiable destination = lookup(database, destinationVertexType, destinationVertexKeyNames, destinationVertexKeyValues,
+          createdSource ? source.getIdentity() : null);
       createdDestination = destination == null;
       if (createdDestination)
         destination = create(database, destinationVertexType, destinationVertexKeyNames, destinationVertexKeyValues);
@@ -109,9 +111,17 @@ public class CreateEdgeByKeysAsyncTask extends CreateEdgeAsyncTask {
   }
 
   private static Identifiable lookup(final DatabaseInternal database, final String type, final String[] keyNames,
-      final Object[] keyValues) {
+      final Object[] keyValues, final RID createdByThisTask) {
     final Iterator<Identifiable> result = database.lookupByKey(type, keyNames, keyValues);
-    return result.hasNext() ? result.next().getIdentity() : null;
+    if (!result.hasNext())
+      return null;
+
+    // A vertex still pending in the worker's batch, possibly another submitter's, is served by the transaction cache, which asks no
+    // grant: ask it here, so the answer does not depend on when the batch commits
+    final RID rid = result.next().getIdentity();
+    if (!rid.equals(createdByThisTask))
+      database.checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+    return rid;
   }
 
   private static Identifiable create(final DatabaseInternal database, final String type, final String[] keyNames,

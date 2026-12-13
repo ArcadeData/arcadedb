@@ -244,6 +244,31 @@ class AsyncNewEdgeByKeysTest extends TestHelper {
 
   @Test
   @Timeout(120)
+  void aFullQueueDoesNotLetACallbacksTasksOvertakeTheQueuedOnes() {
+    database.getConfiguration().setValue(GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE, 4);
+    createSchema(true);
+    final DatabaseAsyncExecutorImpl async = (DatabaseAsyncExecutorImpl) async(1);
+    // SHRINKING THE POOL KEEPS WORKER 0 AND ITS SMALLER QUEUE: REBUILD IT SO THE QUEUE HAS THE CONFIGURED 4 SLOTS
+    async.recreateThreadsForTests();
+    final List<Integer> order = new CopyOnWriteArrayList<>();
+
+    // ONE SUCCESSOR PER SLOT OF THE QUEUE FITS IN IT, THE OTHERS FIND IT FULL. WHATEVER IS QUEUED, A waitCompletion() MARKER
+    // INCLUDED, RUNS BEFORE WHAT IS SCHEDULED AFTER IT
+    async.newEdgeByKeys("V", "id", -2, "V", "id", -1, true, "E", true, false, (edge, createdSource, createdDestination) -> {
+      for (int i = 0; i < 12; i++) {
+        final int position = i;
+        async.newEdgeByKeys("V", "id", 2 * i, "V", "id", 2 * i + 1, true, "E", true, false,
+            (e, source, destination) -> order.add(position));
+      }
+    });
+    async.waitCompletion();
+
+    assertThat(errors).isEmpty();
+    assertThat(order).containsExactly(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+  }
+
+  @Test
+  @Timeout(120)
   void aSchemaMistakeIsRefusedOnTheCallingThread() {
     createSchema(true);
     database.transaction(() -> database.getSchema().createVertexType("NoIndex").createProperty("id", Type.INTEGER));
@@ -304,6 +329,93 @@ class AsyncNewEdgeByKeysTest extends TestHelper {
       } finally {
         db.drop();
       }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({ "false", "true" })
+  @Timeout(120)
+  void aSubmitterWhoCannotReadDoesNotReuseAVertexByKey(final boolean committed) {
+    try (final DatabaseFactory secured = new DatabaseFactory("target/databases/AsyncNewEdgeByKeysNoReadTest").setSecurity(db -> {
+    })) {
+      if (secured.exists())
+        secured.open().drop();
+
+      final Database db = secured.create();
+      try {
+        db.transaction(() -> {
+          db.getSchema().createVertexType("V").createProperty("id", Type.INTEGER);
+          db.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "V", "id");
+          db.getSchema().createEdgeType("E");
+        });
+        db.async().onError(errors::add);
+        final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(db.getDatabasePath());
+
+        // CREATING NEW VERTICES NEEDS NO READ GRANT
+        context.setCurrentUser(new WriteOnlyUser());
+        try {
+          db.async().newEdgeByKeys("V", "id", 1, "V", "id", 2, true, "E", true, false, counting);
+        } finally {
+          context.setCurrentUser(null);
+        }
+        if (committed)
+          db.async().waitCompletion();
+
+        // REUSING ONE OF THEM DOES, WHETHER ITS BATCH HAS COMMITTED OR NOT
+        context.setCurrentUser(new WriteOnlyUser());
+        try {
+          db.async().newEdgeByKeys("V", "id", 1, "V", "id", 3, true, "E", true, false, counting);
+        } finally {
+          context.setCurrentUser(null);
+        }
+        db.async().waitCompletion();
+
+        assertThat(errors).hasSize(1);
+        assertThat(errors.getFirst()).isInstanceOf(SecurityException.class).hasMessageContaining("read");
+        assertThat(edgeCallbacks.get()).isEqualTo(1);
+
+        // THE SAME NEW KEY ON BOTH ENDS FINDS ONLY THE VERTEX THE CALL ITSELF CREATED
+        errors.clear();
+        context.setCurrentUser(new WriteOnlyUser());
+        try {
+          db.async().newEdgeByKeys("V", "id", 7, "V", "id", 7, true, "E", true, false, counting);
+        } finally {
+          context.setCurrentUser(null);
+        }
+        db.async().waitCompletion();
+
+        assertThat(errors).isEmpty();
+        assertThat(edgeCallbacks.get()).isEqualTo(2);
+      } finally {
+        db.drop();
+      }
+    }
+  }
+
+  private static final class WriteOnlyUser implements SecurityDatabaseUser {
+    @Override
+    public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+      return false;
+    }
+
+    @Override
+    public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+      return access != ACCESS.READ_RECORD;
+    }
+
+    @Override
+    public String getName() {
+      return "writeOnly";
+    }
+
+    @Override
+    public long getResultSetLimit() {
+      return -1L;
+    }
+
+    @Override
+    public long getReadTimeout() {
+      return -1L;
     }
   }
 

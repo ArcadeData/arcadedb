@@ -2396,16 +2396,18 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
   /**
    * Schedules a task on the one worker that creates vertices by key. A callback running on that very worker cannot wait for room in
-   * its own queue, only it drains that queue: when it is full the task is parked with the ones the run loop executes first, once the
-   * current task has unwound.
+   * its own queue, only it drains that queue: when it is full, the head moves to the list the run loop executes first, once the
+   * current task has unwound, and the task takes the freed slot at the tail. Parking the new task there instead would let it, and
+   * every task it goes on to schedule, run ahead of what is already queued, a waitCompletion() marker included.
    */
   private void scheduleOnKeyCreator(final CreateEdgeByKeysAsyncTask task) {
     final AsyncThread[] threads = executorThreads;
     if (threads != null && threads[KEY_CREATOR_SLOT] == Thread.currentThread()) {
-      if (!scheduleTask(KEY_CREATOR_SLOT, task, false, 0)) {
-        threads[KEY_CREATOR_SLOT].helpDeferredTasks.addLast(task);
-        counterScheduledTasks.incrementAndGet();
-        countCascade(task.getRootEpoch());
+      final AsyncThread self = threads[KEY_CREATOR_SLOT];
+      while (!scheduleTask(KEY_CREATOR_SLOT, task, false, 0)) {
+        final DatabaseAsyncTask head = self.queue.poll();
+        if (head != null)
+          self.helpDeferredTasks.addLast(head);
       }
     } else
       scheduleTask(KEY_CREATOR_SLOT, task, true, backPressurePercentage);
