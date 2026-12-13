@@ -332,7 +332,10 @@ public interface IndexInternal extends Index {
     return false;
   }
 
-  /** See {@link #isAwaitingFill()}. */
+  /**
+   * See {@link #isAwaitingFill()}. A kind that starts or stops keeping the flag must change
+   * {@code InPlaceRebuildStrategy.repairsMissingBucketIndexes()} with it (issue #13350).
+   */
   default void setAwaitingFill(final boolean awaitingFill) {
     if (awaitingFill)
       throw new UnsupportedOperationException("Index '" + getName() + "' of kind " + getType() + " cannot await a fill");

@@ -22,7 +22,6 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.AlreadyExistsException;
@@ -102,6 +101,12 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
    * it stalls under the write lock until its timeout.
    */
   protected abstract DocumentType createType(Schema schema, String typeName);
+
+  /**
+   * The kind of record the type this statement creates stores: {@code Document.RECORD_TYPE}, {@code Vertex.RECORD_TYPE} or
+   * {@code Edge.RECORD_TYPE}. A super type has to store the same kind, or be a document type (issue #12029).
+   */
+  protected abstract byte newTypeRecordKind();
 
   /**
    * Batchable into a DDL script's bulk schema scope (issue #6990). Creating a type registers it and creates its buckets. No record is read or written, so a batch of them is exactly the case this feature exists for.
@@ -247,7 +252,7 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
       return Map.of();
     final Map<String, Object> evaluated = new LinkedHashMap<>();
     for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
-      evaluated.put(entry.getKey().getStringValue(), entry.getValue().execute((Identifiable) null, context));
+      evaluated.put(entry.getKey().getStringValue(), PropertyAttributeValues.evaluateConstant(entry.getValue(), context));
     return evaluated;
   }
 
@@ -302,14 +307,15 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
   }
 
   /**
-   * Validates the super types against what this statement declares, BEFORE the type is created. The default accepts all.
+   * Validates the super types against what this statement declares, BEFORE the type is created.
    */
   protected void checkSuperTypesBeforeCreate(final String typeName, final DocumentType[] superclasses) {
-    // A TIMESERIES type is refused as a super type whatever the new type is, and addSuperType would only say so once the type
-    // exists (issue #10394). CreateEdgeTypeStatement adds what only an edge type can be refused for
+    // A TIMESERIES type is refused as a super type whatever the new type is, and so is a super type that stores another kind of record
+    // than the new type does (issue #12029). addSuperType would only say so once the type exists (issue #10394).
+    // CreateEdgeTypeStatement adds what only an edge type can be refused for
     for (final DocumentType superclass : superclasses)
       if (superclass instanceof LocalDocumentType local)
-        LocalDocumentType.checkSuperTypeOfNewType(typeName, local, false);
+        LocalDocumentType.checkSuperTypeOfNewType(typeName, newTypeRecordKind(), local, false);
   }
 
   protected DocumentType[] getSuperTypes(final Schema schema) {
@@ -442,12 +448,16 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
   protected List<Bucket> getBuckets(final Schema schema) {
     final List<Bucket> bucketInstances = new ArrayList<>();
     for (final BucketIdentifier b : buckets) {
-      if (!schema.existsBucket(b.bucketName.getStringValue()))
-        schema.createBucket(b.bucketName.getStringValue());
-
-      bucketInstances.add(b.bucketName != null ?
-          schema.getBucketByName(b.bucketName.getStringValue()) :
-          schema.getBucketById(b.bucketId.value.intValue()));
+      // A bucket named by its id (BUCKET 1,2,3) has no name to create: it must exist already, and getBucketById refuses an unknown
+      // one with a schema error. The name branch used to read the name first, so an id reached a null name (#12436)
+      if (b.bucketName == null) {
+        bucketInstances.add(schema.getBucketById(b.bucketId.value.intValue()));
+        continue;
+      }
+      final String name = b.bucketName.getStringValue();
+      if (!schema.existsBucket(name))
+        schema.createBucket(name);
+      bucketInstances.add(schema.getBucketByName(name));
     }
     return bucketInstances;
   }

@@ -18,10 +18,14 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.NumberUtils;
 import com.arcadedb.utility.VectorApiSupport;
-import com.arcadedb.index.IndexInternal;
-import com.arcadedb.log.LogManager;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -259,23 +263,27 @@ public final class VectorUtils {
       return result;
     }
     if (vectorObj instanceof String s) {
-      final String trimmed = s.trim();
-      final String inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.substring(1, trimmed.length() - 1) : trimmed;
-      final String cleaned = inner.trim();
-      if (cleaned.isEmpty())
-        return new float[0];
-      // Split on commas, semicolons and/or whitespace so every asString()/vector.toString() format
-      // round-trips: comma-separated (COMPACT/PYTHON/JULIA/NUMPY), space-separated (MATLAB),
-      // semicolon-separated (MATLAB_COLUMN) and multi-line (PRETTY). This is intentionally lenient: a
-      // string mixing separators (e.g. "1.0, 2.0; 3.0") is accepted even though no format emits one, so
-      // hand-written input parses without fuss.
-      final String[] parts = cleaned.split("[,;\\s]+");
+      final String[] parts = splitVectorString(s);
       final float[] result = new float[parts.length];
       for (int i = 0; i < parts.length; i++)
         result[i] = Float.parseFloat(parts[i]);
       return result;
     }
     throw new IllegalArgumentException("Vector must be an array or list, found: " + vectorObj.getClass().getSimpleName());
+  }
+
+  /**
+   * The elements of a vector written as a string ({@code "[1.0, 2.0]"}), unparsed, so a caller can read them at the precision it
+   * needs (issue #14997: a FLOAT64 vector() reads them as doubles). Splits on commas, semicolons and/or whitespace so every
+   * asString()/vector.toString() format round-trips: comma-separated (COMPACT/PYTHON/JULIA/NUMPY), space-separated (MATLAB),
+   * semicolon-separated (MATLAB_COLUMN) and multi-line (PRETTY). This is intentionally lenient: a string mixing separators
+   * (e.g. "1.0, 2.0; 3.0") is accepted even though no format emits one, so hand-written input parses without fuss.
+   */
+  public static String[] splitVectorString(final String s) {
+    final String trimmed = s.trim();
+    final String inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.substring(1, trimmed.length() - 1) : trimmed;
+    final String cleaned = inner.trim();
+    return cleaned.isEmpty() ? new String[0] : cleaned.split("[,;\\s]+");
   }
 
   /**
@@ -474,7 +482,14 @@ public final class VectorUtils {
     for (int i = 1; i < upper; i++)
       if (keys[i] > lower)
         lower = keys[i];
-    return (fromSortableKey(lower) + upperValue) / 2.0f;
+    final float lowerValue = fromSortableKey(lower);
+    final float sum = lowerValue + upperValue;
+    // Two large finite values of one sign overflow their sum, and the mean of two finite numbers was answered as an
+    // infinity, which no element reaches: every bit of the BINARY code came out clear. Halve first, only then, so every
+    // other input keeps the bits it always had.
+    if (Float.isInfinite(sum) && Float.isFinite(lowerValue) && Float.isFinite(upperValue))
+      return lowerValue / 2.0f + upperValue / 2.0f;
+    return sum / 2.0f;
   }
 
   /**
@@ -550,10 +565,20 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static float magnitude(final float[] vector) {
-    double sum = 0.0;
-    for (final float v : vector)
-      sum += (double) v * v;
-    return (float) Math.sqrt(sum);
+    return (float) magnitudeAsDouble(vector);
+  }
+
+  /**
+   * Calculates the magnitude (L2 norm) of a float vector without narrowing it to a float (issue #13608): the magnitude of a float
+   * vector can be beyond Float.MAX_VALUE, and is otherwise more precise than its float rounding. The double sum of float squares
+   * can neither overflow nor underflow, so no scaling is needed.
+   *
+   * @param vector the vector
+   *
+   * @return the magnitude
+   */
+  public static double magnitudeAsDouble(final float[] vector) {
+    return Math.sqrt(sumOfSquares(vector));
   }
 
   /**
@@ -564,10 +589,16 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static double magnitude(final double[] vector) {
-    double sum = 0.0;
-    for (final double v : vector)
-      sum += v * v;
-    return Math.sqrt(sum);
+    final double sum = sumOfSquares(vector);
+    if (isSumOfSquaresInRange(sum))
+      return Math.sqrt(sum);
+
+    // The squares overflowed or underflowed (issue #12853): the magnitude itself may still be a double, so it is taken on the
+    // vector scaled by its largest component
+    final double max = Double.isNaN(sum) ? Double.NaN : maxAbs(vector);
+    if (max == 0.0 || !Double.isFinite(max))
+      return max;
+    return max * Math.sqrt(sumOfScaledSquares(vector, max));
   }
 
   /**
@@ -578,14 +609,16 @@ public final class VectorUtils {
    * @return a new unit vector in the same direction, or the original vector if magnitude is zero
    */
   public static float[] normalize(final float[] vector) {
-    final float mag = magnitude(vector);
-    if (mag == 0.0f)
+    // The magnitude stays in double, and each component is divided by it (issue #12853): narrowed to a float, a magnitude beyond
+    // Float.MAX_VALUE turned every component into 0, and one below ~2.9e-39 has a float reciprocal of Infinity. The double sum of
+    // float squares can neither overflow nor underflow, so no scaling is needed here.
+    final double mag = magnitudeAsDouble(vector);
+    if (mag == 0.0)
       return vector;
 
     final float[] result = new float[vector.length];
-    final float normFactor = 1.0f / mag;
     for (int i = 0; i < vector.length; i++)
-      result[i] = vector[i] * normFactor;
+      result[i] = (float) (vector[i] / mag);
     return result;
   }
 
@@ -597,15 +630,73 @@ public final class VectorUtils {
    * @return a new unit vector in the same direction, or the original vector if magnitude is zero
    */
   public static double[] normalize(final double[] vector) {
-    final double mag = magnitude(vector);
+    final double sum = sumOfSquares(vector);
+    if (!isSumOfSquaresInRange(sum)) {
+      // The squares overflowed (a component above ~1.3e154) or underflowed (all components below ~1.5e-154), issue #12853: the
+      // direction is still defined, so the vector is scaled by its largest component first. A NaN or infinite component keeps
+      // the result it always had (NaN, or 0 and NaN), through the plain path below.
+      final double max = Double.isNaN(sum) ? Double.NaN : maxAbs(vector);
+      if (max == 0.0)
+        return vector;
+
+      if (Double.isFinite(max)) {
+        final double scaledMag = Math.sqrt(sumOfScaledSquares(vector, max));
+        final double[] result = new double[vector.length];
+        for (int i = 0; i < vector.length; i++)
+          result[i] = vector[i] / max / scaledMag;
+        return result;
+      }
+    }
+
+    final double mag = Math.sqrt(sum);
     if (mag == 0.0)
       return vector;
 
     final double[] result = new double[vector.length];
-    final double normFactor = 1.0 / mag;
     for (int i = 0; i < vector.length; i++)
-      result[i] = vector[i] * normFactor;
+      result[i] = vector[i] / mag;
     return result;
+  }
+
+  private static double sumOfSquares(final float[] vector) {
+    double sum = 0.0;
+    for (final float v : vector)
+      sum += (double) v * v;
+    return sum;
+  }
+
+  private static double sumOfSquares(final double[] vector) {
+    double sum = 0.0;
+    for (final double v : vector)
+      sum += v * v;
+    return sum;
+  }
+
+  /**
+   * True when a double sum of squares neither overflowed nor lost its precision to underflow. A zero sum is out of range too: it is
+   * also what squares that all underflowed add up to.
+   */
+  private static boolean isSumOfSquaresInRange(final double sum) {
+    return sum >= Double.MIN_NORMAL && sum < Double.POSITIVE_INFINITY;
+  }
+
+  private static double maxAbs(final double[] vector) {
+    double max = 0.0;
+    for (final double v : vector) {
+      final double abs = Math.abs(v);
+      if (abs > max)
+        max = abs;
+    }
+    return max;
+  }
+
+  private static double sumOfScaledSquares(final double[] vector, final double scale) {
+    double sum = 0.0;
+    for (final double v : vector) {
+      final double s = v / scale;
+      sum += s * s;
+    }
+    return sum;
   }
 
   /**
@@ -633,7 +724,9 @@ public final class VectorUtils {
       final VectorizationProvider vp = VectorApiSupport.jvectorProvider();
       final VectorFloat<?> jv1 = vp.getVectorTypeSupport().createFloatVector(v1);
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
-      return cosine(jv1, jv2);
+      // JVector forms the dot product and the two norms in float, so two vectors of the same (or the opposite) direction can come
+      // out a rounding step beyond 1 (or -1): the documented range is [-1, 1], and 1 - cosine is a distance that must not go negative
+      return Math.max(-1.0f, Math.min(1.0f, cosine(jv1, jv2)));
     } catch (final Exception e) {
       // Fallback to scalar implementation
       return scalarCosineSimilarity(v1, v2);
@@ -710,9 +803,14 @@ public final class VectorUtils {
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
       final float squaredDistance = squareL2Distance(jv1, jv2);
       // JVector squares and sums in float, so a difference beyond ~1.8e19 overflows the SQUARE although the distance
-      // itself is an ordinary float: only a non-finite answer can be that, and only it pays for the scalar pass (#12023)
-      if (Float.isFinite(squaredDistance))
-        return (float) Math.sqrt(Math.max(0.0f, squaredDistance));
+      // itself is an ordinary float (#12023), and one below ~1e-19 underflows it into the subnormal range (below ~4e-23 to zero)
+      // although the distance is an ordinary float too (#14512). A subnormal square is rounded to a multiple of Float.MIN_VALUE,
+      // so the n squares of the sum carry up to n * MIN_VALUE / 2 of absolute error, and that error stays below float precision
+      // only when the sum is at least n * MIN_NORMAL: a fixed MIN_NORMAL floor would accept a long vector whose every square is
+      // subnormal but whose sum is not. Only an answer outside that range pays for the scalar pass, and two identical vectors,
+      // whose true distance is 0, pay for it as well
+      if (squaredDistance >= Float.MIN_NORMAL * v1.length && squaredDistance <= Float.MAX_VALUE)
+        return (float) Math.sqrt(squaredDistance);
     } catch (final Exception | AssertionError e) {
       // Fallback to scalar implementation. JVector asserts its answer is finite, so under -ea an overflow is an AssertionError
     }
@@ -803,6 +901,42 @@ public final class VectorUtils {
     return subIndexes;
   }
 
+  /**
+   * Refuses a search through a type index that has no usable bucket index for a bucket that holds records (issue #13347). Such an index is not valid
+   * ({@link TypeIndex#isValid()}) and the engine logs it so at startup, but the sub-indexes a vector search collects are the ones the type index has, so
+   * the search answered the records of the other buckets and no error: a server killed during {@code DROP INDEX} of a multi-bucket vector index leaves
+   * exactly this state. A vector search has no scan to fall back on, so it refuses, as {@code lookupByKey} does (#11303).
+   * <p>
+   * Only a bucket the search covers counts, and only one that holds records: {@code ALTER TYPE ... BUCKET +} adds an empty bucket before its bucket
+   * index, and nothing is missing from the answer in between. A bucket index that exists but is awaiting its fill ({@link IndexInternal#isAwaitingFill()})
+   * does not cover its bucket: the rule is {@link TypeIndex#getBucketsWithoutFilledIndex()}, the one {@link TypeIndex#isComplete()} applies, and the
+   * buckets are the index's own type's, so a type renamed or gone under a stale index still answers this error. The common, complete index costs one
+   * cached {@link TypeIndex#isComplete()}.
+   *
+   * @param typeIndex     the index a vector search resolved
+   * @param database      the database the search runs on
+   * @param bucketAllowed tests a bucket id the search covers; {@code null} covers every bucket
+   *
+   * @throws IndexException when a covered bucket with records has no usable bucket index
+   */
+  public static void requireBucketIndexes(final TypeIndex typeIndex, final Database database, final IntPredicate bucketAllowed) {
+    if (typeIndex.isComplete())
+      return;
+    List<String> missing = null;
+    for (final Bucket bucket : typeIndex.getBucketsWithoutFilledIndex()) {
+      if (bucketAllowed != null && !bucketAllowed.test(bucket.getFileId()))
+        continue;
+      if (database.countBucket(bucket.getName()) > 0) {
+        if (missing == null)
+          missing = new ArrayList<>(2);
+        missing.add(bucket.getName());
+      }
+    }
+    if (missing != null)
+      throw new IndexException("Index '" + typeIndex.getName() + "' has no bucket index for the buckets " + missing + ", which hold records: a vector search"
+          + " through it would answer only the records of the other buckets. Drop the index and create it again to repair it");
+  }
+
   private static boolean containsSame(final List<? extends IndexInternal> collected, final IndexInternal candidate) {
     for (int i = 0; i < collected.size(); i++)
       if (collected.get(i) == candidate)
@@ -825,7 +959,10 @@ public final class VectorUtils {
      * @param staleSkipped incremented once per candidate skipped because its record no longer exists, or because a filter
      *                     of the caller rejected it (the {@code SEARCH} clause, issue #10776): either way the answer is
      *                     short of a candidate the index could replace. Local to the search, no metric reads it
-     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more
+     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more. Also when
+     *                     a candidate was skipped because its record is not the one the index ranked while the index holds a
+     *                     vector for its RID ({@link LSMVectorIndex#canBeRankedAgain}, issue #15392): a new pass ranks the record
+     *                     that is there by the vector it has
      */
     R run(int fetchK, int[] staleSkipped, boolean[] saturated);
   }

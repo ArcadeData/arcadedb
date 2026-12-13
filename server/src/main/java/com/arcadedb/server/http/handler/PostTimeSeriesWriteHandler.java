@@ -22,10 +22,10 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.engine.timeseries.LineProtocolParser;
+import com.arcadedb.engine.timeseries.LineProtocolParser.MalformedLines;
 import com.arcadedb.engine.timeseries.LineProtocolParser.Precision;
-import com.arcadedb.engine.timeseries.LineProtocolParser.Sample;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway.LineProtocolWriteResult;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.WriteReport;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
@@ -36,9 +36,7 @@ import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Deque;
-import java.util.List;
 import java.util.logging.Level;
 
 /**
@@ -85,7 +83,6 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
-  private static final int MAX_REPORTED_MALFORMED_LINES = 100;
 
   public PostTimeSeriesWriteHandler(final HttpServer httpServer) {
     super(httpServer);
@@ -170,7 +167,9 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
         throw new IllegalArgumentException("Failed to decompress gzip body: " + ex.getMessage(), ex);
       }
     }
-    return new String(rawBytes, DatabaseFactory.getDefaultCharset());
+    // Strictly: a body that is not valid text is refused, not stored with U+FFFD where the tag and field values were
+    // (issue #14602). The gzip arm above decodes through the same helper.
+    return decodeRequestBody(rawBytes);
   }
 
   @Override
@@ -188,47 +187,55 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
     // through emitCommitIndexBookmarkOnResponseCommit, on a response this method throws out of as well, which
     // the hand-rolled finally this replaced did not cover any better.
 
-    // Get precision from query parameter
+    // Get precision from query parameter. An unknown one is answered here, with the accepted values in the 'error' label:
+    // thrown out of execute() it maps to "Cannot execute command" with the message in 'detail', which production mode
+    // conceals, so the caller would not learn what to send instead (issue #11875, review of PR #11876).
     final Deque<String> precisionParam = exchange.getQueryParameters().get("precision");
-    final Precision precision = precisionParam != null && !precisionParam.isEmpty()
-        ? Precision.fromString(precisionParam.getFirst())
-        : Precision.NANOSECONDS;
+    final Precision precision;
+    try {
+      precision = precisionParam != null && !precisionParam.isEmpty()
+          ? Precision.fromString(precisionParam.getFirst())
+          : Precision.NANOSECONDS;
+    } catch (final IllegalArgumentException e) {
+      return new ExecutionResponse(400, error2json(e.getMessage(), null, null, null, null));
+    }
 
     if (rawPayload == null || rawPayload.isBlank())
       return new ExecutionResponse(400, "{ \"error\" : \"Request body is empty\"}");
 
-    // Parse line protocol. A malformed line is not ingested and is reported below with the write-time drops, so the
-    // client is not answered 204 for a line it believes was stored (issue #8302).
-    final List<Integer> malformedLines = new ArrayList<>();
-    final List<Sample> samples = LineProtocolParser.parse(rawPayload, precision, malformedLines);
-    if (samples.isEmpty() && malformedLines.isEmpty())
-      return new ExecutionResponse(204, "");
-
+    // Parse line protocol and append it in pieces: the text is read twice and its samples are never all held at once, see
+    // TimeSeriesGateway.writeLineProtocol. The per-type permission is applied to the names the text carries before a line is parsed
+    // or a sample is appended. A malformed line is not ingested and is reported below with the write-time drops, so the client is
+    // not answered 204 for a line it believes was stored (issue #8302).
+    //
     // NOTE: this call does NOT make the request atomic. TimeSeriesShard.appendSamples runs its own
     // begin/commit, so every measurement the gateway appends has already committed its shard writes by the
     // time it returns. If a later measurement throws, nothing can undo the measurements already written -
     // the same partial-write shape the 400 response below reports, now at measurement granularity.
-    final WriteReport report = samples.isEmpty() ? null : TimeSeriesGateway.write(database, samples);
+    final LineProtocolWriteResult result = TimeSeriesGateway.writeLineProtocol(database, rawPayload, precision);
+    final WriteReport report = result.report();
+    final MalformedLines malformed = result.malformed();
+    final boolean hasMalformedLines = malformed.count() > 0;
 
-    if (report != null && !report.unknownTypes().isEmpty())
+    if (!report.unknownTypes().isEmpty())
       LogManager.instance().log(this, Level.WARNING,
           "Skipped line protocol samples for unknown timeseries type(s): %s", null, report.unknownTypes());
 
-    if (report != null && !report.nonTimeSeriesTypes().isEmpty())
+    if (!report.nonTimeSeriesTypes().isEmpty())
       LogManager.instance().log(this, Level.WARNING,
           "Skipped line protocol samples for non-timeseries type(s): %s", null, report.nonTimeSeriesTypes());
 
-    if (report != null && !report.unavailableTypes().isEmpty())
+    if (!report.unavailableTypes().isEmpty())
       LogManager.instance().log(this, Level.WARNING,
           "Skipped line protocol samples for TimeSeries type(s) with no storage engine available: %s", null,
           report.unavailableTypes());
 
-    if (report != null && !report.undeclaredKeys().isEmpty())
+    if (!report.undeclaredKeys().isEmpty())
       LogManager.instance().log(this, Level.WARNING,
           "Skipped line protocol samples carrying tag/field key(s) their timeseries type does not declare: %s", null,
           report.undeclaredKeys());
 
-    if (report != null && !report.unreadableValues().isEmpty())
+    if (!report.unreadableValues().isEmpty())
       LogManager.instance().log(this, Level.WARNING,
           "Skipped line protocol samples carrying a value their timeseries column cannot store: %s", null,
           report.unreadableValues());
@@ -239,31 +246,31 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
     // #8302). The samples that did insert are already committed - this is a partial-write signal, not a full
     // rollback. `dropped` counts individual samples plus malformed lines (one sample each), consistent with
     // `written`.
-    if (!malformedLines.isEmpty() || (report != null && !report.isComplete())) {
+    if (hasMalformedLines || !report.isComplete()) {
       final StringBuilder msg = new StringBuilder("partial write: ");
-      if (!malformedLines.isEmpty())
-        msg.append("unable to parse ").append(malformedLines.size()).append(" line(s) (see malformedLines).");
-      if (report != null && !report.unknownTypes().isEmpty()) {
-        if (!malformedLines.isEmpty())
+      if (hasMalformedLines)
+        msg.append("unable to parse ").append(malformed.count()).append(" line(s) (see malformedLines).");
+      if (!report.unknownTypes().isEmpty()) {
+        if (hasMalformedLines)
           msg.append(" ");
         msg.append("unknown timeseries type(s): ").append(String.join(", ", report.unknownTypes()))
             .append(" (create the type first with CREATE TIMESERIES TYPE).");
       }
-      if (report != null && !report.nonTimeSeriesTypes().isEmpty()) {
-        if (!malformedLines.isEmpty() || !report.unknownTypes().isEmpty())
+      if (!report.nonTimeSeriesTypes().isEmpty()) {
+        if (hasMalformedLines || !report.unknownTypes().isEmpty())
           msg.append(" ");
         msg.append("non-timeseries type(s): ").append(String.join(", ", report.nonTimeSeriesTypes()))
             .append(" (only TIMESERIES types can receive line protocol data).");
       }
-      if (report != null && !report.unavailableTypes().isEmpty()) {
-        if (!malformedLines.isEmpty() || !report.unknownTypes().isEmpty() || !report.nonTimeSeriesTypes().isEmpty())
+      if (!report.unavailableTypes().isEmpty()) {
+        if (hasMalformedLines || !report.unknownTypes().isEmpty() || !report.nonTimeSeriesTypes().isEmpty())
           msg.append(" ");
         msg.append("TimeSeries type(s) with no storage engine available: ")
             .append(String.join(", ", report.unavailableTypes()))
             .append(" (see the server log for why each failed to load).");
       }
-      if (report != null && !report.undeclaredKeys().isEmpty()) {
-        if (!malformedLines.isEmpty() || !report.unknownTypes().isEmpty() || !report.nonTimeSeriesTypes().isEmpty()
+      if (!report.undeclaredKeys().isEmpty()) {
+        if (hasMalformedLines || !report.unknownTypes().isEmpty() || !report.nonTimeSeriesTypes().isEmpty()
             || !report.unavailableTypes().isEmpty())
           msg.append(" ");
         // Issue #8646: the point would otherwise be stored under a different series than the one sent
@@ -271,8 +278,8 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
             .append(" (declare them on the type, fix the key, or set ")
             .append(GlobalConfiguration.TIMESERIES_UNDECLARED_KEYS.getKey()).append("=ignore to discard them).");
       }
-      if (report != null && !report.unreadableValues().isEmpty()) {
-        if (!malformedLines.isEmpty() || !report.unknownTypes().isEmpty() || !report.nonTimeSeriesTypes().isEmpty()
+      if (!report.unreadableValues().isEmpty()) {
+        if (hasMalformedLines || !report.unknownTypes().isEmpty() || !report.nonTimeSeriesTypes().isEmpty()
             || !report.unavailableTypes().isEmpty() || !report.undeclaredKeys().isEmpty())
           msg.append(" ");
         // Issue #9809: the value is named with its column, as the same value is by a SQL INSERT
@@ -284,20 +291,24 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
       final String correlationId = getCorrelationId(exchange);
       if (correlationId != null && !correlationId.isEmpty())
         error.put("requestId", correlationId);
-      error.put("written", report != null ? report.written() : 0);
-      error.put("dropped", (report != null ? report.dropped() : 0) + malformedLines.size());
-      if (!malformedLines.isEmpty())
+      error.put("written", report.written());
+      error.put("dropped", report.dropped() + malformed.count());
+      if (hasMalformedLines) {
         // Bounded: the line numbers are for locating the problem, the count above is the whole of it
-        error.put("malformedLines", new JSONArray(malformedLines.subList(0, Math.min(malformedLines.size(), MAX_REPORTED_MALFORMED_LINES))));
-      if (report != null && !report.unknownTypes().isEmpty())
+        final JSONArray malformedLines = new JSONArray();
+        for (final int lineNumber : malformed.firstLineNumbers())
+          malformedLines.put(lineNumber);
+        error.put("malformedLines", malformedLines);
+      }
+      if (!report.unknownTypes().isEmpty())
         error.put("unknownTypes", new JSONArray(report.unknownTypes()));
-      if (report != null && !report.nonTimeSeriesTypes().isEmpty())
+      if (!report.nonTimeSeriesTypes().isEmpty())
         error.put("nonTimeSeriesTypes", new JSONArray(report.nonTimeSeriesTypes()));
-      if (report != null && !report.unavailableTypes().isEmpty())
+      if (!report.unavailableTypes().isEmpty())
         error.put("unavailableTypes", new JSONArray(report.unavailableTypes()));
-      if (report != null && !report.undeclaredKeys().isEmpty())
+      if (!report.undeclaredKeys().isEmpty())
         error.put("undeclaredKeys", new JSONArray(report.undeclaredKeys()));
-      if (report != null && !report.unreadableValues().isEmpty())
+      if (!report.unreadableValues().isEmpty())
         error.put("unreadableValues", new JSONArray(report.unreadableValues()));
       return new ExecutionResponse(400, error.toString());
     }
