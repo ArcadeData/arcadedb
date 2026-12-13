@@ -55,6 +55,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
 import java.util.ArrayList;
@@ -82,6 +83,9 @@ public class JsonSerializer {
   // the per-column @props hint is omitted for them; lossy types (LONG, FLOAT, SHORT, BYTE, DECIMAL, temporals, ...) keep it.
   private static final Set<Type> JSON_ROUND_TRIP_FAITHFUL_TYPES = EnumSet.of(Type.BOOLEAN, Type.INTEGER, Type.DOUBLE,
       Type.STRING);
+  // The compiled default, not the runtime value of the setting: only this exact shape is read back with a fraction it does not
+  // spell, by the built-in SQL-timestamp fallback of DateUtils (issue #14883)
+  private static final String    DEFAULT_DATE_TIME_FORMAT = (String) GlobalConfiguration.DATE_TIME_FORMAT.getDefValue();
 
   private boolean  useCollectionSize         = false;
   private boolean  includeVertexEdges        = true;
@@ -268,8 +272,10 @@ public class JsonSerializer {
           final Type propertyType = declaredType(type, entry.getKey());
           // Issue #11016: same rule as an element row below - a property the schema does not declare and whose value is
           // non-finite needs a hint, or the client reads the marker string back as a String. Issue #12195: so does a link, or a
-          // list or map of links, which the client reads back as its "#12:0" text
-          if (projectionTypes != null && propertyType == null && (carriesNonFinite(entry.getValue()) || carriesLinks(entry.getValue()))) {
+          // list or map of links, which the client reads back as its "#12:0" text. Issue #12598: and so does a LIST or MAP
+          // declared with no element type
+          if (projectionTypes != null && schemaSaysNothingOfTheItems(type, entry.getKey(), propertyType)
+              && (carriesNonFinite(entry.getValue()) || carriesLinks(entry.getValue()))) {
             // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
             final Type hintType = entry.getValue() instanceof Collection<?> ? Type.LIST : Type.getTypeByClass(entry.getValue().getClass());
             if (hintType != null)
@@ -323,9 +329,11 @@ public class JsonSerializer {
         // Issue #10905: an ELEMENT row takes its types from the schema on the client, so it carries a hint only for a
         // property the schema does not declare AND whose value (or collection elements) is non-finite: nothing else
         // tells the client the marker string stands for a number. Issue #12195: the same holds for a LINK, or a list or
-        // map of links, which goes out as its "#12:0" text and was read back by the remote client as a String. Every other
-        // element row keeps its shape.
-        final boolean hintElementRow = type != null && schemaPropertyType == null && (carriesNonFinite(value) || carriesLinks(value));
+        // map of links, which goes out as its "#12:0" text and was read back by the remote client as a String. Issue #12598:
+        // a LIST or MAP the schema declares with no element type says no more about its items than no declaration does.
+        // Every other element row keeps its shape.
+        final boolean hintElementRow = type != null && schemaSaysNothingOfTheItems(type, propertyName, schemaPropertyType)
+            && (carriesNonFinite(value) || carriesLinks(value));
         final boolean hint = propertyType != null && (type == null ?
             (!JSON_ROUND_TRIP_FAITHFUL_TYPES.contains(propertyType) || isNonFiniteDouble(value)) :
             hintElementRow);
@@ -746,6 +754,21 @@ public class JsonSerializer {
       case null, default -> object.put(CAT_PROPERTY, "d");
     }
 
+  }
+
+  /**
+   * True when the schema tells a client reading an element row nothing about the items of a property: the property is not
+   * declared, or it is a LIST or MAP declared with no element type (issue #12598). The remote client takes the types of an
+   * element row from the schema, so only then can a link or a non-finite number among the items need an {@code @props} hint.
+   * The declared property is looked up only for a LIST or MAP, so a row of declared scalars pays nothing.
+   */
+  private static boolean schemaSaysNothingOfTheItems(final DocumentType type, final String propertyName, final Type schemaPropertyType) {
+    if (schemaPropertyType == null)
+      return true;
+    if (type == null || (schemaPropertyType != Type.LIST && schemaPropertyType != Type.MAP))
+      return false;
+    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
+    return property == null || property.getOfType() == null;
   }
 
   /**
@@ -1181,12 +1204,13 @@ public class JsonSerializer {
       return DateUtils.format(value, baseDateFormat, "UTC");
 
     if (value instanceof Date date) {
+      final long millisOfSecond = Math.floorMod(date.getTime(), 1000L);
       final ChronoUnit precision = propertyType != null
           ? DateUtils.getPrecisionFromType(propertyType)
-          : DateUtils.getPrecision((int) (Math.floorMod(date.getTime(), 1000L) * 1_000_000L));
-      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision), "UTC");
+          : DateUtils.getPrecision((int) (millisOfSecond * 1_000_000L));
+      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision, millisOfSecond != 0), "UTC");
     }
-    if (!(value instanceof Temporal))
+    if (!(value instanceof Temporal temporal))
       return value;
     final ChronoUnit precision;
     if (propertyType != null && (propertyType == Type.DATETIME_SECOND || propertyType == Type.DATETIME
@@ -1199,7 +1223,8 @@ public class JsonSerializer {
         return value;
       }
     }
-    final String format = expandFormatToPrecision(baseDateTimeFormat, precision);
+    final boolean hasFraction = temporal.isSupported(ChronoField.NANO_OF_SECOND) && temporal.get(ChronoField.NANO_OF_SECOND) != 0;
+    final String format = expandFormatToPrecision(baseDateTimeFormat, precision, hasFraction);
     if (format.equals(baseDateTimeFormat) && precision == ChronoUnit.SECONDS)
       // No expansion needed and no fractional digits to render: let JSONObject's existing
       // temporal path apply the schema-wide format. Avoids unnecessary string allocation.
@@ -1208,16 +1233,24 @@ public class JsonSerializer {
   }
 
   /**
-   * Returns a format string with at least the number of fractional second digits required by
-   * {@code precision}. Existing trailing {@code S} digits in {@code baseFormat} are honored;
-   * missing digits are appended (with a {@code .} separator inserted when no fractional segment
-   * existed yet). Issue #4149.
+   * Returns a format string with at least the number of fractional second digits required by {@code precision}. Issue #4149.
+   * <p>
+   * The digits go where the pattern can take them (issue #14883): an existing fraction field ({@code S}, outside quotes) is widened
+   * in place, wherever it is; otherwise a {@code .SSS...} fraction follows the seconds field. Appended blindly at the end of the
+   * pattern it came after an era or a quoted literal ({@code "... BC.000"}, {@code "...000Z.000"}), text no pattern reads back.
+   * <ul>
+   *   <li>the default pattern: the fraction is appended for the column's precision, trailing zeros included, as before. The
+   *   built-in SQL-timestamp shape reads that text back;</li>
+   *   <li>any other pattern with a seconds field: the fraction follows the seconds only when the value has one
+   *   ({@code valueHasFraction}). No parser reads a fraction the user's pattern does not have, so a whole second renders exactly in
+   *   that pattern and reads back, as it does inside a list;</li>
+   *   <li>no seconds field, or a sub-second field spelled with {@code n} (nano-of-second) or {@code N} (nano-of-day) rather than
+   *   {@code S}: the pattern is the user's and is left alone. A {@code .SSS} after the seconds would print the fraction twice.</li>
+   * </ul>
    */
-  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision) {
+  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision, final boolean valueHasFraction) {
     final int needed;
-    if (precision == ChronoUnit.SECONDS)
-      needed = 0;
-    else if (precision == ChronoUnit.MILLIS)
+    if (precision == ChronoUnit.MILLIS)
       needed = 3;
     else if (precision == ChronoUnit.MICROS)
       needed = 6;
@@ -1228,22 +1261,41 @@ public class JsonSerializer {
     if (needed == 0)
       return baseFormat;
 
-    int existing = 0;
-    int i = baseFormat.length() - 1;
-    while (i >= 0 && baseFormat.charAt(i) == 'S') {
-      existing++;
-      i--;
+    // the end of the last fraction run and of the last seconds field outside quotes ('' toggles twice, so it needs no case)
+    int fractionEnd = -1;
+    int fractionLength = 0;
+    int secondsEnd = -1;
+    boolean nanoField = false;
+    boolean quoted = false;
+    for (int i = 0; i < baseFormat.length(); i++) {
+      final char c = baseFormat.charAt(i);
+      if (c == '\'')
+        quoted = !quoted;
+      else if (quoted)
+        continue;
+      else if (c == 'S') {
+        fractionLength = i == fractionEnd ? fractionLength + 1 : 1;
+        fractionEnd = i + 1;
+      } else if (c == 's')
+        secondsEnd = i + 1;
+      else if (c == 'n' || c == 'N')
+        nanoField = true;
     }
-    if (existing >= needed)
+
+    final int insertAt;
+    final String insert;
+    if (fractionEnd >= 0) {
+      if (fractionLength >= needed)
+        return baseFormat;
+      insertAt = fractionEnd;
+      insert = "S".repeat(needed - fractionLength);
+    } else if (secondsEnd > 0 && !nanoField && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
+      insertAt = secondsEnd;
+      insert = "." + "S".repeat(needed);
+    } else
       return baseFormat;
 
-    final StringBuilder b = new StringBuilder(baseFormat.length() + (needed - existing) + 1);
-    b.append(baseFormat);
-    if (existing == 0)
-      b.append('.');
-    for (int j = existing; j < needed; j++)
-      b.append('S');
-    return b.toString();
+    return baseFormat.substring(0, insertAt) + insert + baseFormat.substring(insertAt);
   }
 
 }
