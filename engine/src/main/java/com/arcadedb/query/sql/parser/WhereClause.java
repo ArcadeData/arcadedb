@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
@@ -28,6 +29,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -303,6 +305,25 @@ public class WhereClause extends SimpleNode {
     flattened = null;
   }
 
+  /**
+   * Whether the condition reads an aggregate outside of a subquery, as {@code (count(*) = 3)} in a projection does (issue #14846).
+   */
+  public boolean isAggregate(final CommandContext context) {
+    return baseExpression != null && baseExpression.isAggregate(context);
+  }
+
+  /**
+   * The condition evaluated after the aggregation, with every aggregate it reads replaced by the alias the aggregation step
+   * computes it under. This clause is left untouched.
+   */
+  public WhereClause splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (!isAggregate(context))
+      return this;
+    final WhereClause result = new WhereClause();
+    result.baseExpression = baseExpression.splitForAggregation(aggregateSplit, context);
+    return result;
+  }
+
   public BooleanExpression getBaseExpression() {
     return baseExpression;
   }
@@ -339,6 +360,28 @@ public class WhereClause extends SimpleNode {
     }
 
     return json;
+  }
+
+  /**
+   * {@link Statement#checkParametersBound(Map)} for a condition parsed on its own, such as the {@code where} option of
+   * {@code vector.neighbors} (issue #13232): refuses a {@code :name}, of the condition or of a subquery in it, that
+   * {@code parameters} holds no key for, where it would be read as {@code null} and the condition would match nothing without
+   * a word. A key bound to {@code null} is a value. Only the name binds, with or without its colon: the position of a
+   * placeholder counts within this text, so in the parameters of the enclosing statement it is another value, or none.
+   *
+   * @param parameters the parameters of the enclosing statement, or null for none
+   *
+   * @throws CommandParameterMissingException naming every placeholder with no key, in the order the condition mentions them
+   */
+  public void checkNamedParametersBound(final Map<String, Object> parameters) {
+    final Set<String> missing = new LinkedHashSet<>(0);
+    SqlAstInspector.allNodesMatch(this, node -> {
+      if (node instanceof NamedParameter named && !named.isBoundByNameIn(parameters))
+        missing.add(named.paramName);
+      return true;
+    });
+    if (!missing.isEmpty())
+      throw new CommandParameterMissingException(missing.toArray(new String[0]));
   }
 }
 /* JavaCC - OriginalChecksum=e8015d01ce1ab2bc337062e9e3f2603e (do not edit this line) */

@@ -75,6 +75,7 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
     // Refused before anything moves: a stripe name already taken would otherwise be found only after the type and its edge
     // buckets were renamed, and all of it rolled back
     checkStripePoolRenameTargets(oldName, newName);
+    checkBucketRenameTargets(oldName, newName, additionalBuckets);
 
     renameDocumentPart(newName);
 
@@ -94,7 +95,7 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
           // Edge bucket of a bucket attached with addBucket(): named after that bucket, not after the type.
           continue;
 
-        ((LocalBucket) bucket).rename(newBucketName);
+        moveBucketTo(bucket, newBucketName);
 
         removedBuckets.add(bucket);
 
@@ -105,31 +106,50 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
 
       // Any RuntimeException too, SchemaException included: letting one past this catch would leave the edge buckets and
       // the stripe pool already renamed on disk with a schema.json that still names the old files.
+    } catch (final AlreadyExistsException e) {
+      // A bucket name taken after the check made before anything moved is unwound cleanly, so it is reported as the conflict it
+      // is, as the document part reports it (issue #12715)
+      rollBackRename(oldName, newName, removedBuckets, e);
+      throw e;
     } catch (IOException | RuntimeException e) {
-      renameDocumentPart(oldName);
-
-      boolean corrupted = false;
-      for (Bucket bucket : removedBuckets) {
-        final String renamedBucketName = bucket.getName();
-        try {
-          final String restoredName = restoredBucketName(renamedBucketName, oldName, newName);
-          if (restoredName == null)
-            corrupted = true;
-          else
-            ((LocalBucket) bucket).rename(restoredName);
-        } catch (IOException ex) {
-          corrupted = true;
-        } finally {
-          rekeyBucket(bucket, renamedBucketName);
-        }
-      }
-
-      if (corrupted)
-        throw new SchemaException("Error on renaming type '" + oldName + "' in '" + newName
-            + "'. The database schema is corrupted, check single file names for buckets " + removedBuckets, e);
-
+      rollBackRename(oldName, newName, removedBuckets, e);
       throw new SchemaException("Error on renaming type '" + oldName + "' in '" + newName + "'", e);
     }
+  }
+
+  /**
+   * Puts the document part and every bucket in {@code removedBuckets} back under the old name after {@code cause} failed the
+   * rename. Throws a {@link SchemaException} naming the buckets when any of them could not go back.
+   */
+  private void rollBackRename(final String oldName, final String newName, final List<Bucket> removedBuckets, final Exception cause) {
+    boolean corrupted = false;
+    try {
+      renameDocumentPart(oldName);
+    } catch (final RuntimeException rollbackFailure) {
+      // The original failure is the one reported: the edge buckets below still go back, and the document part left under the
+      // new name is said in the message (issue #12715: an old name taken meanwhile refuses the move back)
+      cause.addSuppressed(rollbackFailure);
+      corrupted = true;
+    }
+
+    for (Bucket bucket : removedBuckets) {
+      final String renamedBucketName = bucket.getName();
+      try {
+        final String restoredName = restoredBucketName(renamedBucketName, oldName, newName);
+        if (restoredName == null)
+          corrupted = true;
+        else
+          moveBucketTo(bucket, restoredName);
+      } catch (IOException | RuntimeException ex) {
+        corrupted = true;
+      } finally {
+        rekeyBucket(bucket, renamedBucketName);
+      }
+    }
+
+    if (corrupted)
+      throw new SchemaException("Error on renaming type '" + oldName + "' in '" + newName
+          + "'. The database schema is corrupted, check single file names for buckets " + removedBuckets, cause);
   }
 
   /**
@@ -184,7 +204,7 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
       if (bucket == null)
         continue;
       final String oldBucketName = bucket.getName();
-      ((LocalBucket) bucket).rename(StripedEdgeList.stripeBucketName(newName, slot));
+      moveBucketTo(bucket, StripedEdgeList.stripeBucketName(newName, slot));
       renamedBuckets.add(bucket);
       rekeyBucket(bucket, oldBucketName);
     }
@@ -212,6 +232,30 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
     return LocalSchema.rebaseComponentName(renamedBucketName, newName, oldName, schema.getEncoding());
   }
 
+  /**
+   * The edge-list buckets of a vertex bucket are found by name, and one that exists is taken as it is: refused when another type
+   * owns it, as the paired bucket of EXTERNAL values and the stripe pool are, because it would then hold the edge lists of this
+   * type under the other type's name.
+   */
+  @Override
+  protected void checkBucketCompanionsAreFree(final Bucket bucket) {
+    // A load restores what was saved
+    if (schema.isLoadingOnCurrentThread())
+      return;
+    checkEdgeListBucketIsNotOwned(bucket, InternalBucketNaming.outEdgesBucketName(bucket.getName()));
+    checkEdgeListBucketIsNotOwned(bucket, InternalBucketNaming.inEdgesBucketName(bucket.getName()));
+  }
+
+  private void checkEdgeListBucketIsNotOwned(final Bucket bucket, final String edgeListBucketName) {
+    final Bucket edgeList = schema.getBucketByNameIfExists(edgeListBucketName);
+    if (edgeList == null)
+      return;
+    final LocalDocumentType owner = schema.getBucketOwner(edgeList.getFileId());
+    if (owner != null)
+      throw new SchemaException("Cannot add the bucket '" + bucket.getName() + "' to the type '" + name + "', because its edge-list bucket '"
+          + edgeListBucketName + "' is already associated to the type '" + owner.getName() + "'");
+  }
+
   @Override
   protected void addBucketInternal(final Bucket bucket) {
     super.addBucketInternal(bucket);
@@ -221,5 +265,20 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
     // the edge-list buckets are among the type's involved buckets (issue #10247)
     for (final Bucket edgeBucket : edgeBuckets)
       schema.involvedBucketAttached(this, edgeBucket);
+  }
+
+  /**
+   * The edge-list buckets of a detached bucket are no longer among the type's involved buckets, as after a reopen (issue #14693).
+   * They stay in the schema with the edge lists of the vertices still in the detached bucket, and go when that bucket is dropped.
+   */
+  @Override
+  protected void removeBucketInternal(final Bucket bucket) {
+    super.removeBucketInternal(bucket);
+    final String outEdges = InternalBucketNaming.outEdgesBucketName(bucket.getName());
+    final String inEdges = InternalBucketNaming.inEdgesBucketName(bucket.getName());
+    if (additionalBuckets.removeIf(edgeList -> edgeList.getName().equals(outEdges) || edgeList.getName().equals(inEdges)))
+      // The detach above marked the bucket maps stale, but dropping the sub-indexes of the bucket can have rebuilt them since, with
+      // the edge-list buckets still answering to this type: DROP BUCKET would then take them for buckets in use and leave them
+      schema.bucketMembershipChanged();
   }
 }

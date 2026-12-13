@@ -41,6 +41,11 @@ public abstract class AbstractTextFunction implements StatelessFunction {
    * The longest regular expression a text function compiles, against patterns built to backtrack (ReDoS).
    */
   protected static final int    MAX_PATTERN_LENGTH = 500;
+  /**
+   * The longest string a text function that generates one from a length argument (pad, random) produces: a length is a few characters
+   * of query text and must not become a heap-sized allocation (issue #12727).
+   */
+  protected static final int    MAX_RESULT_LENGTH  = 10 * 1024 * 1024;
 
   /**
    * A pattern with the text it was compiled from. Immutable, so that the field below is read and replaced without a lock.
@@ -65,6 +70,15 @@ public abstract class AbstractTextFunction implements StatelessFunction {
    */
   protected String asString(final Object arg) {
     return arg == null ? null : arg.toString();
+  }
+
+  /**
+   * Reads an argument the function declares as a STRING: {@code null} stays {@code null}, and a value of any other type is a type
+   * mismatch, as Neo4j with APOC refuses it, instead of being written as text (issue #13812): {@code capitalize(false)} answered
+   * {@code 'False'}, so a number or an id meant to be text was turned into text instead of being reported.
+   */
+  protected String requireString(final Object arg) {
+    return CypherFunctionHelper.requireStringArgument(arg, getName());
   }
 
   /**

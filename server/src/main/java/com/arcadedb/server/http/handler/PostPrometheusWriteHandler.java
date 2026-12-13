@@ -166,11 +166,22 @@ public class PostPrometheusWriteHandler extends AbstractBinaryHttpHandler {
       return new ExecutionResponse(400, "{ \"error\" : \"Invalid Snappy-compressed data\"}");
     }
 
+    final DatabaseInternal database = (DatabaseInternal) db;
+
     // Decode protobuf WriteRequest. The decoder signals a malformed body with IllegalStateException, which no arm of
     // the error classification maps, so it would be answered 500 and logged as a server fault (issue #9624): it is the
     // client's mistake, the same class as the invalid Snappy data answered 400 just above.
     final WriteRequest writeRequest;
     try {
+      // Per-type ACL preflight, before the body is turned into objects, the first append and before getOrCreateType() can mutate
+      // the schema: the names are read from the encoded message and only them, because decoding the request holds every series,
+      // label and sample of it at once, several times the size of the message, and an answer that a name is refused does not need
+      // them. TimeSeriesShard.appendSamples commits its own shard transaction, so a denial discovered mid-loop would return 403
+      // with the earlier series already durable. Checked by NAME so a denied metric is refused without its type being
+      // auto-created first; an unknown name is answered from the group definitions as the type will be once created, so
+      // auto-create works for a principal granted createRecord on that name or on "*". The name checked is the one an existing
+      // type is registered under: the metric can be named by an alias of it.
+      WriteRequest.forEachMetricName(decompressed, metricName -> requireWriteAccess(database, metricName));
       writeRequest = WriteRequest.decode(decompressed);
     } catch (final IllegalStateException e) {
       return new ExecutionResponse(400, new JSONObject().put("error", "Malformed protobuf " + WriteRequest.PROTO_MESSAGE + ": " + e.getMessage()).toString());
@@ -184,20 +195,6 @@ public class PostPrometheusWriteHandler extends AbstractBinaryHttpHandler {
             + " field (remote write 1.0): if it is a remote write 2.0 io.prometheus.write.v2.Request, configure the sender for 1.0")
             .toString());
       return new ExecutionResponse(204, "");
-    }
-
-    final DatabaseInternal database = (DatabaseInternal) db;
-
-    // Per-type ACL preflight, before the first append and before getOrCreateType() can mutate the schema:
-    // TimeSeriesShard.appendSamples commits its own shard transaction, so a denial discovered mid-loop would
-    // return 403 with the earlier series already durable. Checked by NAME so a denied metric is refused without
-    // its type being auto-created first; an unknown name has no entry in the permission map and stays allowed,
-    // which is what keeps auto-create working for a brand-new metric.
-    for (final TimeSeries ts : writeRequest.getTimeSeries()) {
-      final String metricName = ts.getMetricName();
-      if (metricName == null || metricName.isEmpty())
-        continue;
-      database.checkPermissionsOnType(sanitizeTypeName(metricName), SecurityDatabaseUser.ACCESS.CREATE_RECORD);
     }
 
     // NOTE: this transaction does NOT make the request atomic. TimeSeriesShard.appendSamples runs its own
@@ -322,6 +319,15 @@ public class PostPrometheusWriteHandler extends AbstractBinaryHttpHandler {
     }
 
     return new ExecutionResponse(204, "");
+  }
+
+  /** Applies the per-type {@code CREATE_RECORD} ACL to the type the metric is stored under; a series with no name is skipped. */
+  private static void requireWriteAccess(final DatabaseInternal database, final String metricName) {
+    if (metricName == null || metricName.isEmpty())
+      return;
+    final String typeName = sanitizeTypeName(metricName);
+    final DocumentType existing = database.getSchema().getTypeOrNull(typeName);
+    database.checkPermissionsOnType(existing != null ? existing.getName() : typeName, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
   }
 
   private static Set<String> tagNamesOf(final List<ColumnDefinition> columns) {

@@ -57,12 +57,15 @@ public class CypherTime implements CypherTemporalValue {
    * see {@link TemporalMapFields} (issue #12297). A map holding nothing but a {@code timezone} is the current time in that
    * zone, which needs the statement clock and is answered by the {@code time()} function.
    */
-  public static CypherTime fromMap(final Map<String, Object> map) {
+  public static CypherTime fromMap(final Map<String, Object> fields) {
+    // The keys are read case-insensitively, as Neo4j reads them (issue #13923)
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(fields);
     TemporalMapFields.checkKeys(map, false, true, TIME_SELECTIONS);
     OffsetTime base = null;
     boolean baseHasTimezone = false;
     if (map.containsKey("time")) {
-      final Object timeVal = map.get("time");
+      // A native temporal (a parameter a driver sent) is the Cypher temporal its literal is, its offset included (issue #13569)
+      final Object timeVal = TemporalUtil.fromCoreJavaType(map.get("time"));
       if (timeVal instanceof CypherTime time) {
         base = time.value;
         baseHasTimezone = true;

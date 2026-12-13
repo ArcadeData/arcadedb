@@ -130,6 +130,24 @@ class ErrorCategoryTest {
         .as("and through a wrapper").isEqualTo(ErrorCategory.RETRY);
   }
 
+  /**
+   * Issue #14300: a write a follower could not forward because no leader is elected, and a read that could not be confirmed
+   * against the quorum, ran nothing and succeed once the cluster has a leader and a quorum again. Neither is a
+   * {@link NeedRetryException}, so that no commit loop repeats the wait they already made.
+   */
+  @Test
+  void aClusterWithNoLeaderOrNoQuorumIsRetryableOnEveryWireProtocol() {
+    assertThat(new LeaderNotAvailableException("no leader")).isNotInstanceOf(NeedRetryException.class);
+    assertThat(ErrorCategory.of(new LeaderNotAvailableException("no leader elected within 20000ms"))).isEqualTo(ErrorCategory.RETRY);
+    assertThat(ErrorCategory.of(new CommandExecutionException("wrapped", new LeaderNotAvailableException("no leader"))))
+        .as("and through a wrapper").isEqualTo(ErrorCategory.RETRY);
+
+    assertThat(new ReadConsistencyNotConfirmedException("no quorum")).isNotInstanceOf(NeedRetryException.class);
+    assertThat(ErrorCategory.of(new ReadConsistencyNotConfirmedException("no quorum"))).isEqualTo(ErrorCategory.RETRY);
+    assertThat(ErrorCategory.of(new CommandExecutionException("wrapped", new ReadConsistencyNotConfirmedException("no quorum"))))
+        .as("and through a wrapper").isEqualTo(ErrorCategory.RETRY);
+  }
+
   @Test
   void theRemainingClientErrorCategoriesAreRecognised() {
     assertThat(ErrorCategory.of(new DuplicatedKeyException("idx", "k", new RID(1, 1))))
@@ -152,6 +170,21 @@ class ErrorCategoryTest {
     assertThat(ErrorCategory.of(new ObjectInUseException("type is not empty"))).isEqualTo(ErrorCategory.VALIDATION);
     assertThat(ErrorCategory.of(new TransactionException("wrapped", new ObjectInUseException("type is not empty"))))
         .isEqualTo(ErrorCategory.VALIDATION);
+  }
+
+  @Test
+  void aFailureOfTheCallersOwnScriptIsTheCallersMistake() {
+    // Issue #14073: a CommandExecutionException, which no rule classifies, so a script that does not compile was a server fault
+    assertThat(ErrorCategory.of(new CommandScriptException("Error on executing user code", new RuntimeException("SyntaxError"))))
+        .isEqualTo(ErrorCategory.VALIDATION);
+    assertThat(ErrorCategory.of(new TransactionException("wrapped", new CommandScriptException("Error on executing user code"))))
+        .as("and through a wrapper").isEqualTo(ErrorCategory.VALIDATION);
+    // What the script CALLED failing is carried by the plain type, and keeps the verdict of what failed
+    assertThat(ErrorCategory.of(
+        new CommandExecutionException("Error on executing user code", new DuplicatedKeyException("idx", "k", new RID(1, 1)))))
+        .isEqualTo(ErrorCategory.DUPLICATED_KEY);
+    assertThat(ErrorCategory.of(new CommandExecutionException("Error on executing user code", new IOException("disk"))))
+        .isEqualTo(ErrorCategory.SERVER);
   }
 
   @Test

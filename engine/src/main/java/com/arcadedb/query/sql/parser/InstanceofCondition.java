@@ -22,7 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.Record;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
@@ -35,59 +35,69 @@ public class InstanceofCondition extends BooleanExpression {
   public Expression left;
   public Identifier right;
   public String     rightString;
+  /**
+   * Whether {@link #left} stands for the current record itself ({@code @this}, {@code $this} or {@code @type}): 0 not known yet,
+   * 1 yes, 2 no. Worked out once, so a row neither prints nor evaluates the operand. The unsynchronized lazy write is benign: every
+   * thread computes the same value from the same operand, and a byte is written atomically.
+   */
+  private byte       currentRecordOperand;
 
   public InstanceofCondition() {
   }
 
+  /**
+   * Whether the LEFT operand is an instance of the type: a record, or a row holding one, whose type is the type or one of its
+   * sub-types (an alias included), on every path. Any other value is not an instance of a type, a string included, even a string
+   * that names an existing type (a property holding {@code 'V'} is not a {@code V}). No current record is an instance of nothing.
+   * <p>
+   * Both overloads used to test the current record, whatever the left operand was, and the record path compared the type name
+   * exactly (issue #14532). The operands that ARE the current record keep that meaning without being evaluated: {@code @this},
+   * {@code @type} (the documented {@code @type INSTANCEOF 'Provider'} tests the type of the current record) and {@code $this},
+   * which is not a bound variable (it evaluates to null) but has always meant the current record here.
+   */
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    if (currentRecord == null) {
+    if (currentRecord == null)
       return false;
-    }
-    final Record record = currentRecord.getRecord();
-    if (record == null) {
-      return false;
-    }
-    if (!(record instanceof final Document doc)) {
-      return false;
-    }
-    final String typez = doc.getTypeName();
-    if (typez == null) {
-      return false;
-    }
-    if (right != null) {
-      return typez.equals(right.getStringValue());
-    } else if (rightString != null) {
-      return typez.equals(decode(rightString));
-    }
-    return false;
+    return isInstance(left == null || isCurrentRecordOperand() ? currentRecord : left.execute(currentRecord, context));
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
     if (currentRecord == null)
       return false;
+    return isInstance(left == null || isCurrentRecordOperand() ? currentRecord : left.execute(currentRecord, context));
+  }
 
-    if (!currentRecord.isElement())
+  private boolean isCurrentRecordOperand() {
+    if (currentRecordOperand == 0) {
+      final String operand = left.toString().trim();
+      final boolean isCurrentRecord = "@this".equalsIgnoreCase(operand) || "$this".equalsIgnoreCase(operand) || "@type".equalsIgnoreCase(operand);
+      currentRecordOperand = (byte) (isCurrentRecord ? 1 : 2);
+    }
+    return currentRecordOperand == 1;
+  }
+
+  private boolean isInstance(final Object value) {
+    final DocumentType type = typeOf(value);
+    if (type == null)
       return false;
+    final String typeName = right != null ? right.getStringValue() : decode(rightString);
+    return typeName != null && type.isSubTypeOf(typeName);
+  }
 
-    final Record record = currentRecord.getElement().get().getRecord();
-    if (record == null)
-      return false;
-
-    if (!(record instanceof final Document doc))
-      return false;
-
-    final DocumentType typez = doc.getType();
-    if (typez == null)
-      return false;
-
-    if (right != null)
-      return typez.isSubTypeOf(right.getStringValue());
-    else if (rightString != null)
-      return typez.isSubTypeOf(decode(rightString));
-
-    return false;
+  private static DocumentType typeOf(final Object value) {
+    if (value instanceof Result result)
+      return result.isElement() ? typeOf(result.getElement().get()) : null;
+    if (value instanceof Identifiable identifiable) {
+      try {
+        return identifiable.getRecord() instanceof Document doc ? doc.getType() : null;
+      } catch (final RecordNotFoundException e) {
+        // a link to a record that is gone is an instance of nothing
+        return null;
+      }
+    }
+    return null;
   }
 
   private String decode(final String rightString) {

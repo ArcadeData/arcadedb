@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor.operators;
 
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.GAVVertex;
@@ -45,6 +46,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 /**
@@ -421,7 +423,9 @@ public class GAVFusedChainOperator extends AbstractPhysicalOperator {
         for (int t = 0; t < walkers.length; t++)
           if (!finished[t]) {
             final int walker = t;
-            futures[launched++] = executor.submit(() -> walkSlice(walker));
+            // A slice evaluates the pushed filter, so it runs as the user consuming the rows
+            futures[launched++] = executor.submit(
+                CallerUser.bind(context.getDatabase(), Executors.callable(() -> walkSlice(walker))));
           }
         // #4951: awaitFutures throws on interrupt (cancelling the outstanding slices) instead of returning, so a killed
         // or timed-out query never hands out a partial round as a complete one. #6568: it also RECLAIMS a slice still
@@ -498,9 +502,9 @@ public class GAVFusedChainOperator extends AbstractPhysicalOperator {
         if (grouped)
           threadMaps[t] = new LongLongHashMap();
         final int threadIdx = t;
-        futures[t] = executor.submit(() ->
+        futures[t] = executor.submit(CallerUser.bind(context.getDatabase(), Executors.callable(() ->
             aggregateChunk(sourceNodeIds, start, end, hopViews, trackedTypes, chainLength, groupKeySlots, db, context, guard,
-                threadMaps[threadIdx], threadTotals, threadIdx));
+                threadMaps[threadIdx], threadTotals, threadIdx))));
         launched++;
       }
       // #4951: awaitFutures throws on interrupt (cancelling the outstanding chunks) instead of returning,
