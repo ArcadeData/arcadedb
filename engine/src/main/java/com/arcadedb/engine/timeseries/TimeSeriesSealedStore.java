@@ -2992,9 +2992,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         continue;
       }
 
-      // CRC-checked by the read, and the CRC is the block's: decompressTimestamps validates the metadata and every column before it
-      // decodes one, so a block rebuilt below was whole when it was read. It is written with a fresh CRC, which would launder a
-      // damaged one
+      // What is read here only PLANS: a block that is rebuilt is read and CRC-checked again as it is rebuilt (RebuildPlan.build),
+      // because it is written with a fresh CRC, which would launder a damaged one
       final long[] timestamps = decompressTimestamps(entry, tsColIdx);
       final BitSet doomed = rowsToDelete(entry, timestamps, tagMatch, tagFilter, filterColumns, fromTs, toTs, tsColIdx);
       final int doomedCount = doomed.cardinality();
@@ -3078,8 +3077,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     @Override
     public NewBlock build(final int index) throws IOException {
       final BlockEntry entry = entries.get(index);
-      // Read again, and not kept from the planning: the decoded timestamps of a block are eight bytes a row, more than the block
-      return rebuildWithout(entry, decompressTimestamps(entry, tsColIdx), doomed.get(index), tsColIdx, columns.size());
+      // Read again, and not kept from the planning: the decoded timestamps of a block are eight bytes a row, more than the block.
+      // CRC-checked, and every column is decoded from the checked bytes, never from the decoded-column cache or an earlier read
+      return rebuildWithout(entry, readCheckedColumns(entry), doomed.get(index), tsColIdx);
     }
 
     /**
@@ -3137,9 +3137,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   /**
    * The block {@code entry} becomes without the rows in {@code doomed}: every column decoded through the codec it was written with,
    * the surviving rows picked, and the block's statistics and declared tag values recomputed from them.
+   *
+   * @param source the compressed columns of {@code entry}, as {@link #readCheckedColumns} answered them
    */
-  private NewBlock rebuildWithout(final BlockEntry entry, final long[] timestamps, final BitSet doomed, final int tsColIdx,
-      final int colCount) throws IOException {
+  private NewBlock rebuildWithout(final BlockEntry entry, final byte[][] source, final BitSet doomed, final int tsColIdx)
+      throws IOException {
+    final int colCount = source.length;
+    final long[] timestamps = DeltaOfDeltaCodec.decode(source[tsColIdx]);
     final int kept = timestamps.length - doomed.cardinality();
     final long[] keptTimestamps = new long[kept];
     int k = 0;
@@ -3164,7 +3168,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
         continue;
       }
       final ColumnDefinition column = columns.get(c);
-      final Object[] decoded = decodeColumn(column, readBytes(entry.columnOffsets[c], entry.columnSizes[c]));
+      final Object[] decoded = decodeColumn(column, source[c]);
       if (decoded.length != timestamps.length)
         throw new IOException("Sealed block at offset " + entry.blockStartOffset + " declares " + timestamps.length
             + " sample(s) but column '" + column.getName() + "' decodes to " + decoded.length);
@@ -3277,8 +3281,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * Every block is read under the directory READ lock, one at a time, and only if the directory still is the snapshot, as a merge of
    * small blocks reads them ({@link #prepareMerge}): a store that a reader needs is never held for more than one block's read, and a
    * rewrite that landed meanwhile is noticed at the next block. A block that is folded is CRC-checked before any byte of it is used,
-   * so a damaged block still fails the pass before anything is installed; a block that is kept is copied as it is, as every rewrite
-   * copies the blocks it keeps.
+   * and a block that is kept is CRC-checked as it is copied (issue #13173), so a damaged block fails the pass before anything is
+   * installed whichever of the two it is.
    * <p>
    * The verdicts that a block cannot be reduced are recorded as the blocks are read, and stay valid when the pass is dropped: they are
    * a property of the samples, which a rewrite copies along with the verdict ({@link #writeRetainedBlock}).
@@ -3333,7 +3337,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       // what is read here is the blocks that landed since and the reducible ones, which the sweep below reads for good anyway.
       // A block that cannot be read (its CRC does not match) fails the pass, and that is on purpose: a rewrite copies the blocks it
       // keeps and stamps a CRC computed over the bytes it copied, so a rewrite that went on around a damaged block would make the
-      // damage look like data from then on. The pass fails before anything is written, and says which block.
+      // damage look like data from then on. The pass fails before anything is installed, and says which block (a block it keeps is
+      // checked as it is copied, readCheckedColumns, a block it folds here).
       directoryLock.readLock().lock();
       try {
         if (closed || directoryVersion != version)
@@ -3362,7 +3367,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     for (int b = 0; b <= last; b++) {
       final BlockEntry entry = toDownsample.get(b);
       // CRC-checked before it is decoded: the blocks folded are re-encoded with a fresh CRC, which would launder a damaged one
-      final byte[][] bytes = readBlockColumnsIfUnchanged(entry, version, true);
+      final byte[][] bytes = readBlockColumnsIfUnchanged(entry, version);
       if (bytes == null)
         return DownsamplePlan.DIRECTORY_MOVED;
       sweep.add(entry, bytes);
@@ -4241,32 +4246,18 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   /**
    * The compressed columns of one block, read under the directory read lock and only if the directory still is the one
-   * the merge was planned against; {@code null} when it moved. The block is CRC-checked first: a merge decodes and
-   * re-encodes, and a re-encoded block carries a fresh, valid CRC, so a damaged block that went through unchecked
-   * would be laundered into a healthy-looking one.
+   * the merge was planned against; {@code null} when it moved. The block is CRC-checked ({@link #readCheckedColumns}), whether the
+   * pass decodes and re-encodes it (a merge, a fold) or copies it as it is (the blocks a downsampling pass keeps): either way the
+   * block is written with a CRC computed over what was read, and a damaged block that went through unchecked would be laundered
+   * into a healthy-looking one.
    */
   private byte[][] readBlockColumnsIfUnchanged(final BlockEntry entry, final int version) throws IOException {
-    return readBlockColumnsIfUnchanged(entry, version, true);
-  }
-
-  /**
-   * @param validateCRC whether the block is CRC-checked first: always for a block that is decoded and re-encoded, not for one a
-   *                    rewrite copies as it is ({@link #writeRewriteTempFile}), which every rewrite has always copied unchecked
-   */
-  private byte[][] readBlockColumnsIfUnchanged(final BlockEntry entry, final int version, final boolean validateCRC)
-      throws IOException {
     directoryLock.readLock().lock();
     try {
       // a store closed since the plan was made is dropped like one that moved, rather than read through its closed channel
       if (closed || directoryVersion != version)
         return null;
-      if (validateCRC)
-        validateBlockCRC(entry);
-      final int colCount = columns.size();
-      final byte[][] cols = new byte[colCount][];
-      for (int c = 0; c < colCount; c++)
-        cols[c] = readBytes(entry.columnOffsets[c], entry.columnSizes[c]);
-      return cols;
+      return readCheckedColumns(entry);
     } finally {
       directoryLock.readLock().unlock();
     }
@@ -4484,15 +4475,11 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
     // Build new directory in a local list — do NOT modify blockDirectory until after the
     // atomic file swap. If Files.move() fails, the live file and blockDirectory remain intact.
-    // The caller holds the directory write lock, so the retained blocks are read as they are: nothing can move them
-    final int colCount = columns.size();
+    // The caller holds the directory write lock, so the retained blocks are read as they are: nothing can move them. Each is CRC-checked
+    // as it is read, and a damaged one fails the rewrite before the swap (issue #13173)
     final BlockEntry[] written = new BlockEntry[newBlocks.size()];
-    final List<BlockEntry> newDirectory = writeRewriteTempFile(retained, newBlocks, tempPath, this::deleteTempFileIfExists, written, entry -> {
-      final byte[][] compressedCols = new byte[colCount][];
-      for (int c = 0; c < colCount; c++)
-        compressedCols[c] = readBytes(entry.columnOffsets[c], entry.columnSizes[c]);
-      return compressedCols;
-    });
+    final List<BlockEntry> newDirectory = writeRewriteTempFile(retained, newBlocks, tempPath, this::deleteTempFileIfExists, written,
+        this::readCheckedColumns);
 
     refuseSwapOfClosedStore();
 
@@ -4553,7 +4540,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   private List<BlockEntry> writeRewriteTempFile(final List<BlockEntry> retained, final NewBlocks newBlocks, final int version)
       throws IOException {
     return writeRewriteTempFile(retained, newBlocks, basePath + DOWNSAMPLE_TEMP_SUFFIX, this::deleteDownsampleTempFileIfExists,
-        null, entry -> readBlockColumnsIfUnchanged(entry, version, false));
+        null, entry -> readBlockColumnsIfUnchanged(entry, version));
   }
 
   /**
@@ -4615,11 +4602,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   private void copyBlockToFile(final RandomAccessFile tempFile, final BlockEntry oldEntry, final int colCount,
       final List<BlockEntry> target) throws IOException {
-    final byte[][] compressedCols = new byte[colCount][];
-    for (int c = 0; c < colCount; c++)
-      compressedCols[c] = readBytes(oldEntry.columnOffsets[c], oldEntry.columnSizes[c]);
-
-    target.add(writeRetainedBlock(tempFile, oldEntry, compressedCols, colCount));
+    target.add(writeRetainedBlock(tempFile, oldEntry, readCheckedColumns(oldEntry), colCount));
   }
 
   /**
@@ -4634,6 +4617,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * <p>
    * Everything that makes the block what it is comes from {@code oldEntry}; only the offsets change, because only
    * the file did.
+   * <p>
+   * The block is written with a CRC computed over {@code compressedCols}, so they must be what {@link #readCheckedColumns} answered:
+   * bytes that were not checked against the CRC the block was stored with would be given one that matches, and a block damaged on
+   * disk would stop failing its CRC (issue #13173).
    */
   private BlockEntry writeRetainedBlock(final RandomAccessFile tempFile, final BlockEntry oldEntry,
       final byte[][] compressedCols, final int colCount) throws IOException {
@@ -4976,18 +4963,15 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   /**
    * The compressed columns of one block {@link #writeTempCompactionFile} keeps, read under the directory read lock, and only while
-   * the directory is still the one it snapshotted at {@code version}.
+   * the directory is still the one it snapshotted at {@code version}. CRC-checked ({@link #readCheckedColumns}): a damaged block
+   * fails the compaction instead of being copied with a CRC that matches.
    */
   private byte[][] readRetainedBlockColumns(final BlockEntry entry, final int version) throws IOException {
     directoryLock.readLock().lock();
     try {
       if (directoryVersion != version)
         throw new IOException("The sealed store '" + basePath + "' changed while its blocks were copied for a compaction");
-      final int colCount = columns.size();
-      final byte[][] cols = new byte[colCount][];
-      for (int c = 0; c < colCount; c++)
-        cols[c] = readBytes(entry.columnOffsets[c], entry.columnSizes[c]);
-      return cols;
+      return readCheckedColumns(entry);
     } finally {
       directoryLock.readLock().unlock();
     }
@@ -7683,6 +7667,41 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   }
 
   /**
+   * The compressed columns of a block a rewrite of the sealed file USES, CRC-checked (issue #13173).
+   * <p>
+   * A rewrite writes every block it keeps, or builds from, with a CRC32 it computes over the bytes it was handed, so a block that
+   * went through it unchecked would be laundered: damaged on disk, it would come out of the rewrite with a CRC that matches, and the
+   * one mechanism that detects the damage would never see it again (a flipped byte inside a payload that still decodes returns wrong
+   * values and no error). Reading the columns of such a block therefore goes through here, whoever copies it as it is
+   * ({@link #truncateBefore}, {@link #deleteSamples}, {@link #truncateToBlockCount}, {@link #writeTempCompactionFile}, the blocks a
+   * downsampling pass keeps) and whoever decodes it to write it again ({@link #prepareMerge}, the blocks a pass folds, the blocks a
+   * delete or a retention pass rebuilds).
+   * <p>
+   * What is checked is the bytes THIS call read, whatever {@code crcValidated} says: the flag records that an earlier read of the
+   * block, or the write of it by this process, was good, and says nothing about the bytes on disk now. A read that trusts the flag
+   * can answer wrong values once; a rewrite that trusted it would make them permanent. The CRC covers the metadata record and the
+   * columns, and the columns are read for the rewrite anyway: only the metadata region is read besides them, one small read, and no
+   * column is read twice. The caller holds the directory lock, so the file is the one the entry describes.
+   *
+   * @throws IOException {@code CRC mismatch} when the block is not the bytes that were written: the rewrite is then abandoned
+   *                     before anything is installed, and the block keeps failing its CRC for whoever reads it next
+   */
+  private byte[][] readCheckedColumns(final BlockEntry entry) throws IOException {
+    final int colCount = columns.size();
+    final byte[][] cols = new byte[colCount][];
+    for (int c = 0; c < colCount; c++)
+      cols[c] = readBytes(entry.columnOffsets[c], entry.columnSizes[c]);
+
+    // the columns are contiguous, as everywhere a block is read: the CRC runs over the metadata, then over each column in order
+    final CRC32 crc = new CRC32();
+    crc.update(readBytes(entry.blockStartOffset, (int) (entry.columnOffsets[0] - entry.blockStartOffset)));
+    for (final byte[] col : cols)
+      crc.update(col);
+    checkCRC(entry, crc);
+    return cols;
+  }
+
+  /**
    * Validates block CRC32 on first access (used by scanRange/iterateRange paths).
    * Reads the entire block (meta + data) in one call to verify.
    */
@@ -7699,10 +7718,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   }
 
   private void checkCRC(final BlockEntry entry, final CRC32 crc) throws IOException {
-    if ((int) crc.getValue() != entry.storedCRC)
+    if ((int) crc.getValue() != entry.storedCRC) {
+      // a block that was trusted and no longer matches is not trusted any more: the next read checks it again, and fails as well
+      entry.crcValidated = false;
       throw new IOException("CRC mismatch in sealed store block at offset " + entry.blockStartOffset
           + " (stored=0x" + Integer.toHexString(entry.storedCRC)
           + ", computed=0x" + Integer.toHexString((int) crc.getValue()) + ")");
+    }
     entry.crcValidated = true;
   }
 

@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.method.string;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 import java.util.Locale;
 
@@ -38,6 +39,6 @@ public class SQLMethodToLowerCase extends AbstractSQLMethod {
 
   @Override
   public Object execute(final Object value, final Identifiable currentRecord, final CommandContext context, final Object[] params) {
-    return value != null ? value.toString().toLowerCase(Locale.ENGLISH) : null;
+    return value != null ? SQLMethodAsString.toText(value).toLowerCase(Locale.ENGLISH) : null;
   }
 }
