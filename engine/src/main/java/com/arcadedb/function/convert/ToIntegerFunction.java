@@ -80,33 +80,94 @@ public class ToIntegerFunction implements StatelessFunction {
   }
 
   /**
-   * Parses a text as an integer, as Neo4j 5 does (issue #12400): the whole text must be the number, so a text with
-   * surrounding whitespace is not a number at all, a fraction is truncated towards zero and a number out of the 64-bit
-   * range is a client error instead of a value that does not fit anymore.
+   * Parses a text as an integer, as the reference implementation does (issue #14084): the surrounding whitespace is not
+   * part of the number, so it is trimmed away, a fraction is truncated towards zero and a number out of the 64-bit range
+   * is a client error instead of a value that does not fit anymore.
    * <p>
    * The range is checked on the value as it is written, before the truncation: {@code '9223372036854775807.9'} does not
    * fit a long even though its truncation would.
+   * <p>
+   * A text out of the range answers differently when it is written with surrounding whitespace, and Neo4j 2025.10.1 does the
+   * same: {@code '1e19'} is an error, {@code ' 1e19 '} is {@link Long#MAX_VALUE} and {@code ' -1e19 '} is
+   * {@link Long#MIN_VALUE}, while {@code ' 12345678901234567890 '}, written with neither a fraction nor an exponent, is
+   * {@code null}.
    *
    * @return the integer, or {@code null} when the text is not a number
    *
    * @throws CommandSemanticException when the number does not fit in a long
    */
   private static Object parseInteger(final String text) {
+    final String trimmed = text.trim();
+
+    final Long hexadecimal = parseHexadecimal(trimmed);
+    if (hexadecimal != null)
+      return hexadecimal;
+
     final BigDecimal value;
     try {
-      value = new BigDecimal(text);
+      value = new BigDecimal(trimmed);
     } catch (final NumberFormatException e) {
       return null;
     }
 
     // Deliberately not the TypeMismatchException of a value of the wrong kind (issue #13726): the text is of a kind toInteger()
     // converts, it is its value that does not fit
-    if (value.compareTo(LONG_MAX) > 0 || value.compareTo(LONG_MIN) < 0)
+    if (value.compareTo(LONG_MAX) > 0 || value.compareTo(LONG_MIN) < 0) {
+      final boolean padded = trimmed.length() != text.length();
+      if (padded) {
+        if (!hasFractionOrExponent(trimmed))
+          return null;
+        return value.signum() > 0 ? Long.MAX_VALUE : Long.MIN_VALUE;
+      }
       throw new CommandSemanticException("TypeError: integer, " + text + ", is too large");
+    }
 
     // longValue(), not toBigInteger().longValue(): a text like '1e-1000000000' passes the range check above, and toBigInteger()
     // would build 10^1000000000 to divide by. longValue() truncates towards zero as well and answers 0 for a fraction-only value
     // without building it
     return value.longValue();
+  }
+
+  /**
+   * Whether a text {@link BigDecimal} has parsed is written as a float: with an exponent, or with digits after the decimal
+   * point. The scale of the value does not tell, since it is 0 for {@code '12345678901234567890e0'} too.
+   */
+  private static boolean hasFractionOrExponent(final String number) {
+    if (number.indexOf('e') >= 0 || number.indexOf('E') >= 0)
+      return true;
+    final int point = number.indexOf('.');
+    return point >= 0 && point < number.length() - 1;
+  }
+
+  /**
+   * Reads the hexadecimal form of a number, the way Neo4j 2025.10.1 reads it: {@code '0x10'} is 16 and {@code '-0x10'} is
+   * -16. A leading {@code +} is not accepted, the prefix is the lower case {@code 0x} only, and a value that does not fit a
+   * long is not a number at all.
+   *
+   * @return the number, or {@code null} when the text is not written in hexadecimal
+   */
+  static Long parseHexadecimal(final String text) {
+    final boolean negative = text.startsWith("-");
+    final int prefix = negative ? 1 : 0;
+    if (!text.startsWith("0x", prefix))
+      return null;
+
+    final int start = prefix + 2;
+    final int length = text.length();
+    // the first character is checked here because parseUnsignedLong() accepts a sign, which may not follow the prefix
+    if (start >= length || Character.digit(text.charAt(start), 16) < 0)
+      return null;
+
+    final long magnitude;
+    try {
+      magnitude = Long.parseUnsignedLong(text, start, length, 16);
+    } catch (final NumberFormatException e) {
+      return null;
+    }
+
+    if (negative)
+      // Long.MIN_VALUE has one more unit of magnitude than Long.MAX_VALUE, and negating it answers itself
+      return Long.compareUnsigned(magnitude, Long.MIN_VALUE) <= 0 ? -magnitude : null;
+    return magnitude >= 0 ? magnitude : null;
   }
 }

@@ -793,11 +793,20 @@ class CypherRelationshipUniquenessRegressionTest {
           "CALL { MATCH (x:C)-[*1..2]->(y:A), (p:E)-[]->(q:A) RETURN x.n AS a, p.n AS c } RETURN a, c")).hasSize(8);
     }
 
-    // Regression: #6310
+    // Regression: #6310, #14996
+    /**
+     * A shortestPath() part takes part in no relationship uniqueness with the other parts of its clause (as on Neo4j): 4
+     * shortest paths x 3 {@code (:E)-[]->(:A)} edges, whether the path is named or not and whichever part is written first.
+     * The named form used to answer 8, excluding the path's edges from the hop written after it only.
+     */
     @Test
-    void aShortestPathPartIsHeldToTheSameRule() {
+    void aShortestPathPartTakesPartInNoUniqueness() {
       assertThat(rows("MATCH p1 = shortestPath((x:C)-[*1..2]->(y:A)), (p:E)-[]->(q:A) RETURN x.n AS a, p.n AS c"))
-          .hasSize(8);
+          .hasSize(12);
+      assertThat(rows("MATCH shortestPath((x:C)-[*1..2]->(y:A)), (p:E)-[]->(q:A) RETURN x.n AS a, p.n AS c"))
+          .hasSize(12);
+      assertThat(rows("MATCH (p:E)-[]->(q:A), p1 = shortestPath((x:C)-[*1..2]->(y:A)) RETURN x.n AS a, p.n AS c"))
+          .hasSize(12);
     }
 
     // Regression: #6310

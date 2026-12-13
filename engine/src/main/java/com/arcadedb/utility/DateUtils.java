@@ -617,13 +617,13 @@ public class DateUtils {
   /**
    * The date-time a bare numeric string names when it is ORDERED against a date-time of class {@code dateTimeClass}: an epoch count
    * whose precision its digit count tells, read exactly as {@link com.arcadedb.serializer.BinaryComparator#compareTo(Object, Object)}
-   * reads it through {@link #dateTimeToTimestampInferringStringPrecision} (issue #5956). An index range bound of a DATETIME key is
+   * reads it through {@link #epochCountAsInstant} (issue #5956). An index range bound of a DATETIME key is
    * converted with this, so the lookup answers what the scan of the same comparison answers (issue #12936): {@code Type.convert}
    * leaves such a string as it is for a {@link LocalDateTime} or {@link Instant} key, deliberately (an all-digits string is
    * refused on write, #9110), and the lookup matched nothing.
    * <p>
-   * In NANOS, as that comparison converts both of its operands: an instant past 2262-04-11 saturates there on both sides, so the
-   * date-time answered for such a string is the last one a count of nanoseconds holds, which is what the scan compares with.
+   * Exactly, as that comparison reads it ({@link #epochCountAsInstant}): a count of seconds past 2262-04-11 is the instant it
+   * names, not the last one a count of nanoseconds holds (issue #15004).
    *
    * @return null when {@code value} is not a numeric string, when it has more digits than a long holds (the scan's comparison
    * refuses that pair, so it matches nothing), or when {@code dateTimeClass} is not one of those two classes: the scan compares
@@ -639,8 +639,25 @@ public class DateUtils {
     } catch (final NumberFormatException e) {
       return null;
     }
-    return dateTime(database, convertTimestamp(epochCount, inferEpochPrecision(epochCount), ChronoUnit.NANOS), ChronoUnit.NANOS,
-        dateTimeClass, ChronoUnit.NANOS);
+    final Instant instant = epochCountAsInstant(epochCount);
+    return dateTimeClass == Instant.class ? instant : LocalDateTime.ofInstant(instant, UTC_ZONE_ID);
+  }
+
+  /**
+   * The instant a bare epoch count names, at the precision its digit count tells ({@link #inferEpochPrecision}), exactly: every
+   * count of every one of those units fits an {@link Instant}, so nothing saturates. What {@code BinaryComparator.compareTo} orders a
+   * numeric string by against a point in time: converted to a count of nanoseconds, a count of seconds past 2262-04-11 saturated and
+   * compared equal to every stored date-time past it (issue #15004).
+   */
+  public static Instant epochCountAsInstant(final long epochCount) {
+    final long unitsPerSecond = switch (inferEpochPrecision(epochCount)) {
+      case SECONDS -> 1L;
+      case MILLIS -> 1_000L;
+      case MICROS -> 1_000_000L;
+      default -> 1_000_000_000L;
+    };
+    return Instant.ofEpochSecond(Math.floorDiv(epochCount, unitsPerSecond),
+        Math.floorMod(epochCount, unitsPerSecond) * (1_000_000_000L / unitsPerSecond));
   }
 
   /**

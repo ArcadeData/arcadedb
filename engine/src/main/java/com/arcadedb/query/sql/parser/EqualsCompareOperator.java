@@ -31,13 +31,13 @@ public class EqualsCompareOperator extends SimpleNode implements BinaryCompareOp
 
   @Override
   public boolean execute(final DatabaseInternal database, final Object iLeft, final Object iRight) {
-    return QueryOperatorEquals.equals(iLeft, iRight);
+    return QueryOperatorEquals.equals(database, iLeft, iRight, null);
   }
 
   @Override
   public boolean execute(final DatabaseInternal database, final Object iLeft, final Object iRight,
       final ConstantOperandConversion rightConversion) {
-    return QueryOperatorEquals.equals(iLeft, iRight, rightConversion);
+    return QueryOperatorEquals.equals(database, iLeft, iRight, rightConversion);
   }
 
   @Override

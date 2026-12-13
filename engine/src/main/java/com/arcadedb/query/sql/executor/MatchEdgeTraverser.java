@@ -76,7 +76,7 @@ public class MatchEdgeTraverser {
     MatchBindMatchedStep.copyScore(sourceRecord, result);
 
     result.setProperty(endPointAlias, toResult(nextElement));
-    if (endpointBindsScore())
+    if (scoringEndpoint() != null)
       MatchBindMatchedStep.copyScore(nextR, result);
     if (edge.edge.item.getFilter().getDepthAlias() != null)
       result.setProperty(edge.edge.item.getFilter().getDepthAlias(), nextR.getMetadata("$depth"));
@@ -120,9 +120,12 @@ public class MatchEdgeTraverser {
     return new ResultInternal(nextElement);
   }
 
-  /** Whether the rows keep the {@code $score} the node this hop reaches is matched with (issue #14935). */
-  protected boolean endpointBindsScore() {
-    return edge != null && edge.edge.in.bindsScore;
+  /**
+   * The node this hop reaches when the rows keep the {@code $score} or {@code $similarity} it is matched with (issues #14935,
+   * #15398), otherwise null.
+   */
+  protected PatternNode scoringEndpoint() {
+    return edge != null && edge.edge.in.bindsScoring() ? edge.edge.in : null;
   }
 
   protected String getStartingPointAlias() {
@@ -248,7 +251,7 @@ public class MatchEdgeTraverser {
 
     final Iterable<ResultInternal> result;
     // the node a sub-item of a .(...) item reaches is an intermediate one, not the endpoint
-    final boolean bindsScore = item == this.item && endpointBindsScore();
+    final PatternNode scoring = item == this.item ? scoringEndpoint() : null;
 
     if (whileCondition == null && maxDepth == null) { // in this case starting point is not returned and only one level depth is
       // evaluated
@@ -298,9 +301,10 @@ public class MatchEdgeTraverser {
                 iCommandContext.setVariable("currentMatch", elem);
                 if (matchesFilters(iCommandContext, theFilter, elem) && matchesClass(theClassName, elem) && matchesCluster(
                     theClusterId, elem) && matchesRid(iCommandContext, theTargetRid, elem)) {
-                  // THE NEXT CANDIDATE IS EVALUATED BEFORE THIS ROW IS PROJECTED: IT KEEPS ITS OWN $score (ISSUE #14935)
-                  if (bindsScore)
-                    MatchBindMatchedStep.keepScore(next, iCommandContext);
+                  // THE NEXT CANDIDATE IS EVALUATED BEFORE THIS ROW IS PROJECTED: IT KEEPS ITS OWN $score AND $similarity (ISSUES
+                  // #14935, #15398)
+                  if (scoring != null)
+                    MatchBindMatchedStep.keepScore(next, iCommandContext, scoring);
                   nextElement = next;
                   break;
                 }
@@ -332,7 +336,7 @@ public class MatchEdgeTraverser {
       final Integer theClusterId = clusterId;
       final Rid theTargetRid = targetRid;
       result = () -> new DepthFirstPaths(iCommandContext, startingPoint, depth, pathToHere, theFilter, theWhileCondition,
-          theMaxDepth, theClassName, theClusterId, theTargetRid, bindsScore);
+          theMaxDepth, theClassName, theClusterId, theTargetRid, scoring);
     }
     return result;
   }
@@ -366,7 +370,8 @@ public class MatchEdgeTraverser {
     private final Integer              clusterId;
     private final Rid                  targetRid;
     private final boolean              againstThePattern;
-    private final boolean              bindsScore;
+    // the endpoint whose $score and $similarity each path keeps, null when the rows keep none of this walk's
+    private final PatternNode          scoring;
     private final WorkGuard            guard;
     private       OperationHeapLimit   heapLimit;
     /** The vertex of each frame: frame {@code i} is at depth {@code startDepth + i}. */
@@ -381,7 +386,7 @@ public class MatchEdgeTraverser {
 
     private DepthFirstPaths(final CommandContext context, final Identifiable start, final int startDepth,
         final List<Identifiable> pathToHere, final WhereClause filter, final WhereClause whileCondition, final Integer maxDepth,
-        final String className, final Integer clusterId, final Rid targetRid, final boolean bindsScore) {
+        final String className, final Integer clusterId, final Rid targetRid, final PatternNode scoring) {
       this.context = context;
       this.start = start;
       this.startDepth = startDepth;
@@ -393,7 +398,7 @@ public class MatchEdgeTraverser {
       this.clusterId = clusterId;
       this.targetRid = targetRid;
       this.againstThePattern = walksAgainstThePattern();
-      this.bindsScore = bindsScore;
+      this.scoring = scoring;
       this.guard = WorkGuard.forCommandDeadline(context);
     }
 
@@ -462,8 +467,8 @@ public class MatchEdgeTraverser {
           path = new ResultInternal(vertex.getRecord());
           path.setMetadata("$depth", depth);
           path.setMetadata("$matchPath", pathTo(vertex));
-          if (bindsScore)
-            MatchBindMatchedStep.keepScore(path, context);
+          if (scoring != null)
+            MatchBindMatchedStep.keepScore(path, context, scoring);
         }
 
         Iterator<ResultInternal> pending = null;
@@ -571,12 +576,17 @@ public class MatchEdgeTraverser {
    * The type, bucket and RID of the node this walk reaches: the ones written on the walked item, else the ones the pattern gives the alias on
    * another of its occurrences (the planner merges them over all of them, as the backwards walk already relies on), so a type, bucket or RID
    * written on another occurrence of the alias still rejects the nodes this hop reaches (issue #12937). The merged value is taken only for
-   * this traverser's own item: the sub-items of a {@code .(...)} item are walked with no {@link EdgeTraversal} and reach intermediate nodes,
-   * and the planner rejects occurrences that disagree, so when the walked item carries a value it is the merged one.
+   * this traverser's own item: the sub-items of a {@code .(...)} item are walked with no {@link EdgeTraversal} and reach intermediate nodes.
+   * The planner rejects buckets and RIDs that disagree, so a bucket or RID the walked item carries is the merged one. Two types of one
+   * hierarchy merge into the narrower one (issue #14946), which can be narrower than the walked item's own type, so the type is always the
+   * merged one.
    */
   protected String targetClassName(final MatchPathItem item, final CommandContext iCommandContext) {
     final String own = item.getFilter().getTypeName(iCommandContext);
-    return own != null || edge == null || item != this.item ? own : edge.getRightClass();
+    if (edge == null || item != this.item)
+      return own;
+    final String merged = edge.getRightClass();
+    return merged != null ? merged : own;
   }
 
   protected String targetClusterName(final MatchPathItem item, final CommandContext iCommandContext) {

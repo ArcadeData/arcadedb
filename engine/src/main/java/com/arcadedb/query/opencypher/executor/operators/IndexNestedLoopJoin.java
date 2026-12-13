@@ -21,12 +21,12 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
@@ -181,7 +181,7 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         final Index named = schema.existsIndex(indexName) ? schema.getIndexByName(indexName) : null;
         index = named instanceof TypeIndex typeIndex && typeIndex.getPropertyNames().equals(indexProperties) ? typeIndex : null;
         if (index == null)
-          throw new CommandExecutionException(
+          throw new StaleIndexException(
               "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
         inheritedIndex = Labels.isInheritedIndex(index, label);
         wholeKey = keys.length == index.getPropertyNames().size();

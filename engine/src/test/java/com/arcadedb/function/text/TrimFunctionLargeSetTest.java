@@ -72,10 +72,8 @@ class TrimFunctionLargeSetTest {
     final CypherTrimFunction function = new CypherTrimFunction();
 
     final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+    // btrim(source, characters): a set of characters. The three-argument form takes one character, as in Neo4j, so it has no large set
     assertThat(function.execute(new Object[] { BOTH, SET }, null)).isEqualTo("z");
-    assertThat(function.execute(new Object[] { "LEADING", SET, LEADING }, null)).isEqualTo("z");
-    assertThat(function.execute(new Object[] { "TRAILING", SET, TRAILING }, null)).isEqualTo("z");
-    assertThat(function.execute(new Object[] { "BOTH", SET, BOTH }, null)).isEqualTo("z");
     stopwatch.assertStayedUnder(BOUND_MS, CLAIM);
   }
 
