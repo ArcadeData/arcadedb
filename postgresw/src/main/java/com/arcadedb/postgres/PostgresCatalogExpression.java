@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.function.text.TrimFunction;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.util.ArrayList;
@@ -72,7 +73,7 @@ abstract class PostgresCatalogExpression {
    * OID-alias types hold an OID and print as the object's name, so a cast to one of them is the only place
    * in a catalog query where {@code ::} carries meaning this evaluator has to reproduce.
    */
-  private static final Set<String> LOOKUP_CASTS = Set.of("regclass", "regtype");
+  private static final Set<String> LOOKUP_CASTS = Set.of("regclass", "regtype", "regproc");
 
   /** Stands for a cast type that is more than a bare name, and so is never one of {@link #LOOKUP_CASTS}. */
   private static final String COMPOUND_CAST_TYPE = "";
@@ -88,6 +89,23 @@ abstract class PostgresCatalogExpression {
   /** The aggregate functions an aggregated catalog query may project. */
   private static final Set<String> AGGREGATES = Set.of("count", "sum", "avg", "min", "max", "bool_and", "bool_or",
       "every", "string_agg", "array_agg");
+
+  /**
+   * How many nodes of an expression the work budget of a statement pays for with one unit. A unit is a row read, and evaluating a
+   * node costs a small fraction of that: a statement is charged for what its expressions cost, so that a wide one evaluated for
+   * every row is refused as a narrow one over too many rows is.
+   */
+  static final int NODES_PER_UNIT = 16;
+
+  /** How many characters of a text weigh as much as one node: comparing, changing or building a text reads all of it. */
+  static final int CHARACTERS_PER_NODE = 16;
+
+  /**
+   * How many nodes the tree rooted here has, with the length of its text literals counted in: the most one evaluation of it reads.
+   * It is added up as the tree is built, from the nodes each node is built of, so that charging an evaluation costs no walk of the
+   * tree, and a chain a statement makes as long as it likes is not walked either.
+   */
+  private int nodes = 1;
 
   /** Supplies the column values of the row being evaluated, and the session values around it. */
   interface Resolver {
@@ -147,6 +165,43 @@ abstract class PostgresCatalogExpression {
     default StatementPatterns statementPatterns() {
       return null;
     }
+
+    /**
+     * Charges the statement this resolver evaluates a row of for the expression about to be evaluated against that row, see
+     * {@link PostgresCatalogExpression#evaluateCharged}, or for the values a node of it read from an array, each as much as
+     * a node of a list written out. A resolver that belongs to no statement has no budget to charge.
+     *
+     * @param nodes the size of the expression, see {@link PostgresCatalogExpression#nodes}, or the values read
+     *
+     * @throws BudgetExceeded when the statement has spent what it may
+     */
+    default void evaluating(final int nodes) {
+      // a resolver that belongs to no statement has no budget to charge
+    }
+
+    /**
+     * Charges the statement this resolver evaluates a row of for a text of {@code characters} characters, before it is built: the
+     * text an expression makes is kept in the answer, and a statement may make a text of any length out of a few nodes. The
+     * characters count against what the statement may build in all, and as work, as the characters of a literal do. A resolver
+     * that belongs to no statement has no budget to charge.
+     *
+     * @param characters the length of the text about to be built, or of the text added to the one being built
+     *
+     * @throws BudgetExceeded when the statement has built all the text it may
+     */
+    default void building(final long characters) {
+      // a resolver that belongs to no statement has no budget to charge
+    }
+
+    /**
+     * Called by a loop over the values of one evaluation, which may be long: fails the statement the resolver evaluates a row of
+     * once it was cancelled or has run longer than it may. A resolver that belongs to no statement is never stopped.
+     *
+     * @param iteration the counter of the loop, advancing by one: not every call checks
+     */
+    default void checkStopped(final int iteration) {
+      // a resolver that belongs to no statement has nothing that stops it
+    }
   }
 
   /**
@@ -197,6 +252,40 @@ abstract class PostgresCatalogExpression {
   }
 
   abstract Object evaluate(Resolver resolver);
+
+  /** @return what one evaluation of this expression reads, in nodes */
+  final int nodes() {
+    return nodes;
+  }
+
+  /** Counts the nodes of a child this node is built of, which its constructor calls for each of them. */
+  final void adopt(final PostgresCatalogExpression child) {
+    if (child != null)
+      weigh(child.nodes);
+  }
+
+  /** Counts the nodes of the children this node is built of. */
+  final void adopt(final List<PostgresCatalogExpression> children) {
+    for (final PostgresCatalogExpression child : children)
+      adopt(child);
+  }
+
+  /** Counts {@code more} nodes in this one, for what it holds that is more than a node. */
+  final void weigh(final long more) {
+    nodes = (int) Math.min(Integer.MAX_VALUE, nodes + more);
+  }
+
+  /**
+   * Evaluates this expression as a whole, once the statement the resolver belongs to has been charged for it: the entry point for
+   * an expression the statement evaluates for a row, which is what multiplies its size. What the expression evaluates inside
+   * itself is covered by this charge.
+   *
+   * @throws BudgetExceeded when the statement has spent what it may
+   */
+  final Object evaluateCharged(final Resolver resolver) {
+    resolver.evaluating(nodes);
+    return evaluate(resolver);
+  }
 
   /** Receives the columns an expression reads, see {@link #collectColumns}. */
   interface Columns {
@@ -302,6 +391,8 @@ abstract class PostgresCatalogExpression {
 
     Literal(final Object value) {
       this.value = value;
+      if (value instanceof String text)
+        weigh(text.length() / CHARACTERS_PER_NODE);
     }
 
     @Override
@@ -355,6 +446,8 @@ abstract class PostgresCatalogExpression {
       this.operand = operand;
       this.subquery = subquery;
       this.negated = negated;
+      adopt(operand);
+      adopt(subquery);
     }
 
     @Override
@@ -376,7 +469,9 @@ abstract class PostgresCatalogExpression {
         return list.isEmpty() ? negated : null;
 
       boolean sawNull = false;
+      int read = 0;
       for (final Object candidate : list) {
+        resolver.checkStopped(read++);
         if (candidate == null)
           sawNull = true;
         else if (Boolean.TRUE.equals(Binary.compare("=", value, candidate)))
@@ -406,6 +501,8 @@ abstract class PostgresCatalogExpression {
       this.argument = argument;
       this.extraArguments = extraArguments;
       this.distinct = distinct;
+      adopt(argument);
+      adopt(extraArguments);
     }
 
     @Override
@@ -449,6 +546,7 @@ abstract class PostgresCatalogExpression {
     FunctionCall(final String name, final List<PostgresCatalogExpression> arguments) {
       this.name = name;
       this.arguments = arguments;
+      adopt(arguments);
     }
 
     @Override
@@ -484,7 +582,7 @@ abstract class PostgresCatalogExpression {
 
       // The plain scalar functions a catalog query wraps a column in - most often lower() on a name it is
       // about to compare. They are about their arguments alone, so they are evaluated here too.
-      final Object scalar = scalarFunction(name, values);
+      final Object scalar = scalarFunction(resolver, name, values);
       if (scalar != NOT_A_SCALAR_FUNCTION)
         return scalar;
 
@@ -511,6 +609,8 @@ abstract class PostgresCatalogExpression {
       this.partitionBy = partitionBy;
       this.orderBy = orderBy;
       this.orderByDescending = orderByDescending;
+      // Not adopted: evaluating this node only reads back the number the caller gave the row. The keys are evaluated where the
+      // numbers are computed, once for each row, and are charged there.
     }
 
     @Override
@@ -527,7 +627,13 @@ abstract class PostgresCatalogExpression {
     }
   }
 
-  private static Object scalarFunction(final String name, final List<Object> values) {
+  /**
+   * The value of a scalar function, which is about its arguments alone. A text it builds is charged to the statement for its
+   * length, see {@link Resolver#building}: before it is built when its length is not bounded by the texts it is made of, as a
+   * {@code concat} and a {@code replace} are not, and once it is when it is a copy of one text at most (case, trimming, a
+   * substring).
+   */
+  private static Object scalarFunction(final Resolver resolver, final String name, final List<Object> values) {
     switch (name) {
     case "lower", "upper", "length", "abs", "trim", "btrim", "ltrim", "rtrim", "replace", "concat", "substring", "substr",
          "array_upper", "array_lower", "array_length", "cardinality" -> {
@@ -543,8 +649,12 @@ abstract class PostgresCatalogExpression {
     if ("concat".equals(name)) {
       final StringBuilder buffer = new StringBuilder();
       for (final Object value : values)
-        if (value != null)
-          buffer.append(asString(value));
+        if (value != null) {
+          final String text = asString(value);
+          // each text is charged before it is added, so the one that takes the result past what is allowed is never copied
+          resolver.building(text.length());
+          buffer.append(text);
+        }
       return buffer.toString();
     }
 
@@ -555,25 +665,66 @@ abstract class PostgresCatalogExpression {
       return values.isEmpty() ? UNKNOWN : null;
 
     final String first = asString(values.get(0));
+    if ("replace".equals(name)) {
+      if (values.size() != 3)
+        return UNKNOWN;
+      return values.get(1) == null || values.get(2) == null ? null :
+          replace(resolver, first, asString(values.get(1)), asString(values.get(2)));
+    }
+
     // btrim(string, characters) takes the characters named off the ends instead of the spaces
     if (values.size() == 2 && ("trim".equals(name) || "btrim".equals(name) || "ltrim".equals(name) || "rtrim".equals(name))) {
       if (values.get(1) == null)
         return null;
-      return strip(first, asString(values.get(1)), !"rtrim".equals(name), !"ltrim".equals(name));
+      return built(resolver, first, strip(first, asString(values.get(1)), !"rtrim".equals(name), !"ltrim".equals(name)));
     }
     return switch (name) {
-      case "lower" -> first.toLowerCase(Locale.ENGLISH);
-      case "upper" -> first.toUpperCase(Locale.ENGLISH);
+      case "lower" -> built(resolver, first, first.toLowerCase(Locale.ENGLISH));
+      case "upper" -> built(resolver, first, first.toUpperCase(Locale.ENGLISH));
       case "length" -> (long) first.length();
-      case "trim", "btrim" -> first.trim();
-      case "ltrim" -> first.stripLeading();
-      case "rtrim" -> first.stripTrailing();
+      case "trim", "btrim" -> built(resolver, first, first.trim());
+      case "ltrim" -> built(resolver, first, first.stripLeading());
+      case "rtrim" -> built(resolver, first, first.stripTrailing());
       case "abs" -> values.get(0) instanceof Number n ? (Object) Math.abs(n.doubleValue()) : UNKNOWN;
-      case "replace" -> values.size() == 3 && values.get(1) != null && values.get(2) != null ?
-          first.replace(asString(values.get(1)), asString(values.get(2))) : (values.size() == 3 ? null : UNKNOWN);
-      case "substring", "substr" -> substring(first, values);
+      case "substring", "substr" -> built(resolver, first, substring(first, values));
       default -> UNKNOWN;
     };
+  }
+
+  /**
+   * Charges the statement for the text a function made of {@code source}, when it is another text than {@code source}: one that
+   * is the same text again (nothing to trim, no letter to change) is not built, and costs nothing.
+   *
+   * @return {@code result}
+   *
+   * @throws BudgetExceeded when the statement has built all the text it may
+   */
+  private static Object built(final Resolver resolver, final String source, final Object result) {
+    if (result instanceof String text && text != source)
+      resolver.building(text.length());
+    return result;
+  }
+
+  /**
+   * {@code replace(text, from, to)}. What the text becomes is worked out first, and charged before it is built: every occurrence of
+   * {@code from} becomes {@code to}, so a call whose {@code to} is longer than its {@code from} makes a text longer than the one it
+   * was given, by as much for each occurrence, and as many calls nested make one the length of the product of their growths. An
+   * empty {@code from} is found before every character and after the last one, as {@link String#replace} reads it.
+   */
+  private static String replace(final Resolver resolver, final String text, final String from, final String to) {
+    long length = text.length();
+    if (to.length() > from.length()) {
+      long occurrences = 0;
+      if (from.isEmpty())
+        occurrences = length + 1;
+      else
+        for (int at = text.indexOf(from); at >= 0; at = text.indexOf(from, at + from.length()))
+          ++occurrences;
+      length += occurrences * (to.length() - from.length());
+    }
+    // a text that grows by nothing is no longer than it was, whatever the occurrences: it is charged for the text it is made of
+    resolver.building(length);
+    return text.replace(from, to);
   }
 
   /**
@@ -643,6 +794,7 @@ abstract class PostgresCatalogExpression {
     Field(final PostgresCatalogExpression operand, final String name) {
       this.operand = operand;
       this.name = name;
+      adopt(operand);
     }
 
     @Override
@@ -672,6 +824,7 @@ abstract class PostgresCatalogExpression {
 
     ExpandArray(final PostgresCatalogExpression array) {
       this.array = array;
+      adopt(array);
     }
 
     @Override
@@ -685,7 +838,7 @@ abstract class PostgresCatalogExpression {
      * @return -1 when the array cannot be read
      */
     int rows(final Resolver resolver) {
-      final Object value = array.evaluate(resolver);
+      final Object value = array.evaluateCharged(resolver);
       if (value == null)
         return 0;
       return value instanceof List<?> list ? list.size() : -1;
@@ -713,15 +866,12 @@ abstract class PostgresCatalogExpression {
     }
   }
 
-  /** {@code text} without the characters of {@code characters} at its start and at its end, as the flags say. */
+  /**
+   * {@code text} without the characters of {@code characters} at its start and at its end, as the flags say. A character is a whole
+   * code point, and the cost is that of reading the two strings once, whatever their lengths.
+   */
   private static String strip(final String text, final String characters, final boolean start, final boolean end) {
-    int from = 0;
-    int to = text.length();
-    while (start && from < to && characters.indexOf(text.charAt(from)) >= 0)
-      ++from;
-    while (end && to > from && characters.indexOf(text.charAt(to - 1)) >= 0)
-      --to;
-    return text.substring(from, to);
+    return TrimFunction.strip(text, characters, start, end);
   }
 
   private static class Not extends PostgresCatalogExpression {
@@ -729,6 +879,7 @@ abstract class PostgresCatalogExpression {
 
     Not(final PostgresCatalogExpression operand) {
       this.operand = operand;
+      adopt(operand);
     }
 
     @Override
@@ -752,6 +903,7 @@ abstract class PostgresCatalogExpression {
 
     Negate(final PostgresCatalogExpression operand) {
       this.operand = operand;
+      adopt(operand);
     }
 
     @Override
@@ -799,6 +951,8 @@ abstract class PostgresCatalogExpression {
       this.operator = operator;
       this.left = left;
       this.right = right;
+      adopt(left);
+      adopt(right);
     }
 
     @Override
@@ -840,7 +994,7 @@ abstract class PostgresCatalogExpression {
         return UNKNOWN;
 
       return switch (operator) {
-        case "||" -> l == null || r == null ? null : asString(l) + asString(r);
+        case "||" -> l == null || r == null ? null : concatenation(resolver, asString(l), asString(r));
         case "&" -> l == null || r == null ? null : l instanceof Number ln && r instanceof Number rn ?
             (Object) (ln.longValue() & rn.longValue()) : UNKNOWN;
         case "+", "-", "*", "/" -> arithmetic(operator, l, r);
@@ -848,6 +1002,12 @@ abstract class PostgresCatalogExpression {
         case "LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE" -> like(resolver, operator, l, r);
         default -> compare(operator, l, r);
       };
+    }
+
+    /** The two texts one after the other, charged to the statement for the length of the text it makes before it is made. */
+    private static String concatenation(final Resolver resolver, final String left, final String right) {
+      resolver.building((long) left.length() + right.length());
+      return left.concat(right);
     }
 
     private static Object arithmetic(final String operator, final Object l, final Object r) {
@@ -1185,6 +1345,8 @@ abstract class PostgresCatalogExpression {
       this.operand = operand;
       this.candidates = candidates;
       this.negated = negated;
+      adopt(operand);
+      adopt(candidates);
     }
 
     @Override
@@ -1203,7 +1365,9 @@ abstract class PostgresCatalogExpression {
         return null;
 
       boolean found = false;
+      int read = 0;
       for (final PostgresCatalogExpression candidate : candidates) {
+        resolver.checkStopped(read++);
         final Object other = candidate.evaluate(resolver);
         if (other == UNKNOWN)
           return UNKNOWN;
@@ -1237,6 +1401,8 @@ abstract class PostgresCatalogExpression {
       this.all = all;
       this.operand = operand;
       this.array = array;
+      adopt(operand);
+      adopt(array);
     }
 
     @Override
@@ -1257,16 +1423,27 @@ abstract class PostgresCatalogExpression {
         return UNKNOWN;
 
       boolean sawNull = false;
+      Object answer = null;
+      int read = 0;
       for (final Object element : list) {
+        resolver.checkStopped(read++);
         final Object result = Binary.compare(operator, value, element);
-        if (result == UNKNOWN)
-          return UNKNOWN;
+        if (result == UNKNOWN) {
+          answer = UNKNOWN;
+          break;
+        }
         if (result == null)
           sawNull = true;
-        else if (isTrue(result) != all)
+        else if (isTrue(result) != all) {
           // the element that decides it: a match for ANY, a miss for ALL
-          return !all;
+          answer = !all;
+          break;
+        }
       }
+      // the elements read are work of the statement: an array is no node of the expression, so nothing charged them yet
+      resolver.evaluating(read);
+      if (answer != null)
+        return answer;
       return sawNull ? null : all;
     }
   }
@@ -1278,6 +1455,7 @@ abstract class PostgresCatalogExpression {
     IsNull(final PostgresCatalogExpression operand, final boolean negated) {
       this.operand = operand;
       this.negated = negated;
+      adopt(operand);
     }
 
     @Override
@@ -1306,6 +1484,10 @@ abstract class PostgresCatalogExpression {
       this.conditions = conditions;
       this.results = results;
       this.fallback = fallback;
+      adopt(operand);
+      adopt(conditions);
+      adopt(results);
+      adopt(fallback);
     }
 
     @Override
@@ -1352,6 +1534,8 @@ abstract class PostgresCatalogExpression {
     Subscript(final PostgresCatalogExpression operand, final PostgresCatalogExpression index) {
       this.operand = operand;
       this.index = index;
+      adopt(operand);
+      adopt(index);
     }
 
     @Override

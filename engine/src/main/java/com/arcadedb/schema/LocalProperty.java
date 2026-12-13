@@ -55,6 +55,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     super(owner, name, type, owner.schema.dictionaryIdOfPropertyName(name));
   }
 
+  private LocalProperty(final LocalDocumentType owner, final String name, final Type type, final int id) {
+    super(owner, name, type, id);
+  }
+
   /**
    * Enforces the UPDATE_SCHEMA permission for any property-level schema mutation. No-op in embedded mode or when no
    * current user is bound to the thread (e.g. schema load at startup, replication apply).
@@ -111,6 +115,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
           "Error on setting the default value `" + defaultValue + "` on property '" + owner.getName() + "." + name
               + "': " + e.getMessage(), e);
     }
+
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(convertedValue))
+      throw SchemaValueNesting.refusal("the default value of property '" + owner.getName() + "." + name + "'");
 
     if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
       checkTimeSeriesAttributeHonoured("DEFAULT", "no write path of a TIMESERIES type fills in an absent column: the line protocol, "
@@ -554,6 +562,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
     checkTimeSeriesRoleNotCustomised(key, value);
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
 
     // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
     // trip) for nothing
@@ -641,7 +652,20 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    * its own, which is what makes a write under the new name land under a different key than the old one ever did.
    */
   LocalProperty copyWithName(final String newName) {
-    final LocalProperty copy = new LocalProperty((LocalDocumentType) owner, newName, type);
+    return copyAttributesTo(new LocalProperty((LocalDocumentType) owner, newName, type));
+  }
+
+  /**
+   * The property as {@link #copyWithName} would build it, for the checks a rename asks BEFORE it changes anything (issue
+   * #12930): the name is not registered in the dictionary (its id is -1), because registering it commits a page change of
+   * its own that a refused rename would leave behind (issues #12958, #13092). Never published in a type, never written:
+   * nothing in the checks reads the id, they look the values up by name.
+   */
+  LocalProperty unregisteredCopyWithName(final String newName) {
+    return copyAttributesTo(new LocalProperty((LocalDocumentType) owner, newName, type, -1));
+  }
+
+  private LocalProperty copyAttributesTo(final LocalProperty copy) {
     // unmodifiable, so the two properties can share it
     copy.custom = custom;
     copy.readonly = readonly;

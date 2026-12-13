@@ -60,11 +60,11 @@ import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
-import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -415,12 +415,13 @@ final class CountStarShapeDetector {
       final String[] nodeLabels, final String[] edgeTypes, final Vertex.DIRECTION[] directions,
       final VertexPredicate[] nodePredicates, final CommandContext context) {
     final PathPattern keyed = HopEdgeTrackingAnalyzer.withWhereEqualities(List.of(pathPattern), where).getFirst();
-    final UniqueKeyAnchor first = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(0), context);
+    final UniqueKeyAnchor first = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(0), pathPattern.getNode(0), context);
     if (first != null)
       return new PropagateChainOp(nodeLabels, edgeTypes, directions, first, nodePredicates);
     if (IncomingEdgeLookup.isAnyUnidirectional(db.getSchema(), edgeTypes))
       return null;
-    final UniqueKeyAnchor last = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(edgeTypes.length), context);
+    final UniqueKeyAnchor last = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(edgeTypes.length),
+        pathPattern.getNode(edgeTypes.length), context);
     if (last == null)
       return null;
     return new PropagateChainOp(reversed(nodeLabels), reversed(edgeTypes), reversedDirections(directions), last,
@@ -2100,8 +2101,8 @@ final class CountStarShapeDetector {
     final DocumentType type = db.getSchema().getType(label);
     if (!type.existsProperty(property))
       return false;
-    final Property prop = type.getProperty(property);
-    if (!prop.isMandatory() || !prop.isNotNull())
+    // the label reads the sub types too, whose vertices are held to the declaration they resolve (#14765)
+    if (!SelectExecutionPlanner.everyRecordHoldsAValue(type, property))
       return false;
     // any unique index on exactly this property. getAllIndexes(true) walks UP: the type's own indexes and its ancestors', which span
     // (and enforce uniqueness across) the type's buckets, never an index that only a sub type has

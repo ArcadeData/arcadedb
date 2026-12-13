@@ -153,7 +153,7 @@ final class TypePredicateBuilder {
           sb.append(' ');
         sb.append(coordinateCtx.getChild(i).getText().toUpperCase(Locale.ROOT));
       }
-      coordinate = CypherTypeName.canonical(sb.toString());
+      coordinate = CypherTypeName.canonicalCoordinate(sb.toString());
       coordinateNonNull = isNonNull(coordinateCtx.typeNullability());
     }
 

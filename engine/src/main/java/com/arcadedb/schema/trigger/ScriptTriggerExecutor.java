@@ -18,10 +18,15 @@
  */
 package com.arcadedb.schema.trigger;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.polyglot.GraalPolyglotEngine;
@@ -30,7 +35,11 @@ import com.arcadedb.query.polyglot.PolyglotEngineManager;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 
+import java.io.IOException;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
 /**
@@ -66,38 +75,80 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       "java.time.**",                                       //
       "java.math.**");
 
-  private final String              triggerName;
-  private final String              script;
-  private       GraalPolyglotEngine scriptEngine;
+  /** How many trigger scripts the current thread is running, one inside the other, whichever the triggers. */
+  private static final ThreadLocal<int[]> SCRIPT_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+
+  private final     String              triggerName;
+  private final     String              script;
+  /**
+   * Serializes the runs of the script: the context is shared by every firing of the trigger, on any thread, so the
+   * bindings of a run have to be set, used and removed before another run can touch them. Reentrant, because a script
+   * that writes a record of its own type fires the trigger again on the same thread. Taken through {@link #lockRun}.
+   */
+  private final     ReentrantLock       runLock    = new ReentrantLock();
+  /** Guards the build and the close of the context, never held while a script runs, so a close does not wait for it. */
+  private final     Object              engineLock = new Object();
+  private volatile  GraalPolyglotEngine scriptEngine;
 
   public ScriptTriggerExecutor(final String triggerName, final String script) {
     this.triggerName = triggerName;
     this.script = script;
   }
 
+  /**
+   * Refuses a script that does not parse, where the trigger is created (issue #12904): accepted, it failed every later write
+   * on the type. Compiled without being run, in a context built like the one the trigger fires in.
+   * <p>
+   * The context is built for this one check and closed with it: the trigger's own is created lazily, on the thread of its
+   * first firing. That is paid once per CREATE TRIGGER, a DDL statement, on the shared GraalVM engine that keeps the compiled
+   * code, and never on a write path.
+   * <p>
+   * Only a syntax error refuses the trigger. A check that could not be made at all (the context cannot be built, the
+   * JavaScript language is not installed in this runtime) is not the caller's mistake and says nothing about the script, so
+   * the trigger is accepted as it was before the check existed, and fails when it fires if the cause is still there.
+   *
+   * @throws CommandParsingException when the script has a syntax error
+   */
+  public static void checkSyntax(final Database database, final String triggerName, final String script) {
+    try (final GraalPolyglotEngine engine = GraalPolyglotEngine.newBuilder(database,
+            PolyglotEngineManager.getInstance().getSharedEngine())
+        .setLanguage("js")
+        .setAllowedPackages(ALLOWED_PACKAGES)
+        .build()) {
+      engine.parse(script);
+    } catch (final PolyglotException e) {
+      if (e.isSyntaxError())
+        throw new CommandParsingException(
+            "JavaScript trigger '" + triggerName + "' does not parse: " + GraalPolyglotEngine.endUserMessage(e, true), e);
+      LogManager.instance().log(ScriptTriggerExecutor.class, Level.WARNING,
+          "The syntax of JavaScript trigger '%s' could not be checked, the trigger is accepted unchecked: %s", e, triggerName,
+          GraalPolyglotEngine.endUserMessage(e, true));
+    } catch (final IllegalArgumentException | IllegalStateException e) {
+      // What GraalVM raises for a language that is not installed, or an engine already closed
+      LogManager.instance().log(ScriptTriggerExecutor.class, Level.WARNING,
+          "The syntax of JavaScript trigger '%s' could not be checked, the trigger is accepted unchecked: %s", e, triggerName,
+          e.getMessage());
+    }
+  }
+
   @Override
   public boolean execute(final Database database, final Record record, final Record oldRecord) {
+    final int outerNesting = UserCodeNesting.enter(database, "JavaScript trigger", triggerName);
     try {
-      // Create script engine if not already initialized (lazy initialization)
-      // Uses the shared GraalVM Engine from PolyglotEngineManager for better performance
-      if (scriptEngine == null) {
-        scriptEngine = GraalPolyglotEngine.newBuilder(database, PolyglotEngineManager.getInstance().getSharedEngine())
-            .setLanguage("js")
-            .setAllowedPackages(ALLOWED_PACKAGES)
-            .build();
-      }
+      return executeNested(database, record, oldRecord);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
 
-      // Set context variables
-      scriptEngine.setAttribute("record", record);
-      scriptEngine.setAttribute("$record", record);
-      if (oldRecord != null) {
-        scriptEngine.setAttribute("oldRecord", oldRecord);
-        scriptEngine.setAttribute("$oldRecord", oldRecord);
-      }
+  private boolean executeNested(final Database database, final Record record, final Record oldRecord) {
+    try {
+      // Context variables of this run only
+      final Map<String, Object> bindings = oldRecord == null ?
+          Map.of("record", record, "$record", record) :
+          Map.of("record", record, "$record", record, "oldRecord", oldRecord, "$oldRecord", oldRecord);
 
-      // Execute the script, interrupted if the statement firing the trigger is terminated (issue #9689)
-      final GraalPolyglotEngine engine = scriptEngine;
-      final Value result = engine.runTerminable(RunningQuery.current(), "the trigger", () -> engine.eval(script));
+      final Value result = run(database, bindings);
 
       // If script returns a boolean false, abort the operation
       if (result != null && result.isBoolean() && !result.asBoolean()) {
@@ -105,19 +156,58 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       }
 
       return true;
-    } catch (final QueryTerminatedException e) {
-      // Stopped on request: not a fault of the trigger
+    } catch (final QueryTerminatedException | UserCodeNesting.UserCodeNestingException e) {
+      // Stopped on request, or nested too deep: not a fault of the trigger
       throw e;
     } catch (final PolyglotException e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          GraalPolyglotEngine.endUserMessage(e, true));
-      throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " +
-          GraalPolyglotEngine.endUserMessage(e, true), e);
+      rethrowNestingRefusal(e);
+      throw failure(e);
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          e.getMessage());
+      LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing JavaScript trigger '%s': %s", e,
+          triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * The failure of the script, carrying as its cause what failed rather than the {@link PolyglotException} around it, so every
+   * protocol classifies a trigger failure as what its body hit. The classification is the one a script command has
+   * ({@link GraalPolyglotEngine#isRaisedByGuest}):
+   * <ul>
+   * <li>a Java exception a host call raised (a statement the script ran on a type that does not exist) is that exception.
+   * GraalVM does not chain it as the cause of the polyglot one, which holds the guest stack and rides along as suppressed;</li>
+   * <li>an error the script itself threw or ran into - {@code throw new Error(...)}, the documented way for a trigger to refuse
+   * a write, or a {@code TypeError} - is the trigger refusing the write, a {@link ValidationException}. The engine cannot tell
+   * a deliberate {@code throw} from a mistake in the script, and either way the write is refused with the script's message;</li>
+   * <li>a script that does not parse is not a refusal: {@code CREATE TRIGGER} refuses one (issue #12904), so it is a trigger
+   * that was stored before that check or accepted unchecked, a broken definition the writer can do nothing about. It stays a
+   * server fault, and so does anything else (an internal error of the language, a cancellation, an exit, exhausted
+   * resources).</li>
+   * </ul>
+   */
+  private TriggerExecutionException failure(final PolyglotException e) {
+    final String message = "JavaScript trigger '" + triggerName + "' failed: " + GraalPolyglotEngine.endUserMessage(e, true);
+    final Throwable cause;
+    if (e.isHostException())
+      cause = e.asHostException();
+    else if (GraalPolyglotEngine.isRaisedByGuest(e) && !e.isSyntaxError())
+      cause = new ValidationException(message, e);
+    else
+      cause = e;
+    LogManager.instance().log(this, TriggerFailures.logLevel(cause), "Error executing %s", e, message);
+    final TriggerExecutionException failure = new TriggerExecutionException(message, cause);
+    if (e.isHostException())
+      failure.addSuppressed(e);
+    return failure;
+  }
+
+  /**
+   * The refusal of a function or trigger nested too deep, raised by a statement the script ran, reaches here as the host exception
+   * of a {@link PolyglotException}. It is the caller's mistake, not a failure of this script: it goes on as itself.
+   */
+  private static void rethrowNestingRefusal(final PolyglotException e) {
+    if (e.isHostException() && e.asHostException() instanceof UserCodeNesting.UserCodeNestingException refusal)
+      throw refusal;
   }
 
   /**
@@ -127,45 +217,122 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
    */
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
+    final int outerNesting = UserCodeNesting.enter(database, "JavaScript trigger", triggerName);
     try {
-      if (scriptEngine == null) {
-        scriptEngine = GraalPolyglotEngine.newBuilder(database, PolyglotEngineManager.getInstance().getSharedEngine())
-            .setLanguage("js")
-            .setAllowedPackages(ALLOWED_PACKAGES)
-            .build();
-      }
+      return executeBeforeReadNested(database, rid);
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
+  }
 
-      scriptEngine.setAttribute("rid", rid);
-      scriptEngine.setAttribute("$rid", rid);
-
-      final GraalPolyglotEngine engine = scriptEngine;
-      final Value result = engine.runTerminable(RunningQuery.current(), "the trigger", () -> engine.eval(script));
+  private boolean executeBeforeReadNested(final Database database, final RID rid) {
+    try {
+      final Value result = run(database, Map.of("rid", rid, "$rid", rid));
 
       return result == null || !result.isBoolean() || result.asBoolean();
-    } catch (final QueryTerminatedException e) {
-      // Stopped on request: not a fault of the trigger
+    } catch (final QueryTerminatedException | UserCodeNesting.UserCodeNestingException e) {
+      // Stopped on request, or nested too deep: not a fault of the trigger
       throw e;
     } catch (final PolyglotException e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          GraalPolyglotEngine.endUserMessage(e, true));
-      throw new TriggerExecutionException(
-          "JavaScript trigger '" + triggerName + "' failed: " + GraalPolyglotEngine.endUserMessage(e, true), e);
+      rethrowNestingRefusal(e);
+      throw failure(e);
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          e.getMessage());
+      LogManager.instance().log(this, TriggerFailures.logLevel(e), "Error executing JavaScript trigger '%s': %s", e,
+          triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
   }
 
+  /**
+   * Evaluates the script with {@code bindings} visible to it and to nobody else: they are bound, the script runs and they
+   * are taken off again (what they displaced is put back, a nested firing on the same thread relies on it) within one
+   * hold of {@link #runLock}.
+   */
+  private Value run(final Database database, final Map<String, Object> bindings) throws IOException {
+    final int[] depth = SCRIPT_DEPTH.get();
+    lockRun(database, depth[0] > 0);
+    depth[0]++;
+    try {
+      final GraalPolyglotEngine engine = engine(database);
+      final Map<String, Value> displaced = engine.setAttributes(bindings);
+      try {
+        // Interrupted if the statement firing the trigger is terminated (issue #9689)
+        return engine.runTerminable(RunningQuery.current(), "the trigger", () -> engine.eval(script));
+      } finally {
+        try {
+          engine.restoreAttributes(displaced);
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.WARNING, "Error removing the bindings of trigger '%s': %s", e, triggerName,
+              e.getMessage());
+        }
+      }
+    } finally {
+      depth[0]--;
+      runLock.unlock();
+    }
+  }
+
+  /**
+   * Takes {@link #runLock}. A thread that is running no trigger script waits for as long as it takes. One that is already
+   * inside a script holds the lock of that one, which the holder of this lock may be waiting for in turn (two triggers
+   * writing to each other's types): it waits no longer than a commit waits for its locks
+   * ({@link GlobalConfiguration#COMMIT_LOCK_TIMEOUT}, 0 or less for no limit), then fails and lets go.
+   */
+  private void lockRun(final Database database, final boolean nested) {
+    // Free, or already held by this thread
+    if (runLock.tryLock())
+      return;
+
+    final long timeout = nested ? database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT) : 0;
+    if (timeout <= 0) {
+      runLock.lock();
+      return;
+    }
+
+    try {
+      if (!runLock.tryLock(timeout, TimeUnit.MILLISECONDS))
+        throw new LockTimeoutException(
+            "Timeout of " + timeout + "ms waiting for the script of trigger '" + triggerName + "', busy with another firing");
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new LockTimeoutException("Interrupted while waiting for the script of trigger '" + triggerName + "'", e);
+    }
+  }
+
+  /**
+   * The script context, created on the first firing (lazy initialization) over the shared GraalVM Engine of
+   * {@link PolyglotEngineManager}, for better performance. Built once, whatever the number of threads firing the trigger.
+   */
+  private GraalPolyglotEngine engine(final Database database) {
+    GraalPolyglotEngine engine = scriptEngine;
+    if (engine == null) {
+      synchronized (engineLock) {
+        engine = scriptEngine;
+        if (engine == null) {
+          engine = GraalPolyglotEngine.newBuilder(database, PolyglotEngineManager.getInstance().getSharedEngine())
+              .setLanguage("js")
+              .setAllowedPackages(ALLOWED_PACKAGES)
+              .build();
+          scriptEngine = engine;
+        }
+      }
+    }
+    return engine;
+  }
+
   @Override
   public void close() {
-    if (scriptEngine != null) {
+    final GraalPolyglotEngine engine;
+    synchronized (engineLock) {
+      engine = scriptEngine;
+      scriptEngine = null;
+    }
+    if (engine != null) {
       try {
-        scriptEngine.close();
+        // Cancels a script still running on the context: closing does not wait for it
+        engine.close();
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING, "Error closing script engine for trigger '%s'", e, triggerName);
-      } finally {
-        scriptEngine = null;
       }
     }
     // Note: The shared Engine is managed by PolyglotEngineManager and should not be closed here

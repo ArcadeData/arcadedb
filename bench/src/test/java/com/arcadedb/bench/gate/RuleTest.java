@@ -140,6 +140,37 @@ class RuleTest {
         .isEqualTo(Verdict.Kind.WORSE);
   }
 
+  @Test
+  void perHourIsNeverJudged() {
+    assertThat(Rule.absoluteFloor("per_hour")).isEqualTo(Double.POSITIVE_INFINITY);
+    // a leak slope that doubles from a near-zero baseline is no verdict: the soak case judges it against its own limits
+    assertThat(cmp(point(0.01, new double[] { 0.01, 0.01 }, "per_hour", "lower"), point(0.02, new double[] { 0.02, 0.02 }, "per_hour", "lower")))
+        .isEqualTo(Verdict.Kind.SAME);
+  }
+
+  @Test
+  void informationalUnitsAreNeverJudged() {
+    assertThat(Rule.absoluteFloor("flag")).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(Rule.absoluteFloor("steps")).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(Rule.absoluteFloor("changes")).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(Rule.absoluteFloor("operations")).isEqualTo(Double.POSITIVE_INFINITY);
+    // a leader change from a zero baseline is a failover to look at, never a regression verdict
+    assertThat(cmp(point(0, new double[] { 0, 0 }, "changes", "lower"), point(1, new double[] { 1, 1 }, "changes", "lower")))
+        .isEqualTo(Verdict.Kind.SAME);
+    // a flag from a zero baseline either way, in either direction of better
+    assertThat(cmp(point(0, new double[] { 0, 0 }, "flag", "lower"), point(1, new double[] { 1, 1 }, "flag", "lower")))
+        .isEqualTo(Verdict.Kind.SAME);
+    assertThat(cmp(point(1, new double[] { 1, 1 }, "flag", "lower"), point(0, new double[] { 0, 0 }, "flag", "lower")))
+        .isEqualTo(Verdict.Kind.SAME);
+    // more steps is a higher knee, not a regression: +13% is over the 10% band of any other unit
+    assertThat(cmp(point(23, new double[] { 23, 23 }, "steps", "lower"), point(26, new double[] { 26, 26 }, "steps", "lower")))
+        .isEqualTo(Verdict.Kind.SAME);
+    // the judged units keep their floors
+    assertThat(Rule.absoluteFloor("ms")).isEqualTo(1.0);
+    assertThat(cmp(factor(1.1), factor(4.0))).isEqualTo(Verdict.Kind.WORSE);
+    assertThat(cmp(ms(10), ms(20))).isEqualTo(Verdict.Kind.WORSE);
+  }
+
   private static Point factor(final double v) {
     return point(v, new double[] { v, v }, "factor", "lower");
   }

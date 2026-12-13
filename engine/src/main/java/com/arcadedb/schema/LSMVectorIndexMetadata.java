@@ -55,6 +55,16 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       "storeVectorsInGraph", "addHierarchy", "pqSubspaces", "pqClusters", "pqCenterGlobally", "pqTrainingLimit", "fusedPQ",
       "rerankOversample", "sizeOnFirstVector");
 
+  /** The largest {@link #maxConnections} a new index may declare, see {@link #checkGraphParametersBound}. */
+  public static final int   MAX_CONNECTIONS_BOUND = 2048;
+  /** The largest {@link #beamWidth} a new index may declare, see {@link #checkGraphParametersBound}. */
+  public static final int   BEAM_WIDTH_BOUND      = 10_000;
+  /**
+   * The largest {@link #neighborOverflowFactor} and {@link #alphaDiversityRelaxation} a new index may declare, see
+   * {@link #checkGraphParametersBound}.
+   */
+  public static final float GRAPH_FACTOR_BOUND    = 100.0f;
+
   /**
    * Number of components of the indexed vectors; 0 while {@link #sizeOnFirstVector} is waiting for the first vector. Volatile:
    * a put that fixes it publishes it to the writers, searches and builds running on other threads.
@@ -462,6 +472,62 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       throw new IllegalArgumentException(
           "dimensions " + dimensions + " exceeds the maximum of " + maxDimensions + " allowed by the setting '"
               + GlobalConfiguration.VECTOR_INDEX_MAX_DIMENSIONS.getKey() + "': raise it before creating a wider index");
+  }
+
+  /**
+   * Refuses a {@code dimensions} that no index can be created with (issue #13027): a negative value always, and 0 (the value of
+   * a declaration that names none) unless the index takes its dimensions from its first vector ({@code sizeOnFirstVector}).
+   * The one rule of every statement that DECLARES a new index (SQL {@code CREATE INDEX ... METADATA}, Cypher
+   * {@code CREATE VECTOR INDEX ... OPTIONS}), so the two languages cannot drift apart again; called, like
+   * {@link #checkDimensionsBound(int, ContextConfiguration)}, before the statement creates anything. An
+   * {@link IllegalArgumentException}, so the refusal is a client error (HTTP 400).
+   *
+   * @param dimensions        the dimensions the statement declares, 0 when it names none
+   * @param sizeOnFirstVector whether the statement asks the index to take its dimensions from its first vector
+   */
+  public static void checkDimensionsDeclared(final int dimensions, final boolean sizeOnFirstVector) {
+    if (dimensions < 0 || (dimensions == 0 && !sizeOnFirstVector))
+      throw new IllegalArgumentException(
+          "'dimensions' must be a positive integer, found " + dimensions
+              + ": it must match the number of components of the indexed vectors, e.g. {\"dimensions\": 384}, or be left out "
+              + "for an index that takes them from its first vector, e.g. {\"sizeOnFirstVector\": true}");
+  }
+
+  /**
+   * Refuses a graph parameter above its upper bound (issue #13134). Each of the four had a lower bound only, and one statement
+   * with a mistyped value did what unbounded {@code dimensions} did before #12822: {@code maxConnections} is the number of
+   * 4-byte neighbour slots of EVERY node of the graph file (gigabytes for one vector), {@code beamWidth} sizes a beam allocated
+   * up front ({@link OutOfMemoryError}), {@code maxConnections * neighborOverflowFactor} is computed as an int and overflowed
+   * into a failed build, and the diversity pass of the build raises its alpha step by step up to
+   * {@code alphaDiversityRelaxation}, so the build never ended. The bounds are far above any useful value (the typical ones are
+   * 16-64 connections, a beam of 50-500 and factors of 1.0-1.5), and within them the product of the first and the third cannot
+   * overflow.
+   * <p>
+   * Called where {@link #checkDimensionsBound} is: where the parameters of a new index are DECLARED (the builders, the Cypher
+   * options), never from the setters, which {@link #fromJSON(JSONObject)} reads a persisted definition through, nor where an
+   * existing definition is created again (a rebuild, a truncate, a new bucket of the type). An index persisted with a larger
+   * value keeps opening and keeps being maintained. An {@link IllegalArgumentException}, like the lower bounds of the setters,
+   * so the refusal is a client error (HTTP 400).
+   *
+   * @param definition the definition the index is about to be created with
+   */
+  public static void checkGraphParametersBound(final LSMVectorIndexMetadata definition) {
+    if (definition.maxConnections > MAX_CONNECTIONS_BOUND)
+      throw new IllegalArgumentException(
+          "maxConnections " + definition.maxConnections + " exceeds the maximum of " + MAX_CONNECTIONS_BOUND
+              + ": every node of the graph reserves that many neighbour slots (typical values are 16-64)");
+    if (definition.beamWidth > BEAM_WIDTH_BOUND)
+      throw new IllegalArgumentException("beamWidth " + definition.beamWidth + " exceeds the maximum of " + BEAM_WIDTH_BOUND
+          + ": the build allocates a beam of that size (typical values are 50-500)");
+    // a NaN passes every comparison of the setters, and is no factor either
+    if (definition.neighborOverflowFactor > GRAPH_FACTOR_BOUND || Float.isNaN(definition.neighborOverflowFactor))
+      throw new IllegalArgumentException(
+          "neighborOverflowFactor " + definition.neighborOverflowFactor + " exceeds the maximum of " + GRAPH_FACTOR_BOUND
+              + " (typical values are 1.0-1.5)");
+    if (definition.alphaDiversityRelaxation > GRAPH_FACTOR_BOUND || Float.isNaN(definition.alphaDiversityRelaxation))
+      throw new IllegalArgumentException(
+          "alphaDiversityRelaxation " + definition.alphaDiversityRelaxation + " exceeds the maximum of " + GRAPH_FACTOR_BOUND
+              + ": the time of the graph build grows with it (typical values are 1.0-1.5)");
   }
 
   @Override

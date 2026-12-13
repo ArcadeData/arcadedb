@@ -20,7 +20,9 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.utility.CollectionUtils;
 
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 
@@ -35,6 +37,20 @@ public interface CypherStatement {
    * @return true if read-only, false if contains write operations
    */
   boolean isReadOnly();
+
+  /**
+   * Returns true when this statement calls a function whose effect cannot be confirmed without running it: a dotted name no
+   * built-in function answers, which can be a {@code DEFINE FUNCTION} body (issue #6418). Planning a statement evaluates some of
+   * its expressions ({@code SKIP}, {@code LIMIT}, the conditions of a conditional query), so such a call runs even where the
+   * statement itself is not executed, and an EXPLAIN of this statement is classified as the statement is.
+   * Defaults to false for non-query (control/admin/DDL/session) statements, which hold no expression of their own; a statement
+   * type that holds expressions the planner evaluates must override it.
+   *
+   * @return true if the statement calls a function that is not confirmed to be a built-in one
+   */
+  default boolean hasUnconfirmedFunctionCall() {
+    return false;
+  }
 
   /**
    * Returns the list of MATCH clauses in this statement.
@@ -148,6 +164,33 @@ public interface CypherStatement {
    */
   default void collectWriteOperations(final Set<OperationType> operations) {
     // Nothing to add: a statement that does not run queries has no clause that writes
+  }
+
+  /**
+   * The kinds of operation this statement can run, as an operation-type gate reads them: {@link OperationType#READ} for a statement
+   * that only reads, and for the server-control statements (transaction control and session management), which read and write no
+   * data of their own and whose wrapped work is gated by its own types; otherwise every kind of write the whole clause tree can run
+   * ({@link #collectWriteOperations}). A statement that is not read-only and declares no write at all is every data write.
+   * <p>
+   * Statements that are not queries override it: a user-management statement is {@link OperationType#ADMIN}, a schema statement
+   * {@link OperationType#SCHEMA}. The statement a procedure runs from a text of its own ({@code apoc.do.when}) is asked the same
+   * question, so what such a call needs is what that statement needs.
+   *
+   * @return the non-empty set of operation types
+   */
+  default Set<OperationType> getOperationTypes() {
+    // Server-control statements read and write no data themselves; the writes they wrap are gated by their own operation types.
+    // They must not be classified as ADMIN (that would lock them behind the MCP admin flag and stop a write-capable agent from
+    // committing its own writes). This permission axis is independent of isReadOnly()/HA routing - see isServerControlStatement() -
+    // so this check stays ahead of the isReadOnly()/write-detection fallback below to avoid the write-set misclassification.
+    if (isServerControlStatement() || isReadOnly())
+      return CollectionUtils.singletonSet(OperationType.READ);
+
+    final EnumSet<OperationType> operations = EnumSet.noneOf(OperationType.class);
+    collectWriteOperations(operations);
+    if (operations.isEmpty())
+      return Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    return Set.copyOf(operations);
   }
 
   /**

@@ -48,7 +48,8 @@ import java.util.stream.Stream;
  *   <li>dampingFactor (double, default 0.85): probability of following a link</li>
  *   <li>maxIterations (int, default 20): maximum number of iterations</li>
  *   <li>tolerance (double, default 0.0001): convergence threshold</li>
- *   <li>weightProperty (string, default null): edge property to use as weight</li>
+ *   <li>weightProperty (string, default null): edge property to use as weight; every weight must be finite and
+ *       non-negative, or the call is refused</li>
  *   <li>direction (string, default "OUT"): edges rank is pushed along - "OUT", "IN", or "BOTH".
  *       Anything else is rejected rather than coerced, since the three answer different questions</li>
  * </ul>
@@ -107,9 +108,11 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
         extractInt(n, "maxIterations", 1) : 20;
     final double tolerance = config != null && config.get("tolerance") instanceof Number n ?
         n.doubleValue() : 0.0001;
-    final String weightProperty = config != null ? (String) config.get("weightProperty") : null;
+    final String weightProperty = configString(config, "weightProperty");
     // OUT, not the BOTH most algorithms default to: rank is pushed along the stored edges
     final Vertex.DIRECTION direction = extractDirection(config != null ? config.get("direction") : null, Vertex.DIRECTION.OUT);
+    requireInterval("dampingFactor", dampingFactor, 0.0, 1.0);
+    requireNonNegativeFinite("tolerance", tolerance);
 
     final Database db = context.getDatabase();
     final WorkGuard guard = newWorkGuard(context);
@@ -170,6 +173,8 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
     final double[][] outWeights;
     if (weightProperty != null) {
       final GraphData.WeightedAdjacency weighted = graph.weightedAdjacency(guard, direction, weightProperty);
+      // one NaN or infinite weight made every score NaN through the totals it divides by (issue #12957)
+      requireFiniteNonNegativeWeights(weighted, weightProperty, guard);
       outNeighbors = weighted.neighbors();
       outWeights = weighted.weights();
     } else {
@@ -202,13 +207,20 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
         if (neighbors.length == 0)
           continue;
         if (outWeights != null) {
+          final double[] rowWeights = outWeights[i];
           double totalWeight = 0;
-          for (final double w : outWeights[i])
+          for (final double w : rowWeights)
             totalWeight += w;
           if (totalWeight == 0)
             continue;
+          if (totalWeight == Double.POSITIVE_INFINITY) {
+            // finite weights whose sum overflows: every share became 0 and the node's rank leaked away. The shares are the same
+            // at any common scale of the row, and a power of two changes no digit of them (issue #13634)
+            pushScaledShares(scores[i], neighbors, rowWeights, newScores);
+            continue;
+          }
           for (int j = 0; j < neighbors.length; j++)
-            newScores[neighbors[j]] += scores[i] * outWeights[i][j] / totalWeight;
+            newScores[neighbors[j]] += scores[i] * rowWeights[j] / totalWeight;
         } else {
           final double contribution = scores[i] / neighbors.length;
           for (final int neighbor : neighbors)
@@ -234,5 +246,24 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
       result.setProperty("score", scores[i]);
       return (Result) result;
     });
+  }
+
+  /**
+   * Pushes {@code score} along a row whose weights sum to more than a double holds, with every weight multiplied by the power of
+   * two that brings the sum back within one. Nothing is allocated: only such a row, which a graph of ordinary weights never
+   * has, pays the two extra passes.
+   */
+  private static void pushScaledShares(final double score, final int[] neighbors, final double[] rowWeights,
+      final double[] newScores) {
+    double max = 0.0;
+    for (final double w : rowWeights)
+      if (w > max)
+        max = w;
+    final double scale = powerOfTwoScale(max, rowWeights.length, Double.MAX_VALUE);
+    double totalWeight = 0;
+    for (final double w : rowWeights)
+      totalWeight += w * scale;
+    for (int j = 0; j < neighbors.length; j++)
+      newScores[neighbors[j]] += score * (rowWeights[j] * scale) / totalWeight;
   }
 }

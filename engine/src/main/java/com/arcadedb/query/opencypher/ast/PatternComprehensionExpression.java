@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -29,6 +30,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
+import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -38,6 +40,7 @@ import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -61,6 +64,9 @@ public class PatternComprehensionExpression implements Expression {
   // The comprehension's size as a one-hop degree, when no element can change it: no filter, and a projection that is a
   // variable or a literal, so evaluating it per match can neither fail nor be skipped (issue #11891)
   private final OneHopPattern sizeAsDegree;
+  // The index seek of an uncorrelated start whose property the predicates pin to values of the outer row, null when nothing
+  // pins one (issue #13622)
+  private final PatternStartSeek startSeek;
 
   public PatternComprehensionExpression(final String pathVariable, final PathPattern pathPattern,
       final Expression whereExpression, final Expression mapExpression, final String text) {
@@ -73,6 +79,7 @@ public class PatternComprehensionExpression implements Expression {
         && (mapExpression instanceof VariableExpression || mapExpression instanceof LiteralExpression) ?
         OneHopPattern.of(pathPattern) :
         OneHopPattern.UNSUPPORTED;
+    this.startSeek = PatternStartSeek.of(pathPattern, pathVariable, whereExpression);
   }
 
   /**
@@ -89,11 +96,30 @@ public class PatternComprehensionExpression implements Expression {
    * The list the comprehension evaluates to, built under the per-operation element cap and the query heap budget, as the
    * list of a SQL subquery and of a Cypher {@code COLLECT { ... }} are (issue #10160): a pattern over a supernode or an
    * uncorrelated start enumerates as many matches as the graph holds.
+   * <p>
+   * It also carries the command's deadline into the walk: a comprehension is evaluated inside one row, so the walk never
+   * returns to a step boundary where the timeout or a termination could be noticed, and an uncorrelated start walked the
+   * whole graph past {@code arcadedb.command.timeout} (issue #13622).
    */
-  private record Collected(List<Object> values, OperationHeapLimit limit) {
+  private static final class Collected {
+    private final List<Object>       values = new ArrayList<>();
+    private final OperationHeapLimit limit;
+    private final WorkGuard          guard;
+    private       int                steps;
+
+    private Collected(final OperationHeapLimit limit, final WorkGuard guard) {
+      this.limit = limit;
+      this.guard = guard;
+    }
+
     void add(final Object value) {
       values.add(value);
       limit.add(values.size(), value);
+    }
+
+    /** One unit of work of the walk: a candidate start vertex or an edge expanded. */
+    void step() {
+      guard.checkPeriodically(steps++);
     }
   }
 
@@ -102,7 +128,7 @@ public class PatternComprehensionExpression implements Expression {
     // AN EXPRESSION'S LIST IS ITS VALUE: THE BYTES ARE HELD WHILE IT IS BUILT AND GIVEN BACK WHEN IT IS RETURNED, AS
     // OperationHeapLimit.materializeForExpression() DOES FOR A SUBQUERY
     final OperationHeapLimit limit = OperationHeapLimit.of(context, "pattern comprehension");
-    final Collected resultList = new Collected(new ArrayList<>(), limit);
+    final Collected resultList = new Collected(limit, WorkGuard.forCommandDeadline(context));
     final List<Object> pathElements = new ArrayList<>();
     // Relationship uniqueness spans the whole pattern, every hop and every relationship a variable-length hop walks. A
     // single fixed-length hop cannot repeat a relationship, so the common [(a)-->(b) | b] tracks nothing. A pattern with a
@@ -115,7 +141,7 @@ public class PatternComprehensionExpression implements Expression {
     } finally {
       limit.release();
     }
-    return resultList.values();
+    return resultList.values;
   }
 
   /**
@@ -157,9 +183,10 @@ public class PatternComprehensionExpression implements Expression {
     // is not bound to a vertex): iterate over candidate vertices in the graph
     // (issue #4106).
     if (startVertex == null) {
-      // A leading variable in scope but bound to null (an OPTIONAL MATCH miss, WITH null AS a) matches nothing; only a
-      // variable not in scope at all is an uncorrelated start (issue #11685).
-      if (hopIndex == 0 && !isBoundToNull(startNodePattern, currentResult))
+      // A leading variable in scope but bound to null (an OPTIONAL MATCH miss, WITH null AS a) or to a value that is not a
+      // node (a link, a string) matches nothing; only a variable not in scope at all is an uncorrelated start (issues #11685,
+      // #13534).
+      if (hopIndex == 0 && !isBoundToNonNode(startNodePattern, currentResult))
         traverseUncorrelatedStart(baseResult, context, currentResult, resultList, pathElements, usedEdges, startNodePattern);
       return;
     }
@@ -233,9 +260,23 @@ public class PatternComprehensionExpression implements Expression {
     // alternative naming a type nobody created emptied the whole comprehension (issue #6352). The candidate types
     // come from the rule the pattern anchor uses in MatchNodeStep, so a comprehension and the MATCH spelling of
     // the same pattern cannot drift apart again.
-    final Iterator<Record> candidates = Labels.iterateMatchingVertices(context.getDatabase(),
-        startNodePattern.getLabels(), startNodePattern.isLabelDisjunction());
+    // When the predicates pin a property of the start node to values of the outer row and an index answers it, only the
+    // vertices it selects are walked, as the MATCH spelling seeks them (issue #13622). Every predicate is still checked on them
+    final PatternStartSeek.Seek seek = startSeek != null ? startSeek.candidates(currentResult, context) : null;
+    try {
+      final Iterator<? extends Identifiable> candidates = seek != null ?
+          seek.records() :
+          Labels.iterateMatchingVertices(context.getDatabase(), startNodePattern.getLabels(), startNodePattern.isLabelDisjunction());
+      walkCandidates(baseResult, context, currentResult, resultList, pathElements, usedEdges, startNodePattern, candidates);
+    } finally {
+      if (seek != null)
+        seek.close();
+    }
+  }
 
+  private void walkCandidates(final Result baseResult, final CommandContext context, final Result currentResult,
+      final Collected resultList, final List<Object> pathElements, final EdgeIdentityMultiset usedEdges,
+      final NodePattern startNodePattern, final Iterator<? extends Identifiable> candidates) {
     // Row reused across every candidate vertex, for the same reason as the edge expansions below:
     // only the node variable changes per candidate, so the enclosing bindings are copied once.
     final ResultInternal whereEvalRow = inlineWhereRow(startNodePattern, currentResult);
@@ -246,7 +287,15 @@ public class PatternComprehensionExpression implements Expression {
     final VariableOverlayResult candidateResult = new VariableOverlayResult(currentResult, startVariable);
 
     while (candidates.hasNext()) {
-      final Record record = candidates.next();
+      resultList.step();
+      final Record record;
+      try {
+        final Identifiable identifiable = candidates.next();
+        record = identifiable instanceof Record r ? r : identifiable.getRecord();
+      } catch (final RecordNotFoundException e) {
+        // An index entry whose record a concurrent commit deleted: not a candidate any more
+        continue;
+      }
       if (!(record instanceof Vertex candidate))
         continue;
       if (!matchesStartPattern(candidate, startNodePattern, currentResult, whereEvalRow, context))
@@ -310,6 +359,7 @@ public class PatternComprehensionExpression implements Expression {
     final ResultInternal nodeWhereEvalRow = inlineWhereRow(endNodePattern, currentResult);
 
     while (edges.hasNext()) {
+      resultList.step();
       final Edge edge = edges.next();
       // Inline relationship property filter, e.g. [p = (a)-[:VE*1..4 {w:1}]->(c) | ...] (issue #5139).
       // Every relationship in the path must satisfy the map, so skip non-matching edges before recursing.
@@ -427,10 +477,12 @@ public class PatternComprehensionExpression implements Expression {
     // bound in the outer scope, the candidate target must equal that vertex.
     if (baseResult != null && endNodePattern.getVariable() != null) {
       final Object bound = baseResult.getProperty(endNodePattern.getVariable());
-      if (bound instanceof Vertex boundVertex && !boundVertex.getIdentity().equals(vertex.getIdentity()))
-        return false;
-      // An end variable in scope but bound to null matches no vertex (issue #11685)
-      if (bound == null && baseResult.hasProperty(endNodePattern.getVariable()))
+      if (bound instanceof Vertex boundVertex) {
+        if (!boundVertex.getIdentity().equals(vertex.getIdentity()))
+          return false;
+      } else if (BoundNodeCheckStep.isUnmatchableNodeBinding(baseResult, endNodePattern.getVariable(), bound))
+        // An end variable in scope but bound to null (issue #11685) or to a value that is not a node, such as a link or a
+        // string (issue #13534), matches no vertex
         return false;
     }
     // Inline WHERE predicate, e.g. the WHERE x.v = 2 in [(a)-[:E]->(x:A WHERE x.v = 2) | x] (issue #5480).
@@ -542,6 +594,7 @@ public class PatternComprehensionExpression implements Expression {
         relPattern.getVariable());
 
     while (edges.hasNext()) {
+      resultList.step();
       final Edge edge = edges.next();
       // Relationship uniqueness: an edge an earlier hop of the pattern walked cannot be walked again
       if (usedEdges != null && usedEdges.contains(edge.getIdentity()))
@@ -628,9 +681,15 @@ public class PatternComprehensionExpression implements Expression {
     return null;
   }
 
-  private static boolean isBoundToNull(final NodePattern nodePattern, final Result result) {
+  /**
+   * Whether the node variable is in scope bound to something no vertex is: null (an OPTIONAL MATCH miss, issue #11685) or a value
+   * that is not a node, such as a link or a string a WITH projected (issue #13534). Such a node matches nothing.
+   */
+  private static boolean isBoundToNonNode(final NodePattern nodePattern, final Result result) {
     final String variable = nodePattern.getVariable();
-    return variable != null && !variable.isEmpty() && result.hasProperty(variable) && result.getProperty(variable) == null;
+    if (variable == null || variable.isEmpty())
+      return false;
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(result, variable, result.getProperty(variable));
   }
 
   @Override
