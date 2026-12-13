@@ -19,6 +19,7 @@
 package com.arcadedb.index.sparsevector;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
@@ -290,6 +291,11 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
   private final AtomicReference<Memtable>                  memtable     = new AtomicReference<>(new Memtable());
   private final AtomicReference<PaginatedSegmentReader[]>  segments     = new AtomicReference<>(new PaginatedSegmentReader[0]);
   /**
+   * When the postings of a RID were last taken out (issue #15430), stamped wherever a tombstone reaches a memtable a search reads,
+   * once it is visible there.
+   */
+  private final SparseRemovalStamps                        removalStamps = new SparseRemovalStamps();
+  /**
    * The memtable a {@link #flush} has swapped out and not yet published as a segment, or null (issue #9209). Readers
    * look at it between the live memtable and the segments, so the postings of a memtable being flushed never vanish
    * from a query. Written under {@link #mutatorLock}, or under {@link #memtableLock} when the engine has posting logs: it is
@@ -468,6 +474,12 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     // does not hard-block.
     applyBackpressureIfNeeded();
     memtable.get().remove(dim, rid);
+    removalStamps.stamp(rid);
+  }
+
+  /** When the postings of the RIDs were last taken out of this engine (issue #15430). */
+  SparseRemovalStamps removalStamps() {
+    return removalStamps;
   }
 
   /**
@@ -752,7 +764,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     for (int i = 1; i < partitions; i++) {
       final RID start = boundaries[i - 1];
       final RID end = i == partitions - 1 ? null : boundaries[i];
-      futures.add(pool.submit(() -> {
+      futures.add(pool.submit(CallerUser.bind(database, () -> {
         // A worker thread carries no database context of its own, and the block decoder borrows its
         // scratch buffer from one, so without this the first page read fails with "Transaction
         // context not found on current thread". Establishing it explicitly rather than relying on
@@ -774,6 +786,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
         // it hands out in plain HashMaps, so several workers sharing one would corrupt it. Reading
         // committed pages through a fresh context is equivalent here because a caller holding
         // uncommitted changes is not allowed to fan out at all - see planPartitionBoundaries.
+        //
+        // When the query runs as a user, CallerUser has made the context already and bound the user to it.
         final boolean contextCreated = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath()) == null;
         if (contextCreated)
           DatabaseContext.INSTANCE.init(database);
@@ -783,7 +797,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
           if (contextCreated)
             DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
         }
-      }));
+      })));
     }
 
     final int timeoutSeconds = GlobalConfiguration.SPARSE_VECTOR_SCORING_TIMEOUT_SECONDS.getValueAsInteger();
@@ -1045,6 +1059,32 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     if (cache.counts.size() < DF_CACHE_MAX_DIMS)
       cache.counts.put(dim, df);
     return df;
+  }
+
+  /**
+   * How many of {@code sortedRids} hold a live posting under {@code dim} (issue #14709): the part of {@link #countDim} a
+   * transaction rewrites or deletes. Forward seeks only, so O(rids x log(postings)) rather than a walk over the dim.
+   *
+   * @param sortedRids RIDs in posting order (bucket, then position)
+   */
+  public long countLive(final int dim, final RID[] sortedRids, final WorkGuard guard) throws IOException {
+    final DimCursor c = openMergedCursor(dim, captureMemtables(), segments.get());
+    if (c == null)
+      return 0L;
+    long live = 0L;
+    try {
+      for (int i = 0; i < sortedRids.length; i++) {
+        guard.checkPeriodically(i + 1);
+        final RID rid = sortedRids[i];
+        if (!c.seekTo(rid))
+          break;
+        if (c.currentBucketId() == rid.getBucketId() && c.currentPosition() == rid.getPosition() && !c.isTombstone())
+          ++live;
+      }
+    } finally {
+      c.close();
+    }
+    return live;
   }
 
   /**
@@ -2244,11 +2284,17 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
       return;
     }
     final Memtable target = memtable.get();
+    long[] removed = null;
     for (int i = 0; i < size; i++)
-      if (Float.isNaN(weights[i]))
+      if (Float.isNaN(weights[i])) {
         target.remove(dims[i], rids[i]);
-      else
+        if (removed == null)
+          removed = SparseRemovalStamps.newSlotSet();
+        SparseRemovalStamps.add(removed, rids[i]);
+      } else
         target.put(dims[i], rids[i], weights[i]);
+    if (removed != null)
+      removalStamps.stamp(removed);
   }
 
   /**
@@ -2359,6 +2405,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     activeLog = live;
 
     long decoded = 0L;
+    // The RIDs whose postings the decode takes out, stamped once the memtables that hold their tombstones are published
+    final long[] removed = SparseRemovalStamps.newSlotSet();
     for (int i = 0; i < postingLogs.length; i++) {
       final SparsePostingLog log = postingLogs[i];
       Memtable target = logMemtables[i];
@@ -2367,7 +2415,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
           continue;
         target = new Memtable();
       }
-      final long fromThisLog = log.decodeInto(target);
+      final long fromThisLog = log.decodeInto(target, removed);
       decoded += fromThisLog;
       if (logMemtables[i] == null && (i == live || fromThisLog > 0L)) {
         logMemtables[i] = target;
@@ -2376,6 +2424,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     }
     nextLogGeneration.accumulateAndGet(Math.max(first.getGeneration(), second.getGeneration()) + 1L, Math::max);
     publishMemtables();
+    removalStamps.stamp(removed);
     return decoded;
   }
 

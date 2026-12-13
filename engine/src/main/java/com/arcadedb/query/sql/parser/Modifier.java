@@ -21,9 +21,11 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableEmbeddedDocument;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.CorrelatedSubQueryCache;
+import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -41,6 +43,8 @@ public class Modifier extends SimpleNode {
   public SuffixIdentifier          suffix;
   public NestedProjection          nestedProjection;
   public Modifier                  next;
+  // DERIVED FROM condition ON FIRST USE; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean conditionCacheable;
 
   public Modifier() {
   }
@@ -139,11 +143,12 @@ public class Modifier extends SimpleNode {
     if (iResult == null)
       return null;
 
+    final FilterVerdictCache verdicts = isConditionCacheable() ? FilterVerdictCache.of(context) : null;
     final List<Object> result = new ArrayList<Object>();
     if (iResult.getClass().isArray()) {
       for (int i = 0; i < Array.getLength(iResult); i++) {
         final Object item = Array.get(iResult, i);
-        if (Boolean.TRUE.equals(condition.evaluate(item, context)))
+        if (matchesCondition(item, verdicts, context))
           result.add(item);
       }
       return result;
@@ -157,11 +162,32 @@ public class Modifier extends SimpleNode {
     if (iResult instanceof Iterator iterator) {
       while (iterator.hasNext()) {
         final Object item = iterator.next();
-        if (Boolean.TRUE.equals(condition.evaluate(item, context)))
+        if (matchesCondition(item, verdicts, context))
           result.add(item);
       }
     }
     return result;
+  }
+
+  /**
+   * The condition's verdict on {@code item}, remembered per record for the rest of the execution when the condition reads
+   * nothing but the record and the statement's parameters: many rows reaching the same few records through a traversal
+   * then pay for the condition once per record (issue #12344).
+   */
+  private boolean matchesCondition(final Object item, final FilterVerdictCache verdicts, final CommandContext context) {
+    if (item instanceof Identifiable identifiable && !(item instanceof Result))
+      return FilterVerdictCache.matches(condition, identifiable, verdicts, context);
+    return Boolean.TRUE.equals(condition.evaluate(item, context));
+  }
+
+  /** Computed once per node: whether {@link FilterVerdictCache#isCacheable(BooleanExpression)} admits the condition. */
+  private boolean isConditionCacheable() {
+    Boolean cacheable = conditionCacheable;
+    if (cacheable == null) {
+      cacheable = FilterVerdictCache.isCacheable(condition);
+      conditionCacheable = cacheable;
+    }
+    return cacheable;
   }
 
   /**
@@ -309,7 +335,10 @@ public class Modifier extends SimpleNode {
 
   public void applyRemove(final Object currentValue, final ResultInternal originalRecord, final CommandContext context) {
     if (next != null) {
-      final Object val = calculateLocal(originalRecord, currentValue, context);
+      // a stored embedded document builds a new list or map on every read: the removal must reach the one of its mutable copy,
+      // the one the owner saves, not a copy nobody keeps (issue #14848)
+      final Object target = currentValue instanceof ImmutableEmbeddedDocument embedded ? embedded.modify() : currentValue;
+      final Object val = calculateLocal(originalRecord, target, context);
       // an array cannot lose items in place: the list of its items loses them and, when it lost any, is stored where the array was
       // held. After the removal and not before, a declared ARRAY_OF_* property turns the list it is given into a new array
       // (issue #12896)
@@ -318,7 +347,7 @@ public class Modifier extends SimpleNode {
         final int size = items.size();
         next.applyRemove(items, originalRecord, context);
         if (items.size() != size)
-          doSetValue(originalRecord, currentValue, items, context);
+          doSetValue(originalRecord, target, items, context);
       } else
         next.applyRemove(val, originalRecord, context);
     } else {

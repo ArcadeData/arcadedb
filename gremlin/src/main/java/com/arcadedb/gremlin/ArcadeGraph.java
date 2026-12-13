@@ -104,14 +104,17 @@ public class ArcadeGraph implements Graph, Closeable {
   private              ImportGremlinPlugin.Builder importPlugin;
 
   static {
-    // ArcadeTraversalStrategies, NOT A PLAIN CLONE: IT KEEPS THE io() PERMISSION STRATEGY AND THE ROW CAP OF THE USER'S
-    // resultSetLimit OUT OF THE CALLER'S REACH
-    // (withoutStrategies() IS A SOURCE INSTRUCTION ANY REQUEST CAN CARRY)
+    // ArcadeTraversalStrategies, NOT A PLAIN CLONE: IT KEEPS THE io() PERMISSION STRATEGY, THE ROW CAP OF THE USER'S
+    // resultSetLimit, THE TIME LIMIT OF THE REGULAR EXPRESSIONS AND THE TERMINATE/TIME LIMIT CHECK OF THE LOOPS (WITH THE LIMIT ON
+    // THEIR UNROLLING) OUT OF THE CALLER'S REACH (withoutStrategies() IS A SOURCE INSTRUCTION ANY REQUEST CAN CARRY)
     TraversalStrategies.GlobalCache.registerStrategies(ArcadeGraph.class,
         new ArcadeTraversalStrategies(TraversalStrategies.GlobalCache.getStrategies(Graph.class))//
             .addStrategies(//
                 ArcadeIoRegistrationStrategy.instance(),//
                 ArcadeResultSetLimitStrategy.instance(),//
+                ArcadeRegexStrategy.instance(),//
+                ArcadeLoopGuardStrategy.instance(),//
+                ArcadeRepeatUnrollLimitStrategy.instance(),//
                 new ArcadeTraversalStrategy())//
     );
   }

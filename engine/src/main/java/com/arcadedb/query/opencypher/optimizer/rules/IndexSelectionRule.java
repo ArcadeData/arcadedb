@@ -19,12 +19,14 @@
 package com.arcadedb.query.opencypher.optimizer.rules;
 
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexUnionSeek;
+import com.arcadedb.query.opencypher.executor.operators.NodeTextIndexSearch;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
@@ -107,6 +109,11 @@ public class IndexSelectionRule implements OptimizationRule {
   public PhysicalOperator createAnchorOperator(final AnchorSelection anchor) {
     final List<String> labels = anchor.getNode().getLabels();
 
+    // A node pinned by id is fetched by RID, whatever its labels (issue #12134): the seek checks them, a disjunction included
+    if (anchor.isIdSeek())
+      return new NodeByIdSeek(anchor.getVariable(), labels, anchor.getNode().isLabelDisjunction(), anchor.getIds(),
+          anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
+
     // Label disjunction (n:A|B) requires scanning each label type separately — a composite
     // type A~B would not exist in the schema, so NodeByLabelScan would return 0 rows.
     if (anchor.getNode().isLabelDisjunction() && labels.size() > 1) {
@@ -161,6 +168,16 @@ public class IndexSelectionRule implements OptimizationRule {
             branch.index().getIndexName(), branch.index().getPropertyNames(), branch.keyValues(),
             anchor.getEstimatedCost() / seekCount, Math.max(1, anchor.getEstimatedCardinality() / seekCount)));
       return new NodeIndexUnionSeek(anchor.getVariable(), seeks, anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
+    }
+
+    if (anchor.isTextSearch()) {
+      // CONTAINS, STARTS WITH or ENDS WITH answered by the trigrams of a TEXT index (issue #13472)
+      final NodeTextIndexSearch search = new NodeTextIndexSearch(anchor.getVariable(), labelToUse, anchor.getPropertyName(),
+          anchor.getTextSearch().matchType(), anchor.getTextSearch().pattern(), anchor.getIndex().getIndexName(),
+          anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
+      // the label scan a pattern too short for a trigram falls back to keeps the partition pruning of the inline properties
+      search.setPatternProperties(anchor.getNode().getProperties());
+      return search;
     }
 
     if (anchor.useIndex()) {
