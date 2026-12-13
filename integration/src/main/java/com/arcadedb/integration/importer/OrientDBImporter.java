@@ -23,14 +23,18 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.DocumentValidator.ReadonlyDeferral;
+import com.arcadedb.database.EmbeddedDocument;
+import com.arcadedb.database.EmbeddedModifierProperty;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.Index;
@@ -58,6 +62,7 @@ import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -97,6 +102,9 @@ public class OrientDBImporter {
       "OSequence", "OTriggered", "OSecurityPolicy",
       "ORestricted", "OIdentity", "OFunction", "_studio");
   private final        Set<String>                edgeClasses                     = new HashSet<>();
+  // ORIENTDB BUCKETS OF THE EDGE CLASSES, AND THE EDGES OF THE EXPORT A LINK POINTS TO: ONLY THESE EDGES GET THEIR NEW RID MAPPED
+  private final        BitSet                     edgeBuckets                     = new BitSet();
+  private final        Set<RID>                   linkedEdges                     = new HashSet<>();
   private final        List<Map<String, Object>>  parsedUsers                     = new ArrayList<>();
   private              CompressedRID2RIDIndex     compressedRecordsRidMap;
   private final        Set<RID>                   documentsWithLinksToUpdate      = new HashSet<>();
@@ -563,15 +571,15 @@ public class OrientDBImporter {
             context.createdVertices.get(), context.createdDocuments.get(), context.skippedEdges.get(),
             elapsedInSecs > 0 ? ((context.createdDocuments.get() + context.createdVertices.get()) / elapsedInSecs) : 0,
             elapsedInSecs);
-
-        updateDocumentLinks();
-
         break;
       case CREATE_EDGES:
         logger.logLine(1, "Creation of edges completed: created %,d edges %s (%,d edges/sec elapsed=%,d secs)",
             context.createdEdges.get(), totalEdgesByVertexType, elapsedInSecs > 0 ?
                 (context.createdEdges.get() / elapsedInSecs) : 0,
             elapsedInSecs);
+
+        // AFTER THE EDGES, SO A LINK TO AN EDGE AND A LINK HELD BY AN EDGE ARE REMAPPED TOO
+        updateDocumentLinks();
         break;
       default:
         ++errors;
@@ -662,9 +670,17 @@ public class OrientDBImporter {
           for (String pName : record.getPropertyNames()) {
             final Object pValue = record.get(pName);
             final Property property = type.getPolymorphicPropertyIfExists(pName);
-            final boolean rewritten = RID.is(pValue) ?
-                rewriteSingleLink(rid, record, pName, pValue, property) :
-                convertLinksInContainer(pValue);
+            final boolean rewritten;
+            if (RID.is(pValue))
+              rewritten = rewriteSingleLink(rid, record, pName, pValue, property);
+            else if (pValue instanceof EmbeddedDocument) {
+              // AN EMBEDDED DOCUMENT IS IMMUTABLE: THE PROPERTY GETS A CONVERTED COPY (issue #14896)
+              final Object converted = convertRIDs(record, pName, pValue);
+              rewritten = converted != pValue; // NOPMD: by identity, convertRIDs answers a value without links itself
+              if (rewritten)
+                record.set(pName, converted);
+            } else
+              rewritten = convertLinksInContainer(record, pName, pValue);
 
             if (rewritten && property != null && property.isReadonly()) {
               if (rewrittenReadonly == null)
@@ -748,6 +764,80 @@ public class OrientDBImporter {
   }
 
   /**
+   * Returns the value with its links pointing to the new RIDs: a link becomes the new RID (null when its record is not in the
+   * export), and a list, a map or an embedded document holding a link becomes a converted copy. Anything else, and a value
+   * without links, comes back as the same instance, so the caller tells a change by identity.
+   *
+   * @param owner        the record the value belongs to, owner of the embedded documents this creates
+   * @param propertyName the property of the owner that holds the value
+   */
+  private Object convertRIDs(final Document owner, final String propertyName, final Object value) {
+    if (RID.is(value)) {
+      final RID converted = convertRID(value);
+      // A STRING THAT ONLY LOOKS LIKE A RID IS TEXT: IT IS NOT A DANGLING LINK
+      if (converted == null && value instanceof RID)
+        context.danglingLinks.incrementAndGet();
+      return converted;
+    }
+
+    if (value instanceof List<?> list) {
+      List<Object> converted = null;
+      for (int i = 0; i < list.size(); i++) {
+        final Object item = list.get(i);
+        final Object convertedItem = convertRIDs(owner, propertyName, item);
+        if (convertedItem != item) { // NOPMD: by identity, an item without links is answered itself
+          if (converted == null)
+            converted = new ArrayList<>(list);
+          converted.set(i, convertedItem);
+        }
+      }
+      return converted != null ? converted : list;
+    }
+
+    if (value instanceof Map<?, ?> map)
+      return convertMapRIDs(owner, propertyName, map);
+
+    if (value instanceof EmbeddedDocument embedded) {
+      final Map<String, Object> properties = embedded.propertiesAsMap();
+      Map<String, Object> converted = null;
+      for (final Map.Entry<String, Object> entry : properties.entrySet()) {
+        final Object item = entry.getValue();
+        final Object convertedItem = convertRIDs(owner, propertyName, item);
+        // A STRING THAT ONLY LOOKS LIKE A RID AND MATCHES NO RECORD OF THE EXPORT STAYS A STRING. A LINK TO A RECORD THAT IS NOT
+        // IN THE EXPORT BECOMES null, AS IN A LINK LIST
+        if (convertedItem != item && (convertedItem != null || item instanceof RID)) { // NOPMD: by identity, as above
+          if (converted == null)
+            converted = new LinkedHashMap<>(properties);
+          converted.put(entry.getKey(), convertedItem);
+        }
+      }
+      if (converted == null)
+        return embedded;
+
+      final MutableEmbeddedDocument copy = ((DatabaseInternal) database).newEmbeddedDocument(
+          new EmbeddedModifierProperty(owner, propertyName), embedded.getTypeName());
+      copy.set(converted);
+      return copy;
+    }
+
+    return value;
+  }
+
+  private Map<?, ?> convertMapRIDs(final Document owner, final String propertyName, final Map<?, ?> map) {
+    Map<Object, Object> converted = null;
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      final Object item = entry.getValue();
+      final Object convertedItem = convertRIDs(owner, propertyName, item);
+      if (convertedItem != item) { // NOPMD: by identity, an item without links is answered itself
+        if (converted == null)
+          converted = new LinkedHashMap<>(map);
+        converted.put(entry.getKey(), convertedItem);
+      }
+    }
+    return converted != null ? converted : map;
+  }
+
+  /**
    * Rewrites a property that holds one link to the RID the import gave its target. A link to a record that is not in the export
    * (deleted without cleaning the link, or of an excluded class such as OUser) used to keep the RID of the source database, which in
    * this one names a bucket that does not exist or an unrelated record (#14236). It now becomes null, as the elements of a LINKLIST
@@ -789,9 +879,11 @@ public class OrientDBImporter {
    * Converts in place the links inside a list or a map, at any depth. A link to a record that is not in the export becomes null and
    * is counted in the dangling links.
    *
+   * @param owner        the record the container belongs to, owner of the embedded documents this replaces
+   * @param propertyName the property of the owner that holds the container
    * @return whether any link was rewritten
    */
-  private boolean convertLinksInContainer(final Object container) {
+  private boolean convertLinksInContainer(final Document owner, final String propertyName, final Object container) {
     boolean changed = false;
     if (container instanceof List list) {
       for (int i = 0; i < list.size(); i++) {
@@ -800,7 +892,14 @@ public class OrientDBImporter {
           list.set(i, convertContainerLink(item));
           changed = true;
         } else if (item instanceof List || item instanceof Map)
-          changed |= convertLinksInContainer(item);
+          changed |= convertLinksInContainer(owner, propertyName, item);
+        else if (item instanceof EmbeddedDocument) {
+          final Object converted = convertRIDs(owner, propertyName, item);
+          if (converted != item) { // NOPMD: by identity, an embedded document without links is answered itself
+            list.set(i, converted);
+            changed = true;
+          }
+        }
       }
     } else if (container instanceof Map map) {
       final List keys = new ArrayList(map.keySet());
@@ -811,7 +910,14 @@ public class OrientDBImporter {
           map.put(key, convertContainerLink(value));
           changed = true;
         } else if (value instanceof List || value instanceof Map)
-          changed |= convertLinksInContainer(value);
+          changed |= convertLinksInContainer(owner, propertyName, value);
+        else if (value instanceof EmbeddedDocument) {
+          final Object converted = convertRIDs(owner, propertyName, value);
+          if (converted != value) { // NOPMD: by identity, an embedded document without links is answered itself
+            map.put(key, converted);
+            changed = true;
+          }
+        }
       }
     }
     return changed;
@@ -841,8 +947,11 @@ public class OrientDBImporter {
       throws IOException {
     if (!edgeClasses.contains(className)) {
       createRecord(attributes);
-    } else
+    } else {
       context.skippedEdges.incrementAndGet();
+      // ONLY TO KNOW THE EDGES ANOTHER EDGE LINKS TO BEFORE THE EDGE PASS CREATES THEM
+      containsLinks(attributes, false, true);
+    }
 
     if (processedItems.get() > 0 && processedItems.get() % 1_000_000 == 0) {
       final long elapsed = System.currentTimeMillis() - beginTimeRecordsCreation;
@@ -914,7 +1023,8 @@ public class OrientDBImporter {
               else
                 record = database.newDocument(className);
 
-              final boolean rememberToUpdateThisDocumentBecauseContainsLinks = containsLinks(record, attributes);
+              final boolean rememberToUpdateThisDocumentBecauseContainsLinks = containsLinks(attributes, record instanceof Vertex,
+                  false);
 
               for (final Map.Entry<String, Object> entry : attributes.entrySet()) {
                 final String attrName = entry.getKey();
@@ -923,22 +1033,16 @@ public class OrientDBImporter {
 
                 Object attrValue = entry.getValue();
 
-                if (attrValue instanceof Map) {
-                  final Map<String, Object> attrValueMap = (Map<String, Object>) attrValue;
-                  if (!attrValueMap.containsKey("@class")) {
-                    // EMBEDDED MAP
-                  } else if (!attrValueMap.containsKey(RID_PROPERTY)) {
-                    createEmbeddedDocument(record, attrName, attrValueMap);
-                    // ALREADY SET BY THE NEW EMBEDDED DOCUMENT API
-                    continue;
-                  } else
-                    // CHECK IF IS POSSIBLE TO HAVE AN EMBEDDED RECORD WITH RID
-                    attrValue = createRecord(attrValueMap);
-                } else if (attrValue instanceof List) {
-                  if (record instanceof Vertex && (attrName.startsWith("out_") || attrName.startsWith("in_")))
-                    // EDGES WILL BE CREATE BELOW IN THE 2ND PHASE
-                    attrValue = null;
-                }
+                if (attrValue instanceof Map<?, ?> attrValueMap && attrValueMap.containsKey("@class")
+                    && attrValueMap.containsKey(RID_PROPERTY))
+                  // CHECK IF IS POSSIBLE TO HAVE AN EMBEDDED RECORD WITH RID
+                  attrValue = createRecord((Map<String, Object>) attrValueMap);
+                else if (attrValue instanceof List && record instanceof Vertex && (attrName.startsWith("out_")
+                    || attrName.startsWith("in_")))
+                  // EDGES WILL BE CREATE BELOW IN THE 2ND PHASE
+                  attrValue = null;
+                else
+                  attrValue = toEmbedded(record, attrName, attrValue);
 
                 if (attrValue != null)
                   record.set(attrName, attrValue);
@@ -972,63 +1076,94 @@ public class OrientDBImporter {
     return record;
   }
 
-  private boolean containsLinks(final Record record, final Map<String, Object> map) {
-    for (Map.Entry<String, Object> entry : map.entrySet()) {
-      final String entryName = entry.getKey();
-      final Object entryValue = entry.getValue();
-      if (entryValue instanceof Map) {
-        if (containsLinks(null, (Map<String, Object>) entryValue))
-          return true;
-      } else if (entryValue instanceof List) {
-        if (record instanceof Vertex && (entryName.startsWith("out_") || entryName.startsWith("in_")))
-          // SKIP EDGE LIST
-          ;
-        else {
-          final List<?> list = (List<?>) entryValue;
-          for (int i = 0; i < list.size(); i++) {
-            final Object item = list.get(i);
-
-            if (item instanceof Map)
-              if (containsLinks(null, (Map<String, Object>) item))
-                return true;
-              else if (RID.is(item))
-                return true;
-          }
-        }
-
-      } else if (RID.is(entryValue))
-        return true;
+  /**
+   * Whether the attributes of a record hold a link anywhere, inside lists, maps and embedded documents too. The metadata of the
+   * export (`@rid`, `@class`, ...) and the edge lists of a vertex or the vertices of an edge are not links. Every link to a
+   * bucket of an edge class is remembered in {@link #linkedEdges}, so the edge pass maps only those edges to their new RID.
+   */
+  private boolean containsLinks(final Map<String, Object> attributes, final boolean vertex, final boolean edge) {
+    boolean found = false;
+    for (final Map.Entry<String, Object> entry : attributes.entrySet()) {
+      final String name = entry.getKey();
+      final Object value = entry.getValue();
+      // WHAT createRecord() AND createEdges() DO NOT STORE AS A PROPERTY
+      if (name.startsWith("@") || vertex && value instanceof List && (name.startsWith("out_") || name.startsWith("in_"))
+          || edge && ("out".equals(name) || "in".equals(name)))
+        continue;
+      if (containsLinks(value))
+        found = true;
     }
-    return false;
+    return found;
   }
 
-  private MutableEmbeddedDocument createEmbeddedDocument(final MutableDocument record, final String propertyName,
-                                                         final Map<String, Object> attributes) throws IOException {
-    MutableEmbeddedDocument embedded = null;
+  private boolean containsLinks(final Object value) {
+    if (RID.is(value)) {
+      final RID rid = value instanceof RID r ? r : new RID(value.toString());
+      if (rid.getBucketId() >= 0 && edgeBuckets.get(rid.getBucketId()))
+        linkedEdges.add(rid);
+      return true;
+    }
 
-    // DOCUMENT, VERTEX, EDGE
-    final String className = (String) attributes.remove("@class");
+    boolean found = false;
+    if (value instanceof Map<?, ?> map) {
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        if (!(entry.getKey() instanceof String name && name.startsWith("@")) && containsLinks(entry.getValue()))
+          found = true;
+    } else if (value instanceof List<?> list) {
+      for (final Object item : list)
+        if (containsLinks(item))
+          found = true;
+    } else if (value instanceof EmbeddedDocument embedded)
+      // A BATCH THAT IS RETRIED FINDS THE EMBEDDED DOCUMENTS ITS FIRST ATTEMPT PUT IN THE PARSER'S LISTS AND MAPS (toEmbedded())
+      found = containsLinks(embedded.propertiesAsMap());
+    return found;
+  }
+
+  /**
+   * Turns an embedded document of the export (an object with `@class` and no `@rid`) into an embedded document of that type,
+   * wherever it is: in a property, a list, a map or another embedded document. An object with `@type` but no `@class` is an
+   * embedded document without a class, which becomes a map without the metadata of the export. Lists and maps are converted in
+   * place: they are the parser's own, and a batch is written by the one thread that parsed it. The owner is the vertex, the document
+   * or the edge being created.
+   */
+  private Object toEmbedded(final Document owner, final String propertyName, final Object value) {
+    if (value instanceof Map<?, ?> map) {
+      if (map.containsKey("@class") && !map.containsKey(RID_PROPERTY))
+        return createEmbeddedDocument(owner, propertyName, (Map<String, Object>) map);
+
+      final Map<Object, Object> entries = (Map<Object, Object>) map;
+      if (entries.containsKey(Property.TYPE_PROPERTY) && !entries.containsKey(RID_PROPERTY))
+        entries.keySet().removeIf(key -> key instanceof String name && name.startsWith("@"));
+      entries.replaceAll((key, entry) -> toEmbedded(owner, propertyName, entry));
+    } else if (value instanceof List<?> list)
+      ((List<Object>) list).replaceAll(item -> toEmbedded(owner, propertyName, item));
+    return value;
+  }
+
+  private MutableEmbeddedDocument createEmbeddedDocument(final Document owner, final String propertyName,
+                                                         final Map<String, Object> attributes) {
+    final String className = (String) attributes.get("@class");
 
     incrementRecordByClass(className);
     context.parsed.incrementAndGet();
 
-    if (!excludeClasses.contains(className)) {
-      embedded = record.newEmbeddedDocument(className, propertyName);
+    if (excludeClasses.contains(className))
+      return null;
 
-      for (final Map.Entry<String, Object> entry : attributes.entrySet()) {
-        final String attrName = entry.getKey();
-        if (attrName.startsWith("@"))
-          continue;
+    final MutableEmbeddedDocument embedded = ((DatabaseInternal) database).newEmbeddedDocument(
+        new EmbeddedModifierProperty(owner, propertyName), className);
 
-        final Object attrValue = entry.getValue();
+    for (final Map.Entry<String, Object> entry : attributes.entrySet()) {
+      final String attrName = entry.getKey();
+      if (attrName.startsWith("@"))
+        continue;
 
-        if (attrValue != null)
-          embedded.set(attrName, attrValue);
-      }
-
-      context.createdEmbeddedDocuments.incrementAndGet();
+      final Object attrValue = toEmbedded(embedded, attrName, entry.getValue());
+      if (attrValue != null)
+        embedded.set(attrName, attrValue);
     }
 
+    context.createdEmbeddedDocuments.incrementAndGet();
     return embedded;
   }
 
@@ -1098,7 +1233,41 @@ public class OrientDBImporter {
 
     final Vertex sourceVertex = (Vertex) database.lookupByRID(newOut, false);
 
-    sourceVertex.newEdge(className, newIn, properties);
+    // BEFORE THE PROPERTIES ARE CONVERTED: THE CONVERSION REPLACES THE EMBEDDED DOCUMENTS OF THE PARSER'S LISTS AND MAPS IN PLACE
+    final boolean edgeContainsLinks = containsLinks(properties, false, false);
+
+    // THE PROPERTIES ARE SET ON THE EDGE BEFORE ITS ONE SAVE, BECAUSE AN EMBEDDED DOCUMENT OF THE EXPORT IS BUILT ON ITS OWNER: PASSED
+    // AS VALUES, THE OBJECT OF THE EXPORT WAS READ AS AN EMBEDDED DOCUMENT OF TYPE 'd' AND FAILED THE IMPORT (issue #14896). THIS IS
+    // THE ENGINE'S OWN ENTRY POINT FOR PROPERTIES THAT NEED THE EDGE TO BE BUILT, AND THE SAME GraphEngine.createEdge() Vertex.newEdge()
+    // ENDS IN: SAME LISTENERS, SAME INDEX UPDATES, BOTH SIDES OF A BIDIRECTIONAL TYPE WIRED
+    final MutableEdge edge = ((DatabaseInternal) database).getGraphEngine().newEdgeInitializedReportingVeto(sourceVertex, className,
+        newIn, newEdge -> {
+          for (final Map.Entry<String, Object> property : properties.entrySet()) {
+            final Object value = property.getValue();
+            final Object converted = toEmbedded(newEdge, property.getKey(), value);
+            // AN EMBEDDED DOCUMENT OF AN EXCLUDED CLASS IS LEFT OUT, AS IN A VERTEX OR A DOCUMENT
+            if (converted != null || value == null)
+              newEdge.set(property.getKey(), converted);
+          }
+        });
+    if (edge == null)
+      // WHAT Vertex.newEdge() RAISES FOR AN EDGE A LISTENER REFUSED
+      throw RecordVetoedException.ofCreateEdge(className, sourceVertex, newIn);
+
+    final RID edgeRID = edge.getIdentity();
+
+    // A LINK TO THIS EDGE NEEDS ITS NEW RID. ONLY THE EDGES SOMETHING LINKS TO ARE MAPPED: MAPPING THEM ALL WOULD GROW THE MAP OF
+    // THE VERTICES, WHICH EVERY EDGE OF THIS PASS LOOKS UP TWICE
+    if (!linkedEdges.isEmpty() && attributes.get(RID_PROPERTY) instanceof String rid) {
+      final RID originalRID = new RID(rid);
+      if (linkedEdges.contains(originalRID))
+        compressedRecordsRidMap.put(originalRID, edgeRID);
+    }
+
+    if (edgeContainsLinks) {
+      documentsWithLinksToUpdate.add(edgeRID);
+      context.documentsWithLinksToUpdate.set(documentsWithLinksToUpdate.size());
+    }
 
     context.createdEdges.incrementAndGet();
 
@@ -1578,6 +1747,9 @@ public class OrientDBImporter {
       case 2:
         t = database.getSchema().buildEdgeType().withName(className).withTotalBuckets(bucketsPerType).create();
         edgeClasses.add(className);
+        for (final int bucketId : classInfo.clusterIds)
+          if (bucketId >= 0)
+            edgeBuckets.set(bucketId);
         break;
 
       default:

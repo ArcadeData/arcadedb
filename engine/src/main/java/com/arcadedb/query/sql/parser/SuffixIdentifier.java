@@ -36,6 +36,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -62,8 +63,9 @@ public class SuffixIdentifier extends SimpleNode {
    * Key of the {@link CommandContext#getCachedValue(String) cached value} a caller sets to have a record attribute evaluated
    * with no record refused instead of answered null. Any value refuses the read of the attribute from a record, the one that
    * failed before issue #12795: the evaluation of a property default value sets it to keep failing (issue #6134). The value
-   * {@link #IN_EVERY_READ} also refuses the read from a row, which has always been null with no row: a planner sets it to
-   * learn whether an expression reads a record attribute at all.
+   * {@link #IN_EVERY_READ} also refuses the read from a row, which has always been null with no row, and the read of a property
+   * (not a context variable) with no record: a planner sets it to learn whether an expression reads the record at all (issue
+   * #13423).
    */
   public static final String RECORD_ATTRIBUTE_NEEDS_RECORD = "SuffixIdentifier.recordAttributeNeedsRecord";
 
@@ -121,7 +123,8 @@ public class SuffixIdentifier extends SimpleNode {
   private static boolean isContextVariable(final String name) {
     // THE FIRST CHARACTER FIRST: THIS RUNS FOR EVERY PROPERTY AN EXPRESSION READS, AND A PROPERTY NAME RARELY STARTS WITH
     // EITHER: THE startsWith() OF THE 16-CHARACTER SUB-QUERY PREFIX RUNS ONLY FOR A NAME THAT COULD BE ONE (ISSUE #9496)
-    return isDollarName(name) || !name.isEmpty() && name.charAt(0) == '_' && SubQueryCollector.isGeneratedAlias(name);
+    return isDollarName(name) || name != null && !name.isEmpty() && name.charAt(0) == '_' && SubQueryCollector.isGeneratedAlias(
+        name);
   }
 
   private static boolean isDollarName(final String name) {
@@ -185,6 +188,11 @@ public class SuffixIdentifier extends SimpleNode {
         }
       }
 
+      // A planner that asks whether an expression reads the record at all is told so for a property too: with no record it is
+      // null, and an expression can turn that null into a value no record holds (issue #13423)
+      if (currentRecord == null && !isContextVariable(varName) && probesEveryRead(context))
+        throw needsARecord("property '" + varName + "'");
+
       // Return null instead of the variable name for uninitialized variables (issue #1939)
       return null;
     }
@@ -224,6 +232,14 @@ public class SuffixIdentifier extends SimpleNode {
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, true);
+  }
+
+  /**
+   * @param readsTheRow false when the suffix reads a member of a value that is null (the {@code .term} of {@code $parent.$current.term}
+   *                    when {@code $current} is not set), which is no read of the row however the value was reached
+   */
+  private Object execute(final Result currentRecord, final CommandContext context, final boolean readsTheRow) {
     if (star) {
       return currentRecord;
     }
@@ -258,6 +274,10 @@ public class SuffixIdentifier extends SimpleNode {
         }
         return edgeEndpointIfUnshadowed(currentRecord, varName);
       }
+      // The arguments of a function are evaluated on a missing row: a property read there is refused to a caller that asks about
+      // every read of the row, as with no record (issue #13423)
+      if (readsTheRow && !isContextVariable(varName) && probesEveryRead(context))
+        throw needsARecord("property '" + varName + "'");
       return null;
     }
 
@@ -266,7 +286,7 @@ public class SuffixIdentifier extends SimpleNode {
     }
 
     // No row has always been null here. Only a caller that asks about every read is refused
-    if (recordAttribute != null && context != null && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ)
+    if (recordAttribute != null && readsTheRow && probesEveryRead(context))
       throw needsARecord(recordAttribute);
 
     return null;
@@ -278,8 +298,22 @@ public class SuffixIdentifier extends SimpleNode {
    * it is a {@link CommandSemanticException} and every protocol answers it as the caller's mistake (issue #12809).
    */
   private static CommandSemanticException needsARecord(final RecordAttribute recordAttribute) {
-    return new CommandSemanticException("The record attribute '" + recordAttribute.name
-        + "' cannot be resolved because there is no current record: the value must be a constant, not read from a record");
+    return needsARecord("record attribute '" + recordAttribute.name + "'");
+  }
+
+  /** The refusal of a read of the record ({@code what}: a property, a traversal) to a caller that asks about every read. */
+  public static CommandSemanticException needsARecord(final String what) {
+    return new CommandSemanticException(
+        "The " + what + " cannot be resolved because there is no current record: the value must be a constant, not read from a record");
+  }
+
+  /**
+   * Whether the caller evaluating with no record asks about every read of the record ({@link #IN_EVERY_READ}): then "no record"
+   * means none, so the implicit {@code $current} an expression falls back to (the row of the enclosing statement, in a sub-query)
+   * is not taken for it, and what would read the record is refused instead of answered null (issue #13423).
+   */
+  public static boolean probesEveryRead(final CommandContext context) {
+    return context != null && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ;
   }
 
   public Object execute(final Map currentRecord, final CommandContext context) {
@@ -398,7 +432,7 @@ public class SuffixIdentifier extends SimpleNode {
       case CommandContext commandContext -> execute(commandContext);
       case Iterable iterable -> execute(iterable, context);
       case Iterator iterator -> execute(iterator, context);
-      case null -> execute((Result) null, context);
+      case null -> execute((Result) null, context, false);
       default -> null; // TODO other cases?
     };
   }
@@ -569,6 +603,11 @@ public class SuffixIdentifier extends SimpleNode {
         map.remove(identifier.getStringValue());
       } else if (currentValue instanceof JSONObject json) {
         json.remove(identifier.getStringValue());
+      } else if (currentValue instanceof Collection<?> items) {
+        // REMOVE l.x, REMOVE l[0,1].x: the field goes from every item, as SELECT l.x reads it from every item (issue #14848). An
+        // item that is itself a collection is walked the same way, as SELECT l.x walks it; a scalar item is refused below
+        for (final Object item : items)
+          applyRemove(item, context);
       } else
         // A value that is not a MAP cannot lose a property: the removal was dropped in silence while the statement
         // answered "count: 1". It is refused cleanly now, like the write that cannot land (issue #14041).

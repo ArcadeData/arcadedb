@@ -20,12 +20,12 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
@@ -378,7 +378,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     if (index == null)
       // The planner picked an index that the schema no longer offers. Returning an empty result
       // set here would silently drop rows the query must return, so fail instead.
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
 
     // The prefix values are shared by every seek; only the leading value varies over an IN-list. A RID spelled as text is sought

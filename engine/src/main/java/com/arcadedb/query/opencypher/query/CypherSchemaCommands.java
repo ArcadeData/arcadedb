@@ -29,6 +29,7 @@ import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.ConstraintKind;
+import com.arcadedb.query.opencypher.ast.CypherDDLStatement.IndexKind;
 import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement.ConstraintFilter;
@@ -213,7 +214,7 @@ public final class CypherSchemaCommands {
       constraints.add(new Constraint(entry.name(), neoType, entityType, label, entry.properties(),
           index != null ? entry.name() : null, propertyType,
           createStatement(entry.name(), edge, label, entry.properties(), requirement(kind, propertyType)),
-          index != null ? indexOptions(index) : null));
+          index != null ? indexOptions(type, index) : null));
     }
 
     for (final TypeIndex index : type.getAllIndexes(false)) {
@@ -221,7 +222,7 @@ public final class CypherSchemaCommands {
         continue;
       final List<String> properties = index.getPropertyNames();
       constraints.add(new Constraint(index.getName(), constraintType(ConstraintKind.UNIQUE, edge), entityType, label, properties,
-          index.getName(), null, createStatement(index.getName(), edge, label, properties, "IS UNIQUE"), indexOptions(index)));
+          index.getName(), null, createStatement(index.getName(), edge, label, properties, "IS UNIQUE"), indexOptions(type, index)));
     }
 
     for (final Property property : type.getProperties()) {
@@ -411,7 +412,7 @@ public final class CypherSchemaCommands {
       for (final TypeIndex index : type.getAllIndexes(false)) {
         if (spanned.contains(index.getName()) || !visited.add(index.getName()))
           continue;
-        final String neoType = indexType(index);
+        final String neoType = indexType(type, index);
         if (statement.getIndexType() != null && !statement.getIndexType().equals(neoType))
           continue;
         // The index a constraint enforces through is that constraint's, and Neo4j lists it under the constraint's name, with the
@@ -434,7 +435,7 @@ public final class CypherSchemaCommands {
     }
     for (final MultiTypeIndexes.Entry entry : logicalEntries) {
       final List<TypeIndex> members = MultiTypeIndexes.resolve(database.getSchema(), entry.name());
-      final String neoType = indexType(members.getFirst());
+      final String neoType = indexType(database.getSchema().getType(members.getFirst().getTypeName()), members.getFirst());
       if (statement.getIndexType() != null && !statement.getIndexType().equals(neoType))
         continue;
       found.add(new Object[] { members.getFirst(), neoType, entry.relationship(), entry.labels(), null, entry.name(), null });
@@ -453,12 +454,13 @@ public final class CypherSchemaCommands {
       final boolean ready = index.isOnline();
       // one missing a bucket's sub-index is not being populated: it stays unusable until REBUILD INDEX (#11303)
       final String state = ready ? "ONLINE" : index.isComplete() ? "POPULATING" : "FAILED";
+      final DocumentType holder = database.getSchema().getType(index.getTypeName());
       final List<Object> row = new ArrayList<>(Arrays.asList(id++, name, state, ready ? 100.0 : 0.0,
           neoType, edge ? "RELATIONSHIP" : "NODE", labels, new ArrayList<>(index.getPropertyNames()),
-          indexProvider(index), owner, null, null));
+          indexProvider(holder, index), owner, null, null));
       if (allColumns) {
         row.add(null);
-        row.add(indexOptions(index));
+        row.add(indexOptions(holder, index));
         row.add("");
         row.add(o[6] != null ? o[6] : indexCreateStatement(index, name, neoType, edge, labels, indexConfig(index)));
       }
@@ -479,10 +481,10 @@ public final class CypherSchemaCommands {
     return owners;
   }
 
-  /** The {@code options} of a constraint's index, as {@code SHOW INDEXES} lists them for that index. */
-  private static Map<String, Object> indexOptions(final TypeIndex index) {
+  /** The {@code options} of an index of the type, as {@code SHOW INDEXES} lists them, and as a constraint's index is listed. */
+  private static Map<String, Object> indexOptions(final DocumentType type, final TypeIndex index) {
     final Map<String, Object> indexConfig = indexConfig(index);
-    return Map.of("indexProvider", indexProvider(index), "indexConfig", indexConfig != null ? indexConfig : Map.of());
+    return Map.of("indexProvider", indexProvider(type, index), "indexConfig", indexConfig != null ? indexConfig : Map.of());
   }
 
   /**
@@ -550,13 +552,24 @@ public final class CypherSchemaCommands {
     return statement.toString();
   }
 
-  /** The Neo4j type of the index: a FULL_TEXT index over trigrams is the one a {@code CREATE TEXT INDEX} built (issue #13472). */
-  private static String indexType(final TypeIndex index) {
-    return TextTrigramAnalyzer.isTextIndex(index) ? "TEXT" : indexType(index.getType());
+  /**
+   * The Neo4j type of the index: a FULL_TEXT index over trigrams is the one a {@code CREATE TEXT INDEX} built (issue #13472)
+   * and an LSM_TREE a {@code CREATE POINT INDEX} built is the point index the statement asked for (issue #14107).
+   */
+  private static String indexType(final DocumentType type, final TypeIndex index) {
+    if (TextTrigramAnalyzer.isTextIndex(index))
+      return "TEXT";
+    if (CypherIndexKinds.kindOf(type, index.getName()) == IndexKind.POINT)
+      return "POINT";
+    return indexType(index.getType());
   }
 
-  private static String indexProvider(final TypeIndex index) {
-    return TextTrigramAnalyzer.isTextIndex(index) ? "text-2.0" : indexProvider(index.getType());
+  private static String indexProvider(final DocumentType type, final TypeIndex index) {
+    if (TextTrigramAnalyzer.isTextIndex(index))
+      return "text-2.0";
+    if (CypherIndexKinds.kindOf(type, index.getName()) == IndexKind.POINT)
+      return "point-1.0";
+    return indexProvider(index.getType());
   }
 
   private static String indexType(final Schema.INDEX_TYPE type) {

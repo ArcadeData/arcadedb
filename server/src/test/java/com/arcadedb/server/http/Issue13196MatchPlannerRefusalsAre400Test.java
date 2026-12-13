@@ -78,12 +78,13 @@ class Issue13196MatchPlannerRefusalsAre400Test extends BaseGraphServerTest {
   }
 
   @Test
-  void anAliasReadThroughMatchedBeforeItIsReachedAnswers400WithAMessageAndNoJavaClass() throws Exception {
+  void anAliasReadThroughMatchedThatNoNodeBindsAnswers400WithAMessageAndNoJavaClass() throws Exception {
     createFixtures();
 
-    // b reads $matched.c, which is only bound after b: it answered a raw UnsupportedOperationException under "Internal error"
+    // b reads $matched.zz, an alias no node of the pattern binds: it answered a raw UnsupportedOperationException under "Internal error".
+    // (A read of an alias bound later, $matched.c, stopped being a refusal when #13415 let a second root bind it)
     final Response response = assertRefused("MATCH {type: V13196, as: a, where: (k = 'x')}.out('Link13196'){as: b, "
-        + "where: ($matched.a.k = 'x' AND $matched.c.k = 'y')}.out(){as: c} RETURN a", CANNOT_BE_EVALUATED);
+        + "where: ($matched.a.k = 'x' AND $matched.zz.k = 'y')}.out(){as: c} RETURN a", CANNOT_BE_EVALUATED);
 
     assertThat(response.body).doesNotContain("UnsupportedOperationException");
   }

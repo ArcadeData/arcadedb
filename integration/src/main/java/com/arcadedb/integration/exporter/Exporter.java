@@ -41,6 +41,14 @@ public class Exporter {
     settings.parseParameters(args);
   }
 
+  /**
+   * Exports a database the caller holds open, which is left open.
+   * <p>
+   * Call {@link #exportDatabase()} on a thread with no transaction open on that database: the export writes the database as
+   * committed and does not preserve a transaction of the calling thread (the JSONL format rolls it back, GraphML and GraphSON
+   * refuse to run inside one). The {@code EXPORT DATABASE} statement runs the export on a thread of its own for this reason
+   * (issue #14622).
+   */
   public Exporter(final Database database, final String file) {
     this.database = (DatabaseInternal) database;
     this.settings.file = file;

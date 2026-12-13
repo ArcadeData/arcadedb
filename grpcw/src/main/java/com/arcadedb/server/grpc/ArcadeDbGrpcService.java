@@ -125,6 +125,7 @@ import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
@@ -152,7 +153,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -291,8 +291,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // Database connection pool
   private final Map<String, Database> databasePool = new ConcurrentHashMap<>();
 
-  // Track highest acknowledged chunk per session for idempotency
+  // Track highest answered chunk (applied or failed) per session for idempotency
   private final Map<String, Long> sessionWatermark = new ConcurrentHashMap<>();
+
+  /** The {@code InsertError} code of the acknowledgement of a replayed chunk that had been answered as failed (issue #15386). */
+  static final String CHUNK_ALREADY_FAILED = "CHUNK_ALREADY_FAILED";
 
   // ArcadeDB server reference (optional, for accessing existing databases)
   private final ArcadeDBServer arcadeServer;
@@ -604,6 +607,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private static boolean isUnknownSuppliedTransaction(final String txId, final TransactionContext txCtx) {
     return txCtx == null && txId != null && !txId.isBlank();
+  }
+
+  /**
+   * True when an ExecuteCommand's inline transaction context asks for a transaction around the call ({@code begin}, or the
+   * {@code commit} or {@code rollback} that ends one). A context with none of them (empty, only the {@code read_only} or
+   * {@code timeout_ms} hint, only {@code database}, or a blank id) asks for nothing and runs like a request without the
+   * field, in the per-call transaction: it used to run in no transaction at all, so a failing script kept its earlier
+   * statements (issue #14925).
+   * <p>
+   * The flags are read by {@link #opensCallTransaction}, the one test of "the client asked for a transaction around the call":
+   * the transaction {@code executeCommandInternal} begins and the one the retry wrapper stays out of are then the same by
+   * construction.
+   */
+  private static boolean asksForCallTransaction(final ExecuteCommandRequest req) {
+    return req.hasTransaction() && opensCallTransaction(req.getTransaction());
   }
 
   /**
@@ -1129,12 +1147,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * attempts, exactly as the HTTP handler does (issue #10942); {@code ABORTED} reaches the client only once they are used up.
    * <p>
    * Re-running is safe for the reason it is safe over HTTP: each failed attempt has rolled its own transaction back before the
-   * exception leaves {@code LocalDatabase.transaction}, so the next one starts from committed state. A command that carries a
-   * transaction in the request, or runs inside one already active, is never retried: the retry would discard work the
-   * client owns.
+   * exception leaves {@code LocalDatabase.transaction}, so the next one starts from committed state. A command whose request
+   * asks for a transaction ({@link #asksForCallTransaction}), or that runs inside one already active, is never retried: the
+   * retry would discard work the client owns.
    */
   private ExecuteCommandResponse executeCommandWithRetries(final ExecuteCommandRequest req, final long t0, final Database db) {
-    if (req.hasTransaction() || db.isTransactionActive())
+    // A commit or rollback flag without begin stays out of the retry wrapper on purpose, like begin: it opens the client-managed
+    // transaction of the call (issue #14203), which the wrapper's own transaction would replace and its retry re-run
+    if (asksForCallTransaction(req) || db.isTransactionActive())
       return executeCommandInternal(req, t0, db, false);
 
     // LocalDatabase.transaction() owns the retry loop: the rollback between attempts and the jittered back-off that keeps
@@ -1183,15 +1203,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): hasTx = %s tx = %s isExternal = %s",
           hasTx, tx, isExternalTransaction);
 
-      // Auto-wrap in a tx if the client didn't send a tx and none is active (only for non-external)
+      // Auto-wrap in a tx if the client didn't ask for one and none is active (only for non-external)
       final boolean activeAtEntry = db.isTransactionActive();
-      final boolean autoWrap = !isExternalTransaction && !hasTx && !activeAtEntry;
+      final boolean callTransaction = asksForCallTransaction(req);
+      final boolean autoWrap = !isExternalTransaction && !callTransaction && !activeAtEntry;
 
       if (isExternalTransaction) {
         // Transaction already started via beginTransaction() - don't begin again
         LogManager.instance().log(this, Level.FINE,
             "executeCommandInternal(): external transaction - tx already active, not beginning");
-      } else if (hasTx && opensCallTransaction(tx)) {
+      } else if (callTransaction) {
         db.begin();
         // The client asked for this transaction and ends it with its own commit/rollback flag: an HA replica runs the
         // statement in it rather than forwarding it, which would commit it on the leader whatever the flag says (#10040)
@@ -5215,9 +5236,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final AtomicReference<InsertContext> ref = new AtomicReference<>();
     final AtomicBoolean cancelled = new AtomicBoolean(false);
     final AtomicBoolean started = new AtomicBoolean(false);
-    // Issue #15236: the highest chunk_seq this stream has acknowledged for a chunk it applied or tried, to refuse a sequence
-    // that skips ahead. Per stream, like the session itself
-    final AtomicLong answeredSeq = new AtomicLong();
+    // Issue #15386: the sequences of the chunks this stream answered as failed. Such a chunk spends its sequence (the watermark
+    // moves to it) but its rows were not all applied, so a replay of it must not be answered like the replay of an applied one.
+    // One bit per chunk, only touched on the stream's own executor thread
+    final BitSet failedChunks = new BitSet();
     // Issue #6795: the external TransactionContext resolved from Start.transaction, if any. CHUNK dispatches
     // its insertRows() call onto this transaction's own dedicated executor (mirroring insertStream/bulkInsert),
     // since the ArcadeDB transaction begun there is bound via ThreadLocal to that executor's thread, not to
@@ -5405,24 +5427,33 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   throw Status.INVALID_ARGUMENT.withDescription(
                       "insertBidirectional: chunk_seq must be 1 or more (1, 2, 3, ...), got " + c.getChunkSeq()).asRuntimeException();
 
-                // A sequence that skips ahead of the one due next is refused, as the /ws insert session does (issue #15236): the
-                // watermark follows what is applied, so chunk 3 sent before chunk 2 moved it to 3 and chunk 2 then read as a
-                // replay below it, its rows dropped with a successful-looking acknowledgement. The one due next follows the last
-                // chunk ANSWERED, applied or failed: a failed chunk is acknowledged as failed and the session goes on with the
-                // chunk after it (issue #12130), though the watermark stays below it
-                final long answered = answeredSeq.get();
-                if (c.getChunkSeq() > answered + 1)
-                  throw Status.INVALID_ARGUMENT.withDescription(
-                      "insertBidirectional: chunk " + c.getChunkSeq() + " skips ahead: the session has answered up to chunk " + answered
-                          + " and expects " + (answered + 1) + " next. Chunk sequences must be contiguous from 1").asRuntimeException();
-
-                // idempotent replay guard
+                // The watermark is the last chunk ANSWERED, applied or failed: a failed chunk is acknowledged as failed and the
+                // session goes on with the chunk after it (issue #12130), so it spends its sequence like an applied one. Were it
+                // left below the watermark, the next chunk would move the watermark past it and a replay of it would read as a
+                // replay of an applied chunk, its rows dropped with a successful-looking acknowledgement (issue #15386), or, for a
+                // chunk that failed part way, would apply the rows that had committed a second time (issue #12576)
                 final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
 
-                if (c.getChunkSeq() <= hi) {
+                // A sequence that skips ahead of the one due next is refused, as the /ws insert session does (issue #15236): chunk
+                // 3 sent before chunk 2 moved the watermark to 3 and chunk 2 then read as a replay below it, its rows dropped
+                if (c.getChunkSeq() > hi + 1)
+                  throw Status.INVALID_ARGUMENT.withDescription(
+                      "insertBidirectional: chunk " + c.getChunkSeq() + " skips ahead: the session has answered up to chunk " + hi
+                          + " and expects " + (hi + 1) + " next. Chunk sequences must be contiguous from 1").asRuntimeException();
 
-                  out.onNext(InsertResponse.newBuilder().setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId)
-                      .setChunkSeq(c.getChunkSeq()).setInserted(0).setUpdated(0).setIgnored(0).setFailed(0).build()).build());
+                // idempotent replay guard
+                if (c.getChunkSeq() <= hi) {
+                  // A replay of a chunk that was answered as failed applies nothing either, and says so: its rows were not all
+                  // stored, and the client resends the ones its acknowledgement listed as failed under a new sequence
+                  final BatchAck.Builder replay = BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
+                      .setInserted(0).setUpdated(0).setIgnored(0).setFailed(0);
+                  if (failedChunks.get(Math.toIntExact(c.getChunkSeq())))
+                    replay.setFailed(c.getRowsCount()).addErrors(InsertError.newBuilder().setRowIndex(-1).setCode(CHUNK_ALREADY_FAILED)
+                        .setField("").setMessage("insertBidirectional: chunk " + c.getChunkSeq() + " was already answered as failed, "
+                            + "so its sequence is spent and a replay applies nothing. Resend the rows its acknowledgement lists as "
+                            + "failed under a new chunk_seq").build());
+
+                  out.onNext(InsertResponse.newBuilder().setBatchAck(replay.build()).build());
 
                   call.request(1);
                   return;
@@ -5450,7 +5481,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                     insertRows(ctx, c.getRowsList().iterator(), perChunk);
                   ctx.totals.add(perChunk);
                   sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
-                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
+                  // Applied, but with rows that failed (a duplicate caught at save, a missing key): answered as failed in part, so
+                  // the replay is not a zero-count success either. A chunk whose rows all went in stays a plain replay
+                  if (perChunk.failed > 0)
+                    failedChunks.set(Math.toIntExact(c.getChunkSeq()));
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -5486,9 +5520,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   ctx.totals.received += notApplied;
                   recordTransactionFailure(ctx.totals, ctx, notApplied, error);
                   recordTransactionFailure(perChunk, ctx, notApplied, error);
-                  // intentionally do not advance watermark on failure; client may replay safely. The chunk is answered all the
-                  // same, so the one after it is the next due
-                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
+                  // The chunk is answered all the same, so its sequence is spent: the watermark moves to it and the one after it is
+                  // the next due. A replay of it is not applied (the rows that committed before the failure stand, the others are
+                  // reported failed to be resent under a new sequence) and is answered as a failure, see the replay guard above
+                  sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
+                  failedChunks.set(Math.toIntExact(c.getChunkSeq()));
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())

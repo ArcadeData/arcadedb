@@ -130,6 +130,56 @@ public class SubqueryStep extends AbstractExecutionStep {
   private OperationHeapLimit collectedHeapLimit;
   // THE ROWS OF AN IN TRANSACTIONS BATCH, MERGED AND WAITING TO BE SERVED
   private OperationHeapLimit servedHeapLimit;
+  // THE STEPS AFTER THIS ONE THAT ASKED WHAT THE BATCHES OF IN TRANSACTIONS COMMIT (ISSUE #14803): NULL UNTIL ONE ASKS, SO A
+  // STATEMENT WITH NO SUCH STEP COLLECTS NOTHING
+  private List<CommittedBatches> committedBatchesWatchers;
+
+  /**
+   * What the batches of {@code CALL { } IN TRANSACTIONS} committed since the step that watches them last looked (issue #14803).
+   * A chained MATCH after the CALL keeps the candidates it scanned for an earlier row (issue #6602), and the rows of a later batch
+   * reach it once that batch committed: it reads here that its copies are a version behind, and which vertices the batches
+   * created. Only what the batches wrote is reported, never what the clauses after the MATCH wrote for an earlier row, which is
+   * what the MATCH keeps its candidates not to see.
+   * <p>
+   * It is held by the two steps and not on the command context: a variable of the context that is not set is looked up in the
+   * global variables of the database, which a client can write.
+   */
+  public static final class CommittedBatches {
+    private       boolean   moved;
+    private final List<RID> createdVertices = new ArrayList<>();
+
+    private void committed(final List<RID> created) {
+      moved = true;
+      createdVertices.addAll(created);
+    }
+
+    /** Whether a batch that wrote something committed since {@link #seen()}. */
+    boolean moved() {
+      return moved;
+    }
+
+    /** The vertices the batches created since {@link #seen()}, in creation order: the list itself, for the watching step to read. */
+    List<RID> createdVertices() {
+      return createdVertices;
+    }
+
+    void seen() {
+      moved = false;
+      createdVertices.clear();
+    }
+  }
+
+  /** Whether this is a {@code CALL { } IN TRANSACTIONS}, which commits its batches while the statement runs. */
+  public boolean isInTransactions() {
+    return subqueryClause.isInTransactions();
+  }
+
+  /** Reports to {@code watcher} every batch that commits a write from now on. */
+  public void watchCommittedBatches(final CommittedBatches watcher) {
+    if (committedBatchesWatchers == null)
+      committedBatchesWatchers = new ArrayList<>(1);
+    committedBatchesWatchers.add(watcher);
+  }
 
   /**
    * @param enclosing the predicates in force at the CALL, which selected the records a write of the body may target: the body checks
@@ -785,7 +835,17 @@ public class SubqueryStep extends AbstractExecutionStep {
   private void commitBatch() {
     final TransactionContext batch = database.getTransactionIfExists();
     final boolean wroteSomething = batch != null && !batch.hasChangedNothing();
+    // A chained MATCH after this step replays the scan it took for an earlier row, and is told what a batch committed since
+    // (issue #14803). The vertices are read from the transaction while it still has them, and handed over once it committed
+    List<RID> createdVertices = null;
+    if (wroteSomething && committedBatchesWatchers != null) {
+      createdVertices = new ArrayList<>();
+      batch.collectCreatedVertexIds(createdVertices);
+    }
     database.commit();
+    if (createdVertices != null)
+      for (int i = 0; i < committedBatchesWatchers.size(); i++)
+        committedBatchesWatchers.get(i).committed(createdVertices);
     final TransactionContext survivor = database.getTransactionIfExists();
     if (wroteSomething && survivor != null && survivor != batch)
       survivor.reportBatchBoundaryOfNestedTransaction();
@@ -985,9 +1045,10 @@ public class SubqueryStep extends AbstractExecutionStep {
     if (innerMayWrite)
       refreshWrittenBindings(outerRow);
     if (innerPlan == null) {
-      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
+      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings.
+      // The variables a scope clause imports are global to the body: a WITH of it that does not list them leaves them readable (issue #14315)
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
-          null, expressionEvaluator);
+          null, expressionEvaluator).withSeedGlobalToBody(subqueryClause.getScopeVariables() != null);
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports.
       // A UNION branch sees only its own imports, so it is checked only against the predicates on those (issue #14991)
       if (innerMayWrite) {

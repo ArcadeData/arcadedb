@@ -862,4 +862,98 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
       }
     }).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("FACETS v:").hasMessageNotContaining("BOUNDS");
   }
+
+  /*
+   * A literal the query wrote that is not a value of the property (a RANGES bound, a BOUNDS literal, NaN) is the caller's mistake as
+   * well: refused as a bad query (HTTP 400), never as an execution failure (HTTP 500). L counts from COLUMNAR indexes, P has none (its
+   * records are read by value, through the column of the declared type).
+   */
+  private void createLiteralSchema() {
+    for (final String type : new String[] { "L", "P" }) {
+      database.command("sql", "CREATE DOCUMENT TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".n LONG");
+      database.command("sql", "CREATE PROPERTY " + type + ".d DOUBLE");
+      database.command("sql", "CREATE PROPERTY " + type + ".dt DATETIME");
+    }
+    database.command("sql", "CREATE INDEX ON L (n) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON L (d) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON L (dt) COLUMNAR");
+    database.transaction(() -> {
+      for (final String type : new String[] { "L", "P" }) {
+        database.command("sql", "INSERT INTO " + type + " SET n = 1, d = 1.5, dt = '2022-01-01 00:00:00'");
+        database.command("sql", "INSERT INTO " + type + " SET n = 7, d = 7.5, dt = '2022-01-05 00:00:00'");
+      }
+    });
+    FacetOracle.awaitCaughtUp(database);
+  }
+
+  private void facetsOver(final String type, final String facets, final Map<String, Object> parameters) {
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + type + " FACETS " + facets, parameters)) {
+      rs.getFacets();
+    }
+  }
+
+  /** A facet over a match set that holds no bucket and no target type: no column converts its BOUNDS, their own type does. */
+  private void facetOverNothing(final FacetSpec facet) {
+    try (final MatchSet.Builder builder = MatchSet.builder((DatabaseInternal) database, 0, 0); final MatchSet empty = builder.build()) {
+      empty.setFacetFilterIndex(new int[] { -1 });
+      FacetExecutor.execute((DatabaseInternal) database, empty, List.of(facet), new BasicCommandContext());
+    }
+  }
+
+  // Regression: #13418
+  @Test
+  void rangeBoundThatIsNotAValueIsRefusedAsBadQuery() {
+    createLiteralSchema();
+    for (final String type : new String[] { "L", "P" })
+      for (final String[] property : new String[][] { { "n", "LONG" }, { "d", "DOUBLE" }, { "dt", "DATETIME" } })
+        assertThatThrownBy(() -> facetsOver(type, property[0] + " RANGES (['a', 'b') AS 'x')", Map.of())).as(type)
+            .isInstanceOf(CommandSQLParsingException.class)
+            .hasMessage("FACETS " + property[0] + ": the bound a is not a value of '" + property[0] + "' (" + property[1] + ")");
+  }
+
+  // Regression: #13418
+  @Test
+  void boundsLiteralThatIsNotAValueIsRefusedAsBadQuery() {
+    createLiteralSchema();
+    // converted by the column
+    for (final String type : new String[] { "L", "P" }) {
+      assertThatThrownBy(() -> facetsOver(type, "n HISTOGRAM FIXED 1 BOUNDS ['a', 'b']", Map.of())).as(type)
+          .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS n: the bound a is not a value of 'n' (LONG)");
+      assertThatThrownBy(() -> facetsOver(type, "d HISTOGRAM FIXED 0.5 BOUNDS ['a', 'b']", Map.of())).as(type)
+          .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS d: the bound a is not a value of 'd' (DOUBLE)");
+      assertThatThrownBy(() -> facetsOver(type, "dt HISTOGRAM FIXED '1d' BOUNDS ['a', 'b']", Map.of())).as(type)
+          .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS dt: the bound a is not a value of 'dt' (DATETIME)");
+    }
+    // converted by their own type
+    assertThatThrownBy(() -> facetOverNothing(histogram("n", "n", false, 1, null, 0, "a", "b")))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS n: the bound a is not a number");
+    assertThatThrownBy(() -> facetOverNothing(histogram("d", "d", false, 0.5d, null, 0, "a", "b")))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS d: the bound a is not a number");
+    assertThatThrownBy(() -> facetOverNothing(histogram("dt", "dt", false, "1d", null, 0, "a", "b")))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS dt: the bound a is not a date");
+  }
+
+  // Regression: #13418
+  @Test
+  void nanBoundIsRefusedAsBadQuery() {
+    createLiteralSchema();
+    final Map<String, Object> nan = Map.of("lo", Double.NaN, "hi", 10);
+    for (final String type : new String[] { "L", "P" }) {
+      assertThatThrownBy(() -> facetsOver(type, "n RANGES ([:lo, *) AS 'x')", nan)).as(type)
+          .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS n: NaN is not a bound");
+      assertThatThrownBy(() -> facetsOver(type, "d RANGES ([:lo, *) AS 'x')", nan)).as(type)
+          .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS d: the bound NaN is not a value of 'd' (DOUBLE)");
+      assertThatThrownBy(() -> facetsOver(type, "n HISTOGRAM FIXED 1 BOUNDS [:lo, :hi]", nan)).as(type)
+          .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS n: NaN is not a bound");
+      assertThatThrownBy(() -> facetsOver(type, "d HISTOGRAM FIXED 0.5 BOUNDS [:lo, :hi]", nan)).as(type)
+          .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS d: the bound NaN is not a value of 'd' (DOUBLE)");
+    }
+    assertThatThrownBy(() -> facetOverNothing(histogram("n", "n", false, 1, null, 0, Double.NaN, 10)))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS n: NaN is not a bound");
+    assertThatThrownBy(() -> facetOverNothing(histogram("d", "d", false, 0.5d, null, 0, Double.NaN, 10)))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS d: the bound NaN is not a number");
+    assertThatThrownBy(() -> facetOverNothing(histogram("dt", "dt", false, "1d", null, 0, Double.NaN, 10)))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessage("FACETS dt: NaN is not a bound");
+  }
 }

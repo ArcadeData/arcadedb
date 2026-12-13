@@ -361,8 +361,9 @@ final class CypherCommandBuilder {
 
   private CypherDDLStatement handleCreateIndex(final Cypher25Parser.CreateIndexContext ctx) {
     // The grammar supports: INDEX, RANGE INDEX, TEXT INDEX, POINT INDEX, VECTOR INDEX, LOOKUP INDEX, FULLTEXT INDEX.
-    // ArcadeDB maps the standard, RANGE and POINT indexes to LSM_TREE, VECTOR to LSM_VECTOR, FULLTEXT to FULL_TEXT and TEXT to a
-    // FULL_TEXT index over trigrams (issue #13472)
+    // ArcadeDB maps the standard and RANGE indexes to LSM_TREE, VECTOR to LSM_VECTOR, FULLTEXT to FULL_TEXT and TEXT to a
+    // FULL_TEXT index over trigrams (issue #13472). A POINT index is an LSM_TREE the schema reports as a point index, the
+    // kind the statement asked for being recorded on the type (issue #14107)
     if (ctx.createVectorIndex() != null)
       return handleCreateVectorIndex(ctx.createVectorIndex());
     if (ctx.createFulltextIndex() != null)
@@ -372,7 +373,7 @@ final class CypherCommandBuilder {
     if (ctx.createIndex_() != null)
       indexCtx = ctx.createIndex_();
     else
-      throw new CommandParsingException("Only standard, RANGE, TEXT, VECTOR and FULLTEXT index types are supported");
+      throw new CommandParsingException("Only standard, RANGE, TEXT, POINT, VECTOR and FULLTEXT index types are supported");
 
     // Extract optional index name
     final String indexName = literalName(indexCtx.symbolicNameOrStringParameter());
@@ -405,6 +406,14 @@ final class CypherCommandBuilder {
         throw new CommandParsingException("A TEXT index is on exactly one property, found " + propertyNames.size());
       return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null, indexName, labelName, propertyNames,
           ifNotExists, false, forRelationship, null, CypherDDLStatement.IndexKind.TEXT, null), indexCtx.symbolicNameOrStringParameter());
+    }
+
+    // A POINT index is on one property, as in Neo4j, whose POINT index has no composite form
+    if (ctx.POINT() != null) {
+      if (propertyNames.size() != 1)
+        throw new CommandParsingException("A POINT index is on exactly one property, found " + propertyNames.size());
+      return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null, indexName, labelName, propertyNames,
+          ifNotExists, false, forRelationship, null, CypherDDLStatement.IndexKind.POINT, null), indexCtx.symbolicNameOrStringParameter());
     }
 
     return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null,

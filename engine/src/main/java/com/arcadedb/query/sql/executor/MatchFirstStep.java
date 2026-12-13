@@ -32,7 +32,8 @@ public class MatchFirstStep extends AbstractExecutionStep {
   private final PatternNode           node;
   final         InternalExecutionPlan executionPlan;
   private final boolean               correlated;
-  // the context the sub-plan evaluates the node's where: in, where it leaves the $score of the row it answered (issue #14935)
+  // the context the sub-plan evaluates the node's where: in, where it leaves the $score and $similarity of the row it answered
+  // (issues #14935, #15398)
   private final CommandContext        planContext;
 
   Iterator<Result> iterator;
@@ -123,13 +124,14 @@ public class MatchFirstStep extends AbstractExecutionStep {
         if (iterator != null) {
           final Object prefetched = iterator.next();
           result.setProperty(getAlias(), prefetched);
-          // a prefetched row keeps the $score it was answered with: the prefetch evaluated every candidate before this one
-          if (node.bindsScore && prefetched instanceof Result row)
+          // a prefetched row keeps the $score and $similarity it was answered with: the prefetch evaluated every candidate before
+          // this one
+          if (node.bindsScoring() && prefetched instanceof Result row)
             MatchBindMatchedStep.copyScore(row, result);
         } else {
           result.setProperty(getAlias(), subResultSet.next());
-          if (node.bindsScore)
-            MatchBindMatchedStep.keepScore(result, planContext);
+          if (node.bindsScoring())
+            MatchBindMatchedStep.keepScore(result, planContext, node);
         }
 
         currentCount++;

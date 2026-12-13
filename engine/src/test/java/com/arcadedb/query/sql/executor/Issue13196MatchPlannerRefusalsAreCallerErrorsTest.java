@@ -77,10 +77,11 @@ class Issue13196MatchPlannerRefusalsAreCallerErrorsTest extends TestHelper {
   }
 
   @Test
-  void anAliasReadThroughMatchedBeforeItIsReachedIsRefused() {
-    // b reads $matched.c, which is only bound after b: nothing can start the schedule, the statement said something it cannot mean
+  void anAliasReadThroughMatchedThatNoNodeBindsIsRefused() {
+    // b reads $matched.zz, an alias no node of the pattern binds: nothing can start the schedule, the statement said something it cannot
+    // mean. (A read of an alias bound later, $matched.c, stopped being a refusal when #13415 let a second root bind it)
     assertRefused("MATCH {type: V13196, as: a, where: (k = 'x')}.out('Link13196'){as: b, "
-        + "where: ($matched.a.k = 'x' AND $matched.c.k = 'y')}.out(){as: c} RETURN a", CANNOT_BE_EVALUATED);
+        + "where: ($matched.a.k = 'x' AND $matched.zz.k = 'y')}.out(){as: c} RETURN a", CANNOT_BE_EVALUATED);
   }
 
   @Test

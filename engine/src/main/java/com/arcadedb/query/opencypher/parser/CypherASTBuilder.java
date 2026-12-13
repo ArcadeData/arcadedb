@@ -960,11 +960,14 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // Parse WHERE clause (applied after projection). A WHERE that repeats a grouping key reads the projected column
     // (issue #12245), as ORDER BY does below
     // The rewrite runs on the predicate as written, before the canonicalization that may reorder it (1 < n.id becomes
-    // n.id > 1), so it still matches a projected expression written the same way
+    // n.id > 1), so it still matches a projected expression written the same way.
+    // The operands are checked on the predicate as written, before the boolean simplifier folds `true OR x` away, as a
+    // MATCH WHERE is (issues #11760, #14913)
     WhereClause whereClause = null;
     if (ctx.whereClause() != null) {
-      final BooleanExpression parsed = ProjectedOrderByNormalizer.normalizeWhere(booleans.parsePredicate(ctx.whereClause().expression()),
-          items, distinct || aggregating);
+      final BooleanExpression written = booleans.parsePredicate(ctx.whereClause().expression());
+      BooleanOperandValidator.validateConditionOperands(written);
+      final BooleanExpression parsed = ProjectedOrderByNormalizer.normalizeWhere(written, items, distinct || aggregating);
       whereClause = new WhereClause((BooleanExpression) AST_REWRITER.rewrite(parsed));
     }
 

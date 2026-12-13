@@ -1493,6 +1493,59 @@ class GroupedVectorSearchTest {
     }
 
     /**
+     * Issue #14916: few groups with many members each. The widened caps admitted a group's members first-come in the one-bit
+     * order, so its nearest members - the nearest record of all among them - were turned away while farther ones held the
+     * slots, and the grouped answer lost a third of the rows the plain search of the same index finds. With a beam that
+     * covers the whole index the plain search is exact, and so must the grouped one be: the nearest 3 groups, each with its
+     * nearest 2 members. Of the records the walk can reach, that is: the plain search falls back to a scan when the graph
+     * leaves a record unreachable (issue #3722) and the grouped one does not, and which records the graph build leaves
+     * unreachable changes from one build to the next.
+     */
+    @Test
+    void groupedRecallMatchesThePlainSearchWithFewLargeGroups() {
+      final int records = 500;
+      createCorpus(records, 7);
+      final LSMVectorIndex index = bucketIndex();
+      final Function<RID, Object> groupOf = rid -> rid.asDocument().get("grp");
+
+      final Random random = new Random(14916);
+      for (int q = 0; q < 20; q++) {
+        final float[] query = unit(random);
+        final List<RID> exactOrder = exactOrder(query);
+
+        final List<RID> plain = rids(index.findNeighborsFromVector(query, 6, records, null));
+        assertThat(plain).as("precondition: the plain search is exact with a beam over the whole index")
+            .containsExactlyInAnyOrderElementsOf(exactOrder.subList(0, 6));
+
+        // Every record the walk reaches from this query: each of the 7 groups can hold all of them
+        final Set<RID> reachable = new HashSet<>(
+            rids(index.findNeighborsFromVectorGrouped(query, 7, records, records, null, groupOf)));
+        assertThat(reachable.size()).as("the walk reaches almost every record").isGreaterThan(records * 9 / 10);
+        final GroupAdmissionState admission = new GroupAdmissionState(3, 2);
+        final List<RID> expected = new ArrayList<>();
+        for (final RID rid : exactOrder)
+          if (reachable.contains(rid) && !admission.isFull() && admission.admit(groupOf.apply(rid)))
+            expected.add(rid);
+
+        final List<RID> grouped = rids(index.findNeighborsFromVectorGrouped(query, 3, 2, records, null, groupOf));
+        assertThat(grouped).as("query %d", q).containsExactlyInAnyOrderElementsOf(expected);
+
+        // The second phase of a multi-bucket merge asks for fixed groups, and its walk stopped as soon as those few groups
+        // held their widened caps
+        final Set<Object> fixedGroups = Set.of(0, 3, 5);
+        final GroupAdmissionState fixedAdmission = new GroupAdmissionState(fixedGroups, 2);
+        final List<RID> expectedFixed = new ArrayList<>();
+        for (final RID rid : exactOrder)
+          if (reachable.contains(rid) && !fixedAdmission.isFull() && fixedAdmission.admit(groupOf.apply(rid)))
+            expectedFixed.add(rid);
+
+        final List<RID> restricted = rids(
+            index.findNeighborsFromVectorForGroups(query, fixedGroups, 2, records, null, groupOf, Float.POSITIVE_INFINITY));
+        assertThat(restricted).as("query %d, groups %s", q, fixedGroups).containsExactlyInAnyOrderElementsOf(expectedFixed);
+      }
+    }
+
+    /**
      * Groups with several members: every row carries its exact distance, no group exceeds its cap, and the members of each
      * group are its nearest ones among the rows reranked.
      */
@@ -1625,6 +1678,22 @@ class GroupedVectorSearchTest {
       for (int i = 0; i < k; i++)
         top.add(all.get(i).getKey());
       return top;
+    }
+
+    private List<RID> exactOrder(final float[] query) {
+      final List<Map.Entry<RID, float[]>> all = new ArrayList<>(vectors.entrySet());
+      all.sort((a, b) -> Double.compare(l2(query, a.getValue()), l2(query, b.getValue())));
+      final List<RID> order = new ArrayList<>(all.size());
+      for (final Map.Entry<RID, float[]> entry : all)
+        order.add(entry.getKey());
+      return order;
+    }
+
+    private static List<RID> rids(final List<Pair<RID, Float>> answer) {
+      final List<RID> rids = new ArrayList<>(answer.size());
+      for (final Pair<RID, Float> row : answer)
+        rids.add(row.getFirst());
+      return rids;
     }
 
     private static int overlap(final List<Pair<RID, Float>> answer, final Set<RID> truth) {
