@@ -20,12 +20,12 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
@@ -267,7 +267,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
               // every key of the seek is read with its records against ONE committed state, so a commit that deletes and
               // re-creates a key cannot make it vanish or appear twice, nor serve a slot it freed for two keys (#9397). The records of
               // up to ConsistentKeyLookup.MAX_ENTRIES entries are loaded up front, which a LIMIT may not need: the price of one state
-              cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
+              cursor = ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, seekKeys);
               if (cursor != null) {
                 seekIndex = seekKeys.size();
                 continue;
@@ -378,7 +378,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     if (index == null)
       // The planner picked an index that the schema no longer offers. Returning an empty result
       // set here would silently drop rows the query must return, so fail instead.
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
 
     // The prefix values are shared by every seek; only the leading value varies over an IN-list. A RID spelled as text is sought
@@ -523,7 +523,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
 
   /**
    * A key covering every index property identifies at most one entry per RID; a shorter one matches a contiguous range of the
-   * ordered index, which only the range cursor can walk.
+   * ordered index, which only the range cursor can walk. Both read through the guarded readers: an index a concurrent CREATE,
+   * REBUILD or DROP INDEX is changing answers short with no error otherwise (issue #14062).
    */
   private static IndexCursor openCursor(final TypeIndex index, final boolean wholeKey, final boolean widened, final Object[] key) {
     if (widened) {
@@ -531,10 +532,10 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       // The keys the value narrows to lie between the decimals next to it: the equality of the query evaluated on each vertex keeps
       // the ones it is equal to
       if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
-        return index.range(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
+        return index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
             FloatingKeyBound.widenedDecimals(keyTypes, key, true), true);
     }
-    return wholeKey ? index.get(key) : index.range(true, key, true, key, true);
+    return wholeKey ? index.getForQuery(key) : index.rangeForQuery(true, key, true, key, true);
   }
 
   /**
@@ -549,7 +550,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * <p>
    * The refusals of {@link #resolveSeek} ("re-plan the query", an index the schema no longer offers) and a timeout are not
    * caught: the plan was built from the schema this call reads, so a failure here is a statement racing a DDL, which the seek
-   * refuses with the same exception.
+   * refuses with the same exception. It reads through the raw readers on purpose: what it answers only chooses how the statement is
+   * run, never what the statement answers, so a count a concurrent DDL left short costs a plan, not a row (issue #14062).
    *
    * @return the entries the seek finds, or {@code cap} when it reads that many or more
    */

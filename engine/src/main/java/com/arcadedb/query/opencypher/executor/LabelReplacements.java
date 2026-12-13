@@ -32,6 +32,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
@@ -665,8 +666,11 @@ public final class LabelReplacements {
         toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), edge.getOut(), null, propertiesOf(edge)));
       }
 
-    // The delete also deletes every edge collected above, on both of its endpoints
-    vertex.delete();
+    // The delete also deletes every edge collected above, on both of its endpoints. A step a listener or a trigger refuses fails
+    // the statement (issue #14975): a refused delete would otherwise leave the original beside its copy, a refused create would
+    // lose the vertex. The delete veto is checked before anything is touched; a create veto is rolled back with the statement
+    if (!((DatabaseInternal) database).deleteRecordReportingVeto(vertex))
+      throw RecordVetoedException.ofDelete(originalRid);
 
     // The records the statement created whose type has a READONLY property: a replacement of one is still being created by it (#14551)
     final CreatedReadonlyRecords createdRecords = CreatedReadonlyRecords.existing(owner);
@@ -699,7 +703,10 @@ public final class LabelReplacements {
   /** Saves the replacement of a vertex that was just deleted and re-creates its edges on it, as {@link #replace} left them to do. */
   private void writeReplacement(final Database database, final MutableVertex newVertex, final RID originalRid,
       final List<EdgeToMigrate> toMigrate, final CreatedReadonlyRecords createdRecords) {
-    newVertex.save();
+    // A create a listener or a trigger refuses fails the statement before anything reads the copy's identity (issue #14975): the
+    // original is deleted already, and the statement's rollback brings it back
+    if (!newVertex.saveReportingVeto())
+      throw RecordVetoedException.ofCreate(newVertex.getTypeName());
     if (createdRecords != null)
       createdRecords.moved(originalRid, newVertex);
     // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a

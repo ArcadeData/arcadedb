@@ -33,6 +33,7 @@ import com.arcadedb.query.sql.parser.BreakStatement;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.LtOperator;
 import com.arcadedb.query.sql.parser.ReturnStatement;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -482,13 +483,8 @@ class SqlScriptControlFlowTest {
     // Regression: #11893
     @Test
     void lockAfterTheScriptEndedItsTransactionIsASemanticError() {
-      // the COMMIT inside the IF ends the caller's transaction, so the LOCK finds none: the script's order, as for a second LOCK
-      database.begin();
-      try {
-        assertClientError("IF (1 = 1) { COMMIT; } LOCK TYPE S;", CommandSemanticException.class, "Transaction not begun");
-      } finally {
-        rollbackAll();
-      }
+      // the script's own BEGIN ... COMMIT block ends its transaction, so the LOCK finds none: the script's order, as for a second LOCK
+      assertClientError("BEGIN; COMMIT; LOCK TYPE S;", CommandSemanticException.class, "Transaction not begun");
     }
 
     // Regression: #11893
@@ -548,12 +544,13 @@ class SqlScriptControlFlowTest {
 
     // Regression: #11893
     @Test
-    void commitInALoopWithoutABeginIsRefusedOnceNoTransactionIsLeft() {
-      // the first COMMIT ends the caller's transaction, as it did before; the second has none left to end
+    void commitInALoopWithoutABeginIsRefusedInsideTheCallersTransaction() {
+      // the caller's transaction is not the script's to end: the first COMMIT is refused and leaves it open (issue #14961)
       database.begin();
       try {
         assertClientError("LET $i = 0; WHILE ($i < 2) { LET $i = $i + 1; COMMIT; }", CommandSQLParsingException.class,
             "Found COMMIT statement without a BEGIN");
+        assertThat(database.isTransactionActive()).isTrue();
       } finally {
         rollbackAll();
       }
@@ -762,9 +759,10 @@ class SqlScriptControlFlowTest {
 
     // Regression: #12797
     @Test
-    void aSecondRollbackAfterTheBlockIsClosedRunsDirectly() {
-      // The second ROLLBACK is at depth 0: it is planned as a plain statement, as a ROLLBACK outside any block always was
-      lastValue("BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nROLLBACK;");
+    void aSecondRollbackAfterTheBlockIsClosedIsRefused() {
+      // The second ROLLBACK has no BEGIN left to close: it is refused, as a COMMIT there is (issue #14961)
+      assertThatThrownBy(() -> database.command("sqlscript", "BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nROLLBACK;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
       assertThat(values()).isEmpty();
     }
 
@@ -780,6 +778,133 @@ class SqlScriptControlFlowTest {
           "BEGIN; INSERT INTO T SET v = 1; ROLLBACK; BEGIN; INSERT INTO T SET v = 3; COMMIT RETRY 2;")).isTrue();
       // A write after a ROLLBACK is outside any block even when no retry block follows
       assertThat(script.handlesItsOwnFailures("BEGIN; INSERT INTO T SET v = 1; ROLLBACK; INSERT INTO T SET v = 2;")).isFalse();
+    }
+  }
+
+  /**
+   * Issue #14961: a {@code COMMIT} or {@code ROLLBACK} with no {@code BEGIN} of its own in an {@code IF}, {@code FOREACH} or
+   * {@code WHILE} body ended the transaction the caller ran the script in (the HTTP request's, or the application's own), so a later
+   * failure of the script left the statements before it stored. It is refused when it is reached, as one at the top level is refused
+   * before the script runs, and the caller's transaction is left as it was.
+   */
+  @Nested
+  class NestedCommitWithoutBegin extends TestHelper {
+
+    @BeforeEach
+    void createSchema() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+    }
+
+    @AfterEach
+    void rollbackAll() {
+      while (database.isTransactionActive())
+        database.rollback();
+    }
+
+    // Regression: #14961
+    @Test
+    void aNestedCommitDoesNotCommitTheCallersTransaction() {
+      database.begin();
+      database.command("sql", "INSERT INTO T SET n = 0");
+      assertRefused("INSERT INTO T SET n = 3; IF (1 = 1) { COMMIT; } INSERT INTO T SET n = 4;", "COMMIT");
+      assertThat(database.isTransactionActive()).isTrue();
+      assertThat(callerRowIsThere()).isTrue();
+      database.rollback();
+      assertThat(storedRows()).isZero();
+    }
+
+    // Regression: #14961
+    @Test
+    void aNestedCommitInAForeachDoesNotCommitTheCallersTransaction() {
+      database.begin();
+      assertRefused("INSERT INTO T SET n = 6; FOREACH ($i IN [1]) { COMMIT; }", "COMMIT");
+      assertThat(database.isTransactionActive()).isTrue();
+      database.rollback();
+      assertThat(storedRows()).isZero();
+    }
+
+    // Regression: #14961
+    @Test
+    void aNestedCommitInsideDatabaseTransactionDoesNotCommitIt() {
+      // the embedding application's own transaction: the refusal rolls it back whole, nothing of the script is stored
+      assertThatThrownBy(() -> database.transaction(() -> run("INSERT INTO T SET n = 1; IF (1 = 1) { COMMIT; } INSERT INTO T SET n = 2;")))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("Found COMMIT statement without a BEGIN");
+      assertThat(database.isTransactionActive()).isFalse();
+      assertThat(storedRows()).isZero();
+    }
+
+    // Regression: #14961
+    @Test
+    void aNestedRollbackDoesNotRollBackTheCallersTransaction() {
+      database.begin();
+      database.command("sql", "INSERT INTO T SET n = 0");
+      assertRefused("INSERT INTO T SET n = 7; IF (1 = 1) { ROLLBACK; } INSERT INTO T SET n = 8;", "ROLLBACK");
+      assertThat(database.isTransactionActive()).isTrue();
+      assertThat(callerRowIsThere()).isTrue();
+    }
+
+    // Regression: #14961
+    @Test
+    void aNestedRollbackWithNoTransactionOpenIsRefused() {
+      assertRefused("LET $i = 0; WHILE ($i < 1) { LET $i = $i + 1; ROLLBACK; }", "ROLLBACK");
+    }
+
+    // Regression: #14961
+    @Test
+    void aTopLevelCommitAfterANestedOneClosedTheBlockIsRefused() {
+      // the nested COMMIT ends the script's own BEGIN; the top-level COMMIT then finds only the caller's transaction
+      database.begin();
+      assertRefused("BEGIN; INSERT INTO T SET n = 1; IF (1 = 1) { COMMIT; } COMMIT;", "COMMIT");
+      assertThat(database.isTransactionActive()).isTrue();
+    }
+
+    // Regression: #14961
+    @Test
+    void aNestedBeginCommitStillWorksInsideTheCallersTransaction() {
+      database.begin();
+      run("IF (1 = 1) { BEGIN; INSERT INTO T SET n = 1; COMMIT; } FOREACH ($i IN [1]) { BEGIN; INSERT INTO T SET n = 2; ROLLBACK; }");
+      assertThat(database.isTransactionActive()).isTrue();
+      database.commit();
+      assertThat(storedRows()).isEqualTo(1);
+    }
+
+    // Regression: #14961
+    @Test
+    void aPlainSqlCommitAndRollbackStillEndTheOpenTransaction() {
+      database.begin();
+      database.command("sql", "INSERT INTO T SET n = 1");
+      database.command("sql", "COMMIT").close();
+      assertThat(database.isTransactionActive()).isFalse();
+
+      database.begin();
+      database.command("sql", "INSERT INTO T SET n = 2");
+      database.command("sql", "ROLLBACK").close();
+      assertThat(database.isTransactionActive()).isFalse();
+      assertThat(storedRows()).isEqualTo(1);
+    }
+
+    private boolean callerRowIsThere() {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM T WHERE n = 0")) {
+        return rs.hasNext();
+      }
+    }
+
+    /** Scanned, not the cached bucket counter that count(*) answers. */
+    private long storedRows() {
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM T")) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+
+    private void run(final String script) {
+      try (final ResultSet rs = database.command("sqlscript", script)) {
+        rs.stream().count();
+      }
+    }
+
+    private void assertRefused(final String script, final String statement) {
+      assertThatThrownBy(() -> run(script)).isInstanceOf(CommandSQLParsingException.class)
+          .hasMessageContaining("Found " + statement + " statement without a BEGIN");
     }
   }
 }

@@ -30,6 +30,7 @@ import com.google.protobuf.Timestamp;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -75,10 +76,15 @@ class GrpcTypeConverter {
   }
 
   /**
-   * Convert a protobuf Timestamp to milliseconds since epoch.
+   * Convert a protobuf Timestamp to milliseconds since epoch. A timestamp whose milliseconds do not fit a long is refused as a
+   * mistake of the caller instead of wrapping around to another date.
    */
   static long tsToMillis(final Timestamp ts) {
-    return ts.getSeconds() * 1000L + ts.getNanos() / 1_000_000L;
+    try {
+      return Math.addExact(Math.multiplyExact(ts.getSeconds(), 1000L), ts.getNanos() / 1_000_000L);
+    } catch (final ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
   }
 
   /**
@@ -89,7 +95,29 @@ class GrpcTypeConverter {
   static Instant tsToInstant(final Timestamp ts) {
     if (ts == null)
       return null;
-    return Instant.ofEpochSecond(ts.getSeconds(), ts.getNanos());
+    try {
+      return Instant.ofEpochSecond(ts.getSeconds(), ts.getNanos());
+    } catch (final DateTimeException | ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
+  }
+
+  /**
+   * Decodes a {@code timestamp_value}, as {@link GrpcTemporalCodec#decodeTimestamp} does, and refuses one that {@code java.time}
+   * cannot hold as a mistake of the caller ({@code INVALID_ARGUMENT}): the {@code DateTimeException} it throws is not an
+   * {@link IllegalArgumentException}, so it used to answer {@code INTERNAL}, as if the server had failed.
+   */
+  static Object decodeTimestamp(final Timestamp ts, final String logicalType) {
+    try {
+      return GrpcTemporalCodec.decodeTimestamp(ts, logicalType);
+    } catch (final DateTimeException | ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
+  }
+
+  private static IllegalArgumentException timestampOutOfRange(final Timestamp ts, final RuntimeException cause) {
+    return new IllegalArgumentException(
+        "A timestamp_value of " + ts.getSeconds() + " seconds and " + ts.getNanos() + " nanos is out of range: " + cause.getMessage(), cause);
   }
 
   /**
@@ -127,7 +155,7 @@ class GrpcTypeConverter {
     case TIMESTAMP_VALUE:
       // Issue #4149: an Instant keeps the full nanosecond precision, which Type.convert() truncates to a DATETIME_MICROS /
       // DATETIME_NANOS column's precision when storing. Issue #11956: a timestamp tagged "date" is a LocalDate
-      return GrpcTemporalCodec.decodeTimestamp(v.getTimestampValue(), v.getLogicalType());
+      return decodeTimestamp(v.getTimestampValue(), v.getLogicalType());
     case LINK_VALUE:
       return new RID(v.getLinkValue().getRid());
     case DECIMAL_VALUE: {

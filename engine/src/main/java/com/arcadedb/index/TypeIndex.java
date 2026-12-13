@@ -49,6 +49,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -193,12 +194,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * {@code get} collects its entries before it returns. It costs two reads of a counter, and no copy of the sub-index list.
    */
   public IndexCursor getForQuery(final Object[] keys) {
-    if (!isReadyForQueries())
-      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
-
-    final long changesBefore = subIndexChanges.get();
-    if ((changesBefore & 1) != 0)
-      throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
+    final long changesBefore = changesBeforeQuery();
     final IndexCursor cursor;
     try {
       cursor = get(keys);
@@ -242,12 +238,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * MERGE holds them all to decide whether to create). A reader that can stop early streams {@link #range} instead.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
-    if (!isReadyForQueries())
-      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
-
-    final long changesBefore = subIndexChanges.get();
-    if ((changesBefore & 1) != 0)
-      throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
+    final long changesBefore = changesBeforeQuery();
     final List<IndexCursorEntry> entries = new ArrayList<>();
     try (final IndexCursor cursor = range(true, prefix, true, prefix, true)) {
       while (cursor.hasNext()) {
@@ -266,6 +257,71 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     if (!valid || dropping || subIndexChanges.get() != changesBefore)
       throw new StaleIndexException("Index '" + getName() + "' was dropped or rebuilt while it was read");
     return new TempIndexCursor(entries);
+  }
+
+  /**
+   * {@link #range} for a reader that answers a client with what it finds, as {@link #getForQuery} is for a lookup (issue #14062).
+   * A range is streamed rather than collected, so the guard cannot wait for the end of the read: see {@link GuardedIndexCursor}.
+   * An index not {@link #isReadyForQueries() ready} (being built, rebuilt or dropped) is refused before the read, and the cursor
+   * raises the {@link StaleIndexException} as soon as the index it opened is no longer the one it reads, on the next call of the
+   * consumer: a drop takes the sub-indexes away one at a time while the index still answers as valid, so an unguarded cursor goes
+   * on without the entries of the ones already gone and ends early, with no error, where the consumer stops at the first
+   * answer it likes (a {@code LIMIT}, a {@code max()}).
+   * <p>
+   * It costs three volatile reads per call of the cursor, and no copy of the sub-index list.
+   */
+  public IndexCursor rangeForQuery(final boolean ascending, final Object[] beginKeys, final boolean beginKeysInclusive,
+      final Object[] endKeys, final boolean endKeysInclusive) {
+    return openForQuery(() -> range(ascending, beginKeys, beginKeysInclusive, endKeys, endKeysInclusive));
+  }
+
+  /** {@link #iterator(boolean)} guarded as {@link #rangeForQuery} is (issue #14062). */
+  public IndexCursor iteratorForQuery(final boolean ascendingOrder) {
+    return openForQuery(() -> iterator(ascendingOrder));
+  }
+
+  /** {@link #iterator(boolean, Object[], boolean)} guarded as {@link #rangeForQuery} is (issue #14062). */
+  public IndexCursor iteratorForQuery(final boolean ascendingOrder, final Object[] fromKeys, final boolean inclusive) {
+    return openForQuery(() -> iterator(ascendingOrder, fromKeys, inclusive));
+  }
+
+  /**
+   * The value of the sub-index change counter a guarded read starts on, refusing an index that is not ready or is being changed.
+   * Read BEFORE the readiness check: a sub-index taken away between the two would otherwise be read past, as the generation of an
+   * index already missing it is the one every later check compares with, and the read would come back short with no error.
+   */
+  private long changesBeforeQuery() {
+    final long changesBefore = subIndexChanges.get();
+    if ((changesBefore & 1) != 0)
+      throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
+    if (!isReadyForQueries())
+      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
+    return changesBefore;
+  }
+
+  private IndexCursor openForQuery(final Supplier<IndexCursor> opener) {
+    final long changesBefore = changesBeforeQuery();
+    final GuardedIndexCursor guarded;
+    try {
+      guarded = new GuardedIndexCursor(this, opener.get(), changesBefore);
+    } catch (final IndexException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      if (isStaleRead(this, e))
+        throw new StaleIndexException("Index '" + getName() + "' was dropped or rebuilt while it was read", e);
+      throw e;
+    }
+    // what the sub-indexes were asked for may have been changed while they were opened
+    guarded.verify();
+    return guarded;
+  }
+
+  /**
+   * Whether the index is still the one a read started on at {@code changes} of the sub-index change counter: valid, no drop under
+   * way and no sub-index added or removed since. What {@link GuardedIndexCursor} asks before and after each step of a cursor.
+   */
+  boolean isStableSince(final long changes) {
+    return valid && !dropping && subIndexChanges.get() == changes;
   }
 
   @Override

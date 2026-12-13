@@ -67,6 +67,7 @@ import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.query.opencypher.rewriter.InlineNodeWhereHoister;
 import com.arcadedb.query.opencypher.rewriter.LabelPredicateHoister;
 import com.arcadedb.query.opencypher.rewriter.ProjectedOrderByNormalizer;
+import com.arcadedb.query.opencypher.rewriter.SameClauseReferenceHoister;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.misc.Interval;
 import org.antlr.v4.runtime.tree.ParseTree;
@@ -441,7 +442,11 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       final WhereClause whereClause) {
     // Normalize a node inline "(n WHERE ...)" predicate into the clause WHERE so that every planner
     // path enforces it, exactly like the equivalent "MATCH (n) WHERE ..." spelling (issue #5464)
-    final MatchClause normalized = InlineNodeWhereHoister.hoist(new MatchClause(pathPatterns, optional, whereClause));
+    final MatchClause hoistedInline = InlineNodeWhereHoister.hoist(new MatchClause(pathPatterns, optional, whereClause));
+
+    // An inline property value that reads a variable of this same MATCH ({a {p: b.p}}-[:R]->(b)) is a filter on the matched
+    // elements: it moves into the clause WHERE, where the variable is bound when it is evaluated
+    final MatchClause normalized = SameClauseReferenceHoister.hoist(hoistedInline);
 
     // Move a "WHERE n:Label" conjunct into the node pattern so that the planner can resolve the node
     // with a label scan instead of iterating every vertex type in the database (issue #5363)
@@ -955,11 +960,14 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // Parse WHERE clause (applied after projection). A WHERE that repeats a grouping key reads the projected column
     // (issue #12245), as ORDER BY does below
     // The rewrite runs on the predicate as written, before the canonicalization that may reorder it (1 < n.id becomes
-    // n.id > 1), so it still matches a projected expression written the same way
+    // n.id > 1), so it still matches a projected expression written the same way.
+    // The operands are checked on the predicate as written, before the boolean simplifier folds `true OR x` away, as a
+    // MATCH WHERE is (issues #11760, #14913)
     WhereClause whereClause = null;
     if (ctx.whereClause() != null) {
-      final BooleanExpression parsed = ProjectedOrderByNormalizer.normalizeWhere(booleans.parsePredicate(ctx.whereClause().expression()),
-          items, distinct || aggregating);
+      final BooleanExpression written = booleans.parsePredicate(ctx.whereClause().expression());
+      BooleanOperandValidator.validateConditionOperands(written);
+      final BooleanExpression parsed = ProjectedOrderByNormalizer.normalizeWhere(written, items, distinct || aggregating);
       whereClause = new WhereClause((BooleanExpression) AST_REWRITER.rewrite(parsed));
     }
 

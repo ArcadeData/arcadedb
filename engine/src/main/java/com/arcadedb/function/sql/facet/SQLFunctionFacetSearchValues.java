@@ -169,7 +169,8 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
         continue;
       indexed = true;
       if (bucketColumn.kind() != ColumnKind.ORDINAL && bucketColumn.kind() != ColumnKind.ORDINAL_LIST)
-        throw new CommandExecutionException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
+        // the caller named a property that holds no strings: its mistake, as the missing index below
+        throw new InvalidArgumentException(NAME + ": " + type.getName() + "." + property + " is not a dictionary column (" + bucketColumn.kind()
             + "): only string values can be searched by prefix");
       if (column == null)
         column = bucketColumn;
@@ -190,7 +191,8 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
       // no bucket of the type is readable: the error the normal plan (and the internal count) raises for it, never an empty answer
       db.checkPermissionsOnFile(firstDenied, SecurityDatabaseUser.ACCESS.READ_RECORD);
 
-    // saturated to the int range (a limit above it is capped like any limit above topMax), never wrapped
+    // saturated to the int range (a limit above it is capped like any limit above topMax), never wrapped; a fraction is refused
+    // rather than truncated, which read -0.5 as 0 past the sign check above (issue #13596)
     final int limit = Math.min(requireIntArgument(number, "limit"), GlobalConfiguration.COLUMNAR_TOP_MAX.getValueAsInteger());
     final List<Map<String, Object>> rows = new ArrayList<>();
     if (limit == 0 || n == 0)
