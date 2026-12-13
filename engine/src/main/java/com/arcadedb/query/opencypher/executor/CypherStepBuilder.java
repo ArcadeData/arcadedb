@@ -1703,6 +1703,9 @@ final class CypherStepBuilder {
           // By reference, never copied - see the note in matchSteps.buildMatchStep().
           final Set<String> matchVariables = new HashSet<>();
           final Set<String> clauseRelVariables = HopEdgeTrackingAnalyzer.clauseRelationshipVariables(matchClause);
+          // A shortest path takes part in no relationship uniqueness (issue #14996): see MatchStepBuilder.uniquenessScopeOf()
+          final List<String> shortestPathVariables = MatchStepBuilder.hasShortestPathPattern(matchClause) ? new ArrayList<>(2) : null;
+          final Set<String> uniquenessScope = MatchStepBuilder.uniquenessScopeOf(matchVariables, shortestPathVariables);
           final boolean isOptional = matchClause.isOptional();
           // The WHERE conjuncts a node step of this clause already decides (issue #11102)
           final Set<BooleanExpression> pushedConjuncts = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1779,10 +1782,14 @@ final class CypherStepBuilder {
                 shortestStep.setPrevious(currentStep);
               }
               currentStep = shortestStep;
-              if (pathVariable != null)
+              if (pathVariable != null) {
                 matchVariables.add(pathVariable);
-              if (relationshipVariable != null)
+                shortestPathVariables.add(pathVariable);
+              }
+              if (relationshipVariable != null) {
                 matchVariables.add(relationshipVariable);
+                shortestPathVariables.add(relationshipVariable);
+              }
 
               if (isOptional && matchChainStart == null) {
                 matchChainStart = shortestStep;
@@ -1948,14 +1955,14 @@ final class CypherStepBuilder {
                       if (hidden != null)
                         matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
-                      quantified, targetNode, matchVariables, clauseRelVariables,
+                      quantified, targetNode, uniquenessScope, clauseRelVariables,
                       anonymousRelationships, context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.
                   // DFS, not BFS: see the matching comment in the optimizer plan builder above (#6097).
                   nextStep = new ExpandPathStep(currentSourceVar, pathVariable, relVar, targetVar, relPattern, false,
-                      targetNode, pathPattern.getEffectivePathMode(), matchVariables, clauseRelVariables, context);
+                      targetNode, pathPattern.getEffectivePathMode(), uniquenessScope, clauseRelVariables, context);
                 } else {
                   // Fixed-length relationship - pass path variable, target node pattern, and bound variables.
                   // #6311: the same snapshot rule as the ordered builder above - the hop identity-checks its
@@ -1965,7 +1972,7 @@ final class CypherStepBuilder {
                   final Set<String> targetIdentityVars = new HashSet<>(legacyBoundVariables);
                   targetIdentityVars.addAll(matchVariables);
                   nextStep = new MatchRelationshipStep(currentSourceVar, relVar, targetVar, relPattern, pathVariable,
-                      targetNode, targetIdentityVars, matchVariables, clauseRelVariables, context);
+                      targetNode, targetIdentityVars, uniquenessScope, clauseRelVariables, context);
                 }
 
                 // Update source for next hop in multi-hop patterns
@@ -2031,6 +2038,7 @@ final class CypherStepBuilder {
 
           // Update bound variables with newly bound variables from this MATCH
           legacyBoundVariables.addAll(matchVariables);
+          MatchStepBuilder.publishUniquenessScope(uniquenessScope, matchVariables, shortestPathVariables);
         } else {
           // Phase 1: Use raw pattern string - create a simple stub
           final ResultInternal stubResult = new ResultInternal();
