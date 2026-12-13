@@ -92,7 +92,8 @@ class CorruptDatabaseFilesIT {
     @AfterEach
     @Override
     public void endTest() {
-      if (server != null && server.isStarted())
+      // also after a start that failed: it leaves the server short of started, with what it had brought up still running
+      if (server != null)
         server.stop();
       FileUtils.deleteRecursively(new File(ROOT));
       super.endTest();
@@ -145,6 +146,26 @@ class CorruptDatabaseFilesIT {
       write(new File(ROOT + "/databases/bad/" + LocalDatabase.CONFIGURATION_FILE_NAME), "{\"configuration\":{\"arcadedb.dateF");
 
       assertTheServerBootsAndTheUnreadableDatabaseCanBeDropped();
+    }
+
+    /**
+     * A default database is created when it is not registered, and the unreadable one is not: creating it over its own files
+     * failed and aborted the start the boot scan had just kept alive. It is left as it is, neither opened nor recreated.
+     */
+    @Test
+    void anUnreadableDefaultDatabaseDoesNotStopTheBootEither() {
+      final File configurationFile = new File(ROOT + "/databases/bad/" + LocalDatabase.CONFIGURATION_FILE_NAME);
+      write(configurationFile, "");
+
+      newServer().getConfiguration().setValue(GlobalConfiguration.SERVER_DEFAULT_DATABASES, "bad[];fresh[]");
+      server.start();
+
+      assertThat(server.isStarted()).as("an unreadable default database does not stop the server").isTrue();
+      assertThat(server.existsDatabase("bad")).as("the unreadable database is not registered").isFalse();
+      assertThat(configurationFile).as("and not recreated over its files").isEmpty();
+      assertThat(new File(ROOT + "/databases/bad/" + LocalSchema.SCHEMA_FILE_NAME)).exists();
+      assertThat(server.getDatabaseForOperator("good").getSchema().existsType("V")).isTrue();
+      assertThat(server.existsDatabase("fresh")).as("the entries after it are still created").isTrue();
     }
 
     /**
@@ -260,6 +281,32 @@ class CorruptDatabaseFilesIT {
       // the name is free again, and the hold of the drop is released
       controlPlane.createDatabase(TARGET);
       assertThat(getServer(0).getDatabaseForOperator(TARGET).isOpen()).isTrue();
+    }
+
+    /**
+     * The open a drop starts with refuses a database somebody else holds, but an unparseable configuration.json fails it before
+     * the lock is asked. The drop of an unreadable database asks the lock itself: the files of a database that is open elsewhere
+     * are not deleted.
+     */
+    @Test
+    void anUnreadableDatabaseHeldElsewhereIsNotDropped() throws Exception {
+      final ServerControlPlane controlPlane = registeredClosedAndUnreadable();
+      final File lockFile = new File(targetDirectory(), "database.lck");
+
+      try (final RandomAccessFile file = new RandomAccessFile(lockFile, "rw"); final FileLock lock = file.getChannel().lock()) {
+        assertThat(lock.isValid()).isTrue();
+
+        assertThatThrownBy(() -> controlPlane.dropDatabase(TARGET)).isInstanceOf(LockException.class)
+            .hasMessageContaining("locked by another process");
+
+        assertThat(new File(targetDirectory(), LocalSchema.SCHEMA_FILE_NAME)).as("nothing was deleted").exists();
+        assertThat(getServer(0).isDatabaseOfServer(TARGET)).as("still a database of the server").isTrue();
+      }
+
+      // the hold of the refused drop is released: once the lock is free, the drop goes through
+      controlPlane.dropDatabase(TARGET);
+      assertThat(targetDirectory()).doesNotExist();
+      assertThat(getServer(0).isDatabaseOfServer(TARGET)).isFalse();
     }
 
     /**

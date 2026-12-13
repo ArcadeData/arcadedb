@@ -31,6 +31,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
@@ -72,6 +73,7 @@ import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.support.SupportService;
 import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.LockException;
 import com.arcadedb.utility.ServerPathUtils;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -90,7 +92,10 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
@@ -303,6 +308,8 @@ public class ArcadeDBServer {
   // a request that resolved the name in that window opened the directory being deleted. Set before the drop starts and
   // cleared after the files are gone, by dropLocalDatabase, and refused to every caller by getDatabase under databasesLock.
   private final       Set<String>                           beingDropped                         = ConcurrentHashMap.newKeySet();
+  // The databases the last boot scan skipped because their files cannot be read: what loadDefaultDatabases() must not recreate
+  private final       Set<String>                           unreadableAtBoot                     = ConcurrentHashMap.newKeySet();
   // The databases on disk, open or not, for isDatabaseOfServer (issue #10567). Built at each start, for the database directory of
   // that lifecycle
   private volatile    DatabaseDirectoryNames                databaseDirectoryNames;
@@ -2884,6 +2891,8 @@ public class ArcadeDBServer {
    *                              first it is the expected, self-healing state of a node that crashed mid-install.
    */
   private void loadDatabases(final boolean afterSnapshotRecovery) {
+    // each pass opens every directory again, so it says again which ones it could not read
+    unreadableAtBoot.clear();
     final File databaseDir = new File(configuration.getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
     if (!databaseDir.exists()) {
       databaseDir.mkdirs();
@@ -2951,6 +2960,7 @@ public class ArcadeDBServer {
               final JSONException unreadable = unreadableFilesCause(e);
               if (unreadable == null)
                 throw e;
+              unreadableAtBoot.add(f.getName());
               LogManager.instance().log(this, Level.SEVERE,
                   "Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a "
                       + "backup, or drop it with 'drop database %s'", null, f.getName(), unreadable.getMessage(), f.getName());
@@ -3017,6 +3027,7 @@ public class ArcadeDBServer {
 
     try {
       final File directory = new File(databasePathOf(databaseName));
+      checkNoOtherProcessHoldsDatabase(databaseName, directory);
       FileUtils.deleteRecursively(directory);
       checkDatabaseDirectoryIsGone(databaseName, directory.toPath());
       removeDatabase(databaseName);
@@ -3028,6 +3039,32 @@ public class ArcadeDBServer {
       // the files are gone, or what a failed delete left is still there: listed again either way (issue #10567)
       invalidateDatabaseDirectoryNames();
       beingDropped.remove(databaseName);
+    }
+  }
+
+  /**
+   * Throws when the exclusive lock of the database in {@code directory} is held: by another process, or by an instance of this
+   * JVM the server does not know. The open that a drop normally starts with refuses such a database, but an unparseable
+   * configuration.json fails that open before it reaches the lock, so the drop of an unreadable database asks here instead of
+   * deleting the files of a database somebody has open. No lock file means no owner: whoever opens a database to write creates
+   * it first. The lock is released before the delete, because a file held open cannot be deleted everywhere.
+   */
+  private static void checkNoOtherProcessHoldsDatabase(final String databaseName, final File directory) {
+    final File lockFile = new File(directory, NodeLocalFiles.DATABASE_LOCK_FILE_NAME);
+    if (!lockFile.exists())
+      return;
+
+    final String refusal = "Database '" + databaseName + "' is locked by another process (path=" + directory.getAbsolutePath()
+        + "): it is not dropped";
+    try (final RandomAccessFile file = new RandomAccessFile(lockFile, "rw"); final FileLock lock = file.getChannel().tryLock()) {
+      if (lock == null)
+        throw new LockException(refusal);
+    } catch (final OverlappingFileLockException e) {
+      throw new LockException(refusal, e);
+    } catch (final IOException e) {
+      throw new LockException(
+          "Cannot establish that database '" + databaseName + "' is not open elsewhere (path=" + directory.getAbsolutePath()
+              + "): it is not dropped", e);
     }
   }
 
@@ -3114,6 +3151,15 @@ public class ArcadeDBServer {
           LogManager.instance().log(this, Level.WARNING,
               "Default database '%s' holds a copy the last HA resync could not verify: not opened, and NOT recreated "
                   + "(issue #8589)", null, dbName);
+          continue;
+        }
+
+        // The boot scan left it closed and unregistered, so it reads as an absent database below, and creating one over
+        // its files fails and aborts the start the scan had just kept alive (issue #15058)
+        if (unreadableAtBoot.contains(dbName)) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Default database '%s' cannot be opened (its files cannot be read): not opened, and NOT recreated - its "
+                  + "startup commands are not executed", null, dbName);
           continue;
         }
 
