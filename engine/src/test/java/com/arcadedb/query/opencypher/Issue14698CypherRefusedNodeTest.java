@@ -90,6 +90,27 @@ class Issue14698CypherRefusedNodeTest extends TestHelper {
     assertThat(database.countType("V", false)).isEqualTo(2);
   }
 
+  /** The row-at-a-time mode (a batch size of 0) drops the rows of the refused nodes as the batched mode does. */
+  @Test
+  void theRowAtATimeModeDropsTheRowsOfTheRefusedNodesToo() {
+    final Object previousBatchSize = GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.getValue();
+    GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.setValue(0);
+    try {
+      final List<Integer> answered = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "UNWIND [1, -1, -2, 2] AS i CREATE (a:V {x: i}) RETURN a.x AS x")) {
+          while (rs.hasNext())
+            answered.add(rs.next().<Number>getProperty("x").intValue());
+          assertThat(rs.getStatistics().get().getNodesCreated()).isEqualTo(2);
+        }
+      });
+      assertThat(answered).containsExactly(1, 2);
+    } finally {
+      GlobalConfiguration.OPENCYPHER_BULK_CREATE_BATCH_SIZE.setValue(previousBatchSize);
+    }
+    assertThat(database.countType("V", false)).isEqualTo(2);
+  }
+
   /**
    * Of several comma-separated patterns, the ones before the refused node are created and the ones after it are not: one of
    * them may name the variable the refused node was to be bound to.

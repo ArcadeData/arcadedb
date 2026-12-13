@@ -19,13 +19,17 @@
 package com.arcadedb.function;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.cypher.CypherFunctionDefinition;
+import com.arcadedb.function.sql.SQLFunctionDefinition;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -96,6 +100,15 @@ class Issue14692DefineFunctionBodyParseTest extends TestHelper {
     assertThat(database.getSchema().getFunctionLibrary("s").hasFunction("one")).isTrue();
     assertThat(database.getSchema().getFunctionLibrary("c").hasFunction("bad")).isFalse();
     assertThat(database.getSchema().getFunctionLibrary("c").hasFunction("one")).isTrue();
+  }
+
+  /** A definition with no body has nothing to parse: the check answers, and refuses nothing. */
+  @Test
+  void aDefinitionWithNoBodyHasNothingToParse() {
+    assertThatCode(() -> FunctionLibraryFactory.checkBodyParses((DatabaseInternal) database, "s", new SQLFunctionDefinition(database, "none", null)))
+        .doesNotThrowAnyException();
+    assertThatCode(() -> FunctionLibraryFactory.checkBodyParses((DatabaseInternal) database, "c", new CypherFunctionDefinition(database, "none", null)))
+        .doesNotThrowAnyException();
   }
 
   /** A JavaScript body that parses and fails when it runs is still an execution error, at the call. */
