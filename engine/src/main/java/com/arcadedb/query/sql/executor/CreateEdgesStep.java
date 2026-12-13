@@ -26,8 +26,10 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
+import com.arcadedb.graph.LightEdge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableLightEdge;
 import com.arcadedb.graph.Vertex;
@@ -122,18 +124,15 @@ public class CreateEdgesStep extends AbstractExecutionStep {
             throw new CommandExecutionException("Invalid TO vertex for edge");
 
           if (ifNotExists) {
-            if (context.getDatabase().getGraphEngine()
-                .isVertexConnectedTo((VertexInternal) currentFrom, currentTo, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-              for (Edge existingEdge : context.getDatabase().getGraphEngine()
-                  .getEdges((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-                if (existingEdge.getIn().equals(currentTo)) {
-                  currentTo = null;
-                  currentBatch++;
-                  return new UpdatableResult(forUpsert(existingEdge.modify()));
-                }
-              }
+            // getEdgesConnectedTo reads the edge list of the FROM vertex this transaction holds: currentFrom was loaded before the
+            // edges this statement created for the previous TO vertices, and when the first of them created the vertex's first
+            // edge-list chunk, currentFrom still has no OUT head and would hide it, so a repeated TO got a second edge (#14809)
+            final Iterator<Edge> existingEdges = context.getDatabase().getGraphEngine()
+                .getEdgesConnectedTo((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, currentTo, targetClass.getStringValue());
+            if (existingEdges.hasNext()) {
+              currentTo = null;
+              currentBatch++;
+              return new UpdatableResult(existingEdgeAsResult(existingEdges.next()));
             }
           }
 
@@ -157,8 +156,7 @@ public class CreateEdgesStep extends AbstractExecutionStep {
               // The type says the edge lives inside the two vertices. The rest of the pipeline still works:
               // SaveElementStep's save() is a no-op on a record-less RID, and ConnectEdgeStep does the linking.
               if (properties != null && properties.length > 0)
-                throw new CommandExecutionException("Edge type '" + edgeType.getName()
-                    + "' is declared LIGHTWEIGHT, so its edges cannot have properties");
+                throw GraphEngine.lightweightEdgeCannotHaveProperties(edgeType.getName());
 
               context.getDatabase().getGraphEngine()
                   .checkLightEdgeUniqueness((VertexInternal) currentFrom, edgeType, currentTo.getIdentity());
@@ -209,6 +207,8 @@ public class CreateEdgesStep extends AbstractExecutionStep {
       initiated = true;
     }
     Object fromValues = context.getVariable(fromAlias.getStringValue());
+    if (fromValues == null)
+      throw nullEndpoint("FROM");
     if (fromValues instanceof Iterable iterable && !(fromValues instanceof Identifiable))
       fromValues = iterable.iterator();
     else if (!(fromValues instanceof Iterator))
@@ -218,6 +218,8 @@ public class CreateEdgesStep extends AbstractExecutionStep {
       fromValues = set.copy();
 
     Object toValues = context.getVariable(toAlias.getStringValue());
+    if (toValues == null)
+      throw nullEndpoint("TO");
     if (toValues instanceof Iterable iterable && !(toValues instanceof Identifiable))
       toValues = iterable.iterator();
     else if (!(toValues instanceof Iterator))
@@ -335,20 +337,46 @@ public class CreateEdgesStep extends AbstractExecutionStep {
           rid = result.getProperty("rid");
         if (rid != null)
           currentFrom = rid;
+        else if (result.isElement())
+          // a record that is not a vertex: refused below by its RID and kind, not by the JSON of its whole content
+          currentFrom = result.getElement().get();
         else
-          throw new CommandExecutionException("Invalid vertex for edge creation: " + result);
+          throw new TypeMismatchException("Invalid vertex for edge creation: " + result);
       }
     }
 
+    // An endpoint that is not a vertex is the caller's mistake: it is refused with a TypeMismatchException, a client error for
+    // every protocol, and a message of our own. Casting the record to a vertex raised a ClassCastException instead, which
+    // reached the client as a raw Java exception under an HTTP 500 (#12425)
     if (currentFrom instanceof Vertex vertex)
       return vertex;
-    else if (currentFrom instanceof Document document)
-      return document.asVertex();
-    else if (RID.is(currentFrom))
-      return getContext().getDatabase().newRID(currentFrom.toString()).asVertex();
 
-    throw new CommandExecutionException(
+    if (currentFrom instanceof Document document)
+      throw new TypeMismatchException(notAVertexMessage(document));
+
+    // A RID given as text, or as the @rid of a projection: the record it names is read and judged like any other endpoint, so
+    // a document is refused as the wrong kind of record and not answered as a record that does not exist
+    if (RID.is(currentFrom))
+      return asVertex(getContext().getDatabase().newRID(currentFrom.toString()).getRecord());
+
+    throw new TypeMismatchException(
         "Invalid vertex for edge creation: " + (currentFrom == null ? "null" : currentFrom.toString()));
+  }
+
+  /**
+   * A FROM or TO that evaluates to null (a variable that is not set, a LET that holds null) is the caller's mistake. It is
+   * refused like a null element of a list, with a message and a client error, and not with the bare NullPointerException of
+   * {@code Set.of(null)} (#13401).
+   */
+  private static TypeMismatchException nullEndpoint(final String side) {
+    return new TypeMismatchException(
+        "Invalid vertex for edge creation: the " + side + " expression evaluated to null (a variable that is not set, for example)");
+  }
+
+  private static String notAVertexMessage(final Document document) {
+    final RID identity = document.getIdentity();
+    return "Invalid vertex for edge creation: the " + (document instanceof Edge ? "edge" : "document")
+        + (identity != null ? " " + identity : "") + " is not a vertex";
   }
 
   @Override
@@ -392,5 +420,16 @@ public class CreateEdgesStep extends AbstractExecutionStep {
   private static MutableEdge forUpsert(final MutableEdge edge) {
     edge.clearBasedOnStaleRead();
     return edge;
+  }
+
+  /**
+   * The edge {@code IF NOT EXISTS} found, as the row the statement returns. A lightweight edge has no record to modify, so it
+   * is returned as the mutable form of itself, the one a creation of it returns (issue #12133): it carries no properties, so
+   * nothing of it is lost. As for a record-backed edge, a SET of the statement is not applied to an edge that already exists.
+   */
+  private static MutableEdge existingEdgeAsResult(final Edge existing) {
+    if (existing instanceof LightEdge)
+      return new MutableLightEdge(existing.getDatabase(), (EdgeType) existing.getType(), existing.getOut(), existing.getIn());
+    return forUpsert(existing.modify());
   }
 }

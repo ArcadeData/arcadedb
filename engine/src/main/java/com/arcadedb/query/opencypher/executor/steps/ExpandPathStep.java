@@ -26,7 +26,6 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Direction;
-import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
@@ -190,7 +189,11 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
       final Result row = input.next();
       if (!(row.getProperty(sourceVariable) instanceof Vertex source))
         continue;
-      final Vertex boundTarget = row.getProperty(targetVariable) instanceof Vertex vertex ? vertex : null;
+      final Object boundTargetValue = row.getProperty(targetVariable);
+      // A target an earlier clause bound to null or to a value that is not a node cannot be reached (#12728, #13534)
+      if (isUnmatchableBoundTarget(row, boundTargetValue))
+        continue;
+      final Vertex boundTarget = boundTargetValue instanceof Vertex vertex ? vertex : null;
       final boolean boundPath = GraphTraverser.isBoundRelationshipList(row, relationshipVariable);
       final boolean byView = viewTraverser != null && countableByView && boundTarget == null && !boundPath;
 
@@ -373,11 +376,13 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
             lastResult = prevResults.next();
             final Object sourceObj = lastResult.getProperty(sourceVariable);
 
-            // Check if target variable is already bound (e.g., from a previous MATCH)
+            // Check if target variable is already bound (e.g., from a previous MATCH). A target an earlier clause bound to null
+            // (an OPTIONAL MATCH that found nothing) or to a value that is not a node (a link or a string a WITH projected) is
+            // bound too, and no vertex can be reached as it (#12728, #13534)
             final Object targetObj = lastResult.getProperty(targetVariable);
             boundTarget = targetObj instanceof Vertex vertex ? vertex : null;
 
-            if (sourceObj instanceof Vertex) {
+            if (sourceObj instanceof Vertex && !isUnmatchableBoundTarget(lastResult, targetObj)) {
               final Vertex sourceVertex = (Vertex) sourceObj;
               // A relationship list an earlier clause bound to this variable is the whole path: expanding the
               // graph instead ignored the binding and returned every walk the pattern allows (issue #9828)
@@ -406,6 +411,15 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
         ExpandPathStep.this.close();
       }
     };
+  }
+
+  /**
+   * Whether the row binds the target variable to something no vertex can be: null, as an OPTIONAL MATCH that found nothing leaves
+   * it (#12728), or a value that is not a node, such as a link or a string a WITH projected (#13534). The walk then has no end to
+   * reach for the row, as a bare {@code (m)} over the same binding matches nothing ({@link BoundNodeCheckStep}).
+   */
+  private boolean isUnmatchableBoundTarget(final Result row, final Object boundTargetValue) {
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(row, targetVariable, boundTargetValue);
   }
 
   /**
@@ -529,19 +543,9 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
    * expression may yield a single label or a collection of labels, all of which are required.
    */
   private List<String> resolveEffectiveLabels(final Result currentResult) {
-    final List<String> staticLabels = targetNodePattern.getLabels();
     if (dynamicLabelEvaluator == null)
-      return staticLabels;
-
-    final List<String> labels = new ArrayList<>(staticLabels.size() + targetNodePattern.getDynamicLabels().size());
-    labels.addAll(staticLabels);
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynamicLabel : targetNodePattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(labels, dynamicLabelEvaluator.evaluate(dynamicLabel, currentResult, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && targetNodePattern.isLabelDisjunction() ? List.of() : labels;
+      return targetNodePattern.getLabels();
+    return DynamicNodeLabels.resolveForMatch(targetNodePattern, currentResult, dynamicLabelEvaluator, context);
   }
 
   private boolean matchesTargetProperties(final Vertex vertex, final Result currentResult) {

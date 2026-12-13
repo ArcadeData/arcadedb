@@ -28,6 +28,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 
 /**
  * Maps a numeric bound onto the keys of an integral index (BYTE, SHORT, INTEGER, LONG) without changing the answer
@@ -170,6 +171,88 @@ public final class IntegralKeyBound {
     if (lower instanceof Number from && upper instanceof Number to)
       return from.longValue() > to.longValue();
     return lower instanceof LocalDate from && upper instanceof LocalDate to && from.isAfter(to);
+  }
+
+  /**
+   * A bound of a range on an index key, as {@link #mapRangeBound} answers it: the key to seek and whether the keys equal to it are
+   * in the range. A key with fewer items than the index bounds every key that starts with it.
+   */
+  public record RangeBound(Object[] key, boolean inclusive) {
+  }
+
+  /**
+   * True when an item of {@code key}, one item per indexed property, is a bound no key of its component equals ({@link #isInexact}):
+   * an equality on such a key matches no key. {@code keyTypes} are the binary key types of the index, null when not known.
+   */
+  public static boolean hasInexactItem(final byte[] keyTypes, final Object[] key) {
+    return firstInexactItem(keyTypes, key) >= 0;
+  }
+
+  /**
+   * Maps a lower or upper bound of a range on an index key, one item per indexed property, onto a bound of the same keys when an
+   * item of it is one no key of its component equals (issues #9021, #14522). The keys are compared item by item, so the first such
+   * item decides on its own and the items after it bound nothing: the bound ends at that item, replaced by the smallest key above it
+   * for a lower bound or the largest below it for an upper one, and is read inclusive. {@code [a, b] >= [1.5, 'x']} is
+   * {@code [a] >= [2]}, every key with {@code a >= 2}. When no key of the component lies on that side ({@code [1, 3e9]} against an
+   * INTEGER), the bound is the items before it, read exclusive: {@code [a, b] >= [1, 3e9]} is every key after those that start with
+   * {@code [1]}.
+   *
+   * @param keyTypes  the binary key types of the index, null when not known
+   * @param key       the bound, not modified
+   * @param lower     true for a lower bound, false for an upper one
+   * @param inclusive whether the bound includes the keys equal to it, as the condition reads it
+   *
+   * @return the bound to seek, {@code key} and {@code inclusive} themselves when no item needed mapping, or null when no key lies on
+   * the bounded side
+   */
+  public static RangeBound mapRangeBound(final byte[] keyTypes, final Object[] key, final boolean lower, final boolean inclusive) {
+    final int inexact = firstInexactItem(keyTypes, key);
+    if (inexact < 0)
+      return new RangeBound(key, inclusive);
+
+    final byte boundType = boundTypeOf(keyTypes[inexact]);
+    final Object mapped = lower ? ceilingKey(boundType, key[inexact]) : floorKey(boundType, key[inexact]);
+    if (mapped == null)
+      // past every key of the component: only the keys after (or before) every key starting with the items before it remain
+      return inexact == 0 ? null : new RangeBound(Arrays.copyOf(key, inexact), false);
+
+    final Object[] mappedKey = Arrays.copyOf(key, inexact + 1);
+    mappedKey[inexact] = mapped;
+    return new RangeBound(mappedKey, true);
+  }
+
+  /**
+   * The position of the first item of {@code key} that is a bound no key of its component equals ({@link #isInexact}), or -1 when
+   * there is none or the key types are not known.
+   */
+  private static int firstInexactItem(final byte[] keyTypes, final Object[] key) {
+    if (keyTypes == null || key == null)
+      return -1;
+    for (int i = 0; i < key.length && i < keyTypes.length; i++)
+      if (isInexact(boundTypeOf(keyTypes[i]), key[i]))
+        return i;
+    return -1;
+  }
+
+  /**
+   * True when two bounds of a range on an index key, as {@link #mapRangeBound} answers them, admit no key because their first items
+   * do: the lower one past the upper one on a BYTE, SHORT, INTEGER or LONG first component, or two days in that order. Every key
+   * between two composite bounds has its first item between theirs, whatever the items after it ({@code 11.5 <= i <= 11.9} maps to
+   * {@code 12 <= i <= 11}). An index is not asked to read such a range.
+   *
+   * @param keyTypes the binary key types of the index, null when not known
+   */
+  public static boolean isEmptyKeyRange(final byte[] keyTypes, final Object[] from, final Object[] to) {
+    if (from == null || to == null || from.length == 0 || to.length == 0)
+      return false;
+    if (from[0] instanceof LocalDate)
+      return isEmptyRange(from[0], to[0]);
+    if (!(from[0] instanceof Number) || keyTypes == null || keyTypes.length == 0)
+      return false;
+    return switch (boundTypeOf(keyTypes[0])) {
+      case BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT, BinaryTypes.TYPE_INT, BinaryTypes.TYPE_LONG -> isEmptyRange(from[0], to[0]);
+      default -> false;
+    };
   }
 
   /**

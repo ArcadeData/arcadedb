@@ -22,9 +22,10 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.utility.CodeUtils;
 
 import java.util.List;
@@ -40,9 +41,14 @@ public class Rid extends SimpleNode {
   public Rid() {
   }
 
+  /**
+   * A literal RID of a target record. A record that is not saved yet has no RID ({@code null}): it is refused as the caller's mistake
+   * by the one check every target goes through ({@link SelectExecutionPlanner#savedIdentity(RID)}).
+   */
   public Rid(final RID rid) {
-    bucket = new PInteger().setValue(rid.getBucketId());
-    position = new PInteger().setValue(rid.getPosition());
+    final RID saved = SelectExecutionPlanner.savedIdentity(rid);
+    bucket = new PInteger().setValue(saved.getBucketId());
+    position = new PInteger().setValue(saved.getPosition());
     legacy = true;
   }
 
@@ -93,11 +99,11 @@ public class Rid extends SimpleNode {
 
     if (result instanceof String string) {
       if (!(string.startsWith("#") && (string.contains(":"))))
-        throw new CommandExecutionException("Cannot convert to RID: " + result);
+        throw new TypeMismatchException("Cannot convert to RID: " + result);
 
       final List<String> parts = CodeUtils.split(string.substring(1), ':', 3);
       if (parts.size() != 2)
-        throw new CommandExecutionException("Cannot convert to RID: " + result);
+        throw new TypeMismatchException("Cannot convert to RID: " + result);
 
       final int bucketId;
       final long position;
@@ -105,7 +111,7 @@ public class Rid extends SimpleNode {
         bucketId = Integer.parseInt(parts.getFirst());
         position = Long.parseLong(parts.get(1));
       } catch (final NumberFormatException e) {
-        throw new CommandExecutionException("Cannot convert to RID: " + result, e);
+        throw new TypeMismatchException("Cannot convert to RID: " + result, e);
       }
       return RID.create(context.getDatabase(), bucketId, position);
     }
