@@ -37,6 +37,7 @@ import com.arcadedb.query.sql.parser.AlterMaterializedViewStatement;
 import com.arcadedb.query.sql.parser.AlterPropertyStatement;
 import com.arcadedb.query.sql.parser.AlterTimeSeriesTypeStatement;
 import com.arcadedb.query.sql.parser.AlterTypeStatement;
+import com.arcadedb.query.sql.parser.CastExpression;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.ArrayConcatExpression;
 import com.arcadedb.query.sql.parser.ArrayConcatExpressionElement;
@@ -96,6 +97,7 @@ import com.arcadedb.query.sql.parser.DropMaterializedViewStatement;
 import com.arcadedb.query.sql.parser.DropPropertyStatement;
 import com.arcadedb.query.sql.parser.DropTriggerStatement;
 import com.arcadedb.query.sql.parser.DropTypeStatement;
+import com.arcadedb.query.sql.parser.EmptyStatement;
 import com.arcadedb.query.sql.parser.EqualsCompareOperator;
 import com.arcadedb.query.sql.parser.ExplainStatement;
 import com.arcadedb.query.sql.parser.ExportDatabaseStatement;
@@ -493,7 +495,8 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
    */
   @Override
   public Statement visitParse(final SQLParser.ParseContext ctx) {
-    return (Statement) visit(ctx.statement());
+    // A text with no statement in it (empty, ';' or only comments) is an empty statement, which answers no rows
+    return ctx.statement() == null ? new EmptyStatement() : (Statement) visit(ctx.statement());
   }
 
   /**
@@ -1640,7 +1643,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       // Extract the bucket number from the token (after the colon)
       final String tokenText = ctx.BUCKET_NUMBER_IDENTIFIER().getText();
       final String bucketNumStr = tokenText.substring(7); // Remove "bucket:" prefix
-      item.bucketId = new PInteger().setValue(Integer.parseInt(bucketNumStr));
+      item.bucketId = new PInteger().setValue(parseIntegerClause(bucketNumStr));
       return item;
     }
 
@@ -1983,9 +1986,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // Note: For array concat expressions (||), nested projections are handled directly
     // on the ArrayConcatExpressionElement objects in visitArrayConcat, not here.
 
-    // Alias (AS identifier)
+    // Alias (AS? identifier)
     if (ctx.identifier() != null)
-      item.alias = (Identifier) visit(ctx.identifier());
+      item.alias = optionalAsAlias(ctx.identifier(), ctx.AS());
 
     return item;
   }
@@ -2185,7 +2188,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     if (ctx.identifier() != null && !ctx.identifier().isEmpty()) {
       fromItem.identifier = (Identifier) visit(ctx.identifier(0));
       if (ctx.identifier().size() > 1)
-        fromItem.alias = (Identifier) visit(ctx.identifier(1));
+        fromItem.alias = optionalAsAlias(ctx.identifier(1), ctx.AS());
     }
 
     // Handle modifiers if present - chain them using modifier.next
@@ -2195,17 +2198,77 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   }
 
   /**
+   * Builds the alias of an {@code AS? identifier} position (a FROM target, a projection item, an UNWIND item), refusing a
+   * clause keyword written without {@code AS} (issue #13439).
+   * <p>
+   * The {@code identifier} rule accepts WHERE, LIMIT, SKIP, OFFSET, FETCH, WHILE, RETURNING and AS as names, and a lone ORDER or GROUP
+   * is a plain identifier because only "ORDER BY" and "GROUP BY" are tokens. So a clause that lost its body was read as the
+   * alias of what precedes it and the statement ran without the clause: {@code DELETE FROM person WHERE} deleted every record,
+   * {@code DELETE FROM person WHERE LIMIT 1} an arbitrary one, {@code UPDATE person SET a = 1 RETURN AFTER a WHERE} updated
+   * them all. Refused here, before anything executes, those statements are the syntax error they are in standard SQL, where
+   * these words are reserved. With AS, or quoted with backticks, they are aliases as before; the price is the statement that
+   * really meant one as a bare alias ({@code SELECT FROM person where WHERE age = 20}), which now needs either.
+   */
+  private Identifier optionalAsAlias(final SQLParser.IdentifierContext alias, final TerminalNode as) {
+    if (as == null && isBareClauseKeyword(alias.getStart()))
+      throw new CommandSQLParsingException(
+          "Syntax error: '" + alias.getText() + "' is a clause keyword, so written without AS it is read as an alias of what precedes it and the clause it stands for is lost. "
+              + "Complete the clause, or to use it as an alias write AS " + alias.getText() + " or quote it with backticks");
+    return (Identifier) visit(alias);
+  }
+
+  /**
+   * Refuses a projection item of an UPDATE or DELETE RETURN or RETURNING that is a clause keyword written without {@code AS}
+   * (issue #13439). The RETURN BEFORE|AFTER|COUNT projection is optional and the clauses come right after it, and RETURNING is
+   * the last clause of the statement, so in {@code UPDATE person SET a = 1 RETURN AFTER WHERE} or {@code DELETE FROM person
+   * RETURNING WHERE} the dangling WHERE is not an alias: it is read as the property to return, and the statement runs on every
+   * record. The same reading wins over the clause when the condition is a bare property, {@code RETURN AFTER WHERE active}: the
+   * item is the property WHERE aliased {@code active}, and the clause is dropped. With AS, with backticks, or as part of a longer
+   * expression, the word is a property as before.
+   */
+  private static void refuseBareClauseKeywordAsReturnItem(final SQLParser.ProjectionContext projection) {
+    for (final SQLParser.ProjectionItemContext item : projection.projectionItem()) {
+      final SQLParser.ExpressionContext expression = item.expression();
+      if (item.BANG() != null || item.AS() != null || item.nestedProjection() != null || expression.getStart() != expression.getStop()
+          || !isBareClauseKeyword(expression.getStart()))
+        continue;
+
+      final String keyword = expression.getText();
+      if (item.identifier() == null)
+        throw new CommandSQLParsingException("Syntax error: '" + keyword
+            + "' is a clause keyword and nothing valid follows it, so it would be read as the property to return and the clause ignored. "
+            + "Complete the clause, or to return a property with that name quote it with backticks");
+
+      final String name = item.identifier().getText();
+      throw new CommandSQLParsingException("Syntax error: '" + keyword + "' is a clause keyword followed by '" + name
+          + "', so it would be read as the property to return under the name '" + name + "' and the clause ignored. "
+          + "If it starts a clause, write a condition that is more than a bare name (for example " + keyword + " " + name
+          + " = true); to return a property with that name quote it with backticks or write AS");
+    }
+  }
+
+  /**
+   * The words that start a clause after a FROM target or a projection and that the {@code identifier} rule accepts as a name too.
+   * Every such clause start of the grammar belongs here: FETCH is the LIMIT spelling of issue #13772.
+   */
+  private static boolean isBareClauseKeyword(final Token token) {
+    return switch (token.getType()) {
+      case SQLParser.WHERE, SQLParser.LIMIT, SQLParser.SKIP_KW, SQLParser.OFFSET, SQLParser.FETCH, SQLParser.WHILE, SQLParser.RETURNING,
+           SQLParser.AS -> true;
+      // ORDER and GROUP are keywords only together with BY (ORDER_BY, GROUP_BY): alone they are plain identifiers. A quoted
+      // one is a QUOTED_IDENTIFIER and never gets here
+      case SQLParser.IDENTIFIER -> "ORDER".equalsIgnoreCase(token.getText()) || "GROUP".equalsIgnoreCase(token.getText());
+      default -> false;
+    };
+  }
+
+  /**
    * FROM RIDs visitor (e.g., FROM #12:1, #12:2).
    */
   @Override
   public FromItem visitFromRids(final SQLParser.FromRidsContext ctx) {
     final FromItem fromItem = new FromItem();
-    fromItem.rids = new ArrayList<>();
-
-    for (final SQLParser.RidContext ridCtx : ctx.rid()) {
-      fromItem.rids.add((Rid) visit(ridCtx));
-    }
-
+    fromItem.rids = ridsOf(ctx);
     return fromItem;
   }
 
@@ -2215,13 +2278,21 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   @Override
   public FromItem visitFromRidArray(final SQLParser.FromRidArrayContext ctx) {
     final FromItem fromItem = new FromItem();
-    fromItem.rids = new ArrayList<>();
-
-    for (final SQLParser.RidContext ridCtx : ctx.rid()) {
-      fromItem.rids.add((Rid) visit(ridCtx));
-    }
-
+    fromItem.rids = ridsOf(ctx);
     return fromItem;
+  }
+
+  /**
+   * The RIDs of a FROM list, in order. The list is one pass over the children of the rule, in a list of the size the RIDs and their
+   * commas leave: it is the target of statements with thousands of them, parsed on every execution (issue #13239).
+   */
+  private List<Rid> ridsOf(final ParserRuleContext list) {
+    final int children = list.getChildCount();
+    final List<Rid> rids = new ArrayList<>(children / 2 + 1);
+    for (int i = 0; i < children; i++)
+      if (list.getChild(i) instanceof SQLParser.RidContext rid)
+        rids.add(visitRid(rid));
+    return rids;
   }
 
   /**
@@ -2278,7 +2349,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       // BUCKET:123 format
       final String text = ctx.BUCKET_NUMBER_IDENTIFIER().getText();
       final String bucketNumberStr = text.substring("bucket:".length());
-      bucket.bucketNumber = Integer.parseInt(bucketNumberStr);
+      bucket.bucketNumber = parseIntegerClause(bucketNumberStr);
     }
 
     fromItem.bucket = bucket;
@@ -2357,7 +2428,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
     // Handle alias if present
     if (ctx.identifier() != null) {
-      fromItem.alias = (Identifier) visit(ctx.identifier());
+      fromItem.alias = optionalAsAlias(ctx.identifier(), ctx.AS());
     }
 
     return fromItem;
@@ -2373,7 +2444,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     fromItem.functionCall = (FunctionCall) visit(ctx.functionCall());
 
     if (ctx.identifier() != null)
-      fromItem.alias = (Identifier) visit(ctx.identifier());
+      fromItem.alias = optionalAsAlias(ctx.identifier(), ctx.AS());
 
     return fromItem;
   }
@@ -2640,8 +2711,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
           final SQLParser.BaseExpressionContext baseCtx = ((SQLParser.BaseContext) mathCtx).baseExpression();
           if (baseCtx instanceof final SQLParser.ParenthesizedStmtContext parenCtx) {
             if (parenCtx.statement() != null) {
-              // IN (SELECT ...) - extract the subquery
-              condition.rightStatement = (SelectStatement) visit(parenCtx.statement());
+              // IN (SELECT ...), IN (MATCH ...), IN (TRAVERSE ...) - extract the subquery
+              final Object subquery = visit(parenCtx.statement());
+              if (!(subquery instanceof SelectStatement) && !(subquery instanceof MatchStatement) && !(subquery instanceof TraverseStatement))
+                throw new CommandSQLParsingException("The right side of IN takes a list or a SELECT, MATCH or TRAVERSE sub-query, got: " + subquery);
+              condition.rightStatement = (Statement) subquery;
               return condition;
             }
           }
@@ -2873,7 +2947,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       final ContainsValueCondition condition = new ContainsValueCondition();
       condition.left = left;
 
-      condition.expression = right;
+      // A parenthesized where clause, (@this = 'x') or (name = 'x'), is the condition every map value is checked against
+      if (right.whereCondition != null)
+        condition.condition = right.whereCondition.baseExpression;
+      else
+        condition.expression = right;
 
       return condition;
     } catch (final Exception e) {
@@ -3355,6 +3433,37 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   }
 
   /**
+   * {@code x::type} (issue #13384): the operand is the whole math expression to the left, which binds looser than the cast.
+   */
+  @Override
+  public MathExpression visitCastSuffix(final SQLParser.CastSuffixContext ctx) {
+    final Expression operand = new Expression();
+    operand.mathExpression = (MathExpression) visit(ctx.mathExpression());
+    // one word, or two as in DOUBLE PRECISION
+    final StringBuilder typeName = new StringBuilder();
+    for (final SQLParser.IdentifierContext word : ctx.identifier()) {
+      if (typeName.length() > 0)
+        typeName.append(' ');
+      typeName.append(word.getText());
+    }
+    return new CastExpression(operand, typeName.toString());
+  }
+
+  /**
+   * {@code CAST(x AS type)}: the first identifier is the function name, the rest (one word, or two as in DOUBLE PRECISION) the type.
+   */
+  @Override
+  public MathExpression visitCastFunction(final SQLParser.CastFunctionContext ctx) {
+    final StringBuilder typeName = new StringBuilder();
+    for (int i = 1; i < ctx.identifier().size(); i++) {
+      if (typeName.length() > 0)
+        typeName.append(' ');
+      typeName.append(ctx.identifier(i).getText());
+    }
+    return new CastExpression((Expression) visit(ctx.expression()), typeName.toString());
+  }
+
+  /**
    * Unary +/- operator.
    */
   @Override
@@ -3654,6 +3763,38 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   static long parseNegatedLongLiteral(final String text) {
     final String digits = text.endsWith("L") || text.endsWith("l") ? text.substring(0, text.length() - 1) : text;
     return Long.parseLong("-" + digits, integerLiteralRadix(digits));
+  }
+
+  /**
+   * The value of an integer token read by a clause that takes a count, an id or an interval (BUCKETS, PAGESIZE, COMMIT RETRY,
+   * bucket:N, REFRESH EVERY, RETENTION ...). Those are plain decimal numbers, as
+   * {@code Issue12082SqlOctalLiteralTest} pins: a leading 0 is not octal, and a hexadecimal literal or an {@code L} suffix, which the
+   * lexer's {@code INTEGER_LITERAL} accepts for the expressions, are refused. They used to reach {@code Integer.parseInt} and came
+   * out as "Error parsing SQL: For input string: "0x10"" (issue #14838). A value that does not fit is refused too, naming the
+   * literal.
+   */
+  static int parseIntegerClause(final String text) {
+    final long value = parseLongClause(text);
+    if (value > Integer.MAX_VALUE)
+      throw new CommandSQLParsingException("Integer out of range: " + text);
+    return (int) value;
+  }
+
+  /**
+   * As {@link #parseIntegerClause(String)}, for the clauses that take a long. The text is the one of an {@code INTEGER_LITERAL}
+   * token, which carries no sign: digits, or {@code 0x} and hexadecimal digits, with an optional {@code L} suffix.
+   */
+  static long parseLongClause(final String text) {
+    final int length = text.length();
+    final char last = length == 0 ? 0 : text.charAt(length - 1);
+    if ((length > 1 && (text.charAt(1) == 'x' || text.charAt(1) == 'X')) || last == 'L' || last == 'l')
+      throw new CommandSQLParsingException(
+          "A decimal number is expected here (neither hexadecimal nor with the L suffix), got: " + text);
+    try {
+      return Long.parseLong(text);
+    } catch (final NumberFormatException e) {
+      throw new CommandSQLParsingException("Integer out of range: " + text);
+    }
   }
 
   /**
@@ -4713,17 +4854,34 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     if (ctx.expression() != null) {
       rid.expression = (Expression) visit(ctx.expression());
       rid.legacy = false;
-    } else {
+    } else if (ctx.bucket != null && ctx.position != null) {
       // Legacy format: #bucket:position or bucket:position (supports negative numbers)
-      final List<SQLParser.IntegerContext> integers = ctx.integer();
-      if (integers.size() == 2) {
-        rid.bucket = (PInteger) visit(integers.get(0));
-        rid.position = (PInteger) visit(integers.get(1));
-        rid.legacy = true;
-      }
+      rid.bucket = ridPart(ctx.bucketSign, ctx.bucket);
+      rid.position = ridPart(ctx.positionSign, ctx.position);
+      rid.legacy = true;
     }
 
     return rid;
+  }
+
+  /**
+   * One of the two numbers of a RID, with its sign if it has one. They are read in decimal, as the RID's own text form
+   * ({@code #12:10}, {@code new RID("#12:010")}) is: a record address, not a numeric literal, so {@code #12:010} is
+   * {@code #12:10} and not the octal {@code #12:8} (issue #12082). Read off the tokens of the RID, because a list of thousands of
+   * them is the FROM target of a statement parsed on every execution (issue #13239).
+   */
+  private static PInteger ridPart(final Token sign, final Token digits) {
+    final PInteger part = new PInteger();
+    final String text = sign == null ? digits.getText() : "-" + digits.getText();
+
+    try {
+      part.setValue(Integer.parseInt(text));
+    } catch (final NumberFormatException e) {
+      // If it's too large for int, try long
+      part.setValue(Long.parseLong(text));
+    }
+
+    return part;
   }
 
   /**
@@ -4754,13 +4912,13 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       return param;
     } else if (ctx.INTEGER_LITERAL() != null) {
       // Positional parameter: $1, $2, etc.
-      final int paramNum = Integer.parseInt(ctx.INTEGER_LITERAL().getText());
+      final int paramNum = parseIntegerClause(ctx.INTEGER_LITERAL().getText());
       final PositionalParameter param = new PositionalParameter();
       param.paramNumber = paramNum;
       return param;
     } else if (ctx.COLON() != null && ctx.INTEGER_LITERAL() != null) {
       // Named parameter: :1, :2, etc. (numeric named params)
-      final int paramNum = Integer.parseInt(ctx.INTEGER_LITERAL().getText());
+      final int paramNum = parseIntegerClause(ctx.INTEGER_LITERAL().getText());
       final NamedParameter param = new NamedParameter();
       param.paramName = String.valueOf(paramNum);
       param.paramNumber = paramNum;
@@ -4844,26 +5002,6 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       pInt.setValue(parseIntegerLiteral(text));
     } catch (final NumberFormatException e) {
       throw new CommandSQLParsingException("Invalid integer: " + text);
-    }
-
-    return pInt;
-  }
-
-  /**
-   * Visit integer (positive or negative integer for RIDs). The parts of a RID are read in decimal, as the RID's own text form
-   * ({@code #12:10}, {@code new RID("#12:010")}) is: a record address, not a numeric literal, so {@code #12:010} is
-   * {@code #12:10} and not the octal {@code #12:8} (issue #12082).
-   */
-  @Override
-  public PInteger visitInteger(final SQLParser.IntegerContext ctx) {
-    final PInteger pInt = new PInteger();
-    final String text = ctx.getText();  // Includes optional MINUS sign
-
-    try {
-      pInt.setValue(Integer.parseInt(text));
-    } catch (final NumberFormatException e) {
-      // If it's too large for int, try long
-      pInt.setValue(Long.parseLong(text));
     }
 
     return pInt;
@@ -5132,15 +5270,18 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // UNWIND expr1 [AS] alias1, expr2 [AS] alias2, ...: walk the children in order, since an alias belongs to the expression
     // right before it and any of them may be missing
     Expression pendingOperand = null;
+    TerminalNode pendingAs = null;
     for (final ParseTree child : ctx.children) {
       if (child instanceof final SQLParser.ExpressionContext exprCtx) {
         if (pendingOperand != null)
           addUnwindItem(unwind, pendingOperand, null);
         pendingOperand = (Expression) visit(exprCtx);
       } else if (child instanceof final SQLParser.IdentifierContext aliasCtx) {
-        addUnwindItem(unwind, pendingOperand, (Identifier) visit(aliasCtx));
+        addUnwindItem(unwind, pendingOperand, optionalAsAlias(aliasCtx, pendingAs));
         pendingOperand = null;
-      }
+        pendingAs = null;
+      } else if (child instanceof final TerminalNode terminal && terminal.getSymbol().getType() == SQLParser.AS)
+        pendingAs = terminal;
     }
     if (pendingOperand != null)
       addUnwindItem(unwind, pendingOperand, null);
@@ -5462,6 +5603,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       stmt.returnAfter = updateCtx.AFTER() != null;
       stmt.returnCount = updateCtx.COUNT() != null;
       if (updateCtx.projection() != null) {
+        refuseBareClauseKeywordAsReturnItem(updateCtx.projection());
         stmt.returnProjection = (Projection) visit(updateCtx.projection());
       }
     }
@@ -5470,6 +5612,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       if (updateCtx.RETURN() != null)
         throw new CommandSQLParsingException("UPDATE cannot have both RETURN and RETURNING: use one of them");
       stmt.returnAfter = true;
+      refuseBareClauseKeywordAsReturnItem(updateCtx.returningClause().projection());
       stmt.returnProjection = (Projection) visit(updateCtx.returningClause().projection());
     }
 
@@ -5691,6 +5834,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       if (stmt.returnBefore)
         throw new CommandSQLParsingException("DELETE cannot have both RETURN BEFORE and RETURNING: use one of them");
       stmt.returnBefore = true;
+      refuseBareClauseKeywordAsReturnItem(deleteCtx.returningClause().projection());
       stmt.returnProjection = (Projection) visit(deleteCtx.returningClause().projection());
     }
 
@@ -5775,7 +5919,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       // TO bucket:123 (lexed as a single BUCKET_NUMBER_IDENTIFIER token)
       final String text = moveCtx.BUCKET_NUMBER_IDENTIFIER().getText();
       final Bucket bucket = new Bucket();
-      bucket.bucketNumber = Integer.parseInt(text.substring("bucket:".length()));
+      bucket.bucketNumber = parseIntegerClause(text.substring("bucket:".length()));
       stmt.targetBucket = bucket;
     } else if (moveCtx.BUCKET() != null) {
       // TO BUCKET : bucketname (separated tokens, e.g. with spaces around the colon)
@@ -5817,7 +5961,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     if (ctx.INTEGER_LITERAL() != null) {
       // Bucket ID (integer)
       final PInteger pInt = new PInteger();
-      pInt.setValue(Integer.parseInt(ctx.INTEGER_LITERAL().getText()));
+      pInt.setValue(parseIntegerClause(ctx.INTEGER_LITERAL().getText()));
       bucketId.bucketId = pInt;
     } else if (ctx.identifier() != null) {
       // Bucket name (identifier)
@@ -5832,7 +5976,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       final String text = ctx.BUCKET_NUMBER_IDENTIFIER().getText();
       final String bucketNumberStr = text.substring("bucket:".length());
       final PInteger pInt = new PInteger();
-      pInt.setValue(Integer.parseInt(bucketNumberStr));
+      pInt.setValue(parseIntegerClause(bucketNumberStr));
       bucketId.bucketId = pInt;
     } else if (ctx.BUCKET_NAMED_PARAM() != null) {
       // bucket::paramName format
@@ -5892,7 +6036,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundBuckets && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.totalBucketNo = pInt;
             break;
           }
@@ -5914,7 +6058,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundPageSize && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.pageSize = pInt;
             break;
           }
@@ -5972,7 +6116,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundBuckets && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.totalBucketNo = pInt;
             break;
           }
@@ -5994,7 +6138,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundPageSize && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.pageSize = pInt;
             break;
           }
@@ -6059,7 +6203,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundBuckets && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.totalBucketNo = pInt;
             break;
           }
@@ -6081,7 +6225,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundPageSize && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.pageSize = pInt;
             break;
           }
@@ -6137,7 +6281,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         final String text = bodyCtx.BUCKET_NUMBER_IDENTIFIER().getText();
         final String bucketNum = text.substring(text.indexOf(':') + 1);
         final Bucket bucket = new Bucket();
-        bucket.bucketNumber = Integer.parseInt(bucketNum);
+        bucket.bucketNumber = parseIntegerClause(bucketNum);
         stmt.targetBucket = bucket;
       } else if (bodyCtx.identifier() != null && !bodyCtx.identifier().isEmpty()
           && bodyCtx.identifier(0).getStart().getTokenIndex() < columnsStart) {
@@ -6437,9 +6581,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
       // RETRY n [WAIT ms] (issue #11448): the first INTEGER_LITERAL is the RETRY count, the second the WAIT
       if (bodyCtx.RETRY() != null) {
-        stmt.retry = Integer.parseInt(bodyCtx.INTEGER_LITERAL(0).getText());
+        stmt.retry = parseIntegerClause(bodyCtx.INTEGER_LITERAL(0).getText());
         if (bodyCtx.WAIT() != null)
-          stmt.wait = Long.parseLong(bodyCtx.INTEGER_LITERAL(1).getText());
+          stmt.wait = parseLongClause(bodyCtx.INTEGER_LITERAL(1).getText());
       }
 
     } catch (final Exception e) {
@@ -7125,7 +7269,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // Bucket name or numeric ID
     if (bodyCtx.INTEGER_LITERAL() != null) {
       stmt.id = new PInteger();
-      stmt.id.setValue(Integer.parseInt(bodyCtx.INTEGER_LITERAL().getText()));
+      stmt.id.setValue(parseIntegerClause(bodyCtx.INTEGER_LITERAL().getText()));
     } else {
       stmt.name = (Identifier) visit(bodyCtx.identifier());
     }
@@ -7215,7 +7359,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         stmt.refreshMode = "INCREMENTAL";
       else if (refreshCtx.EVERY() != null) {
         stmt.refreshMode = "PERIODIC";
-        stmt.refreshInterval = Integer.parseInt(refreshCtx.INTEGER_LITERAL().getText());
+        stmt.refreshInterval = parseIntegerClause(refreshCtx.INTEGER_LITERAL().getText());
         final SQLParser.MaterializedViewTimeUnitContext unitCtx =
             refreshCtx.materializedViewTimeUnit();
         if (unitCtx.SECOND() != null)
@@ -7228,10 +7372,10 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     }
 
     if (bodyCtx.bucketCount != null)
-      stmt.buckets = Integer.parseInt(bodyCtx.bucketCount.getText());
+      stmt.buckets = parseIntegerClause(bodyCtx.bucketCount.getText());
 
     if (bodyCtx.pageSize != null)
-      stmt.pageSize = Integer.parseInt(bodyCtx.pageSize.getText());
+      stmt.pageSize = parseIntegerClause(bodyCtx.pageSize.getText());
 
     return stmt;
   }
@@ -7322,7 +7466,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
           for (int j = i + 1; j < bodyCtx.children.size(); j++) {
             if (bodyCtx.children.get(j) instanceof TerminalNode tn2
                 && tn2.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
-              retentionValue = Long.parseLong(tn2.getText());
+              retentionValue = parseLongClause(tn2.getText());
               break;
             }
           }
@@ -7347,7 +7491,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
           for (int j = i + 1; j < bodyCtx.children.size(); j++) {
             if (bodyCtx.children.get(j) instanceof TerminalNode tn2
                 && tn2.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
-              compactionValue = Long.parseLong(tn2.getText());
+              compactionValue = parseLongClause(tn2.getText());
               break;
             }
           }
@@ -7397,11 +7541,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       final List<SQLParser.DownsamplingTierClauseContext> tierCtxs) {
     final List<DownsamplingTier> tiers = new ArrayList<>(tierCtxs.size());
     for (final SQLParser.DownsamplingTierClauseContext tierCtx : tierCtxs) {
-      final long afterMs = Math.multiplyExact(Long.parseLong(tierCtx.INTEGER_LITERAL(0).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(0)));
-      final long granMs = Math.multiplyExact(Long.parseLong(tierCtx.INTEGER_LITERAL(1).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(1)));
+      final long afterMs = Math.multiplyExact(parseLongClause(tierCtx.INTEGER_LITERAL(0).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(0)));
+      final long granMs = Math.multiplyExact(parseLongClause(tierCtx.INTEGER_LITERAL(1).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(1)));
       long offsetMs = 0L;
       if (tierCtx.OFFSET() != null) {
-        offsetMs = Math.multiplyExact(Long.parseLong(tierCtx.INTEGER_LITERAL(2).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(2)));
+        offsetMs = Math.multiplyExact(parseLongClause(tierCtx.INTEGER_LITERAL(2).getText()), parseTimeUnitMs(tierCtx.tsTimeUnit(2)));
         if (tierCtx.MINUS() != null)
           offsetMs = -offsetMs;
       }
@@ -7507,7 +7651,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       stmt.refreshMode = "INCREMENTAL";
     else if (refreshCtx.EVERY() != null) {
       stmt.refreshMode = "PERIODIC";
-      stmt.refreshInterval = Integer.parseInt(refreshCtx.INTEGER_LITERAL().getText());
+      stmt.refreshInterval = parseIntegerClause(refreshCtx.INTEGER_LITERAL().getText());
       final SQLParser.MaterializedViewTimeUnitContext unitCtx =
           refreshCtx.materializedViewTimeUnit();
       if (unitCtx.SECOND() != null)
@@ -7696,7 +7840,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // Bucket name or numeric ID
     if (bodyCtx.INTEGER_LITERAL() != null) {
       stmt.bucketNumber = new PInteger();
-      stmt.bucketNumber.setValue(Integer.parseInt(bodyCtx.INTEGER_LITERAL().getText()));
+      stmt.bucketNumber.setValue(parseIntegerClause(bodyCtx.INTEGER_LITERAL().getText()));
     } else {
       stmt.bucketName = (Identifier) visit(bodyCtx.identifier());
     }
@@ -7760,21 +7904,32 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     final LetStatement stmt = new LetStatement();
     final SQLParser.LetStatementContext letCtx = ctx.letStatement();
 
-    // Process the first let item
-    final SQLParser.LetItemContext firstItem = letCtx.letItem(0);
-    stmt.variableName = (Identifier) visit(firstItem.identifier());
-
-    if (firstItem.expression() != null) {
-      stmt.expression = (Expression) visit(firstItem.expression());
-    } else if (firstItem.statement() != null) {
-      stmt.statement = (Statement) visit(firstItem.statement());
-    }
-
-    // Note: JavaCC LetStatement only stores one variable
-    // If there are multiple let items, we would need to create multiple LetStatements
-    // For now, matching JavaCC behavior and using only the first item
+    // Every item is built by the one helper, so the first assignment and the ones after it cannot drift apart. The items
+    // after the first one used to be dropped here: in `LET $a = 1, $b = 2` the second variable stayed undefined and every
+    // read of it answered null (issue #14045).
+    final List<SQLParser.LetItemContext> itemContexts = letCtx.letItem();
+    final LetItem first = letStatementItem(itemContexts.get(0));
+    stmt.variableName = first.getVarName();
+    stmt.expression = first.getExpression();
+    stmt.statement = first.getQuery();
+    for (int i = 1; i < itemContexts.size(); i++)
+      stmt.additionalItems.add(letStatementItem(itemContexts.get(i)));
 
     return stmt;
+  }
+
+  /**
+   * One assignment of a LET statement: the variable and what it takes, an expression or a statement. Unlike the item of a
+   * LET clause ({@link #visitLetItem}), a parenthesized statement stays the expression the grammar read it as.
+   */
+  private LetItem letStatementItem(final SQLParser.LetItemContext itemCtx) {
+    final LetItem item = new LetItem();
+    item.setVarName((Identifier) visit(itemCtx.identifier()));
+    if (itemCtx.expression() != null)
+      item.setExpression((Expression) visit(itemCtx.expression()));
+    else if (itemCtx.statement() != null)
+      item.setQuery((Statement) visit(itemCtx.statement()));
+    return item;
   }
 
   /**
@@ -8062,7 +8217,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // RETRY clause
     if (commitCtx.INTEGER_LITERAL() != null) {
       final PInteger retry = new PInteger();
-      retry.value = Integer.parseInt(commitCtx.INTEGER_LITERAL().getText());
+      retry.value = parseIntegerClause(commitCtx.INTEGER_LITERAL().getText());
       stmt.retry = retry;
 
       // ELSE clause
@@ -8128,7 +8283,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     for (final TerminalNode intNode : checkCtx.INTEGER_LITERAL()) {
       final BucketIdentifier bucketId = new BucketIdentifier();
       final PInteger pInt = new PInteger();
-      pInt.setValue(Integer.parseInt(intNode.getText()));
+      pInt.setValue(parseIntegerClause(intNode.getText()));
       bucketId.bucketId = pInt;
       stmt.buckets.add(bucketId);
     }

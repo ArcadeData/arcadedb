@@ -17,6 +17,19 @@
 # filtered out of the report before it is uploaded (see the "Drop stability findings" step). They were 46 of the 65
 # alerts on 2026-08-13, and a security tab that is 71% version drift does not get triaged.
 
+# Narrowed on 2026-12-02, after 180 of 180 consecutive scans (169 of them on pull requests) failed on the same
+# finding, for a pull request that touched nothing near a dependency:
+#
+#   - every Java finding came from ONE module, arcadedb-bench (the benchmark harness, which ships in no
+#     distribution: the central-publishing excludeArtifacts list in the root pom names it), through
+#     org.neo4j.driver:neo4j-java-driver 6.3.0 -> Netty 4.2.17.Final (CVE-2026-89044, patch 4.2.21.Final),
+#     reactor-core 3.7.19 (two MEDIUMs, fixed only in 3.9.0) and netty-tcnative-classes 2.0.81.Final, whose three
+#     HIGH advisories are CVEs of OLD Netty releases matched by name and have no safe version to move to. A
+#     dependency bump cannot clear them, so the harness joins the other harnesses in --exclude-folders below;
+#   - a pull request is scanned only when it touches a dependency manifest (the paths filter below): nothing else
+#     can change the score, and a scan that is red on every PR is read as noise;
+#   - on a pull request the scan WARNS (annotation, green check) instead of failing: it still reports what the PR
+#     brings, without holding a PR that did not bring it. The push to main and the daily run still fail.
 name: Meterian Scanner workflow
 
 on:
@@ -24,6 +37,17 @@ on:
     branches: [main]
   # A pull request is scanned merged into main, so it fails only on a vulnerable dependency it brings in itself.
   pull_request:
+    # Only a dependency manifest can change what the scan finds. The workflow and its filter script are here so a
+    # change to the scan itself is tried on the PR that makes it.
+    paths:
+      - "**/pom.xml"
+      - "**/package.json"
+      - "**/package-lock.json"
+      - "**/pyproject.toml"
+      - "**/uv.lock"
+      - "**/requirements*.txt"
+      - ".github/workflows/meterian.yml"
+      - ".github/scripts/filter-meterian-sarif.py"
   schedule:
     # Daily, so the alert set stays current between main commits.
     - cron: "17 4 * * *"
@@ -49,25 +73,33 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Meterian Scanner
-        # Blocking. The client's exit code adds 1 for a failed security score, 2 for stability and 4 for licensing.
+        id: scan
+        # Blocking on main and in the daily run; on a pull request it only warns (continue-on-error, and the
+        # next step says so). The client's exit code adds 1 for a failed security score, 2 for stability and 4 for licensing.
         # --min-stability=0 keeps stability out of it: that score only says newer releases exist (Dependabot's job)
         # and drops as upstream ships, with nothing in the pull request causing it. --fail-gracefully turns
         # Meterian's own failures ("We were not able to successfully analyse this project", seen on a PR scan on
         # 2026-11-03) into exit 0, so an outage there is not a red X here. Security keeps the default minimum of 90
         # and licensing 95.
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
         uses: MeterianHQ/meterian-github-action@4ca1db711dfb80dab40a700fc448d7695ba22127 # v1.0.19
         with:
+          # The bench harness is excluded for the same reason, see the header: it ships in no distribution and its
+          # whole Java finding set comes through the Neo4j driver it benchmarks against.
           # The e2e-go, e2e-js and e2e-python harnesses are excluded: they drive a server under test from CI and ship in
           # no ArcadeDB distribution, yet they declare their client drivers as runtime dependencies, which Meterian then
           # scores as production code (e2e-js alone put ieee754 and xtend, via neo4j-driver and pg, in the report). Their
           # dependencies stay under Dependabot, and e2e-js under the blocking runtime audit of e2e-dependency-audit.yml.
           cli_args: >-
-            --exclude-folders=**/e2e-go,**/e2e-js,**/e2e-python
+            --exclude-folders=**/bench,**/e2e-go,**/e2e-js,**/e2e-python
             --min-stability=0
             --fail-gracefully
             --report-console=nocolor
             --report-sarif=report.sarif
           oss: true
+      - name: Say that the scan found something, without failing the pull request
+        if: github.event_name == 'pull_request' && steps.scan.outcome == 'failure'
+        run: echo "::warning title=Meterian::The scan of this pull request reports a security or licensing finding. It does not fail the PR; the push to main and the daily scan do. Read it in the Meterian step log."
       - name: Drop stability findings from the report
         # Meterian puts security, stability and licensing findings in one SARIF, and the stability
         # ones ("<pkg> is outdated") are not vulnerabilities - they say a newer release exists,

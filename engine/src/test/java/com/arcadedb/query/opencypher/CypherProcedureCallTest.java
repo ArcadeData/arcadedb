@@ -23,10 +23,12 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.UnknownProcedureException;
+import com.arcadedb.function.procedure.Procedure;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
@@ -40,7 +42,6 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -51,10 +52,12 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -62,9 +65,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.offset;
 
 /**
- * CALL of procedures: write classification, YIELD * scope, read-only relationships and algo aggregates.
+ * CALL of procedures: write classification, YIELD * scope, read-only relationships, algo aggregates, unknown procedures
+ * (also under EXPLAIN) and the wrong argument count.
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or its Javadoc carries.
  */
 class CypherProcedureCallTest {
   /**
@@ -1086,6 +1090,246 @@ class CypherProcedureCallTest {
           rs.stream().toList();
         }
       }).as(query).isInstanceOf(UnknownProcedureException.class).hasMessageContaining("Unknown procedure/function: " + writtenName);
+    }
+  }
+
+  /**
+   * Regression tests for issue #5627: a wrong argument count on a procedure read differently from the same mistake on a
+   * function, and reached the client with a different HTTP status.
+   * <p>
+   * #5602 reduced {@code Function.validateArgs} to {@code Function.checkArity}, phrased through {@code FunctionArity}
+   * and raised as a {@code CommandSemanticException} (400). {@code Procedure} kept a hand-written check of its own
+   * raising {@code IllegalArgumentException}, which {@code CallStep.executeProcedure} then wrapped in a
+   * {@code CommandExecutionException} - a 500 for what is entirely the caller's mistake.
+   */
+  @Nested
+  class ProcedureArity extends TestHelper {
+
+    /** The one sentence both callable kinds use, differing only in the noun. */
+    private static final Pattern CANONICAL = Pattern.compile("^(Function|Procedure) '[^']+' expects .+ but got \\d+$");
+
+    // Regression: #5627
+    @Test
+    void aWrongArgumentCountOnAProcedureIsAClientError() {
+      // algo.sameCommunity declares 3 arguments exactly. Before the fix this arrived as CommandExecutionException
+      // ("Error executing procedure: algo.sameCommunity") wrapping an IllegalArgumentException, i.e. a 500.
+      assertThatThrownBy(() -> consume("CALL algo.sameCommunity(1)"))
+          .isInstanceOf(CommandSemanticException.class)
+          .isNotInstanceOf(CommandExecutionException.class)
+          .hasMessage("Procedure 'algo.sameCommunity' expects 3 arguments but got 1");
+    }
+
+    // Regression: #5627
+    @Test
+    void aProcedureWithARangeOfAcceptedCountsPhrasesItAsARange() {
+      // algo.dijkstra accepts 4 or 5. "4-5 arguments" is what FunctionArity.describe() produces, the same phrasing a
+      // function with a range gets.
+      assertThatThrownBy(() -> consume("CALL algo.dijkstra(1, 2)"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessage("Procedure 'algo.dijkstra' expects 4-5 arguments but got 2");
+    }
+
+    // Regression: #5627
+    @Test
+    void tooManyArgumentsIsRejectedTheSameWayTooFewIs() {
+      assertThatThrownBy(() -> consume("CALL algo.dijkstra(1, 2, 3, 4, 5, 6)"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessage("Procedure 'algo.dijkstra' expects 4-5 arguments but got 6");
+    }
+
+    // Regression: #5627
+    @Test
+    void aProcedureAndAFunctionDescribeTheMistakeTheSameWay() {
+      // The point of the issue: one sentence, one exception type, whichever kind of callable the name resolved to.
+      final Throwable onAProcedure = catchFrom("CALL algo.sameCommunity(1)");
+      final Throwable onAFunction = catchFrom("CALL text.hammingDistance('a')");
+
+      assertThat(onAProcedure).isInstanceOf(CommandSemanticException.class);
+      assertThat(onAFunction).isInstanceOf(CommandSemanticException.class);
+      assertThat(onAProcedure.getMessage()).matches(CANONICAL);
+      assertThat(onAFunction.getMessage()).matches(CANONICAL);
+    }
+
+    // Regression: #5627
+    @Test
+    void optionalCallDoesNotSwallowAWrongArgumentCount() {
+      // OPTIONAL suppresses "no rows", not "your call is malformed" - the rule #5602 settled for functions, which the
+      // procedure path only honours once the arity error is a CommandParsingException.
+      assertThatThrownBy(() -> consume("OPTIONAL CALL algo.sameCommunity(1)"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("algo.sameCommunity");
+    }
+
+    // Regression: #5627
+    @Test
+    void aCorrectArgumentCountIsStillAccepted() {
+      // The guard must reject counts, not calls: algo.degree accepts 0-2, so a no-argument CALL has to run.
+      consume("CALL algo.degree()");
+    }
+
+    // Regression: #5627
+    /**
+     * Every registered procedure, not only the two called above: a procedure added later cannot reintroduce a wording
+     * of its own without failing here.
+     */
+    @Test
+    void everyRegisteredProcedureReportsTheCanonicalSentence() {
+      final Collection<CypherProcedure> procedures = CypherProcedureRegistry.getAllProcedures();
+      assertThat(procedures).as("the procedure registry is empty, so this sweep proves nothing").isNotEmpty();
+
+      for (final Procedure procedure : procedures) {
+        if (procedure.getMinArgs() > 0)
+          assertRejects(procedure, procedure.getMinArgs() - 1);
+        if (procedure.getMaxArgs() >= 0 && procedure.getMaxArgs() < Integer.MAX_VALUE)
+          assertRejects(procedure, procedure.getMaxArgs() + 1);
+      }
+    }
+
+    // Regression: #5627
+    @Test
+    void aNullArgumentArrayCountsAsNoArguments() {
+      // args.length on a null array raised NullPointerException, which CallStep would have wrapped as a 500 too.
+      final Procedure procedure = CypherProcedureRegistry.get("algo.sameCommunity");
+      assertThat(procedure).isNotNull();
+      assertThatThrownBy(() -> procedure.validateArgs(null))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessage("Procedure 'algo.sameCommunity' expects 3 arguments but got 0");
+    }
+
+    private void assertRejects(final Procedure procedure, final int argCount) {
+      assertThatThrownBy(() -> procedure.validateArgs(new Object[argCount])).as("%s with %d arguments",
+              procedure.getName(), argCount)
+          .isInstanceOf(CommandSemanticException.class)
+          .satisfies(e -> assertThat(e.getMessage()).matches(CANONICAL));
+    }
+
+    private Throwable catchFrom(final String query) {
+      try {
+        consume(query);
+      } catch (final Exception e) {
+        return e;
+      }
+      throw new AssertionError(query + " did not fail");
+    }
+
+    private void consume(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    }
+  }
+
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/13721: {@code EXPLAIN} of a {@code CALL} that names nothing
+   * the engine can resolve is refused with the unknown-procedure error the run gives (Neo4j: {@code ProcedureNotFound}, raised
+   * while the statement is planned), instead of answering a plan. {@code CallStep} resolves the name only when a row reaches the
+   * call, and EXPLAIN never runs the statement. Neo4j-Migrations decides whether the server has {@code dbms.procedures()} with
+   * {@code EXPLAIN CALL dbms.procedures() ...}.
+   */
+  @Nested
+  class ExplainUnknownProcedure extends TestHelper {
+
+    private void explainViaQuery(final String statement) {
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + statement)) {
+        rs.stream().toList();
+      }
+    }
+
+    private void explainViaCommand(final String statement) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + statement)) {
+        rs.stream().toList();
+      }
+    }
+
+    private void assertUnknownProcedure(final String statement, final String writtenName) {
+      assertThatThrownBy(() -> explainViaQuery(statement)).as("query(): EXPLAIN " + statement)
+          .isInstanceOf(UnknownProcedureException.class).hasMessageContaining("Unknown procedure/function: " + writtenName);
+      assertThatThrownBy(() -> explainViaCommand(statement)).as("command(): EXPLAIN " + statement)
+          .isInstanceOf(UnknownProcedureException.class).hasMessageContaining("Unknown procedure/function: " + writtenName);
+    }
+
+    // Regression: #13721
+    /** The statements of the issue. */
+    @Test
+    void explainOfACallToAnUnknownProcedureIsRefused() {
+      assertUnknownProcedure("CALL nosuch.proc() YIELD x RETURN x", "nosuch.proc");
+      assertUnknownProcedure("CALL dbms.procedures() YIELD name RETURN count(*)", "dbms.procedures");
+      assertUnknownProcedure("OPTIONAL CALL nosuch.proc() YIELD x RETURN x", "nosuch.proc");
+    }
+
+    // Regression: #13721
+    /** The CALL is not the first clause, or sits where the top-level clauses do not show it: a subquery, a UNION branch. */
+    @Test
+    void explainOfAnUnknownProcedureInANestedPositionIsRefused() {
+      assertUnknownProcedure("UNWIND [1] AS i CALL nosuch.proc() YIELD x RETURN x", "nosuch.proc");
+      assertUnknownProcedure("CALL { CALL nosuch.inner() YIELD x RETURN x } RETURN x", "nosuch.inner");
+      assertUnknownProcedure("RETURN 1 AS x UNION CALL nosuch.branch() YIELD x RETURN x", "nosuch.branch");
+    }
+
+    // Regression: #13721
+    /**
+     * The CALL is the body of a COUNT or COLLECT subquery expression, nested ones included, which no clause list shows. (An
+     * EXISTS body is refused while it is parsed already, before EXPLAIN is considered.)
+     */
+    @Test
+    void explainOfAnUnknownProcedureInASubqueryExpressionIsRefused() {
+      assertUnknownProcedure("RETURN COUNT { CALL nosuchcount() YIELD x RETURN x } AS c", "nosuchcount");
+      assertUnknownProcedure("RETURN COLLECT { CALL nosuchcollect() YIELD x RETURN x } AS l", "nosuchcollect");
+      assertUnknownProcedure("MATCH (n) WHERE COUNT { CALL nosuchwhere() YIELD x RETURN x } > 0 RETURN n", "nosuchwhere");
+      assertUnknownProcedure("CALL { RETURN COUNT { CALL nosuchdeep() YIELD x RETURN x } AS c } RETURN c", "nosuchdeep");
+    }
+
+    // Regression: #13721
+    /** A subquery expression whose CALL resolves keeps its plan. */
+    @Test
+    void explainOfAResolvingProcedureInASubqueryExpressionStillPlans() {
+      for (final String statement : List.of("RETURN COUNT { CALL db.labels() YIELD label RETURN label } AS c",
+          "RETURN EXISTS { CALL db.labels() YIELD label RETURN label } AS e")) {
+        explainViaQuery(statement);
+        explainViaCommand(statement);
+      }
+    }
+
+    // Regression: #13721
+    /** The refusal names the procedure as written, whatever its case. */
+    @Test
+    void theRefusalNamesTheProcedureAsWritten() {
+      assertUnknownProcedure("CALL No.Such.Proc() YIELD x RETURN x", "No.Such.Proc");
+    }
+
+    // Regression: #13721
+    /** A name that resolves keeps its plan: a registered procedure and function, a user-defined function, an SQL function. */
+    @Test
+    void explainOfACallThatResolvesStillPlans() {
+      database.command("sql", "CREATE DOCUMENT TYPE Issue13721Doc");
+      database.command("sql", "DEFINE FUNCTION issue13721.write \"INSERT INTO Issue13721Doc SET a = 1\" LANGUAGE sql");
+
+      for (final String statement : List.of(
+          "CALL db.labels() YIELD label RETURN label",
+          "UNWIND [1] AS i CALL db.labels() YIELD label RETURN label",
+          "CALL { CALL db.labels() YIELD label RETURN label } RETURN label",
+          "CALL text.indexOf('abc', 'b') YIELD value RETURN value",
+          "CALL sql.abs(-1) YIELD value RETURN value",
+          "CALL abs(-1) YIELD value RETURN value",
+          "CALL issue13721.write()",
+          "CREATE (:Issue13721Planned) WITH 1 AS one CALL db.labels() YIELD label RETURN label")) {
+        explainViaQuery(statement);
+        explainViaCommand(statement);
+      }
+
+      // EXPLAIN plans, it never runs: the user-defined function's body and the CREATE wrote nothing
+      assertThat(database.countType("Issue13721Doc", false)).isZero();
+      assertThat(database.getSchema().existsType("Issue13721Planned")).isFalse();
+    }
+
+    // Regression: #13721
+    /** A statement without a CALL is planned as before. */
+    @Test
+    void explainOfAStatementWithoutACallStillPlans() {
+      explainViaQuery("MATCH (n) RETURN n");
+      explainViaCommand("CREATE (:Issue13721Plain) RETURN 1 AS x");
+      assertThat(database.getSchema().existsType("Issue13721Plain")).isFalse();
     }
   }
 }

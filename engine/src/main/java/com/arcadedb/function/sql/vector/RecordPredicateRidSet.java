@@ -18,13 +18,13 @@
  */
 package com.arcadedb.function.sql.vector;
 
-import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
@@ -37,7 +37,6 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
-import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BaseExpression;
@@ -142,7 +141,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
   private static final int     MAX_IN_VALUES = 256;
   private static final Listing NOT_LISTED    = new Listing(Integer.MAX_VALUE, null);
 
-  private final BasicDatabase                   database;
+  private final DatabaseInternal                database;
   private final CommandContext                  context;
   private final Map<String, Object>             equalities;
   private final WhereClause                     condition;
@@ -282,8 +281,9 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       // nobody supplied read as NULL, so a misspelled parameter answered no rows without a word (issue #13232). Checked
       // before the subqueries are lifted out of the condition, so theirs are checked with it
       condition.checkNamedParametersBound(context.getInputParameters());
-      // A condition only reads, whatever statements it nests. They are checked here, where the text is first parsed
-      if (!SqlAstInspector.allNodesMatch(condition, node -> !(node instanceof Statement statement) || statement.isIdempotent()))
+      // A condition only reads, whatever statements it nests and whatever library functions it calls. They are checked here, where
+      // the text is first parsed
+      if (SQLLibraryFunctionWrites.mayWrite(context.getDatabase(), condition))
         throw new CommandSQLParsingException(functionName + " 'where' condition cannot contain a statement that writes");
       if (nothingToTest)
         return filter;
@@ -416,8 +416,9 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       synchronized (this) {
         return predicate.test(record);
       }
+    // A string against a DATE or a DATETIME is read in the database's format, as the SQL "=" reads it (issue #14885)
     for (final Map.Entry<String, Object> e : equalities.entrySet())
-      if (!QueryOperatorEquals.equals(SQLFunctionVectorAbstract.readNestedField(record, e.getKey()), e.getValue()))
+      if (!QueryOperatorEquals.equals(database, SQLFunctionVectorAbstract.readNestedField(record, e.getKey()), e.getValue(), null))
         return false;
     return true;
   }
@@ -641,8 +642,8 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
     } catch (final RuntimeException e) {
       return null;
     }
-    return stored != null && Type.canBeIndexLookupKey(db, stored, keyType.getDefaultJavaType()) && QueryOperatorEquals.equals(stored,
-        value) ? stored : null;
+    return stored != null && Type.canBeIndexLookupKey(db, stored, keyType.getDefaultJavaType())
+        && QueryOperatorEquals.equals(db, stored, value, null) ? stored : null;
   }
 
   /**

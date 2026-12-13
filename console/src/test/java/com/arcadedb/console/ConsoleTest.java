@@ -29,6 +29,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.server.TestServerHelper;
@@ -225,6 +226,58 @@ class ConsoleTest {
     } finally {
       script.delete();
     }
+  }
+
+  /**
+   * Issue <a href="https://github.com/ArcadeData/arcadedb/issues/14435">#14435</a>: a back-tick quoted name is a name, so a
+   * semicolon, an apostrophe or a comment marker in it neither cuts the statement nor swallows the ones that follow.
+   */
+  @Test
+  void loadScriptWithBackTickQuotedNames() throws Exception {
+    assertThat(console.parse("connect " + DB_NAME)).isTrue();
+
+    final File script = new File("./target/issue-14435.sql");
+    try {
+      Files.writeString(script.toPath(), """
+          create document type T;
+          insert into T set `a;b` = 1;
+          insert into T set `it's` = 2;
+          insert into T set `c -- d` = 3;
+          insert into T set x = 4;
+          """);
+
+      final StringBuilder buffer = new StringBuilder();
+      console.setOutput(buffer::append);
+
+      assertThat(console.parse("load " + script.getAbsolutePath())).isTrue();
+      assertThat(buffer.toString()).doesNotContain("ERROR");
+
+      assertThat(console.getDatabase().countType("T", true)).isEqualTo(4);
+      // EACH VALUE WAS STORED UNDER ITS WHOLE NAME
+      try (final ResultSet result = console.getDatabase().query("sql", "select from T where `a;b` = 1 or `it's` = 2 or `c -- d` = 3")) {
+        assertThat(result.stream().count()).isEqualTo(3);
+      }
+    } finally {
+      script.delete();
+    }
+  }
+
+  /**
+   * Issue <a href="https://github.com/ArcadeData/arcadedb/issues/14435">#14435</a>: a Cypher name has no backslash escape, so
+   * a name ending with a backslash is closed by the back-tick after it and the statement that follows still runs on its own.
+   */
+  @Test
+  void cypherBackTickNameEndingWithABackslash() throws Exception {
+    assertThat(console.parse("connect " + DB_NAME)).isTrue();
+    assertThat(console.parse("create vertex type P")).isTrue();
+    assertThat(console.parse("set language = cypher")).isTrue();
+
+    final StringBuilder buffer = new StringBuilder();
+    console.setOutput(buffer::append);
+
+    assertThat(console.parse("CREATE (:P {`k\\`: 1}); CREATE (:P {x: 2})")).isTrue();
+    assertThat(buffer.toString()).doesNotContain("ERROR");
+    assertThat(console.getDatabase().countType("P", true)).isEqualTo(2);
   }
 
   /**

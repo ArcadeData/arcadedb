@@ -123,7 +123,8 @@ class OpenCypherVectorFunctionsComprehensiveTest {
         "RETURN vector.similarity.cosine([1, 0, 0], [0, 1, 0]) AS result");
     Assertions.assertThat(result.hasNext() != false).isTrue();
     final Double similarity = (Double) result.next().getProperty("result");
-    assertThat(similarity).isCloseTo(0.0, within(0.0001));
+    // (1 + cos) / 2, as Neo4j answers (issue #14116)
+    assertThat(similarity).isCloseTo(0.5, within(0.0001));
   }
 
   @Test
@@ -287,7 +288,8 @@ class OpenCypherVectorFunctionsComprehensiveTest {
         "RETURN vector_distance(vector([1, 2, 3], 3, INTEGER8), vector([4, 5, 6], 3, INTEGER8), DOT) AS result");
     Assertions.assertThat(result.hasNext() != false).isTrue();
     final Number distance = (Number) result.next().getProperty("result");
-    Assertions.assertThat(distance != null).isTrue();
+    // The negated dot product, smaller = more similar (issue #14791)
+    assertThat(distance.doubleValue()).isCloseTo(-32.0, within(0.01));
   }
 
   @Test

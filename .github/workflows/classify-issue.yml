@@ -1,13 +1,25 @@
 name: Classify Issues and Label Sponsors
 
+# Runs every ten minutes and works the issues that arrived since, not once per opened issue: a
+# burst of reports (an automated scanner files dozens) used to start one run per report, each
+# holding a runner job and a model call, queued behind everything else in the repository. The
+# first job picks the issues (.github/scripts/issue-classify-select.js: what arrived or was
+# reopened since the last successful run for the sponsor check, and the human-opened issues with
+# no triage level yet, oldest first and at most 30, for the classifier); the classifier then runs
+# per issue, three at a time. A run with nothing to do ends after the first job.
 on:
-  issues:
-    types: [opened, reopened]
+  schedule:
+    # Off the :00 and :30 marks, where every scheduled workflow in GitHub starts at once.
+    - cron: "7,17,27,37,47,57 * * * *"
   workflow_dispatch:
     inputs:
       issue_number:
-        description: "Issue to evaluate: sponsorship, labels and severity"
-        required: true
+        description: "Issue to evaluate: sponsorship, labels and severity. Empty: a catch-up of the issues of the lookback window"
+        required: false
+        type: number
+      lookback_hours:
+        description: "Catch-up only (no issue number): how far back to look for unclassified issues, at most 168 (default 24)"
+        required: false
         type: number
       dry_run:
         description: "If true, log the decisions without applying any label"
@@ -19,9 +31,51 @@ permissions:
   contents: read
   issues: write
 
+# Two overlapping runs would each see the same issues and classify them twice. A run that starts while
+# another is working waits (GitHub keeps one pending run per group): it picks its issues when it starts.
+concurrency:
+  group: classify-issues
+  cancel-in-progress: false
+
 jobs:
+  select:
+    # Never on a fork: the schedule would otherwise label issues on someone's copy of the repo.
+    if: github.repository == 'ArcadeData/arcadedb'
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
+    permissions:
+      contents: read
+      issues: read
+      actions: read
+    outputs:
+      classify: ${{ steps.pick.outputs.classify }}
+      sponsor: ${{ steps.pick.outputs.sponsor }}
+    steps:
+      - name: Checkout the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Pick the issues this run works
+        id: pick
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          LOOKBACK_HOURS: ${{ inputs.lookback_hours }}
+        with:
+          # The window, the cap and the workflow's own file name live in
+          # .github/scripts/issue-workflow-config.js, next to the code that uses them and to the
+          # cases in .github/scripts/tests/test-issue-workflow-scripts.js that pin them.
+          script: |
+            const select = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/issue-classify-select.js`);
+            await select({ github, context, core });
+
   label-sponsor-issues:
-    runs-on: ubuntu-latest
+    needs: select
+    if: needs.select.result == 'success' && needs.select.outputs.sponsor != '[]'
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     steps:
       - name: Evaluate sponsorship and label
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -31,6 +85,8 @@ jobs:
           # 6-char hex without the leading '#'; that's the form the REST labels API expects.
           LABEL_COLOR: B60205
           LABEL_DESCRIPTION: Issue opened by a GitHub Sponsor of ArcadeData
+          ISSUES: ${{ needs.select.outputs.sponsor }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run != false }}
         with:
           script: |
             const sponsorable = process.env.SPONSORABLE_LOGIN;
@@ -38,145 +94,147 @@ jobs:
             const labelColor = process.env.LABEL_COLOR;
             const labelDescription = process.env.LABEL_DESCRIPTION;
 
-            // Resolve the target issue. For issues events, use the payload directly.
-            // For workflow_dispatch, fetch the issue specified by the input.
-            let issue;
-            let dryRun = false;
-            if (context.eventName === "workflow_dispatch") {
-              dryRun = context.payload.inputs.dry_run !== "false";
-              const issueNumber = Number(context.payload.inputs.issue_number);
+            // One run checks every issue the select job listed, one after the other: the check is a
+            // single GraphQL probe, and it is idempotent, so a repeated issue costs nothing.
+            const dryRun = process.env.DRY_RUN === "true";
+            const numbers = JSON.parse(process.env.ISSUES || "[]");
+
+            const evaluate = async (issue) => {
+              const login = issue.user.login;
+              const userType = issue.user.type;
+              const association = issue.author_association;
+
+              const audit = (isSponsor, action) => {
+                core.info(
+                  `sponsor-priority: user=${login}, association=${association}, ` +
+                  `isSponsor=${isSponsor}, action=${action}` +
+                  (dryRun ? " (dry_run)" : "")
+                );
+              };
+
+              // Skip bots and internal contributors before any external call.
+              const isBot = userType === "Bot" || login.endsWith("[bot]");
+              const isInternal =
+                association === "OWNER" ||
+                association === "MEMBER" ||
+                association === "COLLABORATOR";
+              if (isBot || isInternal) {
+                audit("n/a", "skipped");
+                return;
+              }
+
+              // Probe sponsorship.
+              let isSponsor = null;
+              try {
+                const result = await github.graphql(
+                  `query($login: String!, $sponsorable: String!) {
+                     organization(login: $sponsorable) {
+                       isSponsoredBy(accountLogin: $login)
+                     }
+                   }`,
+                  { login, sponsorable }
+                );
+                isSponsor = Boolean(result?.organization?.isSponsoredBy);
+              } catch (err) {
+                core.warning(`sponsor-priority: graphql failed: ${err.message}`);
+                audit("unknown", "errored");
+                return;
+              }
+
+              if (!isSponsor) {
+                audit(false, "skipped");
+                return;
+              }
+
+              if (dryRun) {
+                audit(true, "dry_run");
+                return;
+              }
+
+              // Ensure the label exists, then apply it.
+              try {
+                await github.rest.issues.getLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: labelName,
+                });
+              } catch (err) {
+                if (err.status === 404) {
+                  try {
+                    await github.rest.issues.createLabel({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      name: labelName,
+                      color: labelColor,
+                      description: labelDescription,
+                    });
+                  } catch (createErr) {
+                    // 422 = lost the race to a concurrent run; the label now exists, fall through.
+                    if (createErr.status !== 422) {
+                      core.warning(`sponsor-priority: createLabel failed: ${createErr.message}`);
+                      audit(true, "errored");
+                      return;
+                    }
+                  }
+                } else {
+                  core.warning(`sponsor-priority: getLabel failed: ${err.message}`);
+                  audit(true, "errored");
+                  return;
+                }
+              }
+
+              try {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  labels: [labelName],
+                });
+                audit(true, "labeled");
+              } catch (err) {
+                core.warning(`sponsor-priority: addLabels failed: ${err.message}`);
+                audit(true, "errored");
+              }
+            };
+
+            for (const number of numbers) {
+              let issue;
               try {
                 const { data } = await github.rest.issues.get({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
-                  issue_number: issueNumber,
+                  issue_number: number,
                 });
                 issue = data;
               } catch (err) {
-                // audit() needs the issue user/association; on dispatch fetch failure we don't
-                // have those yet, so emit a substitute info line keyed by issue_number instead.
-                core.warning(`sponsor-priority: dispatch issues.get failed: ${err.message}`);
+                // audit() needs the issue user/association; when the fetch fails we don't
+                // have those, so emit a substitute info line keyed by the number instead.
+                core.warning(`sponsor-priority: issues.get failed: ${err.message}`);
                 core.info(
-                  `sponsor-priority: issue_number=${context.payload.inputs.issue_number}, ` +
-                  `isSponsor=unknown, action=errored` +
+                  `sponsor-priority: issue_number=${number}, isSponsor=unknown, action=errored` +
                   (dryRun ? " (dry_run)" : "")
                 );
-                return;
+                continue;
               }
-            } else {
-              issue = context.payload.issue;
-            }
-
-            const login = issue.user.login;
-            const userType = issue.user.type;
-            const association = issue.author_association;
-
-            const audit = (isSponsor, action) => {
-              core.info(
-                `sponsor-priority: user=${login}, association=${association}, ` +
-                `isSponsor=${isSponsor}, action=${action}` +
-                (dryRun ? " (dry_run)" : "")
-              );
-            };
-
-            // Skip bots and internal contributors before any external call.
-            const isBot = userType === "Bot" || login.endsWith("[bot]");
-            const isInternal =
-              association === "OWNER" ||
-              association === "MEMBER" ||
-              association === "COLLABORATOR";
-            if (isBot || isInternal) {
-              audit("n/a", "skipped");
-              return;
-            }
-
-            // Probe sponsorship.
-            let isSponsor = null;
-            try {
-              const result = await github.graphql(
-                `query($login: String!, $sponsorable: String!) {
-                   organization(login: $sponsorable) {
-                     isSponsoredBy(accountLogin: $login)
-                   }
-                 }`,
-                { login, sponsorable }
-              );
-              isSponsor = Boolean(result?.organization?.isSponsoredBy);
-            } catch (err) {
-              core.warning(`sponsor-priority: graphql failed: ${err.message}`);
-              audit("unknown", "errored");
-              return;
-            }
-
-            if (!isSponsor) {
-              audit(false, "skipped");
-              return;
-            }
-
-            if (dryRun) {
-              audit(true, "dry_run");
-              return;
-            }
-
-            // Ensure the label exists, then apply it.
-            try {
-              await github.rest.issues.getLabel({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                name: labelName,
-              });
-            } catch (err) {
-              if (err.status === 404) {
-                try {
-                  await github.rest.issues.createLabel({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    name: labelName,
-                    color: labelColor,
-                    description: labelDescription,
-                  });
-                } catch (createErr) {
-                  // 422 = lost the race to a concurrent run; the label now exists, fall through.
-                  if (createErr.status !== 422) {
-                    core.warning(`sponsor-priority: createLabel failed: ${createErr.message}`);
-                    audit(true, "errored");
-                    return;
-                  }
-                }
-              } else {
-                core.warning(`sponsor-priority: getLabel failed: ${err.message}`);
-                audit(true, "errored");
-                return;
-              }
-            }
-
-            try {
-              await github.rest.issues.addLabels({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                labels: [labelName],
-              });
-              audit(true, "labeled");
-            } catch (err) {
-              core.warning(`sponsor-priority: addLabels failed: ${err.message}`);
-              audit(true, "errored");
+              await evaluate(issue);
             }
 
   classify-issue:
-    # Only new issues get auto-classified; a reopen keeps whatever labels it already has.
-    # Bot-opened issues are excluded because the action's own checkHumanActor() rejects them,
-    # which would fail the job rather than skip it. workflow_dispatch runs the same classifier
-    # against one issue of your choosing, dry by default, which is the way to try a prompt
-    # change on a real issue without waiting for someone to open one.
-    if: >-
-      (github.event_name == 'issues' && github.event.action == 'opened' &&
-       github.event.issue.user.type == 'User') ||
-      github.event_name == 'workflow_dispatch'
+    needs: select
+    if: needs.select.result == 'success' && needs.select.outputs.classify != '[]'
+    # Not ubuntu-slim: the model reads the issue through a sandboxed shell, which does not work there.
     runs-on: ubuntu-latest
-    # One name for the issue under test, whichever event supplied it.
+    # One job per issue, three at a time: a burst can never hold more than three runners, and one
+    # issue the classifier chokes on does not stop the others.
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        issue: ${{ fromJSON(needs.select.outputs.classify) }}
+    name: classify #${{ matrix.issue }}
+    # One name for the issue under test, and the dry-run flag of a manual dispatch.
     env:
-      ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+      ISSUE_NUMBER: ${{ matrix.issue }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run != false }}
     # No id-token: write here. Supplying github_token below makes the action use this
     # token directly instead of exchanging an OIDC token for a Claude App token, and that
@@ -196,7 +254,7 @@ jobs:
 
       - name: Decide which labels fit
         id: classify
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6 # v1.0.293
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -214,9 +272,11 @@ jobs:
             Classify GitHub issue ${{ env.ISSUE_NUMBER }} of that repository.
 
             Read the issue with `gh issue view ${{ env.ISSUE_NUMBER }}` and list the
-            labels that already exist in the repository with `gh label list`. Decide which of
-            the existing labels fit the issue. Never invent a label that does not already
-            exist, and never pick `high_priority`, which the sponsor job owns.
+            labels that already exist in the repository with `gh label list --limit 500`. Decide
+            which of the existing labels fit the issue: the type of the report (`bug`,
+            `enhancement` or `question`) and every area label for the parts of the product it
+            touches (for example `engine`, `sql`, `server` or `ha`). Never invent a label that
+            does not already exist, and never pick `high_priority`, which the sponsor job owns.
 
             Then triage the gravity of the issue on exactly one of these three levels:
 
@@ -249,7 +309,7 @@ jobs:
           # to sit at the very end of the allowed prefix, because Claude routinely appends
           # flags of its own (`--repo <owner/name>`, `--json ...`) and any pattern that pins
           # something *after* the issue number stops matching when it does.
-          claude_args: '--model claude-sonnet-5-5 --allowed-tools "Bash(gh issue view ${{ env.ISSUE_NUMBER }}:*),Bash(gh label list:*)"'
+          claude_args: '--model claude-haiku-5-5 --allowed-tools "Bash(gh issue view ${{ env.ISSUE_NUMBER }}:*),Bash(gh label list:*)"'
 
       - name: Apply the labels and severity Claude chose
         if: steps.classify.outputs.execution_file != ''

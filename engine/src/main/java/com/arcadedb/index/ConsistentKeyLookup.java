@@ -162,6 +162,20 @@ public final class ConsistentKeyLookup {
   }
 
   /**
+   * {@link #lookupCursor}, reading every key through {@link TypeIndex#getForQuery} (issue #14062): for a reader that answers a
+   * client with what it finds, which must never take a lookup a concurrent CREATE, REBUILD or DROP INDEX left short for "the key
+   * does not exist". Raises the {@link IndexException} of {@code getForQuery} instead, which every guarded reader treats as "read
+   * again" ({@link TypeIndex#isStaleRead}). {@code null} as {@link #lookupCursor} answers it: too many entries to be held, or a
+   * database with no page manager to sample, and the caller reads each key through {@link #getForQuery} then.
+   */
+  public static IndexCursor lookupCursorForQuery(final Database database, final TypeIndex index, final List<Object[]> keys) {
+    if (!(database instanceof DatabaseInternal internal))
+      return null;
+    final List<IndexCursorEntry> entries = lookup(internal, index, keys, true, false);
+    return entries == null ? null : new TempIndexCursor(entries);
+  }
+
+  /**
    * What {@code index.get(key)} answers, read against one committed state: the cursor of {@link #lookupCursor}, or the
    * index's own streaming cursor for a key too wide to be held.
    */
