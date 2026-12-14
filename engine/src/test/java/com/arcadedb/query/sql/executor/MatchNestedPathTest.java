@@ -19,7 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.MutableVertex;
 import org.junit.jupiter.api.Test;
 
@@ -188,9 +188,9 @@ class MatchNestedPathTest extends TestHelper {
   @Test
   void anOptionalSourceOfANestedPathOrFieldHopIsRefusedNotAnsweredEmpty() {
     assertThatThrownBy(() -> rows("MATCH {type: Y, as: y}, {type: X, as: x, optional: true}.(out('K')){as: y} RETURN x.n AS x, y.n AS y"))
-        .isInstanceOf(CommandExecutionException.class);
+        .isExactlyInstanceOf(CommandSQLParsingException.class);
     assertThatThrownBy(() -> rows("MATCH {type: Y, as: y}, {type: X, as: x, optional: true}.l{as: y} RETURN x.n AS x, y.n AS y"))
-        .isInstanceOf(CommandExecutionException.class);
+        .isExactlyInstanceOf(CommandSQLParsingException.class);
   }
 
   private void assertSame(final String expected, final String actual) {
