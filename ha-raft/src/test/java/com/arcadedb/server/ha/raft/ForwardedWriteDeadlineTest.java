@@ -474,6 +474,8 @@ class ForwardedWriteDeadlineTest {
   static LocalDatabase localDatabase() {
     final LocalDatabase local = mock(LocalDatabase.class);
     when(local.getDatabasePath()).thenReturn("ForwardedWriteDeadlineTest");
+    // Open: an in-process caller of a closed database is not forwarded
+    when(local.isOpen()).thenReturn(true);
     return local;
   }
 }

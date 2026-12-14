@@ -155,15 +155,16 @@ class BackupRetentionManagerTest {
     assertThat(stale.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
     final File running = writeBackupFile(DATABASE_NAME + "-backup-" + LocalDateTime.now().format(BACKUP_FORMAT) + ".zip"
         + BackupRetentionManager.PARTIAL_SUFFIX);
-    // Not an archive this server writes, whatever its age: the sweep deletes only what its name says a backup left
-    final File foreign = writeBackupFile("notes.partial");
-    assertThat(foreign.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+    // What a cut BACKUP DATABASE 'notes' leaves: a name of the caller's own with no extension at all (issue #15237)
+    final File extensionless = writeBackupFile("notes" + BackupRetentionManager.PARTIAL_SUFFIX);
+    assertThat(extensionless.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000))
+        .isTrue();
 
-    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(1);
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(2);
 
     assertThat(stale).as("left by a backup that was cut").doesNotExist();
     assertThat(running).as("a backup may still be writing it").exists();
-    assertThat(foreign).as("not a backup archive").exists();
+    assertThat(extensionless).as("left by a backup of a name with no extension that was cut").doesNotExist();
     for (final File file : files)
       assertThat(file).as("a complete archive is never the sweep's business").exists();
 
@@ -173,8 +174,12 @@ class BackupRetentionManagerTest {
   /**
    * Issue #13533: an on-demand backup may be given a name of its own ({@code BACKUP DATABASE 'mybackup.zip'}), and the partial
    * archive it leaves when it is killed carries that name, not the default {@code <db>-backup-<timestamp>} one. No command can
-   * address it either, so the sweep must take it by what it is, a {@code .zip.partial} in the database's backup directory, and
+   * address it either, so the sweep must take it by what it is, a {@code .partial} in the database's backup directory, and
    * not by the spelling of the default name.
+   * <p>
+   * Issue #15237: nothing requires that name to end in {@code .zip} ({@code BACKUP DATABASE 'nightly.bak'} and {@code BACKUP
+   * DATABASE 'nightly'} both succeed and write the archive under that very name), and the backup names its partial
+   * {@code <backupFile>.partial}, so the partial of every one of those is a stale partial too.
    */
   @Test
   void stalePartialArchivesOfCustomNamedBackupsAreSwept() throws Exception {
@@ -182,31 +187,40 @@ class BackupRetentionManagerTest {
     final long staleTime = System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000;
 
     final List<File> stale = new ArrayList<>();
-    for (final String name : new String[] { "mybackup.zip", "sql-backup.zip", "test-backup.zip" }) {
+    // The names a caller can give: .zip (issue #13533), another extension, a dotted name and no extension at all (issue #15237)
+    for (final String name : new String[] { "mybackup.zip", "sql-backup.zip", "test-backup.zip", "nightly.bak", "nightly",
+        "release.2026.12" }) {
       final File partial = writeBackupFile(name + BackupRetentionManager.PARTIAL_SUFFIX);
       assertThat(partial.setLastModified(staleTime)).isTrue();
       stale.add(partial);
     }
     final File running = writeBackupFile("running.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+    final File runningWithoutExtension = writeBackupFile("running" + BackupRetentionManager.PARTIAL_SUFFIX);
     // A complete archive with a name of its own is not the sweep's to delete, however old (issue #12405 is about those)
-    final File customComplete = writeBackupFile("mybackup.zip");
-    assertThat(customComplete.setLastModified(staleTime)).isTrue();
-    // Not what a backup writes: no archive name in front of the suffix
-    final File foreign = writeBackupFile("notes.partial");
-    assertThat(foreign.setLastModified(staleTime)).isTrue();
+    final List<File> customComplete = new ArrayList<>();
+    for (final String name : new String[] { "mybackup.zip", "nightly.bak", "nightly" }) {
+      final File complete = writeBackupFile(name);
+      assertThat(complete.setLastModified(staleTime)).isTrue();
+      customComplete.add(complete);
+    }
     // A directory is never a partial archive, whatever it is called
     final File directory = new File(dbBackupDir, "folder.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
     assertThat(directory.mkdir()).isTrue();
     assertThat(directory.setLastModified(staleTime)).isTrue();
+    final File directoryWithoutExtension = new File(dbBackupDir, "folder" + BackupRetentionManager.PARTIAL_SUFFIX);
+    assertThat(directoryWithoutExtension.mkdir()).isTrue();
+    assertThat(directoryWithoutExtension.setLastModified(staleTime)).isTrue();
 
-    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(3);
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(stale.size());
 
     for (final File partial : stale)
       assertThat(partial).as("left by a custom-named backup that was cut").doesNotExist();
     assertThat(running).as("a custom-named backup may still be writing it").exists();
-    assertThat(customComplete).as("a complete archive is never the sweep's business").exists();
-    assertThat(foreign).as("not a backup archive").exists();
+    assertThat(runningWithoutExtension).as("a backup of a name with no extension may still be writing it").exists();
+    for (final File complete : customComplete)
+      assertThat(complete).as("a complete archive is never the sweep's business").exists();
     assertThat(directory).as("not a file").exists();
+    assertThat(directoryWithoutExtension).as("not a file").exists();
     for (final File file : files)
       assertThat(file).as("a complete archive is never the sweep's business").exists();
   }

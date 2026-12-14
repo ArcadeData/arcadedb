@@ -25,6 +25,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A {@code CALL { ... }} subquery whose body creates what the MATCH in front of it reads, or relabels what that MATCH scans,
@@ -109,9 +110,9 @@ class CypherCallBodyWritesReadByOuterMatchTest extends TestHelper {
   }
 
   /**
-   * The actions of a MERGE of the outer statement are weighed by the pattern of the MERGE, which does not see that
-   * {@code ON MATCH SET n:C} relabels the node of the scan in flight; the body of a CALL weighs them as a SET, as it could answer
-   * 2899 rows, 1501 or 2900 for the 1500 nodes otherwise.
+   * The pattern of a MERGE does not see that {@code ON MATCH SET n:C} relabels the node of the scan in flight, so the body of a
+   * CALL weighs the label actions of its MERGE as a SET, as it could answer 2899 rows, 1501 or 2900 for the 1500 nodes otherwise.
+   * The MERGE of the outer statement is weighed the same way (issue #14873, {@code CypherLabelWriteRegressionTest}).
    */
   @ParameterizedTest
   @ValueSource(strings = {//
@@ -162,11 +163,11 @@ class CypherCallBodyWritesReadByOuterMatchTest extends TestHelper {
         .doesNotContain("EAGER");
     assertThat(explain(prefix + "CALL { WITH n MERGE (m:A {p: 1500}) ON MATCH SET m:C } RETURN before")).as("a variable of the MERGE")
         .contains("EAGER");
-    // an UNWIND replaces the value of a name the body already holds, and so does a procedure that yields over it
-    assertThat(explain(prefix + "CALL (n) { MATCH (m:A) UNWIND [m] AS n SET n:C } RETURN before")).as("a name an UNWIND rebinds")
-        .contains("EAGER");
-    assertThat(explain(prefix + "CALL (n) { CALL db.labels() YIELD label AS n SET n:C } RETURN before")).as("a name a YIELD rebinds")
-        .contains("EAGER");
+    // an UNWIND or a YIELD cannot declare a name the body already holds: refused as in Neo4j (#13889)
+    assertThatThrownBy(() -> explain(prefix + "CALL (n) { MATCH (m:A) UNWIND [m] AS n SET n:C } RETURN before"))
+        .as("a name an UNWIND would rebind").hasMessageContaining("VariableAlreadyBound");
+    assertThatThrownBy(() -> explain(prefix + "CALL (n) { CALL db.labels() YIELD label AS n SET n:C } RETURN before"))
+        .as("a name a YIELD would rebind").hasMessageContaining("VariableAlreadyBound");
     assertThat(explain(prefix + "CALL (n) { CALL db.labels() YIELD * SET n:C } RETURN before")).as("a YIELD * may rebind any name")
         .contains("EAGER");
     assertThat(explain(prefix + "CALL (n) { CALL db.labels() YIELD label SET n:C } RETURN before")).as("a YIELD of another name")

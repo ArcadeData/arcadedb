@@ -17,6 +17,7 @@ package com.arcadedb.function.polyglot;/*
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.function.FunctionExecutionException;
@@ -196,13 +197,14 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         for (int i = 0; i < parameters.length; i++)
           args[i] = argumentCopy.toJs(parameters[i]);
         return jsValueToJava(fn.execute(args), new ResultCopy(library, functionName));
-      } catch (final FunctionExecutionException | HeapLimitExceededException | UserCodeNesting.UserCodeNestingException e) {
+      } catch (final FunctionExecutionException | HeapLimitExceededException | UserCodeNesting.UserCodeNestingException
+               | ReadOnlyScope.WriteRefusedException e) {
         throw e;
       } catch (final StackOverflowError e) {
         // A VALUE NESTED TOO DEEPLY, OR THAT HOLDS ITSELF, IS COPIED BY RECURSION: THE STACK IS UNWOUND TO THIS FRAME
         throw new FunctionExecutionException("Error on execution of function '" + functionName + "': a value is nested too deeply", e);
       } catch (final PolyglotException e) {
-        final UserCodeNesting.UserCodeNestingException refusal = nestingRefusalOf(e);
+        final RuntimeException refusal = refusalOf(e);
         if (refusal != null)
           throw refusal;
         throw new FunctionExecutionException("Error on execution of function '" + functionName + "'", e);
@@ -213,14 +215,17 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
   }
 
   /**
-   * The refusal of a statement that the script ran nested too deep comes back out of the polyglot context as the host exception of the
-   * polyglot one.
+   * The refusal of a statement that the script ran nested too deep, and of a write that a script asked while a query runs it, come
+   * back out of the polyglot context as the host exception of the polyglot one.
    *
    * @return the refusal, or null when the exception is anything else
    */
-  private static UserCodeNesting.UserCodeNestingException nestingRefusalOf(final PolyglotException e) {
-    if (e.isHostException() && e.asHostException() instanceof UserCodeNesting.UserCodeNestingException refusal)
-      return refusal;
+  private static RuntimeException refusalOf(final PolyglotException e) {
+    if (e.isHostException()) {
+      final Throwable host = e.asHostException();
+      if (host instanceof UserCodeNesting.UserCodeNestingException || host instanceof ReadOnlyScope.WriteRefusedException)
+        return (RuntimeException) host;
+    }
     return null;
   }
 
@@ -393,12 +398,12 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         final Object hosted = result.as(Object.class);
         if (hosted instanceof Map<?, ?> || hosted instanceof List<?>)
           return jsAnyToJava(hosted, copy);
-      } catch (final HeapLimitExceededException | UserCodeNesting.UserCodeNestingException e) {
+      } catch (final HeapLimitExceededException | UserCodeNesting.UserCodeNestingException | ReadOnlyScope.WriteRefusedException e) {
         throw e;
       } catch (final PolyglotException e) {
         // A member that called a user function nested too deep is refused, which says nothing of the value: reading the member again
         // below would run that call again at every level
-        final UserCodeNesting.UserCodeNestingException refusal = nestingRefusalOf(e);
+        final RuntimeException refusal = refusalOf(e);
         if (refusal != null)
           throw refusal;
       } catch (final Exception ignored) {

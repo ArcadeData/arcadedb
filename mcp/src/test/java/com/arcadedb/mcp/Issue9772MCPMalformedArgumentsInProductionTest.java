@@ -153,6 +153,11 @@ class Issue9772MCPMalformedArgumentsInProductionTest extends BaseGraphServerTest
 
   @Test
   void vectorSearchWithAnAllZeroDenseQueryVectorIsAnsweredInFull() throws Exception {
+    // only a COSINE index refuses the zero vector (issue #14151), so the refusal is reached only with such an index there
+    getServerDatabase(0, getDatabaseName()).command("sqlscript", """
+        CREATE DOCUMENT TYPE Doc;
+        CREATE PROPERTY Doc.embedding ARRAY_OF_FLOATS;
+        CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA {"dimensions": 2, "similarity": "COSINE"};""").close();
     assertRefused("vector_search", new JSONObject().put("database", getDatabaseName()).put("indexName", "Doc[embedding]")
         .put("queryVector", new JSONArray().put(0.0f).put(0.0f)), "non-zero");
   }

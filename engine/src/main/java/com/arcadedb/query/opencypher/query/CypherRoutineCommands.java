@@ -86,7 +86,8 @@ public final class CypherRoutineCommands {
   static ResultSet execute(final DatabaseInternal database, final CypherShowRoutinesStatement statement, final String query,
       final Map<String, Object> parameters) {
     final ShowCommandTail.Table untailed = table(database, statement, ShowCommandTail.hasTail(query));
-    final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, untailed.fields(), untailed.rows(), parameters);
+    final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, untailed.fields(), untailed.rows(), parameters,
+        untailed.defaultFields());
     final InternalResultSet resultSet = new InternalResultSet();
     for (final List<Object> row : table.rows()) {
       final ResultInternal result = new ResultInternal();
@@ -122,9 +123,10 @@ public final class CypherRoutineCommands {
   private static ShowCommandTail.Table table(final DatabaseInternal database, final CypherShowRoutinesStatement statement,
       final boolean allColumns) {
     if (statement.getKind() == CypherShowRoutinesStatement.Kind.PROCEDURES)
-      return new ShowCommandTail.Table(allColumns ? PROCEDURE_ALL_COLUMNS : PROCEDURE_DEFAULT_COLUMNS, procedureRows(allColumns));
+      return new ShowCommandTail.Table(allColumns ? PROCEDURE_ALL_COLUMNS : PROCEDURE_DEFAULT_COLUMNS, procedureRows(allColumns),
+          PROCEDURE_DEFAULT_COLUMNS);
     return new ShowCommandTail.Table(allColumns ? FUNCTION_ALL_COLUMNS : FUNCTION_DEFAULT_COLUMNS,
-        functionRows(database, statement.getFunctionFilter(), allColumns));
+        functionRows(database, statement.getFunctionFilter(), allColumns), FUNCTION_DEFAULT_COLUMNS);
   }
 
   // ----------------------------------------------------------------------------------------------------------------- PROCEDURES
