@@ -173,9 +173,17 @@ public interface Result {
 
     final JSONObject result = new JSONObject();
     for (final String prop : getPropertyNames())
-      result.put(prop, valueToJSON(getProperty(prop)));
+      result.put(prop, columnToJSON(getProperty(prop)));
 
     return result;
+  }
+
+  /**
+   * A column of this row as JSON: a {@link LocalDate} is epoch days, as a DATE column of a record row is written by
+   * {@code JsonSerializer} (issue #13129); anything else is {@link #valueToJSON(Object)}.
+   */
+  default Object columnToJSON(final Object val) {
+    return val instanceof LocalDate date ? DateUtils.dateToEpochDays(date) : valueToJSON(val);
   }
 
   default Object valueToJSON(final Object val) {
@@ -232,11 +240,10 @@ public interface Result {
           // shape parseable by the format every other Date in the same answer uses (issue #7921).
           return DateUtils.format(val, GlobalConfiguration.DATE_TIME_FORMAT.getValueAsString());
 
-      } else if (val instanceof LocalDate date) {
-        // Epoch days, as a DATE of a record row is written (JsonSerializer.convertToJSONType). Left to JSONObject.put, a LocalDate
-        // came out as the epoch milliseconds of its UTC midnight, so a column changed unit when a query went from SELECT FROM to
-        // a projection (issue #13129)
-        return DateUtils.dateToEpochDays(date);
+      } else if (val instanceof LocalDate) {
+        // A DATE nested in a list or a map is epoch milliseconds, as JsonSerializer writes it with no column type (issue #13129).
+        // A DATE column of the row itself is epoch days: see columnToJSON
+        return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
       } else if (val instanceof LocalDateTime) {
         // Epoch milliseconds, as a DATETIME of a record row is written. The schema's date-time format drops the milliseconds
         // when it has none, which is its default (issue #13129)

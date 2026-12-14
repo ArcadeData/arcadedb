@@ -531,12 +531,19 @@ class ResultToJsonTest extends TestHelper {
   }
 
   @Test
-  void valueToJsonWritesADateAndADateTimeInAListOrAMapAsEpochDaysAndMillis() {
-    final Result row = new ResultInternal(database);
+  void aProjectionRowWritesADateAndADateTimeInAListOrAMapAsTheRecordRowDoes() {
+    database.command("sql", "CREATE DOCUMENT TYPE T13129c");
+    database.command("sql", "CREATE PROPERTY T13129c.days LIST");
+    database.command("sql", "CREATE PROPERTY T13129c.m MAP");
     final LocalDate day = LocalDate.of(2026, 1, 2);
     final LocalDateTime ts = LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000);
-    final JSONObject nested = (JSONObject) row.valueToJSON(Map.of("days", List.of(day), "stamps", List.of(ts)));
-    assertThat(nested.getJSONArray("days").getLong(0)).isEqualTo(DAYS);
-    assertThat(nested.getJSONArray("stamps").getLong(0)).isEqualTo(MILLIS);
+    database.transaction(() -> database.newDocument("T13129c").set("days", List.of(day, ts)).set("m", Map.of("d", day, "t", ts)).save());
+
+    final JSONObject record = json("SELECT FROM T13129c");
+    final JSONObject projection = json("SELECT days, m FROM T13129c");
+    assertThat(projection.getJSONArray("days").toString()).isEqualTo(record.getJSONArray("days").toString());
+    assertThat(projection.getJSONObject("m").toString()).isEqualTo(record.getJSONObject("m").toString());
+    assertThat(projection.getJSONObject("m").getLong("d")).isEqualTo(record.getJSONObject("m").getLong("d"));
+    assertThat(projection.getJSONObject("m").getLong("t")).isEqualTo(MILLIS);
   }
 }

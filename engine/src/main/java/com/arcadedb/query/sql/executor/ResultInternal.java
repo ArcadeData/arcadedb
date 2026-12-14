@@ -790,7 +790,7 @@ public class ResultInternal implements Result {
       putStructuralAttributes(result::put);
 
     for (final String prop : getPropertyNames())
-      result.put(prop, valueToJSON(getProperty(prop)));
+      result.put(prop, columnToJSON(getProperty(prop)));
 
     return result;
   }
