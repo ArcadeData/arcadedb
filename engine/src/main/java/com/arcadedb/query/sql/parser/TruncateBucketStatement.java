@@ -91,6 +91,14 @@ public class TruncateBucketStatement extends DDLStatement {
         throw new InvalidArgumentException(
             "Bucket '" + resolvedBucketName + "' is an internal bucket of the type '" + keptBy.getName() + "' and cannot be truncated. Use 'TRUNCATE TYPE "
                 + keptBy.getName() + (keptBy instanceof VertexType || keptBy instanceof EdgeType ? " UNSAFE" : "") + "' to empty the type");
+
+      // the edge-list bucket of a vertex bucket detached from its type is kept by no type, but its vertices still point into it (issue #15495)
+      final String vertexBucket = DropBucketStatement.vertexBucketUsingEdgeLists(db, resolvedBucketName);
+      if (vertexBucket != null)
+        throw new InvalidArgumentException(
+            "Bucket '" + resolvedBucketName + "' holds the edge lists of the vertices in the bucket '" + vertexBucket
+                + "' and cannot be truncated while that bucket has records. Use 'TRUNCATE BUCKET " + vertexBucket
+                + "' to empty the vertex bucket first");
     }
     // refused whole, UNSAFE or not: only the refresh of a materialized view or a continuous aggregate writes its backing type
     // (issue #11020), and the per-record refusal would leave the records deleted before it
