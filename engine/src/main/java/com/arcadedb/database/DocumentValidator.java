@@ -27,6 +27,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.utility.DateUtils;
@@ -344,6 +345,9 @@ public class DocumentValidator {
         regexDeadlineComputed = true;
       }
       deferred |= validateFieldInternal(document, entry, regexDeadline);
+      // the length of a varchar(n) and the scale of a numeric(p,s) that the property declares, for every language that writes
+      if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+        TypeModifier.apply(document, entry);
     }
 
     // The document satisfies every existence constraint it has: if it was provisional - created moments ago by this
