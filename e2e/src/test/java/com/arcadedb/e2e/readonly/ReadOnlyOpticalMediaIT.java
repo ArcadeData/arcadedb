@@ -74,9 +74,7 @@ class ReadOnlyOpticalMediaIT {
   private static void assertPassed(final ProbeContainers.Result result, final String fileSystem) {
     assertThat(result.exitCode()).as(result.log()).isZero();
     // the checks ran on the disc image and not on the volume it was burned from
-    assertThat(result.log()).contains(" /mnt/disc " + fileSystem + " ro", "OK second open").doesNotContain("FAIL ");
-    assertThat(result.log().lines()
-        .filter(line -> line.contains("Read-only file system") && !ProbeContainers.isKnownDefect(line)))
-        .as(result.log()).isEmpty();
+    assertThat(result.log()).contains(" /mnt/disc " + fileSystem + " ro", "OK second open")
+        .doesNotContain("FAIL ", "Read-only file system");
   }
 }

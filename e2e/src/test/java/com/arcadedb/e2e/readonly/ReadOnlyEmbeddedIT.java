@@ -55,7 +55,6 @@ class ReadOnlyEmbeddedIT {
   }
 
   @Test
-  @Disabled("https://github.com/ArcadeData/arcadedb/issues/15516")
   void timeSeriesWorksOnReadOnlyMount() {
     assertPassed(ProbeContainers.run(fixture, AccessMode.ro, "check-timeseries", "/data/db"));
   }
@@ -113,12 +112,6 @@ class ReadOnlyEmbeddedIT {
         .allMatch(line -> line.startsWith(emptyFile));
   }
 
-  @Test
-  void onlyTheFiledDefectsAreTolerated() {
-    assertThat(ProbeContainers.isKnownDefect("x: /data/db/Reading_shard_0.ts.sealed (Read-only file system)")).isTrue();
-    assertThat(ProbeContainers.isKnownDefect("/data/db/Reading_shard_0.ts.sealed.tmp: Read-only file system")).isFalse();
-  }
-
   private static void assertMountedReadOnly(final ProbeContainers.Result result, final String mountPoint) {
     assertThat(result.log().lines().filter(line -> line.startsWith("MOUNT ") && line.contains(" " + mountPoint + " ")))
         .as(result.log()).isNotEmpty().allMatch(line -> line.matches(".* ro[, ].*"));
@@ -132,8 +125,6 @@ class ReadOnlyEmbeddedIT {
 
   static void assertPassed(final ProbeContainers.Result result) {
     assertThat(result.exitCode()).as(result.log()).isZero();
-    assertThat(result.log()).doesNotContain("FAIL ", "ReadOnlyFileSystemException");
-    assertThat(result.log().lines().filter(line -> line.contains("Read-only file system") && !ProbeContainers.isKnownDefect(line)))
-        .as(result.log()).isEmpty();
+    assertThat(result.log()).doesNotContain("FAIL ", "ReadOnlyFileSystemException", "Read-only file system");
   }
 }
