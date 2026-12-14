@@ -1336,7 +1336,10 @@ public enum GlobalConfiguration {
       the sum of those batches, so many concurrent scans cannot hold that many times the bound. Each scan starts with its full \
       batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record at a time. \
       The limit is soft: a batch always holds at least one record. The bytes are given back when a batch is handed over, and \
-      by the garbage collector for a scan the caller abandoned. 0 or a negative value disables the pool""",
+      by the garbage collector for a scan the caller abandoned. The rows the workers of a parallel type scan queue for its \
+      consumer are charged to the same pool until the consumer takes them (issue #15491): a worker waits for room before it \
+      loads a batch, except the worker of the part of the scan the consumer is reading, which may always queue one batch, so \
+      a full pool slows a parallel scan down without stopping it. 0 or a negative value disables the pool""",
       Long.class, 200L),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
@@ -1345,9 +1348,10 @@ public enum GlobalConfiguration {
       loads each scanned record's content before queuing it (issue #8265), so unlike the lazy shells the \
       queue used to carry, a batch of wide or multi-page records can retain far more heap than a row count \
       alone predicts. Once a batch's total loaded bytes reach this bound, the producer stops adding to it \
-      early even if under 256 rows, and starts a new one. The queue holds several such batches (currently \
-      4096 rows' worth) plus one per producer thread in flight, so this is the per-batch slice of that \
-      budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
+      early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
+      its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
+      JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
+      that budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
       Long.class, 16L * 1024 * 1024),
 
   // CYPHER
