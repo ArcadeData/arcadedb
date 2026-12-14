@@ -23,10 +23,12 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.apache.ratis.RaftConfigKeys;
+import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.conf.RaftProperties;
 import org.apache.ratis.grpc.GrpcConfigKeys;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
 import org.apache.ratis.proto.RaftProtos.StateMachineLogEntryProto;
+import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftGroup;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftGroupMemberId;
@@ -37,6 +39,7 @@ import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.metrics.SegmentedRaftLogMetrics;
 import org.apache.ratis.server.raftlog.RaftLog;
+import org.apache.ratis.server.raftlog.RaftLogIndex;
 import org.apache.ratis.server.raftlog.segmented.LogSegmentPath;
 import org.apache.ratis.server.raftlog.segmented.SegmentedRaftLog;
 import org.apache.ratis.server.storage.RaftStorage;
@@ -57,6 +60,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -564,8 +569,8 @@ class RaftStorageTest {
     void nativeImageRegistersTheEvictionField() throws Exception {
       assertThat(SegmentedRaftLog.class.getDeclaredField("cacheEviction").getType()).isEqualTo(AwaitToRun.class);
 
-      final Path metadata = Path.of("..", "native", "src", "main", "resources", "META-INF", "native-image", "com.arcadedb",
-          "arcadedb-native", "reachability-metadata.json");
+      final Path metadata = Path.of(System.getProperty("basedir", "."), "..", "native", "src", "main", "resources", "META-INF",
+          "native-image", "com.arcadedb", "arcadedb-native", "reachability-metadata.json");
       final JSONArray reflection = new JSONObject(Files.readString(metadata)).getJSONArray("reflection");
       final Set<String> fields = new HashSet<>();
       for (int i = 0; i < reflection.length(); i++) {
@@ -693,6 +698,311 @@ class RaftStorageTest {
     private static SegmentedRaftLog newLog(final RaftStorage storage, final RaftProperties props) {
       return SegmentedRaftLog.newBuilder()
           .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("n9556"), RaftGroupId.randomId()))
+          .setStorage(storage)
+          .setProperties(props)
+          .build();
+    }
+
+    /** @return {start, end} of each closed segment file, oldest first */
+    private static List<long[]> closedSegments(final RaftStorage storage) throws Exception {
+      final List<long[]> result = new ArrayList<>();
+      for (final LogSegmentPath path : LogSegmentPath.getLogSegmentPaths(storage)) {
+        final Matcher matcher = CLOSED_SEGMENT.matcher(path.getPath().getFileName().toString());
+        if (matcher.matches())
+          result.add(new long[] { Long.parseLong(matcher.group(1)), Long.parseLong(matcher.group(2)) });
+      }
+      return result;
+    }
+  }
+
+  /**
+   * Issue #15490: a node restarted without a shutdown snapshot replays the closed log segments past its snapshot, and
+   * Apache Ratis 3.3.1 seeds the index up to which it may evict them with the snapshot index rather than the last index of
+   * the closed segments. Every segment the replay decodes therefore stayed on the heap, beyond the configured budget, and a
+   * 1GB node ran out of memory on ten 64MB segments.
+   * <p>
+   * These tests reopen a real segmented log the way a restart does, read every closed segment oldest first the way the
+   * replay does, and count the closed segments left decoded once the eviction thread is idle. The log is opened without a
+   * server, so the eviction policy sees nothing applied and drops one segment per pass: each read waits for the eviction
+   * that its cache miss woke before the next one.
+   * <p>
+   * The control case proves the leak on the Ratis build in use. When an upgrade turns it red, delete
+   * {@link RaftLogReplayCacheRelease} and the control.
+   */
+  @Timeout(value = 5, unit = TimeUnit.MINUTES) // hang detector only
+  @Nested
+  class RaftLogReplayCacheBound {
+    private static final Pattern CLOSED_SEGMENT = Pattern.compile("log_(\\d+)-(\\d+)");
+    private static final int     SEGMENTS       = 10;
+    private static final int     ENTRY_BYTES    = 100 * 1024;
+    private static final int     CACHED_MAX     = 3; // 4MB budget over 1MB segments, the open one included
+
+    @TempDir
+    File tempDir;
+
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void ratisKeepsEveryReplayedSegmentPastTheSnapshotCached() throws Exception {
+      final RaftProperties props = writeLog();
+      try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.RECOVER)) {
+        final SegmentedRaftLog log = newLog(storage, props);
+        try {
+          final List<long[]> closed = closedSegments(storage);
+          log.open(closed.get(1)[1], null); // the snapshot covers the two oldest segments
+          assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(log).get()).isEqualTo(closed.get(1)[1]);
+
+          assertThat(replayAndCountCachedSegments(log, storage)).as("the closed segments past the snapshot stayed cached "
+              + "although the budget allows " + CACHED_MAX + "; if the Ratis upgrade seeds safeCacheEvictIndex with the "
+              + "larger of the snapshot index and the last closed index, remove RaftLogReplayCacheRelease")
+              .isGreaterThanOrEqualTo(SEGMENTS - 2);
+        } finally {
+          RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
+          log.close();
+        }
+      }
+    }
+
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void releasedLogKeepsTheReplayWithinTheBudget() throws Exception {
+      final RaftProperties props = writeLog();
+      try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.RECOVER)) {
+        final SegmentedRaftLog log = newLog(storage, props);
+        try {
+          final List<long[]> closed = closedSegments(storage);
+          log.open(closed.get(1)[1], null);
+          log.updateCommitIndex(Long.MAX_VALUE, 1, false); // the replay reads committed entries only
+
+          assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(log, storage)).isEqualTo(closed.getLast()[1]);
+          assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(log).get()).isEqualTo(closed.getLast()[1]);
+
+          // Ratis wakes the eviction BEFORE it decodes the missed segment, so the last miss can leave one segment over the
+          // count until the next miss trims it: the bound, not the leak
+          assertThat(replayAndCountCachedSegments(log, storage)).isLessThanOrEqualTo(CACHED_MAX + 1);
+        } finally {
+          RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
+          log.close();
+        }
+      }
+    }
+
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void releaseNeverLowersTheIndex() throws Exception {
+      final RaftProperties props = writeLog();
+      try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.RECOVER)) {
+        final SegmentedRaftLog log = newLog(storage, props);
+        try {
+          final List<long[]> closed = closedSegments(storage);
+          final long beyond = closed.getLast()[1] + 1000;
+          log.open(closed.get(1)[1], null);
+          RaftLogReplayCacheRelease.safeCacheEvictIndexOf(log).setUnconditionally(beyond, ignored -> {
+          });
+
+          assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(log, storage)).isEqualTo(beyond);
+        } finally {
+          RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
+          log.close();
+        }
+      }
+    }
+
+    /**
+     * A truncation removes only uncommitted entries and can race the file scan, so a closed segment past the commit index
+     * is left to Ratis: its end may name entries a truncation is replacing, whose closed file is not written yet.
+     */
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void releaseStopsAtTheCommitIndex() throws Exception {
+      final RaftProperties props = writeLog();
+      try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.RECOVER)) {
+        final SegmentedRaftLog log = newLog(storage, props);
+        try {
+          final List<long[]> closed = closedSegments(storage);
+          final long committed = closed.get(5)[1] - 3;
+          log.open(closed.get(1)[1], null);
+          log.updateCommitIndex(committed, 1, false);
+
+          assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(log, storage)).isEqualTo(committed);
+          assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(log).get()).isEqualTo(committed);
+        } finally {
+          RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
+          log.close();
+        }
+      }
+    }
+
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void releaseIgnoresALogThatIsNotSegmented() throws Exception {
+      assertThat(RaftLogReplayCacheRelease.releaseClosedSegments(null, null)).isEqualTo(-1L);
+      RaftLogReplayCacheRelease.releaseClosedSegmentsLoadedOnOpen(null);
+    }
+
+    /**
+     * The entry point RaftHAServer calls after each Ratis server start: a single-node server killed without a snapshot
+     * comes back with its closed segments past the eviction index, and the release moves the index to the last of them.
+     */
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void releaseAfterStartCoversTheClosedSegmentsOfARestartedServer() throws Exception {
+      final RaftPeer peer = RaftPeer.newBuilder().setId("n15490").setAddress("127.0.0.1:" + allocateFreePorts(1)[0]).build();
+      final RaftGroup group = RaftGroup.valueOf(RaftGroupId.randomId(), peer);
+      final RaftProperties properties = smallSegmentProperties();
+      RaftServerConfigKeys.setStorageDir(properties, List.of(new File(tempDir, "server")));
+      GrpcConfigKeys.Server.setPort(properties, NetUtils.createSocketAddr(peer.getAddress()).getPort());
+      RaftConfigKeys.Rpc.setType(properties, SupportedRpcType.GRPC);
+
+      // BaseStateMachine takes no snapshot, like a node that was killed
+      final RaftServer first = RaftServer.newBuilder().setServerId(peer.getId()).setGroup(group)
+          .setStateMachine(new BaseStateMachine()).setProperties(properties).setOption(RaftStorage.StartupOption.FORMAT).build();
+      try {
+        first.start();
+        try (final RaftClient client = RaftClient.newBuilder().setRaftGroup(group).setProperties(properties).build()) {
+          final RaftStorage storage = first.getDivision(group.getGroupId()).getRaftStorage();
+          final byte[] payload = new byte[ENTRY_BYTES];
+          while (closedSegments(storage).size() < 3)
+            assertThat(client.io().send(Message.valueOf(ByteString.copyFrom(payload))).isSuccess()).isTrue();
+        }
+      } finally {
+        RaftLogCacheEviction.stopBeforeClose(first);
+        first.close();
+      }
+
+      final RaftServer restarted = RaftServer.newBuilder().setServerId(peer.getId()).setGroup(group)
+          .setStateMachine(new BaseStateMachine()).setProperties(properties).setOption(RaftStorage.StartupOption.RECOVER).build();
+      try {
+        restarted.start();
+        final RaftServer.Division division = restarted.getDivision(group.getGroupId());
+        final long lastClosed = RaftLogReplayCacheRelease.lastIndexOfClosedSegmentFiles(division.getRaftStorage());
+        assertThat(lastClosed).isGreaterThan(0L);
+        assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(division.getRaftLog()).get())
+            .as("Ratis seeds the index below the closed segments of a log with no snapshot").isLessThan(lastClosed);
+
+        RaftLogReplayCacheRelease.releaseClosedSegmentsLoadedOnOpen(restarted);
+
+        assertThat(RaftLogReplayCacheRelease.safeCacheEvictIndexOf(division.getRaftLog()).get()).isEqualTo(lastClosed);
+      } finally {
+        RaftLogCacheEviction.stopBeforeClose(restarted);
+        restarted.close();
+      }
+    }
+
+    /**
+     * The field is read reflectively, which the GraalVM native image allows only for registered fields: without the
+     * entries the release switches itself off in the native binary only.
+     */
+    // Regression for #15490: RaftLogReplayCacheBound
+    @Test
+    void nativeImageRegistersTheSafeEvictIndexFields() throws Exception {
+      final Class<?> workerType = SegmentedRaftLog.class.getDeclaredField("fileLogWorker").getType();
+      assertThat(workerType.getDeclaredField("safeCacheEvictIndex").getType()).isEqualTo(RaftLogIndex.class);
+
+      final Path metadata = Path.of(System.getProperty("basedir", "."), "..", "native", "src", "main", "resources", "META-INF",
+          "native-image", "com.arcadedb", "arcadedb-native", "reachability-metadata.json");
+      final JSONArray reflection = new JSONObject(Files.readString(metadata)).getJSONArray("reflection");
+      final Map<String, Set<String>> fields = new HashMap<>();
+      for (int i = 0; i < reflection.length(); i++) {
+        final JSONObject entry = reflection.getJSONObject(i);
+        final JSONArray declared = entry.getJSONArray("fields", new JSONArray());
+        for (int f = 0; f < declared.length(); f++)
+          fields.computeIfAbsent(entry.getString("type", ""), k -> new HashSet<>()).add(declared.getJSONObject(f).getString("name", ""));
+      }
+      assertThat(fields.get(SegmentedRaftLog.class.getName())).as("register SegmentedRaftLog.fileLogWorker in " + metadata)
+          .contains("fileLogWorker");
+      assertThat(fields.get(workerType.getName())).as("register SegmentedRaftLogWorker.safeCacheEvictIndex in " + metadata)
+          .contains("safeCacheEvictIndex");
+    }
+
+    /**
+     * Reads the first entry of every closed segment, oldest first: a miss decodes the whole segment and wakes the eviction
+     * thread, which is let finish before the next read.
+     *
+     * @return the closed segments still decoded at the end
+     */
+    private long replayAndCountCachedSegments(final SegmentedRaftLog log, final RaftStorage storage) throws Exception {
+      for (final long[] segment : closedSegments(storage)) {
+        assertThat(log.get(segment[0])).isNotNull();
+        awaitCacheEvictionIdle(log.getName());
+      }
+      return cachedClosedSegments(log);
+    }
+
+    private static long cachedClosedSegments(final SegmentedRaftLog log) throws Exception {
+      final Field cacheField = SegmentedRaftLog.class.getDeclaredField("cache");
+      cacheField.setAccessible(true);
+      final Object cache = cacheField.get(log);
+      final Method count = cache.getClass().getDeclaredMethod("getCachedSegmentNum");
+      count.setAccessible(true);
+      return (long) count.invoke(cache);
+    }
+
+    private static void awaitCacheEvictionIdle(final String logName) throws InterruptedException {
+      final String prefix = logName.substring(0, logName.lastIndexOf('-')) + "-cacheEviction";
+      int idleObservations = 0;
+      for (int attempt = 0; attempt < 600 && idleObservations < 3; attempt++) {
+        boolean idle = true;
+        for (final var thread : Thread.getAllStackTraces().entrySet())
+          if (thread.getKey().getName().startsWith(prefix) && !thread.getKey().getName().endsWith("-stop")
+              && !waitsForSignal(thread.getValue()))
+            idle = false;
+        idleObservations = idle ? idleObservations + 1 : 0;
+        Thread.sleep(20);
+      }
+      assertThat(idleObservations).as("cache eviction thread of %s never went idle", logName).isEqualTo(3);
+    }
+
+    private static boolean waitsForSignal(final StackTraceElement[] stack) {
+      for (final StackTraceElement frame : stack) {
+        if (frame.getMethodName().equals("checkAndEvictCache"))
+          return false;
+        if (frame.getClassName().endsWith("AwaitForSignal"))
+          return true;
+      }
+      return false;
+    }
+
+    private static RaftProperties smallSegmentProperties() {
+      final ContextConfiguration config = new ContextConfiguration();
+      config.setValue(GlobalConfiguration.HA_LOG_SEGMENT_SIZE, "1MB");
+      config.setValue(GlobalConfiguration.HA_APPEND_BUFFER_SIZE, "512KB");
+      config.setValue(GlobalConfiguration.HA_WRITE_BUFFER_SIZE, "1MB");
+      config.setValue(GlobalConfiguration.HA_LOG_CACHE_SIZE, "4MB");
+      final RaftProperties props = RaftPropertiesBuilder.build(config, 1024L * 1024 * 1024);
+      assertThat(RaftServerConfigKeys.Log.segmentCacheNumMax(props)).isEqualTo(CACHED_MAX);
+      return props;
+    }
+
+    /** Writes ten closed 1MB segments and returns properties whose budget caches three of them. */
+    private RaftProperties writeLog() throws Exception {
+      final RaftProperties props = smallSegmentProperties();
+      try (final RaftStorageImpl storage = newStorage(RaftStorage.StartupOption.FORMAT);
+          final SegmentedRaftLog log = newLog(storage, props)) {
+        log.open(RaftLog.INVALID_LOG_INDEX, null);
+        // writing rolls segments, and every roll wakes the eviction thread: stop it first so this close cannot hang
+        RaftLogCacheEviction.stop(log, TimeUnit.SECONDS.toMillis(30));
+        final byte[] payload = new byte[ENTRY_BYTES];
+        long index = 0;
+        while (closedSegments(storage).size() < SEGMENTS) {
+          final LogEntryProto entry = LogEntryProto.newBuilder().setTerm(1).setIndex(index++)
+              .setStateMachineLogEntry(StateMachineLogEntryProto.newBuilder().setLogData(ByteString.copyFrom(payload)))
+              .build();
+          log.appendEntry(entry).get(30, TimeUnit.SECONDS);
+        }
+      }
+      return props;
+    }
+
+    private RaftStorageImpl newStorage(final RaftStorage.StartupOption option) throws Exception {
+      final RaftStorageImpl storage = StorageImplUtils.newRaftStorage(tempDir, SizeInBytes.valueOf(0), option,
+          RaftServerConfigKeys.Log.CorruptionPolicy.EXCEPTION);
+      storage.initialize();
+      return storage;
+    }
+
+    private static SegmentedRaftLog newLog(final RaftStorage storage, final RaftProperties props) {
+      return SegmentedRaftLog.newBuilder()
+          .setMemberId(RaftGroupMemberId.valueOf(RaftPeerId.valueOf("n15490"), RaftGroupId.randomId()))
           .setStorage(storage)
           .setProperties(props)
           .build();
