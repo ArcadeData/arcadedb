@@ -86,6 +86,8 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
           "MATCH (p:P) SET p:$(toString((p)-->()))",//
           "MATCH (p:P) SET ((p)-->()).v = 1",//
           "MATCH (p:P) REMOVE ((p)-->()).v",//
+          "MATCH (p:P) SET ((p)-->()).v.w = 1",//
+          "MATCH (p:P) REMOVE ((p)-->()).v.w",//
           "MATCH (p:P) CALL (p) { SET p.v = 1 } IN TRANSACTIONS OF toInteger((p)-->()) ROWS"))
         softly.assertThatThrownBy(() -> rows(statement)).as(statement).isInstanceOf(CommandParsingException.class)
             .hasMessageContaining("contexts that evaluate to a boolean");

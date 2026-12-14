@@ -57,7 +57,7 @@ import java.util.*;
  * Maps ArcadeDB objects to BOLT PackStream values.
  */
 public class BoltStructureMapper {
-  // Every key point() writes (CypherPointFunction) and pointMap() decodes
+  // Every key point() writes (CypherPointFunction), which is also what an inbound Point decodes to
   private static final Set<String> POINT_KEYS = Set.of("x", "y", "z", "longitude", "latitude", "height", "crs", "srid");
 
   /**
@@ -305,13 +305,17 @@ public class BoltStructureMapper {
    * record) is left out of the single read, where the read by name answered null: Bolt has no null property either way.
    */
   public static Map<String, Object> toProperties(final Document document) {
+    return toProperties(document, null);
+  }
+
+  private static Map<String, Object> toProperties(final Document document, final List<Document> owners) {
     if (document instanceof ImmutableDocument stored) {
       final Map<String, Object> read = stored.propertiesAsMap();
       final Map<String, Object> properties = new LinkedHashMap<>(read.size() * 4 / 3 + 1);
       for (final Map.Entry<String, Object> entry : read.entrySet())
         // Skip internal properties
         if (!entry.getKey().startsWith("@"))
-          properties.put(entry.getKey(), toPackStreamValue(entry.getValue()));
+          properties.put(entry.getKey(), toPropertyValue(entry.getValue(), owners));
       return properties;
     }
 
@@ -322,9 +326,86 @@ public class BoltStructureMapper {
       // Skip internal properties
       if (propertyName.startsWith("@"))
         continue;
-      properties.put(propertyName, toPackStreamValue(document.get(propertyName)));
+      properties.put(propertyName, toPropertyValue(document.get(propertyName), owners));
     }
     return properties;
+  }
+
+  /**
+   * The value of a property of a node, relationship or document. A record held in a property is a LINK: it travels as the text of
+   * its RID, as a stored link does, and never as a nested node, which a property cannot hold in Bolt and which sent a record that
+   * refers to itself (SET n.z = n) into a recursion without end, answered as a stack exhaustion (issue #14031).
+   * <p>
+   * The same holds at any depth of the value: a list, a set, an array and a map are walked here, so that a record in one of
+   * them (SET n.z = [n], SET n.z = {k: n}) is a link too. Everything else is what {@link #toPackStreamValue(Object)} answers.
+   * <p>
+   * A document without an identity is content rather than a link: an embedded document, which never has one, and a record not
+   * saved yet. It travels as the map of its properties, as an embedded document always did. {@code owners} holds the documents
+   * of that kind being mapped above this value (null until the first one, so that a record of scalars and links allocates
+   * nothing for it): one that comes back inside itself has no finite form and is left null.
+   */
+  private static Object toPropertyValue(final Object value, final List<Document> owners) {
+    if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean || value instanceof RID)
+      return toPackStreamValue(value);
+
+    if (value instanceof Identifiable identifiable) {
+      if (identifiable instanceof VirtualElement)
+        // No RID to be linked by, and no property a virtual element holds can lead back to a stored record's own mapping
+        return toPackStreamValue(value);
+      final RID identity = identifiable.getIdentity();
+      if (identity != null)
+        return identity.toString();
+      return identifiable instanceof Document content ? toContentProperties(content, owners) : null;
+    }
+
+    if (value instanceof Result result && result.isElement())
+      return toPropertyValue(result.getElement().get(), owners);
+
+    if (value instanceof Collection<?> collection) {
+      final List<Object> converted = new ArrayList<>(collection.size());
+      for (final Object element : collection)
+        converted.add(toPropertyValue(element, owners));
+      return converted;
+    }
+
+    // A byte[] is the BINARY scalar, and an array of primitives holds no record
+    if (value instanceof Object[] array) {
+      final List<Object> converted = new ArrayList<>(array.length);
+      for (final Object element : array)
+        converted.add(toPropertyValue(element, owners));
+      return converted;
+    }
+
+    if (value instanceof Map<?, ?> map) {
+      // A point() is a plain map of scalars, told apart by its keys
+      final BoltPointStructure point = toPointStructure(value);
+      if (point != null)
+        return point;
+      final Map<String, Object> converted = new LinkedHashMap<>(map.size() * 4 / 3 + 1);
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        converted.put(entry.getKey() != null ? entry.getKey().toString() : "null", toPropertyValue(entry.getValue(), owners));
+      return converted;
+    }
+
+    return toPackStreamValue(value);
+  }
+
+  /**
+   * The properties of a document held as content in a property (see {@link #toPropertyValue}), null when it is already being
+   * mapped above.
+   */
+  private static Map<String, Object> toContentProperties(final Document content, final List<Document> owners) {
+    final List<Document> path = owners != null ? owners : new ArrayList<>(2);
+    for (int i = 0; i < path.size(); i++)
+      if (path.get(i) == content)
+        return null;
+
+    path.add(content);
+    try {
+      return toProperties(content, path);
+    } finally {
+      path.remove(path.size() - 1);
+    }
   }
 
   /**
@@ -663,10 +744,12 @@ public class BoltStructureMapper {
         return new CypherDuration(asLong(f.get(0)), asLong(f.get(1)), asLong(f.get(2)), asLong(f.get(3)));
 
       case SIG_POINT_2D:
-        return pointMap((int) asLong(f.get(0)), asDouble(f.get(1)), asDouble(f.get(2)), null);
+        // The map point() builds for the srid, alias keys of a WGS-84 point included, so a Point parameter equals a stored or
+        // constructed point (issue #13570). It carries the crs key toPointStructure needs to send an echoed Point back as one
+        return CypherPointFunction.ofSrid((int) asLong(f.get(0)), asDouble(f.get(1)), asDouble(f.get(2)), null);
 
       case SIG_POINT_3D:
-        return pointMap((int) asLong(f.get(0)), asDouble(f.get(1)), asDouble(f.get(2)), asDouble(f.get(3)));
+        return CypherPointFunction.ofSrid((int) asLong(f.get(0)), asDouble(f.get(1)), asDouble(f.get(2)), asDouble(f.get(3)));
 
       default:
         // Not a recognized temporal, Duration or Point signature: leave as-is.
@@ -701,22 +784,5 @@ public class BoltStructureMapper {
 
   private static double asDouble(final Object value) {
     return ((Number) value).doubleValue();
-  }
-
-  /**
-   * Build the inbound decoded representation of a Point: a map carrying x, y, an optional z,
-   * the srid and a derived crs key. The crs key is required so an echoed Point (e.g.
-   * {@code RETURN $p AS echo}) is recognized by {@link #toPointStructure} and re-encoded as a
-   * native Bolt Point rather than a generic map.
-   */
-  private static Map<String, Object> pointMap(final int srid, final double x, final double y, final Double z) {
-    final Map<String, Object> m = new LinkedHashMap<>();
-    m.put("srid", srid);
-    m.put("x", x);
-    m.put("y", y);
-    if (z != null)
-      m.put("z", z);
-    m.put("crs", CypherPointFunction.crsOfSrid(srid, z != null));
-    return m;
   }
 }
