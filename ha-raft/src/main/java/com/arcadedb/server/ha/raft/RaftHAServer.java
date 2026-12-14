@@ -1137,6 +1137,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
         .build();
 
     raftServer.start();
+    // Issue #15490: the closed segments the log was just opened with are past the eviction index Ratis seeds, so the
+    // replay would keep every one of them decoded on the heap
+    RaftLogReplayCacheRelease.releaseClosedSegmentsLoadedOnOpen(raftServer);
 
     this.raftProperties = properties;
 

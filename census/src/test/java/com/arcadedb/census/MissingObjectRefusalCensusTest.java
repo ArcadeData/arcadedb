@@ -102,6 +102,10 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/opencypher/query/OpenCypherQueryEngine#missingUser",
           "carries an IllegalArgumentException as its cause, which every protocol reads (VALIDATION), and keeps the message the "
               + "Cypher command() rewrap would otherwise replace"),
+      Map.entry("query/sql/executor/InsertExecutionPlanner#resolveTypeVariable",
+          "an undefined script variable, not a schema object: a CommandSemanticException, the caller's mistake (issue #14836)"),
+      Map.entry("query/sql/parser/CreateTimeSeriesTypeStatement#columnType",
+          "an unknown data type name in the statement, not a schema object: an InvalidArgumentException, the caller's mistake"),
       Map.entry("database/DatabaseContext#getContext", "no transaction context on the current thread: an engine invariant, a server fault"),
       Map.entry("engine/LocalBucket#checkRestoreTargetIsFree",
           "the page a restore targets is past the end of its bucket: the precondition of the restore protocol, not a name looked up"),
