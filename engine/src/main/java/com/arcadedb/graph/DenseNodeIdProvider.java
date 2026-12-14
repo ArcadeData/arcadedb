@@ -20,6 +20,7 @@ package com.arcadedb.graph;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.lang.ref.SoftReference;
 import java.util.Arrays;
@@ -182,6 +183,11 @@ public class DenseNodeIdProvider implements GraphTraversalProvider {
   @Override
   public String getName() {
     return delegate.getName();
+  }
+
+  @Override
+  public boolean isReadableBy(final SecurityDatabaseUser user) {
+    return delegate.isReadableBy(user);
   }
 
   @Override
@@ -498,9 +504,9 @@ public class DenseNodeIdProvider implements GraphTraversalProvider {
   }
 
   @Override
-  public void getDegrees(final int[] degrees, final Vertex.DIRECTION direction, final String edgeType) {
+  public void getDegrees(final int[] degrees, final Vertex.DIRECTION direction, final String... edgeTypes) {
     final int[] scratch = new int[toDense.length];
-    delegate.getDegrees(scratch, direction, edgeType);
+    delegate.getDegrees(scratch, direction, edgeTypes);
     Arrays.fill(degrees, 0);
     final int n = Math.min(degrees.length, toDelegate.length);
     for (int dense = 0; dense < n; dense++)

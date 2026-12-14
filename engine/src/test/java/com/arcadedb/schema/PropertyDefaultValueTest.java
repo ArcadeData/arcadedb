@@ -19,13 +19,21 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.MutableEmbeddedDocument;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 
+import java.util.Date;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -36,7 +44,9 @@ import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -110,6 +120,13 @@ class PropertyDefaultValueTest extends TestHelper {
 
       assertThatThrownBy(() -> database.newDocument("Probe").save()).hasMessageContaining("Probe.ridDefault")
           .hasMessageContaining("@rid");
+
+      // not only the bare attribute: one inside a larger expression has no record to be read from either, and a planner being
+      // answered null for it (issue #12795) must not turn the default into a null stored on every record
+      final DocumentType nested = database.getSchema().createDocumentType("ProbeNested");
+      nested.createProperty("typeDefault", Type.STRING).setDefaultValue("@type.toLowerCase()");
+      assertThatThrownBy(() -> database.newDocument("ProbeNested").save()).isInstanceOf(SchemaException.class)
+          .hasMessageContaining("ProbeNested.typeDefault").hasMessageContaining("@type");
     });
   }
 
@@ -653,6 +670,192 @@ class PropertyDefaultValueTest extends TestHelper {
   }
 
   /**
+   * Issue #12040. A literal default that parses but cannot be converted to the property's type ({@code INTEGER DEFAULT 'dflt'},
+   * {@code DATE DEFAULT 'notadate'}) was accepted, and every record create of the type then failed with a 500. It is refused at DDL
+   * time now, by CREATE PROPERTY and ALTER PROPERTY, and the property keeps the default it had.
+   */
+  @Test
+  void aLiteralDefaultThatCannotBeConvertedIsRejectedAtDdlTime() {
+    database.command("sql", "CREATE DOCUMENT TYPE Probe");
+    database.command("sql", "CREATE PROPERTY Probe.n INTEGER");
+
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Probe.n DEFAULT 'dflt'")).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("Probe.n").hasMessageContaining("cannot be converted to the property type INTEGER");
+    assertThat(database.getSchema().getType("Probe").getProperty("n").getDefaultValueDefinition()).isNull();
+
+    assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY Probe.d DATE (DEFAULT 'notadate')"))
+        .hasMessageContaining("cannot be converted to the property type DATE");
+    assertThatThrownBy(() -> database.getSchema().getType("Probe").createProperty("m", Type.LONG).setDefaultValue("'x' + 1"))
+        .isInstanceOf(SchemaException.class).hasMessageContaining("cannot be converted to the property type LONG");
+
+    // records are still created, with no default applied
+    database.transaction(() -> assertThat(database.newDocument("Probe").save().has("n")).isFalse());
+
+    // what converts stays legal: a number in a string, a number, null, and a per-record function
+    database.command("sql", "ALTER PROPERTY Probe.n DEFAULT '7'");
+    database.command("sql", "CREATE PROPERTY Probe.k INTEGER (DEFAULT 4)");
+    database.command("sql", "CREATE PROPERTY Probe.z INTEGER (DEFAULT null)");
+    database.command("sql", "CREATE PROPERTY Probe.t DATETIME (DEFAULT sysdate())");
+    database.transaction(() -> {
+      final MutableDocument doc = database.newDocument("Probe").save();
+      assertThat(doc.getInteger("n")).isEqualTo(7);
+      assertThat(doc.getInteger("k")).isEqualTo(4);
+      assertThat(doc.get("t")).isNotNull();
+    });
+  }
+
+  /** A database whose schema.json already holds such a default still opens, and ALTER PROPERTY repairs it. */
+  @Test
+  void aLegacyUnconvertibleDefaultDoesNotBlockTheSchemaLoad() throws Exception {
+    database.transaction(() -> database.getSchema().createDocumentType("Probe").createProperty("n", Type.INTEGER).setDefaultValue("1"));
+
+    reopenWithPersistedDefault("n", "'dflt'");
+
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("Probe").save())).hasMessageContaining("Probe.n");
+
+    database.command("sql", "ALTER PROPERTY Probe.n DEFAULT 2");
+    database.transaction(() -> assertThat(database.newDocument("Probe").save().getInteger("n")).isEqualTo(2));
+  }
+
+  /**
+   * A CREATE PROPERTY the schema refuses over its DEFAULT must not leave the bare property behind: the refusal comes after the
+   * property was declared, and a half-declared one would take the name and keep none of the attributes the statement asked for.
+   */
+  @Test
+  void aCreatePropertyRefusedOverItsDefaultLeavesNoPropertyBehind() {
+    database.command("sql", "CREATE DOCUMENT TYPE Probe");
+
+    assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY Probe.d DATE (MANDATORY true, DEFAULT 'notadate')"))
+        .hasMessageContaining("cannot be converted to the property type DATE");
+
+    final DocumentType type = database.getSchema().getType("Probe");
+    assertThat(type.existsProperty("d")).isFalse();
+    assertThat(type.getPolymorphicPropertiesWithDefaultDefined()).doesNotContain("d");
+    database.transaction(() -> assertThat(database.newDocument("Probe").save().has("d")).isFalse());
+
+    // the name is free again
+    database.command("sql", "CREATE PROPERTY Probe.d DATE (DEFAULT '2024-01-15')");
+    database.transaction(() -> assertThat(database.newDocument("Probe").save().has("d")).isTrue());
+  }
+
+  /**
+   * The check is the same conversion a record create runs, so it has to hold for every property type, the ones that are not a
+   * scalar included (LIST, MAP, EMBEDDED, LINK): a literal default the schema accepts never fails a record create with a
+   * conversion error, and one it refuses leaves the property as it was. Enumerated from {@link Type}, so a new property type is
+   * covered by itself. What the record validator refuses afterwards (a text default on a MAP or EMBEDDED property) is a
+   * validation error and not a conversion, and stays out of this check.
+   */
+  @Test
+  void aLiteralDefaultIsAcceptedOnlyWhenARecordCanBeCreatedWithIt() {
+    final String[] literals = { "'dflt'", "'7'", "7", "true", "null", "'2024-01-15'", "[1, 2]", "1 + 2", "'x' + 1" };
+
+    final DocumentType type = database.getSchema().createDocumentType("Probe");
+    final List<String> mismatches = new ArrayList<>();
+    final Set<Type> validatorRefused = EnumSet.noneOf(Type.class);
+    int declaredTypes = 0;
+    int accepted = 0;
+    int refused = 0;
+    for (final Type propertyType : Type.values()) {
+      boolean declared = false;
+      for (final String literal : literals) {
+        final Property property;
+        try {
+          property = type.createProperty("p", propertyType);
+        } catch (final RuntimeException e) {
+          // a type that cannot be declared as a bare property has no default to check
+          break;
+        }
+        declared = true;
+
+        final String label = propertyType + " DEFAULT " + literal;
+        boolean wasAccepted;
+        try {
+          property.setDefaultValue(literal);
+          wasAccepted = true;
+          ++accepted;
+        } catch (final SchemaException e) {
+          wasAccepted = false;
+          ++refused;
+          if (property.getDefaultValueDefinition() != null)
+            mismatches.add(label + " was refused but left a default on the property");
+        }
+
+        // accepted or not, a record of the type can be created: the default either applies or is not there
+        try {
+          database.transaction(() -> database.newDocument("Probe").save());
+        } catch (final ValidationException e) {
+          // not a conversion: the record validator refuses a value of another kind than the declared one (a text in a MAP), which
+          // the HTTP layer answers with a 400 naming the property, not with the 500 of issue #12040
+          validatorRefused.add(propertyType);
+        } catch (final RuntimeException e) {
+          mismatches.add(label + (wasAccepted ? " was accepted but fails the record create: " : " was refused and the record create fails: ")
+              + e.getMessage());
+        }
+
+        type.dropProperty("p");
+      }
+      if (declared)
+        ++declaredTypes;
+    }
+
+    assertThat(mismatches).isEmpty();
+    // a literal can never be a map or an embedded document, which is all the validator refuses here
+    assertThat(validatorRefused).isSubsetOf(Type.MAP, Type.EMBEDDED);
+    // the scan reached the types and the literals the check is about
+    assertThat(declaredTypes).isGreaterThan(10);
+    assertThat(accepted).isGreaterThan(0);
+    assertThat(refused).isGreaterThan(0);
+  }
+
+  /**
+   * A Cypher type constraint recreates the property under the new type, and when the schema or the stored records refuse the
+   * recreated declaration the previous one is put back. A DEFAULT an earlier release accepted (#12040) is one the schema now
+   * refuses even there: the restore has to keep every other attribute of the declaration and leave the default off, not stop at
+   * the first attribute it cannot restore (the order of the JSON form puts the default ahead of the constraints).
+   */
+  @Test
+  void aRefusedCypherRetypeOfALegacyUnconvertibleDefaultPutsEveryOtherAttributeBack() throws Exception {
+    database.transaction(() -> {
+      final Property property = database.getSchema().createVertexType("Probe").createProperty("n", Type.INTEGER);
+      property.setDefaultValue("1");
+      property.setMandatory(true);
+      property.setNotNull(true);
+      property.setReadonly(true);
+      property.setCustomValue("owner", "billing");
+    });
+
+    reopenWithPersistedDefault("n", "'dflt'");
+
+    assertThatThrownBy(() -> database.command("opencypher", "CREATE CONSTRAINT FOR (n:Probe) REQUIRE n.n IS :: DATE"))
+        .isInstanceOf(CommandExecutionException.class).hasMessageContaining("DEFAULT `'dflt'`").hasMessageContaining("DATE");
+
+    final Property restored = database.getSchema().getType("Probe").getProperty("n");
+    assertThat(restored.getType()).isEqualTo(Type.INTEGER);
+    assertThat(restored.isMandatory()).isTrue();
+    assertThat(restored.isNotNull()).isTrue();
+    assertThat(restored.isReadonly()).isTrue();
+    assertThat(restored.getCustomValue("owner")).isEqualTo("billing");
+    // the default the schema refuses is the one thing left off, and records are created again
+    assertThat(restored.getDefaultValueDefinition()).isNull();
+    database.transaction(() -> assertThat(database.newVertex("Probe").set("n", 5).save().getInteger("n")).isEqualTo(5));
+  }
+
+  /** The other way out of a legacy default: a retype to a type that can hold it carries it over, and repairs the property. */
+  @Test
+  void aCypherRetypeToATypeThatHoldsALegacyUnconvertibleDefaultRepairsIt() throws Exception {
+    database.transaction(() -> database.getSchema().createVertexType("Probe").createProperty("n", Type.INTEGER).setDefaultValue("1"));
+
+    reopenWithPersistedDefault("n", "'dflt'");
+
+    database.command("opencypher", "CREATE CONSTRAINT FOR (n:Probe) REQUIRE n.n IS :: STRING").close();
+
+    final Property retyped = database.getSchema().getType("Probe").getProperty("n");
+    assertThat(retyped.getType()).isEqualTo(Type.STRING);
+    assertThat(retyped.getDefaultValue()).isEqualTo("dflt");
+    database.transaction(() -> assertThat(database.newVertex("Probe").save().getString("n")).isEqualTo("dflt"));
+  }
+
+  /**
    * Closes the database, rewrites one property's persisted default in schema.json to something this release would
    * reject at DDL time, and reopens - standing in for a database created by an earlier release.
    */
@@ -666,5 +869,151 @@ class PropertyDefaultValueTest extends TestHelper {
     Files.write(schemaFile.toPath(), schema.toString().getBytes(StandardCharsets.UTF_8));
 
     database = factory.open();
+  }
+
+  /*
+   * The DEFAULT values of a document type were applied to a record of that type, never to an embedded document of it. A
+   * MANDATORY property with a DEFAULT refused every embedded document that left it out, and an optional one stayed unset. An embedded
+   * document created by the write takes the defaults as a record does; one already stored is not touched.
+   */
+
+  private void createEmbeddedDefaultsSchema() {
+    database.command("sql", "CREATE DOCUMENT TYPE Addr");
+    database.command("sql", "CREATE PROPERTY Addr.country STRING (DEFAULT 'IT')");
+    database.command("sql", "CREATE PROPERTY Addr.created DATETIME (MANDATORY true, DEFAULT sysdate())");
+    database.command("sql", "CREATE PROPERTY Addr.n INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE PROPERTY P.k INTEGER");
+    database.command("sql", "CREATE PROPERTY P.a EMBEDDED OF Addr");
+    database.command("sql", "CREATE PROPERTY P.l LIST OF Addr");
+    database.command("sql", "CREATE PROPERTY P.m MAP OF Addr");
+  }
+
+  // Regression: #14767
+  @Test
+  void embeddedPropertyTakesTheDefaults() {
+    createEmbeddedDefaultsSchema();
+    database.transaction(() -> database.command("sql", "INSERT INTO P SET k = 1, a = {\"@type\": \"Addr\"}"));
+
+    final EmbeddedDocument a = (EmbeddedDocument) load(1).get("a");
+    assertThat(a.getString("country")).isEqualTo("IT");
+    assertThat(a.get("created")).isNotNull();
+  }
+
+  // Regression: #14767
+  @Test
+  void listAndMapElementsTakeTheDefaults() {
+    createEmbeddedDefaultsSchema();
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P CONTENT {\"k\": 2, \"l\": [{\"created\": \"2020-01-01 00:00:00\"}], \"m\": {\"x\": {\"n\": 1}}}"));
+
+    final Document p = load(2);
+    final EmbeddedDocument element = (EmbeddedDocument) ((List<?>) p.get("l")).getFirst();
+    assertThat(element.getString("country")).isEqualTo("IT");
+    final EmbeddedDocument value = (EmbeddedDocument) ((Map<?, ?>) p.get("m")).get("x");
+    assertThat(value.getString("country")).isEqualTo("IT");
+    assertThat(value.get("created")).isNotNull();
+  }
+
+  // Regression: #14767
+  @Test
+  void explicitNullStaysNull() {
+    createEmbeddedDefaultsSchema();
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P SET k = 3, a = {\"@type\": \"Addr\", \"country\": null, \"created\": sysdate()}"));
+
+    final EmbeddedDocument a = (EmbeddedDocument) load(3).get("a");
+    assertThat(a.has("country")).isTrue();
+    assertThat(a.get("country")).isNull();
+  }
+
+  // Regression: #14767
+  @Test
+  void embeddedDocumentCreatedThroughTheJavaApiTakesTheDefaults() {
+    createEmbeddedDefaultsSchema();
+    database.transaction(() -> {
+      final MutableDocument p = database.newDocument("P").set("k", 4);
+      final MutableEmbeddedDocument a = p.newEmbeddedDocument("Addr", "a");
+      a.set("n", 1);
+      p.save();
+    });
+
+    final EmbeddedDocument a = (EmbeddedDocument) load(4).get("a");
+    assertThat(a.getString("country")).isEqualTo("IT");
+    assertThat(a.get("created")).isNotNull();
+  }
+
+  // Regression: #14767
+  @Test
+  void replacingTheWholeEmbeddedValueTakesTheDefaults() {
+    createEmbeddedDefaultsSchema();
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P SET k = 7, a = {\"@type\": \"Addr\", \"country\": \"FR\", \"created\": sysdate()}"));
+
+    database.transaction(() -> database.command("sql", "UPDATE P SET a = {\"@type\": \"Addr\", \"n\": 5} WHERE k = 7"));
+
+    final EmbeddedDocument a = (EmbeddedDocument) load(7).get("a");
+    assertThat(a.getInteger("n")).isEqualTo(5);
+    assertThat(a.getString("country")).isEqualTo("IT");
+    assertThat(a.get("created")).isNotNull();
+  }
+
+  // Regression: #14767
+  @Test
+  void nestedEmbeddedDocumentTakesTheDefaults() {
+    createEmbeddedDefaultsSchema();
+    database.command("sql", "CREATE DOCUMENT TYPE Outer");
+    database.command("sql", "CREATE PROPERTY Outer.tag STRING (DEFAULT 'T')");
+    database.command("sql", "CREATE PROPERTY Outer.addr EMBEDDED OF Addr");
+    database.command("sql", "CREATE PROPERTY P.o EMBEDDED OF Outer");
+
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO P SET k = 8, o = {\"@type\": \"Outer\", \"addr\": {\"@type\": \"Addr\", \"n\": 1}}"));
+
+    final EmbeddedDocument o = (EmbeddedDocument) load(8).get("o");
+    assertThat(o.getString("tag")).isEqualTo("T");
+    final EmbeddedDocument addr = (EmbeddedDocument) o.get("addr");
+    assertThat(addr.getInteger("n")).isEqualTo(1);
+    assertThat(addr.getString("country")).isEqualTo("IT");
+    assertThat(addr.get("created")).isNotNull();
+  }
+
+  // Regression: #14767
+  @Test
+  void validateAloneFillsNothing() {
+    createEmbeddedDefaultsSchema();
+    database.transaction(() -> {
+      final MutableDocument p = database.newDocument("P").set("k", 9);
+      final MutableEmbeddedDocument a = p.newEmbeddedDocument("Addr", "a");
+      a.set("created", new Date());
+      // a check, as it is for a record: the defaults are the save's to apply
+      a.validate();
+      assertThat(a.has("country")).isFalse();
+      p.save();
+      assertThat(a.getString("country")).isEqualTo("IT");
+    });
+
+    assertThat(((EmbeddedDocument) load(9).get("a")).getString("country")).isEqualTo("IT");
+  }
+
+  // Regression: #14767
+  @Test
+  void storedEmbeddedDocumentIsNotFilledIn() {
+    createEmbeddedDefaultsSchema();
+    database.transaction(() -> database.command("sql", "INSERT INTO P SET k = 5, a = {\"@type\": \"Addr\", \"n\": 1}"));
+    // a default declared after the embedded document was stored
+    database.command("sql", "CREATE PROPERTY Addr.zip STRING (DEFAULT 'Z')");
+
+    database.transaction(() -> database.command("sql", "UPDATE P SET k = 6 WHERE k = 5"));
+    assertThat(((EmbeddedDocument) load(6).get("a")).has("zip")).isFalse();
+
+    database.transaction(() -> database.command("sql", "UPDATE P SET a.n = 2 WHERE k = 6"));
+    final EmbeddedDocument a = (EmbeddedDocument) load(6).get("a");
+    assertThat(a.getInteger("n")).isEqualTo(2);
+    assertThat(a.has("zip")).isFalse();
+  }
+
+  private Document load(final int k) {
+    return database.query("sql", "SELECT FROM P WHERE k = ?", k).next().getRecord().get().asDocument();
   }
 }

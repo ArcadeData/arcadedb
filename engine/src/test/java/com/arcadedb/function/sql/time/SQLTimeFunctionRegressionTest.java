@@ -28,6 +28,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -134,6 +135,13 @@ class SQLTimeFunctionRegressionTest {
         try (final ResultSet rs = database.query("sql", "SELECT ts.lead(v, 4294967296, ts) AS r FROM Huge6388")) {
           assertThat(rs.next().<List<Object>>getProperty("r")).containsExactly(null, null, null);
         }
+        // a whole number written as a decimal is the same offset, so it saturates too rather than being refused (#13596)
+        try (final ResultSet rs = database.query("sql", "SELECT ts.lag(v, 4294967296.0, ts) AS r FROM Huge6388")) {
+          assertThat(rs.next().<List<Object>>getProperty("r")).containsExactly(null, null, null);
+        }
+        try (final ResultSet rs = database.query("sql", "SELECT ts.lead(v, ?, ts) AS r FROM Huge6388", 1e30)) {
+          assertThat(rs.next().<List<Object>>getProperty("r")).containsExactly(null, null, null);
+        }
       });
     }
 
@@ -166,6 +174,55 @@ class SQLTimeFunctionRegressionTest {
               .isInstanceOf(IllegalArgumentException.class)
               .hasMessageContaining("non-negative");
       });
+    }
+
+    /**
+     * Regression for #13596: a fractional offset was truncated, so {@code 2.5} answered as offset 2 and {@code -0.5} as offset
+     * 0, which slipped past the non-negative check and answered the current row's value. A fraction, NaN or an infinity has no
+     * row to point at and is refused; a whole number written as a decimal ({@code 2.0}) or a text ({@code '2'}) is still that
+     * offset.
+     */
+    @Test
+    void lagAndLeadRefuseAFractionalOffset() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE DOCUMENT TYPE Frac13596");
+        for (int i = 1; i <= 6; i++)
+          database.command("sql", "INSERT INTO Frac13596 SET v = ?, ts = ?", i, i);
+      });
+
+      database.transaction(() -> {
+        for (final String fn : new String[] { "ts.lag", "ts.lead" }) {
+          for (final String offset : new String[] { "2.5", "-0.5", "0.5", "'2.5'", "'-0.5'" })
+            assertThatThrownBy(() -> database.query("sql", "SELECT " + fn + "(v, " + offset + ", ts) AS r FROM Frac13596").next())
+                .as(fn + " offset " + offset)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("requires a whole number <offset>");
+
+          for (final Object offset : new Object[] { Double.NaN, Double.POSITIVE_INFINITY, 2.5f, new BigDecimal("2.5") })
+            assertThatThrownBy(() -> database.query("sql", "SELECT " + fn + "(v, ?, ts) AS r FROM Frac13596", offset).next())
+                .as(fn + " offset " + offset)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("requires a whole number <offset>");
+        }
+
+        final List<Object> lag2 = single("SELECT ts.lag(v, 2, ts) AS r FROM Frac13596");
+        assertThat(lag2).containsExactly(null, null, 1, 2, 3, 4);
+        final List<Object> lead2 = single("SELECT ts.lead(v, 2, ts) AS r FROM Frac13596");
+        assertThat(lead2).containsExactly(3, 4, 5, 6, null, null);
+
+        for (final String offset : new String[] { "2.0", "'2'", "'2.0'" }) {
+          assertThat(single("SELECT ts.lag(v, " + offset + ", ts) AS r FROM Frac13596")).as("lag " + offset).isEqualTo(lag2);
+          assertThat(single("SELECT ts.lead(v, " + offset + ", ts) AS r FROM Frac13596")).as("lead " + offset).isEqualTo(lead2);
+        }
+        assertThat(single("SELECT ts.lag(v, ?, ts) AS r FROM Frac13596", new BigDecimal("2.000"))).isEqualTo(lag2);
+        assertThat(single("SELECT ts.lead(v, ?, ts) AS r FROM Frac13596", 2.0f)).isEqualTo(lead2);
+      });
+    }
+
+    private List<Object> single(final String sql, final Object... args) {
+      try (final ResultSet rs = database.query("sql", sql, args)) {
+        return rs.next().getProperty("r");
+      }
     }
 
     @Test
@@ -565,6 +622,47 @@ class SQLTimeFunctionRegressionTest {
           assertThat(actual).as("slot %d", i).isNull();
         else
           assertThat((Double) actual).as("slot %d", i).isCloseTo(expected, within(Math.abs(expected) * 1e-12));
+      }
+    }
+  }
+
+  /**
+   * Regression for #12755: {@code ts.movingAvg} read a window of 0, a negative window, a fraction or an options map without
+   * {@code window} as a window of 1 (or truncated it), answering the unaveraged series.
+   */
+  @Nested
+  class MovingAvgWindow extends TestHelper {
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createDocumentType("Ma12755");
+      database.transaction(() -> {
+        for (int i = 1; i <= 6; i++)
+          database.newDocument("Ma12755").set("v", i).save();
+      });
+    }
+
+    // Regression: #12755
+    @Test
+    void aWindowThatIsNotAtLeastOneWholeRowIsRefused() {
+      for (final String window : List.of("0", "-2", "{}", "{ window: 0 }", "{ window: -1 }", "2.5", "{ window: 2.5 }", "null"))
+        assertThatThrownBy(() -> average(window)).as("window " + window).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    // Regression: #12755
+    @Test
+    void aValidWindowStillAverages() {
+      assertThat(average("3")).containsExactly(1.0, 1.5, 2.0, 3.0, 4.0, 5.0);
+      assertThat(average("{ window: 2 }")).containsExactly(1.0, 1.5, 2.5, 3.5, 4.5, 5.5);
+      assertThat(average("1")).containsExactly(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+      assertThat(average("'2'")).containsExactly(1.0, 1.5, 2.5, 3.5, 4.5, 5.5);
+      assertThat(average("100")).containsExactly(1.0, 1.5, 2.0, 2.5, 3.0, 3.5);
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Double> average(final String window) {
+      try (final ResultSet rs = database.query("sql", "SELECT ts.movingAvg(v, " + window + ") AS r FROM Ma12755")) {
+        return (List<Double>) rs.next().getProperty("r");
       }
     }
   }

@@ -20,7 +20,9 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
+import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByIdStep;
 import com.arcadedb.query.opencypher.executor.steps.MatchEdgeByIndexStep;
+import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -37,11 +39,18 @@ import java.util.Locale;
  * {@code MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity) WHERE e.uuid = $u} used to anchor on a scan of every Entity and expand every
  * one of its edges to find the one the index holds; the step-by-step plan already answered the same lookup with anonymous endpoints
  * from the index, and this operator runs that same step, {@link MatchEdgeByIndexStep}, so both plans seek alike.
+ * <p>
+ * Built with ids instead of seeks ({@link #byIds}), it fetches the edges the {@code WHERE} clause pins by
+ * {@code elementId(r)} / {@code id(r)} by their RID, running {@link MatchEdgeByIdStep} as the step-by-step plan does (issue #12134).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class EdgeIndexSeek extends AbstractPhysicalOperator {
+public class EdgeIndexSeek extends AbstractPhysicalOperator implements RelationshipAnchor {
   private final List<EdgeIndexSeedPlanner.TypeSeek> seeks;
+  /** The ids of a seek by id, null for a seek of an index. */
+  private final InListValues                        ids;
+  /** The relationship types of a seek by id: the seeks name their own types. */
+  private final List<String>                        edgeTypes;
   private final Direction                           direction;
   private final String                              sourceVariable;
   private final String                              relationshipVariable;
@@ -49,13 +58,30 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator {
   private final EdgeIndexSeedPlanner.EndpointFilter sourceFilter;
   private final EdgeIndexSeedPlanner.EndpointFilter targetFilter;
   private final Schema                              schema;
+  /**
+   * Whether the last execution read a type in place of its seek, shown by {@link #explain} (issue #13966). A flag rather than the
+   * step: the operator lives as long as the cached plan, and must not keep the context and the parameters of a finished execution
+   * reachable. Two executions of the cached plan running at once share it, so the last one to write it decides what
+   * {@link #explain} shows: it informs, and no row depends on it.
+   */
+  private volatile boolean                          answeredByTypeScan;
 
   public EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
       final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final Schema schema, final double estimatedCost,
       final long estimatedCardinality) {
+    this(seeks, null, List.of(), direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter, targetFilter, schema,
+        estimatedCost, estimatedCardinality);
+  }
+
+  private EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final InListValues ids, final List<String> edgeTypes,
+      final Direction direction, final String sourceVariable, final String relationshipVariable, final String targetVariable,
+      final EdgeIndexSeedPlanner.EndpointFilter sourceFilter, final EdgeIndexSeedPlanner.EndpointFilter targetFilter,
+      final Schema schema, final double estimatedCost, final long estimatedCardinality) {
     super(estimatedCost, estimatedCardinality);
     this.seeks = seeks;
+    this.ids = ids;
+    this.edgeTypes = edgeTypes;
     this.direction = direction;
     this.sourceVariable = sourceVariable;
     this.relationshipVariable = relationshipVariable;
@@ -65,26 +91,35 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator {
     this.schema = schema;
   }
 
+  /** A seek of the edges of {@code edgeTypes} (any type when empty) the ids name, fetched by RID (issue #12134). */
+  public static EdgeIndexSeek byIds(final InListValues ids, final List<String> edgeTypes, final Direction direction,
+      final String sourceVariable, final String relationshipVariable, final String targetVariable,
+      final EdgeIndexSeedPlanner.EndpointFilter sourceFilter, final EdgeIndexSeedPlanner.EndpointFilter targetFilter,
+      final Schema schema, final double estimatedCost, final long estimatedCardinality) {
+    return new EdgeIndexSeek(List.of(), ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable,
+        sourceFilter, targetFilter, schema, estimatedCost, estimatedCardinality);
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
-    // A user who may not read a type the seek reads, or an endpoint it binds, is refused whatever the keys are, as the walk of
-    // its buckets does (issue #11904)
-    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
-      requireReadable(context, seek.edgeType());
-    for (final String label : sourceFilter.labels())
-      requireReadable(context, label);
-    for (final String label : targetFilter.labels())
-      requireReadable(context, label);
+    // The step refuses a user who may not read a type the seek reads, or an endpoint it binds, whatever the keys are, as the walk of
+    // its buckets does (issues #11904, #12663): the plan is not always built for the user who runs it
     // The result set closes the step, and with it the index cursor it holds
     return newStep(context).syncPull(context, nRecords > 0 ? nRecords : 100);
   }
 
-  private MatchEdgeByIndexStep newStep(final CommandContext context) {
-    return new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
-        targetFilter, null, context);
+  private AbstractExecutionStep newStep(final CommandContext context) {
+    if (ids != null)
+      return new MatchEdgeByIdStep(ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
+          targetFilter, null, context);
+    final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable,
+        sourceFilter, targetFilter, null, context);
+    answeredByTypeScan = false;
+    step.onTypeScan(() -> answeredByTypeScan = true);
+    return step;
   }
 
-  /** The variables a row of this operator binds: both endpoints and the relationship. */
+  @Override
   public List<String> getBoundVariables() {
     final List<String> bound = new ArrayList<>(3);
     bound.add(sourceVariable);
@@ -108,15 +143,22 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator {
 
   @Override
   public String getOperatorType() {
-    return "EdgeIndexSeek";
+    return ids != null ? "EdgeIdSeek" : "EdgeIndexSeek";
   }
 
   @Override
   public String explain(final int depth) {
     final StringBuilder sb = new StringBuilder();
     sb.append(getIndent(depth)).append("+ ").append(getOperatorType()).append(' ');
-    sb.append(MatchEdgeByIndexStep.describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable,
-        sourceFilter, targetFilter));
+    if (ids != null)
+      sb.append(MatchEdgeByIdStep.describe(ids, edgeTypes, direction, sourceVariable, relationshipVariable, targetVariable,
+          sourceFilter, targetFilter));
+    else {
+      sb.append(MatchEdgeByIndexStep.describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable,
+          sourceFilter, targetFilter));
+      if (answeredByTypeScan)
+        sb.append(MatchEdgeByIndexStep.TYPE_SCAN_NOTE);
+    }
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

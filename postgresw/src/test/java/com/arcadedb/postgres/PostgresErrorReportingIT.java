@@ -19,11 +19,16 @@
 package com.arcadedb.postgres;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.geometric.PGpoint;
+import org.postgresql.util.PGobject;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -31,6 +36,8 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
@@ -135,6 +142,146 @@ class PostgresErrorReportingIT extends PostgresWireProtocolTestBase {
           assertThat(sqlStateOf(answer)).as("type oid %s", typeOid).isEqualTo("22007");
         }
       });
+    }
+  }
+
+  // Regression: #12312
+  /**
+   * A parameter pgjdbc binds under an OID the wire does not decode - a {@code PGpoint} is bound as {@code point}, OID 600 - is a
+   * type this server does not implement, answered {@code 0A000} feature_not_supported as PostgreSQL answers what it does not
+   * implement. It was {@code XX000} internal_error, which tells the client the server broke.
+   */
+  @Test
+  @DisplayName("[#12312] a parameter of a type the wire does not decode is refused with 0A000 through pgjdbc")
+  void anUnsupportedParameterTypeIsFeatureNotSupportedThroughPgjdbc() throws Exception {
+    try (final Connection conn = connect("extended");
+        final PreparedStatement ps = conn.prepareStatement("SELECT ? AS p")) {
+      ps.setObject(1, new PGpoint(1, 2));
+      final SQLException refused = catchThrowableOfType(SQLException.class, ps::executeQuery);
+      assertThat((Throwable) refused).as("the query must be refused").isNotNull();
+      assertThat(refused.getSQLState()).as(refused.getMessage()).isEqualTo("0A000");
+      assertThat(refused.getMessage()).contains("600");
+
+      // the connection is still usable: the refusal is an ordinary ErrorResponse, not a broken channel
+      try (final Statement st = conn.createStatement(); final ResultSet rs = st.executeQuery("SELECT 1 AS one")) {
+        assertThat(rs.next()).isTrue();
+      }
+    }
+  }
+
+  // Regression: #12312
+  /**
+   * The same refusal on the raw wire, for both an OID decoded in neither format ({@code money}, 790) and in production mode: the
+   * text is the protocol layer's own, naming only the OID the client sent, so it is not concealed - the client can act on it.
+   */
+  @Test
+  @DisplayName("[#12312] an unsupported parameter OID keeps 0A000 and its explanation in production mode")
+  void anUnsupportedParameterTypeKeepsItsExplanationInProductionMode() throws Exception {
+    final Map<Character, String> error = withMode("production", (out, in) -> {
+      sendParseWithTypes(out, "", "SELECT ? AS m", 790);
+      sendBind(out, "", "", "12.34");
+      sendExecute(out, "");
+      sendSync(out);
+      return failureOf(readUntilReadyForQuery(in));
+    });
+
+    assertThat(error.get('C')).isEqualTo("0A000");
+    assertThat(error.get('M')).contains("790").isNotEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
+  }
+
+  private static final String ROW_TYPE = "comp13978";
+
+  // Regression: #13978
+  /**
+   * pgjdbc binds a {@code PGobject} under the OID pg_type answers for its type name, here the row type of a relation (issue
+   * #10873). The wire does not decode a composite, so the Bind is refused with {@code 0A000}, and the refusal names the row type
+   * as pg_type does, besides the OID: it named only the OID.
+   */
+  @Test
+  @DisplayName("[#13978] a parameter bound under a relation's row type is refused naming both the OID and the row type")
+  void aRowTypeParameterIsRefusedNamingTheRowType() throws Exception {
+    final long oid = rowTypeOid();
+    try (final Connection conn = connect("extended");
+        final PreparedStatement ps = conn.prepareStatement("SELECT ? AS p")) {
+      final PGobject value = new PGobject();
+      value.setType(ROW_TYPE);
+      value.setValue("(1)");
+      ps.setObject(1, value);
+      final SQLException refused = catchThrowableOfType(SQLException.class, ps::executeQuery);
+      assertThat((Throwable) refused).as("the query must be refused").isNotNull();
+      assertThat(refused.getSQLState()).as(refused.getMessage()).isEqualTo("0A000");
+      assertThat(refused.getMessage()).contains("OID " + oid).contains("row type " + ROW_TYPE);
+    }
+  }
+
+  // Regression: #13978
+  /**
+   * The same refusal on the raw wire in production mode: the row type's name is one pg_type hands the same user, so the
+   * explanation is not concealed.
+   */
+  @Test
+  @DisplayName("[#13978] a row-type parameter OID keeps 0A000 and the row type's name in production mode")
+  void aRowTypeParameterKeepsItsNameInProductionMode() throws Exception {
+    final long oid = rowTypeOid();
+    final Map<Character, String> error = withMode("production", (out, in) -> {
+      sendParseWithTypes(out, "", "SELECT ? AS p", (int) oid);
+      sendBind(out, "", "", "(1)");
+      sendExecute(out, "");
+      sendSync(out);
+      return failureOf(readUntilReadyForQuery(in));
+    });
+
+    assertThat(error.get('C')).isEqualTo("0A000");
+    assertThat(error.get('M')).endsWith("Parameter type with OID " + oid + " (row type " + ROW_TYPE + ") is not supported");
+  }
+
+  // Regression: #13978
+  /**
+   * A user who may not read the relation is not told its name: pg_type leaves its row type out for that user, so the refusal
+   * names only the OID, exactly as for an OID that is no type at all.
+   */
+  @Test
+  @DisplayName("[#13978] a row-type parameter OID of a relation the user cannot read names only the OID")
+  void aRowTypeOfAnUnreadableRelationIsNotNamed() throws Exception {
+    final long oid = rowTypeOid();
+    final ServerSecurity security = getServer(0).getSecurity();
+    final String group = "noread13978";
+    final String user = "noread13978";
+    final String password = "noread13978-secret";
+    security.saveGroup(getDatabaseName(), group, new JSONObject().put("access", new JSONArray())
+        .put("types", new JSONObject().put("*", new JSONObject().put("access", new JSONArray()))));
+    security.createUser(new JSONObject().put("name", user).put("password", security.encodePassword(password))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray(new String[] { group }))));
+    try (final Socket socket = new Socket()) {
+      socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      sendStartupMessage(out, user, getDatabaseName());
+      readMessage(in);
+      sendPasswordMessage(out, password);
+      readMessageOfType(in, 'Z');
+
+      sendParseWithTypes(out, "", "SELECT ? AS p", (int) oid);
+      sendBind(out, "", "", "(1)");
+      sendExecute(out, "");
+      sendSync(out);
+      final Map<Character, String> error = failureOf(readUntilReadyForQuery(in));
+      assertThat(error.get('C')).isEqualTo("0A000");
+      assertThat(error.get('M')).endsWith("Parameter type with OID " + oid + " is not supported");
+    } finally {
+      security.dropUser(user);
+      security.deleteGroup(getDatabaseName(), group);
+    }
+  }
+
+  /** Creates the relation of the row-type tests and answers its row type's OID, read from pg_type as a client reads it. */
+  private long rowTypeOid() throws Exception {
+    try (final Connection conn = connect("extended"); final Statement st = conn.createStatement()) {
+      st.execute("CREATE DOCUMENT TYPE " + ROW_TYPE + " IF NOT EXISTS");
+      try (final ResultSet rs = st.executeQuery("SELECT oid FROM pg_catalog.pg_type WHERE typname = '" + ROW_TYPE + "'")) {
+        assertThat(rs.next()).as("pg_type lists the row type of " + ROW_TYPE).isTrue();
+        return rs.getLong(1);
+      }
     }
   }
 
