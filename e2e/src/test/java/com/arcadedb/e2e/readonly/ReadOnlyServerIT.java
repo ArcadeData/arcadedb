@@ -84,6 +84,7 @@ class ReadOnlyServerIT {
   void queriesWorkOverHttp() throws Exception {
     assertThat(single("sql", "SELECT count(*) AS c FROM Person")).isEqualTo(2_000);
     assertThat(single("sql", "SELECT count(*) AS c FROM " + ReadOnlyProbe.LONG_TYPE)).isEqualTo(100);
+    assertThat(single("sql", "SELECT count(*) AS c FROM Reading")).isEqualTo(1_000);
     assertThat(rows("sql", "SELECT FROM Person WHERE id = 1234").length()).isEqualTo(1);
     assertThat(single("opencypher", "MATCH (a:Person {id: 0})-[:Knows*3]->(b) RETURN b.id AS c")).isEqualTo(3);
     assertThat(single("opencypher",
