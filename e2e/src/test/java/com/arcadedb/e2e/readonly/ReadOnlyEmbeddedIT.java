@@ -97,7 +97,6 @@ class ReadOnlyEmbeddedIT {
   }
 
   @Test
-  @Disabled("https://github.com/ArcadeData/arcadedb/issues/15518")
   void readableByAnotherUser() {
     assertPassed(ProbeContainers.runAsUser("2000", fixture, "check", "/data/db"));
   }
