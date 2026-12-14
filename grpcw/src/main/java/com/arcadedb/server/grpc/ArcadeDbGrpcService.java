@@ -5444,14 +5444,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 // idempotent replay guard
                 if (c.getChunkSeq() <= hi) {
                   // A replay of a chunk that was answered as failed applies nothing either, and says so: its rows were not all
-                  // stored, and the client resends the ones its acknowledgement listed as failed under a new sequence
+                  // stored, and the client resends the ones its acknowledgement listed as failed under a new sequence. So is a chunk
+                  // acknowledged as applied whose rows a later chunk's failed commit took with it (issue #15520): those rows are in
+                  // the failed tally of that later chunk
                   final BatchAck.Builder replay = BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
                       .setInserted(0).setUpdated(0).setIgnored(0).setFailed(0);
                   if (failedChunks.get(Math.toIntExact(c.getChunkSeq())))
                     replay.setFailed(c.getRowsCount()).addErrors(InsertError.newBuilder().setRowIndex(-1).setCode(CHUNK_ALREADY_FAILED)
                         .setField("").setMessage("insertBidirectional: chunk " + c.getChunkSeq() + " was already answered as failed, "
-                            + "so its sequence is spent and a replay applies nothing. Resend the rows its acknowledgement lists as "
-                            + "failed under a new chunk_seq").build());
+                            + "or lost rows to the failed commit of a later chunk of the same batch, so its sequence is spent and a replay "
+                            + "applies nothing. Resend the rows that were not stored under a new chunk_seq").build());
 
                   out.onNext(InsertResponse.newBuilder().setBatchAck(replay.build()).build());
 
@@ -5461,6 +5463,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
                 // Filled row by row, so a chunk that fails part way still acknowledges what its rows did (issue #12130)
                 final Counts perChunk = new Counts();
+                ctx.applyingChunk = Math.toIntExact(c.getChunkSeq());
                 try {
                   if (ctx.externalTransaction) {
                     // Issue #6795: dispatch onto the external transaction's own dedicated executor, the same
@@ -5525,6 +5528,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   // reported failed to be resent under a new sequence) and is answered as a failure, see the replay guard above
                   sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
                   failedChunks.set(Math.toIntExact(c.getChunkSeq()));
+                  // The open rows counted as failed above are not all this chunk's: under PER_BATCH the batch spans chunks, so the
+                  // earlier chunks of the batch were acknowledged as applied and lost their rows here too. A replay of one of them
+                  // is answered as failed as well, not as the replay of an applied chunk with its rows gone (issue #15520). Before
+                  // restartTransaction(), which forgets the open rows
+                  ctx.addOpenChunksTo(failedChunks);
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -6059,8 +6067,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         c.err(insertError(c.received - 1, "DB_ERROR", e));
       }
       if (ctx.ownsTransaction) {
+        final long written = c.inserted - insertedBefore + c.updated - updatedBefore;
         ctx.openInserted += c.inserted - insertedBefore;
         ctx.openUpdated += c.updated - updatedBefore;
+        if (written > 0)
+          ctx.chunkWroteOpenRow();
       }
 
       // The batch is the stream's, not the chunk's: it spans chunks smaller than server_batch_size (issue #12130)
@@ -6638,6 +6649,37 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     long openInserted;
     long openUpdated;
 
+    // Issue #15520: the InsertBidirectional chunk being applied (0 for the other insert calls, which answer no chunk on its own),
+    // and the chunks with a row in the open transaction. That transaction spans chunks under PER_BATCH and PER_STREAM, so a commit
+    // that fails, or a rollback, takes rows of chunks acknowledged before with it, not only rows of the chunk it ends in. One bit
+    // per chunk, set only for the chunks that wrote into the transaction (a chunk whose rows were all ignored or failed lost
+    // nothing), cleared by every commit over the range [firstOpenChunk, lastOpenChunk] alone, so a commit per row stays cheap
+    int            applyingChunk;
+    private BitSet openChunks;
+    private int    firstOpenChunk;
+    private int    lastOpenChunk;
+
+    /** The chunk being applied ({@link #applyingChunk}) has written a row into the open transaction. */
+    void chunkWroteOpenRow() {
+      if (applyingChunk < 1 || applyingChunk == lastOpenChunk)
+        return;
+      if (openChunks == null)
+        openChunks = new BitSet();
+      openChunks.set(applyingChunk);
+      if (firstOpenChunk == 0)
+        firstOpenChunk = applyingChunk;
+      lastOpenChunk = applyingChunk;
+    }
+
+    /**
+     * Adds to {@code chunks} every chunk with a row in the open transaction: what a failure of that transaction loses. To be called
+     * before the transaction is ended, while the open rows are still known.
+     */
+    void addOpenChunksTo(final BitSet chunks) {
+      if (firstOpenChunk > 0)
+        chunks.or(openChunks);
+    }
+
     // Issue #4644: ArcadeDB transactions are bound to the calling thread via the DatabaseContext
     // ThreadLocal. The gRPC serializing executor may run onNext (which calls db.begin()) and
     // onCompleted (which calls db.commit()) on different pool threads, so the transaction begun on
@@ -6906,6 +6948,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       openInserted = 0;
       openUpdated = 0;
       inBatch = 0;
+      if (firstOpenChunk > 0) {
+        openChunks.clear(firstOpenChunk, lastOpenChunk + 1);
+        firstOpenChunk = 0;
+        lastOpenChunk = 0;
+      }
     }
 
     InsertSummary summary(Counts c, long startedAtMs) {
