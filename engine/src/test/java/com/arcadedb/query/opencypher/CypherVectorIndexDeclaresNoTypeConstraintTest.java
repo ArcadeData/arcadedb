@@ -21,10 +21,12 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,12 +34,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * A vector index declares its property as an array of floats; that declaration is part of the index, not a property type constraint, as in
  * Neo4j where the index creates no constraint. It was listed as {@code constraint_<Label>_<property>_type} and could not be dropped while
- * the index existed, so a tool that clears the schema by dropping every constraint and then every index (neomodel's test fixtures) failed
- * (issue #14412, fixed with #13725, whose {@code Issue13725VectorIndexDeclarationTest} this class completes: relationship vector index,
- * the clearing order, NOT NULL and storage settings over the declaration).
+ * the index existed, so a tool that clears the schema by dropping every constraint and then every index (neomodel's test fixtures)
+ * failed (issues #13725, #14412). The declaration goes back with the index unless the user, a constraint or a setting holds it.
  */
 class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
   private static final String OPTIONS = " OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}";
+  private static final String VECTOR = "CREATE VECTOR INDEX v_d FOR (n:D) ON n.e "
+      + "OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}";
 
   @Test
   void aVectorIndexOverANodeOrRelationshipPropertyListsNoConstraint() {
@@ -241,6 +244,210 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
     assertThat(constraintNames()).containsExactly("constraint_VCS_name_type");
   }
 
+  // Regression: #13725
+  @Test
+  void theDeclarationOfAVectorIndexIsNotAConstraint() {
+    cypher(VECTOR);
+
+    assertThat(database.getSchema().getType("D").getProperty("e").getType()).isEqualTo(Type.ARRAY_OF_FLOATS);
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+    assertThat(rows("SHOW INDEXES YIELD name, type")).extracting(r -> r.get("name")).containsExactly("v_d");
+    // nothing listed, so nothing to drop under the name it used to be listed by
+    assertThatThrownBy(() -> cypher("DROP CONSTRAINT constraint_D_e_type")).hasStackTraceContaining("No such constraint");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+  }
+
+  // Regression: #13725
+  @Test
+  void dropIndexTakesTheDeclarationBack() {
+    cypher(VECTOR);
+    cypher("DROP INDEX v_d");
+
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isFalse();
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+    // the property is undeclared again, so any value is accepted, as in Neo4j
+    cypher("CREATE (:D {e: 'x'})");
+    cypher("CREATE (:D {e: 5})");
+    assertThat(rows("MATCH (n:D) RETURN n.e AS e")).extracting(r -> String.valueOf(r.get("e"))).containsExactlyInAnyOrder("5", "x");
+  }
+
+  // Regression: #13725
+  @Test
+  void aTypeConstraintDeclaredFirstKeepsTheDeclarationAfterDropIndex() {
+    cypher("CREATE CONSTRAINT vec_type FOR (n:D) REQUIRE n.e IS :: LIST<FLOAT NOT NULL>");
+    cypher(VECTOR);
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("vec_type");
+
+    cypher("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("vec_type");
+  }
+
+  // Regression: #13725
+  @Test
+  void aVectorIndexOverSeveralLabelsDeclaresAndTakesBackEachProperty() {
+    cypher("CREATE VECTOR INDEX mv FOR (n:M1|M2) ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 3, "
+        + "`vector.similarity_function`: 'cosine'}}");
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+    assertThat(database.getSchema().getType("M1").existsProperty("e")).isTrue();
+
+    cypher("DROP INDEX mv");
+    assertThat(database.getSchema().getType("M1").existsProperty("e")).isFalse();
+    assertThat(database.getSchema().getType("M2").existsProperty("e")).isFalse();
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+  }
+
+  // Regression: #13725
+  @Test
+  void aPlainIndexDeclaresNothingAndNothingChanges() {
+    cypher("CREATE INDEX idx_a FOR (n:A) ON (n.p)");
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+    cypher("DROP INDEX idx_a");
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+  }
+
+  // Regression: #13725
+  @Test
+  void aMarkerLeftByASqlDropIsNotRevivedByAnIndexOfTheSameNameOnAnotherType() {
+    cypher(VECTOR);
+    // a drop outside Cypher leaves the declaration (and the marker) behind: the declaration is the user's from now on
+    database.command("sql", "DROP INDEX `v_d`");
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+
+    cypher("CREATE VECTOR INDEX v_d FOR (n:E) ON n.e "
+        + "OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}");
+    // the new index is on E: the marker D kept from the old one claims nothing
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+
+    cypher("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("E").existsProperty("e")).isFalse();
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+  }
+
+  // Regression: #13725
+  @Test
+  void aMarkerLeftByASqlDropIsClearedByTheNextIndexOfTheType() {
+    cypher(VECTOR);
+    database.command("sql", "DROP INDEX `v_d`");
+    cypher("CREATE VECTOR INDEX v_d2 FOR (n:D) ON n.f "
+        + "OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}");
+
+    assertThat(database.getSchema().getType("D").getCustomKeys()).containsExactly(
+        "cypher.index.declared.v_d2");
+  }
+
+  // Regression: #13725
+  @Test
+  void aDeclarationThatCarriesMoreThanItsTypeStaysAfterDropIndex() {
+    cypher(VECTOR);
+    database.command("sql", "ALTER PROPERTY D.e MANDATORY true");
+
+    cypher("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    assertThat(database.getSchema().getType("D").getProperty("e").isMandatory()).isTrue();
+  }
+
+  // Regression: #13725
+  @Test
+  void aFailedVectorIndexOverSeveralLabelsLeavesNoMarker() {
+    database.command("sql", "CREATE VERTEX TYPE F2");
+    // an index of another shape on the second label: the first label's index is built, then the statement is refused
+    database.command("sql", "CREATE PROPERTY F2.e ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON F2 (e) LSM_VECTOR METADATA {dimensions: 4, similarity: 'COSINE'}");
+
+    assertThatThrownBy(() -> cypher("CREATE VECTOR INDEX fv FOR (n:F1|F2) ON n.e OPTIONS {indexConfig: {"
+        + "`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}")).isInstanceOf(RuntimeException.class);
+
+    assertThat(database.getSchema().existsType("F1")).isTrue();
+    assertThat(database.getSchema().getType("F1").existsProperty("e")).isFalse();
+    assertThat(database.getSchema().getType("F1").getCustomKeys()).noneMatch(k -> k.startsWith("cypher.index.declared."));
+  }
+
+  // Regression: #13725
+  @Test
+  void anIndexRecreatedOverTheDeclarationASqlDropLeftDoesNotTakeItOver() {
+    cypher(VECTOR);
+    database.command("sql", "DROP INDEX `v_d`");
+    // the property is declared already, so the new index declares nothing: the old marker must not count for it
+    cypher(VECTOR);
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+
+    cypher("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+  }
+
+  // Regression: #13725
+  @Test
+  void aFailedIfNotExistsOverSeveralLabelsKeepsTheMarkerOfTheIndexItReused() {
+    cypher("CREATE VECTOR INDEX v1 FOR (n:R1) ON n.e "
+        + "OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}");
+    database.command("sql", "CREATE VERTEX TYPE R2");
+    database.command("sql", "CREATE PROPERTY R2.e ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON R2 (e) LSM_VECTOR METADATA {dimensions: 4, similarity: 'COSINE'}");
+
+    assertThatThrownBy(() -> cypher("CREATE VECTOR INDEX rv IF NOT EXISTS FOR (n:R1|R2) ON n.e OPTIONS {indexConfig: {"
+        + "`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}")).isInstanceOf(RuntimeException.class);
+
+    // v1 is still there, so its declaration is still part of it
+    assertThat(database.getSchema().existsIndex("v1")).isTrue();
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_R2_e_type");
+    cypher("DROP INDEX v1");
+    assertThat(database.getSchema().getType("R1").existsProperty("e")).isFalse();
+  }
+
+  // Regression: #13725
+  @Test
+  void aDeclarationWithCustomMetadataStaysAfterDropIndex() {
+    cypher(VECTOR);
+    database.command("sql", "ALTER PROPERTY D.e CUSTOM note = 'kept'");
+
+    cypher("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    assertThat(database.getSchema().getType("D").getProperty("e").getCustomValue("note")).isEqualTo("kept");
+  }
+
+  // Regression: #13725
+  @Test
+  void aMultiLabelDropFindsTheMarkerOfAMemberIndexAlreadyGone() {
+    cypher("CREATE VECTOR INDEX mv FOR (n:M1|M2) ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 3, "
+        + "`vector.similarity_function`: 'cosine'}}");
+    final String member = database.getSchema().getType("M1").getIndexesByProperties("e").iterator().next().getName();
+    // what a drop that failed half-way leaves: one member index gone, the logical index still registered
+    database.getSchema().dropIndex(member);
+
+    cypher("DROP INDEX mv");
+    assertThat(database.getSchema().getType("M1").existsProperty("e")).isFalse();
+    assertThat(database.getSchema().getType("M2").existsProperty("e")).isFalse();
+  }
+
+  // Regression: #13725
+  @Test
+  void aNewIndexKeepsTheMarkerAHalfDoneMultiLabelDropStillNeeds() {
+    cypher("CREATE VECTOR INDEX mv FOR (n:M1|M2) ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 3, "
+        + "`vector.similarity_function`: 'cosine'}}");
+    final String member = database.getSchema().getType("M1").getIndexesByProperties("e").iterator().next().getName();
+    database.getSchema().dropIndex(member);
+    cypher("CREATE INDEX idx_m1 FOR (n:M1) ON (n.p)");
+
+    cypher("DROP INDEX mv");
+    assertThat(database.getSchema().getType("M1").existsProperty("e")).isFalse();
+  }
+
+  // Regression: #13725
+  @Test
+  void aPropertyDeclaredAgainWithAnotherTypeIsNotTakenBack() {
+    cypher("CREATE VECTOR INDEX mv FOR (n:M1|M2) ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 3, "
+        + "`vector.similarity_function`: 'cosine'}}");
+    final String member = database.getSchema().getType("M1").getIndexesByProperties("e").iterator().next().getName();
+    database.getSchema().dropIndex(member);
+    database.command("sql", "DROP PROPERTY M1.e");
+    database.command("sql", "CREATE PROPERTY M1.e STRING");
+
+    cypher("DROP INDEX mv");
+    assertThat(database.getSchema().getType("M1").getProperty("e").getType()).isEqualTo(Type.STRING);
+  }
+
   private void cypher(final String statement) {
     database.command("opencypher", statement).close();
   }
@@ -254,5 +461,16 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
       }
     }
     return names;
+  }
+
+  private List<Map<String, Object>> rows(final String statement) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.query("opencypher", statement)) {
+      while (resultSet.hasNext()) {
+        final Result row = resultSet.next();
+        rows.add(row.toMap());
+      }
+    }
+    return rows;
   }
 }

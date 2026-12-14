@@ -30,7 +30,6 @@ import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -39,7 +38,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -1117,6 +1118,54 @@ class CypherReturnStarTest {
           result.add(rs.next());
       }
       return result;
+    }
+  }
+
+  // Regression: #13886
+  /**
+   * Issue #13886: {@code RETURN *} after a quantified path pattern that starts the MATCH was refused as "no variables in scope":
+   * the variables of such a pattern are its group variables, which the check did not read. A pattern that binds nothing is still refused.
+   */
+  @Nested
+  class ReturnStarAfterQuantifiedPath extends TestHelper {
+    @BeforeEach
+    void load() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:QA)-[:QX]->(:QB)").close());
+    }
+
+    @Test
+    void returnStarAnswersTheGroupVariables() {
+      assertThat(columns("MATCH ((a:QA)-[:QX]->(b:QB)){1,3} RETURN *")).containsExactlyInAnyOrder("a", "b");
+    }
+
+    @Test
+    void aRelationshipGroupVariableIsInScopeToo() {
+      assertThat(columns("MATCH ((:QA)-[r:QX]->(:QB)){1,3} RETURN *")).containsExactly("r");
+    }
+
+    @Test
+    void theGroupVariablesAreLists() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH ((a:QA)-[:QX]->(b:QB)){1,3} RETURN *")) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result row = rs.next();
+        assertThat((List<?>) row.getProperty("a")).hasSize(1);
+        assertThat((List<?>) row.getProperty("b")).hasSize(1);
+      }
+    }
+
+    @Test
+    void aPatternThatBindsNothingIsStillRefused() {
+      assertThatThrownBy(() -> columns("MATCH (:QA) RETURN *")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("no variables in scope");
+      assertThatThrownBy(() -> columns("MATCH ((:QA)-[:QX]->(:QB)){1,3} RETURN *")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("no variables in scope");
+    }
+
+    private Set<String> columns(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return new HashSet<>(rs.next().getPropertyNames());
+      }
     }
   }
 }
