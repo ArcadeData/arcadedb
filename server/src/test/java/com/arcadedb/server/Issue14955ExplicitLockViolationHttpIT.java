@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 400 at commit, as the other refusals of an explicit lock do since issue #11893, not 500 "Error on transaction commit". Both
  * the script's own COMMIT and the commit of an HTTP transaction session.
  * <p>
- * The engine half is {@code Issue14955ExplicitLockViolationTest}.
+ * The engine half is {@code ExplicitLockViolationTest}.
  */
 class Issue14955ExplicitLockViolationHttpIT extends BaseGraphServerTest {
 

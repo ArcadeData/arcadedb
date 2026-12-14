@@ -748,4 +748,169 @@ class CypherParseTimeValidationTest {
       return "CASE WHEN true THEN ".repeat(depth) + innermost + " END".repeat(depth);
     }
   }
+
+  // Regression: #14037
+  /**
+   * Issue #14037: two node patterns written next to each other, {@code (a) (b)}, are a syntax error as in Neo4j 5.26.33 (where every statement below was run), instead
+   * of the second node being dropped silently with the properties and labels it carried.
+   */
+  @Nested
+  class JuxtaposedNodePatterns extends TestHelper {
+    @Override
+    protected void beginTest() {
+      run("CREATE (:JXA {a: 1})-[:JXR]->(:JXB {b: 2})");
+    }
+
+    @Test
+    void twoNodePatternsNextToEachOtherAreRefusedInEveryClause() {
+      for (final String statement : new String[] { "MATCH (a:JXA) (b:JXB) RETURN count(*) AS c", "MATCH (a:JXA)(b:JXB) RETURN a.a AS x, b.b AS y",
+          "MATCH p = (a:JXA) (b:JXB) RETURN count(p) AS c", "OPTIONAL MATCH (a:JXA) (b:JXB) RETURN count(*) AS c", "CREATE (a:JXE {a: 5}) (b:JXF {a: 6})",
+          "MERGE (a:JXG {a: 1}) (b:JXH {a: 2}) RETURN count(*) AS c", "MATCH (a:JXA)-[:JXR]->(b:JXB) (c:JXC) RETURN count(*) AS c",
+          "MATCH (a:JXA) (b:JXB)-[:JXR]->(c) RETURN count(*) AS c", "MATCH (a:JXA) (b:JXB) (c:JXC) RETURN count(*) AS c",
+          "MATCH p = shortestPath((a:JXA)-[:JXR]->(b:JXB) (c)) RETURN count(p) AS c", "MATCH p = allShortestPaths((a:JXA)-[:JXR]->(b:JXB) (c)) RETURN count(p) AS c" })
+        assertThatThrownBy(() -> run(statement)).as(statement).hasMessageContaining("Juxtaposition");
+      assertThat(run("MATCH (n) WHERE n:JXE OR n:JXF OR n:JXG OR n:JXH RETURN count(n) AS c")).isEqualTo(0L);
+    }
+
+    @Test
+    void aParenthesizedPathInsideShortestPathIsRefusedNotDiscarded() {
+      for (final String statement : new String[] { "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c) (d))) AS c",
+          "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c)-[:JXR]->(d))) AS c", "RETURN allShortestPaths((a:JXA)-[:JXR]->(b:JXB) ((c)-[:JXR]->(d))) AS c",
+          "RETURN shortestPath((a:JXA) ((c)-[:JXR]->(d)){1,2} (b:JXB)) AS c" })
+        assertThatThrownBy(() -> run(statement)).as(statement).hasMessageContaining("parenthesized or quantified path pattern");
+    }
+
+    @Test
+    void aShortestPathWithoutJuxtapositionStillRuns() {
+      assertThat(run("MATCH (a:JXA), (b:JXB) RETURN length(shortestPath((a)-[:JXR*]->(b))) AS c")).isEqualTo(1L);
+      assertThat(run("MATCH p = shortestPath((a:JXA)-[:JXR*]->(b:JXB)) RETURN length(p) AS c")).isEqualTo(1L);
+    }
+
+    @Test
+    void commasAndQuantifiedPathPatternsStayValid() {
+      assertThat(run("MATCH (a:JXA), (b:JXB) RETURN count(*) AS c")).isEqualTo(1L);
+      assertThat(run("MATCH (a:JXA) ((x)-[:JXR]->(y)){0,2} (b:JXB) RETURN count(*) AS c")).isEqualTo(1L);
+    }
+
+    private Object run(final String statement) {
+      final Object[] answer = new Object[1];
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement, Map.of())) {
+          if (rs.hasNext())
+            answer[0] = rs.next().getProperty("c");
+        }
+      });
+      return answer[0] instanceof Number number ? (Object) number.longValue() : answer[0];
+    }
+  }
+
+  // Regression: #14193
+  /**
+   * Issue #14193: a name bound to a value that is plainly not a graph element (the variable of an UNWIND over a list of literals, the
+   * list collect() answers, a literal, a map, a literal list) and then used as a node or a relationship in a pattern was accepted and
+   * answered empty rows. Neo4j refuses it with a type mismatch. A value whose kind is known only at run time (a property, which can
+   * hold a link, an UNWIND over a list of nodes) is not concerned.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ScalarAsGraphElement extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:P {id: 1})-[:R {w: 1}]->(:P {id: 2}), (:P {id: 3})"));
+    }
+
+    @Test
+    void theVariableOfAnUnwindOverLiteralsIsNoNode() {
+      refused("UNWIND [1, 2] AS x MATCH (x:P) RETURN count(*) AS c");
+      refused("UNWIND [1, 2] AS x OPTIONAL MATCH (x:P) RETURN count(*) AS c");
+      refused("UNWIND [1, 2] AS x MATCH ()-[x]->() RETURN count(*) AS c");
+      refused("UNWIND [1, 2] AS x MATCH (a:P) WHERE EXISTS { MATCH (x)-[:R]->() } RETURN count(*) AS c");
+      refused("UNWIND [1, 2] AS x MATCH (a:P) WHERE (x)-[:R]->() RETURN count(*) AS c");
+      refused("UNWIND [1, 2] AS x CALL (x) { MATCH (x:P) RETURN count(*) AS m } RETURN m AS c");
+    }
+
+    @Test
+    void aNegativeNumberIsALiteralToo() {
+      refused("UNWIND [-1, 2] AS x MATCH (x:P) RETURN count(*) AS c");
+      refused("UNWIND [-1.5] AS x MATCH (x:P) RETURN count(*) AS c");
+      refused("WITH -1 AS x MATCH (x:P) RETURN count(*) AS c");
+      refused("WITH [-1] AS x MATCH (x:P) RETURN count(*) AS c");
+    }
+
+    @Test
+    void aCollectedListIsNoNode() {
+      refused("MATCH (q:P) WITH collect(q) AS x MATCH (x:P) RETURN count(*) AS c");
+      refused("MATCH (q:P) WITH collect(q) AS x MATCH (a:P) WHERE COUNT { MATCH (x)-->() } > 0 RETURN count(*) AS c");
+    }
+
+    @Test
+    void aLiteralUsedInABodyOrAPatternPredicateIsNoNode() {
+      refused("WITH 1 AS x MATCH (a:P) WHERE EXISTS { MATCH (x)-[:R]->() } RETURN count(*) AS c");
+      refused("WITH 1 AS x MATCH (a:P) WHERE (x)-[:R]->() RETURN count(*) AS c");
+      refused("WITH 1 AS x MATCH (a:P) RETURN [(x)-[:R]->() | 1] AS c");
+      refused("WITH {a: 1} AS x MATCH (a:P) WHERE COUNT { MATCH (x)-->() } > 0 RETURN count(*) AS c");
+      refused("WITH [1] AS x CALL (x) { MATCH (x:P) RETURN count(*) AS m } RETURN m AS c");
+    }
+
+    @Test
+    void aCollectedListOfRelationshipsStillMatchesAVariableLengthPattern() {
+      assertThat(count("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (a)-[rs*]->(b) RETURN a.id * 10 + b.id AS c")).isEqualTo(12L);
+      assertThat(count("MATCH ()-[r:R]->() WITH collect(DISTINCT r) AS rs WITH rs AS l MATCH (a)-[l*]->(b) RETURN count(*) AS c"))
+          .isEqualTo(1L);
+      assertThat(count("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (a:P) WHERE EXISTS { MATCH (a)-[rs*]->() } RETURN count(*) AS c"))
+          .isEqualTo(1L);
+      assertThat(count("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (a:P) WHERE (a)-[rs*]->() RETURN count(*) AS c")).isEqualTo(1L);
+      // collected from values of no statically known kind
+      assertThat(count("MATCH p = ()-[:R]->() UNWIND relationships(p) AS r WITH collect(r) AS rs MATCH ()-[rs*]->() RETURN count(*) AS c"))
+          .isEqualTo(1L);
+      // the empty list matches the zero-length walk, once per vertex
+      assertThat(count("OPTIONAL MATCH ()-[r:NONE]->() WITH collect(r) AS rs MATCH (a)-[rs*0..]->(b) RETURN count(*) AS c")).isEqualTo(3L);
+      // it is still neither a relationship nor a node
+      refused("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH ()-[rs]->() RETURN count(*) AS c");
+      refused("MATCH ()-[r:R]->() WITH collect(r) AS rs MATCH (rs) RETURN count(*) AS c");
+      // and a list that cannot hold a relationship is no list of relationships
+      refused("MATCH (q:P) WITH collect(q) AS x MATCH ()-[x*]->() RETURN count(*) AS c");
+      refused("MATCH p = (q:P) WITH collect(p) AS x MATCH ()-[x*]->() RETURN count(*) AS c");
+      refused("UNWIND [1, 2] AS i WITH collect(1) AS x MATCH ()-[x*]->() RETURN count(*) AS c");
+    }
+
+    @Test
+    void aKindDeclaredAfterASubqueryIsNotTheKindItsBodySees() {
+      // n is a node where the body imports it, and a value only after the outer WITH dropped it
+      assertThat(count("MATCH (n:P) CALL { WITH n MATCH (n)-->(m) RETURN m AS f } WITH f UNWIND [1, 2] AS n RETURN count(*) AS c"))
+          .isEqualTo(2L);
+      assertThat(count(
+          "MATCH (n:P) CALL { WITH n MATCH (n)-->(m) RETURN m AS f } WITH f MATCH (q:P) WITH f, collect(q) AS n RETURN count(*) AS c"))
+          .isEqualTo(1L);
+      assertThat(count("MATCH (n:P) CALL { WITH n MATCH (n)-->(m) RETURN m AS f } WITH f, 1 AS n RETURN count(*) AS c")).isEqualTo(1L);
+      assertThat(count("MATCH (n:P) WHERE EXISTS { WITH n MATCH (n)-->() RETURN 1 AS one } WITH n AS f UNWIND [1] AS n RETURN count(*) AS c"))
+          .isEqualTo(1L);
+      // the kind the name has where the body is written still holds
+      refused("UNWIND [1] AS n CALL { WITH n MATCH (n) RETURN 1 AS f } RETURN count(*) AS c");
+      // even when a later WITH drops the name
+      refused("MATCH ()-[r:R]->() CALL { WITH r CREATE (r)-[:T]->(:Q) RETURN 1 AS f } WITH f RETURN count(*) AS c");
+    }
+
+    @Test
+    void aValueOfARunTimeKindIsStillAccepted() {
+      // an UNWIND over a list of nodes binds a node
+      assertThat(count("MATCH (q:P) WITH collect(q) AS l UNWIND l AS x MATCH (x)-[:R]->() RETURN count(*) AS c")).isEqualTo(1L);
+      // a parenthesized Boolean variable is no pattern
+      assertThat(count("WITH true AS x MATCH (a:P) WHERE (x) RETURN count(*) AS c")).isEqualTo(3L);
+      // the name of an UNWIND variable is free again after a WITH that drops it
+      assertThat(count("UNWIND [1, 2] AS x WITH count(*) AS k MATCH (x:P) RETURN count(*) AS c")).isEqualTo(3L);
+    }
+
+    private void refused(final String query) {
+      assertThatThrownBy(() -> count(query)).isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableTypeConflict");
+    }
+
+    private long count(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        final Object value = rs.next().getProperty("c");
+        return value instanceof Number number ? number.longValue() : -1L;
+      }
+    }
+  }
 }

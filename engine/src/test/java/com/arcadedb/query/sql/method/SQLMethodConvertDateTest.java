@@ -25,14 +25,20 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.method.conversion.SQLMethodConvert;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.utility.DateUtils;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZonedDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.Map;
+import java.util.TimeZone;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -157,6 +163,77 @@ class SQLMethodConvertDateTest extends TestHelper {
   private Object convert(final Object value) {
     try (final ResultSet rs = database.query("sql", "SELECT :v.convert('date') AS r", Map.of("v", value))) {
       return rs.next().getProperty("r");
+    }
+  }
+
+  // ---- with arcadedb.dateTimeImplementation set to ZonedDateTime or Instant, number.asDateTime() answered the number, and date(),
+  // sysdate() and string.asDateTime() answered a LocalDateTime: each call answers the configured class, at the same instant
+
+  private static final long          MILLIS  = 1_704_103_230_000L;
+  private static final Instant       INSTANT = Instant.ofEpochMilli(MILLIS);
+  private static final ZonedDateTime ZONED   = ZonedDateTime.ofInstant(INSTANT, ZoneOffset.UTC);
+
+  // Regression: #14649
+  @Test
+  void zonedDateTimeImplementation() {
+    ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(ZonedDateTime.class);
+
+    assertThat(value("SELECT :ms.asDateTime() AS v")).isEqualTo(ZONED);
+    assertThat(value("SELECT '2024-01-01 10:00:30'.asDateTime() AS v")).isEqualTo(ZONED);
+    assertThat(value("SELECT date(:ms) AS v")).isEqualTo(ZONED);
+    assertThat(value("SELECT sysdate() AS v")).isInstanceOf(ZonedDateTime.class);
+    // a value already in the configured class keeps its zone
+    assertThat(((ZonedDateTime) value("SELECT sysdate('Europe/Rome') AS v")).getZone()).isEqualTo(ZoneId.of("Europe/Rome"));
+    assertThat(value("SELECT :ms.asDateTime().format('yyyy-MM-dd HH:mm') AS v")).isEqualTo("2024-01-01 10:00");
+  }
+
+  // Regression: #14649
+  @Test
+  void instantImplementation() {
+    ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(Instant.class);
+
+    assertThat(value("SELECT :ms.asDateTime() AS v")).isEqualTo(INSTANT);
+    assertThat(value("SELECT '2024-01-01 10:00:30'.asDateTime() AS v")).isEqualTo(INSTANT);
+    assertThat(value("SELECT date(:ms) AS v")).isEqualTo(INSTANT);
+    assertThat(value("SELECT sysdate() AS v")).isInstanceOf(Instant.class);
+    assertThat(value("SELECT :ms.asDateTime().asLong() AS v")).isEqualTo(MILLIS);
+  }
+
+  // Regression: #14649
+  /**
+   * {@code date(millis)} read the number in the JVM's zone while {@code date()}, {@code sysdate()} and
+   * {@code number.asDateTime()} read an instant as a UTC wall clock, so on any JVM not in UTC it named another instant, under
+   * every {@code dateTimeImplementation}.
+   */
+  @Test
+  void dateOfMillisIsTheSameInstantOnAnyJvmZone() {
+    final TimeZone previousZone = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("Asia/Seoul"));
+      assertThat(value("SELECT date(:ms) AS v")).isEqualTo(LocalDateTime.ofInstant(INSTANT, ZoneOffset.UTC));
+      assertThat(value("SELECT date(:ms).asLong() AS v")).isEqualTo(MILLIS);
+
+      ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(Instant.class);
+      assertThat(value("SELECT date(:ms) AS v")).isEqualTo(INSTANT);
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
+  }
+
+  // Regression: #14649
+  @Test
+  void conversionKeepsTheNanosecondsAndReadsAZoneLessValueAtUtc() {
+    final LocalDateTime local = LocalDateTime.of(2024, 1, 1, 10, 0, 30, 123_456_789);
+    assertThat(DateUtils.getDate(local, Instant.class)).isEqualTo(local.toInstant(ZoneOffset.UTC));
+    assertThat(DateUtils.getDate(local, ZonedDateTime.class)).isEqualTo(local.atZone(ZoneOffset.UTC));
+    assertThat(DateUtils.getDate(LocalDate.of(2024, 1, 1), Instant.class)).isEqualTo(Instant.parse("2024-01-01T00:00:00Z"));
+    assertThat(DateUtils.getDate(new Date(MILLIS), ZonedDateTime.class)).isEqualTo(ZONED);
+    assertThat(DateUtils.getDate(MILLIS, Instant.class)).isEqualTo(INSTANT);
+  }
+
+  private Object value(final String sql) {
+    try (final ResultSet rs = database.query("sql", sql, Map.of("ms", MILLIS))) {
+      return rs.next().getProperty("v");
     }
   }
 }

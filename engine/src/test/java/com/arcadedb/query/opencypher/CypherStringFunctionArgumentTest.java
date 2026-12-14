@@ -29,7 +29,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -922,6 +924,136 @@ class CypherStringFunctionArgumentTest {
       try (final ResultSet rs = database.query("opencypher", query)) {
         assertThat(rs.hasNext()).isTrue();
         return rs.next().getProperty("r");
+      }
+    }
+  }
+
+  /** The string functions count code points, not UTF-16 units. */
+  @Nested
+  class CodePoints extends TestHelper {
+    private static final String GRIN = new String(Character.toChars(0x1F600));
+
+    // Regression: #8998
+    @Test
+    void stringFunctionsCountCodePoints() {
+      final String s = GRIN + "a";
+      assertThat(column("RETURN size($s) AS v", "v", "s", s)).containsExactly(2L);
+      assertThat(column("RETURN char_length($s) AS v", "v", "s", s)).containsExactly(2L);
+      assertThat(column("RETURN left($s, 1) AS v", "v", "s", s)).containsExactly(GRIN);
+      assertThat(column("RETURN left($s, 5) AS v", "v", "s", s)).containsExactly(s);
+      assertThat(column("RETURN left($s, 0) AS v", "v", "s", s)).containsExactly("");
+      assertThat(column("RETURN right($s, 1) AS v", "v", "s", s)).containsExactly("a");
+      assertThat(column("RETURN right($s, 2) AS v", "v", "s", s)).containsExactly(s);
+      assertThat(column("RETURN right($s, 0) AS v", "v", "s", s)).containsExactly("");
+      assertThat(column("RETURN substring($s, 1) AS v", "v", "s", s)).containsExactly("a");
+      assertThat(column("RETURN substring($s, 0, 1) AS v", "v", "s", s)).containsExactly(GRIN);
+      assertThat(column("RETURN substring($s, 2) AS v", "v", "s", s)).containsExactly("");
+      assertThat(column("RETURN substring($s, 0, 10) AS v", "v", "s", s)).containsExactly(s);
+      assertThat(column("RETURN substring($s, 1, 2147483647) AS v", "v", "s", s)).containsExactly("a");
+      assertThat(column("RETURN reverse($s) AS v", "v", "s", s)).containsExactly("a" + GRIN);
+    }
+
+    // Regression: #8998
+    @Test
+    void stringFunctionsUnchangedOnBmpText() {
+      assertThat(column("RETURN size('hello') AS v", "v")).containsExactly(5L);
+      assertThat(column("RETURN left('hello', 2) AS v", "v")).containsExactly("he");
+      assertThat(column("RETURN right('hello', 2) AS v", "v")).containsExactly("lo");
+      assertThat(column("RETURN substring('hello', 1, 3) AS v", "v")).containsExactly("ell");
+    }
+
+    // Regression: #8998
+    @Test
+    void substringAndNegativeLengthsOnSeveralSupplementaryCharacters() {
+      final String s = GRIN + GRIN + "b" + GRIN + "c";
+      assertThat(column("RETURN substring($s, 1, 3) AS v", "v", "s", s)).containsExactly(GRIN + "b" + GRIN);
+      assertThat(column("RETURN substring($s, 3) AS v", "v", "s", s)).containsExactly(GRIN + "c");
+      assertThat(column("RETURN left($s, 3) AS v", "v", "s", s)).containsExactly(GRIN + GRIN + "b");
+      assertThat(column("RETURN right($s, 3) AS v", "v", "s", s)).containsExactly("b" + GRIN + "c");
+      assertThatThrownBy(() -> column("RETURN left($s, -1) AS v", "v", "s", s)).isInstanceOf(CommandSemanticException.class);
+      assertThatThrownBy(() -> column("RETURN right($s, -1) AS v", "v", "s", s)).isInstanceOf(CommandSemanticException.class);
+    }
+
+    private List<Object> column(final String query, final String column, final Object... params) {
+      final List<Object> out = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, params)) {
+        while (rs.hasNext()) {
+          final Result r = rs.next();
+          out.add(r.getProperty(column));
+        }
+      }
+      return out;
+    }
+  }
+
+  /**
+   * Issue #14089: every slice of the empty text is the empty text, so {@code substring('', start[, length])} and {@code left('', length)}
+   * answer {@code ''} whatever the start or the length, as Neo4j does; they used to refuse a negative one. A text with content still
+   * refuses a negative start or length, and {@code right()} refuses a negative length on any text, as Neo4j does too.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  // Regression: #14089
+  @Nested
+  class EmptyTextSlicing extends TestHelper {
+    @Test
+    void theEmptyTextAnswersTheEmptyText() {
+      assertThat(value("RETURN substring('', 2, -1) AS x")).isEqualTo("");
+      assertThat(value("RETURN substring('', -3) AS x")).isEqualTo("");
+      assertThat(value("RETURN substring('', -3, 2) AS x")).isEqualTo("");
+      assertThat(value("RETURN left('', -2) AS x")).isEqualTo("");
+    }
+
+    @Test
+    void theEmptyTextFromAPropertyAnswersTheEmptyText() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:N {s: ''})"));
+      assertThat(value("MATCH (n:N) RETURN substring(n.s, -1, 1) AS x")).isEqualTo("");
+      assertThat(value("MATCH (n:N) RETURN left(n.s, -1) AS x")).isEqualTo("");
+    }
+
+    @Test
+    void aValidIndexOnTheEmptyTextAnswersAsBefore() {
+      assertThat(value("RETURN substring('', 0) AS x")).isEqualTo("");
+      assertThat(value("RETURN substring('', 2) AS x")).isEqualTo("");
+      assertThat(value("RETURN substring('', 0, 3) AS x")).isEqualTo("");
+      assertThat(value("RETURN left('', 0) AS x")).isEqualTo("");
+      assertThat(value("RETURN right('', 0) AS x")).isEqualTo("");
+    }
+
+    @Test
+    void nullStillAnswersNull() {
+      assertThat(value("RETURN substring('', null) AS x")).isNull();
+      assertThat(value("RETURN substring('', -1, null) AS x")).isNull();
+      assertThat(value("RETURN left('', null) AS x")).isNull();
+      assertThat(value("RETURN substring(null, -1) AS x")).isNull();
+    }
+
+    @Test
+    void aWrongTypeIsStillRefused() {
+      assertThatThrownBy(() -> value("RETURN substring('', 'a') AS x")).isInstanceOf(CommandParsingException.class);
+      assertThatThrownBy(() -> value("RETURN left('', [1]) AS x")).isInstanceOf(CommandParsingException.class);
+    }
+
+    @Test
+    void aNegativeIndexOnATextWithContentIsStillRefused() {
+      assertThatThrownBy(() -> value("RETURN substring('hello', 2, -1) AS x")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("negative length");
+      assertThatThrownBy(() -> value("RETURN substring('hello', -3) AS x")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("negative start");
+      assertThatThrownBy(() -> value("RETURN left('hello', -2) AS x")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("negative length");
+      assertThatThrownBy(() -> value("RETURN right('hello', -2) AS x")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("negative length");
+      assertThatThrownBy(() -> value("RETURN right('', -2) AS x")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("negative length");
+    }
+
+    private Object value(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        assertThat(rs.hasNext()).isTrue();
+        final Object value = rs.next().getProperty("x");
+        assertThat(rs.hasNext()).isFalse();
+        return value;
       }
     }
   }
