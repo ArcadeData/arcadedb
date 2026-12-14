@@ -31,6 +31,7 @@ import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
@@ -140,8 +141,10 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
             if (!(record instanceof Edge edge))
               continue;
 
-            MatchEdgeByIndexStep.bindEdge(edge, direction, sourceVariable, relationshipVariable, targetVariable, selfLoopOnly,
-                relationshipProperties, sourceFilter, targetFilter, context, buffer);
+            final ResultInternal result = MatchEdgeByIndexStep.bindEdge(edge, direction, sourceVariable, relationshipVariable,
+                targetVariable, selfLoopOnly, relationshipProperties, sourceFilter, targetFilter, context);
+            if (result != null)
+              buffer.add(result);
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;

@@ -97,7 +97,7 @@ public class DDLExecutionPlan implements InternalExecutionPlan {
    * The counter belongs to the schema, not to the thread: a save another thread asks for while the statement runs is counted too, and
    * the block then loses its retry for a change it did not make. That is the safe direction, a retry refused and never one replayed.
    */
-  static long schemaChangesOf(final DatabaseInternal database) {
+  public static long schemaChangesOf(final DatabaseInternal database) {
     return database != null ? database.getSchema().getEmbedded().getSaveRequests() : -1L;
   }
 
@@ -106,8 +106,11 @@ public class DDLExecutionPlan implements InternalExecutionPlan {
    * takes back: a retry loop that replays the block would run the statement again on the schema it left (issue #14550). A statement
    * that left the schema as it found it (a {@code CREATE ... IF NOT EXISTS} of what is there) reports nothing, and its block can still be
    * replayed.
+   * <p>
+   * Public for the statements that change the schema without being a {@link DDLStatement} (DEFINE and
+   * DELETE FUNCTION) and for the openCypher schema statements, which the plan above does not wrap (issue #15233).
    */
-  static void reportSchemaChangeSince(final DatabaseInternal database, final long changesBefore) {
+  public static void reportSchemaChangeSince(final DatabaseInternal database, final long changesBefore) {
     if (database == null || database.getSchema().getEmbedded().getSaveRequests() == changesBefore)
       return;
 

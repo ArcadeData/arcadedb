@@ -410,8 +410,10 @@ public class AnchorSelector {
    */
   private AnchorSelection tryRangeScan(final LogicalNode node, final String label, final long typeCount,
       final List<IndexStatistics> indexes, final String propertyName, final List<RangePredicate> predicates) {
-    // A hash index cannot be read in key order, so it never serves a range (issue #8835)
-    final IndexStatistics indexStats = findOrderedIndexForProperty(indexes, propertyName);
+    // A hash index cannot be read in key order, so it never serves a range (issue #8835). A range with no bound is
+    // n.p IS NOT NULL, which only an index holding exactly the records whose p is not null answers (issue #12285)
+    final IndexStatistics indexStats = predicates.isEmpty() ? findIsNotNullIndex(indexes, propertyName) :
+        findOrderedIndexForProperty(indexes, propertyName);
 
     // A case-insensitive index holds its keys case-folded, so no bound of the statement is a range of it: 'AZ' bumped
     // to 'A[' and folded is 'a[', which sorts below 'azb' (issue #8666), and c.s < 'a' is a range of the folded keys
@@ -628,10 +630,21 @@ public class AnchorSelector {
   /**
    * Returns true if an inline property value is something the seek operator can turn into a key without a row: a literal, a
    * parameter or a part of one ({@code $data.uuid}, issue #11480), see {@link RowIndependentValues#isParameterDerived}. An
-   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter.
+   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter, and so does a null: an
+   * equality with null is never true, no seek starts from it and the anchor selection cannot hold it (issue #14047).
    */
   private static boolean isStaticallySeekable(final Object value) {
-    return RowIndependentValues.isSeekable(value);
+    return !isNullLiteral(value) && RowIndependentValues.isSeekable(value);
+  }
+
+  /**
+   * Whether {@code value} is the null literal, held raw (an inline map entry) or as a {@link LiteralExpression} wrapping it. No seek
+   * starts from it: an equality with null is never true, null is a member of no list, and the anchor selection cannot hold it as a
+   * key (issue #14047). The one test every equality and membership seek value goes through, so the inline-map and the WHERE paths
+   * cannot disagree on it.
+   */
+  private static boolean isNullLiteral(final Object value) {
+    return value == null || value instanceof LiteralExpression literal && literal.getValue() == null;
   }
 
   /**
@@ -699,6 +712,15 @@ public class AnchorSelector {
   /** Same as {@link #findIndexForProperty(List, String, boolean)}, skipping the indexes that cannot be read in key order (a hash index). */
   private IndexStatistics findOrderedIndexForProperty(final List<IndexStatistics> indexes, final String propertyName) {
     return findIndexForProperty(indexes, propertyName, true);
+  }
+
+  /** The index whose whole iteration is {@code n.propertyName IS NOT NULL}, or null (issue #12285). */
+  private static IndexStatistics findIsNotNullIndex(final List<IndexStatistics> indexes, final String propertyName) {
+    if (indexes != null)
+      for (final IndexStatistics index : indexes)
+        if (index.answersIsNotNull() && index.getPropertyNames().size() == 1 && index.getPropertyNames().getFirst().equals(propertyName))
+          return index;
+    return null;
   }
 
   /**
@@ -851,6 +873,9 @@ public class AnchorSelector {
    * a value only a row can give, a computed one - is left to the Filter, see {@link RowIndependentValues#isParameterDerived}.
    */
   private static void putSeekValue(final Map<String, Object> predicates, final String property, final Expression value) {
+    // an equality with a literal null is never true, so no seek starts from it: the WHERE above the anchor still decides every row
+    if (isNullLiteral(value))
+      return;
     if (value instanceof LiteralExpression literal)
       predicates.putIfAbsent(property, literal.getValue());
     else if (RowIndependentValues.isParameterDerived(value))
@@ -956,7 +981,7 @@ public class AnchorSelector {
       // x IN var.list: the right side is the property itself, one expression (a list literal or a parameter there is the IN-list seek)
       if (in.getList() != null && in.getList().size() == 1 && in.getList().getFirst() instanceof PropertyAccessExpression list
           && list.getVariableName().equals(variable))
-        putMembershipValue(predicates, list.getPropertyName(), in.getExpression());
+        putSeekValue(predicates, list.getPropertyName(), in.getExpression());
     } else if (expression instanceof BooleanCoercionExpression coercion
         && coercion.getExpression() instanceof ListPredicateExpression any
         && any.getPredicateType() == ListPredicateExpression.PredicateType.ANY
@@ -966,9 +991,9 @@ public class AnchorSelector {
       if (equality == null)
         return;
       if (isItemVariable(equality.getLeft(), any.getVariable()))
-        putMembershipValue(predicates, list.getPropertyName(), equality.getRight());
+        putSeekValue(predicates, list.getPropertyName(), equality.getRight());
       else if (isItemVariable(equality.getRight(), any.getVariable()))
-        putMembershipValue(predicates, list.getPropertyName(), equality.getLeft());
+        putSeekValue(predicates, list.getPropertyName(), equality.getLeft());
     }
   }
 
@@ -983,12 +1008,6 @@ public class AnchorSelector {
 
   private static boolean isItemVariable(final Expression expression, final String itemVariable) {
     return expression instanceof VariableExpression variable && variable.getVariableName().equals(itemVariable);
-  }
-
-  private static void putMembershipValue(final Map<String, Object> predicates, final String property, final Expression value) {
-    if (value instanceof LiteralExpression literal && literal.getValue() == null)
-      return;
-    putSeekValue(predicates, property, value);
   }
 
   /**
@@ -1410,6 +1429,13 @@ public class AnchorSelector {
         predicates.computeIfAbsent(propAccess.getPropertyName(), k -> new ArrayList<>())
             .addAll(RangePredicate.forPrefix(propAccess.getPropertyName(), parameter.getParameterName(), true));
     }
+
+    // n.p IS NOT NULL is the whole of an index that holds one entry for every record whose p is not null and none for the
+    // others: a range with no bound (issue #12285). tryRangeScan accepts it only on such an index; the condition stays in the
+    // WHERE above the anchor like every range predicate.
+    if (expression instanceof IsNullExpression isNull && isNull.isNot()
+        && isNull.getExpression() instanceof PropertyAccessExpression propAccess && propAccess.getVariableName().equals(variable))
+      predicates.computeIfAbsent(propAccess.getPropertyName(), k -> new ArrayList<>());
 
     // Handle AND expressions - both sides may contain range predicates
     if (expression instanceof LogicalExpression) {

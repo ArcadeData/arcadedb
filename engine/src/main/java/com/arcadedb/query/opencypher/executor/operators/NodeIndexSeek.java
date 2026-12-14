@@ -20,11 +20,12 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
@@ -150,6 +151,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       private List<Object[]> seekKeys = null; // one key per value to seek (IN-list expands to N keys)
       private int seekIndex = 0;
       private boolean wholeKey = false;        // the key covers every index property: single-entry lookup
+      /** A value of a key is read as every DECIMAL key it narrows to: the keys around it are read, see {@link Seek#widened}. */
+      private boolean widened = false;
       private IndexCursor cursor = null;
       /** The scan of the label that answers in place of the seek, see {@link Seek#scan}. */
       private ResultSet scan = null;
@@ -201,6 +204,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
         inheritedIndex = seek.inherited();
         seekKeys = seek.keys();
         wholeKey = seek.wholeKey();
+        widened = seek.widened();
         // The values of an IN-list are de-duplicated, and so are the RIDs they find, to honor set-membership semantics
         if (propertyValue instanceof InListValues)
           seen = newSeen();
@@ -209,7 +213,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
         // (issue #9236), so there is nothing to read
         if (!seek.readable())
           finished = true;
-        else if (seen == null && statementWritesKey && !wholeKey)
+        else if (seen == null && statementWritesKey && (!wholeKey || seek.widened()))
           seen = newSeen();
       }
 
@@ -259,18 +263,18 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
               releaseSeen();
               return;
             }
-            if (wholeKey && seekIndex == 0) {
+            if (wholeKey && !widened && seekIndex == 0) {
               // every key of the seek is read with its records against ONE committed state, so a commit that deletes and
               // re-creates a key cannot make it vanish or appear twice, nor serve a slot it freed for two keys (#9397). The records of
               // up to ConsistentKeyLookup.MAX_ENTRIES entries are loaded up front, which a LIMIT may not need: the price of one state
-              cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
+              cursor = ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, seekKeys);
               if (cursor != null) {
                 seekIndex = seekKeys.size();
                 continue;
               }
             }
             final Object[] key = seekKeys.get(seekIndex++);
-            cursor = openCursor(index, wholeKey, key);
+            cursor = openCursor(index, wholeKey, widened, key);
             continue;
           }
 
@@ -338,10 +342,14 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    *                  costs more than reading them all, and the keys are not built (issue #11890)
    * @param scanTrailing how many trailing key values of a composite index the scan checks as equalities, the prefix the seek
    *                     resolved
+   * @param widened   whether a value of a key is a DOUBLE or FLOAT read against a DECIMAL key (issue #14700): the comparison of the
+   *                  query calls equal every decimal that narrows to it, where the index holds each of them under a key of its own, so
+   *                  the seek reads the keys around the value, and the equality evaluated on each vertex decides
    */
-  private record Seek(TypeIndex index, boolean inherited, List<Object[]> keys, boolean wholeKey, boolean scan, int scanTrailing) {
+  private record Seek(TypeIndex index, boolean inherited, List<Object[]> keys, boolean wholeKey, boolean scan, int scanTrailing,
+                      boolean widened) {
     private static Seek ofScan(final TypeIndex index, final boolean inherited, final int scanTrailing) {
-      return new Seek(index, inherited, List.of(), false, true, scanTrailing);
+      return new Seek(index, inherited, List.of(), false, true, scanTrailing, false);
     }
 
     /** Whether there is anything to read: a hash index answers a whole key only. */
@@ -370,7 +378,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     if (index == null)
       // The planner picked an index that the schema no longer offers. Returning an empty result
       // set here would silently drop rows the query must return, so fail instead.
-      throw new CommandExecutionException(
+      throw new StaleIndexException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
 
     // The prefix values are shared by every seek; only the leading value varies over an IN-list. A RID spelled as text is sought
@@ -427,7 +435,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     // the parent's own records and every sibling child's. Those are not answers to (n:label) and are
     // dropped by the seek - the same thing the SQL plan for this query spells as FILTER ITEMS BY TYPE (#7021).
     return new Seek(index, Labels.isInheritedIndex(index, label), keys, 1 + trailing.size() == index.getPropertyNames().size(),
-        false, 0);
+        false, 0, hasLossyDecimalKey(index, keyTypes, keys));
   }
 
   /**
@@ -501,11 +509,33 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
   }
 
   /**
-   * A key covering every index property identifies at most one entry per RID; a shorter one matches a contiguous range of the
-   * ordered index, which only the range cursor can walk.
+   * Whether a key of the seek holds a DOUBLE or FLOAT value in a slot of a DECIMAL key of an index that can read the keys around it.
+   * A hash index cannot, and keeps the one key the value converts to.
    */
-  private static IndexCursor openCursor(final TypeIndex index, final boolean wholeKey, final Object[] key) {
-    return wholeKey ? index.get(key) : index.range(true, key, true, key, true);
+  private static boolean hasLossyDecimalKey(final TypeIndex index, final Type[] keyTypes, final List<Object[]> keys) {
+    if (keyTypes == null || !index.supportsOrderedIterations())
+      return false;
+    for (final Object[] key : keys)
+      if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
+        return true;
+    return false;
+  }
+
+  /**
+   * A key covering every index property identifies at most one entry per RID; a shorter one matches a contiguous range of the
+   * ordered index, which only the range cursor can walk. Both read through the guarded readers: an index a concurrent CREATE,
+   * REBUILD or DROP INDEX is changing answers short with no error otherwise (issue #14062).
+   */
+  private static IndexCursor openCursor(final TypeIndex index, final boolean wholeKey, final boolean widened, final Object[] key) {
+    if (widened) {
+      final Type[] keyTypes = index.getKeyTypes();
+      // The keys the value narrows to lie between the decimals next to it: the equality of the query evaluated on each vertex keeps
+      // the ones it is equal to
+      if (FloatingKeyBound.hasLossyDecimal(keyTypes, key))
+        return index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
+            FloatingKeyBound.widenedDecimals(keyTypes, key, true), true);
+    }
+    return wholeKey ? index.getForQuery(key) : index.rangeForQuery(true, key, true, key, true);
   }
 
   /**
@@ -520,7 +550,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * <p>
    * The refusals of {@link #resolveSeek} ("re-plan the query", an index the schema no longer offers) and a timeout are not
    * caught: the plan was built from the schema this call reads, so a failure here is a statement racing a DDL, which the seek
-   * refuses with the same exception.
+   * refuses with the same exception. It reads through the raw readers on purpose: what it answers only chooses how the statement is
+   * run, never what the statement answers, so a count a concurrent DDL left short costs a plan, not a row (issue #14062).
    *
    * @return the entries the seek finds, or {@code cap} when it reads that many or more
    */

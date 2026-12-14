@@ -19,6 +19,7 @@
 package com.arcadedb.remote.grpc;
 
 import com.arcadedb.GlobalConfiguration;
+import io.grpc.netty.shaded.io.netty.handler.ssl.OpenSsl;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 
@@ -27,6 +28,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #14480: a gRPC server running TLS with {@code arcadedb.grpc.tls.clientAuth} set and
@@ -108,6 +111,16 @@ abstract class MutualTlsServerFixture extends BaseGrpcClientServerTest {
       tls.clientCertificate(clientCertificate.cert, clientCertificate.key);
     client = new RemoteGrpcServer("localhost", getServerGrpcPort(), "root", DEFAULT_PASSWORD_FOR_TESTS, tls.build(), List.of(), 10_000);
     return client;
+  }
+
+  /**
+   * The refusal of a presented certificate names the alert {@code bad_certificate} (issue #15221), on the OpenSSL provider
+   * gRPC prefers: that is the provider the server chooses the alert for. On a platform without it the JDK provider answers
+   * with a certificate alert of its own choice, and only the permanent refusal the caller already asserted is required.
+   */
+  protected static void assertRefusedAsABadCertificate(final RemoteGrpcServer server) {
+    if (OpenSsl.isAvailable())
+      assertThatThrownBy(server::listDatabases).hasMessageMatching("(?is).*alert[_:]\\s*bad_certificate.*");
   }
 
   /** The same, with a wrong password: the client certificate secures the transport only, it is not a credential. */

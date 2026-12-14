@@ -2094,6 +2094,121 @@ public class TransactionRetryAndRollbackTest {
       assertThat(database.getSchema().getType("Batched").existsProperty("y")).isTrue();
     }
 
+    /**
+     * Issue #15233: DEFINE FUNCTION is a SQL statement that saves the schema without being a DDL statement, so the report of #14550
+     * did not reach it, and the second attempt failed on "Function 'f' already defined" instead of the duplicated key.
+     */
+    @Test
+    void aScriptThatDefinedAFunctionIsNotReplayedAfterADuplicatedKey() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "DEFINE FUNCTION my.f \"select 1\" LANGUAGE sql;" + SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a block that defined a function cannot be run again").isEqualTo(1);
+      assertThat(database.getSchema().hasFunctionLibrary("my")).as("the definition is not transactional, it stays").isTrue();
+      assertThat(database.countType("Keyed", true)).isZero();
+    }
+
+    // Regression: #15233
+    @Test
+    void aDefineFunctionOfASingleCommandIsNotReplayedEither() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sql", "DEFINE FUNCTION my2.g \"select 1\" LANGUAGE sql");
+        throw new ConcurrentModificationException("a conflict after the function definition");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().hasFunctionLibrary("my2")).isTrue();
+    }
+
+    // Regression: #15233
+    @Test
+    void aDeleteFunctionIsNotReplayedEither() {
+      database.command("sql", "DEFINE FUNCTION my3.h \"select 1\" LANGUAGE sql");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sql", "DELETE FUNCTION my3.h");
+        throw new ConcurrentModificationException("a conflict after the function was deleted");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().hasFunctionLibrary("my3") && database.getSchema().getFunctionLibrary("my3").hasFunction("h"))
+          .as("the deletion is not transactional, it stays").isFalse();
+    }
+
+    // Regression: #15233
+    @Test
+    void anOpenCypherCreateIndexIsNotReplayedEither() {
+      database.getSchema().createVertexType("Person");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CREATE INDEX person_name FOR (n:Person) ON (n.name)");
+        throw new ConcurrentModificationException("a conflict after the index was created");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().existsIndex("person_name")).isTrue();
+    }
+
+    // Regression: #15233
+    @Test
+    void anOpenCypherCreateConstraintIsNotReplayedEither() {
+      database.getSchema().createVertexType("Person");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CREATE CONSTRAINT person_u FOR (n:Person) REQUIRE n.name IS UNIQUE");
+        throw new ConcurrentModificationException("a conflict after the constraint was created");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+    }
+
+    // Regression: #15233
+    @Test
+    void anOpenCypherDropIndexIsNotReplayedEither() {
+      database.getSchema().createVertexType("Person");
+      database.command("opencypher", "CREATE INDEX person_name FOR (n:Person) ON (n.name)");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "DROP INDEX person_name");
+        throw new ConcurrentModificationException("a conflict after the index was dropped");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().existsIndex("person_name")).isFalse();
+    }
+
+    // Regression: #15233
+    /** An openCypher statement that finds the schema as it wants it saves nothing, so its block keeps the retry. */
+    @Test
+    void anOpenCypherCreateIndexThatChangedNothingIsStillRetried() {
+      database.getSchema().createVertexType("Person");
+      database.command("opencypher", "CREATE INDEX person_name FOR (n:Person) ON (n.name)");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("opencypher", "CREATE INDEX person_name IF NOT EXISTS FOR (n:Person) ON (n.name)");
+        throw new ConcurrentModificationException("a conflict after an index statement that did nothing");
+      }, false, 3)).isInstanceOf(NeedRetryException.class);
+
+      assertThat(attempts.get()).isEqualTo(3);
+    }
+
     /** A statement that finds the schema as it wants it changes nothing, so a replay is as safe as before and stays available. */
     @Test
     void aSchemaStatementThatChangedNothingIsStillRetried() {

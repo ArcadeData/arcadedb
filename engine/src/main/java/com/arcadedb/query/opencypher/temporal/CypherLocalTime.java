@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.temporal;
 
 import java.time.LocalTime;
+import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -37,7 +38,7 @@ public class CypherLocalTime implements CypherTemporalValue {
   }
 
   public static CypherLocalTime now() {
-    return new CypherLocalTime(LocalTime.now());
+    return new CypherLocalTime(LocalTime.now(ZoneOffset.UTC));
   }
 
   public static CypherLocalTime parse(final String str) {

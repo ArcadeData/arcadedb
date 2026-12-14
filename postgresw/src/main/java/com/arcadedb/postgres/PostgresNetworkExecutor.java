@@ -67,6 +67,7 @@ import com.arcadedb.query.sql.parser.BeginStatement;
 import com.arcadedb.query.sql.parser.CommitStatement;
 import com.arcadedb.query.sql.parser.DeleteStatement;
 import com.arcadedb.query.sql.parser.BaseIdentifier;
+import com.arcadedb.query.sql.parser.EmptyStatement;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FromClause;
 import com.arcadedb.query.sql.parser.FromItem;
@@ -182,6 +183,13 @@ public class PostgresNetworkExecutor extends Thread {
    * The cap PostgreSQL itself puts on a startup packet ({@code PQ_STARTUP_MSG_LIMIT} in {@code pqcomm.c}).
    */
   private static final int                                            MAX_STARTUP_MESSAGE_LENGTH = 10000;
+  /**
+   * The longest length a password message may declare: the length field itself and a string that fits the read buffer, which is
+   * the longest password there is. Read before the client has authenticated, so it is refused on its declared length alone.
+   */
+  private static final long                                           MAX_PASSWORD_MESSAGE_LENGTH = 4L + BUFFER_LENGTH;
+  /** For the messages of an authenticated client: each handler bounds what it reads, not the length the message declares. */
+  private static final long                                           NO_LENGTH_LIMIT = Long.MAX_VALUE;
   /**
    * The authenticated connections by backend process id, what a {@code CancelRequest} and {@code pg_cancel_backend} name a
    * connection by. One id space for the JVM: it used to be a counter per connection, so every connection got pid 0, each
@@ -516,7 +524,7 @@ public class PostgresNetworkExecutor extends Thread {
         // client that connects, receives the password request and then goes silent is closed by that timeout
         // (issue #6377). It used to need a deadline of its own here, because readMessage could not block
         // (issue #6410).
-        if (!readMessage("password", (type, length) -> userPassword = readString(), 'p'))
+        if (!readMessage("password", (type, length) -> userPassword = readString(), MAX_PASSWORD_MESSAGE_LENGTH, 'p'))
           return;
 
         if (!openDatabase())
@@ -577,7 +585,7 @@ public class PostgresNetworkExecutor extends Thread {
               default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
               }
 
-            }, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X'))
+            }, NO_LENGTH_LIMIT, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X'))
               return;
 
           } catch (final Exception e) {
@@ -4300,7 +4308,15 @@ public class PostgresNetworkExecutor extends Thread {
               final SQLQueryEngine sqlEngine = (SQLQueryEngine) database.getQueryEngine("sql");
               portal.sqlStatement = sqlEngine.parse(engineText, (DatabaseInternal) database);
               final PostgresPortal.TransactionControl transactionControl = transactionControlOf(portal.sqlStatement);
-              if (transactionControl != null) {
+              if (portal.sqlStatement instanceof EmptyStatement) {
+                // Only comments: an empty statement like the one above, registered, described as NoData and answered
+                // EmptyQueryResponse at Execute (issues #11028, #13380)
+                portal.sqlStatement = null;
+                portal.query = "";
+                portal.emptyQuery = true;
+                portal.isExpectingResult = false;
+                portal.ignoreExecution = true;
+              } else if (transactionControl != null) {
                 // A spelling the exact matchers above miss but the grammar accepts (issue #8273): recorded and
                 // applied exactly like the three above, never executed by the engine behind the block state. The
                 // query becomes the canonical keyword, which is what PostgresCommandTag reads the command tag from.
@@ -4774,11 +4790,19 @@ public class PostgresNetworkExecutor extends Thread {
       sessionSettings.setSessionUser(dbUser.getName());
       sessionSettings.setCurrentSchema(database.getName());
       sessionSettings.setIsolationLevels(this::currentIsolationLevel, database::getTransactionIsolationLevel);
+      // The user and the database are known now: what the startup packet asked for about them is decided, as PostgreSQL does
+      // after the login
+      sessionSettings.checkStartupRequests();
 
       database.setAutoTransaction(true);
 
     } catch (final ServerSecurityException e) {
       writeError(ERROR_SEVERITY.FATAL, "Credentials not valid", "28P01");
+      return false;
+    } catch (final PostgresSessionSettings.SettingException e) {
+      // A startup parameter this connection cannot honour: the client is told before it sends a statement, and the
+      // connection is closed by the caller
+      writeError(ERROR_SEVERITY.FATAL, e.getMessage(), e.sqlState);
       return false;
     } catch (final DatabaseOperationException e) {
       refuseDatabase(e);
@@ -5295,10 +5319,16 @@ public class PostgresNetworkExecutor extends Thread {
    * @return false when the connection is finished - end of stream, or a socket closed under it - in which
    * case the caller must stop reading from it. True when a message was read and dispatched.
    */
-  private boolean readMessage(final String messageName, final ReadMessageCallback callback, final char... expectedMessageCodes) {
+  private boolean readMessage(final String messageName, final ReadMessageCallback callback, final long maxLength,
+      final char... expectedMessageCodes) {
     try {
       final char type = (char) readNextByte();
       final long length = channel.readUnsignedInt();
+
+      // Checked before anything of the message is read, so that a message that declares more than its reader accepts is refused at
+      // once instead of being waited for or read through
+      if (length > maxLength)
+        throw new PostgresProtocolException("Invalid length " + length + " for message " + messageName);
 
       if (expectedMessageCodes != null && expectedMessageCodes.length > 0) {
         // VALIDATE MESSAGES

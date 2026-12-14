@@ -266,4 +266,19 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
     for (final Bucket edgeBucket : edgeBuckets)
       schema.involvedBucketAttached(this, edgeBucket);
   }
+
+  /**
+   * The edge-list buckets of a detached bucket are no longer among the type's involved buckets, as after a reopen (issue #14693).
+   * They stay in the schema with the edge lists of the vertices still in the detached bucket, and go when that bucket is dropped.
+   */
+  @Override
+  protected void removeBucketInternal(final Bucket bucket) {
+    super.removeBucketInternal(bucket);
+    final String outEdges = InternalBucketNaming.outEdgesBucketName(bucket.getName());
+    final String inEdges = InternalBucketNaming.inEdgesBucketName(bucket.getName());
+    if (additionalBuckets.removeIf(edgeList -> edgeList.getName().equals(outEdges) || edgeList.getName().equals(inEdges)))
+      // The detach above marked the bucket maps stale, but dropping the sub-indexes of the bucket can have rebuilt them since, with
+      // the edge-list buckets still answering to this type: DROP BUCKET would then take them for buckets in use and leave them
+      schema.bucketMembershipChanged();
+  }
 }

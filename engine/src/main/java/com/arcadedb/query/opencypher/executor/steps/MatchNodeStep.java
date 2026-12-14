@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -28,6 +29,7 @@ import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
@@ -47,6 +49,7 @@ import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.StringMatchExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -54,14 +57,19 @@ import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExecutionStepInternal;
 import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.PhysicalOrderRidFetcher;
+import com.arcadedb.query.sql.executor.QueryHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
@@ -113,11 +121,24 @@ public class MatchNodeStep extends AbstractExecutionStep {
   private final boolean             dynamicIdReadsOnlyTheRow;
   // The IN-lists of the WHERE filter a property index can answer, found once here rather than per input row (see InListSeek)
   private final List<InListSeek>    inListSeeks;
+  // The range and STARTS WITH predicates of the WHERE filter an ordered index can answer, found once too (see RangeBound)
+  private final List<RangeBound>    rangeBounds;
+  // The large range the step is reading in physical order, closed with the step: a LIMIT stops reading it before its last record
+  private       PhysicalOrderRidFetcher openRangeFetcher;
+  // The range seek gave way to the walk of the label for good: its range is the same for every row and holds too much of the
+  // label, or ranges only the row can tell did so, or left the row to the walk, MAX_ROW_RANGE_SEEKS_GIVEN_WAY rows in a row (see
+  // #tryRangeIndexSeek). Read-only statements only: it is what turns the walk back into a cached one once the seek has proved to
+  // serve none of the rows
+  private       boolean             rangeSeekDeclined;
+  private       int                 rangeSeeksGivenWay;
+  /** Consecutive rows whose own bounds the range seek may leave to the walk of the label before it stops trying for the statement. */
+  private static final int          MAX_ROW_RANGE_SEEKS_GIVEN_WAY = 8;
   // Display-only diagnostic fields surfaced through {@link #prettyPrint}. Mirrors the
   // {@code usedIndexName} pattern: written once during the first iterator setup and read by the
   // pretty printer at plan-print time. Not safe to share a step instance across concurrent MATCH
   // branches - if a future change drives parallel sub-plans through the same step, all three fields
-  // (including cachedFullScanCandidates below) need to move to a per-execution scope or be guarded.
+  // (including cachedFullScanCandidates below, and the per-execution range seek state above: openRangeFetcher, rangeSeekDeclined
+  // and rangeSeeksGivenWay) need to move to a per-execution scope or be guarded.
   private       String              usedIndexName; // Track which index was used (if any)
   private final Set<String>         usedIndexNames = new LinkedHashSet<>(); // the indexes sought by the plan of a node with no single type, once each
   // TRUE WHEN THE CANDIDATES OF THE LAST COMPUTED ITERATOR DEPEND ON THE INPUT ROW: a node pattern that names no single
@@ -165,6 +186,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
   // live cursor per row is exactly the mechanism issue #6602 exploits, and the RID list is far lighter than
   // the vertices it names.
   private       List<Identifiable>  cachedFullScanCandidates;
+  // What the batches of the CALL { } IN TRANSACTIONS steps before this one committed since the snapshot above was taken or last
+  // brought up to date: the rows of a batch reach this step once the batch committed, and must see what it committed (issue
+  // #14803). Null when no such step comes before this one, which is every statement without IN TRANSACTIONS
+  private       SubqueryStep.CommittedBatches committedBatchesBefore;
   // The type whose polymorphic index set is held below, compared by identity so a re-resolved type (a
   // schema change mid-query) resolves afresh rather than answering from the old one's indexes.
   private       DocumentType        indexesResolvedForType;
@@ -251,6 +276,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         ? stripIdEqualityForVariable(whereFilter, variable)
         : whereFilter;
     this.inListSeeks = this.whereFilter != null ? findInListSeeks(this.whereFilter) : List.of();
+    this.rangeBounds = this.whereFilter != null ? findRangeBounds(this.whereFilter) : List.of();
   }
 
   /**
@@ -314,6 +340,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       openSeek.close();
       openSeek = null;
     }
+    closeRangeFetcher();
     super.close();
   }
 
@@ -519,8 +546,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * OPTIMIZATION: Uses ID filter when available to return single vertex.
    */
   private Iterator<Identifiable> getVertexIterator(final Result currentInputResult, final Map<String, Object> rowProperties) {
-    if (cachedFullScanCandidates != null)
+    if (cachedFullScanCandidates != null) {
+      if (committedBatchesBefore != null && committedBatchesBefore.moved())
+        bringSnapshotUpToCommittedBatches();
       return cachedFullScanCandidates.iterator();
+    }
 
     final Iterator<Identifiable> computed = computeVertexIterator(currentInputResult, rowProperties);
 
@@ -540,6 +570,75 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   /**
+   * Brings the snapshot up to what the batches of a {@code CALL { } IN TRANSACTIONS} before this step committed since it was
+   * taken (issue #14803): the rows of a batch reach this step after the batch committed, and replaying the snapshot as it was
+   * answered them with the records of the first batch only, in the state they were scanned in.
+   * <p>
+   * The records it holds are read again, so they carry what the batches wrote and one a batch deleted is gone, and the vertices
+   * the batches created that the pattern's labels can match are added. The type is deliberately not scanned again: a scan also
+   * meets what the clauses after this MATCH wrote for the rows of the batches before, and the MATCH would grow from its own
+   * writes at every batch boundary, which is what the snapshot is there to prevent (issue #6602). It also costs one read per
+   * record the snapshot holds and per vertex created, once per batch, whatever the size of the type.
+   * <p>
+   * A candidate held as a RID (an index answered it) is read per row anyway, and stays a RID.
+   */
+  private void bringSnapshotUpToCommittedBatches() {
+    final Database database = context.getDatabase();
+    // Compacted in place: the snapshot is only ever the ArrayList recordingIterator filled
+    final List<Identifiable> snapshot = cachedFullScanCandidates;
+    int kept = 0;
+    for (int i = 0; i < snapshot.size(); i++) {
+      Identifiable candidate = snapshot.get(i);
+      if (!(candidate instanceof RID))
+        try {
+          candidate = database.lookupByRID(candidate.getIdentity(), true);
+        } catch (final RecordNotFoundException e) {
+          continue;
+        }
+      snapshot.set(kept++, candidate);
+    }
+    if (kept < snapshot.size())
+      snapshot.subList(kept, snapshot.size()).clear();
+
+    final List<RID> created = committedBatchesBefore.createdVertices();
+    if (!created.isEmpty()) {
+      // A scan of the types only meets their records: a vertex of a type the labels do not select is not a candidate, and
+      // is not loaded. The labels are static here, a pattern with dynamic ones is never kept
+      final Schema schema = database.getSchema();
+      final List<String> labels = pattern.getLabels();
+      final boolean disjunction = pattern.isLabelDisjunction();
+      for (int i = 0; i < created.size(); i++) {
+        final RID rid = created.get(i);
+        if (!Labels.matches(schema.getTypeByBucketId(rid.getBucketId()), labels, disjunction))
+          continue;
+        try {
+          snapshot.add(database.lookupByRID(rid, true));
+        } catch (final RecordNotFoundException e) {
+          // Deleted by a later batch
+        }
+      }
+    }
+    committedBatchesBefore.seen();
+  }
+
+  /**
+   * Asks every {@code CALL { } IN TRANSACTIONS} before this step to report the batches it commits from now on: called when the
+   * snapshot is taken, which has seen everything committed until then. A CALL after this step is not asked: what its batches
+   * write is written after this MATCH.
+   */
+  private void watchCommittedBatchesBefore() {
+    ExecutionStepInternal step = prev;
+    while (step != null) {
+      if (step instanceof SubqueryStep subquery && subquery.isInTransactions()) {
+        if (committedBatchesBefore == null)
+          committedBatchesBefore = new SubqueryStep.CommittedBatches();
+        subquery.watchCommittedBatches(committedBatchesBefore);
+      }
+      step = step instanceof AbstractExecutionStep chained ? chained.getPrev() : null;
+    }
+  }
+
+  /**
    * Wraps {@code source} - a freshly computed, row-independent candidate iterator - so it streams lazily
    * exactly like the pre-fix behaviour, while recording every element as the caller consumes it. Only once
    * {@code source} reports {@code hasNext() == false} (fully drained) does the recording get promoted to
@@ -555,8 +654,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
       @Override
       public boolean hasNext() {
         final boolean hasNext = source.hasNext();
-        if (!hasNext && cachedFullScanCandidates == null)
+        if (!hasNext && cachedFullScanCandidates == null) {
           cachedFullScanCandidates = recorded;
+          watchCommittedBatchesBefore();
+        }
         return hasNext;
       }
 
@@ -611,8 +712,35 @@ public class MatchNodeStep extends AbstractExecutionStep {
         return false;
       if (seeksIndexPerRow(labels.getFirst()))
         return false;
+      if (seeksRangePerRow(labels.getFirst()))
+        return false;
     }
     return true;
+  }
+
+  /**
+   * True when a range of the WHERE filter is sought from an index between bounds only the input row can tell (issue #12664): every
+   * row then gets its own candidates, and the walk of the label that answers a row whose bounds the index cannot take must not be
+   * replayed for the rows whose bounds it can. Only a read-only statement seeks such a range (see {@link #tryRangeIndexSeek}), so a
+   * statement that writes keeps the candidates it cached.
+   */
+  private boolean seeksRangePerRow(final String label) {
+    if (rangeBounds.isEmpty() || rangeSeekDeclined || !Boolean.TRUE.equals(context.getVariable(READ_ONLY_STATEMENT_KEY)))
+      return false;
+    DocumentType type = null;
+    for (int i = 0; i < rangeBounds.size(); i++) {
+      final RangeBound bound = rangeBounds.get(i);
+      if (bound.rowIndependent())
+        continue;
+      if (type == null) {
+        if (!context.getDatabase().getSchema().existsType(label))
+          return false;
+        type = context.getDatabase().getSchema().getType(label);
+      }
+      if (rangeIndexOf(type, bound.propertyName()) != null)
+        return true;
+    }
+    return false;
   }
 
   /**
@@ -861,6 +989,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
             return hashed;
         }
 
+        // OPTIMIZATION: no equality reaches an index, so a range or a STARTS WITH of the WHERE clause on an indexed property may
+        // (issue #12664). Behind the permission asked above, like every other seek: whereFilter is not null when it has a range
+        if (type != null && !rangeBounds.isEmpty()) {
+          final Iterator<Identifiable> rangeIter = tryRangeIndexSeek(type, label, currentInputResult);
+          if (rangeIter != null)
+            return rangeIter;
+        }
+
         // No index available - fall back to full type scan
         if (type != null) {
           @SuppressWarnings("unchecked") final Iterator<Identifiable> iter =
@@ -1087,7 +1223,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
       usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
       return lookupByKey(index, label, propertyNames, propertyValues);
     }
-    final Iterator<Identifiable> seek = prefixSeek(index, label, propertyValues);
+    // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed
+    final Iterator<Identifiable> seek = hasLossyDecimalKey(index, propertyValues) ?
+        rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
+            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), false) :
+        prefixSeek(index, label, propertyValues);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
           + String.join(", ", propertyNames);
@@ -1345,16 +1485,36 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * answer.
    */
   private Iterator<Identifiable> prefixSeek(final TypeIndex index, final String label, final Object[] prefix) {
+    return rangeSeek(index, label, prefix, prefix, false);
+  }
+
+  /**
+   * The records whose key lies between {@code from} and {@code to}, both inclusive, read as {@link #prefixSeek} reads them: the
+   * range of a prefix, or the keys around a DOUBLE or FLOAT value that a DECIMAL key is read loosely against (issue #14700).
+   *
+   * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: the keys
+   *                  around a value are not a range a statement that writes the key can be left to walk, as an entry it moves could
+   *                  be read again past the entries read first. False for a prefix, which streams what is past
+   *                  {@link ConsistentKeyLookup#MAX_ENTRIES} so that a LIMIT stops the read early
+   */
+  private Iterator<Identifiable> rangeSeek(final TypeIndex index, final String label, final Object[] from, final Object[] to,
+      final boolean readWhole) {
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     final List<Identifiable> found = new ArrayList<>();
     IndexCursor rest = null;
     try {
-      final IndexCursor cursor = index.range(true, prefix, true, prefix, true);
+      // The guarded range: past the entries read whole below, the rest streams to a caller that has no scan to fall back on, and
+      // it must raise rather than end early when a concurrent DDL changes the index meanwhile (issue #14062)
+      final IndexCursor cursor = index.rangeForQuery(true, from, true, to, true);
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early
-        while (found.size() < ConsistentKeyLookup.MAX_ENTRIES && cursor.hasNext())
+        // read whole, a range of any length is bounded by the command deadline too
+        final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+        while ((readWhole || found.size() < ConsistentKeyLookup.MAX_ENTRIES) && cursor.hasNext()) {
+          guard.check();
           found.add(cursor.next());
+        }
         if (cursor.hasNext())
           rest = cursor;
       } finally {
@@ -1425,6 +1585,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
   }
 
   /**
+   * Whether {@code key} holds a DOUBLE or FLOAT value in a slot of a DECIMAL key of {@code index}, which reads the keys around it: a
+   * hash index cannot, and keeps the one key the value converts to (issue #14700).
+   */
+  private static boolean hasLossyDecimalKey(final TypeIndex index, final Object[] key) {
+    return FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key) && index.supportsOrderedIterations();
+  }
+
+  /**
    * Seeks {@code index} for the given key and, when the index is inherited from a supertype, filters its
    * cursor down to the records that really carry {@code label} - the step's own label check short-circuits a
    * single-label pattern on the grounds that the iterator already selected the type, which a polymorphic
@@ -1432,6 +1600,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    */
   private Iterator<Identifiable> lookupByKey(final TypeIndex index, final String label, final String[] propertyNames,
       final Object[] propertyValues) {
+    // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, where the index holds each under a key of its own: the keys
+    // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
+    if (hasLossyDecimalKey(index, propertyValues))
+      return rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
+          FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true);
     final Iterator<Identifiable> cursor;
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     try {
@@ -1567,6 +1740,418 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (seek != null)
       usedIndexName = bestIndex.getTypeName() + "[" + bestProperty + "]";
     return seek;
+  }
+
+  /** What a predicate of the WHERE filter bounds the keys with: from below, from above, or to the strings that start with a prefix. */
+  private enum BoundSide {
+    LOWER, UPPER, PREFIX
+  }
+
+  /**
+   * A {@code variable.property <op> <value>} comparison ({@code <}, {@code <=}, {@code >}, {@code >=}, on either side) or a
+   * {@code variable.property STARTS WITH <value>} of the WHERE filter's top-level AND chain, which {@link #tryRangeIndexSeek} may
+   * answer from an ordered index (issue #12664). Found once, from the constructor, like the IN-lists.
+   *
+   * @param rowIndependent true when the value reads no variable (literals and parameters), so every input row reads the same range
+   */
+  private record RangeBound(String propertyName, Expression value, BoundSide side, boolean inclusive, boolean rowIndependent) {
+  }
+
+  private List<RangeBound> findRangeBounds(final BooleanExpression expr) {
+    final List<RangeBound> bounds = new ArrayList<>();
+    collectRangeBounds(expr, bounds);
+    return bounds.isEmpty() ? List.of() : bounds;
+  }
+
+  private void collectRangeBounds(final BooleanExpression expr, final List<RangeBound> bounds) {
+    if (expr instanceof ComparisonExpression comp) {
+      // the property on the right reads the comparison the other way round: 65 > n.age is n.age < 65
+      final boolean propertyOnTheLeft = isPropertyAccessOnOwnVariable(comp.getLeft());
+      if (!propertyOnTheLeft && !isPropertyAccessOnOwnVariable(comp.getRight()))
+        return;
+      final BoundSide side;
+      final boolean inclusive;
+      switch (comp.getOperator()) {
+      case GREATER_THAN, GREATER_THAN_OR_EQUAL -> {
+        side = propertyOnTheLeft ? BoundSide.LOWER : BoundSide.UPPER;
+        inclusive = comp.getOperator() == ComparisonExpression.Operator.GREATER_THAN_OR_EQUAL;
+      }
+      case LESS_THAN, LESS_THAN_OR_EQUAL -> {
+        side = propertyOnTheLeft ? BoundSide.UPPER : BoundSide.LOWER;
+        inclusive = comp.getOperator() == ComparisonExpression.Operator.LESS_THAN_OR_EQUAL;
+      }
+      default -> {
+        return;
+      }
+      }
+      final PropertyAccessExpression property = (PropertyAccessExpression) (propertyOnTheLeft ? comp.getLeft() : comp.getRight());
+      addRangeBound(bounds, property.getPropertyName(), propertyOnTheLeft ? comp.getRight() : comp.getLeft(), side, inclusive);
+    } else if (expr instanceof StringMatchExpression match && match.getMatchType() == StringMatchExpression.MatchType.STARTS_WITH
+        && match.getExpression() instanceof PropertyAccessExpression property && isPropertyAccessOnOwnVariable(property))
+      addRangeBound(bounds, property.getPropertyName(), match.getPattern(), BoundSide.PREFIX, true);
+    else if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {
+      collectRangeBounds(logical.getLeft(), bounds);
+      collectRangeBounds(logical.getRight(), bounds);
+    }
+  }
+
+  /**
+   * Keeps a bound whose value can be told before the node is bound and is the same each time it is evaluated: one that reads the
+   * node being matched ({@code n.a < n.b}) evaluates to null while its candidates are chosen, one whose names are not all known is
+   * left to the filter, and one that draws a value ({@code rand()}) would be sought with one draw and checked with another.
+   */
+  private void addRangeBound(final List<RangeBound> bounds, final String propertyName, final Expression value, final BoundSide side,
+      final boolean inclusive) {
+    if (value == null || !RowIndependentValues.isDeterministic(value))
+      return;
+    final CypherReferencedVariables referenced = CypherReferencedVariables.of(value);
+    if (!referenced.isComplete() || referenced.referencesAny(List.of(variable)))
+      return;
+    bounds.add(new RangeBound(propertyName, value, side, inclusive, RowIndependentValues.isRowIndependent(value)));
+  }
+
+  /**
+   * The ordered index of {@code type} whose keys are read in the order of {@code propertyName}: one on that property alone, or else
+   * a composite one that leads with it, whose entries between two values of its leading column are a contiguous range. Not a hash
+   * index, which has no order to read (issue #8835); not a case-insensitive one, whose keys are folded so that no bound of the
+   * statement is a bound of them (issues #8666, #8699); not a composite one a record can be missing from or stand in several
+   * times ({@link TypeIndex#prefixReachesEveryRecord}).
+   */
+  private TypeIndex rangeIndexOf(final DocumentType type, final String propertyName) {
+    TypeIndex composite = null;
+    for (final TypeIndex index : polymorphicIndexesOf(type)) {
+      final List<String> indexProperties = index.getPropertyNamesIfExactKeyLookup();
+      if (indexProperties == null || indexProperties.isEmpty() || !indexProperties.getFirst().equals(propertyName))
+        continue;
+      try {
+        if (!index.supportsOrderedIterations() || SelectExecutionPlanner.holdsFoldedKeys(index))
+          continue;
+        if (indexProperties.size() == 1)
+          return index;
+        if (composite == null && index.prefixReachesEveryRecord(1))
+          composite = index;
+      } catch (final IndexException e) {
+        // dropped or rebuilt since it was checked: not a candidate, the scan answers
+      }
+    }
+    return composite;
+  }
+
+  /**
+   * Answers a range ({@code <}, {@code <=}, {@code >}, {@code >=}, one bound or two) or a {@code STARTS WITH} of the WHERE
+   * filter's top-level AND chain from an ordered index on the property, as the optimizer's {@code NodeIndexRangeScan} does for the
+   * same predicate (issue #12664). Every statement with a MATCH after a WITH, an UNWIND or an OPTIONAL MATCH runs here, and without
+   * this the label was walked whole, once per input row, for a range of a few keys.
+   * <p>
+   * The WHERE filter still runs on every record the range yields, so the range only has to hold every vertex the walk would have
+   * answered, and each bound narrows it on its own: a bound that cannot be told here, or is not of the kind of the key (a string
+   * against a numeric key, a Cypher temporal value) is left out, never read as a key. A null bound is
+   * not "no bound" either: the predicate is null for every vertex, so the AND chain it belongs to is true for none and the method
+   * answers no candidate, which is what the walk would have come to after reading the whole label. With no bound left on any
+   * indexed property the method returns null and the walk answers.
+   * <p>
+   * The walk answering a row whose bounds the index cannot take is the walk the statement ran before this seek existed, and for a
+   * read-only statement it is cached and replayed for every row ({@link #isRowIndependentFullScan}). That cache is off while the
+   * seek can still answer rows whose bounds only the row can tell, so the rows left to the walk, and the ranges that held too much
+   * of the label to be read through the index, are counted: {@link #MAX_ROW_RANGE_SEEKS_GIVEN_WAY} of them in a row, with no row
+   * answered by the index in between, stop the seeking for the rest of the statement and give the cached walk back. A statement
+   * whose rows are mostly answered by the index never gets there, and one whose rows never are pays the walk a few times, not once
+   * per row.
+   * <p>
+   * A statement that writes reads a range only between bounds that are the same for every row: such a range is read before its
+   * first vertex is returned, so a key the statement moves is not met again (issue #10251), and its candidates are cached like those
+   * of the walk it replaces, so a vertex the statement creates for one row is not a candidate of the next (issue #6602). Between
+   * bounds the row decides, each row would read the index as the rows before it left it: the walk, which is cached, answers.
+   */
+  private Iterator<Identifiable> tryRangeIndexSeek(final DocumentType type, final String label, final Result currentInputResult) {
+    // The large range of the row before is done with, whatever answers this row: a small range, the walk or no bound at all.
+    // Without this the addresses it holds stayed until the next large range or the end of the statement
+    closeRangeFetcher();
+    if (rangeSeekDeclined)
+      return null;
+    final boolean readOnly = Boolean.TRUE.equals(context.getVariable(READ_ONLY_STATEMENT_KEY));
+    if (!readOnly && followsCallInTransactions()) {
+      // The candidates of a statement that writes are a snapshot, which is brought up to what the batches before this step
+      // committed by reading its records again (issue #14803). The vertices of a range are not that snapshot: one a batch moves
+      // into the range was never in it. The walk, whose snapshot holds every vertex of the label, answers
+      rangeSeekDeclined = true;
+      return null;
+    }
+
+    TypeIndex bestIndex = null;
+    String bestProperty = null;
+    NodeIndexRangeScan.KeyBounds bestBounds = null;
+    boolean bestDependsOnTheRow = false;
+    // A bound only this row can tell was left to the walk: the row is one the seek did not answer (see rangeSeeksGivenWay)
+    boolean leftRowBoundToTheWalk = false;
+
+    final int size = rangeBounds.size();
+    for (int i = 0; i < size; i++) {
+      final String property = rangeBounds.get(i).propertyName();
+      boolean seenBefore = false;
+      for (int j = 0; j < i && !seenBefore; j++)
+        seenBefore = rangeBounds.get(j).propertyName().equals(property);
+      if (seenBefore)
+        continue;
+      final TypeIndex index = rangeIndexOf(type, property);
+      if (index == null)
+        continue;
+
+      Object lower = null;
+      boolean lowerInclusive = false;
+      Object upper = null;
+      boolean upperInclusive = false;
+      boolean dependsOnTheRow = false;
+      for (int j = i; j < size; j++) {
+        final RangeBound bound = rangeBounds.get(j);
+        if (!bound.propertyName().equals(property) || (!readOnly && !bound.rowIndependent()))
+          continue;
+        final Object value;
+        try {
+          value = evaluator.evaluate(bound.value(), currentInputResult, context);
+        } catch (final Exception e) {
+          // A value only an input row can answer (a leading MATCH has none, and so does a variable the row does not hold), or an
+          // expression that fails (a function of a value of the wrong type): the WHERE filter evaluates it again and answers, or
+          // raises the error, as it does for the walk
+          leftRowBoundToTheWalk |= !bound.rowIndependent();
+          continue;
+        }
+        if (value == null) {
+          // Any comparison with null is null, and so is a STARTS WITH of it: this conjunct of the top-level AND chain is true for no
+          // vertex, so neither is the filter. Not read as "no bound", which would leave the walk of the label, once per row, to
+          // find that out
+          candidatesDependOnTheRow |= !bound.rowIndependent();
+          return Collections.emptyIterator();
+        }
+        if (!NodeIndexRangeScan.isBoundOfKeyKind(index, value)) {
+          leftRowBoundToTheWalk |= !bound.rowIndependent();
+          continue;
+        }
+        boolean used = false;
+        if (bound.side() == BoundSide.PREFIX) {
+          // n.p STARTS WITH 'abc' is the range [abc, abd) (issue #8666); a prefix with no successor leaves it open above
+          if (!(value instanceof String prefix) || prefix.isEmpty()) {
+            leftRowBoundToTheWalk |= !bound.rowIndependent();
+            continue;
+          }
+          if (lower == null) {
+            lower = prefix;
+            lowerInclusive = true;
+            used = true;
+          }
+          final String successor = upper == null ? QueryHelper.prefixSuccessor(prefix) : null;
+          if (successor != null) {
+            upper = successor;
+            upperInclusive = false;
+            used = true;
+          }
+        } else if (bound.side() == BoundSide.LOWER) {
+          if (lower == null) {
+            lower = value;
+            lowerInclusive = bound.inclusive();
+            used = true;
+          }
+        } else if (upper == null) {
+          upper = value;
+          upperInclusive = bound.inclusive();
+          used = true;
+        }
+        dependsOnTheRow |= used && !bound.rowIndependent();
+      }
+      if (lower == null && upper == null)
+        continue;
+
+      final NodeIndexRangeScan.KeyBounds bounds = NodeIndexRangeScan.keyBounds(index, lower, lowerInclusive, upper, upperInclusive);
+      if (bounds == null) {
+        // No key lies between the bounds (11.5 < n.i < 11.9 on an integer key): the predicates are true for no vertex
+        candidatesDependOnTheRow |= dependsOnTheRow;
+        usedIndexName = rangeSeekName(index, property);
+        return Collections.emptyIterator();
+      }
+      if (bounds.lower() == null && bounds.upper() == null) {
+        leftRowBoundToTheWalk |= dependsOnTheRow;
+        continue;
+      }
+
+      // Two bounds read less than one: the first property bounded on both sides is sought, or else the first bounded at all
+      final boolean closed = bounds.lower() != null && bounds.upper() != null;
+      if (bestBounds == null || closed) {
+        bestIndex = index;
+        bestProperty = property;
+        bestBounds = bounds;
+        bestDependsOnTheRow = dependsOnTheRow;
+        if (closed)
+          break;
+      }
+    }
+    if (bestBounds == null) {
+      // The walk answers this row. A statement whose rows the index never answers (a bound the key cannot be compared with, a
+      // Cypher temporal value) must get the cached walk back, not read the whole label once per row
+      if (leftRowBoundToTheWalk && ++rangeSeeksGivenWay >= MAX_ROW_RANGE_SEEKS_GIVEN_WAY)
+        rangeSeekDeclined = true;
+      return null;
+    }
+
+    final Iterator<Identifiable> seek = seekRange(type, bestIndex, label, bestBounds, readOnly, bestDependsOnTheRow);
+    // Only a seek that answered is reported: a null leaves the scan in charge
+    if (seek != null) {
+      candidatesDependOnTheRow |= bestDependsOnTheRow;
+      usedIndexName = rangeSeekName(bestIndex, bestProperty);
+    }
+    return seek;
+  }
+
+  /** Whether a {@code CALL { } IN TRANSACTIONS} runs before this step, whose batches commit between two rows of it. */
+  private boolean followsCallInTransactions() {
+    ExecutionStepInternal step = prev;
+    while (step != null) {
+      if (step instanceof SubqueryStep subquery && subquery.isInTransactions())
+        return true;
+      step = step instanceof AbstractExecutionStep chained ? chained.getPrev() : null;
+    }
+    return false;
+  }
+
+  /** How the profile names a range seek: after the type that DECLARES the index (issue #7021), with the column read of a composite key. */
+  private static String rangeSeekName(final TypeIndex index, final String property) {
+    final List<String> indexProperties = index.getPropertyNames();
+    return index.getTypeName() + "[" + String.join(", ", indexProperties) + "], range" + (indexProperties.size() > 1 ?
+        ": " + property :
+        "");
+  }
+
+  /**
+   * The records whose key lies between {@code bounds}. Up to {@link ConsistentKeyLookup#MAX_ENTRIES} entries are read whole, as
+   * {@link #prefixSeek} reads them. A range that holds more is read as {@code NodeIndexRangeScan} serves an adaptive one
+   * ({@link PhysicalOrderRidFetcher}, issue #8333): its entries are read first, without loading a record, and when they are a
+   * larger share of the label than a walk of it is worth, the method returns null and the walk answers; otherwise the records are
+   * loaded in physical order. Either way the entries are read before the first vertex is returned, which is what lets a statement
+   * that writes the key use it; one whose range is too large to hold at once is read a second time while it is served, so there
+   * the walk answers a statement that writes.
+   * <p>
+   * Null too when a concurrent DDL dropped or rebuilt the index meanwhile, for the scan to answer.
+   */
+  private Iterator<Identifiable> seekRange(final DocumentType type, final TypeIndex index, final String label,
+      final NodeIndexRangeScan.KeyBounds bounds, final boolean readOnly, final boolean dependsOnTheRow) {
+    final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
+    final List<Identifiable> found = new ArrayList<>();
+    Iterator<Identifiable> result;
+    try {
+      boolean more = false;
+      final IndexCursor cursor = NodeIndexRangeScan.openAscending(index, bounds);
+      try {
+        while (cursor.hasNext()) {
+          if (found.size() >= ConsistentKeyLookup.MAX_ENTRIES) {
+            more = true;
+            break;
+          }
+          // at the tail of a range whose remaining keys are all deleted the cursor answers null, which is not an entry
+          final Identifiable entry = cursor.next();
+          if (entry != null)
+            found.add(entry);
+        }
+      } finally {
+        cursor.close();
+      }
+      result = more ? serveLargeRange(type, index, label, bounds, readOnly, dependsOnTheRow) : found.iterator();
+    } catch (final IndexException e) {
+      closeRangeFetcher();
+      return null;
+    } catch (final IllegalArgumentException e) {
+      closeRangeFetcher();
+      if (TypeIndex.isStaleRead(index, e) || !index.isReadyForQueries())
+        return null;
+      throw e;
+    }
+    if (result == null)
+      return null;
+    if (!index.isUnchangedSince(subIndexes)) {
+      closeRangeFetcher();
+      return null;
+    }
+    rangeSeeksGivenWay = 0;
+    return Labels.isInheritedIndex(index, label) ? Labels.filterByLabel(result, context.getDatabase(), label) : result;
+  }
+
+  /** The records of a range of more entries than are read whole, in physical order, or null when the walk of the label serves it better. */
+  private Iterator<Identifiable> serveLargeRange(final DocumentType type, final TypeIndex index, final String label,
+      final NodeIndexRangeScan.KeyBounds bounds, final boolean readOnly, final boolean dependsOnTheRow) {
+    // A chained MATCH opens a range per input row: the one before is done with
+    closeRangeFetcher();
+    // An index declared on a supertype holds the vertices of the sibling types too. They are left out by the bucket of their
+    // address, before they are counted or loaded: the share is taken of the label, and loading one asks for a permission the
+    // statement does not need
+    final Schema schema = Labels.isInheritedIndex(index, label) ? context.getDatabase().getSchema() : null;
+    // Read per execution: the walk the range gives way to reads the buckets of the label and of its subtypes
+    final long threshold = PhysicalOrderRidFetcher.scanThreshold(context.getDatabase(), type.getBucketIds(true), 1);
+    final PhysicalOrderRidFetcher fetcher = new PhysicalOrderRidFetcher(() -> {
+      final IndexCursor pass = NodeIndexRangeScan.openAscending(index, bounds);
+      return new PhysicalOrderRidFetcher.Source() {
+        @Override
+        public Object next() {
+          while (pass.hasNext()) {
+            final Identifiable entry = pass.next();
+            if (entry != null && (schema == null || Labels.carriesLabel(schema, entry, label)))
+              return entry.getIdentity();
+          }
+          return null;
+        }
+
+        @Override
+        public void close() {
+          pass.close();
+        }
+      };
+      // With no record count to take the share of, or the choice turned off, the index serves the range whatever it holds
+    }, threshold < 0 ? Long.MAX_VALUE : threshold);
+
+    final PhysicalOrderRidFetcher.Outcome outcome;
+    try {
+      outcome = fetcher.start(WorkGuard.forCommandDeadline(context));
+    } catch (final RuntimeException | Error e) {
+      fetcher.close();
+      throw e;
+    }
+    if (outcome == PhysicalOrderRidFetcher.Outcome.SCAN
+        || (outcome == PhysicalOrderRidFetcher.Outcome.PHYSICAL_ORDER_CHUNKED && !readOnly)) {
+      fetcher.close();
+      // The same range would be read, and given up, for every row; ranges the row decides are tried a few more times
+      if (!dependsOnTheRow || ++rangeSeeksGivenWay >= MAX_ROW_RANGE_SEEKS_GIVEN_WAY)
+        rangeSeekDeclined = true;
+      return null;
+    }
+
+    openRangeFetcher = fetcher;
+    return new Iterator<>() {
+      private Object next;
+
+      @Override
+      public boolean hasNext() {
+        // drained, or closed by the step: the addresses it holds are given back now, not when the statement ends
+        if (next == null && openRangeFetcher == fetcher) {
+          next = fetcher.nextRecord(context.getDatabase());
+          if (next == null)
+            closeRangeFetcher();
+        }
+        return next != null;
+      }
+
+      @Override
+      public Identifiable next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Identifiable result = (Identifiable) next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
+  private void closeRangeFetcher() {
+    if (openRangeFetcher != null) {
+      openRangeFetcher.close();
+      openRangeFetcher = null;
+    }
   }
 
   /**
@@ -1839,19 +2424,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * (multiple labels, all required).
    */
   private List<String> resolveEffectiveLabels(final Result currentInputResult) {
-    final List<String> staticLabels = pattern.getLabels();
     if (!pattern.hasDynamicLabels())
-      return staticLabels;
-
-    final List<String> result = new ArrayList<>(staticLabels.size() + pattern.getDynamicLabels().size());
-    result.addAll(staticLabels);
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynExpr : pattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(result, evaluator.evaluate(dynExpr, currentInputResult, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && pattern.isLabelDisjunction() ? List.of() : result;
+      return pattern.getLabels();
+    return DynamicNodeLabels.resolveForMatch(pattern, currentInputResult, evaluator, context);
   }
 
   /**

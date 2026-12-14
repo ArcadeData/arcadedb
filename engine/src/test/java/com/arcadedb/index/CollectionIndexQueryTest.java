@@ -23,6 +23,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -556,5 +557,115 @@ class CollectionIndexQueryTest extends TestHelper {
     rs.stream().forEach(rows::add);
     rs.close();
     return rows.isEmpty() ? 0 : rows.getFirst().<Number>getProperty("count").longValue();
+  }
+
+  /*
+   * A BY ITEM / BY KEY / BY VALUE index with {@code NULL_STRATEGY INDEX} holds an entry per element and none for a
+   * null or missing collection, yet {@code p IS NULL} was answered by its null key and found nothing. SELECT, UPDATE and DELETE
+   * must answer the records whose collection is null or missing, as a scan does.
+   */
+
+  // Regression: #15025
+  @ParameterizedTest
+  @CsvSource(quoteCharacter = '"', delimiter = '|', value = { "ByItem|LIST|BY ITEM|['a']|['b', null]",
+      "ByKey|MAP|BY KEY|{'k':'v'}|{'k2':null}", "ByValue|MAP|BY VALUE|{'k':'v'}|{'k2':null}" })
+  void isNullThroughCollectionIndexAgreesWithScan(final String type, final String propertyType, final String modifier,
+      final String value, final String valueHoldingNull) {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".p " + propertyType);
+      database.command("sql", "CREATE INDEX ON " + type + " (p " + modifier + ") NOTUNIQUE NULL_STRATEGY INDEX");
+      database.command("sql", "INSERT INTO " + type + " SET id = 1, p = " + value);
+      database.command("sql", "INSERT INTO " + type + " SET id = 2, p = null");
+      database.command("sql", "INSERT INTO " + type + " SET id = 3");
+      // A collection that HOLDS a null is not a null collection: a null element must not be taken for one
+      database.command("sql", "INSERT INTO " + type + " SET id = 4, p = " + valueHoldingNull);
+    });
+
+    assertThat(ids("SELECT id FROM " + type + " WHERE p IS NULL ORDER BY id")).containsExactly(2, 3);
+    assertThat(ids("SELECT id FROM " + type + " WHERE NOT (p IS NOT NULL) ORDER BY id")).containsExactly(2, 3);
+    // The index cannot name the records whose collection is null: the condition is answered by a scan
+    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT id FROM " + type + " WHERE p IS NULL")) {
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).doesNotContain("FETCH FROM INDEX");
+    }
+
+    database.transaction(() -> assertThat(count(
+        database.command("sql", "UPDATE " + type + " SET touched = true WHERE p IS NULL"))).isEqualTo(2L));
+    assertThat(ids("SELECT id FROM " + type + " WHERE touched = true ORDER BY id")).containsExactly(2, 3);
+
+    database.transaction(() -> assertThat(count(database.command("sql", "DELETE FROM " + type + " WHERE p IS NULL"))).isEqualTo(2L));
+    assertThat(ids("SELECT id FROM " + type + " ORDER BY id")).containsExactly(1, 4);
+  }
+
+  private List<Integer> ids(final String query) {
+    final List<Integer> ids = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query)) {
+      while (rs.hasNext())
+        ids.add(rs.next().<Integer>getProperty("id"));
+    }
+    return ids;
+  }
+
+  private static long count(final ResultSet rs) {
+    try (rs) {
+      final Result result = rs.next();
+      return result.<Number>getProperty("count").longValue();
+    }
+  }
+
+  /*
+   * A whole-value LIST index compared a lookup list with the stored lists element by element, and an element pair
+   * the comparison cannot order (a date against a non-date string) threw, while the scan answers no rows.
+   */
+
+  // Regression: #13425
+  @Test
+  void sqlLookupListWithUnorderableElementAnswersNoRowAsTheScan() {
+    database.command("sql", "CREATE VERTEX TYPE S");
+    database.command("sql", "CREATE PROPERTY S.tags LIST OF STRING");
+    database.transaction(() -> database.command("sql", "INSERT INTO S SET tags = ['s']"));
+
+    final String query = "SELECT FROM S WHERE tags = [date('2020-01-01', 'yyyy-MM-dd')]";
+    assertThat(countBy("sql", query)).isEqualTo(0);
+
+    database.command("sql", "CREATE INDEX ON S (tags) NOTUNIQUE");
+    assertThat(countBy("sql", query)).isEqualTo(0);
+  }
+
+  // Regression: #13425
+  @Test
+  void untypedListIndexHoldsListsWhoseElementsCannotBeOrderedAgainstEachOther() {
+    database.command("sql", "CREATE VERTEX TYPE S");
+    database.command("sql", "CREATE PROPERTY S.tags LIST");
+    database.command("sql", "CREATE INDEX ON S (tags) NOTUNIQUE");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO S SET tags = ['s']");
+      database.command("sql", "INSERT INTO S SET tags = [date('2020-01-01', 'yyyy-MM-dd')]");
+      database.command("sql", "INSERT INTO S SET tags = ['t']");
+    });
+
+    assertThat(countBy("sql", "SELECT FROM S WHERE tags = [date('2020-01-01', 'yyyy-MM-dd')]")).isEqualTo(1);
+    assertThat(countBy("sql", "SELECT FROM S WHERE tags = ['s']")).isEqualTo(1);
+    assertThat(countBy("sql", "SELECT FROM S WHERE tags = [date('2021-01-01', 'yyyy-MM-dd')]")).isEqualTo(0);
+  }
+
+  // Regression: #13425
+  @Test
+  void cypherLookupListWithUnorderableElementAnswersNoRowAsTheScan() {
+    database.command("sql", "CREATE VERTEX TYPE S");
+    database.command("sql", "CREATE PROPERTY S.tags LIST OF STRING");
+    database.transaction(() -> database.command("sql", "INSERT INTO S SET tags = ['s']"));
+
+    final String query = "MATCH (n:S) WHERE n.tags = [date('2020-01-01')] RETURN n";
+    assertThat(countBy("opencypher", query)).isEqualTo(0);
+
+    database.command("sql", "CREATE INDEX ON S (tags) NOTUNIQUE");
+    assertThat(countBy("opencypher", query)).isEqualTo(0);
+  }
+
+  private long countBy(final String language, final String query) {
+    try (final ResultSet rs = database.query(language, query)) {
+      return rs.stream().count();
+    }
   }
 }

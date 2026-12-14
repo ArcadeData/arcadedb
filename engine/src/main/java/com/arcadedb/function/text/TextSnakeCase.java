@@ -56,7 +56,7 @@ public class TextSnakeCase extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str = asString(args[0]);
+    final String str = requireString(args[0]);
     if (str == null)
       return null;
 

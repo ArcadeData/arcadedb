@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -49,4 +50,51 @@ class ContainsKeyOperatorTest {
       assertThat(op.execute(null, originMap, 1)).isTrue();
       assertThat(op.execute(null, originMap, "fooz")).isFalse();
     }
+
+  /** Issue #14948: the keys are compared under the rule of {@code =}, which converts the operand to the class of the key. */
+  @Test
+  void keysAreComparedAsEqualsComparesValues() {
+    final ContainsKeyOperator op = new ContainsKeyOperator();
+
+    final Map<Object, Object> stringKeys = new HashMap<>();
+    stringKeys.put("1", "x");
+    stringKeys.put("true", "y");
+    assertThat(op.execute(null, stringKeys, 1)).isTrue();
+    assertThat(op.execute(null, stringKeys, 1L)).isTrue();
+    assertThat(op.execute(null, stringKeys, true)).isTrue();
+    assertThat(op.execute(null, stringKeys, 2)).isFalse();
+    // the text of 1.0 is '1.0', as "'1' = 1.0" is false
+    assertThat(op.execute(null, stringKeys, 1.0D)).isFalse();
+
+    // a key of another class (a map built through the API) is compared too, the operand converted to its class
+    final Map<Object, Object> numberKeys = new HashMap<>();
+    numberKeys.put(1, "x");
+    assertThat(op.execute(null, numberKeys, "1")).isTrue();
+    assertThat(op.execute(null, numberKeys, 1L)).isTrue();
+    assertThat(op.execute(null, numberKeys, "2")).isFalse();
+
+    // a sorted map refuses a lookup by a key of another class: the walk over its keys answers instead of an exception
+    final Map<Object, Object> sortedNumberKeys = new TreeMap<>();
+    sortedNumberKeys.put(1, "x");
+    assertThat(op.execute(null, sortedNumberKeys, "1")).isTrue();
+    assertThat(op.execute(null, sortedNumberKeys, "2")).isFalse();
+    final Map<Object, Object> sortedStringKeys = new TreeMap<>();
+    sortedStringKeys.put("1", "x");
+    assertThat(op.execute(null, sortedStringKeys, 1)).isTrue();
+    assertThat(op.execute(null, sortedStringKeys, 2)).isFalse();
+  }
+
+  /** A null operand matches no key, not even a null key: SQL null semantics, as {@code =} answers it. */
+  @Test
+  void nullOperandMatchesNoKey() {
+    final ContainsKeyOperator op = new ContainsKeyOperator();
+
+    final Map<Object, Object> nullKey = new HashMap<>();
+    nullKey.put(null, "x");
+    nullKey.put("a", "y");
+    assertThat(op.execute(null, nullKey, null)).isFalse();
+    assertThat(op.execute(null, nullKey, "a")).isTrue();
+    // a null key is skipped by the walk, it never matches an operand
+    assertThat(op.execute(null, nullKey, 1)).isFalse();
+  }
 }
