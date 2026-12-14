@@ -18,8 +18,10 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.log.DefaultLogger;
@@ -38,20 +40,24 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Level;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * A database opened {@code READ_ONLY} builds a missing or unusable vector graph in memory only: no file of the database
- * directory is created, changed or deleted by a search or by the close (issue #15517).
+ * A database opened {@code READ_ONLY} never builds a vector graph: it searches the saved graph when it can, and compares the
+ * query with every vector when it cannot. No file of the database directory is created, changed or deleted (issue #15517).
  */
 class VectorReadOnlySearchWritesNothingTest {
   private static final int DIMENSIONS  = 16;
@@ -95,78 +101,161 @@ class VectorReadOnlySearchWritesNothingTest {
   }
 
   @Test
-  void searchOfADeferredGraphWritesNothing() {
+  void deferredGraphIsNotBuiltAndTheSearchIsExact() {
     final Path path = tempDir.resolve("deferred");
     try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
-      final RID target;
       try (final Database db = factory.create()) {
-        target = populate(db, "\"similarity\": \"EUCLIDEAN\"");
+        populate(db, "\"similarity\": \"EUCLIDEAN\"");
       }
 
-      assertReadOnlySearchWritesNothing(factory, path, target);
+      assertExactSearchWithoutABuild(factory, path, 0);
     }
   }
 
   @Test
-  void rebuildOfAProductQuantizedGraphKeepsTheFilesOnDisk() {
+  void productQuantizedGraphWithDeletionsIsNotRebuilt() {
     final Path path = tempDir.resolve("product");
+    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+      try (final Database db = factory.create()) {
+        populate(db, "\"similarity\": \"EUCLIDEAN\", \"quantization\": \"PRODUCT\", \"pqClusters\": 16");
+        vectorIndex(db).buildVectorGraphNow();
+        // A DELETION LEAVES THE PERSISTED GRAPH AND ITS PQ CODES UNUSABLE ON THE NEXT OPEN
+        db.transaction(() -> db.command("sql", "DELETE FROM Doc WHERE id = 0"));
+      }
+      assertThat(hashes(path).keySet()).anyMatch(name -> name.endsWith("." + LSMVectorIndexPQFile.FILE_EXT));
+
+      assertExactSearchWithoutABuild(factory, path, 1);
+    }
+  }
+
+  @Test
+  void savedGraphIsUsedWhenOnlyThePQFileIsMissing() throws IOException {
+    final Path path = tempDir.resolve("nopq");
     try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
       final RID target;
       try (final Database db = factory.create()) {
         target = populate(db, "\"similarity\": \"EUCLIDEAN\", \"quantization\": \"PRODUCT\", \"pqClusters\": 16");
         vectorIndex(db).buildVectorGraphNow();
-        // A DELETION LEAVES THE PERSISTED GRAPH AND ITS PQ CODES UNUSABLE ON THE NEXT OPEN: BOTH ARE BUILT AGAIN
-        db.transaction(() -> db.command("sql", "DELETE FROM Doc WHERE id = 0"));
       }
-      assertThat(hashes(path).keySet()).anyMatch(name -> name.endsWith("." + LSMVectorIndexPQFile.FILE_EXT));
-
-      assertReadOnlySearchWritesNothing(factory, path, target);
-    }
-  }
-
-  @Test
-  void searchOfAStaleGraphWritesNothing() {
-    final Path path = tempDir.resolve("stale");
-    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
-      final RID added;
-      try (final Database db = factory.create()) {
-        populate(db, "\"similarity\": \"EUCLIDEAN\"");
-        vectorIndex(db).buildVectorGraphNow();
-        // ADDED AFTER THE PERSISTED GRAPH: THE REOPEN REUSES THE GRAPH AS A PREFIX AND SCANS THE REST
-        final RID[] rid = new RID[1];
-        db.transaction(
-            () -> rid[0] = db.newDocument("Doc").set("id", NUM_VECTORS).set("vector", vectorOf(NUM_VECTORS)).save().getIdentity());
-        added = rid[0];
-      }
+      for (final String name : hashes(path).keySet())
+        if (name.endsWith("." + LSMVectorIndexPQFile.FILE_EXT))
+          Files.delete(path.resolve(name));
 
       final Map<String, String> before = hashes(path);
       severe.clear();
       try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
-        assertThat(vectorIndex(db).findNeighborsFromVector(vectorOf(NUM_VECTORS), 1, 200)).extracting(Pair::getFirst)
-            .containsExactly(added);
+        final LSMVectorIndex index = vectorIndex(db);
+        assertThat(index.findNeighborsFromVector(vectorOf(NUM_VECTORS / 2), 10, 200)).extracting(Pair::getFirst).contains(target);
+        assertThat(index.isWarm()).as("the saved graph is loaded").isTrue();
+        assertThat(index.getStats().get("rebuildSnapshotGeneration")).isEqualTo(0L);
       }
       assertThat(hashes(path)).isEqualTo(before);
       assertThat(severe).isEmpty();
     }
   }
 
-  private void assertReadOnlySearchWritesNothing(final DatabaseFactory factory, final Path path, final RID target) {
+  @Test
+  void staleGraphIsReusedAndNeverRebuilt() {
+    final Path path = tempDir.resolve("stale");
+    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+      final int added = 200;
+      try (final Database db = factory.create()) {
+        populate(db, "\"similarity\": \"EUCLIDEAN\"");
+        vectorIndex(db).buildVectorGraphNow();
+        // ADDED AFTER THE PERSISTED GRAPH: THE REOPEN REUSES THE GRAPH AS A PREFIX AND SCANS THE REST
+        db.transaction(() -> {
+          for (int i = NUM_VECTORS; i < NUM_VECTORS + added; i++)
+            db.newDocument("Doc").set("id", i).set("vector", vectorOf(i)).save();
+        });
+      }
+
+      final Map<String, String> before = hashes(path);
+      severe.clear();
+      try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
+        // LOW ENOUGH FOR THE GAP TO ASK FOR A REBUILD
+        db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_MUTATIONS_BEFORE_REBUILD, 10);
+        final LSMVectorIndex index = vectorIndex(db);
+        final float[] query = vectorOf(NUM_VECTORS + added - 1);
+        for (int i = 0; i < 3; i++)
+          assertThat(ids(db, index.findNeighborsFromVector(query, 1, 200))).containsExactly(NUM_VECTORS + added - 1);
+        assertThat(index.getStats().get("rebuildSnapshotGeneration")).isEqualTo(0L);
+      }
+      assertThat(hashes(path)).isEqualTo(before);
+      assertThat(severe).isEmpty();
+    }
+  }
+
+  @Test
+  void everySearchEntryPointAnswersWithoutAGraph() {
+    final Path path = tempDir.resolve("entrypoints");
+    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+      final RID target;
+      try (final Database db = factory.create()) {
+        target = populate(db, "\"similarity\": \"EUCLIDEAN\"");
+      }
+
+      try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
+        final LSMVectorIndex index = vectorIndex(db);
+        final float[] query = vectorOf(NUM_VECTORS / 2);
+
+        assertThat(index.get(new Object[] { query }, 1).next().getIdentity()).isEqualTo(target);
+        assertThat(index.findNeighborsFromVectorApproximate(query, 1, null)).extracting(Pair::getFirst).containsExactly(target);
+        assertThat(index.findNeighborsFromVectorGrouped(query, 3, 2, 200, null, rid -> rid.getPosition() % 3)).hasSize(6)
+            .extracting(Pair::getFirst).startsWith(target);
+        assertThat(index.findNeighborsFromVector(query, 5, 200, Set.of(target))).extracting(Pair::getFirst).containsExactly(target);
+        assertThat(index.getStats().get("rebuildSnapshotGeneration")).isEqualTo(0L);
+      }
+    }
+  }
+
+  @Test
+  void explicitBuildIsRefused() {
+    final Path path = tempDir.resolve("explicit");
+    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+      try (final Database db = factory.create()) {
+        populate(db, "\"similarity\": \"EUCLIDEAN\"");
+      }
+
+      try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
+        assertThatThrownBy(() -> vectorIndex(db).buildVectorGraphNow()).hasStackTraceContaining("read-only");
+      }
+    }
+  }
+
+  /** No graph is built, nothing is written, and the answer is the one of a comparison with every vector. */
+  private void assertExactSearchWithoutABuild(final DatabaseFactory factory, final Path path, final int firstId) {
     final Map<String, String> before = hashes(path);
     severe.clear();
 
     try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
       final LSMVectorIndex index = vectorIndex(db);
-      for (int i = 0; i < 3; i++) {
-        final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(vectorOf(NUM_VECTORS / 2), 10, 200);
-        assertThat(hits).hasSize(10);
-        assertThat(hits).extracting(Pair::getFirst).contains(target);
-      }
-      assertThat(index.getStats().get("rebuildSnapshotGeneration")).as("the graph is built once, not once per search")
-          .isEqualTo(1L);
+      final float[] query = vectorOf(NUM_VECTORS / 2);
+      final List<Integer> expected = nearestIds(query, firstId, 10);
+      for (int i = 0; i < 3; i++)
+        assertThat(ids(db, index.findNeighborsFromVector(query, 10, 200))).containsExactlyElementsOf(expected);
+      assertThat(index.getStats().get("rebuildSnapshotGeneration")).as("no graph is built").isEqualTo(0L);
+      assertThat(index.isWarm()).as("no graph is held in memory").isFalse();
     }
 
     assertThat(hashes(path)).isEqualTo(before);
     assertThat(severe).isEmpty();
+  }
+
+  private static List<Integer> ids(final Database db, final List<Pair<RID, Float>> hits) {
+    return hits.stream().map(hit -> ((Document) db.lookupByRID(hit.getFirst(), true)).getInteger("id")).toList();
+  }
+
+  private static List<Integer> nearestIds(final float[] query, final int firstId, final int k) {
+    final List<Pair<Integer, Double>> distances = new ArrayList<>();
+    for (int id = firstId; id < NUM_VECTORS; id++) {
+      final float[] vector = vectorOf(id);
+      double sum = 0;
+      for (int d = 0; d < DIMENSIONS; d++)
+        sum += (vector[d] - query[d]) * (vector[d] - query[d]);
+      distances.add(new Pair<>(id, sum));
+    }
+    distances.sort(Comparator.comparing(Pair::getSecond));
+    return distances.stream().limit(k).map(Pair::getFirst).toList();
   }
 
   /** Returns the record whose vector is {@code vectorOf(NUM_VECTORS / 2)}. */
