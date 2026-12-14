@@ -21,7 +21,6 @@ package com.arcadedb.mcp.tools;
 import com.arcadedb.database.Database;
 import com.arcadedb.mcp.MCPConfiguration;
 import com.arcadedb.mcp.MCPRefusalException;
-import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -165,10 +164,9 @@ public class HybridSearchTool {
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
     final Database database = access.database();
 
-    // The all-zero query a COSINE index cannot score is refused once the index is known (issue #14151): a refusal about the request
-    // too, answered in every mode as the ones above, while what the resolution of the index refuses stays the engine's to answer
-    if (VectorLeg.isUnscorableDenseQuery(database, args, "vectorIndexName"))
-      throw new MCPToolArgumentException(VectorLeg.ZERO_QUERY_REFUSAL);
+    // The one fault of the request that takes the index to see: a query of all zeros against a COSINE index. The check
+    // raises that refusal only, which names no schema object; every other refusal of the search stays the engine's (issue #15496)
+    MCPToolUtils.validateArguments(() -> VectorLeg.validateQueryAgainstIndex(database, args, "vectorIndexName"));
 
     return HybridSearch.search(database, args);
   }

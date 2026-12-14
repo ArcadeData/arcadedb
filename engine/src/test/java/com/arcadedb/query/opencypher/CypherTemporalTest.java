@@ -1467,6 +1467,7 @@ class CypherTemporalTest {
       assertThat(value("time('12:00+01:00') < time('11:30Z')")).isEqualTo(true);
     }
 
+    // Regression: #10200, #13816
     /** The design point of the fix: a DATETIME column is an instant, so it still meets a zoned datetime as one. */
     @Test
     void aStoredDatetimeStillComparesByInstant() {

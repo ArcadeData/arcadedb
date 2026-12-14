@@ -122,7 +122,7 @@ final class RaftLogCacheEviction {
     return true;
   }
 
-  private static AwaitToRun evictionOf(final RaftLog log) {
+  static AwaitToRun evictionOf(final RaftLog log) {
     if (!(log instanceof SegmentedRaftLog) || fieldUnavailable)
       return null;
     try {

@@ -18,6 +18,12 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.query.sql.antlr.SQLAntlrParser;
+import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.query.sql.parser.LetItem;
+import com.arcadedb.query.sql.parser.LetStatement;
+import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
@@ -760,7 +766,7 @@ class SqlScriptControlFlowTest {
     // Regression: #12797
     @Test
     void aSecondRollbackAfterTheBlockIsClosedIsRefused() {
-      // The second ROLLBACK has no BEGIN left to close: it is refused, as a COMMIT there is (issue #14961)
+      // The second ROLLBACK has no BEGIN left to close: it is refused, as a COMMIT there is (issues #14548 and #14961)
       assertThatThrownBy(() -> database.command("sqlscript", "BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nROLLBACK;"))
           .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
       assertThat(values()).isEmpty();
@@ -778,6 +784,56 @@ class SqlScriptControlFlowTest {
           "BEGIN; INSERT INTO T SET v = 1; ROLLBACK; BEGIN; INSERT INTO T SET v = 3; COMMIT RETRY 2;")).isTrue();
       // A write after a ROLLBACK is outside any block even when no retry block follows
       assertThat(script.handlesItsOwnFailures("BEGIN; INSERT INTO T SET v = 1; ROLLBACK; INSERT INTO T SET v = 2;")).isFalse();
+    }
+  }
+
+  /**
+   * Issue #14548: a top-level {@code ROLLBACK} with no {@code BEGIN} was planned as a plain statement, while a {@code COMMIT} there
+   * is refused. It rolled back the script's own transaction, and the statements after it committed one by one, so a statement that
+   * failed later no longer took back the ones before it. It is now refused before any statement runs.
+   */
+  @Nested
+  class RollbackWithoutBegin extends TestHelper {
+
+    @BeforeEach
+    void createSchema() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.a INTEGER (MAX 10)");
+    }
+
+    // Regression: #14548
+    @Test
+    void aRollbackWithoutBeginIsRefusedAndNothingIsStored() {
+      assertThatThrownBy(() -> database.command("sqlscript", "INSERT INTO T SET v = 1;\nROLLBACK;\nINSERT INTO T SET v = 2;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
+      assertThat(database.countType("T", false)).isZero();
+    }
+
+    // Regression: #14548
+    @Test
+    void aLeadingRollbackDoesNotBreakTheScriptAtomicity() {
+      // The statements after the ROLLBACK used to commit one by one: the failing INSERT left the one before it stored
+      assertThatThrownBy(() -> database.command("sqlscript", "ROLLBACK;\nINSERT INTO T SET v = 8;\nINSERT INTO T SET v = 9, a = 99;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
+      assertThatThrownBy(
+          () -> database.command("sqlscript", "INSERT INTO T SET v = 5;\nROLLBACK;\nINSERT INTO T SET v = 6;\nINSERT INTO T SET v = 7, a = 99;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
+      assertThat(database.countType("T", false)).isZero();
+    }
+
+    // Regression: #14548
+    @Test
+    void aCommitWithoutBeginIsStillRefused() {
+      assertThatThrownBy(() -> database.command("sqlscript", "INSERT INTO T SET v = 1;\nCOMMIT;"))
+          .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("COMMIT statement without a BEGIN");
+      assertThat(database.countType("T", false)).isZero();
+    }
+
+    // Regression: #14548
+    @Test
+    void beginRollbackStillWorks() {
+      database.command("sqlscript", "BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nBEGIN;\nINSERT INTO T SET v = 2;\nCOMMIT;").close();
+      assertThat(database.countType("T", false)).isEqualTo(1);
     }
   }
 
@@ -905,6 +961,133 @@ class SqlScriptControlFlowTest {
     private void assertRefused(final String script, final String statement) {
       assertThatThrownBy(() -> run(script)).isInstanceOf(CommandSQLParsingException.class)
           .hasMessageContaining("Found " + statement + " statement without a BEGIN");
+    }
+  }
+
+  /**
+   * A SQL script's {@code LET} assigns more than one variable ({@code LET $a = 1, $b = 2}), but only the first assignment was kept:
+   * the second variable stayed undefined and every read of it answered null.
+   */
+  @Nested
+  class MultiItemLet extends TestHelper {
+    @BeforeEach
+    void createSchema() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.n INTEGER");
+    }
+
+    // Regression: #14045
+    @Test
+    void everyVariableOfTheLetIsAssigned() {
+      assertThat(valueOf("LET $a = 1, $b = 2; SELECT $b AS v;")).isEqualTo(2);
+      assertThat(valueOf("LET $a = 1, $b = 2; SELECT $a AS v;")).isEqualTo(1);
+      assertThat(valueOf("LET $a = 1, $b = 2; SELECT $a + $b AS v;")).isEqualTo(3);
+    }
+
+    // Regression: #14045
+    @Test
+    void threeVariablesAreAssigned() {
+      assertThat(valueOf("LET $a = 1, $b = 2, $c = 3; SELECT $c AS v;")).isEqualTo(3);
+      assertThat(valueOf("LET $a = 1, $b = 2, $c = 3; SELECT $a + $b + $c AS v;")).isEqualTo(6);
+    }
+
+    // Regression: #14045
+    @Test
+    void theLaterVariablesCanBeUsedByTheFollowingStatements() {
+      database.transaction(() -> database.command("sqlscript", "LET $a = 1, $b = 2; INSERT INTO T SET n = $b;"));
+      try (final ResultSet rs = database.query("sql", "SELECT n FROM T")) {
+        assertThat(rs.next().<Integer>getProperty("n")).isEqualTo(2);
+      }
+      assertThat(valueOf("LET $a = 1, $b = $a + 1; SELECT $b AS v;")).isEqualTo(2);
+    }
+
+    // Regression: #14045
+    @Test
+    void aSingleVariableLetStillWorks() {
+      assertThat(valueOf("LET $a = 1; SELECT $a AS v;")).isEqualTo(1);
+    }
+
+    // Regression: #14045
+    @Test
+    void aLaterItemCanBeAStatement() {
+      database.transaction(() -> database.command("sql", "INSERT INTO T SET n = 42"));
+
+      // parenthesized or bare, the later item answers what the same assignment answers in a LET of its own
+      final Object alone = valueOf("LET $b = (SELECT n FROM T); SELECT $b.n AS v;");
+      assertThat(alone).isEqualTo(List.of(42));
+      assertThat(valueOf("LET $a = 1, $b = (SELECT n FROM T); SELECT $b.n AS v;")).isEqualTo(alone);
+      assertThat(valueOf("LET $a = 1, $b = SELECT n FROM T; SELECT $b.n AS v;")).isEqualTo(alone);
+      assertThat(valueOf("LET $a = 1, $b = (SELECT n FROM T), $c = 3; SELECT $a + $c AS v;")).isEqualTo(4);
+    }
+
+    // Regression: #14045
+    @Test
+    void aLaterItemThatWritesIsStillAWrite() {
+      final String script = "LET $a = 1, $b = (INSERT INTO T SET n = 7);";
+
+      // the read-only gate reaches the later items: the script is no query
+      assertThat(database.getQueryEngine("sqlscript").analyze(script).isIdempotent()).isFalse();
+      assertThatThrownBy(() -> database.query("sqlscript", script)).isInstanceOf(QueryNotIdempotentException.class);
+      assertThat(countOfT()).isZero();
+
+      database.transaction(() -> database.command("sqlscript", script));
+      assertThat(countOfT()).isEqualTo(1);
+    }
+
+    // Regression: #14045
+    @Test
+    void theLetPrintsAndCopiesEveryItem() {
+      final SQLAntlrParser parser = new SQLAntlrParser(database);
+      for (final String text : new String[] { "LET $a = 1, $b = 2", "LET $a = 1, $b = 2, $c = $a + $b", "LET $a = 1, $b = (SELECT n FROM T)",
+          "LET $a = (SELECT n FROM T), $b = 2" }) {
+        final LetStatement let = (LetStatement) parser.parseScript(text).getFirst();
+        assertThat(let.toString()).isEqualTo(text);
+
+        final LetStatement copy = let.copy();
+        assertThat(copy).isNotSameAs(let).isEqualTo(let).hasSameHashCodeAs(let);
+        assertThat(copy.additionalItems).hasSameSizeAs(let.additionalItems);
+        assertThat(copy.toString()).isEqualTo(text);
+
+        // what it prints parses back into the same statement
+        assertThat(parser.parseScript(let.toString()).getFirst()).isEqualTo(let);
+      }
+
+      final Statement two = parser.parseScript("LET $a = 1, $b = 2").getFirst();
+      assertThat(two).isNotEqualTo(parser.parseScript("LET $a = 1").getFirst());
+      assertThat(two).isNotEqualTo(parser.parseScript("LET $a = 1, $b = 3").getFirst());
+      assertThat(((LetStatement) two).getVariableNames()).containsExactly("$a", "$b");
+    }
+
+    // Regression: #14045
+    @Test
+    void aStatementThatOtherItemsFollowIsPrintedInParentheses() {
+      // bare, the comma after the statement would read as part of it when the text is parsed again
+      final SQLAntlrParser parser = new SQLAntlrParser(database);
+      final LetStatement alone = new LetStatement();
+      alone.variableName = new Identifier("$a");
+      alone.statement = parser.parse("SELECT n FROM T");
+      assertThat(alone.toString()).isEqualTo("LET $a = SELECT n FROM T");
+
+      final LetStatement followed = alone.copy();
+      final LetItem item = new LetItem();
+      item.setVarName(new Identifier("$b"));
+      item.setExpression(parser.parseExpression("2"));
+      followed.additionalItems.add(item);
+      assertThat(followed.toString()).isEqualTo("LET $a = (SELECT n FROM T), $b = 2");
+      assertThat(((LetStatement) parser.parseScript(followed.toString()).getFirst()).getVariableNames()).containsExactly("$a", "$b");
+    }
+
+    private long countOfT() {
+      try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM T")) {
+        return rs.next().<Long>getProperty("c");
+      }
+    }
+
+    private Object valueOf(final String script) {
+      try (final ResultSet rs = database.query("sqlscript", script)) {
+        final Result row = rs.next();
+        return row.getProperty("v");
+      }
     }
   }
 }

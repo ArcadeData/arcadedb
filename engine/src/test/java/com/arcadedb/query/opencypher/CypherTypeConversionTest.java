@@ -18,12 +18,14 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -40,12 +42,14 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -1082,6 +1086,325 @@ class CypherTypeConversionTest {
       try (final ResultSet rs = database.query("cypher", "RETURN valueType($xs) AS v", Map.of("xs", parameter))) {
         assertThat(rs.hasNext()).isTrue();
         return (String) rs.next().getProperty("v");
+      }
+    }
+  }
+
+  // Regression: #14645
+  /**
+   * Issue #14645: an exact integer past the 64-bit range (a BIGDECIMAL or BigInteger parameter) was wrapped
+   * to its low 64 bits by {@code toInteger()}, {@code toIntegerOrNull()}, {@code toIntegerList()}, {@code convert.toInteger()} and
+   * {@code duration()}: 2^64 + 1 became 1. It is refused (or null where the function answers null for what it cannot convert).
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ToIntegerBeyondLongRange extends TestHelper {
+    private static final List<Number> BEYOND = List.of(new BigDecimal("18446744073709551617"), new BigDecimal("9223372036854775808"),
+        new BigDecimal("-9223372036854775809"), new BigInteger("18446744073709551617"), new BigDecimal("1e400"));
+
+    @Test
+    void toIntegerRefusesAnExactIntegerBeyondTheLongRange() {
+      for (final Number x : BEYOND)
+        assertThatThrownBy(() -> value("RETURN toInteger($x) AS v", x)).as(x.toString())//
+            .isInstanceOf(CommandSemanticException.class)//
+            .hasMessageContaining("is too large");
+    }
+
+    @Test
+    void toIntegerOrNullAndListAnswerNull() {
+      for (final Number x : BEYOND) {
+        assertThat(value("RETURN toIntegerOrNull($x) AS v", x)).as(x.toString()).isNull();
+        assertThat(value("RETURN toIntegerList([$x, 2]) AS v", x)).as(x.toString()).isEqualTo(Arrays.asList(null, 2L));
+        assertThat(value("RETURN convert.toInteger($x) AS v", x)).as(x.toString()).isNull();
+      }
+    }
+
+    @Test
+    void durationRefusesAFieldBeyondTheLongRange() {
+      for (final Number x : BEYOND)
+        for (final String field : new String[] { "days", "months", "seconds", "milliseconds" })
+          assertThatThrownBy(() -> value("RETURN duration({" + field + ": $x}) AS v", x)).as(field + ": " + x)//
+              .isInstanceOf(ArithmeticErrorException.class);
+      assertThatThrownBy(() -> value("RETURN duration({days: $x, hours: 1}) AS v", new BigDecimal("18446744073709551617")))//
+          .isInstanceOf(ArithmeticErrorException.class);
+    }
+
+    @Test
+    void aLookupByAnIntegerBeyondTheLongRangeDoesNotFindTheWrappedId() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:P {id: 1}), (:P {id: 2})"));
+      assertThat(value("MATCH (p:P {id: toIntegerOrNull($x)}) RETURN count(p) AS v", new BigDecimal("18446744073709551617"))).isEqualTo(0L);
+    }
+
+    @Test
+    void valuesInsideTheRangeAreStillConverted() {
+      assertThat(value("RETURN toInteger($x) AS v", new BigDecimal("9223372036854775807"))).isEqualTo(Long.MAX_VALUE);
+      assertThat(value("RETURN toInteger($x) AS v", new BigDecimal("-9223372036854775808"))).isEqualTo(Long.MIN_VALUE);
+      assertThat(value("RETURN toInteger($x) AS v", new BigInteger("42"))).isEqualTo(42L);
+      assertThat(value("RETURN convert.toInteger($x) AS v", new BigDecimal("42"))).isEqualTo(42L);
+      assertThat(value("RETURN toString(duration({days: $x})) AS v", new BigDecimal("9223372036854775807"))).isEqualTo("P9223372036854775807D");
+      // a float past the range still saturates, as Neo4j's toInteger() does
+      assertThat(value("RETURN toInteger(1e19) AS v", null)).isEqualTo(Long.MAX_VALUE);
+    }
+
+    private Object value(final String query, final Object x) {
+      try (final ResultSet rs = x == null ? database.query("opencypher", query) : database.query("opencypher", query, Map.of("x", x))) {
+        return rs.next().getProperty("v");
+      }
+    }
+  }
+
+  // Regression: #14084
+  /**
+   * Regression test for issue #14084: the text of {@code toInteger()} (and of {@code toIntegerOrNull()}, of
+   * {@code toIntegerList()} and of {@code toFloat()}) is read the way the reference implementation reads it.
+   * <p>
+   * The expected values follow Neo4j 2025.10.1 (Cypher 5.25), not the 5.26 LTS, which parses a text as it is written:
+   * <ul>
+   *   <li>{@code toInteger(' 12 ')} is {@code 12}: the surrounding whitespace is not part of the number</li>
+   *   <li>{@code toInteger('0x10')} is {@code 16} and {@code toFloat('0x10')} is {@code 16.0}: the hexadecimal
+   *   form is read too</li>
+   *   <li>{@code toInteger('not a number')} is still {@code null}</li>
+   * </ul>
+   */
+  @Nested
+  class ToIntegerTrimsText extends TestHelper {
+    @Test
+    void anIntegerTextIsTrimmed() {
+      assertThat(single("RETURN toInteger(' 12 ') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger('12 ') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger(' 12') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger('\\t12\\n') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger('  1e3  ') AS r")).isEqualTo(1000L);
+      assertThat(single("RETURN toInteger(' 12.5 ') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger(' -12 ') AS r")).isEqualTo(-12L);
+    }
+
+    @Test
+    void theOrNullAndListFormsTrimTheTextToo() {
+      assertThat(single("RETURN toIntegerOrNull(' 12 ') AS r")).isEqualTo(12L);
+      assertThat(list("RETURN toIntegerList([' 12 ']) AS r")).containsExactly(12L);
+      assertThat(list("RETURN toIntegerList([' 12 ', 'not a number']) AS r")).containsExactly(12L, null);
+    }
+
+    @Test
+    void theHexadecimalFormIsRead() {
+      assertThat(single("RETURN toInteger('0x10') AS r")).isEqualTo(16L);
+      assertThat(single("RETURN toInteger(' 0x10 ') AS r")).isEqualTo(16L);
+      assertThat(single("RETURN toInteger('-0x10') AS r")).isEqualTo(-16L);
+      assertThat(single("RETURN toInteger('0x7fffffffffffffff') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toFloat('0x10') AS r")).isEqualTo(16.0d);
+      assertThat(single("RETURN toFloat(' 0x10 ') AS r")).isEqualTo(16.0d);
+    }
+
+    @Test
+    void aHexadecimalTextThatIsNotOneIsNotANumber() {
+      assertThat(single("RETURN toInteger('0x') AS r")).isNull();
+      assertThat(single("RETURN toInteger('0X10') AS r")).isNull();
+      assertThat(single("RETURN toInteger('0xzz') AS r")).isNull();
+      assertThat(single("RETURN toInteger('#10') AS r")).isNull();
+      // a value that does not fit a long is not a number
+      assertThat(single("RETURN toInteger('0x8000000000000000') AS r")).isNull();
+    }
+
+    @Test
+    void aTextThatIsNotANumberIsStillNull() {
+      assertThat(single("RETURN toInteger('not a number') AS r")).isNull();
+      assertThat(single("RETURN toInteger('12abc') AS r")).isNull();
+      assertThat(single("RETURN toInteger('') AS r")).isNull();
+      assertThat(single("RETURN toInteger('4 2') AS r")).isNull();
+      assertThat(single("RETURN toInteger(' ') AS r")).isNull();
+    }
+
+    /** The padded and the unpadded form of one out of range text differ, as they do on Neo4j 2025.10.1. */
+    @Test
+    void aPaddedFloatTextOutOfRangeSaturates() {
+      assertThat(single("RETURN toInteger(' 1e19 ') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toInteger('1e19 ') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toInteger(' -1e19 ') AS r")).isEqualTo(Long.MIN_VALUE);
+      assertThat(single("RETURN toInteger(' 9223372036854775807.9 ') AS r")).isEqualTo(Long.MAX_VALUE);
+      // a decimal point or an exponent makes a float, however the digits and the exponent add up
+      assertThat(single("RETURN toInteger(' 12345678901234567890.0 ') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toInteger(' 12345678901234567890e0 ') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toInteger(' 9.223372036854775808E18 ') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toInteger(' -9.223372036854775809e18 ') AS r")).isEqualTo(Long.MIN_VALUE);
+    }
+
+    @Test
+    void aPaddedIntegerTextOutOfRangeIsNotANumber() {
+      assertThat(single("RETURN toInteger(' 9223372036854775808 ') AS r")).isNull();
+      assertThat(single("RETURN toInteger(' -9223372036854775809 ') AS r")).isNull();
+      assertThat(single("RETURN toInteger(' 12345678901234567890 ') AS r")).isNull();
+      assertThat(single("RETURN toInteger(' -12345678901234567890 ') AS r")).isNull();
+      assertThat(single("RETURN toInteger(' 12345678901234567890. ') AS r")).isNull();
+      assertThat(single("RETURN toInteger(' -9223372036854775808 ') AS r")).isEqualTo(Long.MIN_VALUE);
+    }
+
+    @Test
+    void anUnpaddedTextOutOfRangeIsStillAnError() {
+      for (final String text : List.of("1e19", "-1e19", "12345678901234567890", "12345678901234567890e0"))
+        assertThatThrownBy(() -> single("RETURN toInteger('" + text + "') AS r")).hasMessageContaining("is too large");
+    }
+
+    @Test
+    void theOrNullAndListFormsReadATextOutOfRangeAsToIntegerDoes() {
+      assertThat(single("RETURN toIntegerOrNull(' 1e19 ') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toIntegerOrNull(' 12345678901234567890 ') AS r")).isNull();
+      assertThat(single("RETURN toIntegerOrNull('12345678901234567890') AS r")).isNull();
+      assertThat(single("RETURN toIntegerOrNull('1e19') AS r")).isNull();
+      assertThat(list("RETURN toIntegerList([' 1e19 ', ' -1e19 ', ' 12345678901234567890 ', '12345678901234567890', '1e19']) AS r"))
+          .containsExactly(Long.MAX_VALUE, Long.MIN_VALUE, null, null, null);
+    }
+
+    @Test
+    void theHexadecimalFormCoversTheWholeLongRange() {
+      assertThat(single("RETURN toInteger('-0x8000000000000000') AS r")).isEqualTo(Long.MIN_VALUE);
+      assertThat(single("RETURN toFloat('-0x8000000000000000') AS r")).isEqualTo((double) Long.MIN_VALUE);
+      assertThat(single("RETURN toInteger('-0x8000000000000001') AS r")).isNull();
+      assertThat(single("RETURN toInteger('0xffffffffffffffff') AS r")).isNull();
+      assertThat(single("RETURN toInteger('0x10000000000000000') AS r")).isNull();
+      assertThat(single("RETURN toInteger('0x0000000000000000000010') AS r")).isEqualTo(16L);
+      assertThat(single("RETURN toInteger('0xaBcDeF') AS r")).isEqualTo(0xABCDEFL);
+      // fullwidth digits, which Neo4j 2025.10.1 reads too
+      assertThat(single("toInteger", "0x\uFF11\uFF10")).isEqualTo(16L);
+    }
+
+    @Test
+    void aSignedHexadecimalTextTakesOnlyALeadingMinus() {
+      for (final String text : List.of("+0x10", " +0x10 ", "0x+10", "0x-10", "-0x-10", "--0x10", "-0x")) {
+        assertThat(single("toInteger", text)).as(text).isNull();
+        assertThat(single("toFloat", text)).as(text).isNull();
+      }
+    }
+
+    @Test
+    void toFloatReadsTheHexadecimalFormAndKeepsItsOtherForms() {
+      assertThat(single("RETURN toFloat('-0x10') AS r")).isEqualTo(-16.0d);
+      assertThat(single("RETURN toFloat('0X10') AS r")).isNull();
+      assertThat(single("RETURN toFloat('0x') AS r")).isNull();
+      assertThat(single("RETURN toFloat('0x8000000000000000') AS r")).isNull();
+      assertThat(single("RETURN toFloatOrNull(' 0x10 ') AS r")).isEqualTo(16.0d);
+      assertThat(list("RETURN toFloatList(['0x10', '0X10']) AS r")).containsExactly(16.0d, null);
+      // the forms Double.parseDouble() reads, which Neo4j reads as well
+      assertThat(single("RETURN toFloat('0x1p3') AS r")).isEqualTo(8.0d);
+      assertThat(single("RETURN toFloat(' 1d ') AS r")).isEqualTo(1.0d);
+      assertThat((Double) single("RETURN toFloat(' NaN ') AS r")).isNaN();
+    }
+
+    /**
+     * Only the characters {@link String#trim()} strips are surrounding whitespace. Neo4j 5.26 answers {@code null} for these
+     * texts too, while 2025.10.1 answers 12: a known difference from the latter.
+     */
+    @Test
+    void aNonAsciiSpaceIsNotTrimmed() {
+      assertThat(single("toInteger", "\u00A012")).isNull();
+      assertThat(single("toInteger", "\u300012")).isNull();
+      assertThat(single("toFloat", "\u300012")).isNull();
+    }
+
+    private Object single(final String function, final String text) {
+      try (final ResultSet rs = database.query("opencypher", "RETURN " + function + "($text) AS r", Map.of("text", text))) {
+        assertThat(rs.hasNext()).isTrue();
+        return rs.next().getProperty("r");
+      }
+    }
+
+    private Object single(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return rs.next().getProperty("r");
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> list(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return (List<Object>) rs.next().getProperty("r");
+      }
+    }
+  }
+
+  /**
+   * {@code toString()}, {@code toInteger()}, {@code toFloat()} and {@code toBoolean()} of a value of a kind they do not convert, read at run time (a list
+   * property, a node), is a {@link TypeMismatchException}: the engine's type error, which Bolt answers as Neo4j's
+   * {@code Neo.ClientError.Statement.TypeError} (the driver's {@code CypherTypeError}, which neo4j-graphrag and langchain-neo4j catch around their
+   * enhanced-schema query). It was a {@code CommandSemanticException}, which Bolt answers as {@code SemanticError}. HTTP answers 400 for both.
+   */
+  // Regression: #13726
+  @Nested
+  class ConversionOfAnUnconvertibleKind extends TestHelper {
+    @BeforeEach
+    void createData() {
+      database.command("sql", "CREATE VERTEX TYPE T IF NOT EXISTS");
+      database.transaction(() -> database.command("opencypher", "CREATE (:T {v: [1, 2], m: 'x'})"));
+    }
+
+    private void run(final String query) {
+      try (final ResultSet result = database.query("opencypher", query)) {
+        while (result.hasNext())
+          result.next();
+      }
+    }
+
+    @Test
+    void aListPropertyIsATypeError() {
+      for (final String function : List.of("toString", "toInteger", "toFloat", "toBoolean"))
+        assertThatThrownBy(() -> run("MATCH (n:T) RETURN " + function + "(n.v) AS x"))
+            .as(function)
+            .isInstanceOf(TypeMismatchException.class)
+            .hasMessageContaining(function + "() cannot convert");
+    }
+
+    @Test
+    void aMapAndANodeAreATypeError() {
+      assertThatThrownBy(() -> run("MATCH (n:T) RETURN toString({a: n.m}) AS x")).isInstanceOf(TypeMismatchException.class);
+      assertThatThrownBy(() -> run("MATCH (n:T) RETURN toString(n) AS x")).isInstanceOf(TypeMismatchException.class);
+      assertThatThrownBy(() -> run("MATCH (n:T) RETURN toBoolean(n) AS x")).isInstanceOf(TypeMismatchException.class);
+    }
+
+    @Test
+    void theErrorIsAClientErrorOnEveryProtocol() {
+      try {
+        run("MATCH (n:T) RETURN toString(n.v) AS x");
+      } catch (final RuntimeException e) {
+        assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.VALIDATION);
+        return;
+      }
+      throw new AssertionError("toString of a list property must be refused");
+    }
+
+    /**
+     * OPTIONAL suppresses "no rows", not a bad argument type (issue #5602). {@code apoc.convert.toString()} runs
+     * {@code toString()} and, unlike it, can be called through CALL: its type error is raised inside OPTIONAL CALL as well, and
+     * keeps its class outside it, instead of being answered as a null row or wrapped as a server fault.
+     */
+    @Test
+    void aTypeErrorIsNotSwallowedByOptionalCall() {
+      for (final String call : List.of("OPTIONAL CALL", "CALL"))
+        assertThatThrownBy(() -> run("MATCH (n:T) " + call + " apoc.convert.toString(n.v) RETURN n.m AS m"))
+            .as(call)
+            .isInstanceOf(TypeMismatchException.class)
+            .hasMessageContaining("toString() cannot convert");
+    }
+
+    @Test
+    void theOrNullVariantsStillAnswerNull() {
+      for (final String function : List.of("toStringOrNull", "toIntegerOrNull", "toFloatOrNull", "toBooleanOrNull"))
+        try (final ResultSet result = database.query("opencypher", "MATCH (n:T) RETURN " + function + "(n.v) AS x")) {
+          assertThat(result.next().<Object>getProperty("x")).as(function).isNull();
+        }
+    }
+
+    @Test
+    void convertibleValuesStillConvert() {
+      try (final ResultSet result = database.query("opencypher",
+          "MATCH (n:T) RETURN toString(n.m) AS s, toInteger('12') AS i, toFloat('1.5') AS f, toBoolean('true') AS b")) {
+        final var row = result.next();
+        assertThat(row.<String>getProperty("s")).isEqualTo("x");
+        assertThat(row.<Long>getProperty("i")).isEqualTo(12L);
+        assertThat(row.<Double>getProperty("f")).isEqualTo(1.5);
+        assertThat(row.<Boolean>getProperty("b")).isTrue();
       }
     }
   }

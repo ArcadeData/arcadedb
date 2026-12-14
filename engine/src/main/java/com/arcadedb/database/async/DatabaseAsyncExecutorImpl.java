@@ -56,6 +56,7 @@ import com.arcadedb.utility.StringUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.VertexType;
 import com.conversantmedia.util.concurrent.DisruptorBlockingQueue;
 
 import java.util.ArrayDeque;
@@ -102,6 +103,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    * How long a worker waits on its empty queue, in milliseconds, before it commits the batch it holds open (issue #14681).
    */
   private static final long IDLE_BATCH_FLUSH_MS = 500;
+
+  /**
+   * The worker every {@code newEdgeByKeys()} that may create a vertex runs on (issue #14448). Slot 0 is in the pool at every parallel
+   * level: a resize keeps it, with its queue and its open batch.
+   */
+  private static final int KEY_CREATOR_SLOT = 0;
 
   /**
    * Test-only observation hook (issue #9529). Receives the backoff in milliseconds {@code commitBatch()} is about to
@@ -2255,11 +2262,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     final int sourceSlot = getSlot(sourceVertex.getIdentity().getBucketId());
     final int destinationSlot = getSlot(destinationVertexRID.getBucketId());
 
-    // Validate the type kind before scheduling any task: a vertex or document type used as edge type
-    // must fail with a clean schema error, not an internal ClassCastException (issue #5194)
-    if (!(database.getSchema().getType(edgeType) instanceof EdgeType resolvedEdgeType))
-      throw new SchemaException("Type '" + edgeType + "' is not an edge type");
-    final boolean bidirectional = resolvedEdgeType.isBidirectional();
+    final boolean bidirectional = requireEdgeType(edgeType).isBidirectional();
 
     if (sourceSlot == destinationSlot)
       // BOTH VERTICES HAVE THE SAME SLOT, CREATE THE EDGE USING IT
@@ -2337,6 +2340,19 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     if (destinationVertexKeyNames.length != destinationVertexKeyValues.length)
       throw new IllegalArgumentException("Destination vertex key and value arrays have different sizes");
 
+    if (createVertexIfNotExist) {
+      // WHAT IS WRONG WITH THE SCHEMA IS REFUSED HERE: FOUND BY THE WORKER, IT WOULD ROLL BACK ITS WHOLE OPEN BATCH
+      requireVertexKey(sourceVertexType, sourceVertexKeyNames);
+      requireVertexKey(destinationVertexType, destinationVertexKeyNames);
+      requireEdgeType(edgeType);
+
+      scheduleOnKeyCreator(
+          new CreateEdgeByKeysAsyncTask(sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues, destinationVertexType,
+              destinationVertexKeyNames, destinationVertexKeyValues, edgeType, properties, lightWeight, callback,
+              captureCurrentUser()));
+      return;
+    }
+
     final Iterator<Identifiable> sourceResult = database.lookupByKey(sourceVertexType, sourceVertexKeyNames,
         sourceVertexKeyValues);
     final Iterator<Identifiable> destinationResult = database.lookupByKey(destinationVertexType,
@@ -2346,51 +2362,55 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     final RID sourceRID = sourceResult.hasNext() ? sourceResult.next().getIdentity() : null;
     final RID destinationRID = destinationResult.hasNext() ? destinationResult.next().getIdentity() : null;
 
-    if (sourceRID == null && destinationRID == null) {
+    if (sourceRID == null && destinationRID == null)
+      throw new RecordNotFoundException(
+          "Cannot find source and destination vertices with respectively key " + Arrays.toString(sourceVertexKeyNames) + "="
+              + Arrays.toString(sourceVertexKeyValues) + " and " + Arrays.toString(destinationVertexKeyNames) + "="
+              + Arrays.toString(destinationVertexKeyValues), null);
+    if (destinationRID == null)
+      throw new RecordNotFoundException(
+          "Cannot find destination vertex with key " + Arrays.toString(destinationVertexKeyNames) + "=" + Arrays.toString(
+              destinationVertexKeyValues), null);
+    if (sourceRID == null)
+      throw new RecordNotFoundException(
+          "Cannot find source vertex with key " + Arrays.toString(sourceVertexKeyNames) + "=" + Arrays.toString(
+              sourceVertexKeyValues), null);
 
-      if (!createVertexIfNotExist)
-        throw new RecordNotFoundException(
-            "Cannot find source and destination vertices with respectively key " + Arrays.toString(sourceVertexKeyNames) + "="
-                + Arrays.toString(sourceVertexKeyValues) + " and " + Arrays.toString(destinationVertexKeyNames) + "="
-                + Arrays.toString(destinationVertexKeyValues), null);
+    newEdge(sourceRID.asVertex(true), edgeType, destinationRID, lightWeight, callback, properties);
+  }
 
-      // SOURCE AND DESTINATION VERTICES BOTH DON'T EXIST: CREATE 2 VERTICES + EDGE IN THE SAME TASK PICKING THE BEST
-      // SLOT
-      scheduleTask(getRandomSlot(),
-          new CreateBothVerticesAndEdgeAsyncTask(sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues,
-              destinationVertexType, destinationVertexKeyNames, destinationVertexKeyValues, edgeType, properties,
-              lightWeight,
-              callback), true, backPressurePercentage);
+  private EdgeType requireEdgeType(final String typeName) {
+    // A vertex or document type used as edge type must fail with a clean schema error, not an internal ClassCastException
+    // (issue #5194)
+    if (!(database.getSchema().getType(typeName) instanceof EdgeType edgeType))
+      throw new SchemaException("Type '" + typeName + "' is not an edge type");
+    return edgeType;
+  }
 
-    } else if (sourceRID != null && destinationRID == null) {
+  private void requireVertexKey(final String typeName, final String[] keyNames) {
+    final DocumentType type = database.getSchema().getType(typeName);
+    if (!(type instanceof VertexType))
+      throw new SchemaException("Type '" + typeName + "' is not a vertex type");
+    LocalDatabase.requireKeyIndex(type, keyNames);
+  }
 
-      if (!createVertexIfNotExist)
-        throw new RecordNotFoundException(
-            "Cannot find destination vertex with key " + Arrays.toString(destinationVertexKeyNames) + "=" + Arrays.toString(
-                destinationVertexKeyValues), null);
-
-      // ONLY SOURCE VERTEX EXISTS, CREATE DESTINATION VERTEX + EDGE IN SOURCE'S SLOT
-      scheduleTask(getSlot(sourceRID.getBucketId()),
-          new CreateDestinationVertexAndEdgeAsyncTask(sourceRID, destinationVertexType, destinationVertexKeyNames,
-              destinationVertexKeyValues, edgeType, properties, lightWeight, callback), true,
-          backPressurePercentage);
-
-    } else if (sourceRID == null && destinationRID != null) {
-
-      if (!createVertexIfNotExist)
-        throw new RecordNotFoundException(
-            "Cannot find source vertex with key " + Arrays.toString(sourceVertexKeyNames) + "=" + Arrays.toString(
-                sourceVertexKeyValues), null);
-
-      // ONLY DESTINATION VERTEX EXISTS
-      scheduleTask(getSlot(destinationRID.getBucketId()),
-          new CreateSourceVertexAndEdgeAsyncTask(sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues,
-              destinationRID,
-              edgeType, properties, lightWeight, callback), true, backPressurePercentage);
-
+  /**
+   * Schedules a task on the one worker that creates vertices by key. A callback running on that very worker cannot wait for room in
+   * its own queue, only it drains that queue: when it is full, the head moves to the list the run loop executes first, once the
+   * current task has unwound, and the task takes the freed slot at the tail. Parking the new task there instead would let it, and
+   * every task it goes on to schedule, run ahead of what is already queued, a waitCompletion() marker included.
+   */
+  private void scheduleOnKeyCreator(final CreateEdgeByKeysAsyncTask task) {
+    final AsyncThread[] threads = executorThreads;
+    if (threads != null && threads[KEY_CREATOR_SLOT] == Thread.currentThread()) {
+      final AsyncThread self = threads[KEY_CREATOR_SLOT];
+      while (!scheduleTask(KEY_CREATOR_SLOT, task, false, 0)) {
+        final DatabaseAsyncTask head = self.queue.poll();
+        if (head != null)
+          self.helpDeferredTasks.addLast(head);
+      }
     } else
-      // BOTH VERTICES EXIST
-      newEdge(sourceRID.asVertex(true), edgeType, destinationRID, lightWeight, callback, properties);
+      scheduleTask(KEY_CREATOR_SLOT, task, true, backPressurePercentage);
   }
 
   @Override

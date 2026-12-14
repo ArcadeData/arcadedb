@@ -20,8 +20,8 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -29,6 +29,7 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.schema.Schema;
 
 import java.util.Map;
@@ -86,8 +87,7 @@ public class DropBucketStatement extends DDLStatement {
     }
 
     final Schema schema = database.getSchema();
-    final Bucket bucket = schema.getBucketByName(bucketName);
-    final int fileId = bucket.getFileId();
+    final int fileId = schema.getBucketByName(bucketName).getFileId();
 
     final DocumentType type = schema.getTypeByBucketId(fileId);
     // a bucket that belongs to a type is not one this statement drops: the caller's mistake, answered 400 (issue #12436)
@@ -103,14 +103,14 @@ public class DropBucketStatement extends DDLStatement {
           "Bucket '" + bucketName + "' is an internal bucket of the type '" + keptBy.getName() + "' and cannot be dropped. Use 'DROP TYPE "
               + keptBy.getName() + "' to drop the type with its buckets");
 
-    // The edge-list buckets of a vertex bucket detached from its type are kept by no type, but the vertices still in that bucket point
-    // into them: they go with that bucket (issue #14693), and dropping one on its own lost those edges (issue #14752)
-    final Bucket vertexBucket = schema.getEmbedded().getVertexBucketOfEdgeList(bucket);
+    // The edge-list bucket of a vertex bucket detached from its type is kept by no type any more (issue #14693), but the vertices still
+    // in that bucket point into it: dropping it alone lost their edges (issue #15495). Dropping the vertex bucket takes both with it
+    final String vertexBucket = vertexBucketUsingEdgeLists(database, bucketName);
     if (vertexBucket != null)
       throw new InvalidArgumentException(
-          "Bucket '" + bucketName + "' holds the edge lists of the vertices of bucket '" + vertexBucket.getName()
-              + "' and cannot be dropped on its own. Use 'DROP BUCKET " + Identifier.quote(vertexBucket.getName())
-              + "' to drop it with that bucket");
+          "Bucket '" + bucketName + "' holds the edge lists of the vertices in the bucket '" + vertexBucket
+              + "' and cannot be dropped while that bucket has records. Use 'DROP BUCKET " + vertexBucket
+              + "' to drop the vertex bucket with its edge lists");
 
     // REMOVE CACHE OF COMMAND RESULTS IF ACTIVE
     schema.dropBucket(bucketName);
@@ -123,6 +123,26 @@ public class DropBucketStatement extends DDLStatement {
     result.setProperty("dropped", true);
     rs.add(result);
     return rs;
+  }
+
+  /**
+   * The vertex bucket whose records point into the edge-list bucket {@code bucketName}, or {@code null} if the bucket is not an
+   * edge-list bucket, or its vertex bucket does not exist or holds no record. Asked for a bucket no type keeps: an edge-list bucket
+   * of a vertex bucket detached from its type (issue #15495).
+   */
+  static String vertexBucketUsingEdgeLists(final Database database, final String bucketName) {
+    final String vertexBucket;
+    if (bucketName.endsWith(InternalBucketNaming.Convention.OUT_EDGES.suffix()))
+      vertexBucket = bucketName.substring(0, bucketName.length() - InternalBucketNaming.Convention.OUT_EDGES.suffix().length());
+    else if (bucketName.endsWith(InternalBucketNaming.Convention.IN_EDGES.suffix()))
+      vertexBucket = bucketName.substring(0, bucketName.length() - InternalBucketNaming.Convention.IN_EDGES.suffix().length());
+    else
+      return null;
+
+    if (vertexBucket.isEmpty() || !database.getSchema().existsBucket(vertexBucket))
+      return null;
+
+    return database.countBucket(vertexBucket) > 0 ? vertexBucket : null;
   }
 
   @Override
