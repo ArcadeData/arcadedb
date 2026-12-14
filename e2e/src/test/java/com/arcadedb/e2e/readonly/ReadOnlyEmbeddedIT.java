@@ -55,7 +55,6 @@ class ReadOnlyEmbeddedIT {
   }
 
   @Test
-  @Disabled("https://github.com/ArcadeData/arcadedb/issues/15516")
   void timeSeriesWorksOnReadOnlyMount() {
     assertPassed(ProbeContainers.run(fixture, AccessMode.ro, "check-timeseries", "/data/db"));
   }
@@ -118,10 +117,8 @@ class ReadOnlyEmbeddedIT {
 
   @Test
   void onlyTheFiledDefectsAreTolerated() {
-    assertThat(ProbeContainers.isKnownDefect("x: /data/db/Reading_shard_0.ts.sealed (Read-only file system)")).isTrue();
     assertThat(ProbeContainers.isKnownDefect("Could not write the vector graph manifest '/d/a.vecgraphfp': Read-only file system"))
         .isTrue();
-    assertThat(ProbeContainers.isKnownDefect("/data/db/Reading_shard_0.ts.sealed.tmp: Read-only file system")).isFalse();
     assertThat(ProbeContainers.isKnownDefect("Cannot create /data/db/a.vecgraphfp: Read-only file system")).isFalse();
   }
 
