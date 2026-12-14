@@ -93,9 +93,9 @@ class InListIndexLookupTest extends TestHelper {
 
     final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
     final List<Integer> found = rows("SELECT i FROM T WHERE k IN :l", values);
-    stopwatch.assertStayedUnder(5_000,
+    stopwatch.assertStayedUnder(10_000,
         "600,000 index cursors taken from the head of the pending list in O(1) each, not by shifting the rest"
-            + " (15 s before, 0.7 s after, on a server)");
+            + " (15 s before, 0.7 s after, on a server; a CI runner took 6 s after)");
     assertThat(found).hasSize(ROWS);
   }
 
