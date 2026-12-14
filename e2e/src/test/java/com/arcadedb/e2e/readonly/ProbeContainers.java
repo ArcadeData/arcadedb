@@ -76,8 +76,7 @@ final class ProbeContainers {
 
   // Each entry is a filed defect: remove it together with its fix
   static boolean isKnownDefect(final String logLine) {
-    return logLine.contains(".ts.sealed (Read-only file system)") // #15516
-        || logLine.contains("vector graph manifest") && logLine.contains(".vecgraphfp"); // #15517
+    return logLine.contains(".ts.sealed (Read-only file system)"); // #15516
   }
 
   /** A new volume, mounted at /data, holding the fixture database at {@code databasePath}. */

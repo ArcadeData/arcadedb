@@ -1760,6 +1760,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (!pq.exists() && legacyBasePath != null) {
       final LSMVectorIndexPQFile legacyPQ = new LSMVectorIndexPQFile(legacyBasePath);
       if (legacyPQ.exists()) {
+        if (getDatabase().getMode() == ComponentFile.MODE.READ_ONLY)
+          return legacyPQ;
         try {
           final var targetParent = pq.getFilePath().getParent();
           if (targetParent != null && !Files.exists(targetParent)) {
@@ -5181,7 +5183,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // Persist graph to disk IMMEDIATELY in its own transaction
       // This ensures the graph is available on next database open (fast restart)
-      final LSMVectorIndexGraphFile gf = getOrCreateGraphFile();
+      // A READ_ONLY database owns no file of its directory: the graph stays in memory (issue #15517)
+      final boolean memoryOnly = isDatabaseReadOnly();
+      final LSMVectorIndexGraphFile gf = memoryOnly ? null : getOrCreateGraphFile();
       if (gf == null && staleGraphFileFromCompaction != null)
         // getOrCreateGraphFile() could not create a replacement at all: keep serving this session from the
         // stale, pre-compaction file rather than losing the graph outright. It stays orphaned under its old
@@ -5324,17 +5328,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           }
 
           // Persist Product Quantization if PRODUCT quantization is enabled
-          if (metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null) {
-            if (earlyPq != null && earlyPqVectors != null) {
-              // PQ was already computed for accelerated graph build — just persist it
-              LogManager.instance().log(this, Level.INFO,
-                  "Persisting PQ computed during accelerated graph build for index: %s", indexName);
-              persistProductQuantization(earlyPq, earlyPqVectors, finalActiveVectorIds, certifiedFingerprint, earlyPqStats);
-            } else {
-              buildAndPersistPQ(vectors, finalActiveVectorIds,
-                  vectors.size() == finalActiveVectorIds.length ? certifiedFingerprint : null);
-            }
-          }
+          publishBuiltProductQuantization(vectors, finalActiveVectorIds, certifiedFingerprint, earlyPq, earlyPqVectors, earlyPqStats);
         } catch (final Throwable e) {
           // Throwable, not Exception: an OutOfMemoryError raised anywhere in this block - most likely while
           // persisting a graph large enough that the old graph plus the new one no longer both fit - is an Error,
@@ -5396,9 +5390,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
               e.getMessage());
           // Don't throw - allow the index to continue working, just won't have persisted graph
         }
-      } else {
+      } else if (memoryOnly)
+        publishBuiltProductQuantization(vectors, finalActiveVectorIds, null, earlyPq, earlyPqVectors, earlyPqStats);
+      else
         LogManager.instance().log(this, Level.SEVERE, "PERSIST: graphFile is NULL, cannot persist graph for index: %s", indexName);
-      }
 
       LogManager.instance().log(this, Level.INFO, "Built graph for index: " + indexName);
 
@@ -5509,7 +5504,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private void markGraphManifestUnusable(final Exception cause) {
     final LSMVectorIndexGraphFile gf = graphFile;
-    if (gf != null) {
+    if (gf != null && !isDatabaseReadOnly()) {
       gf.getManifest().markUnusable("index build failed: " + cause);
       gf.discardRecordedGraphBytes();
     }
@@ -6164,7 +6159,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private void discardProductQuantization() {
     this.pqCodes = null;
-    if (pqFile != null && pqFile.deletePQFile())
+    if (pqFile == null)
+      return;
+    if (isDatabaseReadOnly())
+      pqFile.clearPQCache();
+    else if (pqFile.deletePQFile())
       persistedPQKnownStale = false;
   }
 
@@ -6280,6 +6279,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
           "PQ codes of index %s (%d) are not one per ordinal of the map they were built with (%d): published bound to no graph, "
               + "so searches stay exact until a build publishes codes for its own map (issue #10786)", indexName, codes.count(),
           ordinalMap != null ? ordinalMap.length : -1);
+    if (isDatabaseReadOnly()) {
+      // Searched from memory only: the file on disk is left as it is (issue #15517)
+      this.pqCodes = new PQCodes(pq, codes, boundTo, stats);
+      return;
+    }
     try {
       // Which graph these codes were built for, written into the file (issue #10584): the fingerprint certified for the
       // very ordinal map the caller encoded them with, handed over by the caller rather than re-read from the manifest
@@ -6312,6 +6316,20 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // Bound to the map they were encoded with: a search pins the map beside the graph, so a graph published since (a
     // later build, or this build's own graph when the codes are a reopen's) is not walked through them (issue #10786)
     this.pqCodes = new PQCodes(pq, codes, boundTo, stats);
+  }
+
+  /** Publishes the PQ codes of a graph that has just been built, computing them first unless the build already did. */
+  private void publishBuiltProductQuantization(final RandomAccessVectorValues vectors, final int[] ordinalMap,
+      final Long certifiedFingerprint, final ProductQuantization earlyPq, final PQVectors earlyPqVectors,
+      final LSMVectorIndexPQFile.CodebookStats earlyPqStats) {
+    if (metadata.quantizationType != VectorQuantizationType.PRODUCT || pqFile == null)
+      return;
+    if (earlyPq != null && earlyPqVectors != null) {
+      // PQ was already computed for accelerated graph build - just persist it
+      LogManager.instance().log(this, Level.INFO, "Persisting PQ computed during accelerated graph build for index: %s", indexName);
+      persistProductQuantization(earlyPq, earlyPqVectors, ordinalMap, certifiedFingerprint, earlyPqStats);
+    } else
+      buildAndPersistPQ(vectors, ordinalMap, vectors.size() == ordinalMap.length ? certifiedFingerprint : null);
   }
 
   /**
@@ -14634,6 +14652,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
                 graphState);
       }
     }
+  }
+
+  private boolean isDatabaseReadOnly() {
+    return getDatabase().getMode() == ComponentFile.MODE.READ_ONLY;
   }
 
   /**
