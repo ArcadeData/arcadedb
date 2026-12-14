@@ -171,7 +171,9 @@ jobs:
         run: |
           prefix="${RUNNER_OS}-m2-$(date -u +%Y-%m)-"
           echo "prefix=${prefix}" >> "$GITHUB_OUTPUT"
-          echo "key=${prefix}${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}" >> "$GITHUB_OUTPUT"
+          # v2: the key only hashes the POMs and the wrapper and an exact hit is never saved again, so bump this when
+          # "Warm the Maven cache" below fetches something new. The prefix stays, so the old entry still seeds the new one
+          echo "key=${prefix}v2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore Maven repository cache
         id: m2-cache
@@ -198,6 +200,14 @@ jobs:
         run: ./mvnw clean install -Pdocker -DskipTests --batch-mode --errors  --show-version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The install above skips the tests and runs without -Pcoverage, so it never fetched the JaCoCo plugin or the
+      # Surefire test provider: each test job then asked Maven Central for them at the same moment and was answered
+      # with HTTP 429. One small test with coverage on puts both into the cache saved below. After the install, so that
+      # the module resolves its ArcadeDB dependencies from the local repository
+      - name: Warm the Maven cache with the test-time plugins
+        if: steps.m2-cache.outputs.cache-hit != 'true'
+        run: ./mvnw test -Pcoverage -pl network -Dtest=HostUtilTest --batch-mode --errors --show-version
 
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
@@ -239,7 +249,12 @@ jobs:
         run: rm -rf ~/.m2/repository/com/arcadedb
 
       - name: Save Maven repository cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.m2-cache.outputs.cache-hit != 'true'
+        # A push to main writes it. A pull request does so only while no entry of this key version is in its reach (the
+        # one that bumps the version, or the first runs of a month), so that its own test jobs are warm too
+        if: >-
+          steps.m2-cache.outputs.cache-hit != 'true' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && !contains(steps.m2-cache.outputs.cache-matched-key, '-v2-')))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
