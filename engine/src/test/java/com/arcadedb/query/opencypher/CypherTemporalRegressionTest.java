@@ -35,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -680,11 +681,11 @@ class CypherTemporalRegressionTest {
     }
   }
 
-  // Regression: #13816
+  // Regression: #13816, #15494
   /**
-   * Issue #13816: a stored localdatetime was equal to a zoned datetime with the same wall clock, while Neo4j 5.26 keeps
-   * the two temporal types apart: a localdatetime never equals a datetime. The stored value was read as an instant in UTC
-   * and compared by instant, so a filter on a timestamp column matched rows Neo4j does not match.
+   * A localdatetime and a datetime of the query are two types, as in Neo4j. A property nothing declares is different: a
+   * localdatetime, an OffsetDateTime and a DATETIME value are all stored as the same zoneless LocalDateTime, so a stored one
+   * compares with a zoned datetime by instant (read as UTC), a deliberate deviation from Neo4j (issue #15494).
    */
   @Nested
   class LocalDateTimeVsZonedDateTime {
@@ -723,25 +724,19 @@ class CypherTemporalRegressionTest {
     class StoredValues extends Queries {
 
       @Test
-      void aStoredLocalDateTimeNeverEqualsAZonedDateTime() {
+      void aSchemalessStoredLocalDateTimeEqualsTheZonedDateTimeOfTheSameInstant() {
         database.getSchema().createVertexType("Event");
         database.transaction(() -> {
           database.newVertex("Event").set("name", "local", "at", LocalDateTime.of(2024, 1, 15, 12, 30, 45)).save();
-          database.newVertex("Event").set("name", "zoned", "at", ZonedDateTime.of(2024, 1, 15, 12, 30, 45, 0, ZoneOffset.UTC)).save();
+          database.newVertex("Event").set("name", "offset", "at", OffsetDateTime.of(2024, 1, 15, 12, 30, 45, 0, ZoneOffset.UTC))
+              .save();
         });
 
-        // Neo4j 5.26: a localdatetime and a datetime are two types, never equal
-        assertThat(count("MATCH (e:Event) WHERE e.at = " + ZONED + " RETURN count(e) AS c")).isEqualTo(1);
-        assertThat(count("MATCH (e:Event) WHERE e.at = " + LOCAL + " RETURN count(e) AS c")).isEqualTo(1);
-        assertThat(names("MATCH (e:Event) WHERE e.at = " + ZONED + " RETURN e.name AS name")).containsExactly("zoned");
-        assertThat(names("MATCH (e:Event) WHERE e.at = " + LOCAL + " RETURN e.name AS name")).containsExactly("local");
-
-        // The two stored values against each other
-        assertThat(single("MATCH (e:Event) WHERE e.name = 'local' WITH e.at AS at MATCH (f:Event) WHERE f.name = 'zoned' "
-            + "RETURN at = f.at AS v")).isEqualTo(false);
-
-        // A local datetime and a zoned datetime are not comparable either: the row of the local datetime is filtered out
-        assertThat(count("MATCH (e:Event) WHERE e.at < datetime('2024-01-16T12:30:45') RETURN count(e) AS c")).isEqualTo(1);
+        assertThat(names("MATCH (e:Event) WHERE e.at = " + ZONED + " RETURN e.name AS name")).containsExactlyInAnyOrder("local",
+            "offset");
+        assertThat(names("MATCH (e:Event) WHERE e.at = " + LOCAL + " RETURN e.name AS name")).containsExactlyInAnyOrder("local",
+            "offset");
+        assertThat(count("MATCH (e:Event) WHERE e.at < datetime('2024-01-16T12:30:45') RETURN count(e) AS c")).isEqualTo(2);
       }
 
       @Test
