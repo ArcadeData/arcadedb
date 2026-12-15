@@ -18,6 +18,9 @@
  */
 package com.arcadedb.query.opencypher.procedures;
 
+import com.arcadedb.query.opencypher.procedures.coll.CollElements;
+import com.arcadedb.query.opencypher.procedures.coll.CollSplit;
+import com.arcadedb.query.opencypher.procedures.coll.CollZipToRows;
 import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewCreate;
@@ -428,6 +431,9 @@ public final class CypherProcedureRegistry {
 
   private static void registerDbProcedures() {
     register(new DbAwaitIndexes());
+    register(new CollZipToRows());
+    register(new CollSplit());
+    register(new CollElements());
     register(new DbIndexVectorQueryNodes());
     register(new DbIndexVectorQueryRelationships());
     register(new DbIndexFulltextQueryNodes());

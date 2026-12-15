@@ -509,6 +509,10 @@ class WholeNumberArgumentsTest {
     private static final Map<String, Integer> REVIEWED = new TreeMap<>(Map.ofEntries(//
         // the shift count of bitwise.op: Java takes a long count modulo 64, as APOC does; the operands are read through the whole-number helper
         Map.entry("function/bitwise/BitwiseOp#execute: l2i", 3),
+        // the count of a repeated text or of random items: read through the whole-number helper, then bounded (the result length, the range cap)
+        // before the exact conversion
+        Map.entry("function/coll/CollRandomItems#execute: java/lang/Math.toIntExact", 1),
+        Map.entry("function/text/TextRepeat#execute: java/lang/Math.toIntExact", 1),
         // the strict helper itself: parses a TEXT argument, and Integer.parseInt refuses what does not fit
         Map.entry("function/sql/SQLFunctionAbstract#requireWholeIntArgument: java/lang/Integer.parseInt", 1),
         // the vector family's strict helpers: parseInteger (#10611, same shape) and toInt8Code, a (byte) after a range check

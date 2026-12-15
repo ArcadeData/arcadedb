@@ -18,6 +18,21 @@
  */
 package com.arcadedb.function;
 
+import com.arcadedb.function.coll.CollContainsSorted;
+import com.arcadedb.function.coll.CollContainsAllSorted;
+import com.arcadedb.function.coll.CollDifferent;
+import com.arcadedb.function.coll.CollShuffle;
+import com.arcadedb.function.coll.CollRandomItem;
+import com.arcadedb.function.coll.CollRandomItems;
+import com.arcadedb.function.text.TextClean;
+import com.arcadedb.function.text.TextCompareCleaned;
+import com.arcadedb.function.text.TextRepeat;
+import com.arcadedb.function.text.TextSwapCase;
+import com.arcadedb.function.text.TextToUpperCase;
+import com.arcadedb.function.text.TextHexCharAt;
+import com.arcadedb.function.text.TextIndexesOf;
+import com.arcadedb.function.text.TextRegexGroups;
+import com.arcadedb.function.text.TextRegexGroupsByName;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.function.agg.*;
 import com.arcadedb.function.bitwise.BitwiseOp;
@@ -317,6 +332,12 @@ public final class CypherFunctionRegistry {
     register(new CollStdev());
     register(new CollSumLongs());
     register(new CollRunningTotal());
+    register(new CollContainsSorted());
+    register(new CollContainsAllSorted());
+    register(new CollDifferent());
+    register(new CollShuffle());
+    register(new CollRandomItem());
+    register(new CollRandomItems());
   }
 
   private static void registerTextFunctions() {
@@ -351,6 +372,15 @@ public final class CypherFunctionRegistry {
     register(new TextBase64UrlEncode());
     register(new TextBase64UrlDecode());
     register(new TextUrlEncode());
+    register(new TextClean());
+    register(new TextCompareCleaned());
+    register(new TextRepeat());
+    register(new TextSwapCase());
+    register(new TextToUpperCase());
+    register(new TextHexCharAt());
+    register(new TextIndexesOf());
+    register(new TextRegexGroups());
+    register(new TextRegexGroupsByName());
     register(new TextUrlDecode());
   }
 
