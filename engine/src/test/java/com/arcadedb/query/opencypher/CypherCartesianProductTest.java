@@ -335,7 +335,7 @@ class CypherCartesianProductTest {
      * A leaf operator producing {@code rowCount} single-property rows lazily, recording how many rows
      * were actually pulled out of it and how many times its result set was closed.
      */
-    static final class RecordingOperator implements PhysicalOperator {
+    private static final class RecordingOperator implements PhysicalOperator {
       private final String propertyName;
       private final int    rowCount;
       private final double estimatedCost;
