@@ -357,13 +357,28 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
   }
 
   /**
-   * Files first, outside the session: a shard's compaction holds its compaction mutex while it begins a transaction, which takes the
-   * database read lock, and {@link #renameFiles} takes that mutex, so a rename that held the write lock for it would deadlock with
-   * a compaction that is running.
+   * A TIMESERIES type is created under the rules of {@link #checkValidName}, not under those of a document type (a ',' is a name it
+   * can be created with), so those are the rules its rename asks of the new name (issue #14465).
    */
   @Override
-  protected boolean movesFilesInsideSession() {
-    return false;
+  protected void checkRenameTargetName(final String oldName, final String newName) {
+    checkValidName(newName);
+  }
+
+  /**
+   * The rename moves the files inside the session that publishes it, under the database write lock (issue #15037), and a shard's
+   * files move under that shard's rewrite mutex ({@link TimeSeriesEngine#renameFiles}). A compaction, a merge or a downsample holds
+   * that mutex while it takes a database lock, so a rename that took the mutex under the write lock would wait for a compaction
+   * that waits for it. The mutex of every shard is therefore owned first, before the session, the order every rewrite of the sealed
+   * files already follows (issue #13344); the moves inside the session then take it again at no cost.
+   */
+  @Override
+  protected void runRenameHoldingFileRewrites(final Runnable rename) {
+    final TimeSeriesEngine current = engine;
+    if (current == null)
+      rename.run();
+    else
+      current.runOwningEveryShardRewrite(rename);
   }
 
   /**

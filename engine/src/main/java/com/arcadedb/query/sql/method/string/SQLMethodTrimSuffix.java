@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.method.string;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -39,8 +40,9 @@ public class SQLMethodTrimSuffix extends AbstractSQLMethod {
     if (value == null || null == params || null == params[0])
       return value;
 
-    final String strval = value.toString();
-    final String suffix = params[0].toString();
+    final String strval = SQLMethodAsString.toText(value);
+    // The suffix is read as the receiver is: a BINARY argument is its text, not "[B@..." (issue #14950)
+    final String suffix = SQLMethodAsString.toText(params[0]);
 
     if (strval.endsWith(suffix))
       return strval.substring(0,strval.length() - suffix.length());
