@@ -89,3 +89,13 @@ names one property and compares it with a literal, with the comparison rules of 
 * The permissions of an API token are one synthetic group, so a token's `permissions.types.<T>.privileges` take the same format and
   are validated when the token is created.
 * There are no `GRANT`/`DENY` statements: the group document is the administration surface.
+* A user with any record or property read rule cannot build or rebuild an index: `CREATE INDEX`, `REBUILD INDEX` (named, `*`,
+  `statsOnly`), `CHECK DATABASE FIX` and the Java index builders refuse with `SecurityException` before anything changes. An index
+  is shared by every user and its build reads the records through the caller's rules, so it would miss what they hide. Run index
+  maintenance as a user without read rules. Searches and the refresh of an index they trigger are not affected.
+* The change stream judges every subscriber on the stored record, not on what the writer may read: a subscriber denied records
+  where `ssn isNotNull` gets no event for a record with a populated `ssn`, even when the writer cannot see `ssn`.
+* Cost: `count(*)`, `countType` and `countBucket` read every record of the type for these users (O(n) instead of a stored
+  counter), and every edge they read loads both endpoints to evaluate the endpoint rule. Users without rules pay nothing.
+* A record carries its mask as an interned id. The ids are bounded by the combinations of the configured rules; past 65,534
+  distinct masks the overflow id hides every property (fail closed, never a wrap-around).

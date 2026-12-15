@@ -29,14 +29,6 @@ public class VertexIterator extends ResettableIteratorBase<Vertex> {
   private final RID              vertex;
   private final Vertex.DIRECTION direction;
 
-  /** With the vertex and direction of the list walked, so {@link #remove()} can delete the edge of the entry. */
-  public VertexIterator(final DatabaseInternal database, final EdgeSegment current, final RID vertex,
-      final Vertex.DIRECTION direction) {
-    super(database, current);
-    this.vertex = vertex;
-    this.direction = direction;
-  }
-
   // The entry hasNext() looked ahead to, for a user with a read rule: the walk must know there is a vertex to hand out before it says so,
   // because the entries that lead to a record the user may not read are passed over
   private Vertex      pending;
@@ -45,6 +37,14 @@ public class VertexIterator extends ResettableIteratorBase<Vertex> {
   private int         pendingEnd;
   private RID         pendingEdge;
   private RID         pendingVertex;
+
+  /** With the vertex and direction of the list walked, so {@link #remove()} can delete the edge of the entry. */
+  public VertexIterator(final DatabaseInternal database, final EdgeSegment current, final RID vertex,
+      final Vertex.DIRECTION direction) {
+    super(database, current);
+    this.vertex = vertex;
+    this.direction = direction;
+  }
 
   @Override
   public boolean hasNext() {

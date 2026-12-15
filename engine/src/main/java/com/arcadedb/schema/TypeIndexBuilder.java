@@ -50,6 +50,7 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.lsm.LSMTreeIndexBulkLoader;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.nio.file.Path;
@@ -394,6 +395,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     built = false;
     builtInCallerTransaction = false;
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    SecurityHelper.requireUnfilteredIndexBuild(database);
 
     // Checked before the existing-index lookup below, which needs the requested index type to decide whether an index
     // already on those properties covers the request.

@@ -27,7 +27,6 @@ import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.HiddenProperties;
-import com.arcadedb.security.PropertyMask;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
@@ -683,8 +682,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     } else {
       int i = 0;
       for (final Map.Entry<String, Object> entry : map.entrySet()) {
-        if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, entry.getKey())
-            || printMask != 0 && HiddenProperties.hides(printMask, entry.getKey()))
+        if (hidesFromValidationMessage(entry.getKey()))
           continue;
         if (i > 0)
           result.append(',');
@@ -771,16 +769,12 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   /**
-   * Installs the mask of the properties the user this record was read for may not read ({@code null} for none), see
-   * {@code ImmutableDocument.setHiddenMask}. The properties stay in the record, which is saved with them, and are hidden from
-   * every accessor, so a hidden value is neither returned by a statement that updates the record nor copied by one into a property
-   * the user can read. The engine's own consumers of the content (serialization, indexes, validation) read it through
+   * Installs the {@link HiddenProperties} id of the mask of the properties the user this record was read for may not read (0 for
+   * none), see {@code ImmutableDocument.setHiddenSet}. The properties stay in the record, which is saved with them, and are hidden
+   * from every accessor, so a hidden value is neither returned by a statement that updates the record nor copied by one into a
+   * property the user can read. The engine's own consumers of the content (serialization, indexes, validation) read it through
    * {@link #propertiesAsMapForStorage()} and {@link #unmasked()}.
    */
-  public void setHiddenMask(final PropertyMask mask) {
-    hiddenSet = mask == null ? 0 : HiddenProperties.intern(mask);
-  }
-
   void setHiddenSet(final char hiddenSet) {
     this.hiddenSet = hiddenSet;
   }
@@ -819,6 +813,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     copy.map = new LinkedHashMap<>(map);
     copy.printMask = hiddenSet;
     return copy;
+  }
+
+  /** True when a mask hides the property from the user this record (or the record an {@link #unmasked()} copy stands for) was read for. */
+  boolean hidesFromValidationMessage(final String name) {
+    return hiddenSet != 0 && HiddenProperties.hides(hiddenSet, name) || printMask != 0 && HiddenProperties.hides(printMask, name);
   }
 
   /** An empty record of this kind, with the identity {@link #unmasked()} gives its copy; an edge keeps its endpoints, which key indexes. */

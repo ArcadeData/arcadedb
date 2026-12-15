@@ -68,9 +68,10 @@ class TypeAccessPolicyTest extends TestHelper {
   void conditionalGrantExposesOnlyMatchingRecordsAndUnknownDoesNotGrant() {
     final TypeAccessPolicy p = policy(false,
         "{\"effect\":\"grant\",\"action\":\"readRecord\",\"where\":{\"property\":\"level\",\"operator\":\"in\",\"value\":[\"PUBLIC\",\"INTERNAL\"]}}");
-    assertThat(p.hasConditionalReadGrant()).isTrue();
-    assertThat(policy(true, DENY_SECRET).hasConditionalReadGrant()).isFalse();
     assertThat(p.grantsRead()).isTrue();
+    // a conditional deny alone, without readRecord in the access array, grants nothing
+    assertThat(policy(false, DENY_SECRET).grantsRead()).isFalse();
+    assertThat(policy(false, DENY_SECRET).canRead(doc().set("secret", false))).isFalse();
     assertThat(p.hasRecordReadRules()).isTrue();
     assertThat(p.canRead(doc().set("level", "PUBLIC"))).isTrue();
     assertThat(p.canRead(doc().set("level", "SECRET"))).isFalse();
@@ -119,8 +120,8 @@ class TypeAccessPolicyTest extends TestHelper {
   void denyListHidesNamedPropertiesOnly() {
     final TypeAccessPolicy p = policy(true, "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"ssn\",\"salary\"]}");
     assertThat(p.hasPropertyReadRules()).isTrue();
-    assertThat(p.hiddenProperties(doc().set("name", "x").set("ssn", "1").set("salary", 2))).containsExactlyInAnyOrder("ssn", "salary");
-    assertThat(p.hiddenProperties(doc().set("name", "x"))).isNull();
+    assertThat(p.hiddenNames(doc().set("name", "x").set("ssn", "1").set("salary", 2))).containsExactlyInAnyOrder("ssn", "salary");
+    assertThat(p.hiddenNames(doc().set("name", "x"))).isNull();
     assertThat(p.mayHide("ssn")).isTrue();
     assertThat(p.mayHide("name")).isFalse();
   }
@@ -138,9 +139,9 @@ class TypeAccessPolicyTest extends TestHelper {
     final TypeAccessPolicy p = policy(true,
         "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"name\"]}",
         "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"address\"],\"where\":{\"property\":\"public\",\"operator\":\"=\",\"value\":true}}");
-    final Set<String> open = p.hiddenProperties(doc().set("name", "x").set("address", "a").set("public", true));
+    final Set<String> open = p.hiddenNames(doc().set("name", "x").set("address", "a").set("public", true));
     assertThat(open).containsExactly("public");
-    final Set<String> closed = p.hiddenProperties(doc().set("name", "x").set("address", "a").set("public", false));
+    final Set<String> closed = p.hiddenNames(doc().set("name", "x").set("address", "a").set("public", false));
     assertThat(closed).containsExactlyInAnyOrder("address", "public");
     // a conditional grant does not let the property through for sure, so it may be hidden
     assertThat(p.mayHide("address")).isTrue();
@@ -150,15 +151,15 @@ class TypeAccessPolicyTest extends TestHelper {
   void propertyDenyWithConditionFailsClosed() {
     final TypeAccessPolicy p = policy(true,
         "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"ssn\"],\"where\":{\"property\":\"vip\",\"operator\":\"=\",\"value\":true}}");
-    assertThat(p.hiddenProperties(doc().set("ssn", "1").set("vip", true))).containsExactly("ssn");
-    assertThat(p.hiddenProperties(doc().set("ssn", "1").set("vip", false))).isNull();
-    assertThat(p.hiddenProperties(doc().set("ssn", "1"))).containsExactly("ssn");
+    assertThat(p.hiddenNames(doc().set("ssn", "1").set("vip", true))).containsExactly("ssn");
+    assertThat(p.hiddenNames(doc().set("ssn", "1").set("vip", false))).isNull();
+    assertThat(p.hiddenNames(doc().set("ssn", "1"))).containsExactly("ssn");
   }
 
   @Test
   void starCoversEveryProperty() {
     final TypeAccessPolicy p = policy(true, "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"*\"]}");
-    assertThat(p.hiddenProperties(doc().set("a", 1).set("b", 2))).containsExactlyInAnyOrder("a", "b");
+    assertThat(p.hiddenNames(doc().set("a", 1).set("b", 2))).containsExactlyInAnyOrder("a", "b");
     assertThat(p.mayHide("anything")).isTrue();
   }
 
@@ -218,5 +219,118 @@ class TypeAccessPolicyTest extends TestHelper {
     assertThat(HiddenProperties.hides(HiddenProperties.HIDE_ALL, "anything")).isTrue();
     // interning the same mask twice is one id; a mask that hides nothing in particular is not the denyAll one
     assertThat(HiddenProperties.intern(mask)).isEqualTo(HiddenProperties.intern(p.maskOf(doc().set("zz", 1)))).isNotEqualTo((char) 0);
+    assertThat(p.maskIdOf(doc().set("a", 1))).isEqualTo(HiddenProperties.intern(mask));
+  }
+
+  private static final String DENY_SSN_OF_VIP =
+      "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"ssn\"],\"where\":{\"property\":\"vip\",\"operator\":\"=\",\"value\":true}}";
+
+  @Test
+  void alternatingMatchesNeverReuseTheMaskOfAnotherCombination() {
+    final TypeAccessPolicy p = policy(true, DENY_SSN_OF_VIP,
+        "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"*\"]}",
+        "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"salary\"],\"where\":{\"property\":\"low\",\"operator\":\"=\",\"value\":false}}");
+    for (int round = 0; round < 3; round++) {
+      assertThat(p.hiddenNames(doc().set("ssn", "1").set("salary", 1).set("vip", true).set("low", true))).containsExactly("ssn");
+      assertThat(p.hiddenNames(doc().set("ssn", "1").set("salary", 1).set("vip", false).set("low", true))).isNull();
+      assertThat(p.hiddenNames(doc().set("ssn", "1").set("salary", 1).set("vip", false).set("low", false))).containsExactly("salary");
+      assertThat(p.hiddenNames(doc().set("ssn", "1").set("salary", 1).set("vip", true).set("low", false)))
+          .containsExactlyInAnyOrder("ssn", "salary");
+
+      final char vip = p.maskIdOf(doc().set("vip", true).set("low", true));
+      final char none = p.maskIdOf(doc().set("vip", false).set("low", true));
+      assertThat(HiddenProperties.hides(vip, "ssn")).isTrue();
+      assertThat(HiddenProperties.hides(vip, "salary")).isFalse();
+      // the whitelist grants everything and no deny matches: the mask hides nothing
+      assertThat(p.maskOf(doc().set("vip", false).set("low", true)).hides("ssn")).isFalse();
+      assertThat(HiddenProperties.hides(none, "ssn")).isFalse();
+    }
+  }
+
+  @Test
+  void aMissingOrNullConditionOperandDeniesButDoesNotGrant() {
+    final TypeAccessPolicy deny = policy(true, DENY_SSN_OF_VIP);
+    assertThat(deny.maskIdOf(doc().set("vip", false))).isEqualTo((char) 0);
+    assertThat(deny.maskIdOf(doc())).isNotEqualTo((char) 0);
+    assertThat(deny.maskIdOf(doc().set("vip", null))).isNotEqualTo((char) 0);
+    assertThat(deny.maskIdOf(doc().set("vip", false))).isEqualTo((char) 0);
+    assertThat(HiddenProperties.hides(deny.maskIdOf(doc()), "ssn")).isTrue();
+
+    final TypeAccessPolicy grant = policy(true, "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"name\"]}",
+        "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"address\"],\"where\":{\"property\":\"public\",\"operator\":\"=\",\"value\":true}}");
+    assertThat(HiddenProperties.hides(grant.maskIdOf(doc().set("public", true)), "address")).isFalse();
+    assertThat(HiddenProperties.hides(grant.maskIdOf(doc()), "address")).isTrue();
+    assertThat(HiddenProperties.hides(grant.maskIdOf(doc().set("public", null)), "address")).isTrue();
+    assertThat(HiddenProperties.hides(grant.maskIdOf(doc().set("public", true)), "address")).isFalse();
+    assertThat(HiddenProperties.hides(grant.maskIdOf(doc()), "name")).isFalse();
+  }
+
+  @Test
+  void denyAllAndWhitelistMasksCarryTheirIds() {
+    final TypeAccessPolicy denyAll = policy(true, "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"*\"]}");
+    final char all = denyAll.maskIdOf(doc());
+    assertThat(all).isNotEqualTo((char) 0);
+    assertThat(HiddenProperties.hides(all, "anything")).isTrue();
+
+    final TypeAccessPolicy whitelist = policy(true, "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"name\"]}");
+    final char only = whitelist.maskIdOf(doc());
+    assertThat(HiddenProperties.hides(only, "name")).isFalse();
+    assertThat(HiddenProperties.hides(only, "other")).isTrue();
+    assertThat(only).isNotEqualTo(all);
+
+    // no property rule: nothing to mask
+    assertThat(policy(true, DENY_SECRET).maskIdOf(doc())).isEqualTo((char) 0);
+    assertThat(policy(true, DENY_SECRET).maskOf(doc())).isNull();
+  }
+
+  /** {@code count} property denies, the {@code i}-th hiding {@code p<i>} when {@code f<i>} is true. */
+  private static TypeAccessPolicy flaggedDenies(final int count) {
+    final String[] privileges = new String[count];
+    for (int i = 0; i < count; i++)
+      privileges[i] = "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"p" + i + "\"],\"where\":{\"property\":\"f" + i
+          + "\",\"operator\":\"=\",\"value\":true}}";
+    return policy(true, privileges);
+  }
+
+  private MutableDocument flagged(final int count, final int set) {
+    final MutableDocument d = doc();
+    for (int i = 0; i < count; i++)
+      d.set("f" + i, i == set);
+    return d;
+  }
+
+  @Test
+  void theLastRulesOfLargePoliciesKeepTheirOwnResult() {
+    // 64 rules: the last one is the sign bit of the cached key
+    final TypeAccessPolicy sixtyFour = flaggedDenies(64);
+    for (final int set : new int[] { 63, 62, 63, 0, 63, -1 }) {
+      final char id = sixtyFour.maskIdOf(flagged(64, set));
+      final PropertyMask mask = sixtyFour.maskOf(flagged(64, set));
+      if (set < 0) {
+        assertThat(id).isEqualTo((char) 0);
+        assertThat(mask).isNull();
+        continue;
+      }
+      for (final int probe : new int[] { 0, 62, 63 }) {
+        assertThat(HiddenProperties.hides(id, "p" + probe)).as("set %s probe %s", set, probe).isEqualTo(probe == set);
+        assertThat(mask.hides("p" + probe)).isEqualTo(probe == set);
+      }
+    }
+
+    // 65 rules: past the key, evaluated in full every time
+    final TypeAccessPolicy sixtyFive = flaggedDenies(65);
+    for (final int set : new int[] { 64, 63, 64, -1, 64 }) {
+      final char id = sixtyFive.maskIdOf(flagged(65, set));
+      final PropertyMask mask = sixtyFive.maskOf(flagged(65, set));
+      if (set < 0) {
+        assertThat(id).isEqualTo((char) 0);
+        assertThat(mask).isNull();
+        continue;
+      }
+      for (final int probe : new int[] { 0, 63, 64 }) {
+        assertThat(HiddenProperties.hides(id, "p" + probe)).as("set %s probe %s", set, probe).isEqualTo(probe == set);
+        assertThat(mask.hides("p" + probe)).isEqualTo(probe == set);
+      }
+    }
   }
 }

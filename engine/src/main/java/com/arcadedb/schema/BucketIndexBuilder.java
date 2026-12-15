@@ -26,6 +26,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.Arrays;
 import java.util.List;
@@ -112,6 +113,7 @@ public class BucketIndexBuilder extends IndexBuilder<Index> {
   @Override
   public Index create() {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    SecurityHelper.requireUnfilteredIndexBuild(database);
 
     // The FOURTH way into a bucket scan, and the one issue #6281's first pass missed. TypeIndexBuilder holds the same
     // quiescence before delegating to LocalSchema, and so does REBUILD INDEX - but this builder is reachable on its

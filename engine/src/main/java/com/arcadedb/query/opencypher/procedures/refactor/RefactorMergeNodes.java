@@ -581,6 +581,14 @@ public class RefactorMergeNodes implements CypherProcedure {
         ((List<Edge>) existing).add(edge);
     }
 
+    // EVERY RELATIONSHIP A COLLAPSE MERGES OR DELETES, THE ONE THAT STAYS INCLUDED, IS CHECKED BEFORE ANYTHING IS CHANGED: A PROPERTY
+    // THE USER MAY NOT READ WOULD BE LOST WITH THE EDGE THAT HELD IT, OR MERGED INTO ONE IT CANNOT SEE
+    if (anyGroupOfTwo)
+      for (final Object group : groups.values())
+        if (group instanceof List<?> members)
+          for (final Object member : members)
+            SecurityHelper.requireFullyReadable((Edge) member, "merge relationships");
+
     if (loopsToDrop != null)
       for (int i = loopsToDrop.size() - 1; i >= 0; i--)
         deleteOrRefuse(database, loopsToDrop.get(i));

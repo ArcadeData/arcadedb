@@ -28,7 +28,6 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.security.HiddenProperties;
-import com.arcadedb.security.PropertyMask;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Interruptions;
@@ -634,12 +633,12 @@ public class ImmutableDocument extends BaseDocument {
   }
 
   /**
-   * Installs the mask of the properties the user this record was read for may not read ({@code null} for none), see
-   * {@code LocalDatabase.applyReadPolicy}. It hides them from every accessor, and {@link #modify()} leaves them out of the mutable
-   * copy, so a hidden value can be read neither directly nor through a statement that copies one property into another.
+   * Installs the {@link HiddenProperties} id of the mask of the properties the user this record was read for may not read (0 for
+   * none), see {@code LocalDatabase.applyReadPolicy}. It hides them from every accessor, and {@link #modify()} leaves them out of the
+   * mutable copy, so a hidden value can be read neither directly nor through a statement that copies one property into another.
    */
-  public void setHiddenMask(final PropertyMask mask) {
-    hiddenSet = mask == null ? 0 : HiddenProperties.intern(mask);
+  void setHiddenSet(final char hiddenSet) {
+    this.hiddenSet = hiddenSet;
   }
 
   /** Whether a mask hides some of the properties of this record. */

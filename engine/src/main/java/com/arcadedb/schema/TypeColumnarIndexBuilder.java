@@ -27,6 +27,7 @@ import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.columnar.ColumnarIndexFactoryHandler;
 import com.arcadedb.index.columnar.HierarchyDefinition;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.HashSet;
@@ -103,6 +104,7 @@ public class TypeColumnarIndexBuilder extends TypeIndexBuilder {
   @Override
   public TypeIndex create() {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    SecurityHelper.requireUnfilteredIndexBuild(database);
     ColumnarIndexFactoryHandler.checkDefinition(unique, metadata.propertyNames);
 
     final LocalDocumentType type = database.getSchema().getEmbedded().getType(metadata.typeName);

@@ -1125,6 +1125,18 @@ public class DocumentValidator {
    */
   private static boolean validateFieldInternal(final MutableDocument document, final Property p, final long regexDeadline)
       throws ValidationException {
+    try {
+      return checkField(document, p, regexDeadline);
+    } catch (final ValidationException e) {
+      if (!document.hidesFromValidationMessage(p.getName()))
+        throw e;
+      // A PROPERTY THE USER MAY NOT READ: KEEP THE KIND, NEVER THE MESSAGE, WHICH CAN QUOTE THE STORED VALUE
+      throw validationException(document.getType(), p, e.getKind(), "failed validation");
+    }
+  }
+
+  private static boolean checkField(final MutableDocument document, final Property p, final long regexDeadline)
+      throws ValidationException {
     boolean deferred = false;
 
     final ExistenceConstraint unmetExistence = unmetExistenceConstraint(document, p);

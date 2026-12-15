@@ -120,7 +120,6 @@ import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
-import com.arcadedb.security.PropertyMask;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.TypeAccessPolicy;
@@ -156,8 +155,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -2227,7 +2226,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
               "User '" + user.getName() + "' may not change property '" + record.getTypeName() + "." + name + "'");
       }
     // the mask follows the record as it is stored now, also on an instance that did not come from a masked read
-    record.setHiddenMask(policy.maskOf(stored));
+    record.setHiddenSet(policy.maskIdOf(stored));
 
     if (policy.hasPropertyUpdateRules()) {
       final Set<String> names = new HashSet<>(record.propertiesAsMapForStorage().keySet());
@@ -4880,9 +4879,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (policy != null) {
       // A RELOAD READS AGAIN A RECORD THAT ALREADY CARRIES A MASK: THE CONDITIONS MUST SEE THE STORED VALUES, NOT WHAT THE LAST MASK LEFT
       if (result instanceof final ImmutableDocument immutable)
-        immutable.setHiddenMask(null);
+        immutable.setHiddenSet((char) 0);
       if (original != result && original instanceof final ImmutableDocument immutableOriginal)
-        immutableOriginal.setHiddenMask(null);
+        immutableOriginal.setHiddenSet((char) 0);
       if (!policy.canRead(document))
         return null;
     }
@@ -4897,11 +4896,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
 
     if (policy != null) {
-      final PropertyMask mask = policy.maskOf(document);
+      final char maskId = policy.maskIdOf(document);
       if (result instanceof final ImmutableDocument immutable)
-        immutable.setHiddenMask(mask);
+        immutable.setHiddenSet(maskId);
       if (original != result && original instanceof final ImmutableDocument immutableOriginal)
-        immutableOriginal.setHiddenMask(mask);
+        immutableOriginal.setHiddenSet(maskId);
     }
     return result;
   }

@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeEntryRIDIterator;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -427,6 +428,139 @@ class FineGrainedGraphAdjacencyTest {
     unrestrict();
     assertThat(sql("SELECT count(*) AS c FROM Post WHERE name IN ['c','e']")).isZero();
     assertThat(vertex(ridF).countEdges(Vertex.DIRECTION.IN, "E")).isZero();
+  }
+
+  private static final String DENY_NOTE = "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"note\"]}";
+
+  /**
+   * A unidirectional type U: {@code x -U-> c} hidden by its own property (c holds no trace of it), {@code e -U-> f} readable, so the type
+   * has a visible edge and is not left out of the incoming scan.
+   */
+  private void addUnidirectionalEdges() {
+    database.getSchema().buildEdgeType().withName("U").withBidirectional(false).create().createProperty("hid", Type.BOOLEAN);
+    database.transaction(() -> {
+      vertex(ridX).modify().newEdge("U", vertex(ridC), "hid", true);
+      vertex(ridE).modify().newEdge("U", vertex(ridF), "hid", false);
+    });
+  }
+
+  private void restrictWithUnidirectional() {
+    PolicyTestUser.forDatabase(database).type("Post", ALL, DENY_SECRET).type("K", ALL, DENY_HIDDEN).type("U", ALL, DENY_HIDDEN).bind();
+  }
+
+  @Test
+  void aHiddenIncomingUnidirectionalEdgeRefusesMoveRelabelAndMerge() {
+    database.getSchema().createVertexType("Archive");
+    addUnidirectionalEdges();
+    final String[] operations = {
+        "sql:MOVE VERTEX (SELECT FROM Post WHERE name = 'c') TO TYPE:Archive",
+        "opencypher:MATCH (n:Post {name:'c'}) SET n:Extra",
+        "opencypher:MATCH (d:Post {name:'d'}), (c:Post {name:'c'}) CALL apoc.refactor.mergeNodes([d, c]) YIELD node RETURN node" };
+
+    for (final boolean primed : new boolean[] { false, true })
+      for (final String operation : operations) {
+        final String language = operation.substring(0, operation.indexOf(':'));
+        final String command = operation.substring(operation.indexOf(':') + 1);
+        final RID unrelated = primed ? createIsolatedPost() : null;
+
+        restrictWithUnidirectional();
+        assertThatThrownBy(() -> database.transaction(() -> {
+          // deleting another vertex first fills the transaction's lookup of incoming unidirectional edges
+          if (unrelated != null)
+            vertex(unrelated).delete();
+          database.command(language, command).close();
+        })).as("%s (primed: %s)", command, primed).hasMessageContaining("may not read");
+
+        unrestrict();
+        assertThat(vertex(ridC).getString("name")).isEqualTo("c");
+        assertThat(sql("SELECT count(*) AS c FROM U WHERE @out = " + ridX + " AND @in = " + ridC + " AND hid = true")).as(command)
+            .isEqualTo(1);
+        assertThat(sql("SELECT count(*) AS c FROM Archive")).isZero();
+        assertThat(cypher("MATCH (n:Extra) RETURN count(n) AS c")).isZero();
+      }
+  }
+
+  private RID createIsolatedPost() {
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = post("z", false).getIdentity());
+    return rid[0];
+  }
+
+  @Test
+  void aMaskedPropertyOnACopiedEdgeRefusesTheMoveBeforeTheOriginalIsDeleted() {
+    database.getSchema().createVertexType("Archive");
+    database.transaction(() -> database.command("sql", "UPDATE E SET note = 'kept' WHERE @out = " + ridE).close());
+    PolicyTestUser.forDatabase(database).type("Post", ALL, DENY_SECRET).type("E", ALL, DENY_NOTE).bind();
+
+    database.begin();
+    try {
+      assertThatThrownBy(() -> vertex(ridE).moveToType("Archive")).hasMessageContaining("may not read");
+      // the caller owns the transaction: nothing was deleted before the refusal
+      assertThat(vertex(ridE).getString("name")).isEqualTo("e");
+      assertThat(vertex(ridE).countEdges(Vertex.DIRECTION.OUT, "E")).isEqualTo(1);
+      assertThat(sql("SELECT count(*) AS c FROM Archive")).isZero();
+    } finally {
+      database.rollback();
+    }
+
+    unrestrict();
+    assertThat(cypher("MATCH (e:Post {name:'e'})-[r:E {note:'kept'}]->(f:Post {name:'f'}) RETURN count(r) AS c")).isEqualTo(1);
+  }
+
+  @Test
+  void mergeRelsIsRefusedWhenAParallelEdgeOfTheSurvivorHasAMaskedProperty() {
+    database.transaction(() -> {
+      database.command("sql", "UPDATE E SET note = 'first' WHERE @out = " + ridE).close();
+      vertex(ridE).modify().newEdge("E", vertex(ridF), "note", "second");
+    });
+    final String merge =
+        "MATCH (e:Post {name:'e'}), (c:Post {name:'c'}) CALL apoc.refactor.mergeNodes([e, c], {mergeRels:true}) YIELD node RETURN node";
+
+    PolicyTestUser.forDatabase(database).type("Post", ALL, DENY_SECRET).type("E", ALL, DENY_NOTE).bind();
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", merge).close()))
+        .hasMessageContaining("may not read");
+
+    unrestrict();
+    assertThat(sql("SELECT count(*) AS c FROM Post WHERE name IN ['c','e']")).isEqualTo(2);
+    final List<String> notes = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "SELECT note FROM E WHERE @out = " + ridE + " ORDER BY note")) {
+      while (rs.hasNext())
+        notes.add(rs.next().getProperty("note"));
+    }
+    assertThat(notes).containsExactly("first", "second");
+
+    // an unrestricted user may merge them
+    database.transaction(() -> database.command("opencypher", merge).close());
+    assertThat(vertex(ridE).countEdges(Vertex.DIRECTION.OUT, "E")).isEqualTo(1);
+  }
+
+  @Test
+  void aNeighbourTheDeleteCascadeWroteIsNotServedUnfilteredFromTheTransactionCache() {
+    restrict();
+    database.begin();
+    try {
+      // a's relationships include hidden ones to s: the cascade rewrites s's lists with the read rules suspended
+      vertex(ridA).delete();
+      assertThatThrownBy(() -> database.lookupByRID(ridS, true)).isInstanceOf(RecordNotFoundException.class);
+      assertThat(database.existsRecord(ridS)).isFalse();
+      assertThat(sql("SELECT count(*) AS c FROM Post WHERE name = 's'")).isZero();
+    } finally {
+      database.rollback();
+    }
+  }
+
+  @Test
+  void aNeighbourTheDeleteCascadeWroteKeepsItsMaskInTheTransactionCache() {
+    PolicyTestUser.forDatabase(database).type("Post", ALL, DENY_SECRET, DENY_NOTE.replace("note", "name")).bind();
+    database.begin();
+    try {
+      vertex(ridE).delete();
+      final Vertex f = vertex(ridF);
+      assertThat(f.has("name")).isFalse();
+      assertThat(f.toJSON().has("name")).isFalse();
+    } finally {
+      database.rollback();
+    }
   }
 
   @Test

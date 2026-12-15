@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -302,6 +303,74 @@ class FineGrainedPropertyAccessTest {
 
     final Result r = rows("SELECT @this.size() AS s FROM Person WHERE name = 'n1'").getFirst();
     assertThat((Integer) r.getProperty("s")).isEqualTo(person("n1").getPropertyNames().size());
+  }
+
+  @Test
+  void aHiddenPropertyFailingItsMaxIsReportedWithoutItsValue() {
+    // stored salary=10, then a lowered MAX the record no longer meets: the Java API does not re-check existing records
+    database.getSchema().getType("Person").getProperty("salary").setMax("5");
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "UPDATE Person SET name = 'renamed' WHERE name = 'n1'").close()))
+        .satisfies(e -> {
+          final ValidationException v = validationCause(e);
+          assertThat(v.getKind()).isEqualTo(ValidationException.Kind.MAX);
+          assertThat(v.getMessage()).contains("Person.salary").contains("failed validation");
+          for (Throwable t = e; t != null; t = t.getCause())
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("10").doesNotContain("greater");
+        });
+
+    PolicyTestUser.unbind(database);
+    final Result r = rows("SELECT FROM Person WHERE @rid = " + ridOne).getFirst();
+    assertThat((String) r.getProperty("name")).isEqualTo("n1");
+    assertThat((Integer) r.getProperty("salary")).isEqualTo(10);
+  }
+
+  @Test
+  void aHiddenPropertyFailingItsRegexpIsReportedWithoutItsValue() {
+    database.transaction(() -> database.command("sql", "UPDATE Person SET ssn = 'SENTINEL-ZQX' WHERE name = 'n1'").close());
+    database.getSchema().getType("Person").getProperty("ssn").setRegexp("[0-9]+");
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "UPDATE Person SET name = 'renamed' WHERE name = 'n1'").close()))
+        .satisfies(e -> {
+          final ValidationException v = validationCause(e);
+          assertThat(v.getKind()).isEqualTo(ValidationException.Kind.REGEXP);
+          assertThat(v.getMessage()).contains("Person.ssn").contains("failed validation");
+          for (Throwable t = e; t != null; t = t.getCause())
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("SENTINEL-ZQX").doesNotContain("[0-9]+");
+        });
+
+    PolicyTestUser.unbind(database);
+    final Result r = rows("SELECT FROM Person WHERE @rid = " + ridOne).getFirst();
+    assertThat((String) r.getProperty("name")).isEqualTo("n1");
+    assertThat((String) r.getProperty("ssn")).isEqualTo("SENTINEL-ZQX");
+  }
+
+  @Test
+  void aVisiblePropertyFailingItsRegexpKeepsItsDetailButNotTheHiddenValues() {
+    database.transaction(() -> database.command("sql", "UPDATE Person SET ssn = 'SENTINEL-ZQX' WHERE name = 'n1'").close());
+    database.getSchema().getType("Person").getProperty("copy").setRegexp("[0-9]+");
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "UPDATE Person SET copy = 'letters' WHERE name = 'n1'").close()))
+        .satisfies(e -> {
+          final ValidationException v = validationCause(e);
+          assertThat(v.getKind()).isEqualTo(ValidationException.Kind.REGEXP);
+          assertThat(v.getMessage()).contains("does not match the regular expression").contains("letters");
+          for (Throwable t = e; t != null; t = t.getCause())
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("SENTINEL-ZQX").doesNotContain("salary");
+        });
+  }
+
+  private static ValidationException validationCause(final Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause())
+      if (t instanceof ValidationException v)
+        return v;
+    throw new AssertionError("no ValidationException in " + e, e);
   }
 
   @Test

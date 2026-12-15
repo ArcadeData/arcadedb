@@ -298,7 +298,8 @@ public class WebSocketEventBus {
           payload = restrictedPayload(subscription, event, recordDatabase, bucketId, json);
           if (payload == null)
             return;
-          if (payload != json) {
+          // String.equals answers the shared instance by identity, so this costs nothing when no rule applied
+          if (!payload.equals(json)) {
             payloadSize = WebSocketFrameSender.utf8Length(payload);
             payloadCallback = callbackFor.apply(payloadSize);
           }
@@ -431,8 +432,9 @@ public class WebSocketEventBus {
       final int bucketId, final String shared) {
     try {
       final ServerSecurityUser current = revalidatedUser(subscription.getChannel());
+      // RESTRICTED WAS DECIDED FOR A PRINCIPAL: ONE THAT CANNOT BE RESOLVED NOW GETS NOTHING, NOT THE UNFILTERED PAYLOAD
       if (current == null)
-        return shared;
+        return null;
       final SecurityDatabaseUser user = current.getDatabaseUser(database);
 
       final Record record = event.getRecord();

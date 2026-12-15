@@ -30,6 +30,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.HashSet;
 import java.util.Iterator;
@@ -207,6 +208,9 @@ public class CheckDatabaseStatement extends SimpleExecStatement {
               + ": it repairs the database whatever the user's per-type grants, so it requires the '"
               + DATABASE_ACCESS.UPDATE_SCHEMA.name + "' database permission. CHECK DATABASE without FIX and COMPRESS only reports");
     }
+    // FIX rebuilds indexes from a scan of the records
+    if (fix)
+      SecurityHelper.requireUnfilteredIndexBuild(context.getDatabase());
   }
 
   /**

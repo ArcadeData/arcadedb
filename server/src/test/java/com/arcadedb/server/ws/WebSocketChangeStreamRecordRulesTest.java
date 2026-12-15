@@ -19,12 +19,17 @@
 package com.arcadedb.server.ws;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -49,6 +54,9 @@ class WebSocketChangeStreamRecordRulesTest extends BaseGraphServerTest {
   private static final String LINK     = "StreamRuledLink";
   private static final String PLAIN_LINK = "StreamPlainLink";
   private static final String MARKER   = "StreamMarkerDoc";
+  private static final String DENY_GROUP    = "streamDenySsnRecords";
+  private static final String DENY_USER     = "streamDenySsnRecordsUser";
+  private static final String DENY_PASSWORD = "streamDenySsnRecordsPwd1";
   private static final int    QUEUE    = 200;
   private static final int    WAIT_MS  = 5_000;
 
@@ -76,14 +84,29 @@ class WebSocketChangeStreamRecordRulesTest extends BaseGraphServerTest {
       security.dropUser(USER);
     security.createUser(new JSONObject().put("name", USER).put("password", security.encodePassword(PASSWORD))
         .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put(GROUP))));
+
+    // a subscriber that may not read a record with a populated ssn, whatever a writer may read of it
+    final JSONObject denySsnRecords = new JSONObject().put("access", allAccess()).put("privileges", new JSONArray()
+        .put(new JSONObject().put("effect", "deny").put("action", "readRecord")
+            .put("where", new JSONObject().put("property", "ssn").put("operator", "isNotNull"))));
+    new ServerControlPlane(getServer(0)).saveGroup(getDatabaseName(), DENY_GROUP, new JSONObject().put("access", new JSONArray())
+        .put("types", new JSONObject().put("*", new JSONObject().put("access", allAccess())).put(RULED, denySsnRecords)));
+    if (security.existsUser(DENY_USER))
+      security.dropUser(DENY_USER);
+    security.createUser(new JSONObject().put("name", DENY_USER).put("password", security.encodePassword(DENY_PASSWORD))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put(DENY_GROUP))));
   }
 
   @AfterEach
   void dropTypesGroupAndUser() {
     final ServerSecurity security = getServer(0).getSecurity();
+    DatabaseContext.INSTANCE.init((DatabaseInternal) database).setCurrentUser(null);
     if (security.existsUser(USER))
       security.dropUser(USER);
+    if (security.existsUser(DENY_USER))
+      security.dropUser(DENY_USER);
     new ServerControlPlane(getServer(0)).deleteGroup(getDatabaseName(), GROUP);
+    new ServerControlPlane(getServer(0)).deleteGroup(getDatabaseName(), DENY_GROUP);
     for (final String type : new String[] { LINK, PLAIN_LINK, RULED, PLAIN, MARKER })
       database.command("sql", "DROP TYPE " + type + " IF EXISTS UNSAFE");
   }
@@ -143,6 +166,82 @@ class WebSocketChangeStreamRecordRulesTest extends BaseGraphServerTest {
       final List<String> typesRestricted = typesUntilMarker(restricted);
       assertThat(typesRestricted).contains(RULED, PLAIN, PLAIN_LINK).doesNotContain(LINK);
       assertThat(typesUntilMarker(full)).contains(LINK);
+    }
+  }
+
+  @Test
+  void eachSubscriberIsJudgedOnTheStoredRecordNotOnWhatTheWriterMayRead() throws Exception {
+    final RID[] rids = new RID[2];
+    database.transaction(() -> {
+      rids[0] = database.newVertex(RULED).set("name", "populated").set("secret", false).set("ssn", "1").save().getIdentity();
+      rids[1] = database.newVertex(RULED).set("name", "empty").set("secret", false).set("ssn", null).save().getIdentity();
+    });
+
+    try (final WebSocketClientHelper full = client("root", DEFAULT_PASSWORD_FOR_TESTS);
+        final WebSocketClientHelper writer = client(USER, PASSWORD);
+        final WebSocketClientHelper denier = client(DENY_USER, DENY_PASSWORD)) {
+      assertOk(full.send(subscribe()));
+      assertOk(writer.send(subscribe()));
+      assertOk(denier.send(subscribe()));
+
+      // the writer may not read ssn: its own instance of the record does not hold it, the stored record does
+      final ServerSecurityUser writerUser = getServer(0).getSecurity().getUser(USER);
+      DatabaseContext.INSTANCE.init((DatabaseInternal) database).setCurrentUser(writerUser.getDatabaseUser(database));
+      try {
+        database.transaction(() -> {
+          for (final RID rid : rids) {
+            final Vertex loaded = database.lookupByRID(rid, true).asVertex();
+            assertThat(loaded.has("ssn")).isFalse();
+            loaded.modify().set("name", loaded.getString("name") + "-renamed").save();
+          }
+        });
+        database.transaction(() -> database.lookupByRID(rids[0], true).asVertex().delete());
+      } finally {
+        DatabaseContext.INSTANCE.init((DatabaseInternal) database).setCurrentUser(null);
+      }
+      database.transaction(() -> database.newDocument(MARKER).set("name", "last").save());
+
+      final List<JSONObject> seenByFull = changesUntilMarker(full);
+      assertThat(seenByFull).hasSize(4);
+      assertThat(seenByFull.get(0).getJSONObject("record").getString("name")).isEqualTo("populated-renamed");
+      assertThat(seenByFull.get(0).getJSONObject("record").getString("ssn")).isEqualTo("1");
+      assertThat(seenByFull.get(1).getJSONObject("record").getString("name")).isEqualTo("empty-renamed");
+      assertThat(seenByFull.get(2).getString("changeType")).isEqualTo("delete");
+      assertThat(seenByFull.get(2).getJSONObject("record").getString("ssn")).isEqualTo("1");
+
+      final List<JSONObject> seenByWriter = changesUntilMarker(writer);
+      assertThat(seenByWriter).hasSize(4);
+      assertThat(seenByWriter.get(0).getJSONObject("record").getString("name")).isEqualTo("populated-renamed");
+      for (final JSONObject change : seenByWriter)
+        assertThat(change.getJSONObject("record").has("ssn")).as("the hidden property is not in %s", change).isFalse();
+
+      // the record whose ssn is populated is never sent to the subscriber denied it, its update nor its delete; the one with a
+      // genuinely null ssn is
+      final List<JSONObject> seenByDenier = changesUntilMarker(denier);
+      assertThat(seenByDenier).hasSize(2);
+      assertThat(seenByDenier.get(0).getJSONObject("record").getString("name")).isEqualTo("empty-renamed");
+      assertThat(seenByDenier.get(1).getJSONObject("record").getString("@type")).isEqualTo(MARKER);
+    }
+  }
+
+  @Test
+  void twoSavesOfTheSameInstanceAreSentAsTheyWereSaved() throws Exception {
+    try (final WebSocketClientHelper full = client("root", DEFAULT_PASSWORD_FOR_TESTS)) {
+      assertOk(full.send(subscribe()));
+
+      database.begin();
+      final MutableVertex vertex = database.newVertex(RULED).set("name", "first").set("secret", false).save();
+      database.commit();
+      database.transaction(() -> {
+        vertex.set("name", "second").save();
+        vertex.set("name", "third").save();
+      });
+      database.transaction(() -> database.newDocument(MARKER).set("name", "last").save());
+
+      final List<String> names = new ArrayList<>();
+      for (final JSONObject change : changesUntilMarker(full))
+        names.add(change.getJSONObject("record").getString("name"));
+      assertThat(names).containsExactly("first", "second", "third", "last");
     }
   }
 

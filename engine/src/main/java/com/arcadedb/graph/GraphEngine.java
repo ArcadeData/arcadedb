@@ -4182,6 +4182,14 @@ public class GraphEngine {
       for (final Edge edge : IncomingEdgeLookup.getIncomingUnidirectionalEdges((DatabaseInternal) db, oldIdentity))
         if (!oldIdentity.equals(edge.getOut()))
           inEdges.add(edge.asEdge(true));
+      // EVERY COPIED RELATIONSHIP IS CHECKED BEFORE THE ORIGINAL IS DELETED: IN A TRANSACTION OF THE CALLER A LATER REFUSAL ROLLS
+      // NOTHING BACK, AND A CALLER THAT CATCHES IT AND COMMITS WOULD LOSE THE VERTEX AND ITS EDGES
+      for (final Edge edge : outEdges)
+        if (!(edge instanceof LightEdge))
+          SecurityHelper.requireFullyReadable(edge, "move an edge");
+      for (final Edge edge : inEdges)
+        if (!(edge instanceof LightEdge))
+          SecurityHelper.requireFullyReadable(edge, "move an edge");
 
       final MutableVertex newVertex = replacement != null ? replacement : (MutableVertex) db.newVertex(typeName).set(properties);
       if (bucketName != null) {
@@ -4213,7 +4221,6 @@ public class GraphEngine {
           newVertex.newLightEdge(oe.getTypeName(), inV);
         else {
           final MutableEdge e = newVertex.newEdge(oe.getTypeName(), inV);
-          SecurityHelper.requireFullyReadable(oe, "move an edge");
           final Map<String, Object> edgeProperties = oe.propertiesAsMap();
           if (!edgeProperties.isEmpty())
             e.set(edgeProperties).save();
@@ -4238,7 +4245,6 @@ public class GraphEngine {
           outVertex.newLightEdge(ie.getTypeName(), newIdentity);
         else {
           final MutableEdge e = outVertex.newEdge(ie.getTypeName(), newIdentity);
-          SecurityHelper.requireFullyReadable(ie, "move an edge");
           final Map<String, Object> edgeProperties = ie.propertiesAsMap();
           if (!edgeProperties.isEmpty())
             e.set(edgeProperties).save();

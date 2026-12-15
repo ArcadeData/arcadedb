@@ -33,9 +33,6 @@ import java.util.Set;
  * @param denied    the names the matching denies cover
  */
 public record PropertyMask(boolean whitelist, boolean allowAll, Set<String> allowed, boolean denyAll, Set<String> denied) {
-  /** The mask of the overflow of {@link HiddenProperties}: everything is hidden. */
-  static final PropertyMask HIDE_ALL = new PropertyMask(false, false, Set.of(), true, Set.of());
-
   public boolean hides(final String property) {
     if (denyAll || denied.contains(property))
       return true;

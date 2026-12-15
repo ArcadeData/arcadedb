@@ -51,6 +51,7 @@ import java.util.Set;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class SecurityHelper {
+  private static final String FINE_GRAINED_PLAN_KEY = "\u0000fine-grained-read";
 
   private SecurityHelper() {
   }
@@ -235,6 +236,21 @@ public final class SecurityHelper {
     return user != null && user.hasRecordReadPolicies();
   }
 
+  /**
+   * Refuses an explicit build or rebuild of an index (CREATE INDEX, REBUILD INDEX, statistics recomputation, CHECK DATABASE FIX) for
+   * a user with any record or property read rule. An index is shared by every user, and the build scans the records through the
+   * caller's read rules: a record the rule hides would be missing from it for everyone, and a unique index would no longer see the
+   * duplicate. A rule on an unrelated type refuses too, as a wildcard rebuild, a subtype and the endpoints of an edge cross types.
+   * Asked before anything is changed, so a refusal never leaves a prior index dropped. Searches, and the refresh of an index they
+   * trigger, are not affected.
+   *
+   * @throws SecurityException when the user bound to {@code database} has a fine-grained read rule
+   */
+  public static void requireUnfilteredIndexBuild(final Database database) {
+    if (hasFineGrainedReadRules(database))
+      throw new SecurityException("Cannot build or rebuild a shared index with fine-grained read rules");
+  }
+
   /** Filters RID-only candidates after the caller has checked access to the index and its buckets. */
   public static boolean isRecordReadable(final DatabaseInternal database, final RID rid) {
     if (!hasFineGrainedReadRules(database))
@@ -246,8 +262,6 @@ public final class SecurityHelper {
       return false;
     }
   }
-
-  private static final String FINE_GRAINED_PLAN_KEY = "\u0000fine-grained-read";
 
   /**
    * The key a query plan is cached under. A plan decides at planning time whether a shortcut that never reads the records (an index

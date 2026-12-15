@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntPredicate;
 
 /**
  * The fine-grained privileges (Neo4j-style DENY, property-level and property-value-based record access) one user holds on one type,
@@ -37,7 +38,10 @@ import java.util.Set;
  * (whitelist), minus the denied ones.
  */
 public final class TypeAccessPolicy {
-  private static final int CREATE = 0, READ = 1, UPDATE = 2, DELETE = 3;
+  private static final int CREATE = 0;
+  private static final int READ   = 1;
+  private static final int UPDATE = 2;
+  private static final int DELETE = 3;
 
   private enum Action {
     CREATE_RECORD("createRecord", false),
@@ -78,6 +82,17 @@ public final class TypeAccessPolicy {
   private final PropertyRule[]     propertyReadGrants;
   private final PropertyRule[]     propertyReadDenies;
   private final PropertyRule[]     propertyUpdateDenies;
+
+  /**
+   * The mask (and its {@link HiddenProperties} id) the property read rules give for one combination of matching rules, keyed by that
+   * combination: bit {@code i} for the {@code i}-th grant, bit {@code grants + j} for the {@code j}-th deny. Only for policies with
+   * at most {@link Long#SIZE} property read rules; a null mask has id 0.
+   */
+  private record MaskEntry(long matches, PropertyMask mask, char id) {
+  }
+
+  /** The last combination asked for: records read in a row mostly match the same rules. Immutable entry, so no lock. */
+  private volatile MaskEntry lastMask;
 
   private TypeAccessPolicy(final boolean readByAccess, final boolean[] denies, final List<PropertyCondition> readGrants,
       final List<PropertyCondition> readDenies, final List<PropertyRule> propReadGrants, final List<PropertyRule> propReadDenies,
@@ -210,10 +225,6 @@ public final class TypeAccessPolicy {
     return unconditionalDenies.clone();
   }
 
-  public boolean hasConditionalReadGrant() {
-    return conditionalReadGrants.length > 0;
-  }
-
   /** Whether any record of the type can be read: through the access array, an unconditional grant, or a conditional grant. */
   public boolean grantsRead() {
     return readByAccess || conditionalReadGrants.length > 0;
@@ -258,17 +269,74 @@ public final class TypeAccessPolicy {
   public PropertyMask maskOf(final Document record) {
     if (!hasPropertyReadRules())
       return null;
+    if (propertyReadGrants.length + propertyReadDenies.length > Long.SIZE)
+      return buildMask(matchedRules(record));
+    return maskEntry(record).mask();
+  }
 
-    final byte[] grantResults = evaluate(propertyReadGrants, record);
-    final byte[] denyResults = evaluate(propertyReadDenies, record);
+  /**
+   * The {@link HiddenProperties} id of {@link #maskOf}, 0 when nothing is hidden: what a record carries. Same preconditions as
+   * {@link #maskOf}.
+   */
+  public char maskIdOf(final Document record) {
+    if (!hasPropertyReadRules())
+      return 0;
+    if (propertyReadGrants.length + propertyReadDenies.length > Long.SIZE) {
+      final PropertyMask mask = buildMask(matchedRules(record));
+      return mask == null ? 0 : HiddenProperties.intern(mask);
+    }
+    return maskEntry(record).id();
+  }
 
+  private MaskEntry maskEntry(final Document record) {
+    long matches = 0L;
+    for (int i = 0; i < propertyReadGrants.length; i++) {
+      final PropertyCondition where = propertyReadGrants[i].where();
+      if (where == null || where.evaluate(record) == PropertyCondition.MATCH)
+        matches |= 1L << i;
+    }
+    for (int j = 0, bit = propertyReadGrants.length; j < propertyReadDenies.length; j++, bit++) {
+      final PropertyCondition where = propertyReadDenies[j].where();
+      // fail closed: a deny whose condition cannot be evaluated denies
+      if (where == null || where.evaluate(record) != PropertyCondition.NO_MATCH)
+        matches |= 1L << bit;
+    }
+
+    final MaskEntry last = lastMask;
+    if (last != null && last.matches() == matches)
+      return last;
+
+    final long key = matches;
+    final PropertyMask mask = buildMask(rule -> (key >>> rule & 1L) != 0L);
+    final MaskEntry entry = new MaskEntry(key, mask, mask == null ? 0 : HiddenProperties.intern(mask));
+    lastMask = entry;
+    return entry;
+  }
+
+  /** Whether each property read rule matches {@code record}, grants first then denies; for a policy too large for the cached key. */
+  private IntPredicate matchedRules(final Document record) {
+    final boolean[] matched = new boolean[propertyReadGrants.length + propertyReadDenies.length];
+    for (int i = 0; i < propertyReadGrants.length; i++) {
+      final PropertyCondition where = propertyReadGrants[i].where();
+      matched[i] = where == null || where.evaluate(record) == PropertyCondition.MATCH;
+    }
+    for (int j = 0; j < propertyReadDenies.length; j++) {
+      final PropertyCondition where = propertyReadDenies[j].where();
+      // fail closed: a deny whose condition cannot be evaluated denies
+      matched[propertyReadGrants.length + j] = where == null || where.evaluate(record) != PropertyCondition.NO_MATCH;
+    }
+    return rule -> matched[rule];
+  }
+
+  /** The mask the matching rules give, rule {@code i} numbered as in {@link MaskEntry}, or null when nothing can be hidden. */
+  private PropertyMask buildMask(final IntPredicate matched) {
     final boolean whitelist = propertyReadGrants.length > 0;
     boolean allowAll = false;
     final Set<String> allowed = new HashSet<>();
     for (int i = 0; i < propertyReadGrants.length; i++) {
-      final PropertyRule rule = propertyReadGrants[i];
-      if (rule.where() != null && grantResults[i] != PropertyCondition.MATCH)
+      if (!matched.test(i))
         continue;
+      final PropertyRule rule = propertyReadGrants[i];
       if (rule.all())
         allowAll = true;
       else
@@ -277,11 +345,10 @@ public final class TypeAccessPolicy {
 
     boolean denyAll = false;
     final Set<String> denied = new HashSet<>();
-    for (int i = 0; i < propertyReadDenies.length; i++) {
-      final PropertyRule rule = propertyReadDenies[i];
-      // fail closed: a deny whose condition cannot be evaluated denies
-      if (rule.where() != null && denyResults[i] == PropertyCondition.NO_MATCH)
+    for (int j = 0; j < propertyReadDenies.length; j++) {
+      if (!matched.test(propertyReadGrants.length + j))
         continue;
+      final PropertyRule rule = propertyReadDenies[j];
       if (rule.all())
         denyAll = true;
       else
@@ -293,12 +360,10 @@ public final class TypeAccessPolicy {
     return new PropertyMask(whitelist, allowAll, Set.copyOf(allowed), denyAll, Set.copyOf(denied));
   }
 
-  /** The names of the properties of {@code record} the user may not read, or null when none is hidden. */
-  public Set<String> hiddenProperties(final Document record) {
-    return hiddenNames(record);
-  }
-
-  /** Same computation as {@link #hiddenProperties}, for the write checks on the stored unmasked original. */
+  /**
+   * The names of the properties of {@code stored} the user may not read, or null when none is hidden: for the write checks on the
+   * stored unmasked original.
+   */
   public Set<String> hiddenNames(final Document stored) {
     final PropertyMask mask = maskOf(stored);
     if (mask == null)
@@ -312,14 +377,6 @@ public final class TypeAccessPolicy {
         hidden.add(name);
       }
     return hidden == null ? null : Set.copyOf(hidden);
-  }
-
-  private static byte[] evaluate(final PropertyRule[] rules, final Document record) {
-    final byte[] results = new byte[rules.length];
-    for (int i = 0; i < rules.length; i++)
-      if (rules[i].where() != null)
-        results[i] = rules[i].where().evaluate(record);
-    return results;
   }
 
   /** Whether the user may create, change or remove {@code name}. */
