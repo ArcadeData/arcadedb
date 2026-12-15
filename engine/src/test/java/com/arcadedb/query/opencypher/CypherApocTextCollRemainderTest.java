@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -206,6 +207,52 @@ class CypherApocTextCollRemainderTest extends TestHelper {
     assertThat(rows("CALL apoc.coll.elements(range(1, 20), 2, 5) YIELD elements, _1, _2, _3 RETURN [elements, _1, _2, _3] AS v"))
         .containsExactly(Arrays.asList(2L, 6L, 7L, null));
     assertThat(rows("CALL apoc.coll.elements([1, 2], -1, 5) YIELD elements RETURN elements AS v")).containsExactly(0L);
+  }
+
+  @Test
+  void containsSortedDoesNotTreatEveryComparatorTieAsMembership() {
+    database.command("opencypher", "CREATE (:SortedT {n: 1}), (:SortedT {n: 2})").close();
+    final String both = "MATCH (a:SortedT {n: 1}), (b:SortedT {n: 2}) ";
+    // two different nodes tie under the sort order, but only the same node is held
+    assertThat(rows(both + "RETURN apoc.coll.containsSorted([a], b) AS v")).containsExactly(false);
+    assertThat(rows(both + "RETURN apoc.coll.containsSorted([a], a) AS v")).containsExactly(true);
+    assertThat(rows(both + "RETURN apoc.coll.containsSorted([a, b], b) AS v")).containsExactly(true);
+    assertThat(rows(both + "RETURN apoc.coll.containsAllSorted([a], [b]) AS v")).containsExactly(false);
+    assertThat(rows(both + "RETURN apoc.coll.containsAllSorted([a, b], [b, a]) AS v")).containsExactly(true);
+  }
+
+  @Test
+  void theRegexMatchCapIsTheOneOfTheDatabase() {
+    final long before = database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 5);
+    try {
+      assertThatThrownBy(() -> one("apoc.text.regexGroups('aaaaaaaaaa', 'a')")).isInstanceOf(RuntimeException.class);
+      assertThatThrownBy(() -> one("apoc.text.regexGroupsByName('aaaaaaaaaa', '(?<x>a)')")).isInstanceOf(RuntimeException.class);
+      assertThat(one("apoc.text.regexGroups('aaa', 'a')")).isEqualTo(List.of(List.of("a"), List.of("a"), List.of("a")));
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, before);
+    }
+  }
+
+  @Test
+  void hexCharAtRefusesANonStringText() {
+    assertThatThrownBy(() -> one("apoc.text.hexCharAt(123, 0)")).isInstanceOf(RuntimeException.class);
+  }
+
+  @Test
+  void indexesOfCountsCharactersAndFindsEveryOccurrenceInTextOutsideLatin1() {
+    assertThat(one("apoc.text.indexesOf('\uD83D\uDE00a\uD83D\uDE00a', 'a')")).isEqualTo(List.of(1L, 3L));
+    assertThat(one("apoc.text.indexesOf('\uD83D\uDE00a\uD83D\uDE00a', '\uD83D\uDE00')")).isEqualTo(List.of(0L, 2L));
+    assertThat(one("apoc.text.indexesOf('\uD83D\uDE00a\uD83D\uDE00a', 'a', 2)")).isEqualTo(List.of(3L));
+    // overlapping matches are all found
+    assertThat(one("apoc.text.indexesOf('aaa', 'aa')")).isEqualTo(List.of(0L, 1L));
+  }
+
+  @Test
+  void regexGroupsByNameTakesTheGroupNamesFromThePattern() {
+    // the text between brackets is a character class, not a group declaration
+    assertThat(one("apoc.text.regexGroupsByName('<', '[(?<k>]')")).isEqualTo(List.of(Map.of("group", "<", "matches", Map.of())));
+    assertThat(one("apoc.text.regexGroupsByName('ab', '(?<=a)(?<k>b)')")).isEqualTo(List.of(Map.of("group", "b", "matches", Map.of("k", "b"))));
   }
 
   private Object one(final String expression) {

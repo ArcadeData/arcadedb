@@ -63,7 +63,7 @@ public class TextRegexGroups extends AbstractTextFunction {
         for (int i = 0; i <= matcher.groupCount(); i++)
           groups.add(matcher.group(i));
         result.add(groups);
-        checkMatches(result.size());
+        checkMatches(result.size(), context);
       }
       return result;
     });

@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
  * text.toUpperCase: Upper-case a text in the snake form APOC gives it: parts split before every character that is not a lower-case letter or a digit, joined with an underscore (issue #13802)
  */
 public class TextToUpperCase extends AbstractTextFunction {
-  private static final Pattern BREAKS    = Pattern.compile("(?=[^a-z0-9]+)");
+  private static final Pattern BREAKS    = Pattern.compile("(?=[^a-z0-9])");
   private static final Pattern NOT_UPPER = Pattern.compile("[^A-Z0-9]+");
 
   @Override

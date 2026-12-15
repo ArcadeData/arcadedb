@@ -49,6 +49,8 @@ public class TextHexCharAt extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
+    // a number is no text to take a character of: refused here, as text.charAt reads whatever it is given as text
+    requireString(args[0]);
     final Object character = CHAR_AT.execute(args, context);
     return character == null ? null : HEX_VALUE.execute(new Object[] { character }, context);
   }

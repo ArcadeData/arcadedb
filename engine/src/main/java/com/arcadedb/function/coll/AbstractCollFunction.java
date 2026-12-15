@@ -31,6 +31,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -145,7 +146,19 @@ public abstract class AbstractCollFunction implements StatelessFunction {
 
   /** Whether a list that is already in ascending order holds the value, by binary search under the order {@code coll.sort} uses. */
   protected static boolean sortedContains(final List<Object> sorted, final Object value) {
-    return Collections.binarySearch(sorted, value, CypherFunctionHelper::cypherCompare) >= 0;
+    final int index = Collections.binarySearch(sorted, value, CypherFunctionHelper::cypherCompare);
+    if (index < 0)
+      return false;
+
+    // the order ties values that are not equal (two nodes, two maps): the value is held only if it is one of the run of ties
+    final Object wanted = DistinctNumericKey.canonicalize(value);
+    for (int i = index; i >= 0 && CypherFunctionHelper.cypherCompare(sorted.get(i), value) == 0; i--)
+      if (Objects.equals(DistinctNumericKey.canonicalize(sorted.get(i)), wanted))
+        return true;
+    for (int i = index + 1; i < sorted.size() && CypherFunctionHelper.cypherCompare(sorted.get(i), value) == 0; i++)
+      if (Objects.equals(DistinctNumericKey.canonicalize(sorted.get(i)), wanted))
+        return true;
+    return false;
   }
 
   /** A whole-number argument; a null one is refused, as the INTEGER parameters of APOC's functions are. */

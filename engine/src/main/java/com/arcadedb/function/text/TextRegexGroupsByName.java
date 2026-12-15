@@ -25,14 +25,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * text.regexGroupsByName: The named groups of every match of a regular expression in a text (issue #13802)
  */
 public class TextRegexGroupsByName extends AbstractTextFunction {
-  private static final Pattern GROUP_NAME = Pattern.compile("\\(\\?<([a-zA-Z][a-zA-Z0-9]*)>");
-
   @Override
   protected String getSimpleName() {
     return "regexGroupsByName";
@@ -61,12 +58,9 @@ public class TextRegexGroupsByName extends AbstractTextFunction {
     if (text == null || regex == null)
       return result;
 
-    final List<String> names = new ArrayList<>();
-    final Matcher declared = GROUP_NAME.matcher(regex);
-    while (declared.find())
-      names.add(declared.group(1));
-
     return applyRegex(regex, text, context, (pattern, input) -> {
+      // the names the compiled pattern declares, not what looks like a declaration in its text (a character class, a quotation)
+      final List<String> names = pattern.namedGroups().entrySet().stream().sorted(Map.Entry.comparingByValue()).map(Map.Entry::getKey).toList();
       final Matcher matcher = pattern.matcher(input);
       while (matcher.find()) {
         final Map<String, Object> matches = new LinkedHashMap<>();
@@ -79,7 +73,7 @@ public class TextRegexGroupsByName extends AbstractTextFunction {
         row.put("group", matcher.group());
         row.put("matches", matches);
         result.add(row);
-        checkMatches(result.size());
+        checkMatches(result.size(), context);
       }
       return result;
     });

@@ -18,7 +18,6 @@
  */
 package com.arcadedb.function.text;
 
-import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.ArrayList;
@@ -58,18 +57,32 @@ public class TextIndexesOf extends AbstractTextFunction {
     if (lookup == null)
       return result;
 
-    final int from = Math.max(0, args.length > 2 ? asInt(args[2], 0, "from") : 0);
+    final int total = str.codePointCount(0, str.length());
+    final int from = Math.min(total, Math.max(0, args.length > 2 ? asInt(args[2], 0, "from") : 0));
     final int to = args.length > 3 ? asInt(args[3], -1, "to") : -1;
-    // positions are characters, not UTF-16 units, as in text.indexOf (issue #10378)
-    final int limit = to == -1 ? str.codePointCount(0, str.length()) : to;
-    int previous = from - 1;
+    // positions are characters, not UTF-16 units, as in text.indexOf (issue #10378): both the UTF-16 offset and the character count of the
+    // last match are carried on, so a match costs the distance from the previous one and not from the start of the text
+    final int limit = to == -1 ? total : to;
+    int searchFrom = str.offsetByCodePoints(0, from);
+    int countedChars = 0;
+    int countedPoints = 0;
     while (true) {
-      final int found = CypherFunctionHelper.indexOfCodePoints(str, lookup, previous + 1);
-      // a position that does not move on (an empty lookup at the end) ends the walk
-      if (found == -1 || found >= limit || found <= previous)
+      final int found = str.indexOf(lookup, searchFrom);
+      if (found < 0)
         return result;
-      result.add((long) found);
-      previous = found;
+      // a match never starts or ends inside a surrogate pair
+      if (splitsSurrogatePair(str, found, found + lookup.length())) {
+        searchFrom = found + 1;
+        continue;
+      }
+      countedPoints += str.codePointCount(countedChars, found);
+      countedChars = found;
+      if (countedPoints >= limit)
+        return result;
+      result.add((long) countedPoints);
+      if (found >= str.length())
+        return result;
+      searchFrom = found + Character.charCount(str.codePointAt(found));
     }
   }
 }
