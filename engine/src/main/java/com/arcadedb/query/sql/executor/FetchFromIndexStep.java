@@ -946,10 +946,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       secondValue = convertToIndexDefinitionTypes(secondValue);
       thirdValue = convertToIndexDefinitionTypes(thirdValue);
 
-      Object[] convertedFrom = convertToObjectArray(secondValue);
+      Object[] convertedFrom = dateTimesAsEpochMillis(convertToObjectArray(secondValue));
       if (convertedFrom.length == 0)
         convertedFrom = null;
-      Object[] convertedTo = convertToObjectArray(thirdValue);
+      Object[] convertedTo = dateTimesAsEpochMillis(convertToObjectArray(thirdValue));
       if (convertedTo.length == 0)
         convertedTo = null;
 
@@ -1386,6 +1386,44 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return mapped;
   }
 
+  /**
+   * Reads a datetime in a slot of a numeric key (BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, DECIMAL) as the exact count of epoch
+   * milliseconds the scan's comparison reads it as (issue #10560), {@link DateUtils#epochMillisOf}. The key conversion has no such
+   * reading for the other numeric types, so the lookup matched nothing where the scan matched the record holding that count, and it
+   * truncated the datetime to its millisecond for a LONG key, so a datetime with a fraction of a millisecond matched the key the
+   * scan finds below it (issue #14658). The number then takes the path of any other numeric operand: an inexact one equals no
+   * integral key and bounds a range by the key next to it, one past the range of the key type bounds every key or none.
+   * <p>
+   * A DATE ({@code LocalDate}) is left as it is, as the scan's comparison leaves it.
+   *
+   * @return {@code key} when no slot holds such a datetime, otherwise a copy with each one replaced
+   */
+  private Object[] dateTimesAsEpochMillis(final Object[] key) {
+    if (key == null)
+      return null;
+    final byte[] keyTypes = binaryKeyTypes();
+    if (keyTypes == null)
+      return key;
+    Object[] mapped = key;
+    for (int i = 0; i < key.length && i < keyTypes.length; i++) {
+      switch (keyTypes[i]) {
+      case BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT, BinaryTypes.TYPE_INT, BinaryTypes.TYPE_LONG, BinaryTypes.TYPE_FLOAT,
+           BinaryTypes.TYPE_DOUBLE, BinaryTypes.TYPE_DECIMAL -> {
+        final Number millis = DateUtils.epochMillisOf(key[i]);
+        if (millis != null) {
+          // a copy: the array can be the one another seek, or the other side of this one, holds
+          if (mapped == key)
+            mapped = key.clone();
+          mapped[i] = millis;
+        }
+      }
+      default -> {
+      }
+      }
+    }
+    return mapped;
+  }
+
   /** The binary key types of the index, or null when they are not known. */
   private byte[] binaryKeyTypes() {
     return index instanceof IndexInternal internalIndex ? internalIndex.getBinaryKeyTypes() : null;
@@ -1778,8 +1816,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     // A bound no integral key equals moves onto the key that bounds the same keys, item by item for a composite key (#9021, #14522)
     final byte[] keyTypes = binaryKeyTypes();
-    final Object[] fromKey = indexKeyOf(index, second.execute((Result) null, context));
-    final Object[] toKey = indexKeyOf(index, third.execute((Result) null, context));
+    final Object[] fromKey = dateTimesAsEpochMillis(indexKeyOf(index, second.execute((Result) null, context)));
+    final Object[] toKey = dateTimesAsEpochMillis(indexKeyOf(index, third.execute((Result) null, context)));
     if (namesNoKey(keyTypes, fromKey) || namesNoKey(keyTypes, toKey)) {
       cursor = null;
       return;
@@ -1856,7 +1894,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if ((lower || upper) && !index.supportsOrderedIterations())
       throw rangeNotSupported(index);
 
-    final Object[] values = indexKeyOf(index, value);
+    final Object[] values = dateTimesAsEpochMillis(indexKeyOf(index, value));
 
     // A bound no integral key equals (issue #9021): an equality matches no key, and a range bound moves onto the key that bounds
     // the same keys, item by item for a composite key (issue #14522). Before the conversion check, which refuses a bound past the

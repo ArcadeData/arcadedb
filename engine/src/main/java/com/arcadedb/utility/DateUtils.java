@@ -1215,6 +1215,48 @@ public class DateUtils {
     return nanos % 1_000_000;
   }
 
+  /**
+   * The number {@link #compareNumberAndTemporal} compares a datetime with, exactly: its count of epoch milliseconds, a {@link Long}
+   * for a datetime on a whole millisecond and a {@link BigDecimal} carrying the fraction for one that holds nanoseconds below it. An
+   * index lookup of a datetime against a numeric key reads the datetime as this number, so that it finds the keys the scan's
+   * comparison matches (issue #14658).
+   *
+   * @return null for a value that is not one of the datetime classes {@link #compareNumberAndTemporal} reads, and for a datetime no
+   * long of milliseconds reaches
+   */
+  public static Number epochMillisOf(final Object dateTime) {
+    if (dateTime instanceof Date date)
+      return date.getTime();
+    if (dateTime instanceof Calendar calendar)
+      return calendar.getTimeInMillis();
+
+    final long epochSecond;
+    final int nanos;
+    if (dateTime instanceof LocalDateTime localDateTime) {
+      epochSecond = localDateTime.toEpochSecond(ZoneOffset.UTC);
+      nanos = localDateTime.getNano();
+    } else if (dateTime instanceof ZonedDateTime zonedDateTime) {
+      epochSecond = zonedDateTime.toEpochSecond();
+      nanos = zonedDateTime.getNano();
+    } else if (dateTime instanceof OffsetDateTime offsetDateTime) {
+      epochSecond = offsetDateTime.toEpochSecond();
+      nanos = offsetDateTime.getNano();
+    } else if (dateTime instanceof Instant instant) {
+      epochSecond = instant.getEpochSecond();
+      nanos = instant.getNano();
+    } else
+      return null;
+
+    final long millis;
+    try {
+      millis = Math.addExact(Math.multiplyExact(epochSecond, 1_000L), nanos / 1_000_000);
+    } catch (final ArithmeticException e) {
+      return null;
+    }
+    final int subMillisecondNanos = nanos % 1_000_000;
+    return subMillisecondNanos == 0 ? millis : BigDecimal.valueOf(millis).add(BigDecimal.valueOf(subMillisecondNanos, 6));
+  }
+
   /** The sign of {@code number - dateTime} in epoch milliseconds, see {@link #compareNumberAndTemporal}. */
   private static int compareNumberToDateTime(final Number number, final Object dateTime) {
     final long millis;

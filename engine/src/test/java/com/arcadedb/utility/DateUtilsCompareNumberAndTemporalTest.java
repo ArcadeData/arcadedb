@@ -224,4 +224,34 @@ class DateUtilsCompareNumberAndTemporalTest {
     assertThat(DateUtils.subMillisecondNanos("2000")).isZero();
     assertThat(DateUtils.subMillisecondNanos(null)).isZero();
   }
+
+  /**
+   * {@link DateUtils#epochMillisOf}, the number an index lookup reads a datetime as against a numeric key (issue #14658), is the
+   * number the comparison finds equal to the datetime, for every class it reads, fraction of a millisecond included.
+   */
+  @Test
+  void theEpochMillisecondsOfADatetimeAreTheNumberTheComparisonFindsEqual() {
+    for (final Object datetime : datetimesAtTwoThousand()) {
+      final Number millis = DateUtils.epochMillisOf(datetime);
+      assertThat(millis).as(datetime.getClass().getSimpleName()).isEqualTo(2000L);
+      assertThat(DateUtils.compareNumberAndTemporal(millis, datetime)).as(datetime.getClass().getSimpleName()).isZero();
+    }
+    for (final Object datetime : datetimesAtTwoThousandAndAHalf()) {
+      final Number millis = DateUtils.epochMillisOf(datetime);
+      assertThat(millis).as(datetime.getClass().getSimpleName()).isEqualTo(new BigDecimal("2000.500000"));
+      assertThat(DateUtils.compareNumberAndTemporal(millis, datetime)).as(datetime.getClass().getSimpleName()).isZero();
+    }
+    // before the epoch the fraction still counts forward from the millisecond below: -0.9995 ms is -1 + 0.0005
+    final Instant beforeTheEpoch = Instant.ofEpochSecond(-1, 999_000_500);
+    assertThat(DateUtils.epochMillisOf(beforeTheEpoch)).isEqualTo(new BigDecimal("-0.999500"));
+    assertThat(DateUtils.compareNumberAndTemporal(DateUtils.epochMillisOf(beforeTheEpoch), beforeTheEpoch)).isZero();
+
+    // what the comparison leaves to the caller is no datetime here either
+    assertThat(DateUtils.epochMillisOf(LocalDate.of(2020, 1, 1))).isNull();
+    assertThat(DateUtils.epochMillisOf("2000")).isNull();
+    assertThat(DateUtils.epochMillisOf(2000L)).isNull();
+    assertThat(DateUtils.epochMillisOf(null)).isNull();
+    // a year no long of milliseconds reaches
+    assertThat(DateUtils.epochMillisOf(Instant.MAX)).isNull();
+  }
 }
