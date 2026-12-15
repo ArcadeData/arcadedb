@@ -47,7 +47,11 @@ class CypherAggregationInWriteClauseIssue15023Test extends TestHelper {
         "MERGE (n:N {k: 1}) ON MATCH SET n.v = max(1) RETURN n.v",
         "MATCH (n:N) FOREACH (x IN [1] | SET n.v = sum(1))",
         "FOREACH (x IN [1] | CREATE (:N {v: collect(x)}))",
-        "CALL { CREATE (n:N {v: collect(1)}) } RETURN 1" };
+        "CALL { CREATE (n:N {v: collect(1)}) } RETURN 1",
+        // DELETE and LOAD CSV evaluate their expressions per row too
+        "MATCH (n:N) DELETE collect(n)[0]",
+        "MATCH (n:N) DETACH DELETE head(collect(n))",
+        "LOAD CSV FROM 'file:///x' + count(*) AS row RETURN row" };
     for (final String query : queries)
       assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", query).close()))//
           .as(query)//
