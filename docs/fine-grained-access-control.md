@@ -56,6 +56,9 @@ names one property and compares it with a literal, with the comparison rules of 
   Setting or removing a hidden property, or creating or changing a property under `deny updateProperty`, throws `SecurityException`.
   A hidden property is refused whether or not the record holds it and whatever the value written, so a write never tells the user
   whether a guess was right; `UPDATE ... CONTENT` may not name a hidden property and leaves the stored ones as they are.
+* A new record may carry a property its creator cannot read: there is no stored value a refusal could reveal, so only
+  `deny updateProperty` refuses a property at creation (Neo4j's `DENY READ` does not refuse a `CREATE` either). The value is masked
+  from the first read after it is stored.
 * A record hidden by a rule raises exactly the exception a missing record does (same class and message on every protocol),
   `existsRecord` answers false for it, and validation messages and `@this.size()` do not reveal its hidden values (`size()` of a
   masked record is the count of the properties the user can read).
