@@ -313,9 +313,9 @@ public class FileManager {
 
   /**
    * Records, in the active session, that the file {@code fileId} now belongs to the component {@code newComponentName}
-   * (issue #9762). A type rename moves its bucket and index files one by one inside the session that publishes it, and the
-   * renames reach the session through here rather than from the file layer. Under HA the session ships them in its {@code SCHEMA_ENTRY}, so a follower moves the same files before it
-   * loads a schema that names them by their new names.
+   * (issue #9762). A type rename moves its bucket and index files one by one inside the session that publishes it (issue
+   * #15037), and the renames reach the session through here rather than from the file layer. Under HA the session ships them in
+   * its {@code SCHEMA_ENTRY}, so a follower moves the same files before it loads a schema that names them by their new names.
    * <p>
    * A no-op when no session is open: an embedded database has nothing to ship, and its schema is saved by the same frame.
    * A second rename of the same file in one session replaces the first, the last name being the one the schema names.
