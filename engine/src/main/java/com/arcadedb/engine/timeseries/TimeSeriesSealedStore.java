@@ -295,6 +295,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   private volatile MaxTimestampPrefix maxTimestampPrefix;
   private volatile long             globalMinTs    = Long.MAX_VALUE;  // volatile: read without write lock
   private volatile long             globalMaxTs    = Long.MIN_VALUE;  // volatile: read without write lock
+  // Set for a database open READ_ONLY: nothing of this store is written to disk
+  private final    boolean          readOnly;
   private          boolean          headerDirty;
   /**
    * Counts how many times {@link #downsampleBlocks} actually rewrote the sealed file - i.e. selected at least one
@@ -630,11 +632,49 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    */
   public TimeSeriesSealedStore(final String basePath, final List<ColumnDefinition> columns,
       final long decodedColumnCacheBytes, final long owner) throws IOException {
+    this(basePath, columns, decodedColumnCacheBytes, owner, false);
+  }
+
+  /**
+   * @param readOnly the database is open {@code READ_ONLY}: the sealed file is opened for reading only and nothing on disk is
+   *                 created, deleted or written, so the store works on a filesystem that accepts no write (issue #15516)
+   */
+  public TimeSeriesSealedStore(final String basePath, final List<ColumnDefinition> columns,
+      final long decodedColumnCacheBytes, final long owner, final boolean readOnly) throws IOException {
+    this.readOnly = readOnly;
     this.decodedColumnCache = new TimeSeriesDecodedColumnCache(decodedColumnCacheBytes);
     this.basePath = basePath;
     this.columns = columns;
     this.owner = owner;
 
+    if (!readOnly)
+      deleteStaleTemporaryFiles();
+
+    final File f = new File(basePath + ".ts.sealed");
+    final boolean exists = f.exists();
+    this.indexFile = openSealedFile(f);
+    this.indexChannel = channelOf(indexFile);
+
+    // Under the WRITE lock although nothing else can see the store yet: it is what lets the load and the first header
+    // write recover a closed channel on the shared one (see retryAfterReopen)
+    directoryLock.writeLock().lock();
+    try {
+      if (exists && fileLength() >= LEGACY_HEADER_SIZE)
+        loadDirectory();
+      else if (!readOnly)
+        writeEmptyHeader();
+    } catch (final IOException e) {
+      // Close handles to avoid leaking them if initialization fails
+      try { indexChannel.close(); } catch (final IOException ignored) {}
+      try { indexFile.close(); } catch (final IOException ignored) {}
+      throw e;
+    } finally {
+      directoryLock.writeLock().unlock();
+    }
+  }
+
+  /** Removes what an interrupted shutdown, maintenance pass or HA install left behind. */
+  private void deleteStaleTemporaryFiles() throws IOException {
     // Clean up stale .tmp files left by interrupted shutdown or maintenance
     final File tmpFile = new File(basePath + ".ts.sealed.tmp");
     if (tmpFile.exists() && !tmpFile.delete())
@@ -649,33 +689,15 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       throw new IOException("Failed to delete stale temporary file: " + downsampleTmpFile.getAbsolutePath());
 
     // Clean up a stale .incoming file left by an HA sealed-blob install that crashed before the
-    // atomic move (issue #4382). The live .ts.sealed below is authoritative; the Raft entry that
+    // atomic move (issue #4382). The live .ts.sealed is authoritative; the Raft entry that
     // produced the .incoming will be re-applied on catch-up.
     final File incomingFile = new File(basePath + ".ts.sealed.incoming");
     if (incomingFile.exists() && !incomingFile.delete())
       throw new IOException("Failed to delete stale incoming file: " + incomingFile.getAbsolutePath());
+  }
 
-    final File f = new File(basePath + ".ts.sealed");
-    final boolean exists = f.exists();
-    this.indexFile = new RandomAccessFile(f, "rw");
-    this.indexChannel = channelOf(indexFile);
-
-    // Under the WRITE lock although nothing else can see the store yet: it is what lets the load and the first header
-    // write recover a closed channel on the shared one (see retryAfterReopen)
-    directoryLock.writeLock().lock();
-    try {
-      if (exists && fileLength() >= LEGACY_HEADER_SIZE)
-        loadDirectory();
-      else
-        writeEmptyHeader();
-    } catch (final IOException e) {
-      // Close handles to avoid leaking them if initialization fails
-      try { indexChannel.close(); } catch (final IOException ignored) {}
-      try { indexFile.close(); } catch (final IOException ignored) {}
-      throw e;
-    } finally {
-      directoryLock.writeLock().unlock();
-    }
+  private RandomAccessFile openSealedFile(final File file) throws IOException {
+    return new RandomAccessFile(file, readOnly ? "r" : "rw");
   }
 
   /**
@@ -5264,6 +5286,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       final List<BlockEntry> inFileOrder = new ArrayList<>(blockDirectory);
       inFileOrder.sort(Comparator.comparingLong(entry -> entry.blockStartOffset));
       final List<BlockEntry> retained = new ArrayList<>(inFileOrder.subList(0, (int) targetBlockCount));
+      if (readOnly) {
+        hideBlocksNotIn(retained);
+        return;
+      }
       final int colCount = columns.size();
       final String tempPath = basePath + ".ts.sealed.tmp";
 
@@ -5321,6 +5347,23 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       rewriteHeader();
     } finally {
       directoryLock.writeLock().unlock();
+    }
+  }
+
+  /**
+   * The {@code READ_ONLY} form of {@link #truncateToBlockCount}: the blocks not {@code retained} leave the in-memory directory,
+   * so no read sees them, and the file keeps them for the next {@code READ_WRITE} open to truncate. Caller holds the directory
+   * write lock.
+   */
+  private void hideBlocksNotIn(final List<BlockEntry> retained) {
+    blockDirectory.retainAll(new HashSet<>(retained));
+    ++directoryVersion;
+    decodedColumnCache.clear();
+    globalMinTs = Long.MAX_VALUE;
+    globalMaxTs = Long.MIN_VALUE;
+    for (final BlockEntry e : blockDirectory) {
+      if (e.minTimestamp < globalMinTs) globalMinTs = e.minTimestamp;
+      if (e.maxTimestamp > globalMaxTs) globalMaxTs = e.maxTimestamp;
     }
   }
 
@@ -5613,7 +5656,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
             + (tailIsUnfinishedBlock ? "" : ". FIX leaves them alone: dropping them would destroy the block if it "
                 + "is the second of those"));
 
-      if (options.fix() && walkedEveryBlock) {
+      if (options.fix() && !readOnly && walkedEveryBlock) {
         // Truncation first: it changes the file length the header is about to be written for, and it removes only
         // bytes the directory scan already refuses to read.
         if (tailIsUnfinishedBlock) {
@@ -6460,7 +6503,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   }
 
   private void reopenAt(final File file) throws IOException {
-    indexFile = new RandomAccessFile(file, "rw");
+    indexFile = openSealedFile(file);
     indexChannel = channelOf(indexFile);
   }
 
@@ -7608,7 +7651,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
               null, file.getPath(), folded);
 
         final RandomAccessFile previous = indexFile;
-        final RandomAccessFile reopened = new RandomAccessFile(file, "rw");
+        final RandomAccessFile reopened = openSealedFile(file);
         indexFile = reopened;
         indexChannel = channelOf(reopened);
         try {

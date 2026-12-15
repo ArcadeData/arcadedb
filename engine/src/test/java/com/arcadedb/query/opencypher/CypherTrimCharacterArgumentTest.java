@@ -29,16 +29,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Issue #14491: the trim character of {@code trim(BOTH|LEADING|TRAILING c FROM s)} is ONE character, a code point, while the
- * characters of {@code ltrim / rtrim / btrim(s, chars)} are a set. A {@code c} of more than one code point used to be taken as a
- * set too; Neo4j 5.26 refuses it, as it refuses an empty one (the empty case and the absent character are covered by
- * {@link CypherTrimEmptyCharacterSetIssue13949Test}).
+ * The character argument of the trim functions: {@code ltrim / rtrim / btrim(s, chars)} take a set, while the trim character of
+ * {@code trim(BOTH|LEADING|TRAILING c FROM s)} is ONE character, a code point.
+ * <p>
+ * Issue #14491: a {@code c} of more than one code point used to be taken as a set too; Neo4j 5.26 refuses it, as it refuses an
+ * empty one.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherTrimCharacterArgumentTest extends TestHelper {
   private static final String MESSAGE = "The argument `trimCharacterString` in the `trim()` function must be of length 1";
 
+  // Regression: #14491
   @Test
   void aSetOfSeveralCharactersStripsEachOfThem() {
     assertThat(single("RETURN ltrim('abx', 'ab') AS v")).isEqualTo("x");
@@ -46,6 +48,7 @@ class CypherTrimCharacterArgumentTest extends TestHelper {
     assertThat(single("RETURN btrim('abxba', 'ab') AS v")).isEqualTo("x");
   }
 
+  // Regression: #14491
   @Test
   void theCharacterOfTheSqlFormIsOneCodePoint() {
     assertThat(single("RETURN trim(LEADING 'x' FROM 'xxaxx') AS v")).isEqualTo("axx");
@@ -57,6 +60,7 @@ class CypherTrimCharacterArgumentTest extends TestHelper {
     assertThat(single("RETURN trim(BOTH ' ' FROM '  x  ') AS v")).isEqualTo("x");
   }
 
+  // Regression: #14491
   @Test
   void aCharacterThatIsEmptyOrLongerThanOneIsRefused() {
     // "ab" is two characters, "e" + U+0301 (combining acute accent) is two code points and so is the emoji followed by "x"
@@ -68,6 +72,7 @@ class CypherTrimCharacterArgumentTest extends TestHelper {
             .hasMessageContaining(MESSAGE);
   }
 
+  // Regression: #14491
   @Test
   void aLiteralCharacterLongerThanOneIsRefused() {
     assertThatThrownBy(() -> single("RETURN trim(BOTH 'ab' FROM 'abxba') AS v")).isInstanceOf(CommandSemanticException.class)
@@ -84,6 +89,99 @@ class CypherTrimCharacterArgumentTest extends TestHelper {
   private Object single(final String query, final Map<String, Object> parameters) {
     try (final ResultSet rs = database.query("opencypher", query, parameters)) {
       return rs.next().getProperty("v");
+    }
+  }
+
+  /*
+   * Issue #13949: an empty set of ltrim/rtrim/btrim(s, c) removes nothing, as Neo4j answers; it used to strip the whitespace, as the
+   * one-argument forms do. In the SQL-style form trim(mode c FROM s) a written empty c is the argument error Neo4j raises; it used to
+   * strip the whitespace, because the parser also passed '' for "no trim character written".
+   */
+  // Regression: #13949
+  @Test
+  void anEmptySetRemovesNothing() {
+    assertThat(value("RETURN ltrim('  x  ', '') AS x")).isEqualTo("  x  ");
+    assertThat(value("RETURN rtrim('  x  ', '') AS x")).isEqualTo("  x  ");
+    assertThat(value("RETURN btrim('  x  ', '') AS x")).isEqualTo("  x  ");
+    assertThat(value("RETURN btrim('\tx\n', '') AS x")).isEqualTo("\tx\n");
+  }
+
+  // Regression: #13949
+  @Test
+  void anEmptySetFromAParameterRemovesNothing() {
+    final Map<String, Object> params = Map.of("s", "  x  ", "c", "");
+    assertThat(value("RETURN ltrim($s, $c) AS x", params)).isEqualTo("  x  ");
+    assertThat(value("RETURN rtrim($s, $c) AS x", params)).isEqualTo("  x  ");
+    assertThat(value("RETURN btrim($s, $c) AS x", params)).isEqualTo("  x  ");
+  }
+
+  // Regression: #13949
+  @Test
+  void theOtherFormsAnswerAsBefore() {
+    assertThat(value("RETURN ltrim('  x  ') AS x")).isEqualTo("x  ");
+    assertThat(value("RETURN rtrim('  x  ') AS x")).isEqualTo("  x");
+    assertThat(value("RETURN btrim('  x  ') AS x")).isEqualTo("x");
+    assertThat(value("RETURN trim('  x  ') AS x")).isEqualTo("x");
+    assertThat(value("RETURN ltrim('xxaxx', 'x') AS x")).isEqualTo("axx");
+    assertThat(value("RETURN rtrim('xxaxx', 'x') AS x")).isEqualTo("xxa");
+    assertThat(value("RETURN btrim('xxaxx', 'x') AS x")).isEqualTo("a");
+    assertThat(value("RETURN ltrim('', '') AS x")).isEqualTo("");
+    assertThat(value("RETURN btrim(null, '') AS x")).isNull();
+    assertThat(value("RETURN btrim('  x  ', null) AS x")).isNull();
+    // the SQL-style form without a trim character strips the whitespace
+    assertThat(value("RETURN trim(LEADING FROM '  x  ') AS x")).isEqualTo("x  ");
+    assertThat(value("RETURN trim(TRAILING FROM '  x  ') AS x")).isEqualTo("  x");
+    assertThat(value("RETURN trim(BOTH FROM '  x  ') AS x")).isEqualTo("x");
+    assertThat(value("RETURN trim(BOTH 'x' FROM 'xxaxx') AS x")).isEqualTo("a");
+  }
+
+  // Regression: #13949
+  @Test
+  void theSqlStyleFormRefusesAWrittenEmptyTrimCharacter() {
+    // Neo4j raises an argument error: '' is not a trim character, and the form strips the whitespace only when none is written
+    assertEmptyTrimCharacterRefused("RETURN trim(BOTH '' FROM ' x ') AS x", Map.of());
+    assertEmptyTrimCharacterRefused("RETURN trim(LEADING '' FROM ' x ') AS x", Map.of());
+    assertEmptyTrimCharacterRefused("RETURN trim(TRAILING '' FROM ' x ') AS x", Map.of());
+    assertEmptyTrimCharacterRefused("RETURN trim(BOTH $c FROM ' x ') AS x", Map.of("c", ""));
+    // the function-call spelling of the same form, as written by hand
+    assertEmptyTrimCharacterRefused("RETURN trim('BOTH', '', ' x ') AS x", Map.of());
+  }
+
+  // Regression: #13949
+  @Test
+  void theSqlStyleFormWithoutATrimCharacterStillStripsTheWhitespace() {
+    assertThat(value("RETURN trim(LEADING FROM '\t x \n') AS x")).isEqualTo("x \n");
+    assertThat(value("RETURN trim(TRAILING FROM '\t x \n') AS x")).isEqualTo("\t x");
+    assertThat(value("RETURN trim(BOTH FROM '\t x \n') AS x")).isEqualTo("x");
+    assertThat(value("RETURN trim(FROM '  x  ') AS x")).isEqualTo("x");
+    assertThat(value("RETURN trim(BOTH FROM null) AS x")).isNull();
+    assertThat(value("RETURN trim(BOTH null FROM ' x ') AS x")).isNull();
+    assertThat(value("RETURN trim(BOTH $c FROM 'xxaxx') AS x", Map.of("c", "x"))).isEqualTo("a");
+  }
+
+  // Regression: #13949
+  @Test
+  void aStoredValueKeepsItsWhitespace() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:N {s: '  x  ', c: ''})"));
+    assertThat(value("MATCH (n:N) RETURN btrim(n.s, n.c) AS x")).isEqualTo("  x  ");
+  }
+
+  private void assertEmptyTrimCharacterRefused(final String query, final Map<String, Object> params) {
+    assertThatThrownBy(() -> value(query, params))
+        .isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("trimCharacterString");
+  }
+
+  private Object value(final String query) {
+    return value(query, Map.of());
+  }
+
+  private Object value(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("opencypher", query, params)) {
+      assertThat(rs.hasNext()).isTrue();
+      final Object value = rs.next().getProperty("x");
+      assertThat(rs.hasNext()).isFalse();
+      return value;
     }
   }
 }

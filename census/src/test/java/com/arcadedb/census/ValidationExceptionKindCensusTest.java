@@ -53,6 +53,9 @@ class ValidationExceptionKindCensusTest {
           "a MIN, MAX or REGEXP of a TIMESERIES column that stored samples break: TimeSeriesColumnConstraints answers its reason as "
               + "one sentence whichever of them broke, as at SaveElementStep#refuseViolation (issue #12436). A missing MANDATORY or "
               + "NOTNULL there passes its kind"),
+      Map.entry("schema/trigger/ScriptTriggerExecutor#failure",
+          "a JavaScript trigger refusing the write by throwing: the script's own rule, not a declared constraint on a value "
+              + "(issue #14980)"),
       Map.entry("engine/timeseries/TimeSeriesStorableRows#refused",
           "the refusal of a TIMESERIES batch: one message for every row and column constraint the batch broke"),
       Map.entry("query/sql/executor/SaveElementStep#refuseViolation",

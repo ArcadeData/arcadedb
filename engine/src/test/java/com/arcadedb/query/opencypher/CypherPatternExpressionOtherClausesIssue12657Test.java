@@ -89,6 +89,8 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
           "MATCH (p:P) SET p:$(toString((p)-->()))",//
           "MATCH (p:P) SET ((p)-->()).v = 1",//
           "MATCH (p:P) REMOVE ((p)-->()).v",//
+          "MATCH (p:P) SET ((p)-->()).v.w = 1",//
+          "MATCH (p:P) REMOVE ((p)-->()).v.w",//
           // a target that is neither a variable nor a parenthesis
           "MATCH (p:P) SET head([(p)-->()]).v = 1",//
           "MATCH (p:P) SET head([(p)-->()])['v'] = 1",//
