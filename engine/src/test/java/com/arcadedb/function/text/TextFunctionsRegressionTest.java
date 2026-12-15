@@ -791,6 +791,57 @@ class TextFunctionsRegressionTest {
   }
 
   /**
+   * Regression for the locale census failure introduced with #13802: {@code text.clean()} and {@code text.compareCleaned()} lower-cased
+   * with the JVM default locale, so on a Turkish, Azeri or Lithuanian server {@code 'I'} became the dotless {@code 'ı'} and two texts
+   * that are equal once cleaned stopped comparing equal. The folding has to be the same on every server.
+   * <p>
+   * Mutates the JVM default locale for the duration of the test and restores it afterward - tests in this module run
+   * sequentially, but this is still process-wide state.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class CleanLocale {
+
+    private Locale originalDefault;
+
+    @BeforeEach
+    void saveDefaultLocale() {
+      originalDefault = Locale.getDefault();
+    }
+
+    @AfterEach
+    void restoreDefaultLocale() {
+      Locale.setDefault(originalDefault);
+    }
+
+    @Test
+    void cleanIgnoresTheJvmDefaultLocale() {
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+
+      assertThat(TextClean.cleaned("ISTANBUL")).isEqualTo("istanbul");
+      assertThat(TextClean.cleaned("İzmir")).isEqualTo("izmir");
+    }
+
+    @Test
+    void cleanIsTheSameInEveryLocale() {
+      final String text = "TITLE Işık İstanbul";
+
+      Locale.setDefault(Locale.ROOT);
+      final String rootResult = TextClean.cleaned(text);
+
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+      final String turkishResult = TextClean.cleaned(text);
+
+      Locale.setDefault(Locale.forLanguageTag("lt-LT"));
+      final String lithuanianResult = TextClean.cleaned(text);
+
+      assertThat(turkishResult).isEqualTo(rootResult);
+      assertThat(lithuanianResult).isEqualTo(rootResult);
+    }
+  }
+
+  /**
    * Regression for #12727: {@code text.random(length)} allocated {@code length} characters with no ceiling, so a large length was an
    * {@code OutOfMemoryError} where {@code text.lpad} / {@code text.rpad} answer a client error past 10 MiB.
    */
