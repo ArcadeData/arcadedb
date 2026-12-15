@@ -429,10 +429,20 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * left to replace with its multikey form: the cheap check of the insert path.
    */
   static boolean idIndexReady(final Database database, final String collectionName) {
-    final DocumentType type = database.getSchema().getType(collectionName);
+    // asked on every insert: one pass over the indexes, no field list decoded
+    boolean idKeyIndex = false;
+    boolean singleTextKeyIndex = false;
+    for (final TypeIndex index : database.getSchema().getType(collectionName).getAllIndexes(false)) {
+      if (!index.isUnique() || index.getPropertyNames().size() != 1)
+        continue;
+      final String indexed = index.getPropertyNames().getFirst();
+      if (MongoKeys.ID_KEY.equals(indexed))
+        idKeyIndex = true;
+      else if (MongoKeys.isKeyProperty(indexed) && !MongoKeys.isMultikeyProperty(indexed))
+        singleTextKeyIndex = true;
+    }
     final String key = idIndexKey(database, collectionName);
-    return (ID_INDEX_GAVE_UP.contains(key) || MongoKeys.hasIdKeyIndex(type)) && (MULTIKEY_UPGRADE_GAVE_UP.contains(key)
-        || !MongoKeys.hasSingleTextKeyIndex(type));
+    return (idKeyIndex || ID_INDEX_GAVE_UP.contains(key)) && (!singleTextKeyIndex || MULTIKEY_UPGRADE_GAVE_UP.contains(key));
   }
 
   private static boolean idKeyIndexReady(final Database database, final String collectionName) {
@@ -467,6 +477,9 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
     for (final MongoKeys.UniqueKey key : MongoKeys.uniquePaths(database.getSchema().getType(collectionName)))
       if (!key.multikey())
         singleText.add(key);
+    LogManager.instance().log(MongoDBCollectionWrapper.class, Level.INFO,
+        "Replacing %d unique index(es) of collection '%s' with ones that key each element of an array: writes to it wait until it is done",
+        null, singleText.size(), collectionName);
     boolean gaveUp = false;
     for (final MongoKeys.UniqueKey key : singleText)
       if (!ensureUniqueKeyIndex(database, collectionName, key.paths()))

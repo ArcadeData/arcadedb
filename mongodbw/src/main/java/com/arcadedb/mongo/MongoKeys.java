@@ -224,21 +224,6 @@ final class MongoKeys {
   }
 
   /**
-   * Whether the type has a unique index of {@code createIndexes} of the single text form built by 26.12.1.
-   */
-  static boolean hasSingleTextKeyIndex(final DocumentType type) {
-    // asked on every insert: no field list is decoded
-    for (final TypeIndex index : type.getAllIndexes(false)) {
-      if (!index.isUnique() || index.getPropertyNames().size() != 1)
-        continue;
-      final String indexed = index.getPropertyNames().getFirst();
-      if (isKeyProperty(indexed) && !isMultikeyProperty(indexed) && !ID_KEY.equals(indexed))
-        return true;
-    }
-    return false;
-  }
-
-  /**
    * Whether an update that writes the top-level properties {@code touched} can change a key of {@code unique}: only when it writes
    * the first segment of a field the key is made of.
    */
