@@ -181,7 +181,7 @@ public class Console {
                     .variable(LineReader.HISTORY_FILE, HISTORY_FILE).history(new DefaultHistory() {
                         @Override
                         public void add(final Instant time, final String line) {
-                            super.add(time, ConsoleCredentials.mask(line));
+                            super.add(time, ConsoleCredentials.mask(line, parser.isBackTickEscapedByBackslash()));
                         }
                     }).completer(completer).build();
         }
@@ -1232,7 +1232,7 @@ public class Console {
                 // USE THE TRIMMED WORD: AN UNTERMINATED LAST COMMAND CARRIES ITS TRAILING NEWLINE AS PART OF THE WORD, WHICH
                 // WOULD OTHERWISE PUSH THE RESULT DOWN BY AN EXTRA BLANK LINE (issue #6372). MASK ANY INLINE PASSWORD: THIS
                 // ECHO IS WHAT BATCH MODE WRITES TO STDOUT, I.E. STRAIGHT INTO A CI LOG (issue #6829)
-                output(3, getPrompt() + ConsoleCredentials.mask(trimmedWord));
+                output(3, getPrompt() + ConsoleCredentials.mask(trimmedWord, parser.isBackTickEscapedByBackslash()));
 
             // THE UNCLOSED BRACE, IF ANY, IS ALWAYS SOMEWHERE INSIDE THE LAST WORD: EVERY SEMICOLON FROM THE BRACE ONWARD FAILED
             // TO SEPARATE ANYTHING, SO THE REST OF THE INPUT WAS NEVER SPLIT

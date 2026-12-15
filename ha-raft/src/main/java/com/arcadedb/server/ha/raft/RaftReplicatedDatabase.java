@@ -87,6 +87,7 @@ import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
@@ -509,6 +510,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       Map.entry(UnknownFunctionException.class.getName(), message -> new UnknownFunctionException(null, message)),
       // #11803: a statement refused for what the database holds now, the caller's to resolve and not a server fault
       Map.entry(ObjectInUseException.class.getName(), ObjectInUseException::new),
+      // #14115: an index build refused for the definition or a key the caller wrote (400); without an entry the forwarded refusal fell through
+      // to the plain TransactionException and this node answered its client 500
+      Map.entry(IndexBuildRefusedException.class.getName(), message -> new IndexBuildRefusedException(message, null)),
       // #11974: an openCypher statement that uses an entity it deleted itself (404), and a LOAD CSV URL that cannot be read (400):
       // the caller's to fix, where a TransactionException would answer the client 500 "Error on transaction commit"
       Map.entry(DeletedEntityException.class.getName(), DeletedEntityException::new),
@@ -1300,8 +1304,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // entry re-sent to the new leader and acknowledged after THAT leader's apply, while this node's apply thread is
     // alive and entries behind: with the registration withdrawn it applies the entry from its WAL bytes, and a second
     // publication here would fold the record delta into the bucket counters twice. While a state machine will apply
-    // the entry - this one, or the replacement an in-place Ratis restart builds (#8785) - this thread never publishes,
-    // however long the apply takes: it waits like a replica does, then releases.
+    // the entry - this one, or the replacement an in-place Ratis restart builds (#8785), or this one still draining the
+    // log during a shutdown (#15487) - this thread never publishes, however long the apply takes: it waits like a replica
+    // does, then releases.
     if (!leader || (local != null && stateMachineWillApply())) {
       awaitLocalApplyAndRelease(payload,
           fallBackToCommitIndex ? committedLogIndexOrCommitIndex(committedLogIndex) : committedLogIndex);
@@ -1312,8 +1317,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           "Entry of tx %d on database '%s' was committed during a shutdown; publishing its pages on the committing "
               + "thread", local.walTxId(), getName());
 
-    // No state machine wired (the Raft server is still starting), or a shutdown stops every apply: nobody publishes the
-    // pages at the log position, so this thread does.
+    // No state machine wired (the Raft server is still starting), or a shutdown has already closed it (#15487: not merely
+    // been requested, the apply thread runs until Ratis closes it): nobody publishes the pages at the log position, so
+    // this thread does.
     commitLocallyWithoutStateMachine(payload);
   }
 
@@ -1451,8 +1457,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * which cannot be past an entry the old machine never applied, possibly while this thread is still in phase 2. A
    * machine closed without a shutdown is the restart window before {@code RaftHAServer.restartRatis} reassigns the field,
    * which it never clears. The caller's waits read the current division, so they track the replacement, and are bounded
-   * by the quorum timeout. Only a requested shutdown, after which no apply runs in this process, leaves the entry to
-   * the committing thread.
+   * by the quorum timeout. Only a requested shutdown whose state machine is closed, after which no apply runs in this
+   * process, leaves the entry to the committing thread.
    * <p>
    * Issue #9411: a closed machine is also what a division closed for good leaves behind - a dead division nobody
    * restarts (health monitor off or giving up short of a shutdown), or one removed from the server by a Ratis group
@@ -1460,10 +1466,25 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * this process, which nothing here can prove. What keeps that state from stalling every commit is
    * {@link #refuseCommitWhileStateMachineIsClosed()}, which refuses a new commit before it is prepared, so only the
    * commits already in flight when the division closed get here, each paying one quorum timeout.
+   * <p>
+   * Issue #15487: a requested shutdown is not yet a stopped apply. {@code RaftHAServer.prepareForShutdown()} raises the
+   * flag first, then hands the leadership off while Raft keeps running, and the Ratis server is closed only once the
+   * other plugins have stopped: until then the apply thread goes on applying, and Ratis drains every committed entry
+   * before it closes the state machine. The hand-off is exactly the leader change that leaves an acknowledged entry
+   * unclaimed (#8781), so publishing it here while the apply thread applies it from its WAL bytes folded its record
+   * delta twice when the two interleaved (the apply read the page version before this thread published, and wrote it
+   * after this thread validated it): a counter one record too high on identical pages, which the clean close then
+   * persists. During a shutdown this thread therefore publishes only once the state machine is CLOSED, which
+   * Ratis does on the apply thread itself after its last apply, or when none is wired at all.
    */
   private boolean stateMachineWillApply() {
     final RaftHAServer raft = raftHAServer;
-    return raft != null && !raft.isShutdownRequested() && raft.getStateMachine() != null;
+    if (raft == null)
+      return false;
+    final ArcadeStateMachine stateMachine = raft.getStateMachine();
+    if (stateMachine == null)
+      return false;
+    return !raft.isShutdownRequested() || !stateMachine.isClosed();
   }
 
   /**
@@ -1688,7 +1709,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     try {
       // Same rule as the acknowledged path (issue #8781): an entry nobody claimed is applied from its WAL bytes by this
       // node's state machine - always on a replica, on a leader while its state machine or the replacement of a Ratis
-      // restart will (#8785) - so this thread only waits and releases; it publishes only during a shutdown.
+      // restart will (#8785) - so this thread only waits and releases; it publishes only once a shutdown closed the state
+      // machine (#15487).
       concludeCommittedEntry(local, leader, stateMachine, payload, committedLogIndex, true);
     } catch (final TransactionCommittedRemotelyException e) {
       LogManager.instance().log(this, Level.SEVERE,

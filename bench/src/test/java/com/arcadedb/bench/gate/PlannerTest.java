@@ -789,4 +789,40 @@ class PlannerTest {
     // no second comment once the update landed
     assertThat(ops(plan(lines, open(13093, updated)))).isEmpty();
   }
+
+  /** A run of a correctness check: one repetition, so no spread to widen the band with. */
+  private static Point check(final String ref, final int day, final double seconds) {
+    final Point p = n(ref, day, seconds);
+    return new Point(p.trigger(), p.ref(), p.commit(), p.tag(), p.t(), p.runAt(), p.runId(), p.benchCommit(), p.status(), seconds,
+        new double[] { seconds }, "s", "lower");
+  }
+
+  private static final LineKey CHECK = new LineKey("perf-01", "jvm", "M", "correctness", "index-vs-scan-count", "check_s");
+
+  @Test
+  void aSingleSampleCheckTimeWithinAQuarterIsNoise() {
+    assertThat(ops(plan(data(CHECK, List.of(check(A, 1, 100), check(B, 2, 124)))))).isEmpty();
+  }
+
+  @Test
+  void aCheckThatGotMuchSlowerIsReported() {
+    assertThat(ops(plan(data(CHECK, List.of(check(A, 1, 100), check(B, 2, 126)))))).containsExactly("create");
+  }
+
+  @Test
+  void aTrackedCheckTimeRecoversWithinAQuarter() {
+    final List<Point> points = new ArrayList<>(List.of(check(A, 1, 100), check(B, 2, 150)));
+    final JSONObject first = plan(data(CHECK, points));
+
+    points.add(check(C, 3, 120));
+    final JSONObject second = plan(data(CHECK, points), open(7, markerOf(action(first, "create"))));
+
+    assertThat(markerOf(action(second, "update")).line(CHECK.id()).getInt("streak")).isEqualTo(1);
+  }
+
+  @Test
+  void otherSecondsTimingsKeepTheTenPercentBand() {
+    final LineKey load = new LineKey("perf-01", "jvm", "M", "ingestion", "bulk-import-csv", "total_s");
+    assertThat(ops(plan(data(load, List.of(check(A, 1, 100), check(B, 2, 111)))))).containsExactly("create");
+  }
 }

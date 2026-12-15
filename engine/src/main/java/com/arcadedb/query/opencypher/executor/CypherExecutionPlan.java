@@ -640,9 +640,13 @@ public class CypherExecutionPlan {
       } finally {
         // Nothing reads the step chain after the drain: its cursors, and the heap its buffers reserved from the budget
         // of all the queries, go back now rather than when the garbage collector finds the chain (issue #8591)
-        resultSet.close();
-        // ... and no binding of a record a label write replaced is left to resolve: its slot may be reused (issue #12336)
-        LabelReplacements.endOfStatement(context);
+        try {
+          resultSet.close();
+        } finally {
+          // ... and no binding of a record a label write replaced is left to resolve: its slot may be reused (issue #12336),
+          // and the heap its replacements were charged goes back (issue #15421), also when closing a step fails
+          LabelReplacements.endOfStatement(context);
+        }
       }
       // Surface the CRUD-count accumulator built up by the mutation steps (CreateStep, SetStep,
       // DeleteStep, RemoveStep, MergeStep) on the returned result set. Always present after a

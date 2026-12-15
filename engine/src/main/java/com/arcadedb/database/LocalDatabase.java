@@ -26,6 +26,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.database.async.OkCallback;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.RawRecordCallback;
 import com.arcadedb.engine.ComponentFile;
@@ -323,8 +324,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private volatile boolean                                     closedForReopen           = false;
   private            boolean                                   readYourWrites            = true;
-  // Database-wide durability settings (issue #8352): null until set, so every thread follows the configuration its
-  // transaction context was created with. A thread's own setting (Transaction.setUseWAL() and siblings) wins.
+  // Database-wide durability settings (issue #8352): null until set, so every thread follows the database's
+  // configuration as it is at its commit (issue #15265). A thread's own setting (Transaction.setUseWAL() and siblings) wins.
   private volatile   Boolean                                   useWALSetting;
   private volatile   WALFile.FlushType                         walFlushSetting;
   private volatile   boolean                                   asyncFlush                = true;
@@ -1499,6 +1500,36 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     });
   }
 
+  /**
+   * The index {@link #lookupByKey} reads for these properties of the type, or an {@link IllegalArgumentException} when no index can
+   * answer an exact key lookup on them. Reads the schema only: for a caller that looks the key up later, on another thread.
+   */
+  public static TypeIndex requireKeyIndex(final DocumentType type, final String[] keyNames) {
+    final TypeIndex idx = type.getPolymorphicIndexByProperties(keyNames);
+    if (idx == null)
+      throw new IllegalArgumentException(
+          "No index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames));
+    // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isReadyForQueries() is
+    // false for both and getType() of the former is null, which a bare dereference would turn into a NullPointerException
+    final Schema.INDEX_TYPE indexType = idx.isReadyForQueries() ? idx.getType() : null;
+    if (indexType == null && !idx.isDropped() && !idx.isComplete())
+      // there is no scan to fall back on here: an index missing a bucket's sub-index would answer short (#11303)
+      throw new IllegalArgumentException(
+          "Index '" + idx.getName() + "' on type '" + type.getName() + "' has no bucket index for buckets " + idx.getBucketsWithoutIndex()
+              + " and cannot answer a lookup. Run `REBUILD INDEX `" + idx.getName() + "`` to repair it");
+    if (indexType == null)
+      throw new IllegalArgumentException(
+          "No index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames));
+    if (!indexType.isExactKeyLookup())
+      // A FULL_TEXT (or vector, geospatial) index does not answer "value equals key": handing its answer back as one
+      // attached edges to every vertex sharing a token with the key, and to none when the key has no token (#8439)
+      throw new IllegalArgumentException(
+          "No key index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames) + ": index '"
+              + idx.getName() + "' is " + indexType + " and cannot look up a record by exact key");
+
+    return idx;
+  }
+
   @Override
   public IndexCursor lookupByKey(final String type, final String keyName, final Object keyValue) {
     return lookupByKey(type, new String[] { keyName }, new Object[] { keyValue });
@@ -1513,27 +1544,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       checkDatabaseIsOpen();
       final DocumentType t = schema.getType(type);
 
-      final TypeIndex idx = t.getPolymorphicIndexByProperties(keyNames);
-      if (idx == null)
-        throw new IllegalArgumentException(
-            "No index has been created on type '" + type + "' properties " + Arrays.toString(keyNames));
-      // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isReadyForQueries() is
-      // false for both and getType() of the former is null, which a bare dereference would turn into a NullPointerException
-      final Schema.INDEX_TYPE indexType = idx.isReadyForQueries() ? idx.getType() : null;
-      if (indexType == null && !idx.isDropped() && !idx.isComplete())
-        // there is no scan to fall back on here: an index missing a bucket's sub-index would answer short (#11303)
-        throw new IllegalArgumentException(
-            "Index '" + idx.getName() + "' on type '" + type + "' has no bucket index for buckets " + idx.getBucketsWithoutIndex()
-                + " and cannot answer a lookup. Run `REBUILD INDEX `" + idx.getName() + "`` to repair it");
-      if (indexType == null)
-        throw new IllegalArgumentException(
-            "No index has been created on type '" + type + "' properties " + Arrays.toString(keyNames));
-      if (!indexType.isExactKeyLookup())
-        // A FULL_TEXT (or vector, geospatial) index does not answer "value equals key": handing its answer back as one
-        // attached edges to every vertex sharing a token with the key, and to none when the key has no token (#8439)
-        throw new IllegalArgumentException(
-            "No key index has been created on type '" + type + "' properties " + Arrays.toString(keyNames) + ": index '"
-                + idx.getName() + "' is " + indexType + " and cannot look up a record by exact key");
+      final TypeIndex idx = requireKeyIndex(t, keyNames);
 
       // the entries and their records are read against one committed state: a commit that deletes and re-creates the key
       // cannot make it vanish, appear twice or name a record that is gone by the time the caller loads it (#9397). And the
@@ -1773,9 +1784,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (bucketName == null && record instanceof Document doc)
         bucket = (LocalBucket) doc.getType().getBucketIdByRecord(doc,
             DatabaseContext.INSTANCE.getContext(databasePath).perThreadBucketSelection);
-      else
+      else {
         // an internal bucket was refused above, where the bucket was looked up the first time
         bucket = (LocalBucket) schema.getBucketByName(bucketName);
+        // A record of a partitioned type goes only to the bucket its partition key maps to (issue #14697). Checked once the defaults
+        // and the before-create listeners have set the key. The bucket the async executor picks by itself for a create that names
+        // none is not a named one: it reaches this method as no bucket and is routed above (see DatabaseAsyncCreateRecord)
+        if (record instanceof Document doc)
+          PartitionedBucketSelectionStrategy.checkNamedBucket(doc, bucket);
+      }
 
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));
 
@@ -3103,7 +3120,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         // #9995: a refusal this node repeats until something outside it changes - a follower refusing leader-only work
         // and naming the leader - fails every attempt the same way, so the caller gets it now instead of after every
-        // retry delay. #4959: a genuine duplicate is deterministic and fails identically on every attempt, so a
+        // retry delay. #4959: a genuine duplicate is deterministic and fails identically on every attempt, so each
         // duplicated key gets one retry, which covers the only nondeterministic case: racing a COMMIT that lands between
         // attempts (#5061: a transient duplicate from an in-flight sibling transaction is unreachable - checkUniqueIndexKeys
         // reads committed pages plus THIS transaction's own overlay). Both rules live in TransactionRetryPolicy, shared by

@@ -81,6 +81,10 @@ public class SQLMethodConvert extends AbstractSQLMethod {
           "Unknown type '" + destType + "' in convert(): expected one of " + Arrays.toString(Type.values())
               + " or a fully qualified Java class name", e);
     }
+    // the default Java type of DATE is java.util.Date, an instant: converting to it kept the time of day, answered a DATETIME and
+    // read a number as epoch milliseconds, so the result never equalled a DATE property written the same value (issue #14884)
+    if (arcadeType == Type.DATE)
+      return Type.convertToDateValueOrNull(context != null ? context.getDatabase() : null, value);
     return convertOrNull(context, value, arcadeType.getDefaultJavaType());
   }
 

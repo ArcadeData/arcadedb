@@ -229,6 +229,21 @@ final class CypherStepBuilder {
   }
 
   /**
+   * Whether a clause after the CALL at {@code index} can write: {@link #writeFollows}, with a later CALL counted only when it
+   * can write itself. A subquery counts whatever its body does.
+   */
+  private static boolean writeFollowsCall(final List<ClauseEntry> clausesInOrder, final int index) {
+    for (int i = index + 1; i < clausesInOrder.size(); i++) {
+      final ClauseEntry entry = clausesInOrder.get(i);
+      if (entry.getType() == ClauseEntry.ClauseType.CALL ?
+          SimpleCypherStatement.isWriteProcedureCall(entry.getTypedClause()) :
+          isWriteClause(entry))
+        return true;
+    }
+    return false;
+  }
+
+  /**
    * A SET, a REMOVE, a MERGE with actions or a FOREACH holds its rows until every row has written, so the clauses after it read the writes
    * of every row (issue #12656). One that ends the statement has no clause after it to read them: it hands them out as it
    * writes them, so a bulk write ({@code UNWIND $rows AS row MATCH (n {id: row.id}) SET n += row}) keeps streaming and stays
@@ -345,11 +360,11 @@ final class CypherStepBuilder {
           final SetClause setClause = entry.getTypedClause();
           // A SET of what a MERGE before it matches on runs after the MERGE of every row (issue #10889), and one of a key a
           // clause before it read for another row after that read of every row (issue #11005): it gets the barrier, so the
-          // MERGE step must not absorb it
+          // MERGE step must not absorb it. Nor one whose value reads the graph behind a write (issue #14943)
           // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
           final boolean barrierFirst = !setClause.isEmpty()
               && (eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause)
-              || eagerness.needsBarrier(setClause));
+              || eagerness.needsBarrier(setClause) || eagerness.needsBarrierForGraphReads(setClause));
           if (!setClause.isEmpty() && (barrierFirst || !EagerBarriers.absorbsSet(currentStep, setClause))) {
             if (currentStep != null && (barrierFirst || eagerness.needsBarrier(setClause)))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
@@ -1014,8 +1029,10 @@ final class CypherStepBuilder {
           // A SET of a key a clause before it read for another row runs after that read of every row (issue #11005): the same
           // barrier, so the step before it must not absorb it either.
           // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
+          // A SET whose value reads the graph (COUNT { }, EXISTS { }, a pattern) behind a write sees what that write did for every
+          // row (issue #14943): the same barrier, and the same reason not to absorb it.
           final boolean barrierFirst = eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause)
-              || eagerness.needsBarrier(setClause);
+              || eagerness.needsBarrier(setClause) || eagerness.needsBarrierForGraphReads(setClause);
           if (barrierFirst || !EagerBarriers.absorbsSet(currentStep, setClause)) {
             if (barrierFirst || eagerness.needsBarrier(setClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
@@ -1090,12 +1107,23 @@ final class CypherStepBuilder {
         if (currentStep != null && eagerness.needsBarrierForWriteProcedure()
             && SimpleCypherStatement.isWriteProcedureCall(callClause))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
-        if (SimpleCypherStatement.isWriteProcedureCall(callClause))
+        final boolean writeCall = SimpleCypherStatement.isWriteProcedureCall(callClause);
+        if (writeCall)
           eagerness.observeWriteProcedure();
         final CallStep callStep =
             new CallStep(callClause, context, functionFactory);
         if (currentStep != null) {
           callStep.setPrevious(currentStep);
+          // A call that only reads, made for every row of the clauses before it, runs for a row when the rows of the one before
+          // were read, instead of for every row before the first is handed on, holding the rows of every invocation under no
+          // heap limit (issue #15421). When a later clause writes, it does so only behind a barrier, which is then what has
+          // the call read for every row before that write: with none, it keeps running up front
+          if (!writeCall) {
+            if (statement.isReadOnly() || !writeFollowsCall(clausesInOrder, entryIndex))
+              callStep.setRunsAsRowsAreRead(true);
+            else
+              eagerness.deferUntilBarrier(() -> callStep.setRunsAsRowsAreRead(true));
+          }
         }
         // Detect count-only pattern: CALL ... YIELD ... RETURN count(*)
         // When detected, enable fast-path that skips per-row Result object creation
@@ -1701,6 +1729,9 @@ final class CypherStepBuilder {
           // By reference, never copied - see the note in matchSteps.buildMatchStep().
           final Set<String> matchVariables = new HashSet<>();
           final Set<String> clauseRelVariables = HopEdgeTrackingAnalyzer.clauseRelationshipVariables(matchClause);
+          // A shortest path takes part in no relationship uniqueness (issue #14996): see MatchStepBuilder.uniquenessScopeOf()
+          final List<String> shortestPathVariables = MatchStepBuilder.hasShortestPathPattern(matchClause) ? new ArrayList<>(2) : null;
+          final Set<String> uniquenessScope = MatchStepBuilder.uniquenessScopeOf(matchVariables, shortestPathVariables);
           final boolean isOptional = matchClause.isOptional();
           // The WHERE conjuncts a node step of this clause already decides (issue #11102)
           final Set<BooleanExpression> pushedConjuncts = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1777,10 +1808,14 @@ final class CypherStepBuilder {
                 shortestStep.setPrevious(currentStep);
               }
               currentStep = shortestStep;
-              if (pathVariable != null)
+              if (pathVariable != null) {
                 matchVariables.add(pathVariable);
-              if (relationshipVariable != null)
+                shortestPathVariables.add(pathVariable);
+              }
+              if (relationshipVariable != null) {
                 matchVariables.add(relationshipVariable);
+                shortestPathVariables.add(relationshipVariable);
+              }
 
               if (isOptional && matchChainStart == null) {
                 matchChainStart = shortestStep;
@@ -1946,14 +1981,14 @@ final class CypherStepBuilder {
                       if (hidden != null)
                         matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
-                      quantified, targetNode, matchVariables, clauseRelVariables,
+                      quantified, targetNode, uniquenessScope, clauseRelVariables,
                       anonymousRelationships, context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.
                   // DFS, not BFS: see the matching comment in the optimizer plan builder above (#6097).
                   nextStep = new ExpandPathStep(currentSourceVar, pathVariable, relVar, targetVar, relPattern, false,
-                      targetNode, pathPattern.getEffectivePathMode(), matchVariables, clauseRelVariables, context);
+                      targetNode, pathPattern.getEffectivePathMode(), uniquenessScope, clauseRelVariables, context);
                 } else {
                   // Fixed-length relationship - pass path variable, target node pattern, and bound variables.
                   // #6311: the same snapshot rule as the ordered builder above - the hop identity-checks its
@@ -1963,7 +1998,7 @@ final class CypherStepBuilder {
                   final Set<String> targetIdentityVars = new HashSet<>(legacyBoundVariables);
                   targetIdentityVars.addAll(matchVariables);
                   nextStep = new MatchRelationshipStep(currentSourceVar, relVar, targetVar, relPattern, pathVariable,
-                      targetNode, targetIdentityVars, matchVariables, clauseRelVariables, context);
+                      targetNode, targetIdentityVars, uniquenessScope, clauseRelVariables, context);
                 }
 
                 // Update source for next hop in multi-hop patterns
@@ -2029,6 +2064,7 @@ final class CypherStepBuilder {
 
           // Update bound variables with newly bound variables from this MATCH
           legacyBoundVariables.addAll(matchVariables);
+          MatchStepBuilder.publishUniquenessScope(uniquenessScope, matchVariables, shortestPathVariables);
         } else {
           // Phase 1: Use raw pattern string - create a simple stub
           final ResultInternal stubResult = new ResultInternal();
@@ -2145,12 +2181,14 @@ final class CypherStepBuilder {
     }
 
     // Step 5: SET clause - update properties
-    // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
-    final boolean setAfterMerge = eagerness.needsBarrierAfterMerge(statement.getSetClause())
-        || statement.getSetClause() != null && eagerness.needsBarrier(statement.getSetClause());
+    // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481),
+    // and so does a SET whose value reads the graph behind a write (issue #14943)
+    final boolean setBarrierFirst = eagerness.needsBarrierAfterMerge(statement.getSetClause())
+        || statement.getSetClause() != null && eagerness.needsBarrier(statement.getSetClause())
+        || eagerness.needsBarrierForGraphReads(statement.getSetClause());
     if (statement.getSetClause() != null && !statement.getSetClause().isEmpty() && currentStep != null
-        && (setAfterMerge || !EagerBarriers.absorbsSet(currentStep, statement.getSetClause()))) {
-      if (setAfterMerge || eagerness.needsBarrier(statement.getSetClause()))
+        && (setBarrierFirst || !EagerBarriers.absorbsSet(currentStep, statement.getSetClause()))) {
+      if (setBarrierFirst || eagerness.needsBarrier(statement.getSetClause()))
         currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
       final SetStep setStep = new SetStep(
           statement.getSetClause(), context, functionFactory);

@@ -1199,8 +1199,8 @@ public enum GlobalConfiguration {
       Maximum heap (in MB) the in-memory buffers of all the queries running in the JVM may hold at once, across every \
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
-      of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers and the eager \
-      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
+      of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
+      materialization ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1336,7 +1336,10 @@ public enum GlobalConfiguration {
       the sum of those batches, so many concurrent scans cannot hold that many times the bound. Each scan starts with its full \
       batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record at a time. \
       The limit is soft: a batch always holds at least one record. The bytes are given back when a batch is handed over, and \
-      by the garbage collector for a scan the caller abandoned. 0 or a negative value disables the pool""",
+      by the garbage collector for a scan the caller abandoned. The rows the workers of a parallel type scan queue for its \
+      consumer are charged to the same pool until the consumer takes them (issue #15491): a worker waits for room before it \
+      loads a batch, except the worker of the part of the scan the consumer is reading, which may always queue one batch, so \
+      a full pool slows a parallel scan down without stopping it. 0 or a negative value disables the pool""",
       Long.class, 200L),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
@@ -1345,9 +1348,10 @@ public enum GlobalConfiguration {
       loads each scanned record's content before queuing it (issue #8265), so unlike the lazy shells the \
       queue used to carry, a batch of wide or multi-page records can retain far more heap than a row count \
       alone predicts. Once a batch's total loaded bytes reach this bound, the producer stops adding to it \
-      early even if under 256 rows, and starts a new one. The queue holds several such batches (currently \
-      4096 rows' worth) plus one per producer thread in flight, so this is the per-batch slice of that \
-      budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
+      early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
+      its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
+      JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
+      that budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
       Long.class, 16L * 1024 * 1024),
 
   // CYPHER
@@ -1622,16 +1626,21 @@ public enum GlobalConfiguration {
       (dimensions * 4) bytes per vector cached. A BINARY index caches the one-bit codes its searches are \
       scored on instead: cacheSize times (ceil(dimensions / 64) * 8 + 8) bytes, the code \
       held in whole 64-bit words plus two ints per slot (about 200 MB for 1M slots of 1536 dimensions). \
-      0 (default) sizes it automatically from the range of vector ids, rounded up to a power of two for growth, \
-      capped by arcadedb.vectorIndex.searchCacheMaxHeapPercent. -1 disables the cache entirely.""",
+      0 (default) sizes it automatically from the range of vector ids of the index, rounded up to a power of two for \
+      growth, capped by arcadedb.vectorIndex.searchCacheMaxHeapPercent: when the caches of all the indexes together \
+      would plan on more than that share, each is cut to the same level (an index that holds less than the level keeps \
+      all it wants). -1 disables the cache entirely.""",
       Integer.class, 0),
 
   VECTOR_INDEX_SEARCH_CACHE_MAX_HEAP_PERCENT("arcadedb.vectorIndex.searchCacheMaxHeapPercent", SCOPE.DATABASE,
       """
       Upper bound, as a percentage of the JVM heap currently AVAILABLE rather than of the ceiling (issue #6503), \
       on the RAM the automatically sized search caches of a database may use TOGETHER (see \
-      arcadedb.vectorIndex.searchCacheSize): a type has one vector index per bucket, and an index that finds the share \
-      taken by the others' caches gets no cache, so its searches read the vectors from the pages (issue #12391). \
+      arcadedb.vectorIndex.searchCacheSize): a type has one vector index per bucket, and past the share the plans of \
+      all the indexes are scaled down together, so that every index that holds vectors keeps a cache (issues #12391 and #13260). \
+      A cache is never shrunk once it is built: an index that asks later gets what the earlier ones left. \
+      The first cache of a database may take up to 8,192 entries even when the share is smaller; a later one gets a \
+      cache only when the share leaves it at least 1,024 entries. \
       Ignored when the cache size is set explicitly. Values above 90 are clamped to 90: no cache is allowed to \
       plan on the whole heap.""",
       Integer.class, 25),
@@ -3121,7 +3130,10 @@ public enum GlobalConfiguration {
       """
       Maximum time in milliseconds the bootstrap leader waits for every configured peer to report its \
       (fingerprint, lastTxId) before falling back to majority. A SEVERE log is emitted on timeout so the operator \
-      knows which peer was unreachable.""",
+      knows which peer was unreachable. Also bounds the listing of the leader's databases a follower makes during a \
+      leader snapshot install (with arcadedb.ha.autoAcquireDatabases): it asks for the names alone, and an install \
+      whose listing does not complete in time fails and is retried, rather than finishing without the databases the \
+      follower lacks.""",
       Long.class, 120_000L),
 
   HA_AUTO_ACQUIRE_DATABASES("arcadedb.ha.autoAcquireDatabases", SCOPE.SERVER,

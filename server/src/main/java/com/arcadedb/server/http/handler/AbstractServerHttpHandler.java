@@ -27,11 +27,13 @@ import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.timeseries.TimeSeriesWalkCoarsenedException;
 import com.arcadedb.exception.*;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
+import com.arcadedb.schema.trigger.TriggerExecutionException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -169,6 +171,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private static final String AUTHORIZATION_BEARER = "Bearer";
   // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
   private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
+  // How many levels of a cause chain classifyError follows: no failure the engine builds is wrapped that deep, and a chain
+  // that loops on itself must not hang the answer
+  private static final int    MAX_CAUSE_WALK_DEPTH   = 16;
   // Cached once: tryFromString scans/validates the header name, wasteful to repeat on every request.
   private static final HttpString REQUEST_ID_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REQUEST_ID);
   private static final HttpString REPLAY_PROTECTION_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REPLAY_PROTECTION);
@@ -1281,7 +1286,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // reintroduces double-wrapping has to deepen the walk here too, or the mapping it buries silently degrades to
     // the generic 500 this method exists to stop producing. The control plane's import is such a route (issue #13942):
     // classifyBuriedFailure answers what sits deeper, before the generic arms.
-    final Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
+    //
+    // A trigger failure is looked through as well, every level of it (a trigger whose body fires another trigger): it says only
+    // that a trigger failed, and the failure that matters is what its body hit. Answered as itself it was a 500 for a body that
+    // named a type that does not exist, while the same statement run directly is a 400 (issue #14980). A generic wrapper
+    // between two trigger failures (the statement of the outer body) stops this walk and is classifyBuriedFailure's to look
+    // through. A failure no arm names - a NullPointerException of a broken Java trigger - keeps the 500.
+    Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
+    for (int depth = 0; cause instanceof TriggerExecutionException && cause.getCause() != null && depth < MAX_CAUSE_WALK_DEPTH; depth++)
+      cause = cause.getCause();
 
     final Throwable security = isSecurityFailure(e) ? e : isSecurityFailure(cause) ? cause : null;
     if (security != null) {
@@ -1294,7 +1307,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // planner or commit failure more than once. Not a 5xx - the server did what it was asked - and not the 503 a client's
     // retry policy keys on: re-running work somebody deliberately stopped is the one thing the client must not do.
     int depth = 0;
-    for (Throwable t = e; t != null && depth++ < 16; t = t.getCause())
+    for (Throwable t = e; t != null && depth++ < MAX_CAUSE_WALK_DEPTH; t = t.getCause())
       if (t instanceof QueryTerminatedException terminated)
         return new ErrorClassification(409, "Query terminated", terminated, null, ErrorLogKind.USER);
 
@@ -1503,6 +1516,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ImplicitTransactionRequiredException implicitOnly = firstOf(e, cause, ImplicitTransactionRequiredException.class);
     if (implicitOnly != null)
       return new ErrorClassification(409, "Cannot execute command in an explicit transaction", implicitOnly, null, ErrorLogKind.USER);
+
+    // 400: the transaction took an explicit lock (LOCK TYPE / LOCK BUCKET) and then modified a resource the lock did not name, as
+    // the other refusals of an explicit lock answer since issue #11893 (issue #14955). Before the TransactionException arm, which
+    // it extends and which answers 500
+    final ExplicitLockViolationException lockViolation = firstOf(e, cause, ExplicitLockViolationException.class);
+    if (lockViolation != null)
+      return new ErrorClassification(400, "Cannot commit transaction", lockViolation, null, ErrorLogKind.USER);
 
     // 409 Conflict (RFC 9110 15.5.10): a unique-constraint violation is a client data conflict, not a transient
     // server-availability problem. 503 told clients/load balancers the request was retry-worthy, amplifying the
@@ -1751,6 +1771,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final BackupRefusedException backupRefused = firstOf(e, cause, BackupRefusedException.class);
     if (backupRefused != null) {
       return new ErrorClassification(400, backupRefused.getMessage(), backupRefused, null, ErrorLogKind.USER);
+    }
+
+    // An index build refused for the definition the caller wrote (a FULL_TEXT analyzer class that does not exist, which only the
+    // index factory can find out) or for a key a NULL_STRATEGY ERROR index refuses: the same refusal INSERT answers 400. A definition
+    // the statement alone gets wrong never reaches the build and is the IllegalArgumentException below. IndexException has NO arm of
+    // its own, a build that failed is a server fault, so the build says which it was with this subtype. Ahead of the
+    // IllegalArgumentException arm only for the reading order: the refusal sits one link below the build's wrapper, which is not
+    // one of the generic wrappers the unwrapping above knows
+    final IndexBuildRefusedException buildRefused = firstOf(e, cause, IndexBuildRefusedException.class);
+    if (buildRefused != null) {
+      return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
     }
 
     // Bad client input (malformed parameter, unparseable marker, ...).
@@ -2009,7 +2040,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
     int depth = 0;
     Throwable wrapper = cause;
-    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; wrapper = layer, layer = layer.getCause()) {
+    for (Throwable layer = cause.getCause(); layer != null && depth++ < MAX_CAUSE_WALK_DEPTH; wrapper = layer, layer = layer.getCause()) {
       // The layer is only looked at through a wrapper: below anything else the failure is that layer's to describe
       if (!isGenericWrapper(wrapper) && !isImporterWrapper(wrapper))
         return null;

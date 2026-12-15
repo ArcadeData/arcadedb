@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.query.sql.parser.PInteger;
 import com.arcadedb.query.sql.parser.TraverseProjectionItem;
 import com.arcadedb.query.sql.parser.WhereClause;
@@ -78,8 +79,10 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
   protected final boolean depthSensitive;
 
   // The smallest depth each record was reached at, for the walks that re-walk a record a shorter path reaches (see
-  // improvesDepth). Allocated on first use, so a walk that never needs it pays nothing.
-  private Map<RID, Integer> bestDepthByRid;
+  // improvesDepth). Allocated on first use, so a walk that never needs it pays nothing. Keyed by depthKey(): twin
+  // lightweight edges (same type and endpoints) are RID.equals, and a plain RID key refused the second twin as "no
+  // better depth" while traversed and the emitted sets, both EdgeIdentitySet, tell the twins apart (issue #14764).
+  private Map<Object, Integer> bestDepthByRid;
 
   // What a TRAVERSE holds is charged to the heap budget all queries share, in two parts:
   // - the visited set, the buffer it holds for its whole life: one entry per record reached, released only when the step
@@ -124,23 +127,33 @@ public abstract class AbstractTraverseStep extends AbstractExecutionStep {
   protected final boolean improvesDepth(final RID rid, final int depth) {
     if (bestDepthByRid == null)
       bestDepthByRid = new HashMap<>();
-    final Integer previous = bestDepthByRid.get(rid);
+    final Object key = depthKey(rid);
+    final Integer previous = bestDepthByRid.get(key);
     if (previous != null && previous <= depth)
       return false;
-    bestDepthByRid.put(rid, depth);
+    bestDepthByRid.put(key, depth);
     return true;
   }
 
   /** The smallest depth {@code rid} was reached at, or {@code null} when none was recorded. */
   protected final Integer bestDepth(final RID rid) {
-    return bestDepthByRid == null ? null : bestDepthByRid.get(rid);
+    return bestDepthByRid == null ? null : bestDepthByRid.get(depthKey(rid));
   }
 
   /** Records {@code depth} as the depth {@code rid} was reached at, whatever was recorded before. */
   protected final void setBestDepth(final RID rid, final int depth) {
     if (bestDepthByRid == null)
       bestDepthByRid = new HashMap<>();
-    bestDepthByRid.put(rid, depth);
+    bestDepthByRid.put(depthKey(rid), depth);
+  }
+
+  /**
+   * The key of {@code rid} in the best-depth map: the identity {@link EdgeIdentitySet} and DISTINCT tell edges apart by,
+   * so the three agree on what one record is. A record-backed RID is its own key; a lightweight edge is keyed by
+   * {@link LightEdgeRID#distinctKey()}, which tells twins apart and costs its occurrence only when two twins meet.
+   */
+  private static Object depthKey(final RID rid) {
+    return rid instanceof LightEdgeRID light ? light.distinctKey() : rid;
   }
 
   @Override

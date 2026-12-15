@@ -140,7 +140,15 @@ final class MatchStepBuilder {
     // CypherExecutionPlanner.shouldUseOptimizer() keeps such a clause off the optimizer, so this is its only plan.
     final String repeatedRelationshipVariable = matchClause.unsatisfiableRepeatedRelationshipVariable();
     if (repeatedRelationshipVariable != null)
-      return buildUnsatisfiableMatchStep(matchClause, repeatedRelationshipVariable, currentStep, context, boundVariables);
+      return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.repeatedRelationshipVariable(repeatedRelationshipVariable,
+          context), currentStep, context, boundVariables);
+
+    // A conjunct of the WHERE made of literals that is never true (WHERE false) leaves the clause nothing to match, whichever rows
+    // reach it: no scan is opened to filter every vertex it reads away (issue #15432)
+    if (matchClause.hasWhereClause() && RowIndependentPredicates.hasConjunctThatNeverHolds(
+        matchClause.getWhereClause().getConditionExpression(), context))
+      return buildUnsatisfiableMatchStep(matchClause, UnsatisfiableMatchStep.whereNeverHolds(labelsOf(matchClause), context),
+          currentStep, context, boundVariables);
 
     final AbstractExecutionStep stepBeforeMatch = currentStep;
     // Handed to every relationship step of this clause BY REFERENCE, never copied: a step built for an early
@@ -151,6 +159,10 @@ final class MatchStepBuilder {
     final Set<String> matchVariables = new HashSet<>();
     // The other half of the relationship-uniqueness scope: see HopEdgeTrackingAnalyzer.clauseRelationshipVariables().
     final Set<String> clauseRelVariables = HopEdgeTrackingAnalyzer.clauseRelationshipVariables(matchClause);
+    // The variables the shortestPath() / allShortestPaths() patterns of this clause bind (the path and its relationship list), and
+    // the relationship-uniqueness scope the hop steps check: see uniquenessScopeOf()
+    final List<String> shortestPathVariables = hasShortestPathPattern(matchClause) ? new ArrayList<>(2) : null;
+    final Set<String> uniquenessScope = uniquenessScopeOf(matchVariables, shortestPathVariables);
     final boolean isOptional = matchClause.isOptional();
     // The WHERE conjuncts a node step of this clause already decides on every row it passes on: a later node step does not take
     // them again, and the clause's filter applies only the rest (issue #11102). By identity: the conjuncts are the parsed nodes.
@@ -323,10 +335,14 @@ final class MatchStepBuilder {
           shortestStep.setPrevious(currentStep);
         }
         currentStep = shortestStep;
-        if (pathVariable != null)
+        if (pathVariable != null) {
           matchVariables.add(pathVariable);
-        if (relationshipVariable != null)
+          shortestPathVariables.add(pathVariable);
+        }
+        if (relationshipVariable != null) {
           matchVariables.add(relationshipVariable);
+          shortestPathVariables.add(relationshipVariable);
+        }
 
         if (isOptional && matchChainStart == null) {
           matchChainStart = shortestStep;
@@ -611,7 +627,7 @@ final class MatchStepBuilder {
                 if (hidden != null)
                   matchVariables.add(hidden);
             nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
-                quantified, effectiveTargetNode, matchVariables,
+                quantified, effectiveTargetNode, uniquenessScope,
                 clauseRelVariables, anonymousRelationships, context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
@@ -620,7 +636,7 @@ final class MatchStepBuilder {
             // way around that. A MATCH's result order is unspecified without ORDER BY, so this is
             // a pure implementation-strategy change, not a semantic one (#6097).
             final ExpandPathStep expandPath = new ExpandPathStep(effectiveSourceVar, pathVariable, relVar, effectiveTargetVar,
-                relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), matchVariables,
+                relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), uniquenessScope,
                 clauseRelVariables, directionOverride, reversed, context);
             // Nothing downstream can tell two paths between the same pair apart: report each end vertex once (#10062)
             if (VariableLengthDistinctEndpoints.applies(statement, pathPattern, relPattern,
@@ -647,7 +663,7 @@ final class MatchStepBuilder {
             // answers it through the query's lookup (issue #8625), so the hop is walked as written. The
             // relationship-uniqueness scope is published once the clause is complete.
             nextStep = new MatchRelationshipStep(effectiveSourceVar, relVar, effectiveTargetVar, relPattern,
-                pathVariable, effectiveTargetNode, targetIdentityVars, matchVariables, clauseRelVariables,
+                pathVariable, effectiveTargetNode, targetIdentityVars, uniquenessScope, clauseRelVariables,
                 directionOverride, reversed, context);
           }
 
@@ -696,16 +712,53 @@ final class MatchStepBuilder {
 
     // Update bound variables with newly bound variables from this MATCH
     boundVariables.addAll(matchVariables);
+    publishUniquenessScope(uniquenessScope, matchVariables, shortestPathVariables);
 
     return currentStep;
   }
 
+  /** Whether a pattern of {@code matchClause} is a shortestPath() / allShortestPaths() pattern. */
+  static boolean hasShortestPathPattern(final MatchClause matchClause) {
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      if (pathPattern instanceof ShortestPathPattern)
+        return true;
+    return false;
+  }
+
   /**
-   * Plans a MATCH clause that cannot match by its semantics (issue #13867): one {@link UnsatisfiableMatchStep} in place of
+   * The relationship-uniqueness scope the hop steps of a MATCH clause check (their {@code clauseVariables}), handed to them by
+   * reference like {@code matchVariables}: the variables the clause binds, less the path and relationship variables of its
+   * shortestPath() / allShortestPaths() patterns. A shortest path takes part in no relationship uniqueness with the other patterns
+   * of its clause, in either order, so a hop written after it must still be able to bind an edge of the path (issue #14996).
+   * <p>
+   * {@code matchVariables} itself when the clause has no shortest path ({@code shortestPathVariables} null), so the commonest plan
+   * allocates nothing. Otherwise an empty set, which {@link #publishUniquenessScope} fills once the clause is planned: that is
+   * before any row is pulled, and {@code matchVariables} keeps meaning "what this clause binds" for every other reader (filter
+   * pushdown, the OPTIONAL MATCH null list, the refusal of a relationship variable bound twice, the variables bound for later
+   * clauses).
+   */
+  static Set<String> uniquenessScopeOf(final Set<String> matchVariables, final List<String> shortestPathVariables) {
+    return shortestPathVariables == null ? matchVariables : new HashSet<>();
+  }
+
+  /**
+   * Fills a scope {@link #uniquenessScopeOf} returned, once the clause it belongs to is planned. Nothing to do when the clause has
+   * no shortest path ({@code shortestPathVariables} null): the scope is then {@code matchVariables} itself.
+   */
+  static void publishUniquenessScope(final Set<String> uniquenessScope, final Set<String> matchVariables,
+      final List<String> shortestPathVariables) {
+    if (shortestPathVariables == null)
+      return;
+    uniquenessScope.addAll(matchVariables);
+    uniquenessScope.removeAll(shortestPathVariables);
+  }
+
+  /**
+   * Plans a MATCH clause that cannot match by its semantics (issues #13867, #15432): the {@link UnsatisfiableMatchStep} in place of
    * the scans and expansions of its patterns, which would only produce rows to throw away. Under OPTIONAL MATCH it is the
    * whole optional chain, so each input row comes out once with the clause's variables null; under MATCH no row comes out.
    */
-  private AbstractExecutionStep buildUnsatisfiableMatchStep(final MatchClause matchClause, final String repeatedVariable,
+  private AbstractExecutionStep buildUnsatisfiableMatchStep(final MatchClause matchClause, final UnsatisfiableMatchStep noMatch,
       final AbstractExecutionStep currentStep, final CommandContext context, final Set<String> boundVariables) {
     final Set<String> matchVariables = new HashSet<>();
     for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
@@ -724,7 +777,6 @@ final class MatchStepBuilder {
           matchVariables.add(relationship.getVariable());
     }
 
-    final UnsatisfiableMatchStep noMatch = new UnsatisfiableMatchStep(repeatedVariable, context);
     final AbstractExecutionStep step;
     if (matchClause.isOptional())
       step = new OptionalMatchStep(noMatch, noMatch, matchVariables, context);
@@ -735,6 +787,16 @@ final class MatchStepBuilder {
 
     boundVariables.addAll(matchVariables);
     return step;
+  }
+
+  /** The labels the nodes of the patterns of {@code matchClause} are written with. */
+  private static List<String> labelsOf(final MatchClause matchClause) {
+    final List<String> labels = new ArrayList<>();
+    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.hasLabels())
+          labels.addAll(node.getLabels());
+    return labels;
   }
 
   /**
