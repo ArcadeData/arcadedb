@@ -193,7 +193,7 @@ final class FullTextFunctionSearch {
     final RIDFilter ridFilter = pushdown.ridFilter();
     // A predicate on the records that no index listing decided for a bucket is tested on each record once it is loaded
     // (issue #11069): the general path left those buckets' matches unlimited for it. The top-k path of a limited disjunction of
-    // terms tested them already (issue #15355), and the test is remembered, so the check costs no second evaluation there
+    // terms tested them already (issue #15355): the check here tests again the image returned, once per row returned
     final RIDFilter recordFilter = ridFilter != null && ridFilter.hasRecordPredicate() ? ridFilter : null;
     final IndexedFunctionPushdown.Order order = pushdown.order();
     final int limit = order == IndexedFunctionPushdown.Order.FUNCTION ? pushdown.limit() : -1;

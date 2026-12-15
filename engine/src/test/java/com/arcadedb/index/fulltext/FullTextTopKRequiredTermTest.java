@@ -627,6 +627,92 @@ class FullTextTopKRequiredTermTest extends TestHelper {
     assertThat(FullTextTopKSearch.search(bucketIndexes, q, -1, WorkGuard.forCommandDeadline(null), null, unbounded)).isNull();
   }
 
+  // Regression: #15355. Scores that rise with the position make every candidate of the walk beat the heap: tested as they entered
+  // it, every match's record was loaded. Tested in the order of their scores, only about the limit are
+  @Test
+  void scoresRisingWithThePositionLoadOnlyTheCandidatesTestedInScoreOrder() {
+    final int documents = 600;
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Rising BUCKETS 1");
+      database.command("sql", "CREATE PROPERTY Rising.body STRING");
+      database.command("sql", "CREATE PROPERTY Rising.enabled BOOLEAN");
+      database.command("sql", "CREATE INDEX ON Rising (body) FULL_TEXT");
+      // each document shorter than the one before it: the scores rise in position order
+      for (int i = 0; i < documents; i++)
+        database.newDocument("Rising").set("body", "common " + "filler ".repeat(documents - i)).set("enabled", i % 4 != 0).save();
+    });
+    final TypeIndex index = FullTextSearch.resolveFullTextIndex(database, "Rising[body]");
+    final List<LSMTreeFullTextIndex> bucketIndexes = FullTextSearch.getBucketIndexes(index);
+    final Map<RID, Float> expected = new HashMap<>();
+    for (final Map.Entry<RID, Float> match : general(index, "common", -1, null).entrySet())
+      if (database.lookupByRID(match.getKey(), true).asDocument().getBoolean("enabled"))
+        expected.put(match.getKey(), match.getValue());
+    final List<RID> ascending = new ArrayList<>(rankedDisjunction(expected, expected.size()));
+    ascending.sort(Comparator.naturalOrder());
+    assertThat(rankedDisjunction(expected, 3)).as("the scores rise with the position")
+        .containsExactly(ascending.get(ascending.size() - 1), ascending.get(ascending.size() - 2), ascending.get(ascending.size() - 3));
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final RIDFilter filter = RIDFilter.resolve(List.of(), RecordPredicateRidSet.of(Map.of("enabled", true), null, "test", context),
+        context);
+    final long before = readRecords();
+    final Map<RID, Float> top = FullTextTopKSearch.search(bucketIndexes, "common", 10, WorkGuard.forCommandDeadline(null), null, filter);
+    assertThat(readRecords() - before).as("records loaded for the best 10 of " + documents + " matches").isLessThanOrEqualTo(30L);
+    assertThat(rankedEntries(top, 10)).isEqualTo(rankedEntries(expected, 10));
+  }
+
+  // Regression: #15355. A predicate that rejects most of the best matches grows the window it tests in score order, then, past its
+  // cap, tests the candidates as they enter a heap of the limit: the answer is the same either way, and so is the general path's
+  @Test
+  void aSelectivePredicateAnswersTheSameThroughEveryWindowAndTheFallback() {
+    disableBackgroundCompaction();
+    createCorpus("Doc", 4, 4_000, 37);
+    final TypeIndex index = FullTextSearch.resolveFullTextIndex(database, "Doc[body]");
+    final List<LSMTreeFullTextIndex> bucketIndexes = FullTextSearch.getBucketIndexes(index);
+    final StringBuilder q = new StringBuilder();
+    for (int i = 0; i < 20; i++)
+      q.append(WORDS[i]).append(' ');
+    final Map<RID, Float> unfiltered = general(index, q.toString(), -1, null);
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+
+    // one match in 50 passes, so the best 10 that pass rank far below the best 10 matches
+    final Predicate<Document> rare = record -> record.getIdentity().getPosition() % 50 == 7;
+    final Map<RID, Float> expected = new HashMap<>();
+    for (final Map.Entry<RID, Float> match : unfiltered.entrySet())
+      if (rare.test(database.lookupByRID(match.getKey(), true).asDocument()))
+        expected.put(match.getKey(), match.getValue());
+    assertThat(expected.size()).isGreaterThan(10);
+
+    for (final int maxTestedWindow : new int[] { 1 << 16, 64, 10 }) {
+      final RIDFilter filter = RIDFilter.resolve(List.of(), RecordPredicateRidSet.matching(rare, context), context);
+      final Map<RID, Float> top = FullTextTopKSearch.search(bucketIndexes, q.toString(), 10, WorkGuard.forCommandDeadline(null), null,
+          filter, maxTestedWindow);
+      assertThat(rankedEntries(top, 10)).as("tested window capped at " + maxTestedWindow).isEqualTo(rankedEntries(expected, 10));
+    }
+  }
+
+  // Regression: #15355. The predicate remembers its verdict on a RID, but the record a caller returns is tested again: under
+  // READ_COMMITTED a commit since the first test may have changed it
+  @Test
+  void aRecordReturnedIsTestedOnItsOwnImage() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Image BUCKETS 1");
+      database.newDocument("Image").set("n", 0).save();
+    });
+    final RID rid = database.iterateType("Image", false).next().getIdentity();
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final RIDFilter filter = RIDFilter.resolve(List.of(), RecordPredicateRidSet.of("n % 2 = 0", null, "test", context), context);
+    assertThat(filter.acceptsLoading(rid)).isTrue();
+
+    database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("n", 1).save());
+
+    assertThat(filter.acceptsRecord(database.lookupByRID(rid, true))).as("the image returned fails the predicate").isFalse();
+    assertThat(filter.acceptsLoading(rid)).as("and the verdict remembered is the one of that image").isFalse();
+  }
+
   private long readRecords() {
     return ((Number) ((DatabaseInternal) database).getStats().get("readRecord")).longValue();
   }

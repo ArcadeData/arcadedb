@@ -229,8 +229,8 @@ public final class RIDFilter {
 
   /**
    * {@link #accepts}, and for a RID of a bucket no listing decides, the predicate tested on its record, which is
-   * loaded for it (issue #15355). The answer is remembered by the predicate, so a later {@link #acceptsRecord} of the same record
-   * does not test it again.
+   * loaded for it (issue #15355). A later {@link #acceptsRecord} of the record tests the image it is handed again, since a commit
+   * in between may have changed it.
    */
   public boolean acceptsLoading(final RID rid) {
     if (!accepts(rid))
