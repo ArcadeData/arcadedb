@@ -20,7 +20,6 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -914,9 +913,11 @@ public class DeleteStep extends AbstractExecutionStep {
    * Refuses a DELETE target that is no entity - a number, a string, a boolean, a temporal (issue #11975): the statement used
    * to run and delete nothing. A node, a relationship, a path, a record, null and an entity an earlier DELETE of the
    * statement already removed are deletable, and so are the lists and maps holding them, which are unwrapped before this.
+   * A link - the record identity a LINK property, or a list of them, holds - is refused too: it was skipped the same way
+   * (issue #13595).
    */
   private static void requireDeletable(final Object obj) {
-    if (obj == null || obj instanceof Identifiable || obj instanceof Result || obj instanceof DeletedEntityMarker)
+    if (obj == null || obj instanceof Document || obj instanceof Result || obj instanceof DeletedEntityMarker)
       return;
     throw new TypeMismatchException(
         "Type mismatch: DELETE expects a node, a relationship or a path, but was " + CypherFunctionHelper.cypherTypeName(obj));
