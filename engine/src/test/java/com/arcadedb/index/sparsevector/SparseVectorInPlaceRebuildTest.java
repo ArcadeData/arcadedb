@@ -19,6 +19,8 @@
 package com.arcadedb.index.sparsevector;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
@@ -28,10 +30,13 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -39,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,7 +57,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * <p>
  * The pause is the build seam {@link IndexBuildTestHooks}, reached at the same point by both rebuild paths.
  *
- * @author Luca Garulli (l.garulli@arcadedata.com)
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class SparseVectorInPlaceRebuildTest extends TestHelper {
   private static final String TYPE    = "SparseDoc";
@@ -206,20 +212,28 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
   }
 
   /**
-   * A record that holds a dimension twice is indexed at the last weight. A chunk sealed between the two postings must not hold the
-   * first: a process stopped before the swap reopens on the sealed chunks, which is what a second engine over the same files reads.
+   * A record that holds a dimension twice is indexed at the last weight. A chunk sealed between the two postings would hold the
+   * first: a process stopped before the swap reopens on the sealed chunks, which is what a second engine over the same files
+   * reads. The chunk is sealed when the second record starts, and holds the whole first record.
    */
   @Test
   void aChunkSealedInTheMiddleOfARebuildNeverHoldsAnEarlierWeightOfARepeatedDimension() throws Exception {
-    final LSMSparseVectorIndex bucketIndex = indexWithOneRecord(new int[] { 0, 7, 0 }, new float[] { 1f, 3f, 2f }, "FP32");
+    final LSMSparseVectorIndex bucketIndex = indexWithRecords(1, "FP32", new int[] { 0, 7, 0 }, new float[] { 1f, 3f, 2f },
+        new int[] { 5 }, new float[] { 1f });
     final RID rid = onlyRecord();
     final DatabaseInternal db = (DatabaseInternal) database;
     final List<Float> weightsReopenedMidRebuild = new ArrayList<>();
+    final long[] segmentsMidRebuild = { -1L };
+    final long segmentsBefore = bucketIndex.getEngine().segmentCount();
 
-    // chunks of 2 postings: the three postings of the record, as the sink received them, would seal after the second
+    // chunks of 2 postings: the first record fills one before its last posting
     bucketIndex.rebuildInPlace(database.getSchema().getBucketById(rid.getBucketId()), (document, total) -> {
+      if (total != 2L)
+        return;
+      // the second record is in the chunk being filled, the first in a chunk that is sealed and not published yet
       try (final PaginatedSparseVectorEngine reopened = new PaginatedSparseVectorEngine(db, bucketIndex.getName(),
           bucketIndex.getEngine().parameters())) {
+        segmentsMidRebuild[0] = reopened.segmentCount();
         for (final RidScore hit : reopened.topK(new int[] { 0 }, new float[] { 1f }, 10))
           weightsReopenedMidRebuild.add(hit.score());
       } catch (final Exception e) {
@@ -227,6 +241,8 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
       }
     }, 2L);
 
+    assertThat(segmentsMidRebuild[0]).as("a reopen before the swap finds a sealed chunk beside the previous segments")
+        .isGreaterThan(segmentsBefore);
     assertThat(weightsReopenedMidRebuild).as("what a reopen finds before the swap").containsExactly(2f);
     assertThat(bucketIndex.getEngine().topK(new int[] { 0 }, new float[] { 1f }, 10)).extracting(RidScore::score).containsExactly(2f);
   }
@@ -247,8 +263,8 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
       engine.rebuildFrom(sink -> {
         for (int i = 0; i < 100; i++) {
           sink.put(i % 3, new RID(1, i), 2f);
-          if (i == 60)
-            // two chunks are sealed by now
+          if (i == 90)
+            // two chunks are sealed by now (a full chunk is sealed when the next record starts: at 40 and at 80)
             try {
               for (final RidScore hit : engine.topK(new int[] { 0 }, new float[] { 1f }, 1000))
                 positionsMidRebuild.add(hit.rid().getPosition());
@@ -256,7 +272,7 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
               throw new IllegalStateException(e);
             }
         }
-      }, SegmentParameters.defaults().weightQuantization(), 40L);
+      }, 40L);
 
       assertThat(positionsMidRebuild).as("the previous content, before the swap").hasSize(30).allMatch(position -> position >= 500L);
       assertThat(engine.segmentIds()).doesNotContain(previousIds);
@@ -266,28 +282,77 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
     }
   }
 
-  /** The new segments are encoded as the metadata says now, which the engine opened without. */
+  /**
+   * The issue's scenario: a process killed in the middle of {@code REBUILD INDEX}. The files of the database are copied as they
+   * are on disk at that moment (WAL and lock file included, so the copy opens as after a crash) and the copy is opened: the
+   * index is in its schema and answers exactly what the records hold. The drop-and-create rebuild left it without the index.
+   */
   @Test
-  void aRebuildEncodesTheWeightsAsTheCurrentMetadataSays() throws Exception {
-    final float weight = 1.37f;
-    // three postings of the dimension in one bucket: INT8 quantizes the weights of a block between its smallest and its largest,
-    // which it keeps exactly, so the weight under test is the one between them
-    final LSMSparseVectorIndex bucketIndex = indexWithRecords(1, "INT8", new int[] { 0 }, new float[] { weight }, new int[] { 0 },
-        new float[] { 1f }, new int[] { 0 }, new float[] { 5f });
-    final RID rid = onlyRecord();
-    assertThat(bucketIndex.getEngine().topK(new int[] { 0 }, new float[] { 1f }, 10)).as("INT8 does not keep the weight")
-        .extracting(RidScore::score).doesNotContain(weight);
+  void aProcessKilledInTheMiddleOfTheRebuildReopensWithTheIndex() throws Exception {
+    createSchemaAndData();
+    final File crashCopy = new File(database.getDatabasePath() + "-crash");
+    FileUtils.deleteRecursively(crashCopy);
 
-    bucketIndex.setMetadata(new JSONObject().put("dimensions", DIMS).put("weightQuantization", "FP32"));
-    bucketIndex.rebuildInPlace(database.getSchema().getBucketById(rid.getBucketId()), null);
+    final AtomicInteger seen = new AtomicInteger();
+    IndexBuildTestHooks.onRecordIndexed = (index, rid) -> {
+      if (seen.incrementAndGet() == RECORDS / 4)
+        copyAsOnDisk(crashCopy);
+    };
+    database.command("sql", "REBUILD INDEX `" + INDEX + "`").close();
+    IndexBuildTestHooks.onRecordIndexed = null;
+    assertThat(crashCopy).as("the copy was taken in the middle of the rebuild").isDirectory();
 
-    assertThat(bucketIndex.getEngine().topK(new int[] { 0 }, new float[] { 1f }, 10)).extracting(RidScore::score)
-        .containsExactlyInAnyOrder(weight, 1f, 5f);
+    assertCrashCopyHoldsTheIndex(crashCopy, copy -> {
+    });
   }
 
-  /** {@link #indexWithRecords} of one record, in a type of {@link #BUCKETS} buckets. */
-  private LSMSparseVectorIndex indexWithOneRecord(final int[] tokens, final float[] weights, final String quantization) {
-    return indexWithRecords(BUCKETS, quantization, tokens, weights);
+  /**
+   * As {@link #aProcessKilledInTheMiddleOfTheRebuildReopensWithTheIndex}, with chunks small enough that the copy holds new segments
+   * the swap has not published yet beside the previous ones: the copy answers what the records hold all the same.
+   */
+  @Test
+  void aProcessKilledAfterSomeChunksAreSealedReopensWithTheIndex() throws Exception {
+    createSchemaAndData();
+    final File crashCopy = new File(database.getDatabasePath() + "-crash");
+    FileUtils.deleteRecursively(crashCopy);
+    final IndexInternal bucketIndex = ((TypeIndex) database.getSchema().getIndexByName(INDEX)).getIndexesOnBuckets()[0];
+    final long segmentsBefore = ((LSMSparseVectorIndex) bucketIndex).getEngine().segmentCount();
+
+    // chunks of 30 postings, 3 per record: the copy taken at the 50th record of the bucket holds 4 sealed chunks
+    ((LSMSparseVectorIndex) bucketIndex).rebuildInPlace(database.getSchema().getBucketById(bucketIndex.getAssociatedBucketId()),
+        (document, total) -> {
+          if (total == 50L)
+            copyAsOnDisk(crashCopy);
+        }, 30L);
+    assertThat(crashCopy).as("the copy was taken in the middle of the rebuild").isDirectory();
+
+    assertCrashCopyHoldsTheIndex(crashCopy, copy -> assertThat(componentsOf(copy, bucketIndex.getName()))
+        .as("the copy holds sealed chunks of the rebuild beside the previous segments").isGreaterThan(segmentsBefore));
+  }
+
+  /** Copies the files of the database as they are on disk now, as a process killed now would leave them. */
+  private void copyAsOnDisk(final File destination) {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    assertThat(db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+    try {
+      FileUtils.copyDirectory(new File(database.getDatabasePath()), destination);
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /** Opens the crash copy (a recovery), runs {@code check} on it, checks its index against its records, and drops it. */
+  private static void assertCrashCopyHoldsTheIndex(final File crashCopy, final Consumer<DatabaseInternal> check) {
+    try (final DatabaseFactory copyFactory = new DatabaseFactory(crashCopy.getPath())) {
+      final DatabaseInternal copy = (DatabaseInternal) copyFactory.open();
+      try {
+        check.accept(copy);
+        assertThat(copy.getSchema().existsIndex(INDEX)).as("the index is in the schema after the crash").isTrue();
+        assertIndexHoldsExactlyWhatTheRecordsHold(copy);
+      } finally {
+        copy.drop();
+      }
+    }
   }
 
   /**
@@ -397,10 +462,14 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
     return new float[] { 1f + (i % 7) / 4f, 0.5f + (i % 3) / 2f, 2f };
   }
 
-  /** For each dimension, the weight each record holds under it. */
   private Map<Integer, Map<RID, Float>> recordsHoldingEachDim() {
+    return recordsHoldingEachDim(database);
+  }
+
+  /** For each dimension, the weight each record holds under it. */
+  private static Map<Integer, Map<RID, Float>> recordsHoldingEachDim(final Database db) {
     final Map<Integer, Map<RID, Float>> held = new HashMap<>();
-    final Iterator<Record> it = database.iterateType(TYPE, false);
+    final Iterator<Record> it = db.iterateType(TYPE, false);
     while (it.hasNext()) {
       final Document record = (Document) it.next();
       final int[] tokens = (int[]) record.get("tokens");
@@ -413,10 +482,14 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
     return held;
   }
 
-  /** The score of every record the index answers for the dimension, at query weight 1: the weight it holds under it. */
   private Map<RID, Float> searchDim(final int dim) {
+    return searchDim(database, dim);
+  }
+
+  /** The score of every record the index answers for the dimension, at query weight 1: the weight it holds under it. */
+  private static Map<RID, Float> searchDim(final Database db, final int dim) {
     final Map<RID, Float> answer = new HashMap<>();
-    try (final ResultSet rs = database.query("sql",
+    try (final ResultSet rs = db.query("sql",
         "SELECT expand(`vector.sparseNeighbors`('" + INDEX + "', [" + dim + "], [1.0], 100000))")) {
       while (rs.hasNext()) {
         final Result row = rs.next();
@@ -427,8 +500,12 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
   }
 
   private void assertIndexHoldsExactlyWhatTheRecordsHold() {
-    final Map<Integer, Map<RID, Float>> held = recordsHoldingEachDim();
+    assertIndexHoldsExactlyWhatTheRecordsHold(database);
+  }
+
+  private static void assertIndexHoldsExactlyWhatTheRecordsHold(final Database db) {
+    final Map<Integer, Map<RID, Float>> held = recordsHoldingEachDim(db);
     for (int dim = 0; dim < DIMS; dim++)
-      assertThat(searchDim(dim)).as("dimension %d", dim).isEqualTo(held.getOrDefault(dim, Map.of()));
+      assertThat(searchDim(db, dim)).as("dimension %d", dim).isEqualTo(held.getOrDefault(dim, Map.of()));
   }
 }

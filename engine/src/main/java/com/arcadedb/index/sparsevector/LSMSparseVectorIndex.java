@@ -32,7 +32,6 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildTestHooks;
-import com.arcadedb.index.sparsevector.SegmentFormat.WeightQuantization;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
@@ -61,7 +60,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1837,19 +1835,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     checkIsValid();
     final DatabaseInternal db = underlyingIndex.getMutableIndex().getDatabase();
     final AtomicLong total = new AtomicLong();
-    // The encoding the metadata says now: the engine's own parameters are the ones it opened with
-    final WeightQuantization quantization =
-        sparseMetadata != null ? sparseMetadata.weightQuantization : engine.parameters().weightQuantization();
     engine.rebuildFrom(sink -> db.transaction(() -> db.scanBucket(bucket.getName(), record -> {
       final Document document = (Document) record;
       final RID[] rids = { document.getIdentity() };
-      // A record's postings reach the sink once per dimension, with the weight a write of it leaves (the last of a repeated
-      // dimension): a chunk sealed between two of them would hold the first, and a stop before the swap would reopen on it
-      final Map<Integer, Float> finalWeights = new LinkedHashMap<>();
-      db.getIndexer().forEachIndexKey(LSMSparseVectorIndex.this, document,
-          keys -> forEachPosting(keys, rids, (dim, rid, weight) -> finalWeights.put(dim, weight)));
-      for (final Map.Entry<Integer, Float> posting : finalWeights.entrySet())
-        sink.put(posting.getKey(), rids[0], posting.getValue());
+      // The postings of the record reach the sink together: the engine seals a chunk only between two records, so a repeated
+      // dimension resolves to its last weight in the chunk, as a write of the record does
+      db.getIndexer().forEachIndexKey(LSMSparseVectorIndex.this, document, keys -> forEachPosting(keys, rids, sink));
       IndexBuildTestHooks.recordIndexed(LSMSparseVectorIndex.this, document.getIdentity());
       final long indexed = total.incrementAndGet();
       if (callback != null)
@@ -1859,7 +1850,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       if (exception instanceof RuntimeException re)
         throw re;
       throw new IndexException("Error on rebuilding index '" + getName() + "' at record " + rid, exception);
-    }), false, 1, null, null), quantization, chunkPostings);
+    }), false, 1, null, null), chunkPostings);
     return total.get();
   }
 
