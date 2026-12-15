@@ -310,6 +310,15 @@ public interface DatabaseAsyncExecutor {
   /**
    * Schedules the request to creates a new edge between two vertices specifying the key/value pairs to lookup for both source and destination vertices. The direction of the edge is from source
    * to destination. This API is useful for bulk import of edges.
+   * <p>
+   * With {@code createVertexIfNotExist} true every call is serialized on ONE worker, whatever the parallel level: the lookup, the
+   * creation of the missing vertices and the creation of the edge run in that worker's transaction, so a key named by several calls
+   * gets one vertex. This holds among these calls only. A vertex of the same key created concurrently through any other API (the
+   * synchronous one, {@code createRecord()}, a command) can still be created twice: only a UNIQUE index on the key protects from that.
+   * The lookup happens after this method returned, so the key and value arrays and the properties must not be modified afterwards.
+   * <p>
+   * With {@code createVertexIfNotExist} false the keys are looked up on the calling thread, among the committed records and the ones of
+   * its own transaction, and a missing vertex raises a {@code RecordNotFoundException} here.
    *
    * @param sourceVertexType          Source vertex type name
    * @param sourceVertexKeyName       Source vertex key
@@ -338,6 +347,10 @@ public interface DatabaseAsyncExecutor {
   /**
    * Schedules the request to creates a new edge between two vertices specifying the key/value pairs to lookup for both source and destination vertices. The direction of the edge is from source
    * to destination. This API is useful for bulk import of edges.
+   * <p>
+   * With {@code createVertexIfNotExist} true every call is serialized on one worker: see
+   * {@link #newEdgeByKeys(String, String, Object, String, String, Object, boolean, String, boolean, boolean, NewEdgeCallback, Object...)}
+   * for what that guarantees and what it does not.
    *
    * @param sourceVertexType           Source vertex type name
    * @param sourceVertexKeyNames       Source vertex keys

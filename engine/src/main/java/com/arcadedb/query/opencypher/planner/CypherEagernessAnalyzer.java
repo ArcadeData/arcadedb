@@ -143,6 +143,9 @@ public final class CypherEagernessAnalyzer {
   private       boolean     writePending           = false;
   // Sticky, never cleared by a barrier: whether any clause that changes the graph precedes the current one.
   private       boolean     writeSeen              = false;
+  // THE READ CALLS PLANNED SINCE THE LAST WRITE THAT STILL RUN FOR EVERY INPUT ROW UP FRONT, EACH AS WHAT MAKES IT RUN AS ITS ROWS
+  // ARE READ: DONE WHEN A BARRIER IS PLANTED BEHIND THEM, DROPPED WHEN A WRITE IS PLANNED WITH NONE (SEE deferUntilBarrier)
+  private       List<Runnable> readCallsAwaitingBarrier;
   // What the MERGE clauses planned since the last barrier match on: the property keys and labels of their patterns. A MERGE
   // runs its lookup once per row, so a later SET or REMOVE of one of them changes what the MERGE of the next row finds
   // (issue #10889).
@@ -421,6 +424,26 @@ public final class CypherEagernessAnalyzer {
    */
   public void observeBarrier() {
     clearReadFootprint();
+    if (readCallsAwaitingBarrier != null) {
+      // The barrier drains the calls behind it for every row before the write it was planted for: they need not run up front
+      for (final Runnable streaming : readCallsAwaitingBarrier)
+        streaming.run();
+      readCallsAwaitingBarrier = null;
+    }
+  }
+
+  /**
+   * Remembers a {@code CALL} of a procedure that only reads, planned with a write clause somewhere after it (issue #15421). A
+   * procedure is opaque: it may read anything, and openCypher has it read for every row before a later clause writes. The call
+   * gets that by running for every input row before it hands on its first row, which holds the rows of every invocation at
+   * once, under no heap limit. When a barrier is planted before the next write is planned, the barrier is what gives it, with
+   * the rows it holds under both heap limits: {@code streaming} is then run, and makes the call run as its rows are read. When
+   * the write is planned with no barrier, the call keeps running up front.
+   */
+  public void deferUntilBarrier(final Runnable streaming) {
+    if (readCallsAwaitingBarrier == null)
+      readCallsAwaitingBarrier = new ArrayList<>(2);
+    readCallsAwaitingBarrier.add(streaming);
   }
 
   private void clearReadFootprint() {
@@ -1342,6 +1365,7 @@ public final class CypherEagernessAnalyzer {
   public void observeWriteClause() {
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
   }
 
   /** True when a clause that changes the graph was planned ahead of the current one, whether or not a barrier drained it since. */
@@ -1757,6 +1781,7 @@ public final class CypherEagernessAnalyzer {
       return;
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     for (final SetClause.SetItem item : setClause.getItems()) {
       switch (item.getType()) {
       case PROPERTY -> observePropertyWrite(item.getProperty(), item.getKeyExpression());
@@ -1774,6 +1799,7 @@ public final class CypherEagernessAnalyzer {
       return;
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     for (final RemoveClause.RemoveItem item : removeClause.getItems())
       if (item.getType() == RemoveClause.RemoveItem.RemoveType.PROPERTY)
         observePropertyWrite(item.getProperty(), item.getKeyExpression());
@@ -1785,6 +1811,7 @@ public final class CypherEagernessAnalyzer {
       return;
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     observeWrite(mergeClause.getOnCreateSet());
     observeWrite(mergeClause.getOnMatchSet());
   }
@@ -1793,6 +1820,7 @@ public final class CypherEagernessAnalyzer {
   public void observeWriteProcedure() {
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     writesAnyPropertyKey = true;
   }
 

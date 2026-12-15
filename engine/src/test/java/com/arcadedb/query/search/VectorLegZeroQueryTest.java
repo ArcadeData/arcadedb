@@ -88,6 +88,61 @@ class VectorLegZeroQueryTest extends TestHelper {
     assertThatCode(() -> VectorLeg.validateArguments(zeroQuery("Unknown[v]"), "indexName")).doesNotThrowAnyException();
   }
 
+  /**
+   * Issue #15496: the refusal needs the index, so the argument check cannot make it, and a surface that tells a fault of the
+   * request from a fault of the engine (MCP in production mode) got it from the build, as engine text. The check against the
+   * index makes the same refusal, and nothing else.
+   */
+  @Test
+  void theCheckAgainstTheIndexRefusesAZeroQueryUnderCosineOnly() {
+    createType("ChkCos", "COSINE");
+    createType("ChkEuc", "EUCLIDEAN");
+    createType("ChkDot", "DOT_PRODUCT");
+
+    assertThatThrownBy(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("ChkCos[v]"), "indexName"))
+        .isInstanceOf(IllegalArgumentException.class).hasMessage("Dense 'queryVector' must contain at least one non-zero value");
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("ChkEuc[v]"), "indexName")).doesNotThrowAnyException();
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("ChkDot[v]"), "indexName")).doesNotThrowAnyException();
+    // a query with a direction is nothing the check has to look the index up for
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database,
+        new JSONObject().put("indexName", "ChkCos[v]").put("queryVector", new JSONArray().put(0.0).put(1.0)), "indexName"))
+        .doesNotThrowAnyException();
+  }
+
+  /**
+   * What the check raises is answered to the caller in every server mode, so it must raise nothing that names the schema: an index
+   * that does not resolve, is of another kind or has another dimension count is left to the build, in the order the build reports.
+   */
+  @Test
+  void theCheckAgainstTheIndexLeavesEverySchemaRefusalToTheBuild() {
+    createType("SchCos", "COSINE");
+    database.command("sql", "CREATE INDEX ON SchCos (n) NOTUNIQUE");
+
+    // no such index
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("Missing[v]"), "indexName")).doesNotThrowAnyException();
+    // an index that is not a vector one
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("SchCos[n]"), "indexName")).doesNotThrowAnyException();
+    // another dimension count: the build reports that one first
+    final JSONObject threeZeros = new JSONObject().put("indexName", "SchCos[v]")
+        .put("queryVector", new JSONArray().put(0.0).put(0.0).put(0.0)).put("k", 3);
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database, threeZeros, "indexName")).doesNotThrowAnyException();
+    assertThatThrownBy(() -> VectorSearch.search(database, threeZeros)).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("3 dimensions");
+    // a sparse search has its own zero check, made without the index
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("SchCos[v]").put("sparse", true), "indexName"))
+        .doesNotThrowAnyException();
+  }
+
+  @Test
+  void theCheckAgainstTheIndexFollowsTheMembersOfALogicalIndex() {
+    createLogicalIndex("chkEuc", "ChkEucDoc", "ChkEucA", "ChkEucB", "euclidean");
+    createLogicalIndex("chkCos", "ChkCosDoc", "ChkCosA", "ChkCosB", "cosine");
+
+    assertThatCode(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("chkEuc"), "indexName")).doesNotThrowAnyException();
+    assertThatThrownBy(() -> VectorLeg.validateQueryAgainstIndex(database, zeroQuery("chkCos"), "indexName"))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at least one non-zero value");
+  }
+
   @Test
   void hybridSearchAnswersAZeroQueryUnderEuclidean() {
     createType("HybEuc", "EUCLIDEAN");

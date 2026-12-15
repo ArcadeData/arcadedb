@@ -146,42 +146,116 @@ class DropBucketStatementExecutionTest extends TestHelper {
   }
 
   /**
-   * A vertex bucket detached from its type keeps its vertices, and they still point into its edge-list buckets, which the type keeps
-   * (issue #14693): those buckets are refused as long as the type keeps them, as TRUNCATE BUCKET refuses them, and go with the type.
+   * A vertex bucket detached from its type keeps its vertices, and they still point into its edge-list buckets, which no type keeps
+   * any more (issue #14693): those buckets are refused as long as the vertex bucket holds records (issue #15495), and go with the
+   * vertex bucket when it is dropped.
    */
   @Test
   void dropEdgeListBucketOfADetachedVertexBucketIsRefused() {
+    final String detached = createConnectedPersonsInADetachedBucket();
+    final String outEdges = InternalBucketNaming.outEdgesBucketName(detached);
+    final String inEdges = InternalBucketNaming.inEdgesBucketName(detached);
+    final long segments = database.countBucket(outEdges);
+    assertThat(segments).isPositive();
+
+    assertThatThrownBy(() -> database.command("sql", "DROP BUCKET `" + outEdges + "`")).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining(outEdges).hasMessageContaining("'" + detached + "'").hasMessageContaining("DROP BUCKET " + detached);
+    assertThatThrownBy(() -> database.command("sql", "DROP BUCKET `" + inEdges + "`")).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining(inEdges).hasMessageContaining("'" + detached + "'");
+
+    assertThat(database.getSchema().existsBucket(outEdges)).isTrue();
+    assertThat(database.getSchema().existsBucket(inEdges)).isTrue();
+    assertThat(database.countBucket(outEdges)).isEqualTo(segments);
+    assertDetachedEdgesAreIntact(detached);
+
+    // dropping the vertex bucket takes its edge-list buckets with it (issue #14693). The edge type goes first, so no edge record is
+    // left pointing at the dropped vertices
+    database.getSchema().dropType("Knows");
+    database.getSchema().dropType("Person");
+    database.command("sql", "DROP BUCKET `" + detached + "`").close();
+    assertThat(database.getSchema().existsBucket(detached)).isFalse();
+    assertThat(database.getSchema().existsBucket(outEdges)).isFalse();
+    assertThat(database.getSchema().existsBucket(inEdges)).isFalse();
+  }
+
+  /** The same refusal once a reopen rebuilt the schema, which never listed the edge lists of a detached bucket (issue #15495). */
+  @Test
+  void dropEdgeListBucketOfADetachedVertexBucketIsRefusedAfterReopen() {
+    final String detached = createConnectedPersonsInADetachedBucket();
+    final String outEdges = InternalBucketNaming.outEdgesBucketName(detached);
+    final long segments = database.countBucket(outEdges);
+
+    reopenDatabase();
+
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(database.getSchema().getBucketByName(outEdges).getFileId())).isNull();
+    assertThatThrownBy(() -> database.command("sql", "DROP BUCKET `" + outEdges + "`")).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining(outEdges).hasMessageContaining("'" + detached + "'");
+
+    assertThat(database.countBucket(outEdges)).isEqualTo(segments);
+    assertDetachedEdgesAreIntact(detached);
+  }
+
+  /** TRUNCATE BUCKET of the edge-list bucket of a detached vertex bucket lost the edges the same way (issue #15495). */
+  @Test
+  void truncateEdgeListBucketOfADetachedVertexBucketIsRefused() {
+    final String detached = createConnectedPersonsInADetachedBucket();
+    final String outEdges = InternalBucketNaming.outEdgesBucketName(detached);
+    final long segments = database.countBucket(outEdges);
+
+    assertThatThrownBy(() -> database.command("sql", "TRUNCATE BUCKET `" + outEdges + "`")).isInstanceOf(InvalidArgumentException.class)
+        .hasMessageContaining(outEdges).hasMessageContaining("'" + detached + "'");
+    assertThatThrownBy(() -> database.command("sql", "TRUNCATE BUCKET `" + outEdges + "` UNSAFE"))
+        .isInstanceOf(InvalidArgumentException.class);
+
+    assertThat(database.countBucket(outEdges)).isEqualTo(segments);
+    assertDetachedEdgesAreIntact(detached);
+  }
+
+  /** Once its vertex bucket is empty no record points into the edge-list bucket, which is then an ordinary bucket again. */
+  @Test
+  void dropEdgeListBucketOfAnEmptyDetachedVertexBucketIsAllowed() {
+    final String detached = createConnectedPersonsInADetachedBucket();
+    final String outEdges = InternalBucketNaming.outEdgesBucketName(detached);
+
+    database.command("sql", "TRUNCATE BUCKET `" + detached + "`").close();
+    assertThat(database.countBucket(detached)).isZero();
+
+    database.command("sql", "DROP BUCKET `" + outEdges + "`").close();
+    assertThat(database.getSchema().existsBucket(outEdges)).isFalse();
+  }
+
+  /** Two connected Person vertices saved into the second bucket of the type, which is then detached: answers its name. */
+  private String createConnectedPersonsInADetachedBucket() {
     final Schema schema = database.getSchema();
     final DocumentType person = schema.createVertexType("Person", 2);
     schema.createEdgeType("Knows");
     final Bucket detached = person.getBuckets(false).get(1);
 
-    final RID[] from = new RID[1];
     database.transaction(() -> {
       final MutableVertex a = database.newVertex("Person").set("name", "a").save(detached.getName());
       final MutableVertex b = database.newVertex("Person").set("name", "b").save(detached.getName());
       a.newEdge("Knows", b);
-      from[0] = a.getIdentity();
     });
-    final String outEdges = InternalBucketNaming.outEdgesBucketName(detached.getName());
-    final long segments = database.countBucket(outEdges);
-    assertThat(segments).isPositive();
 
     person.removeBucket(detached);
     assertThat(schema.getTypeByBucketId(detached.getFileId())).isNull();
+    assertThat(schema.getInvolvedTypeByBucketId(schema.getBucketByName(InternalBucketNaming.outEdgesBucketName(detached.getName()))
+        .getFileId())).isNull();
+    return detached.getName();
+  }
 
-    assertThatThrownBy(() -> database.command("sql", "DROP BUCKET `" + outEdges + "`")).isInstanceOf(InvalidArgumentException.class)
-        .hasMessageContaining(outEdges).hasMessageContaining("'Person'");
-
-    assertThat(schema.existsBucket(outEdges)).isTrue();
-    assertThat(database.countBucket(outEdges)).isEqualTo(segments);
-
-    // once no type keeps it any more it is an ordinary bucket again (DROP TYPE does not take the edge lists of a bucket detached
-    // before, issue #14693, so the drop below is what removes it today: IF EXISTS keeps this test valid once DROP TYPE does)
-    schema.dropType("Knows");
-    schema.dropType("Person");
-    database.command("sql", "DROP BUCKET `" + outEdges + "` IF EXISTS").close();
-    assertThat(schema.existsBucket(outEdges)).isFalse();
+  /** The vertices of the detached bucket still reach each other through their edge lists. */
+  private void assertDetachedEdgesAreIntact(final String detached) {
+    database.transaction(() -> {
+      final long[] edges = new long[1];
+      database.scanBucket(detached, record -> {
+        final Vertex v = record.asVertex();
+        if ("a".equals(v.getString("name")))
+          edges[0] = v.countEdges(Vertex.DIRECTION.OUT, null);
+        return true;
+      });
+      assertThat(edges[0]).isEqualTo(1);
+    });
   }
 
   /** A bucket that only happens to end like an edge-list bucket, with no vertex bucket behind the name, is an ordinary bucket. */
