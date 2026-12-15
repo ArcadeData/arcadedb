@@ -4793,6 +4793,17 @@
       "fields": [
         {
           "name": "cacheEviction"
+        },
+        {
+          "name": "fileLogWorker"
+        }
+      ]
+    },
+    {
+      "type": "org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogWorker",
+      "fields": [
+        {
+          "name": "safeCacheEvictIndex"
         }
       ]
     },

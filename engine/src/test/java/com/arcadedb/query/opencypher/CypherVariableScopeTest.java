@@ -25,7 +25,6 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -33,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -41,7 +41,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Variable scope across clauses: stale projections, REMOVE scope, positional variable kinds and pattern comprehension scope.
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or the comment above it carries.
  */
 class CypherVariableScopeTest {
   /**
@@ -508,6 +508,298 @@ class CypherVariableScopeTest {
         }
       }
       return values;
+    }
+  }
+
+  // Regression: #14824
+  /**
+   * A node variable that one CREATE or MERGE path names twice, the second time with labels or properties, is refused as Neo4j
+   * refuses it ("The variable is already declared in this context"). It used to be accepted and the second labels and properties
+   * were dropped; the MERGE form created one more node on every run. A bare repeat is a self-loop and stays legal.
+   */
+  @Nested
+  class SamePathRebind extends TestHelper {
+    @Test
+    void aRepeatWithLabelsOrPropertiesInOneCreatePathIsRefused() {
+      assertRefused("CREATE (n:A {v: 1})-[:T]->(n:B {w: 2}) RETURN labels(n) AS l");
+      assertRefused("CREATE (n)-[:T]->(n {v: 1}) RETURN n.v AS v");
+      assertRefused("CREATE (n)-[:T]->(n:A)");
+      assertRefused("CREATE (n:A)-[:T1]->(m)-[:T2]->(n:B)");
+      assertRefused("CREATE (n)-[:T]->(n {})");
+      assertRefused("CREATE (n:$('A'))-[:T]->(n:$('B'))");
+      assertRefused("CREATE p = (n:A)-[:T]->(n:B) RETURN p");
+      assertThat(nodeCount()).isZero();
+    }
+
+    @Test
+    void aRepeatWithLabelsOrPropertiesInOneMergePathIsRefused() {
+      assertRefused("MERGE (a:X)-[:R]->(a:Y) RETURN labels(a) AS l");
+      assertRefused("MERGE (n)-[:T]->(n {v: 1}) RETURN n.v AS v");
+      assertRefused("MERGE (n)-[:T]->(n {})");
+      assertRefused("MERGE (n:A)-[:T1]->(m)-[:T2]->(n:B)");
+      assertRefused("MATCH (m) MERGE (n:A)-[:T]->(m)-[:T]->(n:B)");
+      assertThat(nodeCount()).isZero();
+    }
+
+    /** The repeat is refused wherever a CREATE or MERGE is written: in a {@code CALL { }} body and in a {@code FOREACH} body too. */
+    @Test
+    void aRepeatWithLabelsOrPropertiesIsRefusedInSubqueryAndForeachBodies() {
+      assertRefused("CALL { CREATE (n:A)-[:T]->(n:B) }");
+      assertRefused("CALL { MERGE (n)-[:T]->(n {v: 1}) }");
+      assertRefused("FOREACH (i IN [1] | CREATE (n:A)-[:T]->(n:B))");
+      assertRefused("FOREACH (i IN [1] | MERGE (n:A)-[:T]->(n {v: i}))");
+      assertRefused("FOREACH (i IN [1] | FOREACH (j IN [1] | CREATE (n)-[:T]->(n:$('B'))))");
+      assertRefused("CALL { FOREACH (i IN [1] | CREATE (n)-[:T]->(n {})) }");
+      assertThat(nodeCount()).isZero();
+    }
+
+    /**
+     * A variable bound by an earlier clause is redefined the same way by a {@code $(expr)} label, and in a MERGE by an explicit
+     * {@code {}}: both were accepted and the label or map dropped, while static labels and properties were refused already.
+     */
+    @Test
+    void anEarlierBoundNodeRedefinedWithDynamicLabelsOrAnEmptyMapIsRefused() {
+      database.command("opencypher", "CREATE (:P)").close();
+      assertRefused("MATCH (n:P) CREATE (n:$('X'))-[:T]->()");
+      assertRefused("MATCH (n:P) MERGE (n:$('X'))-[:T]->()");
+      assertRefused("MATCH (n:P) MERGE (n {})-[:T]->()");
+      assertThat(nodeCount()).isEqualTo(1);
+      // Referring to the bound node, without redefining it, stays the way to attach to it
+      database.command("opencypher", "MATCH (n:P) MERGE (n)-[:T]->(:Q)").close();
+      assertThat(nodeCount()).isEqualTo(2);
+    }
+
+    /** A bare repeat in a FOREACH body is a self-loop there too. */
+    @Test
+    void aBareRepeatInAForeachBodyIsASelfLoop() {
+      database.command("opencypher", "FOREACH (i IN [1, 2] | CREATE (n:F {i: i})-[:T]->(n))").close();
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:F)-[:T]->(n) RETURN count(n) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").intValue()).isEqualTo(2);
+      }
+    }
+
+    /** The cross-pattern form was refused already (TCK Create1 [15]); it stays refused. */
+    @Test
+    void theCommaFormStaysRefused() {
+      assertRefused("CREATE (n:Foo)-[:T1]->(), (n:Bar)-[:T2]->()");
+    }
+
+    /** A bare repeat is the same node again: a self-loop, in CREATE and in MERGE, with the labels on the first occurrence. */
+    @Test
+    void aBareRepeatIsASelfLoop() {
+      try (final ResultSet rs = database.command("opencypher", "CREATE (n:A {v: 1})-[:T]->(n) RETURN labels(n) AS l, n.v AS v")) {
+        final Result row = rs.next();
+        assertThat(row.<List<String>>getProperty("l")).containsExactly("A");
+        assertThat(row.<Number>getProperty("v").intValue()).isEqualTo(1);
+      }
+      database.command("opencypher", "CREATE (n:B)-[:T1]->(m)-[:T2]->(n)").close();
+      database.command("opencypher", "MERGE (n:C {v: 2})-[:T]->(n)").close();
+      database.command("opencypher", "MERGE (n:C {v: 2})-[:T]->(n)").close();
+      assertThat(nodeCount()).isEqualTo(4);
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n)-[:T]->(n) RETURN count(n) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").intValue()).isEqualTo(2);
+      }
+    }
+
+    private void assertRefused(final String statement) {
+      assertThatThrownBy(() -> database.command("opencypher", statement).close()).as(statement)
+          .isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableAlreadyBound");
+    }
+
+    private long nodeCount() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n) RETURN count(n) AS c")) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+
+  // Regression: #13889
+  /**
+   * An {@code UNWIND ... AS x}, a {@code CALL ... YIELD x} and a {@code MATCH x = ...} path variable re-declared a name an earlier
+   * clause had bound, and the new binding silently replaced the old one on every row. Neo4j: "Variable `x` already declared".
+   */
+  @Nested
+  class ClauseRedeclaration extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:A {id: 1, i: 5})-[:R {w: 1}]->(:A {id: 2}), (:B {id: 3})"));
+    }
+
+    @Test
+    void anUnwindVariableCannotRedeclareABoundName() {
+      alreadyDeclared("UNWIND [1, 2] AS x UNWIND [10, 20] AS x RETURN x");
+      alreadyDeclared("MATCH (x:A) UNWIND [2] AS x RETURN x");
+      alreadyDeclared("MATCH (a:A)-[r:R]->(b:A) UNWIND [1] AS r RETURN r");
+      alreadyDeclared("MATCH p = (a:A) UNWIND [1] AS p RETURN p");
+      alreadyDeclared("UNWIND [1] AS x WITH x UNWIND [2] AS x RETURN x");
+      alreadyDeclared("MATCH (a:A) CALL { WITH a UNWIND [1] AS a RETURN a AS z } RETURN z");
+    }
+
+    @Test
+    void aYieldedColumnCannotRedeclareABoundName() {
+      alreadyDeclared("UNWIND [1] AS label CALL db.labels() YIELD label RETURN label");
+      alreadyDeclared("UNWIND [1] AS x CALL db.labels() YIELD label AS x RETURN x");
+    }
+
+    @Test
+    void aPathVariableCannotRedeclareABoundName() {
+      alreadyDeclared("MATCH p = (a:A) MATCH p = (b:B) RETURN p");
+      alreadyDeclared("UNWIND [1, 2] AS x MATCH x = (:A) RETURN count(*) AS c");
+    }
+
+    @Test
+    void aNameDeclaredOnceOrFreedByAWithIsStillAccepted() {
+      assertThat(longs("UNWIND [1, 2] AS x UNWIND [10, 20] AS y RETURN x + y AS v ORDER BY v")).containsExactly(11L, 12L, 21L, 22L);
+      assertThat(longs("UNWIND [1] AS x WITH x AS y UNWIND [2] AS x RETURN x + y AS v")).containsExactly(3L);
+      // a CALL { } body that does not import a name may declare it afresh
+      assertThat(longs("MATCH (a:A) CALL { UNWIND [1] AS a RETURN a AS z } RETURN z AS v")).containsExactly(1L, 1L);
+      assertThat(longs("MATCH p = (a:A) WITH count(p) AS k MATCH p = (b:B) RETURN k + length(p) AS v")).containsExactly(2L);
+      // a MATCH of a bound node is a join, not a re-declaration
+      assertThat(longs("MATCH (n:A) MATCH (n)-[:R]->() RETURN n.id AS v")).containsExactly(1L);
+    }
+
+    private void alreadyDeclared(final String query) {
+      assertThatThrownBy(() -> longs(query)).isInstanceOf(CommandParsingException.class).hasMessageContaining("already declared");
+    }
+
+    private List<Long> longs(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.stream().map(row -> row.<Number>getProperty("v").longValue()).toList();
+      }
+    }
+  }
+
+  // Regression: #14161
+  /**
+   * Regression tests for issue #14161: a {@code CREATE} or {@code MERGE} pattern that declares again a variable which is already
+   * bound was accepted, and wrote a new node, relationship or path under the old name, when the variable came from {@code WITH *},
+   * from a relationship or a path variable, from the {@code RETURN} of a {@code CALL { }} subquery, from a procedure
+   * {@code YIELD}, or from the import list of a {@code CALL (x) { }} subquery. Neo4j refuses all of them
+   * ({@code Variable ... already declared}). A bound node that is only the endpoint of a relationship stays valid.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class CreateMergeRedeclaration extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:P {id: 1})-[:K]->(:P {id: 2})").close());
+    }
+
+    @Test
+    void aNodeCarriedByWithStarCannotBeDeclaredAgain() {
+      assertRefused("MATCH (a:P {id: 1}) WITH * CREATE (a:Q) RETURN count(*) AS c");
+      assertRefused("MATCH (a:P {id: 1}) WITH * MERGE (a:Q) RETURN count(*) AS c");
+      assertRefused("MATCH (a:P {id: 1}) WITH * MERGE (a) RETURN count(*) AS c");
+      assertRefused("MATCH (a:P {id: 1}) WITH * WHERE a.id = 1 CREATE (a:Q) RETURN count(*) AS c");
+      assertRefused("MATCH (a:P {id: 1}) WITH * ORDER BY a.id CREATE (a:Q) RETURN count(*) AS c");
+      assertRefused("MATCH (a:P {id: 1}) WITH * LIMIT 1 CREATE (a:Q) RETURN count(*) AS c");
+      // the variable of an UNWIND over literals is a value that is no graph element (#14193): refused as that kind conflict
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "UNWIND [1] AS x WITH * CREATE (x:Q) RETURN count(*) AS c").close()))
+          .isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("VariableTypeConflict");
+      assertRefused("UNWIND $list AS x WITH * CREATE (x:Q) RETURN count(*) AS c");
+    }
+
+    @Test
+    void aBoundRelationshipVariableCannotBeDeclaredAgain() {
+      assertRefused("MATCH (a)-[r:K]->(b) CREATE (x)-[r:S]->(y) RETURN count(*) AS c");
+      assertRefused("MATCH (a)-[r:K]->(b) MERGE (a)-[r:K]->(b) RETURN count(*) AS c");
+      assertRefused("MATCH (a)-[r:K]->(b) WITH * MERGE (a)-[r:K]->(b) RETURN count(*) AS c");
+      assertRefused("CREATE (a)-[r:Z]->(b) CREATE (c)-[r:Z]->(d) RETURN count(*) AS c");
+      assertRefused("CREATE (a)-[r:Z]->(b) MERGE (c)-[r:Z]->(d) RETURN count(*) AS c");
+      assertRefused("MATCH (a:P {id: 1}) MERGE (a)-[r:Z]->(b:Q) MERGE (c:P {id: 2})-[r:Z]->(d:Q) RETURN count(*) AS c");
+    }
+
+    @Test
+    void aBoundPathVariableCannotBeDeclaredAgain() {
+      assertRefused("MATCH p = (a)-->(b) CREATE p = (c)-[:Z]->(d) RETURN count(*) AS c");
+      assertRefused("MATCH p = (a)-->(b) MERGE p = (a)-[:K]->(b) RETURN count(*) AS c");
+      assertRefused("CREATE p = (a)-[:Z]->(b) CREATE p = (c)-[:Z]->(d) RETURN count(*) AS c");
+    }
+
+    @Test
+    void aNameExportedByACallSubqueryCannotBeDeclaredAgain() {
+      assertRefused("MATCH (a:P {id: 1}) CALL { MATCH (b:P {id: 2}) RETURN b } CREATE (b:Q) RETURN count(*) AS c");
+      assertRefused("MATCH (a:P {id: 1}) CALL (a) { RETURN 1 AS c } CREATE (c:Q) RETURN count(*) AS n");
+      assertRefused("MATCH (a:P {id: 1}) CALL { WITH a MATCH (a)-->(b) RETURN b } MERGE (b:Q) RETURN count(*) AS c");
+    }
+
+    @Test
+    void aNameYieldedByAProcedureCannotBeDeclaredAgain() {
+      assertRefused("CALL db.labels() YIELD label CREATE (label:Q) RETURN count(*) AS c");
+      assertRefused("CALL db.labels() YIELD label AS l CREATE (l:Q) RETURN count(*) AS c");
+      assertRefused("CALL db.labels() YIELD label MERGE (label:Q) RETURN count(*) AS c");
+    }
+
+    @Test
+    void aNameImportedByTheScopeClauseOfACallSubqueryCannotBeDeclaredAgainInItsBody() {
+      assertRefused("MATCH (x:P) CALL (x) { CREATE (x:Q {v: 7}) } RETURN count(*) AS c");
+      assertRefused("MATCH (x:P) CALL (x) { MERGE (x:Q {v: 7}) } RETURN count(*) AS c");
+      assertRefused("MATCH (x:P) WITH x CALL (*) { MERGE (x {v: 7}) } RETURN count(*) AS c");
+      assertRefused("MATCH (x:P) CALL (x) { MERGE (x:Q {v: 7})-[:R]->(y:Q {v: 8}) RETURN y } RETURN count(*) AS c");
+    }
+
+    @Test
+    void aRefusedStatementWritesNothing() {
+      final long nodes = count("MATCH (n) RETURN count(n) AS c");
+      final long relationships = count("MATCH ()-[r]->() RETURN count(r) AS c");
+      assertThat(nodes).isEqualTo(2);
+      assertThat(relationships).isEqualTo(1);
+
+      assertRefused("MATCH (a:P {id: 1}) WITH * CREATE (a:Q) RETURN count(*) AS c");
+      assertRefused("MATCH (a)-[r:K]->(b) CREATE (x)-[r:S]->(y) RETURN count(*) AS c");
+      assertRefused("MATCH p = (a)-->(b) CREATE p = (c)-[:Z]->(d) RETURN count(*) AS c");
+
+      assertThat(count("MATCH (n) RETURN count(n) AS c")).isEqualTo(nodes);
+      assertThat(count("MATCH ()-[r]->() RETURN count(r) AS c")).isEqualTo(relationships);
+    }
+
+    @Test
+    void aBoundNodeThatIsOnlyAnEndpointStaysValid() {
+      assertThat(run("MATCH (a:P {id: 1}) WITH * MATCH (a)-->(b) CREATE (b)-[:X]->(c) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (a:P {id: 1}) WITH * CREATE (a)-[:Z]->(:Q) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (a:P {id: 1}) CREATE (a)-[:Z2]->(:Q) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (a:P {id: 1}) MERGE (a)-[:Z3]->(:Q) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (x:P {id: 1}) CALL (x) { MERGE (x)-[:R]->(:C) } RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (x:P {id: 1}) CALL (x) { CREATE (x)-[:R]->(:C) } RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (x:P {id: 1}) CALL (*) { MERGE (x)-[:R2]->(:C) } RETURN count(*) AS c")).isEqualTo(1);
+    }
+
+    @Test
+    void aFreshNameStaysValid() {
+      assertThat(run("UNWIND [1] AS x WITH * CREATE (y:Q) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (a:P {id: 1}) WITH * CREATE (b:Q)-[r:Z]->(c:Q) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("CREATE (a)-[r:Z]->(b) CREATE (c)-[s:Z]->(d) RETURN count(*) AS c")).isEqualTo(1);
+      assertThat(run("MATCH (x:P {id: 1}) CALL (x) { MERGE (y:C {v: 9}) RETURN y } RETURN count(*) AS c")).isEqualTo(1);
+      // a name a WITH dropped is free again
+      assertThat(run("MATCH (a)-[r:K]->(b) WITH a, b CREATE (x)-[r:S]->(y) RETURN count(*) AS c")).isEqualTo(1);
+      // the same name in two FOREACH bodies is two loops
+      assertThat(run("MATCH (a:P {id: 1}) FOREACH (i IN [1] | CREATE (n:F {v: i})) FOREACH (i IN [2] | CREATE (n:F {v: i})) "
+          + "RETURN count(*) AS c")).isEqualTo(1);
+    }
+
+    private void assertRefused(final String query) {
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", query).close()))
+          .as(query)
+          .isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("VariableAlreadyBound");
+    }
+
+    private long run(final String query) {
+      final long[] count = new long[1];
+      database.transaction(() -> {
+        try (final ResultSet resultSet = database.command("opencypher", query)) {
+          count[0] = ((Number) resultSet.next().getProperty("c")).longValue();
+        }
+      });
+      return count[0];
+    }
+
+    private long count(final String query) {
+      try (final ResultSet resultSet = database.query("opencypher", query)) {
+        return ((Number) resultSet.next().getProperty("c")).longValue();
+      }
     }
   }
 }
