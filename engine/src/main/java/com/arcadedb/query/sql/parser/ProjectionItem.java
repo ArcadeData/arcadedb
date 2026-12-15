@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.AggregationContext;
@@ -121,9 +122,18 @@ public class ProjectionItem extends SimpleNode {
       result = expression.execute(currentRecord, context);
     }
     if (nestedProjection != null) {
-      result = nestedProjection.apply(expression, result, context);
+      result = nestedProjection.apply(expression, endpointVertex(currentRecord, result), context);
     }
     return convert(result);
+  }
+
+  /**
+   * The vertex of an edge endpoint the nested projection reads ({@code @in:{name}}), looked up through the graph (issue #15036, see
+   * {@link SuffixIdentifier#endpointVertex}). The parser takes the nested projection out of the expression, whose value is the RID.
+   */
+  private Object endpointVertex(final Object row, final Object value) {
+    return value instanceof RID && expression != null && expression.mathExpression instanceof BaseExpression base
+        && base.identifier != null && base.modifier == null ? base.identifier.endpointVertex(row, value) : value;
   }
 
   public Object convert(Object value) {
@@ -149,6 +159,7 @@ public class ProjectionItem extends SimpleNode {
       result = expression.execute(currentRecord, context);
     }
     if (nestedProjection != null) {
+      result = endpointVertex(currentRecord, result);
       if (result instanceof Document document && document.getPropertyNames().isEmpty()) {
         document.reload();
       }

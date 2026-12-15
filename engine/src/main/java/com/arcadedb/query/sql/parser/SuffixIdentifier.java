@@ -164,27 +164,75 @@ public class SuffixIdentifier extends SimpleNode {
     return null;
   }
 
+  /** Whether this suffix can read an endpoint of an edge: {@code @out} / {@code @in}, or the plain {@code out} / {@code in}. */
+  boolean namesEdgeEndpoint() {
+    return recordAttribute != null ? isEndpoint(recordAttribute.name) : identifier != null && isEndpoint(identifier.getStringValue());
+  }
+
+  /** Whether {@code name} is {@code @out} / {@code @in} in any case, as the attributes are matched, or a plain endpoint name. */
+  private static boolean isEndpoint(final String name) {
+    return isEndpointName(name) || IN_PROPERTY.equalsIgnoreCase(name) || OUT_PROPERTY.equalsIgnoreCase(name);
+  }
+
   /**
-   * {@code value}, or the vertex it names when it is the endpoint this suffix read off the edge {@code row} and a member of that
-   * vertex is read next ({@code @in.id}, {@code out.name}). The vertex is then looked up through the graph, as {@code inV()} looks
-   * it up, so a concurrent commit that deleted it after the edge was read answers the retryable
-   * ConcurrentModificationException instead of a RecordNotFoundException that no client retries
-   * (issue #15036, see #11713). A bare {@code @in} is not asked this and keeps answering the RID with no lookup.
+   * Whether this suffix, applied to a record, reads the record itself: a property, {@code @type}, {@code @cat}. Its identity
+   * ({@code @rid}) and the value as it is ({@code @this}, {@code *}) are answered by a bare RID with no lookup.
    */
-  public Object endpointVertexIfMemberRead(final Object row, final Object value) {
-    if (!(value instanceof RID rid))
+  boolean readsRecord() {
+    return isMemberAccess() && (recordAttribute == null
+        || !RID_PROPERTY.equalsIgnoreCase(recordAttribute.name) && !THIS_PROPERTY.equalsIgnoreCase(recordAttribute.name));
+  }
+
+  /**
+   * {@link #execute(Object, CommandContext)} for a suffix that {@link #namesEdgeEndpoint()} and is followed by a read of the vertex:
+   * the endpoint of an edge, or of each edge of a collection ({@code outE().in.name}), is answered as the vertex of
+   * {@link #endpointVertex}, not as its RID. Same order of the cases as there.
+   */
+  Object executeEndpointAsVertex(final Object currentValue, final CommandContext context) {
+    if (currentValue instanceof Result || currentValue instanceof Identifiable) {
+      // A RID IS LOADED ONCE, NOT BY THE READ OF THE ENDPOINT AND AGAIN TO ASK THE EDGE FOR THE VERTEX
+      final Object row = currentValue instanceof RID rid ? rid.getRecord() : currentValue;
+      return endpointVertex(row, getMemberName(), execute(row, context));
+    }
+    if (currentValue instanceof Map || currentValue instanceof CommandContext)
+      return execute(currentValue, context);
+
+    final Iterator<?> iterator = currentValue instanceof Iterable<?> iterable ? iterable.iterator() :
+        currentValue instanceof Iterator<?> i ? i : null;
+    if (iterator == null)
+      return execute(currentValue, context);
+
+    final List<Object> result = new ArrayList<>();
+    while (iterator.hasNext())
+      result.add(unwrapResultIfNeeded(executeEndpointAsVertex(iterator.next(), context), context));
+    if (currentValue instanceof ResultSet set)
+      try {
+        set.reset();
+      } catch (final Exception ignore) {
+        // AS execute(Iterator) DOES: A RESULT SET THAT CANNOT BE READ AGAIN IS LEFT AS IT IS
+      }
+    return result;
+  }
+
+  /**
+   * {@code value}, which {@code name} read off {@code row}, or the vertex it names when the row is an edge and the value is the
+   * endpoint of it that {@code name} says. For a caller that reads the vertex next ({@code @in.id}, {@code out.name}): the vertex is
+   * looked up through the graph, as {@code inV()} looks it up, so a concurrent commit that deleted it after the edge was read answers
+   * the retryable ConcurrentModificationException instead of a RecordNotFoundException that no client retries (issue #15036, see
+   * #11713). A bare {@code @in} is not asked this and keeps answering the RID with no lookup.
+   */
+  static Object endpointVertex(final Object row, final String name, final Object value) {
+    if (!(value instanceof RID rid) || !isEndpoint(name))
       return value;
-    final String name = recordAttribute != null ? recordAttribute.name : identifier != null ? identifier.getStringValue() : null;
-    final boolean in = IN_PROPERTY.equalsIgnoreCase(name) || "in".equals(name);
-    if (!in && !OUT_PROPERTY.equalsIgnoreCase(name) && !"out".equals(name))
-      return value;
-    final Edge edge = row instanceof Result result ?
-        (result.isEdge() ? result.getEdge().orElse(null) : null) :
-        row instanceof Identifiable identifiable && identifiable.getRecord() instanceof Edge e ? e : null;
+    final Edge edge;
+    if (row instanceof Result result)
+      edge = result.isEdge() ? result.getEdge().orElse(null) : null;
+    else
+      edge = row instanceof Identifiable identifiable && identifiable.getRecord() instanceof Edge e ? e : null;
     if (edge == null)
       return value;
     // THE RID MUST BE THE ENDPOINT ITSELF, NOT A PROPERTY OF THAT NAME THAT SHADOWS IT AND LINKS ELSEWHERE
-    if (in)
+    if (IN_PROPERTY.equalsIgnoreCase(name) || "in".equals(name))
       return rid.equals(edge.getIn()) ? edge.getInVertex() : value;
     return rid.equals(edge.getOut()) ? edge.getOutVertex() : value;
   }

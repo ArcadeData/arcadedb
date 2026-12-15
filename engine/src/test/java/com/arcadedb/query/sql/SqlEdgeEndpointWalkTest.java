@@ -27,6 +27,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -34,8 +35,8 @@ import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
-import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.AfterEach;
@@ -116,6 +117,177 @@ class SqlEdgeEndpointWalkTest {
       final Thread writer = new Thread(() -> {
         try {
           database.transaction(() -> vertex.asVertex(true).delete());
+        } catch (final Throwable e) {
+          failure.set(e);
+        }
+      }, "concurrent-deleter");
+      writer.start();
+      writer.join();
+      assertThat(failure.get()).isNull();
+    }
+  }
+
+  /**
+   * Regression for #15036, through whole statements: every form that reads the vertex an edge endpoint names answers the retryable
+   * conflict, wherever in the expression the endpoint is, and every form that needs only its RID keeps answering it with no lookup.
+   * The vertex record alone is deleted, by another transaction, after the one of the statement began: the statement still finds the
+   * edge, as one that read it before the delete of a whole vertex does, with no race to win.
+   */
+  @Nested
+  class StatementsReadingAnEndpointDeletedConcurrently extends TestHelper {
+    private RID a;
+    private RID b;
+
+    /** The fixture leaves edges that name a missing vertex on purpose. */
+    @Override
+    protected boolean isCheckingDatabaseIntegrity() {
+      return false;
+    }
+
+    @Override
+    protected void beginTest() {
+      database.command("sql", "CREATE VERTEX TYPE A");
+      database.command("sql", "CREATE VERTEX TYPE B");
+      database.command("sql", "CREATE EDGE TYPE E");
+      database.transaction(() -> {
+        a = database.command("sql", "INSERT INTO A SET id = 1").next().getIdentity().orElseThrow();
+        b = database.command("sql", "INSERT INTO B SET name = 'x'").next().getIdentity().orElseThrow();
+        database.command("sql", "CREATE EDGE E FROM " + a + " TO " + b);
+      });
+    }
+
+    @Test
+    void everyReadOfTheVertexIsARetryableConflict() throws Exception {
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(b);
+        for (final String sql : new String[] { //
+            "SELECT @in.name AS v FROM E", //
+            "SELECT in.name AS v FROM E", //
+            "SELECT FROM E WHERE @in.name = 'x'", //
+            "SELECT count(*) AS v FROM E WHERE in.name = 'x'", //
+            "SELECT FROM E ORDER BY in.name", //
+            "SELECT FROM E ORDER BY @in.name", //
+            "SELECT outE().in.name AS v FROM A", //
+            "SELECT outE('E')[0].in.name AS v FROM A", //
+            "SELECT outE().in[0].name AS v FROM A", //
+            "SELECT outE().in[name = 'x'] AS v FROM A", //
+            "SELECT outE().in[name = 'x'].name AS v FROM A", //
+            "SELECT @in[name = 'x'] AS v FROM E", //
+            "SELECT @in:{name} AS v FROM E", //
+            "SELECT in:{*} AS v FROM E", //
+            "SELECT @in.in() AS v FROM E", //
+            "SELECT in.inE() AS v FROM E", //
+            "TRAVERSE in.in() FROM (SELECT FROM E)", //
+            "MATCH {type: A, as: a}.outE('E'){as: e} RETURN e.in.name AS v" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(ConcurrentModificationException.class);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    @Test
+    void theOutEndpointIsARetryableConflictToo() throws Exception {
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(a);
+        for (final String sql : new String[] { "SELECT @out.id AS v FROM E", "SELECT out.id AS v FROM E", "SELECT inE().out.id AS v FROM B",
+            "SELECT @OUT.id AS v FROM E" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(ConcurrentModificationException.class);
+        assertThat(value("SELECT in.name AS v FROM E")).isEqualTo("x");
+      } finally {
+        database.rollback();
+      }
+    }
+
+    @Test
+    void whatNeedsOnlyTheRidStillAnswersItWithNoLookup() throws Exception {
+      for (final Database.TRANSACTION_ISOLATION_LEVEL isolation : Database.TRANSACTION_ISOLATION_LEVEL.values()) {
+        final RID[] target = new RID[1];
+        database.transaction(() -> {
+          database.command("sql", "DELETE FROM E UNSAFE");
+          target[0] = database.command("sql", "INSERT INTO B SET name = 'y'").next().getIdentity().orElseThrow();
+          database.command("sql", "CREATE EDGE E FROM " + a + " TO " + target[0]);
+        });
+        database.begin(isolation);
+        try {
+          deleteRecordInAnotherTransaction(target[0]);
+          for (final String read : new String[] { "@in", "in", "@in.@rid", "in.@rid", "@in.@this" })
+            assertThat(value("SELECT " + read + " AS v FROM E")).as(read).isInstanceOf(RID.class).isEqualTo(target[0]);
+          assertThat(value("SELECT @in.asString() AS v FROM E")).isEqualTo(target[0].toString());
+        } finally {
+          database.rollback();
+        }
+      }
+    }
+
+    /** No commit since the transaction began: the endpoint was missing already, and no retry brings it back. */
+    @Test
+    void anEndpointThatWasAlreadyMissingIsStillNotFound() throws Exception {
+      deleteRecordInAnotherTransaction(b);
+      database.begin();
+      try {
+        for (final String sql : new String[] { "SELECT @in.name AS v FROM E", "SELECT outE().in.name AS v FROM A" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(RecordNotFoundException.class);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    @Test
+    void anEndpointThatIsThereAnswersAsBefore() {
+      assertThat(value("SELECT outE().in.name AS v FROM A")).isEqualTo(List.of("x"));
+      assertThat(value("SELECT outE().in[0].name AS v FROM A")).isEqualTo("x");
+      assertThat(value("SELECT outE().in[name = 'x'].name AS v FROM A")).isEqualTo(List.of("x"));
+      assertThat(value("SELECT outE().in[name = 'y'] AS v FROM A")).isEqualTo(List.of());
+      assertThat(value("SELECT @in.@type AS v FROM E")).isEqualTo("B");
+      assertThat(((Result) value("SELECT @in:{name} AS v FROM E")).<String>getProperty("name")).isEqualTo("x");
+      assertThat(value("SELECT @in.in().id AS v FROM E")).isEqualTo(List.of(1));
+
+      // A FILTER ANSWERS THE ENDPOINTS IT KEPT, WHICH ARE RIDS; ONE OVER THE VERTICES OF A STEP ANSWERS THOSE VERTICES
+      for (final String sql : new String[] { "SELECT @in[name = 'x'] AS v FROM E", "SELECT outE().in[name = 'x'] AS v FROM A" })
+        assertThat((List<?>) value(sql)).as(sql).singleElement().isInstanceOf(RID.class).isEqualTo(b);
+      assertThat((List<?>) value("SELECT @in.in()[id = 1] AS v FROM E")).singleElement().isInstanceOf(Vertex.class);
+    }
+
+    @Test
+    void aPropertyNamedLikeAnEndpointKeepsItsOwnLink() throws Exception {
+      final RID[] other = new RID[1];
+      database.transaction(() -> {
+        other[0] = database.command("sql", "INSERT INTO B SET name = 'linked'").next().getIdentity().orElseThrow();
+        database.command("sql", "UPDATE E SET in = " + other[0]);
+      });
+      assertThat(value("SELECT in.name AS v FROM E")).isEqualTo("linked");
+      assertThat(value("SELECT outE().in.name AS v FROM A")).isEqualTo(List.of("linked"));
+      assertThat(value("SELECT @in.name AS v FROM E")).isEqualTo("x");
+
+      // A LINK IS NOT A REFERENCE OF THE GRAPH: ITS TARGET GOING AWAY IS A RECORD NOT FOUND, AS FOR ANY OTHER LINK
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(other[0]);
+        assertThatThrownBy(() -> rows("SELECT in.name AS v FROM E")).isInstanceOf(RecordNotFoundException.class);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    private List<Result> rows(final String sql) {
+      try (final ResultSet rs = database.query("sql", sql)) {
+        return rs.stream().toList();
+      }
+    }
+
+    private Object value(final String sql) {
+      final List<Result> rows = rows(sql);
+      assertThat(rows).as(sql).hasSize(1);
+      return rows.getFirst().getProperty("v");
+    }
+
+    private void deleteRecordInAnotherTransaction(final RID rid) throws Exception {
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread writer = new Thread(() -> {
+        try {
+          database.transaction(() -> database.getSchema().getBucketById(rid.getBucketId()).deleteRecord(rid));
         } catch (final Throwable e) {
           failure.set(e);
         }

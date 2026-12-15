@@ -287,7 +287,8 @@ public class MethodCall extends SimpleNode {
     return DefaultSQLMethodFactory.getInstance().isBuiltInDeterministic(name);
   }
 
-  private boolean isGraphFunction() {
+  /** Whether the call walks the graph from the record it is applied to ({@code out()}, {@code inE()}, ...), so it reads that record. */
+  boolean isGraphFunction() {
     if (calculatedIsGraph != null)
       return calculatedIsGraph;
 
