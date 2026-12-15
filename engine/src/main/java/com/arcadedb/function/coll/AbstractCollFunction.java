@@ -25,6 +25,7 @@ import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -140,6 +141,11 @@ public abstract class AbstractCollFunction implements StatelessFunction {
       result.add(pair);
     }
     return result;
+  }
+
+  /** Whether a list that is already in ascending order holds the value, by binary search under the order {@code coll.sort} uses. */
+  protected static boolean sortedContains(final List<Object> sorted, final Object value) {
+    return Collections.binarySearch(sorted, value, CypherFunctionHelper::cypherCompare) >= 0;
   }
 
   /** A whole-number argument; a null one is refused, as the INTEGER parameters of APOC's functions are. */
