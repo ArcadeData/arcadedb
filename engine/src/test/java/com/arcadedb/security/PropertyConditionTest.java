@@ -120,4 +120,18 @@ class PropertyConditionTest extends TestHelper {
     assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"isNull\",\"value\":1}")))
         .isInstanceOf(IllegalArgumentException.class);
   }
+
+  @Test
+  void temporalValuesAreComparableWithEachOther() {
+    final java.time.LocalDateTime now = java.time.LocalDateTime.of(2026, 1, 1, 0, 0);
+    final MutableDocument d = doc().set("t", now);
+    assertThat(new PropertyCondition("t", Operator.LT, now.plusDays(1)).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("t", Operator.GT, now.plusDays(1)).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("t", Operator.EQ, "2026-01-01").evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(PropertyCondition.comparable(new java.util.Date(), new java.util.Date())).isTrue();
+    assertThat(PropertyCondition.comparable(new java.util.Date(), "x")).isFalse();
+    assertThat(PropertyCondition.comparable(java.util.List.of(), java.util.List.of())).isTrue();
+    assertThat(PropertyCondition.comparable(java.util.List.of(), 1)).isFalse();
+    assertThat(PropertyCondition.comparable(null, 1)).isFalse();
+  }
 }

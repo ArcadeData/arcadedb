@@ -4869,8 +4869,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       return result;
 
     final TypeAccessPolicy policy = user.getAccessPolicy(rid.getBucketId());
-    if (policy != null && !policy.canRead(document))
-      return null;
+    if (policy != null) {
+      // A RELOAD READS AGAIN A RECORD THAT ALREADY CARRIES A MASK: THE CONDITIONS MUST SEE THE STORED VALUES, NOT WHAT THE LAST MASK LEFT
+      if (result instanceof final ImmutableDocument immutable)
+        immutable.setHiddenMask(null);
+      if (original != result && original instanceof final ImmutableDocument immutableOriginal)
+        immutableOriginal.setHiddenMask(null);
+      if (!policy.canRead(document))
+        return null;
+    }
 
     if (document instanceof final Edge edge) {
       try {

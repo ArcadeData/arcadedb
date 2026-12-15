@@ -136,14 +136,6 @@ public final class PropertyCondition {
     return new PropertyCondition(property, operator, value);
   }
 
-  public String getProperty() {
-    return property;
-  }
-
-  public Operator getOperator() {
-    return operator;
-  }
-
   /**
    * Evaluates the condition against {@code record}. The record must not be masked yet: the policy evaluates conditions before it
    * installs the hidden-property mask, so they see the stored values.

@@ -69,6 +69,7 @@ class TypeAccessPolicyTest extends TestHelper {
     final TypeAccessPolicy p = policy(false,
         "{\"effect\":\"grant\",\"action\":\"readRecord\",\"where\":{\"property\":\"level\",\"operator\":\"in\",\"value\":[\"PUBLIC\",\"INTERNAL\"]}}");
     assertThat(p.hasConditionalReadGrant()).isTrue();
+    assertThat(policy(true, DENY_SECRET).hasConditionalReadGrant()).isFalse();
     assertThat(p.grantsRead()).isTrue();
     assertThat(p.hasRecordReadRules()).isTrue();
     assertThat(p.canRead(doc().set("level", "PUBLIC"))).isTrue();
@@ -200,5 +201,22 @@ class TypeAccessPolicyTest extends TestHelper {
     assertThat(p.maskOf(doc().set("a", 1)).hides("a")).isTrue();
     assertThat(p.maskOf(doc().set("a", 1)).hides("name")).isFalse();
     assertThat(p.maskOf(doc().set("a", 1)).hides("never-seen-before")).isTrue();
+  }
+
+  @Test
+  void aDenyOfEveryPropertyMasksEverythingAndClearsTheMap() {
+    final TypeAccessPolicy p = policy(true, "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"*\"]}");
+    final PropertyMask mask = p.maskOf(doc().set("a", 1));
+    assertThat(mask.denyAll()).isTrue();
+    final java.util.Map<String, Object> map = new java.util.HashMap<>(java.util.Map.of("a", 1, "b", 2));
+    mask.removeFrom(map);
+    assertThat(map).isEmpty();
+
+    final java.util.Map<String, Object> again = new java.util.HashMap<>(java.util.Map.of("a", 1));
+    HiddenProperties.removeFrom(HiddenProperties.HIDE_ALL, again);
+    assertThat(again).isEmpty();
+    assertThat(HiddenProperties.hides(HiddenProperties.HIDE_ALL, "anything")).isTrue();
+    // interning the same mask twice is one id; a mask that hides nothing in particular is not the denyAll one
+    assertThat(HiddenProperties.intern(mask)).isEqualTo(HiddenProperties.intern(p.maskOf(doc().set("zz", 1)))).isNotEqualTo((char) 0);
   }
 }

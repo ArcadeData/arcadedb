@@ -381,4 +381,37 @@ class FineGrainedPropertyAccessTest {
     PolicyTestUser.unbind(database);
     assertThat(rows("SELECT FROM Docs WHERE SEARCH_INDEX('Docs[body]', 'launch') = true")).hasSize(1);
   }
+
+  @Test
+  void aStaleHandleOfAHiddenRecordCannotBeSavedOrDeleted() {
+    final String denyPrivate =
+        "{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"public\",\"operator\":\"=\",\"value\":false}}";
+    final RID hidden = rows("SELECT FROM Person WHERE name = 'n2'").getFirst().getIdentity().get();
+
+    // a mutable copy taken while the user could read the record is saved after a rule hides it: the write is refused as not found
+    assertThatThrownBy(() -> database.transaction(() -> {
+      final com.arcadedb.database.MutableDocument copy = database.lookupByRID(hidden, true).asDocument().modify();
+      PolicyTestUser.forDatabase(database).type("Person", ALL, denyPrivate).bind();
+      copy.set("name", "hacked").save();
+    })).isInstanceOf(RecordNotFoundException.class);
+    PolicyTestUser.unbind(database);
+
+    assertThatThrownBy(() -> database.transaction(() -> {
+      final Document handle = database.lookupByRID(hidden, true).asDocument();
+      PolicyTestUser.forDatabase(database).type("Person", ALL, denyPrivate).bind();
+      database.deleteRecord(handle);
+    })).isInstanceOf(RecordNotFoundException.class);
+    PolicyTestUser.unbind(database);
+
+    assertThat(rows("SELECT FROM Person WHERE name = 'n2'")).hasSize(1);
+  }
+
+  @Test
+  void copyingAMaskedRecordIsRefusedByTheHelper() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+    final Document masked = person("n1");
+    assertThatThrownBy(() -> SecurityHelper.requireFullyReadable(masked, "copy")).isInstanceOf(SecurityException.class);
+    PolicyTestUser.unbind(database);
+    SecurityHelper.requireFullyReadable(person("n1"), "copy");
+  }
 }

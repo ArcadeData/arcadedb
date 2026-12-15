@@ -433,4 +433,32 @@ class FineGrainedRecordAccessTest {
       assertThat(rs.hasNext()).isFalse();
     }
   }
+
+  @Test
+  void anEdgeHiddenByItsOwnRuleIsNotFollowedEvenWhenBothEndpointsAreVisible() {
+    database.getSchema().createEdgeType("K2").createProperty("key", Type.INTEGER);
+    database.transaction(() -> {
+      final MutableVertex a = database.lookupByRID(ridA, true).asVertex().modify();
+      a.newEdge("K2", database.lookupByRID(ridB, true), "key", 1);
+      a.newEdge("K2", database.lookupByRID(ridB, true), "key", 2);
+    });
+    PolicyTestUser.forDatabase(database).type("K2", ALL,
+        "{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"key\",\"operator\":\"=\",\"value\":2}}").bind();
+    database.begin();
+    final Vertex a = database.lookupByRID(ridA, true).asVertex();
+    int plain = 0, typed = 0, edges = 0;
+    for (final Vertex ignored : a.getVertices(Vertex.DIRECTION.OUT, "K2"))
+      ++typed;
+    for (final Edge ignored : a.getEdges(Vertex.DIRECTION.OUT, "K2"))
+      ++edges;
+    for (final Vertex v : a.getVertices(Vertex.DIRECTION.OUT))
+      if (v.getIdentity().equals(ridB))
+        ++plain;
+    // the typed walk sees the one K2 edge the rule leaves; the untyped walk reaches b through that edge, the E edge and the Light one
+    assertThat(typed).isEqualTo(1);
+    assertThat(edges).isEqualTo(1);
+    assertThat(plain).isEqualTo(3);
+    assertThat(a.countEdges(Vertex.DIRECTION.OUT, "K2")).isEqualTo(1);
+    database.rollback();
+  }
 }
