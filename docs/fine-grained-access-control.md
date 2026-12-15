@@ -54,6 +54,14 @@ names one property and compares it with a literal, with the comparison rules of 
   `WHERE ssn = '1'` matches nothing. The conditions are evaluated on the stored values.
 * A record saved by a user who cannot read some of its properties keeps them: `UPDATE ... SET name = 'x'` leaves `ssn` as it was.
   Setting or removing a hidden property, or creating or changing a property under `deny updateProperty`, throws `SecurityException`.
+  A hidden property is refused whether or not the record holds it and whatever the value written, so a write never tells the user
+  whether a guess was right; `UPDATE ... CONTENT` may not name a hidden property and leaves the stored ones as they are.
+* A record hidden by a rule raises exactly the exception a missing record does (same class and message on every protocol),
+  `existsRecord` answers false for it, and validation messages and `@this.size()` do not reveal its hidden values (`size()` of a
+  masked record is the count of the properties the user can read).
+* Operations that rebuild a vertex or node (`MOVE VERTEX`, `SET n:Label`, `apoc.refactor.mergeNodes`) and a Cypher `DELETE` without
+  `DETACH` are refused with `SecurityException` when the node has edges or properties the user may not read, instead of silently
+  destroying them.
 * An index over a property the user may not read cannot be used by that user: the query fails with `SecurityException`, since an
   index answers from the stored keys. Filtering on an unindexed hidden property scans and matches nothing.
 * Counts and aggregates for such a user go through the read path, and the plans of these users are cached apart from the others,
@@ -68,6 +76,16 @@ names one property and compares it with a literal, with the comparison rules of 
   evaluated again; it already passed the rule when it was loaded, or was written by this user. A record the user modified keeps
   its property mask while it is cached, so a later read, a `RETURN AFTER` or a second `UPDATE` in the same transaction does not see
   a hidden value either.
+* A unique index answers a write that collides with a record the user cannot read with `DuplicatedKeyException`, which names that
+  record: an `INSERT`, `MERGE`, `UPSERT` or `ON DUPLICATE KEY SKIP` therefore tells the user the key exists (Neo4j behaves the same).
+* A rule whose condition reads a property the user may update can be lifted by the user (`deny readProperty [ssn] where vip = true`
+  lets the user set `vip = false`): pair it with `deny updateProperty` on the condition property.
+* Materialized views and graph analytical views are built without a user and hold what their sources hold: grant the view type
+  accordingly.
+* Planner statistics (EXPLAIN estimates, BM25 scores, graph statistics) are computed on the whole data. A search or a top-k query
+  answers fewer rows than asked when hidden records are among its matches.
+* Edge change events of the WebSocket change stream are not delivered to a subscriber when an endpoint type carries a record read
+  rule for that subscriber.
 * The permissions of an API token are one synthetic group, so a token's `permissions.types.<T>.privileges` take the same format and
   are validated when the token is created.
 * There are no `GRANT`/`DENY` statements: the group document is the administration surface.
