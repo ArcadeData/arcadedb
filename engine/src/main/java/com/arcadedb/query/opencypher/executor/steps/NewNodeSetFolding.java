@@ -171,6 +171,11 @@ final class NewNodeSetFolding {
    * ({@link #fillsDefaults}) the vertex is saved first and the items are applied to the saved record, so the defaults a SET
    * replaces or removes are gone as they are when the SET step applies it.
    *
+   * <p>
+   * A vertex a before-create listener refused is left with no identity, which is how the caller tells it. On a type that fills
+   * default values it is not saved a second time: the second save of a record with no identity is another create, which asked the
+   * listeners again (issue #14698).
+   *
    * @return the number of properties the items count as set
    */
   static int applyAndSave(final List<SetClause.SetItem> items, final MutableVertex vertex, final Result result,
@@ -181,6 +186,8 @@ final class NewNodeSetFolding {
       return counted;
     }
     vertex.save();
+    if (vertex.getIdentity() == null)
+      return 0;
     // The second save completes the creation, so a READONLY property it gives a value to is allowed as it is when the SET is folded
     // into the first save (issue #14551)
     final CreatedReadonlyRecords created = CreatedReadonlyRecords.of(context);
