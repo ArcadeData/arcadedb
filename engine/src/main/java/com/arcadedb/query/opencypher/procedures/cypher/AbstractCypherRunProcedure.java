@@ -20,7 +20,10 @@ package com.arcadedb.query.opencypher.procedures.cypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.opencypher.procedures.control.DoWhen;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
@@ -29,6 +32,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -79,12 +83,20 @@ abstract class AbstractCypherRunProcedure implements CypherProcedure {
     return write;
   }
 
+  /** The statement runs with the caller's privileges: a write variant declares what the statement it is given can run, as {@code apoc.do.when} does. */
+  @Override
+  public void collectWriteOperations(final List<Expression> arguments, final Set<OperationType> operations) {
+    if (arguments.isEmpty())
+      return;
+    DoWhen.collectBranchOperations(arguments.getFirst(), operations);
+  }
+
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
     if (!(args[0] instanceof String statement))
       throw new CommandSemanticException(name + "(): the statement must be a string, got " + (args[0] == null ? "null" : args[0].getClass().getSimpleName()));
-    final Map<String, Object> params = optionalMapArg(args, 1, "params");
+    final Map<String, Object> params = optionalMapArgOrRefuse(args, 1, "params");
 
     final Database database = context.getDatabase();
     final ResultSet resultSet = write ? database.command("opencypher", statement, params) : database.query("opencypher", statement, params);

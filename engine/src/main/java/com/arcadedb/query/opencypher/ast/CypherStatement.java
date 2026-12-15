@@ -347,12 +347,12 @@ public interface CypherStatement {
   }
 
   /**
-   * Returns true if the statement calls a procedure that commits batches of its own ({@link com.arcadedb.function.procedure.Procedure#commitsInBatches()}): like
+   * Returns true if the statement calls a procedure that commits batches of its own ({@link CypherProcedure#commitsInBatches()}): like
    * {@code CALL { ... } IN TRANSACTIONS}, it cannot be re-run as a whole once a batch has committed.
    */
   default boolean hasBatchCommittingProcedure() {
     for (final CallClause call : getCallClauses()) {
-      final com.arcadedb.query.opencypher.procedures.CypherProcedure procedure = call.resolveProcedure();
+      final CypherProcedure procedure = call.resolveProcedure();
       if (procedure != null && procedure.commitsInBatches())
         return true;
     }

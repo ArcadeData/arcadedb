@@ -19,8 +19,13 @@
 package com.arcadedb.query.opencypher.procedures.periodic;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.opencypher.procedures.control.DoWhen;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -30,6 +35,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -79,6 +85,14 @@ public class PeriodicCommit implements CypherProcedure {
     return true;
   }
 
+  /** The statement runs with the caller's privileges: a call declares what the statement it is given can run, as {@code apoc.do.when} does. */
+  @Override
+  public void collectWriteOperations(final List<Expression> arguments, final Set<OperationType> operations) {
+    if (arguments.isEmpty())
+      return;
+    DoWhen.collectBranchOperations(arguments.getFirst(), operations);
+  }
+
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
@@ -86,7 +100,7 @@ public class PeriodicCommit implements CypherProcedure {
       throw new CommandSemanticException(NAME + "(): the statement must be a string, got " + (args[0] == null ? "null" : args[0].getClass().getSimpleName()));
     if (!LIMIT.matcher(statement).find())
       throw new CommandSemanticException(NAME + "(): the statement must contain a `limit`");
-    final Map<String, Object> params = optionalMapArg(args, 1, "params");
+    final Map<String, Object> params = optionalMapArgOrRefuse(args, 1, "params");
 
     final Database database = context.getDatabase();
     PeriodicIterate.commitWhatTheCallWrote(database, NAME);
@@ -97,21 +111,35 @@ public class PeriodicCommit implements CypherProcedure {
     long executions = 0;
     long batches = 0;
     long failedBatches = 0;
+    long failedCommits = 0;
     final Map<String, Object> batchErrors = new LinkedHashMap<>();
+    final Map<String, Object> commitErrors = new LinkedHashMap<>();
     do {
       final Map<String, Object> runParams = new HashMap<>(params);
       runParams.put("_count", updates);
       runParams.put("_total", total);
+      PeriodicIterate.checkDeadline(context, NAME);
       batches++;
       database.begin();
+      // The transaction of THIS run: a commit that failed after its first phase has already removed it, and what is open then is the enclosing transaction, which is not ours to roll back
+      final TransactionContext runTransaction = ((DatabaseInternal) database).getTransaction();
+      boolean committing = false;
       try {
         updates = numericResult(database, statement, runParams);
+        committing = true;
         database.commit();
       } catch (final Throwable e) {
-        if (database.isTransactionActive())
+        if (database.isTransactionActive() && ((DatabaseInternal) database).getTransactionIfExists() == runTransaction)
           database.rollback();
-        failedBatches++;
-        batchErrors.merge(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), 1L, (a, b) -> (Long) a + (Long) b);
+        final String message = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+        // As APOC: a statement that failed is a failed batch, a commit that failed is a failed commit
+        if (committing) {
+          failedCommits++;
+          commitErrors.merge(message, 1L, (a, b) -> (Long) a + (Long) b);
+        } else {
+          failedBatches++;
+          batchErrors.merge(message, 1L, (a, b) -> (Long) a + (Long) b);
+        }
         updates = 0;
       }
       total += updates;
@@ -126,8 +154,8 @@ public class PeriodicCommit implements CypherProcedure {
     row.setProperty("batches", batches);
     row.setProperty("failedBatches", failedBatches);
     row.setProperty("batchErrors", batchErrors);
-    row.setProperty("failedCommits", 0L);
-    row.setProperty("commitErrors", new LinkedHashMap<String, Object>());
+    row.setProperty("failedCommits", failedCommits);
+    row.setProperty("commitErrors", commitErrors);
     row.setProperty("wasTerminated", false);
     return Stream.of(row);
   }

@@ -18,14 +18,13 @@
  */
 package com.arcadedb.function.cypher;
 
-import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -72,18 +71,19 @@ abstract class AbstractCypherFirstColumnFunction implements StatelessFunction {
       throw new CommandSemanticException(getName() + "(): the parameters must be a map, got " + args[1].getClass().getSimpleName());
     final Map<String, Object> params = args[1] == null ? Map.of() : (Map<String, Object>) args[1];
 
-    final Database database = context.getDatabase();
-    final List<Object> values = new ArrayList<>();
-    try (final ResultSet resultSet = database.query("opencypher", statement, params)) {
-      while (resultSet.hasNext()) {
-        final Result row = resultSet.next();
-        final List<String> names = new ArrayList<>(row.getPropertyNames());
-        final Object value = names.isEmpty() ? null : row.getProperty(names.getFirst());
-        if (!many)
-          return value;
-        values.add(value);
-      }
+    final ResultSet resultSet = context.getDatabase().query("opencypher", statement, params);
+    if (many)
+      // Drained under the per-operation element cap and the query heap budget, as a subquery expression is, and closed whatever happens
+      return OperationHeapLimit.materializeForExpression(context, getName() + "()", resultSet, AbstractCypherFirstColumnFunction::firstColumn);
+    // The first row only: nothing is held
+    try (resultSet) {
+      return resultSet.hasNext() ? firstColumn(resultSet.next()) : null;
     }
-    return many ? values : null;
+  }
+
+  private static Object firstColumn(final Result row) {
+    for (final String name : row.getPropertyNames())
+      return row.getProperty(name);
+    return null;
   }
 }
