@@ -19,13 +19,17 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.schema.SourceText;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.DateUtils;
 
+import java.time.temporal.Temporal;
 import java.util.Collection;
+import java.util.Date;
+import java.util.List;
 
 /**
  * The one rule by which the SQL comparison operators ({@code =}, {@code <>}, {@code <}, {@code >}, {@code <=}, {@code >=}) bring two
@@ -68,6 +72,16 @@ public final class OperandComparison {
   }
 
   /**
+   * Whether an operand is a constant of the comparison: it needs no record ({@link Expression#isEarlyCalculated}), as a literal, a
+   * parameter, a sub-query, a context variable and a call over them do. A bare name is always a record property, even when a context
+   * variable has the same name, as {@code IN} reads it.
+   */
+  static boolean isRecordFree(final Expression expression, final CommandContext context) {
+    return expression != null && !(expression.isBaseIdentifier() && !expression.toString().startsWith("$"))
+        && expression.isEarlyCalculated(context);
+  }
+
+  /**
    * Which operand of a pair of two values of different classes is converted to the class of the other one. Asked only after the pairs
    * every operator compares on its own (two numbers, a number against a datetime, records).
    *
@@ -87,6 +101,12 @@ public final class OperandComparison {
       return CONVERT_RIGHT;
 
     if (againstConstant)
+      return CONVERT_RIGHT;
+
+    // a java.util.Date holds milliseconds, so a datetime of another class is never narrowed to it: the Date is converted
+    if (left instanceof Date && right instanceof Temporal)
+      return CONVERT_LEFT;
+    if (right instanceof Date && left instanceof Temporal)
       return CONVERT_RIGHT;
 
     // a BINARY is read from a list of numbers, the form a JSON array of bytes arrives in (issue #6061), so the list is converted to it
@@ -149,7 +169,9 @@ public final class OperandComparison {
         final Object leftAsMidnight = DateUtils.dateAsMidnightAgainst(left, right);
         right = DateUtils.dateAsMidnightAgainst(right, left);
         left = leftAsMidnight;
-        if (!left.getClass().equals(right.getClass())) {
+        // two sequences of different classes (an int[] and a double[], a list and an array) are ordered element by element by the
+        // comparator, each element against the other as two numbers are, rather than narrowing one whole sequence to the other's class
+        if (!left.getClass().equals(right.getClass()) && !isElementWiseOrdered(left, right)) {
           switch (conversionSide(left, right, againstConstant)) {
           case NO_PAIR:
             return INCOMPARABLE;
@@ -159,14 +181,16 @@ public final class OperandComparison {
           default:
             right = convertOrNull(rightConversion, database, right, left.getClass());
           }
-          if (left == null || right == null)
+          // a text that is no BINARY stays a text: the comparator would order the two by the name of their class
+          if (left == null || right == null || (left instanceof byte[]) != (right instanceof byte[]))
             return INCOMPARABLE;
         }
       }
     }
 
     try {
-      return BinaryComparator.compareTo(left, right);
+      // only the sign: a Comparable may answer Integer.MIN_VALUE for "less", which is the INCOMPARABLE sentinel
+      return Integer.signum(BinaryComparator.compareTo(left, right));
     } catch (final IllegalArgumentException | IndexOutOfBoundsException e) {
       // A String that the conversion above could not coerce (e.g. against a DatabaseRID, which is not the exact RID.class the conversion
       // special-cases) reaches Comparable#compareTo() as a bare String. RID#compareTo(Object) then tries to parse it as "#bucket:position"
@@ -175,6 +199,15 @@ public final class OperandComparison {
       // contract as the conversion failure (#5900): no order rather than let the parse failure escape mid-scan.
       return INCOMPARABLE;
     }
+  }
+
+  /** Two sequences the comparator orders element by element without converting either: two lists, or an array and a list or array. */
+  private static boolean isElementWiseOrdered(final Object left, final Object right) {
+    final boolean leftArray = MultiValue.isSequenceArray(left);
+    final boolean rightArray = MultiValue.isSequenceArray(right);
+    if (leftArray || rightArray)
+      return (leftArray || left instanceof List) && (rightArray || right instanceof List);
+    return left instanceof List && right instanceof List;
   }
 
   /** A collection, or an array that is a sequence of values: any array but a {@code byte[]}, which is a BINARY scalar. */

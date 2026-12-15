@@ -49,6 +49,12 @@ public class NumberExactToFloat extends AbstractNumberExactFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     final BigDecimal a = decimal(args[0]);
-    return a == null ? null : a.round(mathContext(args, 1)).doubleValue();
+    if (a == null)
+      return null;
+    try {
+      return a.round(mathContext(args, 1)).doubleValue();
+    } catch (final ArithmeticException e) {
+      throw roundingRefused(e);
+    }
   }
 }

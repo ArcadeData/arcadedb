@@ -323,4 +323,15 @@ class CypherApocNumberExactTest extends TestHelper {
       return rs.next().getProperty("v");
     }
   }
+
+  /** APOC answers null for an absent operand without reading the other one, and a rounding mode the result does not fit is refused. */
+  @Test
+  void anAbsentOperandAnswersNullAndAnUnfitRoundingIsRefused() {
+    for (final String call : new String[] { "add(null, 'x')", "add('x', null)", "sub('', 'x')", "mul('x', '')", "div(null, 'x')" })
+      assertThat(single("RETURN apoc.number.exact." + call + " AS v")).as(call).isNull();
+    for (final String call : new String[] { "mul('1.25', '1', 2, 'UNNECESSARY')", "toFloat('1.25', 2, 'UNNECESSARY')" })
+      assertThatThrownBy(() -> single("RETURN apoc.number.exact." + call + " AS v")).as(call).hasMessageContaining("cannot round");
+    assertThat(single("RETURN apoc.number.exact.mul('1.25', '1', 2, 'HALF_UP') AS v")).isEqualTo("1.3");
+    assertThat(single("RETURN apoc.number.exact.mul('1.25', '2', 3, 'UNNECESSARY') AS v")).isEqualTo("2.50");
+  }
 }

@@ -42,6 +42,23 @@ abstract class AbstractNumberExactFunction extends AbstractNumberFunction {
     return NAMESPACE + ".exact." + getSimpleName();
   }
 
+  /**
+   * Whether either operand of a binary function is absent (null or {@code ''}): APOC answers null then without reading the other one,
+   * so {@code add(null, 'x')} is null, not an error.
+   */
+  protected static boolean anyAbsent(final Object a, final Object b) {
+    return isAbsent(a) || isAbsent(b);
+  }
+
+  private static boolean isAbsent(final Object value) {
+    return value == null || (value instanceof String text && text.isEmpty());
+  }
+
+  /** The refusal of a precision and rounding mode the exact result does not fit, such as UNNECESSARY when rounding is needed. */
+  protected InvalidArgumentException roundingRefused(final ArithmeticException e) {
+    return new InvalidArgumentException(getName() + "() cannot round the result with this precision and rounding mode: " + e.getMessage(), e);
+  }
+
   /** The operand, or null for a null one; {@code ''} counts as none, as in APOC. */
   protected BigDecimal decimal(final Object value) {
     if (value == null)

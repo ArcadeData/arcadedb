@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.ArcadeDBException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
@@ -250,6 +251,9 @@ public final class CypherFunctionHelper {
   private static String linkedTypeName(final RID rid) {
     try {
       return cypherTypeName(rid.getRecord());
+    } catch (final NeedRetryException e) {
+      // a concurrent write the read could not get past: the record exists, so the caller retries rather than reads ANY
+      throw e;
     } catch (final ArcadeDBException | SecurityException e) {
       return "ANY";
     }

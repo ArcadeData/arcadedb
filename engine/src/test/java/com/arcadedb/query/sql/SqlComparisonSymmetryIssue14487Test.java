@@ -23,7 +23,9 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -171,9 +173,65 @@ class SqlComparisonSymmetryIssue14487Test extends TestHelper {
     assertThat(keys("SELECT k FROM Indexed WHERE n = '0'")).containsExactly(1);
   }
 
+  /**
+   * A constant is any operand that needs no record, not only a literal: an element of a parameter, a value of a sub-query. Against a
+   * value of the record it is converted to it, as a bare parameter is.
+   */
+  @Test
+  void anOperandThatNeedsNoRecordIsAConstant() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE C");
+      database.command("sql", "INSERT INTO C SET k = 1, tags = [5], s = '07', t = '12', n = 12.0");
+    });
+    // a LIST property against the value of a sub-query reads it as the singleton list it holds, as against a literal
+    assertThat(keys("SELECT k FROM C WHERE tags = 5")).containsExactly(1);
+    assertThat(keys("SELECT k FROM C WHERE tags = (SELECT 5 AS v)[0]")).containsExactly(1);
+    // a STRING property against an element of a parameter converts the element to a text, as against the bare parameter
+    assertThat(keys("SELECT k FROM C WHERE s = :p", Map.of("p", 7))).isEmpty();
+    assertThat(keys("SELECT k FROM C WHERE s = :p[0]", Map.of("p", List.of(7)))).isEmpty();
+    assertThat(keys("SELECT k FROM C WHERE s = :p[0]", Map.of("p", List.of("07")))).containsExactly(1);
+    // two values of the record, in = and in IN alike
+    assertThat(keys("SELECT k FROM C WHERE t = n")).containsExactly(1);
+    assertThat(keys("SELECT k FROM C WHERE t IN [n]")).containsExactly(1);
+    assertThat(keys("SELECT k FROM C WHERE t NOT IN [n]")).isEmpty();
+  }
+
+  /** {@code CASE x WHEN v} answers what {@code CASE WHEN x = v} answers. */
+  @Test
+  void caseComparesAsEquality() {
+    final Result row = row("SELECT (CASE '01' WHEN 1 THEN 1 ELSE 0 END) AS a, (CASE WHEN '01' = 1 THEN 1 ELSE 0 END) AS b, "
+        + "(CASE 1 WHEN '01' THEN 1 ELSE 0 END) AS c");
+    assertThat(row.<Integer>getProperty("a")).isEqualTo(row.<Integer>getProperty("b"));
+    assertThat(row.<Integer>getProperty("a")).isEqualTo(row.<Integer>getProperty("c"));
+  }
+
+  /** Pairs of bound values the operators converted toward the left one, losing what the right one held. */
+  @Test
+  void mixedParametersAgreeWithTheirMirror() {
+    final Map<String, Object> params = Map.of("i", Instant.ofEpochSecond(0, 1), "d", new Date(0), "ints", new int[] { 1 }, "doubles",
+        new double[] { 1.5 }, "text", "[65]", "bytes", new byte[] { 65 });
+    final Result row = row("SELECT (:i > :d) AS a, (:d < :i) AS b, (:i = :d) AS c, (:d = :i) AS d, (:ints < :doubles) AS e, "
+        + "(:doubles > :ints) AS f, (:text > :bytes) AS g, (:bytes < :text) AS h", params);
+    // a Date holds milliseconds: the nanosecond of the Instant is kept
+    assertThat(row.<Boolean>getProperty("a")).isTrue();
+    assertThat(row.<Boolean>getProperty("b")).isTrue();
+    assertThat(row.<Boolean>getProperty("c")).isFalse();
+    assertThat(row.<Boolean>getProperty("d")).isFalse();
+    // two arrays are ordered element by element, 1 < 1.5 without narrowing 1.5 to 1
+    assertThat(row.<Boolean>getProperty("e")).isTrue();
+    assertThat(row.<Boolean>getProperty("f")).isTrue();
+    // a text that is no BINARY has no order against one
+    assertThat(row.<Boolean>getProperty("g")).isFalse();
+    assertThat(row.<Boolean>getProperty("h")).isFalse();
+  }
+
   private List<Integer> keys(final String query) {
+    return keys(query, Map.of());
+  }
+
+  private List<Integer> keys(final String query, final Map<String, Object> params) {
     final List<Integer> keys = new ArrayList<>();
-    try (final ResultSet resultSet = database.query("sql", query)) {
+    try (final ResultSet resultSet = database.query("sql", query, params)) {
       while (resultSet.hasNext())
         keys.add(resultSet.next().<Number>getProperty("k").intValue());
     }
@@ -181,7 +239,11 @@ class SqlComparisonSymmetryIssue14487Test extends TestHelper {
   }
 
   private Result row(final String query) {
-    try (final ResultSet resultSet = database.query("sql", query, Map.of())) {
+    return row(query, Map.of());
+  }
+
+  private Result row(final String query, final Map<String, Object> params) {
+    try (final ResultSet resultSet = database.query("sql", query, params)) {
       return resultSet.next();
     }
   }

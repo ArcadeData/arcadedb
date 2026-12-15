@@ -51,7 +51,9 @@ class CypherAggregationInWriteClauseIssue15023Test extends TestHelper {
         // DELETE and LOAD CSV evaluate their expressions per row too
         "MATCH (n:N) DELETE collect(n)[0]",
         "MATCH (n:N) DETACH DELETE head(collect(n))",
-        "LOAD CSV FROM 'file:///x' + count(*) AS row RETURN row" };
+        "LOAD CSV FROM 'file:///x' + count(*) AS row RETURN row",
+        // a UNION branch without RETURN is validated too
+        "CREATE (:N {v: count(*)}) UNION CREATE (:N {v: count(*)})" };
     for (final String query : queries)
       assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", query).close()))//
           .as(query)//
@@ -70,6 +72,9 @@ class CypherAggregationInWriteClauseIssue15023Test extends TestHelper {
     assertThat(count("MATCH (n:K) SET n.l = COLLECT { MATCH (m:K) RETURN count(m) AS c } RETURN count(*) AS c")).isEqualTo(2L);
     assertThat(count("UNWIND [1, 2] AS x WITH collect(x) AS l CREATE (n:K {l: l}) RETURN size(n.l) AS c")).isEqualTo(2L);
     assertThat(count("MATCH (n:K) SET n.v = 5 RETURN count(*) AS c")).isEqualTo(3L);
+    // a write-only UNION branch without an aggregate is still a query
+    database.transaction(() -> database.command("opencypher", "CREATE (:W {v: 1}) UNION CREATE (:W {v: 2})").close());
+    assertThat(count("MATCH (n:W) RETURN count(n) AS c")).isEqualTo(2L);
   }
 
   private long count(final String query) {

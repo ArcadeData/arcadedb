@@ -49,11 +49,15 @@ public class NumberExactMul extends AbstractNumberExactFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
+    if (anyAbsent(args[0], args[1]))
+      return null;
     final BigDecimal a = decimal(args[0]);
     final BigDecimal b = decimal(args[1]);
-    if (a == null || b == null)
-      return null;
     final MathContext mc = mathContext(args, 2);
-    return a.multiply(b, mc).toPlainString();
+    try {
+      return a.multiply(b, mc).toPlainString();
+    } catch (final ArithmeticException e) {
+      throw roundingRefused(e);
+    }
   }
 }

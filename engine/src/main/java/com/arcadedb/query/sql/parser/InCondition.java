@@ -86,6 +86,8 @@ public class InCondition extends BooleanExpression {
 
   /** Lazily assigned key of {@link #operandIsSearched}'s per-execution memo. */
   private volatile String searchedKey;
+  /** Lazily assigned key of {@link #isRightRecordFree}'s per-execution memo. */
+  private volatile String rightRecordFreeKey;
 
   /** The right-hand expression last found not to be a literal, so a non-constant list is not walked again for every row. */
   private volatile MathExpression notConstantRight;
@@ -204,7 +206,7 @@ public class InCondition extends BooleanExpression {
         context.setCachedValue(key, new RowsProbe(rightVal, null, false));
       else if (state.source == rightVal) { // NOPMD: by identity, the same list instance stands for the same rows (see RowsProbe)
         if (!state.built) {
-          state = new RowsProbe(rightVal, InListMembership.buildFromRows(rows, operandIsSearched(context), context.getDatabase()), true);
+          state = new RowsProbe(rightVal, InListMembership.buildFromRows(rows, comparesByValue(context), context.getDatabase()), true);
           context.setCachedValue(key, state);
         }
         if (state.probe != null)
@@ -212,7 +214,7 @@ public class InCondition extends BooleanExpression {
       } else if (state != ROWS_CHANGE_PER_ROW)
         context.setCachedValue(key, ROWS_CHANGE_PER_ROW);
     }
-    return evaluateExpressionThreeValued(leftVal, rightVal, operandIsSearched(context), null, context.getDatabase());
+    return evaluateExpressionThreeValued(leftVal, rightVal, comparesByValue(context), null, context.getDatabase());
   }
 
   /**
@@ -320,6 +322,35 @@ public class InCondition extends BooleanExpression {
    * reused, so it is memoized per execution in the context, never on the node. It is decided on the first row and kept for the
    * rest of the execution.
    */
+  /**
+   * Whether the operand and the items are compared by their values alone, the {@code convertOperand} of
+   * {@link #evaluateExpressionThreeValued}: when the operand is a searched value ({@link #operandIsSearched}), and when the operand is
+   * a value of the record and so are the items ({@code s IN [n]}), which {@code =} compares by the values alone too (issue #14487).
+   * Only a value of the record against items that need no record (a literal list, a parameter, a sub-query) converts the items to it.
+   */
+  private boolean comparesByValue(final CommandContext context) {
+    return operandIsSearched(context) || !isRightRecordFree(context);
+  }
+
+  /** Whether the right side needs no record, asked once per execution as {@link #operandIsSearched} is. */
+  private boolean isRightRecordFree(final CommandContext context) {
+    if (rightStatement != null || rightParam != null)
+      return true;
+    String key = rightRecordFreeKey;
+    if (key == null) {
+      // Same benign race as memoKey
+      key = "$IN$F" + MEMO_KEY_SEQUENCE.incrementAndGet();
+      rightRecordFreeKey = key;
+    }
+    Boolean recordFree = (Boolean) context.getCachedValue(key);
+    if (recordFree == null) {
+      recordFree = rightMathExpression != null ? rightMathExpression.isEarlyCalculated(context)
+          : OperandComparison.isRecordFree(right, context);
+      context.setCachedValue(key, recordFree);
+    }
+    return recordFree;
+  }
+
   private boolean operandIsSearched(final CommandContext context) {
     String key = searchedKey;
     if (key == null) {
