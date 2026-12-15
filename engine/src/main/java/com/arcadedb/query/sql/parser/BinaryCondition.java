@@ -56,6 +56,8 @@ public class BinaryCondition extends BooleanExpression {
    * so a record does not walk the expression again. A benign race: two threads compute the same answer.
    */
   private          byte   rightLiteralState = ConstantOperandConversion.UNKNOWN;
+  /** Whether the left operand is a literal or a parameter, decided at its first use as {@link #rightLiteralState} is. */
+  private          byte   leftLiteralState  = ConstantOperandConversion.UNKNOWN;
   /**
    * Each operand, evaluated once per execution when it is a call over constants that answers one value for the execution, such as
    * {@code date('2024-06-01', 'yyyy-MM-dd')} (issue #13523). Built at first use.
@@ -111,10 +113,16 @@ public class BinaryCondition extends BooleanExpression {
       final DatabaseInternal database = context != null ? context.getDatabase() : null;
       if (mirrored != null && mirrored.isMirrorableWith(leftVal, rightVal))
         // the constant operand is the one written on the left, which the mirrored operator takes as its right operand
-        return mirrored.execute(database, rightVal, leftVal,
+        return mirrored.executeAgainstConstant(database, rightVal, leftVal,
             ConstantOperandConversion.isStringToConvert(rightVal, leftVal) ? rightConversion(context) : null);
-      return operator.execute(database, leftVal, rightVal,
-          ConstantOperandConversion.isStringToConvert(leftVal, rightVal) && isRightConstant() ? rightConversion(context) : null);
+      final boolean rightConstant = isRightConstant();
+      final ConstantOperandConversion conversion =
+          rightConstant && ConstantOperandConversion.isStringToConvert(leftVal, rightVal) ? rightConversion(context) : null;
+      // a value of the record against a constant converts the constant to it, as the declared type of a property asks; two constants,
+      // or two values of the record, are compared by the values alone, so a = b and b = a agree (issue #14487)
+      if (rightConstant && !isLeftConstant())
+        return operator.executeAgainstConstant(database, leftVal, rightVal, conversion);
+      return operator.execute(database, leftVal, rightVal, conversion);
     } catch (final ClassCastException e) {
       if (!operator.isRangeOperator())
         throw e;
@@ -154,6 +162,15 @@ public class BinaryCondition extends BooleanExpression {
       rightConversionKey = key;
     }
     return ConstantOperandConversion.of(context, key);
+  }
+
+  private boolean isLeftConstant() {
+    byte state = leftLiteralState;
+    if (state == ConstantOperandConversion.UNKNOWN) {
+      state = ConstantOperandConversion.literalState(left);
+      leftLiteralState = state;
+    }
+    return state == ConstantOperandConversion.CONSTANT;
   }
 
   private boolean isRightConstant() {
@@ -427,6 +444,7 @@ public class BinaryCondition extends BooleanExpression {
 
   public void setLeft(final Expression left) {
     this.left = left;
+    this.leftLiteralState = ConstantOperandConversion.UNKNOWN;
   }
 
   public void setOperator(final BinaryCompareOperator operator) {
@@ -435,6 +453,7 @@ public class BinaryCondition extends BooleanExpression {
 
   public void setRight(final Expression right) {
     this.right = right;
+    this.rightLiteralState = ConstantOperandConversion.UNKNOWN;
   }
 
   @Override

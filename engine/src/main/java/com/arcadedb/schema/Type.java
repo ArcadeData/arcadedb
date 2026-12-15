@@ -577,7 +577,15 @@ public enum Type {
   public static boolean isReadAsIndexKey(final Object original, final Object converted, final Class<?> targetClass) {
     if (original == null || targetClass == null || !isScalarKeyClass(targetClass))
       return true;
-    return targetClass.isInstance(converted);
+    if (!targetClass.isInstance(converted))
+      return false;
+    // A boolean is no number, a number no boolean and an empty text no number, which the conversion reads as 1 / 0, true and 0: the
+    // comparison operators answer no row for them on whichever side they stand (issue #14487), and so does the lookup
+    if (Number.class.isAssignableFrom(targetClass))
+      return !(original instanceof Boolean) && !(original instanceof String text && text.isEmpty());
+    if (targetClass == Boolean.class)
+      return !(original instanceof Number);
+    return true;
   }
 
   /**

@@ -290,7 +290,7 @@ public class CaseExpression extends MathExpression {
    * against a DATE or a DATETIME is read in the database's format, as {@code =} reads it (issue #14885).
    */
   private static boolean valuesEqual(final CommandContext context, final Object a, final Object b) {
-    return QueryOperatorEquals.equals(context != null ? context.getDatabase() : null, a, b, null);
+    return QueryOperatorEquals.equalsAgainstConstant(context != null ? context.getDatabase() : null, a, b, null);
   }
 
   /**

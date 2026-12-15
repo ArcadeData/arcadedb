@@ -348,7 +348,8 @@ public class InCondition extends BooleanExpression {
   private static boolean equalsEitherWay(final Object left, final Object item, final boolean convertOperand,
       final ConstantOperandConversion itemConversion, final Database database) {
     if (!convertOperand)
-      return QueryOperatorEquals.equals(database, left, subQueryRowScalar(item), itemConversion);
+      // a value of the record is not converted to the items, which are converted to it, as "=" converts a constant (#8913)
+      return QueryOperatorEquals.equalsAgainstConstant(database, left, subQueryRowScalar(item), itemConversion);
     return QueryOperatorEquals.equals(database, left, item, itemConversion)
         || (mayMatchByConversion(left, item) && QueryOperatorEquals.equals(database, item, left, null));
   }
@@ -532,7 +533,7 @@ public class InCondition extends BooleanExpression {
         // A sub-query row is a Result: equals() compares its first property, converting either way inside comparesValues()/valueEquals(),
         // except for a record property on the left, which is not converted (#8913)
         if (convertOperand ? QueryOperatorEquals.equals(database, iLeft, o, null)
-            : QueryOperatorEquals.equals(database, iLeft, subQueryRowScalar(o), null))
+            : QueryOperatorEquals.equalsAgainstConstant(database, iLeft, subQueryRowScalar(o), null))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o))
           sawNull = true;

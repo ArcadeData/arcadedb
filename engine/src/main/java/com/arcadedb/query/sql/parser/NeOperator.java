@@ -39,6 +39,12 @@ public class NeOperator extends SimpleNode implements BinaryCompareOperator {
   }
 
   @Override
+  public boolean executeAgainstConstant(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion) {
+    return !QueryOperatorEquals.equalsAgainstConstant(database, left, right, rightConversion);
+  }
+
+  @Override
   public String toString() {
     return "!=";
   }
