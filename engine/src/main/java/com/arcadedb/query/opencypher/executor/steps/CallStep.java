@@ -109,6 +109,8 @@ public class CallStep extends AbstractExecutionStep {
   private boolean countOnlyOptimization = false;
   /** Whether another clause follows this CALL, which is when a void call passes its input rows on (issue #13537). */
   private boolean voidCallKeepsRows     = false;
+  /** Whether a chained call runs as its rows are read rather than for every input row up front, see {@link #setRunsAsRowsAreRead}. */
+  private boolean runsAsRowsAreRead     = false;
   private final CallClause callClause;
   /**
    * The procedure streams this step has opened and nobody has read to the end. Concurrent because {@link #close()} may be called
@@ -211,6 +213,19 @@ public class CallStep extends AbstractExecutionStep {
   }
 
   /**
+   * Makes a chained call run for an input row when the rows of the one before it were read, instead of for every input row
+   * before the first row is handed on. For a call that only reads (issue #15421): run for every input row up front, it held the
+   * rows of every invocation at once, charged to no limit - 3.6 million of them for a procedure answering 36 rows over 100,000
+   * input rows, which ended the JVM with an {@code OutOfMemoryError} before any step that counts its rows had seen one. The
+   * planner asks for it when no later clause writes, or when an eager barrier stands between the call and the next write: the
+   * barrier then has the call read for every row before that write, with the rows it holds under both heap limits. A call that
+   * can write, and one a later clause writes behind with no barrier, keep running up front.
+   */
+  public void setRunsAsRowsAreRead(final boolean runsAsRowsAreRead) {
+    this.runsAsRowsAreRead = runsAsRowsAreRead;
+  }
+
+  /**
    * Tells the step that another clause follows the CALL. A void call (a procedure that declares no output column, or a function
    * with no YIELD that answered null) then passes every input row on once, unchanged, as Neo4j does: {@code CALL
    * apoc.util.sleep(10) RETURN 1 AS x} answers one row, where it used to answer none (issue #13537). A void call that ends the
@@ -262,72 +277,78 @@ public class CallStep extends AbstractExecutionStep {
     final ResultSet prevResults = prev.syncPull(context, nRecords);
     final boolean hasYield = callClause.hasYield() && !callClause.isYieldAll();
 
-    // Each entry pairs the originating inputRow with the procedure's result iterator.
-    // Pairing is required so variables carried in from preceding WITH/MATCH clauses
-    // can be merged into every yielded result (issue #3996).
-    // Capacity is bounded by nRecords (the upstream batch limit); capped at 1M to guard
-    // against Integer.MAX_VALUE being passed as a "fetch all" sentinel.
-    final List<Map.Entry<Result, Iterator<?>>> allPairs = new ArrayList<>(nRecords > 0 && nRecords < 1000000 ? nRecords : 10);
+    // A call that can write runs for every input row before the first of its rows is handed on: a consumer that stops reading
+    // (a LIMIT) must not stop the writes, and the rows are pointed at the records as every call left them. A call that only
+    // reads runs for an input row when the rows of the one before it were read (see setRunsAsRowsAreRead)
+    final Iterator<Map.Entry<Result, Iterator<?>>> pairIter;
     // Rows of the invocations answered by a count alone (count-only mode), emitted ahead of the materialized ones
     long countedRows = 0;
-    while (prevResults.hasNext()) {
-      final Result inputRow = prevResults.next();
-      final long begin = context.isProfiling() ? System.nanoTime() : 0;
-      try {
-        if (context.isProfiling())
-          rowCount++;
-
-        final Object callResult = executeCall(context, inputRow);
-
-        if (callResult == VOID_CALL) {
-          // The input row goes on unchanged, once, OPTIONAL or not: there is no yield column to bind
-          if (voidCallKeepsRows)
-            allPairs.add(Map.entry(inputRow, PASS_INPUT_ROW));
+    if (!runsAsRowsAreRead) {
+      // Each entry pairs the originating inputRow with the procedure's result iterator.
+      // Pairing is required so variables carried in from preceding WITH/MATCH clauses
+      // can be merged into every yielded result (issue #3996).
+      // Capacity is bounded by nRecords (the upstream batch limit); capped at 1M to guard
+      // against Integer.MAX_VALUE being passed as a "fetch all" sentinel.
+      final List<Map.Entry<Result, Iterator<?>>> allPairs = new ArrayList<>(nRecords > 0 && nRecords < 1000000 ? nRecords : 10);
+      while (prevResults.hasNext()) {
+        final Map.Entry<Result, Iterator<?>> pair = invokeFor(context, prevResults.next());
+        if (pair == null)
           continue;
-        }
-
-        if (callResult instanceof KnownRowCount known) {
+        if (pair.getValue() instanceof CountedRows counted)
           // Summed per invocation: every input row runs the procedure once and contributes its own rows
-          countedRows += known.rows();
-          continue;
-        }
-
-        if (callResult == null) {
-          if (callClause.isOptional())
-            // No rows: the lazy iterator below answers the input row's null row
-            allPairs.add(Map.entry(inputRow, Collections.emptyIterator()));
-          continue;
-        }
-
-        final Iterator<?> iter;
-        if (callResult instanceof Iterator) {
-          iter = (Iterator<?>) callResult;
-        } else if (callResult instanceof Collection) {
-          iter = ((Collection<?>) callResult).iterator();
-        } else {
-          iter = Collections.singletonList(callResult).iterator();
-        }
-        allPairs.add(Map.entry(inputRow, iter));
-      } finally {
-        if (context.isProfiling())
-          cost += System.nanoTime() - begin;
+          countedRows += counted.rows;
+        else
+          allPairs.add(pair);
       }
+      pairIter = allPairs.iterator();
+    } else {
+      pairIter = new Iterator<>() {
+        private Map.Entry<Result, Iterator<?>> nextPair;
+
+        @Override
+        public boolean hasNext() {
+          while (nextPair == null && prevResults.hasNext())
+            nextPair = invokeFor(context, prevResults.next());
+          return nextPair != null;
+        }
+
+        @Override
+        public Map.Entry<Result, Iterator<?>> next() {
+          if (!hasNext())
+            throw new NoSuchElementException();
+          final Map.Entry<Result, Iterator<?>> pair = nextPair;
+          nextPair = null;
+          return pair;
+        }
+      };
+      // The call of the first input row runs with the pull, as every call used to: a call that is refused (an unknown index, a
+      // null argument) fails the statement when it is run, whether or not its caller reads a row
+      pairIter.hasNext();
     }
 
     // Standard path: lazily iterate through all (inputRow, resultIterator) pairs.
     // Each yielded result is merged with its originating inputRow so that variables
     // from a preceding WITH/MATCH clause remain visible after CALL ... YIELD.
-    final Iterator<Map.Entry<Result, Iterator<?>>> pairIter = allPairs.iterator();
     final boolean optional = callClause.isOptional();
     final Iterator<Result> lazyIter = new Iterator<>() {
       private Result currentInputRow = null;
       private Iterator<?> currentIter = null;
       private boolean currentYielded = false;
       private Result next = null;
+      // The rows left of an invocation answered by a count alone, when the call runs as its rows are read: one shared row each
+      private long counted = 0;
+      private ResultInternal countedRow = null;
 
       @Override
       public boolean hasNext() {
         while (next == null) {
+          if (counted > 0) {
+            --counted;
+            if (countedRow == null)
+              countedRow = new ResultInternal();
+            next = countedRow;
+            return true;
+          }
           if (currentIter != null && currentIter.hasNext()) {
             final ResultInternal converted = convertItemToResult(currentIter.next());
             if (hasYield) {
@@ -351,6 +372,12 @@ public class CallStep extends AbstractExecutionStep {
             return true;
           } else if (pairIter.hasNext()) {
             final Map.Entry<Result, Iterator<?>> pair = pairIter.next();
+            if (pair.getValue() instanceof CountedRows countedRows) {
+              currentInputRow = null;
+              currentIter = null;
+              counted = countedRows.rows;
+              continue;
+            }
             if (pair.getValue() == PASS_INPUT_ROW) {
               // A void call: the input row itself, with no column added
               currentInputRow = null;
@@ -379,6 +406,67 @@ public class CallStep extends AbstractExecutionStep {
     };
 
     return countedRows > 0 ? countedRowsThen(countedRows, lazyIter) : new IteratorResultSet(lazyIter);
+  }
+
+  /**
+   * Runs the call for one input row of a chained call.
+   *
+   * @return the input row paired with the rows the call answered for it ({@link #PASS_INPUT_ROW} for a void call that passes the
+   * row on, a {@link CountedRows} for a call answered by its row count alone), or {@code null} when the row yields nothing
+   */
+  private Map.Entry<Result, Iterator<?>> invokeFor(final CommandContext context, final Result inputRow) {
+    final long begin = context.isProfiling() ? System.nanoTime() : 0;
+    try {
+      if (context.isProfiling())
+        rowCount++;
+
+      final Object callResult = executeCall(context, inputRow);
+
+      if (callResult == VOID_CALL)
+        // The input row goes on unchanged, once, OPTIONAL or not: there is no yield column to bind
+        return voidCallKeepsRows ? Map.entry(inputRow, PASS_INPUT_ROW) : null;
+
+      if (callResult instanceof KnownRowCount known)
+        return known.rows() > 0 ? Map.entry(inputRow, new CountedRows(known.rows())) : null;
+
+      if (callResult == null)
+        // No rows: the lazy iterator answers the input row's null row
+        return callClause.isOptional() ? Map.entry(inputRow, Collections.emptyIterator()) : null;
+
+      final Iterator<?> iter;
+      if (callResult instanceof Iterator)
+        iter = (Iterator<?>) callResult;
+      else if (callResult instanceof Collection)
+        iter = ((Collection<?>) callResult).iterator();
+      else
+        iter = Collections.singletonList(callResult).iterator();
+      return Map.entry(inputRow, iter);
+    } finally {
+      if (context.isProfiling())
+        cost += System.nanoTime() - begin;
+    }
+  }
+
+  /**
+   * Stands, in the (input row, rows) pairs of a chained call, for the rows of an invocation answered by their count alone
+   * (count-only mode): no row to read, only how many there are.
+   */
+  private static final class CountedRows implements Iterator<Object> {
+    private final long rows;
+
+    private CountedRows(final long rows) {
+      this.rows = rows;
+    }
+
+    @Override
+    public boolean hasNext() {
+      return false;
+    }
+
+    @Override
+    public Object next() {
+      throw new NoSuchElementException();
+    }
   }
 
   /**

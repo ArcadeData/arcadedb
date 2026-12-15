@@ -41,6 +41,8 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.HeapEstimator;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.EdgeType;
@@ -92,6 +94,14 @@ import java.util.logging.Level;
  * rows of a batch no refresh. The holds cost what the map already costs: one entry per replaced record (and per
  * re-attached heavy edge) in its bucket, for the length of the statement, and a page whose next append slot is held is
  * passed over until the statement ends.
+ * <p>
+ * <b>What a statement that keeps writing labels costs.</b> Every replacement leaves heap behind until the statement ends: its
+ * entries here, and the records the transaction rewrote for it, whose freed slots it does not reuse. A statement that relabels
+ * the same node once per row - a {@code SET n:L} and a {@code REMOVE n:L} over millions of rows, a net change of nothing -
+ * therefore held heap in proportion to its rows, which no limit saw, and ended the JVM with an {@code OutOfMemoryError} (issue
+ * #15421). So each replacement is charged to the heap budget of the queries before it writes anything
+ * ({@link #chargeHeap}), and the charge is given back with the held positions: such a statement is refused alone, with the
+ * error of the budget, and its transaction rolls back.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -103,6 +113,16 @@ public final class LabelReplacements {
    * {@code $CONTEXT} and fall back to the database's global variables when missing.
    */
   private static final String   CONTEXT_KEY   = "$cypher.labelReplacements";
+  /** What the heap budget is charged for, as its refusal names it. */
+  static final         String   HEAP_OPERATION = "label write";
+  /**
+   * The heap one replaced vertex leaves behind until the statement ends, its properties aside: the entries of the maps here, the
+   * held position, and what the transaction keeps of the deleted record and of its copy. Measured (issue #15421) at about 700
+   * bytes for a vertex with no property, over 40,000 replacements of one vertex in one transaction.
+   */
+  static final         int      REPLACED_VERTEX_BYTES = 704;
+  /** The same for each edge re-attached to the replacement, measured at 460 (lightweight) to 830 bytes with no property. */
+  static final         int      REPLACED_EDGE_BYTES   = 768;
 
   private final Map<RID, Vertex> vertices = new HashMap<>();
   private final Map<RID, Edge>   edges    = new HashMap<>();
@@ -127,6 +147,11 @@ public final class LabelReplacements {
   private final List<Undo> journal = new ArrayList<>();
   // HOW MANY SNAPSHOTS copy() HANDED OUT THAT release() HAS NOT TAKEN BACK YET
   private       int        liveSnapshots;
+  // WHAT THE REPLACEMENTS ARE CHARGED TO, THE HEAP BUDGET OF THE QUERIES (ISSUE #15421): CREATED BY THE FIRST REPLACEMENT OF A
+  // STATEMENT'S MAP, AND NEVER FOR A PRIVATE MAP, WHICH HAS NO QUERY TO CHARGE
+  private       OperationHeapLimit heap;
+  // SET ONCE THE CHARGE WAS GIVEN BACK: THE STATEMENT IS OVER, AND NOTHING WOULD GIVE A LATER CHARGE BACK
+  private       boolean            heapReleased;
 
   private record Undo(Map<Object, Object> map, Object key, Object previous) {
   }
@@ -187,9 +212,14 @@ public final class LabelReplacements {
 
   /**
    * Hands back the position of every record this map replaced, which {@link #replace} held so that no insert could reuse the
-   * RID while a binding may still name it (issue #12336). The map itself is left as it is.
+   * RID while a binding may still name it (issue #12336), and gives back the heap the replacements were charged. The map itself
+   * is left as it is.
    */
   public void releaseHeldPositions() {
+    // The statement is over: what its replacements were charged goes back to the heap budget (issue #15421)
+    heapReleased = true;
+    if (heap != null)
+      heap.release();
     if (database == null || positionsReleased)
       return;
     positionsReleased = true;
@@ -351,7 +381,7 @@ public final class LabelReplacements {
    */
   public Snapshot copy() {
     ++liveSnapshots;
-    return new Snapshot(journal.size());
+    return new Snapshot(journal.size(), chargedHeapBytes());
   }
 
   /**
@@ -376,6 +406,9 @@ public final class LabelReplacements {
           releasePosition((RID) undo.key);
       }
     }
+    // ... and they hold no heap: what they were charged since the snapshot goes back (issue #15421)
+    if (heap != null && heap.getChargedBytes() > snapshot.chargedHeapBytes)
+      heap.release(heap.getChargedBytes() - snapshot.chargedHeapBytes);
   }
 
   /**
@@ -390,6 +423,38 @@ public final class LabelReplacements {
       journal.clear();
   }
 
+  /**
+   * The estimated bytes the replacements recorded so far hold charged to the heap budget of the queries: none for a private map,
+   * while the budget is disabled, and once the statement has ended.
+   */
+  long chargedHeapBytes() {
+    return heap != null ? heap.getChargedBytes() : 0L;
+  }
+
+  /**
+   * Charges the heap budget of the queries for one replacement, before it writes anything: a refusal leaves the vertex as it was
+   * (issue #15421). An estimate, as every charge to the budget is: the fixed cost of a replaced record plus what its properties
+   * take, which the replacement holds in memory until the statement ends.
+   */
+  private void chargeHeap(final MutableVertex newVertex, final List<EdgeToMigrate> toMigrate) {
+    if (owner == null || heapReleased)
+      return;
+    if (heap == null)
+      heap = OperationHeapLimit.of(owner, HEAP_OPERATION);
+    if (!heap.isCharging())
+      return;
+    long bytes = REPLACED_VERTEX_BYTES + (long) REPLACED_EDGE_BYTES * toMigrate.size();
+    for (final Object value : newVertex.propertiesAsMap().values())
+      bytes += HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.estimate(value);
+    for (final EdgeToMigrate edge : toMigrate) {
+      final Object[] properties = edge.properties;
+      // Alternating name and value: the names are shared by every record of the type
+      for (int i = 1; i < properties.length; i += 2)
+        bytes += HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.estimate(properties[i]);
+    }
+    heap.charge(bytes);
+  }
+
   /** How many undo entries the journal holds: for tests, which check it is emptied once no snapshot is live. */
   int journalSize() {
     return journal.size();
@@ -401,16 +466,20 @@ public final class LabelReplacements {
    */
   public static final class Snapshot {
     private final int     mark;
+    // What the replacements recorded before the snapshot were charged to the heap budget
+    private final long    chargedHeapBytes;
     private       boolean released;
 
-    private Snapshot(final int mark) {
+    private Snapshot(final int mark, final long chargedHeapBytes) {
       this.mark = mark;
+      this.chargedHeapBytes = chargedHeapBytes;
     }
   }
 
   /**
    * Follows the replacement chain of a vertex - a node can be relabelled more than once in the same clause - and
-   * returns the live record, or the argument itself when it was never replaced.
+   * returns the live record, or the argument itself when it was never replaced. The entry of the record asked for is
+   * pointed straight at the live record on the way, so a chain is walked once from each record it holds.
    */
   public Vertex resolve(final Vertex vertex) {
     if (vertex == null || vertices.isEmpty())
@@ -422,8 +491,15 @@ public final class LabelReplacements {
     if (current == null)
       return vertex;
     Vertex next;
-    while ((next = vertices.get(current.getIdentity())) != null)
+    boolean chained = false;
+    while ((next = vertices.get(current.getIdentity())) != null) {
       current = next;
+      chained = true;
+    }
+    // The next reading of the same binding takes one step: the rows a barrier holds all name the node as it was matched, and a
+    // statement that relabels it once per row walked a chain one replacement longer for each of them (issue #15421)
+    if (chained)
+      put(vertices, rid, current);
     return current;
   }
 
@@ -443,8 +519,14 @@ public final class LabelReplacements {
     if (current == null)
       return edge;
     Edge next;
-    while ((next = edges.get(current.getIdentity())) != null)
+    boolean chained = false;
+    while ((next = edges.get(current.getIdentity())) != null) {
       current = next;
+      chained = true;
+    }
+    // As for a vertex: the next reading of the same binding takes one step
+    if (chained)
+      put(edges, rid, current);
     return current;
   }
 
@@ -665,6 +747,9 @@ public final class LabelReplacements {
           continue;
         toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), edge.getOut(), null, propertiesOf(edge)));
       }
+
+    // What the replacement leaves in heap until the statement ends is charged before anything is written (issue #15421)
+    chargeHeap(newVertex, toMigrate);
 
     // The delete also deletes every edge collected above, on both of its endpoints. A step a listener or a trigger refuses fails
     // the statement (issue #14975): a refused delete would otherwise leave the original beside its copy, a refused create would
