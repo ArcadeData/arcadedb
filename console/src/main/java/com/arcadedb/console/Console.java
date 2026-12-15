@@ -1027,14 +1027,17 @@ public class Console {
 
         if (expandOnThisQuery) {
             // EXPAND THE RECORD
-            if (first != null) {
-                printRecord(first);
-
-                for (int i = 0; resultSet.hasNext(); ++i) {
-                    printRecord(resultSet.next());
-                    if (limit > -1 && i > limit)
-                        break;
+            // THE LIMIT IS CHECKED BEFORE PRINTING AND COUNTS `first` TOO (ISSUE #11512). A RECORD IN HAND WHEN THE LIMIT IS REACHED
+            // MEANS THE RESULT HAS MORE ITEMS THAN THE LIMIT ADMITS, SO THE NOTICE IS DUE ONLY THEN, AS THE TABLE FORMAT DOES
+            Result current = first;
+            for (int printed = 0; current != null; ++printed) {
+                if (limit > -1 && printed >= limit) {
+                    outputLine(3, "LIMIT EXCEEDED: result set contains more items not displayed (limit=%d)", limit);
+                    break;
                 }
+
+                printRecord(current);
+                current = resultSet.hasNext() ? resultSet.next() : null;
             }
 
             elapsed = System.currentTimeMillis() - beginTime;
