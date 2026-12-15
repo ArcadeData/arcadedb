@@ -549,6 +549,35 @@ class FullTextSearchPlanningTest {
       }
     }
 
+    // Regression: #15355. A `where` option no index lists, with a limit, on a word every record holds, is answered by the top-k path
+    // (FullTextTopKRequiredTermTest.aPredicateOnTheRecordsKeepsTheTopKPath pins the path itself): the rows and scores are those of
+    // the unfiltered search, and the condition is tested only on a candidate whose score would enter the best `limit`. Tested
+    // before that, every one of the matches would be loaded, since a single word scores them all
+    @Test
+    void cypherWhereOptionWithoutAnIndexKeepsTheTopKPath() {
+      createCorpus(2, false);
+      final String query = "CALL db.index.fulltext.queryNodes('Doc[content]', 'common', {limit: " + WANTED
+          + ", where: 'k % 2 = 0'}) YIELD node, score RETURN node, score";
+      final Map<RID, Float> unfiltered = matchesByScore(null);
+
+      final long before = readRecords();
+      final List<Integer> keys = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          final Document node = row.getProperty("node");
+          keys.add(node.getInteger("k"));
+          assertThat(((Number) row.getProperty("score")).floatValue()).isEqualTo(unfiltered.get(node.getIdentity()));
+        }
+      }
+      final long loaded = readRecords() - before;
+
+      assertThat(keys).hasSize(WANTED).allMatch(k -> k % 2 == 0);
+      // about two candidates tested per row accepted, plus the rows themselves: nowhere near the DOCUMENTS matches
+      assertThat(loaded).as("records loaded for a `where` option and limit " + WANTED + " of " + DOCUMENTS + " matches")
+          .isLessThanOrEqualTo(4L * (WANTED + SLACK));
+    }
+
     @Test
     void cypherFilterOption() {
       createCorpus(1, false);
