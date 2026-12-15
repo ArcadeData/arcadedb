@@ -306,7 +306,7 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       assertAnswer("TRAVERSE out() FROM first([1])", 400, CommandSemanticException.class, "function call as target");
       assertAnswer("SELECT expand(out()) + 1 FROM " + V, 400, CommandSemanticException.class, "expand()");
       assertAnswer("UPDATE " + V + " REMOVE id + 1", 400, CommandSemanticException.class, "REMOVE");
-      assertAnswer("DELETE FROM (SELECT 5)", 400, CommandSemanticException.class, "not a record");
+      assertAnswer("DELETE FROM (SELECT 5)", 400, InvalidArgumentException.class, "not a record");
       assertAnswer("UPDATE " + V + " SET s[@this = 1] = 5", 400, CommandSemanticException.class, "conditional filter");
       assertAnswer("SELECT FROM " + V + " WHERE id NEAR 1", 400, CommandSemanticException.class, "NEAR");
       assertAnswer("SELECT FROM " + V + " WHERE id WITHIN [[1, 2]]", 400, CommandSemanticException.class, "WITHIN");

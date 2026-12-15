@@ -19,8 +19,11 @@
 package com.arcadedb.query.sql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.assertj.core.api.AbstractThrowableAssert;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -30,11 +33,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Issues #15032 and #15033: a statement the engine refuses for what it says, not for what the database holds, is refused with a
- * {@link CommandSemanticException} (HTTP 400, gRPC INVALID_ARGUMENT), as the SELECT FROM index: refusals already are (#11850).
- * They were thrown as a plain CommandExecutionException or a raw UnsupportedOperationException, both answered as a server fault.
+ * A statement the engine refuses for what it says, not for what the database holds, is the caller's error (HTTP 400, gRPC
+ * INVALID_ARGUMENT) and not a server fault. A construct the engine does not support is a {@link CommandSemanticException}, as
+ * the SELECT FROM index: refusals are (#11850); a value the statement carries and the engine does not accept is an
+ * {@link InvalidArgumentException}, which is still a {@link CommandExecutionException} (#14156).
  */
-class SQLStatementRefusalIssue15032Test extends TestHelper {
+class SQLStatementRefusalTest extends TestHelper {
 
   @BeforeEach
   void createGraph() {
@@ -48,14 +52,14 @@ class SQLStatementRefusalIssue15032Test extends TestHelper {
     });
   }
 
+  // Regression: #15032
   @Test
-  void aRefusalForTheStatementIsASemanticError() {
+  void anUnsupportedConstructIsASemanticError() {
     for (final String statement : List.of(//
         "DELETE VERTEX FROM E",//
         "DELETE VERTEX FROM index:`V[i]` WHERE key = 1",//
         "DELETE FROM index:`V[s]`",//
         "DELETE FROM index:`V[i]` LIMIT 1",//
-        "DELETE FROM index:`V[i]` WHERE key = 1 LIMIT 1",//
         "DELETE FROM index:`V[i]` WHERE key > 1 OR key < 0",//
         "DELETE FROM index:`V[i]` WHERE key LIKE 'x'",//
         "SELECT FROM index:`V[i]` WHERE key MATCHES 'x'",//
@@ -64,25 +68,51 @@ class SQLStatementRefusalIssue15032Test extends TestHelper {
         "TRAVERSE out() FROM first([1])",//
         "SELECT expand(out()) + 1 FROM V",//
         "UPDATE V REMOVE i + 1",//
-        "UPDATE V REMOVE i.asString()",//
-        "DELETE FROM (SELECT 5)",//
-        "CREATE GRAPH ANALYTICAL VIEW gav VERTEX TYPES (V) EDGE TYPES (E) UPDATE MODE nope",//
-        // #15033: these threw a raw UnsupportedOperationException
-        "UPDATE V SET l[@this = 1] = 5",//
-        "UPDATE V REMOVE l[@this = 1]",//
-        "UPDATE V REMOVE l[null]",//
-        "SELECT FROM V WHERE i NEAR 1",//
-        "SELECT FROM V WHERE i WITHIN [[1, 2]]"))
-      assertThatThrownBy(() -> database.transaction(() -> {
-        // drained: several of these refusals are thrown only once a row is pulled
-        try (final ResultSet rs = database.command("sql", statement)) {
-          while (rs.hasNext())
-            rs.next();
-        }
-      })).as(statement)
-          .isInstanceOf(CommandSemanticException.class);
+        "UPDATE V REMOVE i.asString()"))
+      assertRefused(statement, CommandSemanticException.class);
+    assertNothingChanged();
+  }
 
-    // nothing was changed by any of them
+  // Regression: #15033
+  @Test
+  void aConstructThatThrewARawUnsupportedOperationExceptionIsASemanticError() {
+    assertRefused("UPDATE V SET l[@this = 1] = 5", CommandSemanticException.class).hasMessageContaining("conditional filter");
+    assertRefused("UPDATE V REMOVE l[@this = 1]", CommandSemanticException.class).hasMessageContaining("conditional filter");
+    assertRefused("UPDATE V REMOVE l[null]", CommandSemanticException.class).hasMessageContaining("conditional filter");
+    assertRefused("SELECT FROM V WHERE i NEAR 1", CommandSemanticException.class).hasMessageContaining("NEAR");
+    assertRefused("SELECT FROM V WHERE i WITHIN [[1, 2]]", CommandSemanticException.class).hasMessageContaining("WITHIN");
+    assertNothingChanged();
+  }
+
+  // Regression: #15032
+  @Test
+  void aValueTheStatementCarriesIsAnInvalidArgument() {
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW gav VERTEX TYPES (V) EDGE TYPES (E)");
+    try {
+      for (final String statement : List.of(//
+          "DELETE FROM (SELECT 5)",//
+          "DELETE FROM index:`V[i]` WHERE key = 1 LIMIT 1",//
+          "CREATE GRAPH ANALYTICAL VIEW other VERTEX TYPES (V) EDGE TYPES (E) UPDATE MODE nope",//
+          "ALTER GRAPH ANALYTICAL VIEW gav UPDATE MODE nope"))
+        assertRefused(statement, InvalidArgumentException.class);
+      assertNothingChanged();
+    } finally {
+      database.command("sql", "DROP GRAPH ANALYTICAL VIEW gav");
+    }
+  }
+
+  private AbstractThrowableAssert<?, ? extends Throwable> assertRefused(final String statement,
+      final Class<? extends Throwable> expected) {
+    return assertThatThrownBy(() -> database.transaction(() -> {
+      // drained: several of these refusals are thrown only once a row is pulled
+      try (final ResultSet rs = database.command("sql", statement)) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    })).as(statement).isInstanceOf(expected);
+  }
+
+  private void assertNothingChanged() {
     assertThat(database.countType("V", false)).isEqualTo(2);
     assertThat(database.countType("E", false)).isEqualTo(1);
     try (final ResultSet rs = database.query("sql", "SELECT l FROM V WHERE i = 1")) {

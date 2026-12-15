@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
@@ -71,7 +72,7 @@ public class AlterGraphAnalyticalViewStatement extends DDLStatement {
       try {
         newMode = GraphAnalyticalView.UpdateMode.valueOf(updateModeStr.toUpperCase(Locale.ROOT));
       } catch (final IllegalArgumentException e) {
-        throw new CommandSemanticException(
+        throw new InvalidArgumentException(
             "Unknown update mode: '" + updateModeStr + "'. Valid values: OFF, SYNCHRONOUS, ASYNCHRONOUS");
       }
       if (liveView != null)

@@ -26,7 +26,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DefaultDataEncryption;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.TransactionManager;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.NeighborView;
@@ -4927,7 +4927,7 @@ class GraphAnalyticalViewTest extends TestHelper {
   // --- Bug 17: UpdateMode.valueOf() throws IllegalArgumentException for invalid mode strings ---
 
   @Test
-  void createWithInvalidUpdateModeThrowsCommandSemanticException() {
+  void createWithInvalidUpdateModeThrowsCommandExecutionException() {
     database.getSchema().createVertexType("Person");
     database.getSchema().createEdgeType("FOLLOWS");
     database.begin();
@@ -4938,13 +4938,14 @@ class GraphAnalyticalViewTest extends TestHelper {
         database.command("sql", """
             CREATE GRAPH ANALYTICAL VIEW invalidMode \
             VERTEX TYPES (Person) EDGE TYPES (FOLLOWS) UPDATE MODE BANANA"""))
-        .isInstanceOf(CommandSemanticException.class)
+        // the caller's value, so a client error (HTTP 400), and still a CommandExecutionException (issue #15032)
+        .isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("Unknown update mode")
         .hasMessageContaining("BANANA");
   }
 
   @Test
-  void alterWithInvalidUpdateModeThrowsCommandSemanticException() {
+  void alterWithInvalidUpdateModeThrowsCommandExecutionException() {
     database.getSchema().createVertexType("Person");
     database.getSchema().createEdgeType("FOLLOWS");
     database.begin();
@@ -4961,7 +4962,8 @@ class GraphAnalyticalViewTest extends TestHelper {
 
     assertThatThrownBy(() ->
         database.command("sql", "ALTER GRAPH ANALYTICAL VIEW modeTest UPDATE MODE INVALID"))
-        .isInstanceOf(CommandSemanticException.class)
+        // the caller's value, so a client error (HTTP 400), and still a CommandExecutionException (issue #15032)
+        .isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("Unknown update mode")
         .hasMessageContaining("INVALID");
 
