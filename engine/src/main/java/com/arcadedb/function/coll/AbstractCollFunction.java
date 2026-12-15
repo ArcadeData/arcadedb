@@ -130,9 +130,9 @@ public abstract class AbstractCollFunction implements StatelessFunction {
 
   /** The values of {@code first} each paired with the value of {@code second} at the same position, null past its end; empty when either is empty. */
   protected static List<Object> zip(final List<Object> first, final List<Object> second) {
-    final List<Object> result = new ArrayList<>(first.size());
     if (first.isEmpty() || second.isEmpty())
-      return result;
+      return new ArrayList<>();
+    final List<Object> result = new ArrayList<>(first.size());
     for (int i = 0; i < first.size(); i++) {
       final List<Object> pair = new ArrayList<>(2);
       pair.add(first.get(i));
@@ -147,5 +147,24 @@ public abstract class AbstractCollFunction implements StatelessFunction {
     if (value == null)
       throw new CommandSemanticException(getName() + "(): the " + argumentName + " cannot be null");
     return CypherFunctionHelper.requireWholeNumberArgument(value, getName(), argumentName);
+  }
+
+  /** The numbers of a list; a null element is refused, as APOC does. */
+  protected List<Number> numbers(final List<Object> list) {
+    final List<Number> numbers = new ArrayList<>(list.size());
+    for (final Object item : list) {
+      if (item == null)
+        throw new CommandSemanticException(getName() + "(): the list cannot hold null");
+      numbers.add(CypherFunctionHelper.requireNumberArgument(item, getName()));
+    }
+    return numbers;
+  }
+
+  /** A whole double that a long holds exactly as the long, any other (NaN, infinite, fractional, or 2^63 and beyond) as the double. */
+  protected static Object wholeOrDouble(final double value) {
+    // -2^63 <= value < 2^63: the range where the cast to long is exact (2^63 itself saturates to Long.MAX_VALUE, which is another number)
+    if (value >= -0x1p63 && value < 0x1p63 && value == (long) value)
+      return (long) value;
+    return value;
   }
 }

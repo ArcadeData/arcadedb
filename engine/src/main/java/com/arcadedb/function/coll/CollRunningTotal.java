@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-FileCopyrightText: © 2021-present Arcade Data Ltd (info@arcadedata.com)
  * SPDX-License-Identifier: Apache-2.0
  */
 package com.arcadedb.function.coll;
@@ -59,19 +59,8 @@ public class CollRunningTotal extends AbstractCollFunction {
     final List<Object> result = new ArrayList<>(list.size());
     for (final Number number : numbers(list)) {
       sum += number.doubleValue();
-      result.add(sum == (long) sum ? (Object) (long) sum : (Object) sum);
+      result.add(wholeOrDouble(sum));
     }
     return result;
-  }
-
-  /** The numbers of a list; a null element is refused, as APOC does. */
-  private List<Number> numbers(final List<Object> list) {
-    final List<Number> numbers = new ArrayList<>(list.size());
-    for (final Object item : list) {
-      if (item == null)
-        throw new CommandSemanticException(getName() + "(): the list cannot hold null");
-      numbers.add(CypherFunctionHelper.requireNumberArgument(item, getName()));
-    }
-    return numbers;
   }
 }

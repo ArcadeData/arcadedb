@@ -22,6 +22,7 @@ import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * coll.containsAll(list1, list2) - Whether the first list holds every value of the second, as
@@ -56,25 +57,16 @@ public class CollContainsAll extends AbstractCollFunction {
     checkArity(args);
     final List<Object> list1 = asList(args[0]);
     final List<Object> list2 = asList(args[1]);
-    if (list1 == null || list2 == null)
-      return null;
-    // An empty first list holds nothing
-    if (list1.isEmpty())
+    // As APOC: a null or empty first list, or a null second one, holds nothing
+    if (list1 == null || list2 == null || list1.isEmpty())
       return false;
 
-    for (final Object wanted : list2) {
-      if (wanted == null)
-        continue;
-      final Object key = DistinctNumericKey.canonicalize(wanted);
-      boolean found = false;
-      for (final Object item : list1)
-        if (key.equals(DistinctNumericKey.canonicalize(item))) {
-          found = true;
-          break;
-        }
-      if (!found)
+    // Built once: a scan of the first list per requested value is quadratic
+    final Set<Object> held = keysOf(list1);
+    for (final Object wanted : list2)
+      // A null is never held, as APOC's valueEquals refuses a null operand
+      if (wanted == null || !held.contains(DistinctNumericKey.canonicalize(wanted)))
         return false;
-    }
     return true;
   }
 }

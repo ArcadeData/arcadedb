@@ -13,12 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-FileCopyrightText: © 2021-present Arcade Data Ltd (info@arcadedata.com)
  * SPDX-License-Identifier: Apache-2.0
  */
 package com.arcadedb.function.coll;
 
 import com.arcadedb.query.sql.executor.CommandContext;
+
+import com.arcadedb.exception.CommandSemanticException;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -55,8 +57,12 @@ public class CollFrequenciesAsMap extends AbstractCollFunction {
     final Map<String, Object> result = new LinkedHashMap<>();
     if (list == null || list.isEmpty())
       return result;
-    for (final Object[] entry : frequencyOf(list).values())
-      result.put(entry[0] == null ? "NO_VALUE" : String.valueOf(entry[0]), entry[1]);
+    for (final Object[] entry : frequencyOf(list).values()) {
+      final String key = entry[0] == null ? "NO_VALUE" : String.valueOf(entry[0]);
+      // Two distinct values can read as the same text (1 and '1'); APOC's Collectors.toMap fails there, overwriting would lose a count
+      if (result.put(key, entry[1]) != null)
+        throw new CommandSemanticException(getName() + "(): two distinct values are keyed by the same text: " + key);
+    }
     return result;
   }
 }

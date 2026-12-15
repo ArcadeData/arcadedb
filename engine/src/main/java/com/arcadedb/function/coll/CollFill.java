@@ -13,11 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-FileCopyrightText: © 2021-present Arcade Data Ltd (info@arcadedata.com)
  * SPDX-License-Identifier: Apache-2.0
  */
 package com.arcadedb.function.coll;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -58,6 +59,11 @@ public class CollFill extends AbstractCollFunction {
       throw new CommandSemanticException(getName() + "(): the count cannot be negative: " + count);
     if (count > Integer.MAX_VALUE)
       throw new CommandSemanticException(getName() + "(): the count is too large: " + count);
+    // The cap range() has: a count the query could not otherwise materialise is refused before the list is allocated
+    final long maxAllowed = RangeFunction.maxRangeSize(context);
+    if (maxAllowed >= 0 && count > maxAllowed)
+      throw new CommandSemanticException(getName() + "(): the count " + count + " exceeds the maximum of " + maxAllowed + " allowed by the setting `"
+          + GlobalConfiguration.QUERY_MAX_RANGE_SIZE.getKey() + "`: use a smaller count or raise the limit (a negative value disables it)");
     final List<Object> result = new ArrayList<>((int) count);
     for (long i = 0; i < count; i++)
       result.add(args[0]);

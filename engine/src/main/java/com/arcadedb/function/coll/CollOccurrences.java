@@ -56,8 +56,9 @@ public class CollOccurrences extends AbstractCollFunction {
   public Object execute(final Object[] args, final CommandContext context) {
     checkArity(args);
     final List<Object> list = asList(args[0]);
+    // As APOC: a null list holds nothing
     if (list == null)
-      return null;
+      return 0L;
     // A null item is never counted, as in APOC
     if (args[1] == null)
       return 0L;

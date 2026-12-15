@@ -20,6 +20,7 @@ package com.arcadedb.function.map;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -75,7 +76,7 @@ public abstract class AbstractMapFunction implements StatelessFunction {
 
   /** A list argument that cannot be null: APOC reads it as a LIST and fails on null. */
   protected List<Object> requireList(final Object arg, final String name) {
-    final List<Object> list = com.arcadedb.function.cypher.CypherFunctionHelper.asListOrNull(arg);
+    final List<Object> list = CypherFunctionHelper.asListOrNull(arg);
     if (list == null)
       throw new IllegalArgumentException(getName() + "() the " + name + " must be a list");
     return list;
