@@ -224,6 +224,11 @@ public class Profiler {
    * a transient DIP, which is exactly the counter-reset artifact this whole change exists to eliminate. Letting the
    * read throw instead surfaces as a failed scrape, which Prometheus already handles by carrying the last value
    * forward. A wrong number is worse than a missing one here.
+   * <p>
+   * That holds for the MONOTONIC sources. The open-file gauges are different: the file manager is read with no open check
+   * ({@link #fileManagerOf}), because {@link DatabaseInternal#getFileManager()} refuses from the start of a close while the
+   * database stays registered until its end, so every snapshot taken during a close used to fail on a database that was only
+   * being counted (#15075). {@link FileManager#getStats()} is documented to stay callable after the close.
    */
   private long[] collectDatabaseStats() {
     final long[] acc = new long[STATS_COUNT];
