@@ -78,7 +78,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.logging.Level;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static de.bwaldvogel.mongo.backend.Utils.markOkay;
@@ -546,20 +545,20 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * The documents of a pipeline, its top-level {@code $match} stages tested with {@link MongoQueryMatcher} (issue #12074): the
    * library's own match stage answers differently from {@code mongod}, and {@code countDocuments} is a pipeline. The stages between
    * two {@code $match} run as the library runs them, on the stream the previous part produced; the failures are reported as
-   * {@link Aggregation#computeResult()} reports them. A {@code $match} nested in a sub-pipeline ({@code $facet}, {@code $lookup},
-   * {@code $unionWith}) is still the library's.
+   * {@link Aggregation#computeResult()} reports them. The branches of a {@code $facet} are run the same way (issue #15101), each over
+   * the documents that reach the stage. A {@code $match} nested in the pipeline of a {@code $lookup} or of a {@code $unionWith} is
+   * still the library's.
    * <p>
    * The collection is read as the stages consume it, so a pipeline that keeps little (a count, a group, a limit) never holds the
    * collection. What is held is counted against the heap limits, as the buffers of the SQL operations are: the documents a
-   * {@code $sort} takes in, which it all holds, and the documents of the answer. The pipeline runs over every document: only the
-   * answer is cut at the quota.
+   * {@code $sort} or a {@code $facet} takes in, which it all holds, and the documents of the answer. The documents a branch of a
+   * {@code $facet} answers are held to the cap on elements, branch by branch, and their bytes are counted with the one document of
+   * the answer they end in. The pipeline runs over every document: only the answer is cut at the quota.
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
       final Oplog oplog, final long quota) {
     // a malformed $match is refused before any document is read, as mongod refuses it when it parses the pipeline
-    for (final Document stage : pipeline)
-      if (stage.size() == 1 && stage.get("$match") instanceof Document query)
-        new MongoQueryMatcher().validate(query);
+    validateMatches(pipeline);
 
     final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
     final Stream<Document> input = collection.queryAllAsStream();
@@ -589,14 +588,26 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * The documents of {@code stream}, each counted against {@code heap} as a stage that holds them all takes it in. The documents of the
-   * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
-   * both.
+   * Refuses the malformed {@code $match} stages of {@code pipeline}, the ones of the branches of a {@code $facet} included: every
+   * {@code $match} that {@link #runPipeline} tests with the matcher of this plugin, before any of them reads a document.
    */
+  private static void validateMatches(final List<Document> pipeline) {
+    for (final Document stage : pipeline) {
+      if (stage.size() != 1)
+        continue;
+      if (stage.get("$match") instanceof Document query)
+        new MongoQueryMatcher().validate(query);
+      else if (stage.get("$facet") instanceof Document facets)
+        for (final Object branch : facets.values())
+          validateMatches(Aggregation.parse(branch));
+    }
+  }
+
   /**
    * Runs the stages over {@code input}. A {@code $match} is run here, with the matcher of this plugin, as is the one of every branch of
    * a {@code $facet} (the library's {@code $match} stage answers as its own matcher does, not as mongod: {@code {a: {}}} selected every
-   * document); the other stages are run by the library, in the segments between them.
+   * document); the other stages are run by the library, in the segments between them. The {@code $match} stages were validated by
+   * {@link #validateMatches} before the first document was read.
    *
    * @param whole the aggregation of the whole pipeline, which runs it as one when no stage is run here, or null for a branch
    */
@@ -611,19 +622,25 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         segment = new ArrayList<>();
         split = true;
         final MongoQueryMatcher matcher = new MongoQueryMatcher();
-        matcher.validate(query);
         stream = stream.filter(candidate -> matcher.matches(candidate, query));
       } else if (stage.size() == 1 && stage.get("$facet") instanceof Document facets) {
         stream = runSegment(segment, stream, collection, oplog);
         segment = new ArrayList<>();
         split = true;
-        final List<Document> held = heldBy(stream, heap).collect(Collectors.toList());
+        // every branch reads the documents that reach the stage: they are all held, as a $sort holds its own
+        final List<Document> held = new ArrayList<>();
+        heldBy(stream, heap).forEach(held::add);
         final Document answer = new Document();
         for (final Map.Entry<String, Object> branch : facets.entrySet()) {
-          final List<Document> stages = new ArrayList<>();
-          for (final Object facetStage : (List<?>) branch.getValue())
-            stages.add((Document) facetStage);
-          answer.put(branch.getKey(), runPipeline(held.stream(), stages, null, collection, oplog, heap).collect(Collectors.toList()));
+          // a branch that is not a list of documents is refused as the library refuses it (it was, when the pipeline was parsed)
+          final List<Document> stages = Aggregation.parse(branch.getValue());
+          // a mutable list, as the library answers: its bytes are counted with the answer, the one document that holds it
+          final List<Document> answered = new ArrayList<>();
+          runPipeline(held.stream(), stages, null, collection, oplog, heap).forEach(document -> {
+            answered.add(document);
+            heap.check(answered.size());
+          });
+          answer.put(branch.getKey(), answered);
         }
         stream = Stream.of(answer);
       } else {
@@ -640,6 +657,11 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return split || whole == null ? runSegment(segment, stream, collection, oplog) : whole.runStagesAsStream(stream);
   }
 
+  /**
+   * The documents of {@code stream}, each counted against {@code heap} as a stage that holds them all takes it in. The documents of the
+   * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
+   * both.
+   */
   private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
     final long[] held = { 0L };
     return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));

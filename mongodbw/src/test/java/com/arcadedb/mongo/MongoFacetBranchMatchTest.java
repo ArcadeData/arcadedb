@@ -30,6 +30,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,5 +102,47 @@ class MongoFacetBranchMatchTest extends BaseMongoServerTest {
 
     assertThat(refused).isNotNull();
     assertThat(refused.getErrorCode()).isEqualTo(2);
+    // refused when the pipeline is parsed, as a top-level one is, not while it runs
+    assertThat(refused.getErrorMessage()).doesNotContain("PlanExecutor");
+
+    final MongoCommandException top = catchThrowableOfType(MongoCommandException.class,
+        () -> collection.aggregate(List.of(Document.parse("{$match: {$bogus: 1}}"))).first());
+    assertThat(refused.getErrorMessage()).isEqualTo(top.getErrorMessage());
+
+    // after a stage that holds the collection as well, and in a branch that is not the first
+    final MongoCommandException later = catchThrowableOfType(MongoCommandException.class, () -> collection.aggregate(
+        List.of(Document.parse("{$sort: {_id: 1}}"), Document.parse("{$facet: {f1: [], f2: [{$limit: 1}, {$match: {a: {$bogus: 1}}}]}}"))).first());
+    assertThat(later).isNotNull();
+    assertThat(later.getErrorCode()).isEqualTo(2);
+    assertThat(later.getErrorMessage()).doesNotContain("PlanExecutor");
+  }
+
+  @Test
+  void anEmptyBranchAnswersEveryDocumentThatReachesTheFacet() {
+    final Document answer = collection.aggregate(
+        List.of(Document.parse("{$facet: {all: [], f1: [{$match: {a: {}}}], none: [{$match: {a: 'x'}}]}}"))).first();
+
+    assertThat(answer.keySet()).containsExactly("all", "f1", "none");
+    assertThat(answer.getList("all", Document.class)).extracting(d -> d.get("_id")).containsExactlyInAnyOrder(1, 2, 3, 4, 5);
+    assertThat(answer.getList("f1", Document.class)).extracting(d -> d.get("_id")).containsExactly(1);
+    assertThat(answer.getList("none", Document.class)).isEmpty();
+  }
+
+  @Test
+  void aFacetOverNoDocumentStillAnswersOneDocument() {
+    final List<Document> answer = collection.aggregate(
+            List.of(Document.parse("{$match: {_id: 99}}"), Document.parse("{$facet: {all: [], f1: [{$match: {a: {}}}]}}")))
+        .into(new ArrayList<>());
+
+    assertThat(answer).containsExactly(Document.parse("{all: [], f1: []}"));
+  }
+
+  @Test
+  void theStagesAfterAFacetReadItsAnswer() {
+    final List<Document> answer = collection.aggregate(List.of(Document.parse("{$facet: {" //
+            + "f1: [{$match: {a: {}}}, {$project: {_id: 1}}], f2: [{$match: {a: null}}, {$sort: {_id: -1}}, {$project: {_id: 1}}]}}"),
+        Document.parse("{$unwind: '$f2'}"), Document.parse("{$match: {'f2._id': 4}}"))).into(new ArrayList<>());
+
+    assertThat(answer).containsExactly(Document.parse("{f1: [{_id: 1}], f2: {_id: 4}}"));
   }
 }
