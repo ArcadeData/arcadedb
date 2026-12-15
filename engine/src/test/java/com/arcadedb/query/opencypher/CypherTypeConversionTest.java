@@ -1075,6 +1075,9 @@ class CypherTypeConversionTest {
       final String unions = "LIST<LIST<ANY NOT NULL> NOT NULL> NOT NULL";
       assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(1L, uuid), List.of(1L, decimal)))).isEqualTo(unions);
       assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(1L, decimal), List.of(1L, uuid)))).isEqualTo(unions);
+      // at any depth
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(List.of(uuid)), List.of(List.of(1L)))))
+          .isEqualTo("LIST<LIST<LIST<ANY NOT NULL> NOT NULL> NOT NULL> NOT NULL");
     }
 
     private String valueType(final String expression) {

@@ -344,8 +344,11 @@ public class InCondition extends BooleanExpression {
     }
     Boolean recordFree = (Boolean) context.getCachedValue(key);
     if (recordFree == null) {
-      recordFree = rightMathExpression != null ? rightMathExpression.isEarlyCalculated(context)
-          : OperandComparison.isRecordFree(right, context);
+      // a bare name is the record's property, even when a LET variable has the same name, as operandIsSearched reads the left side
+      recordFree = rightMathExpression != null ?
+          !OperandComparison.isPropertyName(rightMathExpression.isBaseIdentifier(), rightMathExpression)
+              && rightMathExpression.isEarlyCalculated(context) :
+          OperandComparison.isRecordFree(right, context);
       context.setCachedValue(key, recordFree);
     }
     return recordFree;
@@ -489,11 +492,11 @@ public class InCondition extends BooleanExpression {
           return Boolean.TRUE;
         if (set.isEmpty())
           return Boolean.FALSE;
-        // The hash probe is exact: a set whose items convert to the operand's class only needs a linear pass. A set is
-        // taken as homogeneous (judged by its first item), so a big same-class set stays one hash probe
-        if (convertOperand && iLeft != null && mayMatchByConversion(iLeft, firstItem(set)))
+        // The hash probe is exact: only an item that converts to the operand's class needs a comparison of its own. Every item is
+        // asked, not only the first: a set of record values is no more homogeneous than the list it was read from
+        if (convertOperand && iLeft != null)
           for (final Object o : set)
-            if (o != null && equalsEitherWay(iLeft, o, true, null, database))
+            if (o != null && mayMatchByConversion(iLeft, o) && equalsEitherWay(iLeft, o, true, null, database))
               return Boolean.TRUE;
         // No match: UNKNOWN if the search value is null or the set holds a null element, else FALSE.
         return iLeft == null || containsNullItem(set) ? null : Boolean.FALSE;

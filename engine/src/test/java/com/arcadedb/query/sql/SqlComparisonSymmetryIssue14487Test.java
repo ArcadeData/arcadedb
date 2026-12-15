@@ -209,9 +209,11 @@ class SqlComparisonSymmetryIssue14487Test extends TestHelper {
   @Test
   void mixedParametersAgreeWithTheirMirror() {
     final Map<String, Object> params = Map.of("i", Instant.ofEpochSecond(0, 1), "d", new Date(0), "ints", new int[] { 1 }, "doubles",
-        new double[] { 1.5 }, "text", "[65]", "bytes", new byte[] { 65 });
+        new double[] { 1.5 }, "text", "[65]", "bytes", new byte[] { 65 }, "floats", new float[] { 0.1f }, "widened",
+        new double[] { (double) 0.1f });
     final Result row = row("SELECT (:i > :d) AS a, (:d < :i) AS b, (:i = :d) AS c, (:d = :i) AS d, (:ints < :doubles) AS e, "
-        + "(:doubles > :ints) AS f, (:text > :bytes) AS g, (:bytes < :text) AS h", params);
+        + "(:doubles > :ints) AS f, (:text > :bytes) AS g, (:bytes < :text) AS h, (:floats = :widened) AS i, (:floats < :widened) AS j, "
+        + "(:widened > :floats) AS l, (:floats <= :widened) AS m", params);
     // a Date holds milliseconds: the nanosecond of the Instant is kept
     assertThat(row.<Boolean>getProperty("a")).isTrue();
     assertThat(row.<Boolean>getProperty("b")).isTrue();
@@ -223,6 +225,11 @@ class SqlComparisonSymmetryIssue14487Test extends TestHelper {
     // a text that is no BINARY has no order against one
     assertThat(row.<Boolean>getProperty("g")).isFalse();
     assertThat(row.<Boolean>getProperty("h")).isFalse();
+    // two sequences equal under the rule of "=" are neither below nor above each other, as two scalars are
+    assertThat(row.<Boolean>getProperty("i")).isTrue();
+    assertThat(row.<Boolean>getProperty("j")).isFalse();
+    assertThat(row.<Boolean>getProperty("l")).isFalse();
+    assertThat(row.<Boolean>getProperty("m")).isTrue();
   }
 
   private List<Integer> keys(final String query) {

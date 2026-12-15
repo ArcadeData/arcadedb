@@ -24,9 +24,9 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.ArcadeDBException;
-import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.graph.Edge;
@@ -471,7 +471,7 @@ public final class CypherFunctionHelper {
           return isSubtypeOfAnyOf(other.members);
         if (!other.isList())
           return false;
-        if (other.inner.isAny())
+        if (other.inner.endsInAny())
           return inner.isSubtypeOf(other.inner) && nullableSubtypeOf(other);
         if (inner.isUnion()) {
           if (!other.inner.isUnion())

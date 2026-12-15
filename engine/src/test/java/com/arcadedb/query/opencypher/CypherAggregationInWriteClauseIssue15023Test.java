@@ -53,7 +53,8 @@ class CypherAggregationInWriteClauseIssue15023Test extends TestHelper {
         "MATCH (n:N) DETACH DELETE head(collect(n))",
         "LOAD CSV FROM 'file:///x' + count(*) AS row RETURN row",
         // a UNION branch without RETURN is validated too
-        "CREATE (:N {v: count(*)}) UNION CREATE (:N {v: count(*)})" };
+        "CREATE (:N {v: count(*)}) UNION CREATE (:N {v: count(*)})",
+        "CALL { CREATE (:N {v: count(*)}) } UNION CREATE (:N {v: 1})" };
     for (final String query : queries)
       assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", query).close()))//
           .as(query)//

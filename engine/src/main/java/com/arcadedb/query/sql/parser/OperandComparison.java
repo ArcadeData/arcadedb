@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.schema.SourceText;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
@@ -77,8 +78,18 @@ public final class OperandComparison {
    * variable has the same name, as {@code IN} reads it.
    */
   static boolean isRecordFree(final Expression expression, final CommandContext context) {
-    return expression != null && !(expression.isBaseIdentifier() && !expression.toString().startsWith("$"))
-        && expression.isEarlyCalculated(context);
+    return expression != null && !isPropertyName(expression.isBaseIdentifier(), expression) && expression.isEarlyCalculated(context);
+  }
+
+  /**
+   * Whether a bare name reads the record's property: any but a context variable ({@code $x}) and the alias the planner gives a
+   * sub-query it lifts into a LET ({@link GeneratedAlias}), which hold no value of the record.
+   */
+  static boolean isPropertyName(final boolean baseIdentifier, final Object expression) {
+    if (!baseIdentifier)
+      return false;
+    final String name = expression.toString();
+    return !name.startsWith("$") && !GeneratedAlias.is(name);
   }
 
   /**
@@ -171,7 +182,12 @@ public final class OperandComparison {
         left = leftAsMidnight;
         // two sequences of different classes (an int[] and a double[], a list and an array) are ordered element by element by the
         // comparator, each element against the other as two numbers are, rather than narrowing one whole sequence to the other's class
-        if (!left.getClass().equals(right.getClass()) && !isElementWiseOrdered(left, right)) {
+        if (isElementWiseOrdered(left, right)) {
+          // equal under the rule of "=" (a FLOAT element and the double it narrows to, issue #8882) is neither below nor above, as two
+          // scalars are; the element order alone would place 0.1f below (double) 0.1f
+          if (QueryOperatorEquals.equals(database, left, right, null))
+            return 0;
+        } else if (!left.getClass().equals(right.getClass())) {
           switch (conversionSide(left, right, againstConstant)) {
           case NO_PAIR:
             return INCOMPARABLE;
