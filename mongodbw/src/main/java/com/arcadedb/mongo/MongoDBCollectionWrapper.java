@@ -70,6 +70,23 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   /** The records a key backfill updates per transaction. */
   static final int BACKFILL_BATCH = 10_000;
 
+  private static final Map<String, ReadWriteLock> ID_INDEX_LOCKS = new ConcurrentHashMap<>();
+
+  /**
+   * The collections whose {@code _id} index could not be built (they hold duplicates): they stay on the by-hand check, instead
+   * of retrying a failing full build, under the exclusive lock, on every insert.
+   */
+  private static final Set<String> ID_INDEX_GAVE_UP = ConcurrentHashMap.newKeySet();
+
+  private static final Set<String> ID_INDEX_SLOW_PATH_LOGGED = ConcurrentHashMap.newKeySet();
+
+  /**
+   * The collections whose unique indexes of the single text form built by 26.12.1 could not be replaced with the multikey ones (their
+   * documents hold duplicates under it, or parallel arrays): they keep the indexes they have, instead of retrying a failing build,
+   * under the exclusive lock, on every insert. A {@code createIndexes} of the index tries again.
+   */
+  private static final Set<String> MULTIKEY_UPGRADE_GAVE_UP = ConcurrentHashMap.newKeySet();
+
   private final Database database;
   //  private final int      collectionId;
   private final String   collectionName;
@@ -340,23 +357,6 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         throw new DuplicatedKeyException(collectionName + "[_id]", String.valueOf(id), rs.next().getIdentity().orElse(null));
     }
   }
-
-  private static final Map<String, ReadWriteLock> ID_INDEX_LOCKS = new ConcurrentHashMap<>();
-
-  /**
-   * The collections whose {@code _id} index could not be built (they hold duplicates): they stay on the by-hand check, instead
-   * of retrying a failing full build, under the exclusive lock, on every insert.
-   */
-  private static final Set<String> ID_INDEX_GAVE_UP = ConcurrentHashMap.newKeySet();
-
-  private static final Set<String> ID_INDEX_SLOW_PATH_LOGGED = ConcurrentHashMap.newKeySet();
-
-  /**
-   * The collections whose unique indexes of the single text form built by 26.12.1 could not be replaced with the multikey ones (their
-   * documents hold duplicates under it, or parallel arrays): they keep the indexes they have, instead of retrying a failing build,
-   * under the exclusive lock, on every insert. A {@code createIndexes} of the index tries again.
-   */
-  private static final Set<String> MULTIKEY_UPGRADE_GAVE_UP = ConcurrentHashMap.newKeySet();
 
   private static String idIndexKey(final Database database, final String collectionName) {
     return database.getDatabasePath() + "/" + collectionName;
