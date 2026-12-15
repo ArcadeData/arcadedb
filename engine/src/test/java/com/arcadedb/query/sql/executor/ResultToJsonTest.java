@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -301,5 +302,180 @@ class ResultToJsonTest extends TestHelper {
 
     final JSONObject nested = (JSONObject) row.valueToJSON(Map.of("k", List.of(OffsetTime.parse(OFFSET))));
     assertThat(nested.getJSONArray("k").getString(0)).isEqualTo(OFFSET);
+  }
+
+  // ---- toJSON() of a projected embedded document: it was rendered as null, matched against the generic Record branch first
+
+  // Regression: #6945
+  @Test
+  void projectedEmbeddedDocumentSerializesInline() {
+    database.getSchema().createDocumentType("Address6945").createProperty("city", Type.STRING);
+    database.getSchema().createDocumentType("Person6945").createProperty("address", Type.EMBEDDED).setOfType("Address6945");
+
+    database.transaction(() -> database.newDocument("Person6945").set("address", Map.of("city", "Rome")).save());
+
+    try (final ResultSet rs = database.query("sql", "SELECT address FROM Person6945")) {
+      final JSONObject json = rs.next().toJSON();
+      final JSONObject address = json.getJSONObject("address");
+      assertThat(address).isNotNull();
+      assertThat(address.getString("city")).isEqualTo("Rome");
+    }
+
+    try (final ResultSet rs = database.query("sql", "SELECT address AS aliased FROM Person6945")) {
+      final JSONObject json = rs.next().toJSON();
+      assertThat(json.getJSONObject("aliased").getString("city")).isEqualTo("Rome");
+    }
+  }
+
+  // Regression: #6945
+  @Test
+  void projectedEmbeddedDocumentListSerializesInline() {
+    database.getSchema().createDocumentType("Address6945b").createProperty("city", Type.STRING);
+    database.getSchema().createDocumentType("Person6945b").createProperty("tags", Type.LIST).setOfType("Address6945b");
+
+    database.transaction(() -> database.newDocument("Person6945b").set("tags", List.of(Map.of("city", "A"))).save());
+
+    try (final ResultSet rs = database.query("sql", "SELECT tags FROM Person6945b")) {
+      final JSONArray tags = rs.next().toJSON().getJSONArray("tags");
+      assertThat(tags.length()).isEqualTo(1);
+      assertThat(tags.getJSONObject(0).getString("city")).isEqualTo("A");
+    }
+  }
+
+  // ---- toJSON() of primitive-array properties: they were serialized as the Java array's toString()
+
+  // Regression: #4967
+  @Test
+  void projectedPrimitiveArraySerializesAsJsonArray() throws Exception {
+    TestHelper.executeInNewDatabase("primitiveArrayJson4967", (db) -> {
+      db.command("sql", "CREATE DOCUMENT TYPE Item");
+      db.command("sql", "CREATE PROPERTY Item.emb ARRAY_OF_FLOATS");
+      db.command("sql", "INSERT INTO Item SET emb = [1.5, 2.5]");
+
+      // Projection path (ResultInternal.toJSON building JSON from properties)
+      try (final ResultSet rs = db.query("sql", "SELECT emb FROM Item")) {
+        final JSONArray emb = rs.next().toJSON().getJSONArray("emb");
+        assertThat(emb.length()).isEqualTo(2);
+        assertThat(emb.getFloat(0)).isEqualTo(1.5f);
+        assertThat(emb.getFloat(1)).isEqualTo(2.5f);
+      }
+
+      // Element-backed path (SELECT FROM without projection)
+      try (final ResultSet rs = db.query("sql", "SELECT FROM Item")) {
+        final JSONArray emb = rs.next().toJSON().getJSONArray("emb");
+        assertThat(emb.length()).isEqualTo(2);
+        assertThat(emb.getFloat(0)).isEqualTo(1.5f);
+        assertThat(emb.getFloat(1)).isEqualTo(2.5f);
+      }
+    });
+  }
+
+  // Regression: #4967
+  @Test
+  void allPrimitiveArrayTypesSerializeAsJsonArray() throws Exception {
+    TestHelper.executeInNewDatabase("primitiveArrayJson4967Types", (db) -> {
+      db.command("sql", "CREATE DOCUMENT TYPE Item");
+      db.command("sql", "CREATE PROPERTY Item.floats ARRAY_OF_FLOATS");
+      db.command("sql", "CREATE PROPERTY Item.doubles ARRAY_OF_DOUBLES");
+      db.command("sql", "CREATE PROPERTY Item.ints ARRAY_OF_INTEGERS");
+      db.command("sql", "CREATE PROPERTY Item.longs ARRAY_OF_LONGS");
+      db.command("sql", "CREATE PROPERTY Item.shorts ARRAY_OF_SHORTS");
+      db.command("sql",
+          "INSERT INTO Item SET floats = [1.5, 2.5], doubles = [3.5, 4.5], ints = [1, 2, 3], "
+              + "longs = [10, 20], shorts = [5, 6]");
+
+      try (final ResultSet rs = db.query("sql", "SELECT floats, doubles, ints, longs, shorts FROM Item")) {
+        final var json = rs.next().toJSON();
+        assertThat(json.getJSONArray("floats").length()).isEqualTo(2);
+        assertThat(json.getJSONArray("doubles").length()).isEqualTo(2);
+        assertThat(json.getJSONArray("ints").length()).isEqualTo(3);
+        assertThat(json.getJSONArray("longs").length()).isEqualTo(2);
+        assertThat(json.getJSONArray("shorts").length()).isEqualTo(2);
+        // No "[F@" / "[D@" / "[I@" style Java-array toString anywhere in the output.
+        assertThat(json.toString()).doesNotContain("@");
+      }
+    });
+  }
+
+  // ---- toJSON() / asJSON() on a list answered null for every number or boolean element
+
+  // Regression: #12835
+  @Test
+  void aListOfNumbersKeepsItsNumbers() {
+    for (final String method : new String[] { "toJSON", "asJSON" }) {
+      final JSONArray json = array("SELECT [1, 2.5, 3000000000].%s() AS v".formatted(method));
+      assertThat(json.length()).isEqualTo(3);
+      assertThat(json.getInt(0)).isEqualTo(1);
+      assertThat(json.getDouble(1)).isEqualTo(2.5);
+      assertThat(json.getLong(2)).isEqualTo(3000000000L);
+    }
+  }
+
+  // Regression: #12835
+  @Test
+  void aMixedListKeepsRecordsNumbersAndBooleans() {
+    final JSONArray json = array("SELECT [{\"a\": 1}, 5, true].toJSON() AS v");
+    assertThat(json.length()).isEqualTo(3);
+    assertThat(json.getJSONObject(0).getInt("a")).isEqualTo(1);
+    assertThat(json.getInt(1)).isEqualTo(5);
+    assertThat(json.get(2)).isEqualTo(true);
+  }
+
+  // Regression: #12835
+  @Test
+  void aStoredListOfLongsKeepsEveryValue() {
+    database.command("sql", "CREATE DOCUMENT TYPE D");
+    database.command("sql", "CREATE PROPERTY D.ids LIST OF LONG");
+    database.transaction(() -> database.command("sql", "INSERT INTO D SET ids = [1234567890123456, 7]"));
+
+    final JSONArray json = array("SELECT ids.toJSON() AS v FROM D");
+    assertThat(json.getLong(0)).isEqualTo(1234567890123456L);
+    assertThat(json.getLong(1)).isEqualTo(7L);
+  }
+
+  // Regression: #12835
+  /** A nested list recurses, so its numbers were lost at every level ([[null,null],[null]]). */
+  @Test
+  void aNestedListKeepsItsNumbers() {
+    final JSONArray nested = array("SELECT [[1, 2], [3]].toJSON() AS v");
+    assertThat(nested.toString()).isEqualTo("[[1,2],[3]]");
+  }
+
+  // Regression: #12835
+  /** JSON text inside a list is still parsed, as before. */
+  @Test
+  void aJsonTextElementIsStillParsed() {
+    final JSONArray text = array("SELECT ['{\"a\": 1}'].toJSON() AS v");
+    assertThat(text.getJSONObject(0).getInt("a")).isEqualTo(1);
+  }
+
+  // Regression: #12835
+  /**
+   * Every other element with no conversion of its own fell to null too: a link and a date are written as the same value is
+   * written inside a map ({@code {"d": d}.toJSON()}), instead of being dropped.
+   */
+  @Test
+  void aListOfLinksAndDatesKeepsEveryValue() {
+    database.command("sql", "CREATE DOCUMENT TYPE L");
+    database.command("sql", "CREATE PROPERTY L.d DATE");
+    database.transaction(() -> database.command("sql", "INSERT INTO L SET d = date('2026-01-02', 'yyyy-MM-dd')"));
+
+    final Document doc = database.iterateType("L", false).next().asDocument();
+
+    try (final ResultSet rs = database.query("sql", "SELECT [@rid, d].toJSON() AS v, {\"d\": d}.toJSON() AS m FROM L")) {
+      final Result row = rs.next();
+      final JSONArray json = row.getProperty("v");
+      final JSONObject map = row.getProperty("m");
+
+      assertThat(json.length()).isEqualTo(2);
+      assertThat(json.getString(0)).isEqualTo(doc.getIdentity().toString());
+      assertThat(json.get(1)).isNotNull().isEqualTo(map.get("d"));
+    }
+  }
+
+  private JSONArray array(final String sql) {
+    try (final ResultSet rs = database.query("sql", sql)) {
+      return (JSONArray) rs.next().getProperty("v");
+    }
   }
 }

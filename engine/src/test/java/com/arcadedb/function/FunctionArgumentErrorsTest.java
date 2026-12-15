@@ -21,10 +21,12 @@ package com.arcadedb.function;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.function.text.TrimFunction;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -34,6 +36,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -380,6 +383,64 @@ class FunctionArgumentErrorsTest extends TestHelper {
       if (database.isTransactionActive())
         database.rollback();
       return e;
+    }
+  }
+
+  /*
+   * A function handed a stored value of a type it does not accept is refused as a {@link TypeMismatchException}
+   * (Bolt: TypeError, as in Neo4j), not as a {@code CommandSemanticException} (Bolt: SemanticError). The value is only known once
+   * the query runs; the refusal stays a client error and null still propagates.
+   */
+
+  private void createItem() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:Item {i: 3, s: 'ab', b: true, l: [1, 2]})").close());
+  }
+
+  // Regression: #13859
+  @Test
+  void numberFunctionsRefuseAStringOrAList() {
+    createItem();
+    for (final String expression : new String[] { "abs(n.s)", "abs(n.l)", "sqrt(n.s)", "sign(n.s)", "floor(n.s)", "round(n.l)" })
+      assertTypeMismatch(expression);
+  }
+
+  // Regression: #13859
+  @Test
+  void textFunctionsRefuseANumberOrAList() {
+    createItem();
+    for (final String expression : new String[] { "toLower(n.i)", "upper(n.l)", "trim(n.i)", "substring(n.i, 0, 1)", "left(n.i, 1)",
+        "split(n.i, ',')", "replace(n.i, 'a', 'b')", "char_length(n.i)" })
+      assertTypeMismatch(expression);
+  }
+
+  // Regression: #13859
+  @Test
+  void listAndSizeFunctionsRefuseAScalar() {
+    createItem();
+    for (final String expression : new String[] { "size(n.i)", "size(n.b)", "reverse(n.i)", "head(n.i)", "last(n.i)", "range(1, n.s)",
+        "isEmpty(n.i)" })
+      assertTypeMismatch(expression);
+  }
+
+  // Regression: #13859
+  @Test
+  void aNullAndAValueOfTheRightTypeStillAnswer() {
+    createItem();
+    assertThat(value("size(n.missing)")).isNull();
+    assertThat(value("abs(n.missing)")).isNull();
+    assertThat(((Number) value("size(n.l)")).longValue()).isEqualTo(2L);
+    assertThat(((Number) value("size(n.s)")).longValue()).isEqualTo(2L);
+    assertThat(value("toLower(n.s)")).isEqualTo("ab");
+    assertThat(((Number) value("abs(n.i)")).longValue()).isEqualTo(3L);
+  }
+
+  private void assertTypeMismatch(final String expression) {
+    assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(TypeMismatchException.class);
+  }
+
+  private Object value(final String expression) {
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:Item) RETURN " + expression + " AS v")) {
+      return rs.next().getProperty("v");
     }
   }
 }

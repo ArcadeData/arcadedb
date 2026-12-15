@@ -39,7 +39,7 @@
              CVE-2026-47857 and CVE-2026-47863 (fixed in 3.9.0). Both are pinned here, in this module only: the bench
              jar shades them, so nothing else in the build moves. The Meterian scan reads the Maven reactor from the
              root pom, so it reports these findings for the bench even though the harness ships in no distribution. -->
-        <netty.version>4.2.21.Final</netty.version>
+        <netty.version>4.2.22.Final</netty.version>
         <reactor-core.version>3.9.0</reactor-core.version>
     </properties>
 
