@@ -19,6 +19,7 @@
 package com.arcadedb.function.sql.text;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
@@ -40,6 +41,7 @@ import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -168,7 +170,7 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
 
       // Validate source RIDs exist
       for (final RID rid : sourceRids) {
-        if (!database.existsRecord(rid))
+        if (!database.existsRecord(rid) || !SecurityHelper.isRecordReadable((DatabaseInternal) database, rid))
           throw new RecordNotFoundException("Record " + rid + " not found", rid);
       }
 
