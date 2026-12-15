@@ -1404,15 +1404,15 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final byte[] keyTypes = binaryKeyTypes();
     if (keyTypes == null)
       return key;
-    Object[] mapped = key;
+    // a copy, made at the first datetime found: the array can be the one another seek, or the other side of this one, holds
+    Object[] mapped = null;
     for (int i = 0; i < key.length && i < keyTypes.length; i++) {
       switch (keyTypes[i]) {
       case BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT, BinaryTypes.TYPE_INT, BinaryTypes.TYPE_LONG, BinaryTypes.TYPE_FLOAT,
            BinaryTypes.TYPE_DOUBLE, BinaryTypes.TYPE_DECIMAL -> {
         final Number millis = DateUtils.epochMillisOf(key[i]);
         if (millis != null) {
-          // a copy: the array can be the one another seek, or the other side of this one, holds
-          if (mapped == key)
+          if (mapped == null)
             mapped = key.clone();
           mapped[i] = millis;
         }
@@ -1421,7 +1421,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       }
       }
     }
-    return mapped;
+    return mapped != null ? mapped : key;
   }
 
   /** The binary key types of the index, or null when they are not known. */

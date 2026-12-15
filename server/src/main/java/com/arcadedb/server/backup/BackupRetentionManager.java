@@ -223,8 +223,9 @@ public class BackupRetentionManager {
    * be on disk, and deleting one loses a backup no retention policy asked to remove. A backup cut by a crash never wrote the
    * central directory, which the zip format puts at the end of the archive, so it does not read as one. The only crash that leaves
    * a complete archive under the suffix is one between its last byte and its rename, and that archive is a complete backup too:
-   * keeping it loses nothing. Either way it is logged, for the operator to rename. An encrypted archive cannot be read either way and is still taken for a
-   * partial one: no caller name ends in the suffix since #15387, so only an archive written before can be one of those.
+   * keeping it loses nothing. Either way it is logged, for the operator to rename. An encrypted archive cannot be read either
+   * way and is still taken for a partial one: no caller name ends in the suffix since #15387, so only an archive written before
+   * can be one of those.
    *
    * @param dbBackupDir the backup directory of ONE database; a missing one is nothing to sweep
    *
