@@ -74,11 +74,6 @@ final class ProbeContainers {
     assumeFalse(TestImage.NATIVE, "the probe needs the jars of the JVM image");
   }
 
-  // Each entry is a filed defect: remove it together with its fix
-  static boolean isKnownDefect(final String logLine) {
-    return logLine.contains("vector graph manifest") && logLine.contains(".vecgraphfp"); // #15517
-  }
-
   /** A new volume, mounted at /data, holding the fixture database at {@code databasePath}. */
   static String newFixtureVolume(final String databasePath) {
     final String volume = DockerClientFactory.instance().client().createVolumeCmd()
