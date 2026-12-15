@@ -156,6 +156,11 @@ public class StripedEdgeList extends EdgeLinkedList {
    * <p>
    * The one answer to "which files hold this type's stripe chains?": the type's involved buckets (per-file permission map
    * and explicit type lock, issue #9780), its rename and its drop all read it.
+   * <p>
+   * A bucket a TYPE owns is never a stripe, whatever its name: the promotion refuses to adopt one ({@link #ensureStripePool}),
+   * so it holds that type's records and its slot reads as a gap. Taken for a stripe, the type named in it locked another
+   * type's data, moved it on a rename and dropped it with itself. Read from the published bucket-to-type map, never one being
+   * computed, so the walk can run while the maps are rebuilt from the involved buckets.
    */
   public static Bucket[] getStripePool(final Schema schema, final String typeName, final int configuredStripes) {
     // POOLS ARE CREATED FROM SLOT 0: no slot 0 = this type never promoted. The common case, one lookup.
@@ -164,18 +169,22 @@ public class StripedEdgeList extends EdgeLinkedList {
       return EMPTY_POOL;
 
     final List<Bucket> pool = new ArrayList<>(Math.max(configuredStripes, 1));
-    pool.add(first);
+    pool.add(notOwnedByAType(schema, first));
     for (int i = 1; ; i++) {
       final Bucket bucket = schema.getBucketByNameIfExists(stripeBucketName(typeName, i));
       if (bucket == null && i >= configuredStripes)
         break;
-      pool.add(bucket);
+      pool.add(bucket != null ? notOwnedByAType(schema, bucket) : null);
     }
-    // Trailing gaps below the configured count carry no bucket. Bounded: slot 0 is non-null (checked above)
+    // Trailing gaps below the configured count carry no bucket, nor does a slot a type owns
     int size = pool.size();
-    while (pool.get(size - 1) == null)
+    while (size > 0 && pool.get(size - 1) == null)
       --size;
-    return pool.subList(0, size).toArray(new Bucket[size]);
+    return size == 0 ? EMPTY_POOL : pool.subList(0, size).toArray(new Bucket[size]);
+  }
+
+  private static Bucket notOwnedByAType(final Schema schema, final Bucket bucket) {
+    return schema.getTypeByBucketId(bucket.getFileId()) == null ? bucket : null;
   }
 
   /**

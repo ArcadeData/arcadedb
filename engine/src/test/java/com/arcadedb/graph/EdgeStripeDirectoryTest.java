@@ -2659,7 +2659,7 @@ class EdgeStripeDirectoryTest {
         }
       });
 
-      assertThat(isSuperNode(zone)).as("the promotion waits for a stripe nobody else holds").isFalse();
+      assertThat(isSuperNode(zone)).as("a stripe held elsewhere leaves the vertex in the classic layout").isFalse();
       assertThat(countOut(zone)).isEqualTo(EDGES);
 
       final RID[] extra = new RID[1];
