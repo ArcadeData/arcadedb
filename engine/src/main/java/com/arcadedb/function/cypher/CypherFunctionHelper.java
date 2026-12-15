@@ -1306,7 +1306,10 @@ public final class CypherFunctionHelper {
    */
   private static final class StatementClock {
     private Map<String, Object> values;
-    // Whether the statement was asked if it is the first of its transaction, whose statement clock is the transaction's (issue #15389)
+    // Whether the statement is the first of its transaction, whose statement clock is the transaction's (issue #15389). Decided when the
+    // statement starts (see inheritStatementTime), never when its rows are read: a statement begun since must not change it
+    private boolean             firstOfTransaction;
+    // Whether the statement's transaction was looked for when its clock was first read (see getStatementTime)
     private boolean             transactionAsked;
 
     private StatementClock() {
@@ -1400,7 +1403,9 @@ public final class CypherFunctionHelper {
       clock.transactionAsked = true;
       if (clock.values == null) {
         final TransactionContext transaction = outermostActiveTransaction(context);
-        if (transaction != null && transaction.isInFirstStatement())
+        // A transaction no statement has begun in is one this statement opened for itself (a write outside a transaction): its
+        // first statement too
+        if (transaction != null && (clock.firstOfTransaction || ((DatabaseInternal) context.getDatabase()).statementsBegunInTransaction() == 0))
           clock.values = transactionClock(context, transaction).values();
       }
     }
@@ -1511,6 +1516,10 @@ public final class CypherFunctionHelper {
    * {@code CALL { RETURN timestamp() AS a } RETURN timestamp() AS b} could still report two values a tick apart -
    * the reported defect moved one level up (issue #7052). This is the same treatment the command deadline and
    * the label replacements already get in {@code CypherExecutionPlan}.
+   * <p>
+   * A plan with no enclosing statement is a statement starting: that is where it is decided whether it is the first statement of its
+   * transaction, whose statement clock is the transaction clock (issue #15389), so the answer does not depend on when its rows are
+   * read.
    *
    * @param context      the nested plan's context
    * @param outerContext the enclosing statement's context, or {@code null} when there is no enclosing statement
@@ -1518,6 +1527,13 @@ public final class CypherFunctionHelper {
   public static void inheritStatementTime(final CommandContext context, final CommandContext outerContext) {
     if (outerContext != null)
       context.setVariable(STATEMENT_CLOCK_VARIABLE, statementClock(outerContext));
+    else if (context.getDatabase() instanceof DatabaseInternal database && database.statementsBegunInTransaction() == 1) {
+      // The statement starting is the first of its transaction: decided now, so a statement begun before its rows are read does not
+      // make it a later one (issue #15389). Only the first statement of a transaction pays for a holder before reading a clock
+      final StatementClock clock = new StatementClock();
+      clock.firstOfTransaction = true;
+      context.setVariable(STATEMENT_CLOCK_VARIABLE, clock);
+    }
   }
 
   private static StatementClock statementClock(final CommandContext context) {

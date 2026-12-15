@@ -505,8 +505,10 @@ public class TransactionContext implements Transaction {
   // wall-clock reading of the transaction, whatever its language or function, is at or after it, as in Neo4j
   private       Instant                              beginInstant;
   // #15389: the statements begun in this transaction (beginStatement() outside another statement), so the first one can be told apart:
-  // in Neo4j its statement clock is the transaction clock
+  // in Neo4j its statement clock is the transaction clock. Counted by nesting depth, not by savepoint: a statement run by another one
+  // is not one more, whether or not savepoints are enabled
   private       int                                  statementsBegun;
+  private       int                                  statementDepth;
   // ISSUE #11713: THE COMMITS PUBLISHED WHEN THIS TRANSACTION BEGAN, SEE getPublishedCommitsAtBegin(), AND HOW MANY OF THE ONES
   // PUBLISHED SINCE WERE TRANSACTIONS NESTED IN IT, SEE getNestedPublications()
   private       long                                 publishedCommitsAtBegin = -1;
@@ -1239,7 +1241,7 @@ public class TransactionContext implements Transaction {
    * {@link GlobalConfiguration#TX_STATEMENT_SAVEPOINT_MAX_ENTRIES} disables them
    */
   public StatementSavepoint beginStatement() {
-    if (statement == null && status == STATUS.BEGUN)
+    if (statementDepth++ == 0 && status == STATUS.BEGUN)
       ++statementsBegun;
     if (statement != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
       return null;
@@ -1261,12 +1263,12 @@ public class TransactionContext implements Transaction {
   }
 
   /**
-   * Whether no statement but the one running, if any, has begun in this transaction: a statement run after {@link #begin} through
-   * {@link #beginStatement} is counted, a statement it runs is not. In Neo4j the statement clock of the first statement of a
-   * transaction is the transaction clock (issue #15389).
+   * How many statements have begun in this transaction since {@link #begin}: a statement begun through {@link #beginStatement} while
+   * no other runs is counted, a statement it runs is not. In Neo4j the statement clock of the first statement of a transaction is
+   * the transaction clock (issue #15389).
    */
-  public boolean isInFirstStatement() {
-    return statementsBegun <= 1;
+  public int getStatementsBegun() {
+    return statementsBegun;
   }
 
   /** The savepoint of the statement running in this transaction, or null. */
@@ -1296,6 +1298,8 @@ public class TransactionContext implements Transaction {
    * writing, and that this one did not fail with, left its half in the transaction: it cannot be committed.
    */
   public void endStatement(final StatementSavepoint savepoint) {
+    if (statementDepth > 0)
+      --statementDepth;
     if (savepoint == null)
       return;
     // A statement that concluded the transaction it ran in (a script's own COMMIT) ended its savepoint with it: what it saw of the

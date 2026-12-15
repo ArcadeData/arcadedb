@@ -173,7 +173,7 @@ final class MatchStepBuilder {
     // one input row: they filter the input rows, once each, before the patterns fan out, where the clause's filter evaluated them once
     // per row produced (issues #15390, #15417)
     if (!isOptional && stepBeforeMatch != null && matchClause.hasWhereClause()) {
-      final List<BooleanExpression> inputConjuncts = FilterPushdown.extractInputConjuncts(matchClause.getWhereClause(), boundVariables,
+      final List<BooleanExpression> inputConjuncts = FilterPushdown.extractInputConjuncts(matchClause, boundVariables,
           statement.isReadOnly());
       if (!inputConjuncts.isEmpty()) {
         BooleanExpression condition = null;

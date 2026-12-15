@@ -172,25 +172,37 @@ final class FilterPushdown {
    * matches and not which input rows survive.
    * <p>
    * A conjunct is moved only when it answers the same on each of those evaluations: deterministic, and reading the graph (a pattern,
-   * a subquery) only in a statement that writes nothing. The free variables are the ones {@link CypherReferencedVariables} resolves
-   * through the scopes of subqueries and comprehensions, so a name a subquery body binds for itself does not keep its conjunct in
-   * place, and a conjunct whose names cannot all be resolved (a procedure CALL in a subquery body) stays where it is.
+   * a subquery) only in a statement that writes nothing. A conjunct whose names cannot all be resolved (a procedure CALL in a subquery
+   * body) stays where it is.
+   * <p>
+   * The names a subquery body binds for itself are collected with the ones it reads from outside ({@code x} in
+   * {@code EXISTS { MATCH (w)-[:L]->(x) }}): a body auto-correlates to the names in scope where it is written. The WHERE of a MATCH
+   * sees the variables bound before the clause and the ones the clause's patterns bind, nothing else, so a name that is neither is
+   * such a local name and keeps nothing in place; a name the patterns bind does, the body then reads the clause's binding.
    *
-   * @param whereClause    the WHERE of the MATCH clause
+   * @param matchClause    the MATCH clause the WHERE belongs to
    * @param boundVariables the variables the clauses before the MATCH bound
    * @param readOnly       whether the statement writes nothing
    *
    * @return the conjuncts to apply before the patterns, empty when there is none
    */
-  static List<BooleanExpression> extractInputConjuncts(final WhereClause whereClause, final Set<String> boundVariables,
+  static List<BooleanExpression> extractInputConjuncts(final MatchClause matchClause, final Set<String> boundVariables,
       final boolean readOnly) {
+    final WhereClause whereClause = matchClause.getWhereClause();
     if (whereClause == null || whereClause.getConditionExpression() == null || boundVariables.isEmpty())
       return List.of();
     List<BooleanExpression> result = null;
+    Set<String> clauseVariables = null;
     for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
       final CypherReferencedVariables free = CypherReferencedVariables.freeOf(conjunct);
-      if (!free.isComplete() || !boundVariables.containsAll(free.getNames()))
+      if (!free.isComplete())
         continue;
+      if (!boundVariables.containsAll(free.getNames())) {
+        if (clauseVariables == null)
+          clauseVariables = patternVariables(matchClause);
+        if (readsAVariableBoundLater(free.getNames(), boundVariables, clauseVariables))
+          continue;
+      }
       if (!RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct), readOnly))
         continue;
       if (result == null)

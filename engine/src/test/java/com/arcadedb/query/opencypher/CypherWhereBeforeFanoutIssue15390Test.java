@@ -85,12 +85,14 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
 
   @Test
   void anExistsOnTheCarriedBindingIsEvaluatedOncePerInputRow() {
-    // the shape of the report: a correlated EXISTS that reads only w, written on the MATCH after the WITH. It is evaluated once per w,
-    // and its body asks the probe once per x it walks: SOURCES * FANOUT calls, where one EXISTS per (w, c) row made it 250
+    // the shape of the report: a correlated EXISTS that reads only w, written on the MATCH after the WITH. Its body binds x for itself,
+    // which keeps nothing in place. The body asks the probe once per x it walks, on x, so the body cannot take the probe before its own
+    // expansion, and never holds, so no early exit hides a walk: evaluated once per w that is SOURCES * FANOUT calls, where one EXISTS
+    // per (w, c) row made it SOURCES * FANOUT * FANOUT
     final List<Object> rows = probed(SOURCES * FANOUT,
-        "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE EXISTS { MATCH (w)-[:L]->(x:C) WHERE " + PROBE
-            + "(w.ok) } RETURN w.n AS n, c.m AS m ORDER BY n, m");
-    assertThat(rows).hasSize(SOURCES / 2 * FANOUT);
+        "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE NOT EXISTS { MATCH (w)-[:L]->(x:C) WHERE " + PROBE
+            + "(x.m < 0) } RETURN w.n AS n, c.m AS m ORDER BY n, m");
+    assertThat(rows).hasSize(SOURCES * FANOUT);
   }
 
   @Test
@@ -129,8 +131,9 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
   @Test
   void aCountOnAnEarlierBindingOfAnExistsBodyIsEvaluatedOncePerBinding() {
     // COUNT { } >= FANOUT + 1 never holds, so the EXISTS body is walked for every binding: no early exit hides the evaluations
+    // the probe reads x, so the COUNT body cannot take it before its own expansion: each COUNT asks it FANOUT times
     final String query = "MATCH (s:W {n: 0}) WHERE EXISTS { MATCH (a:W) MATCH (a)-[:L]->(b:C) WHERE COUNT { MATCH (a)-[:L]->(x:C) WHERE "
-        + PROBE + "(true) } >= " + (FANOUT + 1) + " } RETURN s.n AS n";
+        + PROBE + "(x.m >= 0) } >= " + (FANOUT + 1) + " } RETURN s.n AS n";
     final List<Object> none = probed((long) SOURCES * FANOUT, query);
     assertThat(none).isEmpty();
 
@@ -138,6 +141,24 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
     final List<Object> one = probed(-1, "MATCH (s:W {n: 0}) WHERE EXISTS { MATCH (a:W) MATCH (a)-[:L]->(b:C) WHERE COUNT { MATCH (a)-[:L]->(x:C) WHERE "
         + PROBE + "(true) } >= " + FANOUT + " } RETURN s.n AS n");
     assertThat(one).hasSize(1);
+  }
+
+  /**
+   * A conjunct that reads a variable of the MATCH it is written on stays after the pattern even inside a subquery: the body's
+   * {@code c} is the clause's {@code c}, not a name of its own.
+   */
+  @Test
+  void aSubqueryReadingTheNewBindingIsStillEvaluatedPerRow() {
+    final List<Object> rows = probed(SOURCES * FANOUT, "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE EXISTS { MATCH (w)-[:L]->(c) WHERE "
+        + PROBE + "(c.m >= 0) } RETURN w.n AS n, c.m AS m");
+    assertThat(rows).hasSize(SOURCES * FANOUT);
+  }
+
+  /** The wall clock read at each call is not a value of the input row: a conjunct reading it stays after the pattern. */
+  @Test
+  void aConjunctReadingTheWallClockIsStillEvaluatedPerRow() {
+    for (final String clock : new String[] { "date.currentTimestamp()", "apoc.date.currentTimestamp()" })
+      probed(SOURCES * FANOUT, "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE " + PROBE + "(" + clock + " > 0) RETURN c.m AS m");
   }
 
   /** Runs the query, asserts the probe was called {@code expectedProbes} times (unless negative) and answers the rows. */

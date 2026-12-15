@@ -570,18 +570,31 @@ public final class TemporalUtil {
 
   /**
    * Reads {@code propertyName} from {@code document} as {@link #convertFromStorage(Document, String)} would once the schema declares
-   * the property as {@code declaredType} ({@code null}: undeclared), without the declaration being in place. The stored value does
-   * not depend on the declaration, only its reading does, and only through the three cases of that method: a zoned datetime keeps
-   * its zone on an undeclared or ZONED_DATETIME property, legacy temporal text is restored on an undeclared one, and a DATE read
-   * back as an instant is the day. A schema change that must refuse what the stored records hold asks this BEFORE it changes
-   * anything, so a refusal has nothing to undo (issue #15506).
+   * the property as {@code declaredType} ({@code null}: undeclared), without the declaration being in place. The declaration decides
+   * the reading in four places: a String stored before a property of a type that converts stored text was declared is read as that
+   * type ({@link Type#isConvertedFromStoredString()}, the conversion of the deserializer, which leaves text it cannot convert as it
+   * is), a zoned datetime keeps its zone on an undeclared or ZONED_DATETIME property, legacy temporal text is restored on an
+   * undeclared one, and a DATE read back as an instant is the day. A schema change that must refuse what the stored records hold
+   * asks this BEFORE it changes anything, so a refusal has nothing to undo (issue #15506).
+   * <p>
+   * Ceiling: the value is read through the declaration in place, so text a declaration being replaced already converted is not read
+   * back as text. That can only refuse a value the new declaration would read as text, never accept one it would not.
    */
   public static Object convertFromStorage(final Document document, final String propertyName, final Type declaredType) {
-    final Object value = document.get(propertyName);
+    Object value = document.get(propertyName);
+    if (value instanceof String text) {
+      if (declaredType == null)
+        return mayBeTemporalString(text) && isLegacyTemporalText(document) ? parseLegacyText(text) : text;
+      if (!declaredType.isConvertedFromStoredString())
+        return text;
+      try {
+        value = Type.convert(document.getDatabase(), text, declaredType.getDefaultJavaType(), null);
+      } catch (final RuntimeException e) {
+        return text;
+      }
+    }
     if (value instanceof ZonedDateTime zoned && (declaredType == null || declaredType == Type.ZONED_DATETIME))
       return new CypherDateTime(zoned);
-    if (value instanceof String text)
-      return declaredType == null && mayBeTemporalString(text) && isLegacyTemporalText(document) ? parseLegacyText(text) : text;
     if (declaredType == Type.DATE && isDateReadAsInstant(value))
       return new CypherDate(LocalDate.ofEpochDay(DateUtils.dateToEpochDays(value)));
     return convertFromStorage(value);

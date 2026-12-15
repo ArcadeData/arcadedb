@@ -89,6 +89,22 @@ class CypherFailedTypedConstraintRollbackIssue15506Test extends TestHelper {
     });
   }
 
+  /**
+   * The check made before the declaration reads a stored value as the declaration will: text stored before a DURATION is declared is
+   * read as the duration it spells, so it conforms, while text that spells none stays text and is refused.
+   */
+  @Test
+  void storedTextIsReadAsTheDeclaredTypeConvertsIt() {
+    database.transaction(() -> database.command("opencypher", "CREATE (n:PCDuration {p: 'P1D'})").close());
+    database.command("opencypher", "CREATE CONSTRAINT cDurationTyped FOR (n:PCDuration) REQUIRE n.p IS TYPED DURATION").close();
+    assertThat(database.getSchema().getType("PCDuration").getProperty("p").getType().name()).isEqualTo("DURATION");
+
+    database.transaction(() -> database.command("opencypher", "CREATE (n:PCDurationBad {p: 'not a duration'})").close());
+    assertThatThrownBy(() -> database.command("opencypher", "CREATE CONSTRAINT cDurationBad FOR (n:PCDurationBad) REQUIRE n.p IS TYPED DURATION")
+        .close()).satisfies(e -> assertThat(ErrorCategory.classifiedCause(e)).isInstanceOf(ValidationException.class));
+    assertThat(database.getSchema().getType("PCDurationBad").existsProperty("p")).isFalse();
+  }
+
   private List<String> constraintNames() {
     final List<String> names = new ArrayList<>();
     try (final ResultSet rs = database.query("opencypher", "SHOW CONSTRAINTS YIELD name RETURN name ORDER BY name")) {

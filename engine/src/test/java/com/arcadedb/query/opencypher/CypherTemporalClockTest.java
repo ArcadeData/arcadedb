@@ -18,8 +18,12 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -362,6 +366,82 @@ class CypherTemporalClockTest extends TestHelper {
     for (final Result result : new Result[] { apoc, sql, api }) {
       assertThat(result.<Number>getProperty("total").longValue()).isEqualTo(1L);
       assertThat(result.<Number>getProperty("c").longValue()).isEqualTo(1L);
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * The first statement of a transaction is decided when it starts: a statement begun in the same transaction before its rows are
+   * read does not turn it into a later one, so its {@code datetime()} still answers the transaction clock.
+   */
+  @Test
+  void theFirstStatementStaysFirstWhenItsRowsAreReadAfterAnotherStatementBegan() throws InterruptedException {
+    database.begin();
+    try (final ResultSet first = database.query("opencypher", "RETURN datetime() = datetime.transaction() AS same")) {
+      waitForTheClockToMove();
+      database.query("opencypher", "RETURN 1 AS one").close();
+      assertThat(first.next().<Boolean>getProperty("same")).isTrue();
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * A statement run by another one (a query a function runs) is not one more statement of the transaction, whether or not statement
+   * savepoints are enabled: disabling them must not change what a clock answers.
+   */
+  @Test
+  void aNestedStatementDoesNotEndTheFirstStatementWithoutSavepoints() {
+    CypherFunctionRegistry.registerOrReplace(new StatelessFunction() {
+      @Override
+      public String getName() {
+        return "issue15389.nestedClock";
+      }
+
+      @Override
+      public Object execute(final Object[] args, final CommandContext context) {
+        try (final ResultSet nested = context.getDatabase().query("opencypher", "RETURN datetime() = datetime.transaction() AS same")) {
+          return nested.next().getProperty("same");
+        }
+      }
+    });
+    final Object limit = database.getConfiguration().getValue(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES);
+    for (final int savepointEntries : new int[] { 0, 1000 }) {
+      database.getConfiguration().setValue(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES, savepointEntries);
+      database.begin();
+      try {
+        // a write runs while its command does, so the function's query runs inside the statement
+        final Result row = row("CREATE (n:ClockProbe {inner: issue15389.nestedClock(), outer: datetime() = datetime.transaction()}) "
+            + "RETURN n.inner AS inner, n.outer AS outer");
+        assertThat(row.<Boolean>getProperty("inner")).as("savepoint entries " + savepointEntries).isTrue();
+        assertThat(row.<Boolean>getProperty("outer")).as("savepoint entries " + savepointEntries).isTrue();
+      } finally {
+        database.rollback();
+        database.getConfiguration().setValue(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES, limit);
+      }
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * A statement run in a transaction nested in another is a statement of the outermost one, whose clock is the transaction clock:
+   * the second statement reads its own clock even though the nested transaction counted it.
+   */
+  @Test
+  void aSecondStatementInANestedTransactionReadsItsOwnClock() throws InterruptedException {
+    database.begin();
+    database.begin();
+    try {
+      final Object first = row("RETURN datetime() AS v").getProperty("v");
+      waitForTheClockToMove();
+      final Result second = row("RETURN datetime() AS v, datetime.transaction() < datetime() AS later, datetime.transaction() AS tx");
+      assertThat(second.<Object>getProperty("v")).isNotEqualTo(first);
+      assertThat(second.<Boolean>getProperty("later")).isTrue();
+      assertThat(second.<Object>getProperty("tx")).isEqualTo(first);
+    } finally {
+      database.rollback();
+      database.rollback();
     }
   }
 
