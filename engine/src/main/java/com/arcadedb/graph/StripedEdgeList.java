@@ -508,7 +508,7 @@ public class StripedEdgeList extends EdgeLinkedList {
     }
     final MultiIterator<RID> entries = new MultiIterator<>();
     for (final EdgeLinkedList chain : chains)
-      entries.addIterator(chain.entryRidIterator());
+      entries.addIterator(chain.rawEntryRidIterator());
     return entries;
   }
 

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
@@ -46,6 +47,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.RidHashSet;
 
@@ -697,12 +699,17 @@ public class DeleteStep extends AbstractExecutionStep {
   }
 
   private static boolean hasNoEdges(final Vertex v) {
+    // THE VERTEX DELETE TAKES EVERY RELATIONSHIP WITH IT, THE ONES THE USER MAY NOT READ INCLUDED: THE ANSWER IS THE STORED GRAPH'S
+    final Database database = v.getDatabase();
+    final boolean previousPolicy = SecurityHelper.suspendReadPolicy(database);
     try {
       // THE INCOMING SIDE OF A UNIDIRECTIONAL TYPE IS NOT STORED ON THE VERTEX: ASKED THROUGH THE SAME LOOKUP THE VERTEX DELETE USES
       return v.countEdges(Vertex.DIRECTION.BOTH) == 0L && incomingUnidirectionalEdges(v).isEmpty();
     } catch (final RecordNotFoundException ignored) {
       // vertex was already removed by the batch flush - treat as isolated
       return true;
+    } finally {
+      SecurityHelper.restoreReadPolicy(database, previousPolicy);
     }
   }
 
@@ -923,8 +930,15 @@ public class DeleteStep extends AbstractExecutionStep {
   }
 
   private static boolean hasEdges(final Vertex vertex) {
-    return vertex.getEdges(Vertex.DIRECTION.OUT).iterator().hasNext() || vertex.getEdges(Vertex.DIRECTION.IN).iterator().hasNext()
-        || !incomingUnidirectionalEdges(vertex).isEmpty();
+    // THE STORED GRAPH'S ANSWER, AS IN hasNoEdges
+    final Database database = vertex.getDatabase();
+    final boolean previousPolicy = SecurityHelper.suspendReadPolicy(database);
+    try {
+      return vertex.getEdges(Vertex.DIRECTION.OUT).iterator().hasNext() || vertex.getEdges(Vertex.DIRECTION.IN).iterator().hasNext()
+          || !incomingUnidirectionalEdges(vertex).isEmpty();
+    } finally {
+      SecurityHelper.restoreReadPolicy(database, previousPolicy);
+    }
   }
 
   /**

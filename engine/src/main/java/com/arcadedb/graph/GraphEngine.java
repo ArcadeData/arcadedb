@@ -1454,6 +1454,40 @@ public class GraphEngine {
     }
   }
 
+  /**
+   * Refuses an operation that rebuilds {@code vertex} as another record (a move to another type or bucket, a label write, a merge of
+   * nodes) when the user may not read every relationship of it: the copy is made from what the user reads, and the original goes with
+   * all its relationships, the hidden ones included, so the hidden relationships would be lost. Compares what the user's read path
+   * walks with what the stored lists hold, the incoming edges of a unidirectional type (stored on their source) among them. Free
+   * for a user with no read rule.
+   *
+   * @throws SecurityException when a relationship of {@code vertex} is hidden from the user
+   */
+  public void requireEveryEdgeReadable(final Vertex vertex, final String action) {
+    if (!SecurityHelper.hasFineGrainedReadRules(database))
+      return;
+
+    final long visible = edgesOf(vertex);
+    final boolean previousPolicy = SecurityHelper.suspendReadPolicy(database);
+    final long stored;
+    try {
+      stored = edgesOf(vertex);
+    } finally {
+      SecurityHelper.restoreReadPolicy(database, previousPolicy);
+    }
+    if (visible != stored)
+      throw new SecurityException(
+          "Cannot " + action + ": vertex " + vertex.getIdentity() + " has relationships the current user may not read");
+  }
+
+  /** The relationships {@code vertex} owns or ends, as the delete of the vertex disconnects them, counted through the current read path. */
+  private long edgesOf(final Vertex vertex) {
+    long total = 0L;
+    for (final Edge ignored : vertex.getEdges(Vertex.DIRECTION.BOTH))
+      ++total;
+    return total + IncomingEdgeLookup.getIncomingUnidirectionalEdges(database, vertex.getIdentity()).size();
+  }
+
   /** The edges of {@code vertex} the bound user may read, counted by walking them through the read path. */
   private long countVisibleEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final boolean skipSelfLoopsOnIn,
       final String... edgeTypes) {
@@ -3012,6 +3046,9 @@ public class GraphEngine {
     final MultiIterator<Edge> result = new MultiIterator<>() {
       @Override
       public long countEntries() {
+        // THE EDGE LIST COUNTS ITS ENTRIES WITHOUT READING THEM: THE ONES A READ RULE HIDES WOULD BE COUNTED
+        if (SecurityHelper.hasFineGrainedReadRules(database))
+          return super.countEntries();
         // Efficient: count entries directly from edge segments without materializing Edge objects
         return (outEdges != null ? outEdges.count() : 0L) + (inEdges != null ? inEdges.count() : 0L);
       }
@@ -3035,6 +3072,9 @@ public class GraphEngine {
         final MultiIterator<Edge> result = new MultiIterator<>() {
           @Override
           public long countEntries() {
+            // SEE getEdges(VertexInternal)
+            if (SecurityHelper.hasFineGrainedReadRules(database))
+              return super.countEntries();
             // Efficient: count entries directly from edge segments without materializing Edge objects
             return (outEdges != null ? outEdges.count(edgeTypes) : 0L) +
                 (inEdges != null ? inEdges.count(edgeTypes) : 0L);
@@ -3058,6 +3098,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               // Efficient: count entries directly from edge segments without materializing Edge objects
               return (int) outEdges.count(edgeTypes);
             }
@@ -3081,6 +3124,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               // Efficient: count entries directly from edge segments without materializing Edge objects
               return (int) inEdges.count(edgeTypes);
             }
@@ -3360,7 +3406,7 @@ public class GraphEngine {
         final EdgeLinkedList edges = getEdgeHeadChunk(vertex, d);
         if (edges != null) {
           for (final EdgeLinkedList chain : edges.chainsForNeighbourProbe(neighbour))
-            entries.addIterator(chain.entryRidIterator());
+            entries.addIterator(chain.rawEntryRidIterator());
         } else if (!hasNoEdgeList(vertex, d))
           return null;
       }
@@ -3448,6 +3494,9 @@ public class GraphEngine {
     final MultiIterator<Vertex> result = new MultiIterator<>() {
       @Override
       public long countEntries() {
+        // SEE getEdges(VertexInternal)
+        if (SecurityHelper.hasFineGrainedReadRules(database))
+          return super.countEntries();
         return (outEdges != null ? outEdges.count() : 0L) + (inEdges != null ? inEdges.count() : 0L);
       }
     };
@@ -3477,6 +3526,9 @@ public class GraphEngine {
         final MultiIterator<Vertex> result = new MultiIterator<>() {
           @Override
           public long countEntries() {
+            // SEE getEdges(VertexInternal)
+            if (SecurityHelper.hasFineGrainedReadRules(database))
+              return super.countEntries();
             return (outEdges != null ? outEdges.count(edgeTypes) : 0L) +
                 (inEdges != null ? inEdges.count(edgeTypes) : 0L);
           }
@@ -3499,6 +3551,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               return (int) outEdges.count(edgeTypes);
             }
 
@@ -3521,6 +3576,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               return (int) inEdges.count(edgeTypes);
             }
 
@@ -3736,6 +3794,11 @@ public class GraphEngine {
    */
   private boolean isConnectedOnShorterEnd(final VertexInternal vertex, final Identifiable toVertex,
       final Vertex.DIRECTION direction, final String[] edgeTypes, final int[] bucketFilter) {
+    // THE PROBE ANSWERS FROM THE POINTERS OF THE EDGE SEGMENTS, WITHOUT READING A RECORD: A USER WITH A READ RULE WOULD LEARN OF
+    // THE EDGES AND NEIGHBOURS IT HIDES. THE EDGES THE USER MAY READ BETWEEN THE TWO ANSWER, THROUGH THE READ PATH
+    if (SecurityHelper.hasFineGrainedReadRules(database))
+      return getEdgesConnectedTo(vertex, direction, toVertex, edgeTypes).hasNext();
+
     final VertexInternal source = getMostUpdatedVertex(vertex);
     final RID targetRID = toVertex.getIdentity();
     if (canReadOffEitherEnd(source, targetRID, edgeTypes)) {
@@ -4105,6 +4168,8 @@ public class GraphEngine {
       // SAVE OLD VERTEX PROPERTIES AND EDGES
       final RID oldIdentity = vertex.getIdentity();
       SecurityHelper.requireFullyReadable(vertex, "move a vertex");
+      // THE DELETE OF THE ORIGINAL TAKES EVERY RELATIONSHIP WITH IT, THE ONES THE USER MAY NOT READ INCLUDED
+      requireEveryEdgeReadable(vertex, "move a vertex");
       final Map<String, Object> properties = replacement == null ? vertex.propertiesAsMap() : null;
       final List<Edge> outEdges = new ArrayList<>();
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))

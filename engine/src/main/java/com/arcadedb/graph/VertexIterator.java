@@ -59,7 +59,6 @@ public class VertexIterator extends ResettableIteratorBase<Vertex> {
       final int begin = currentPosition.get();
       final RID edgeRID = container.getRID(currentPosition);
       final RID rid = container.getRID(currentPosition);
-      ++browsed;
       try {
         // A USER WITH A READ RULE FOLLOWS AN EDGE ONLY WHEN IT MAY READ IT (ITS OWN RULES AND BOTH ITS ENDPOINTS): THE EDGE RECORD IS
         // LOADED, WHICH A WALK OF THE VERTICES OTHERWISE NEVER DOES. A LIGHTWEIGHT EDGE HAS NO RECORD
@@ -103,6 +102,8 @@ public class VertexIterator extends ResettableIteratorBase<Vertex> {
         throw new NoSuchElementException();
       final Vertex result = pending;
       pending = null;
+      // ONLY THE ENTRIES HANDED OUT COUNT: A HIDDEN ONE PASSED OVER MUST NOT SHOW IN countEntries()
+      ++browsed;
       entryReturned(pendingContainer, pendingBegin, pendingEnd, pendingEdge, pendingVertex);
       return result;
     }

@@ -63,13 +63,39 @@ public abstract class ResettableIteratorBase<T> implements ResettableIterator<T>
   private         EdgeLinkedList   censusSource;
 
   protected ResettableIteratorBase(final DatabaseInternal database, final EdgeSegment current) {
+    this(database, current, true);
+  }
+
+  /**
+   * @param enforceReadRules false for a walk the engine makes for its own bookkeeping (the length of a list, which end of a pair is
+   *                         shorter) and never hands to a user: it reads the stored list whatever the user may read
+   */
+  protected ResettableIteratorBase(final DatabaseInternal database, final EdgeSegment current, final boolean enforceReadRules) {
     if (current == null)
       throw new IllegalArgumentException("Edge chunk is null");
     this.database = database;
     this.initialContainer = current;
     this.currentContainer = walkable(current);
     this.walkMark = ((DatabaseInternal) current.getDatabase()).graphWalkMark();
-    this.readRules = SecurityHelper.hasFineGrainedReadRules(current.getDatabase());
+    this.readRules = enforceReadRules && SecurityHelper.hasFineGrainedReadRules(current.getDatabase());
+  }
+
+  /**
+   * Whether a user with a read rule may follow the entry {@code edge} / {@code vertex} of the segment: the edge record when it has
+   * one (its own rules and both its endpoints), then the vertex. A lightweight edge has no record, so only the vertex decides. The
+   * entries of an adjacency list answer from pointers stored inline, so a walk that does not load the records would reveal the
+   * edges and neighbours a rule hides.
+   */
+  protected final boolean entryReadable(final RID edge, final RID vertex) {
+    final DatabaseInternal db = (DatabaseInternal) currentContainer.getDatabase();
+    try {
+      if (edge.getPosition() > -1)
+        db.lookupThroughGraph(edge, walkMark);
+      db.lookupThroughGraph(vertex, walkMark);
+      return true;
+    } catch (final RecordNotFoundException e) {
+      return false;
+    }
   }
 
   /**
