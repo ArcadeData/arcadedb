@@ -20,8 +20,9 @@ gid=$(id -g arcadedb)
 
 # NTFS driver: the kernel's, or ntfs-3g through FUSE when the kernel has none
 mount_ntfs() {
-  mount -t ntfs3 -o "$1,uid=$uid,gid=$gid" $NBD /mnt/vhdx 2>/dev/null && return 0
-  ntfs-3g -o "$1,uid=$uid,gid=$gid" $NBD /mnt/vhdx 2>/dev/null
+  mount -t ntfs3 -o "$1,uid=$uid,gid=$gid" $NBD /mnt/vhdx && { echo "NTFS-DRIVER ntfs3 $1"; return 0; }
+  ntfs-3g -o "$1,uid=$uid,gid=$gid" $NBD /mnt/vhdx && { echo "NTFS-DRIVER ntfs-3g $1"; return 0; }
+  return 1
 }
 
 mkdir -p /mnt/vhdx
