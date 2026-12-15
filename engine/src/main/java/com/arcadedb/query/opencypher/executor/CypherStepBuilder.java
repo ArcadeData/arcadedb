@@ -229,6 +229,21 @@ final class CypherStepBuilder {
   }
 
   /**
+   * Whether a clause after the CALL at {@code index} can write: {@link #writeFollows}, with a later CALL counted only when it
+   * can write itself. A subquery counts whatever its body does.
+   */
+  private static boolean writeFollowsCall(final List<ClauseEntry> clausesInOrder, final int index) {
+    for (int i = index + 1; i < clausesInOrder.size(); i++) {
+      final ClauseEntry entry = clausesInOrder.get(i);
+      if (entry.getType() == ClauseEntry.ClauseType.CALL ?
+          SimpleCypherStatement.isWriteProcedureCall(entry.getTypedClause()) :
+          isWriteClause(entry))
+        return true;
+    }
+    return false;
+  }
+
+  /**
    * A SET, a REMOVE, a MERGE with actions or a FOREACH holds its rows until every row has written, so the clauses after it read the writes
    * of every row (issue #12656). One that ends the statement has no clause after it to read them: it hands them out as it
    * writes them, so a bulk write ({@code UNWIND $rows AS row MATCH (n {id: row.id}) SET n += row}) keeps streaming and stays
@@ -1092,12 +1107,23 @@ final class CypherStepBuilder {
         if (currentStep != null && eagerness.needsBarrierForWriteProcedure()
             && SimpleCypherStatement.isWriteProcedureCall(callClause))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
-        if (SimpleCypherStatement.isWriteProcedureCall(callClause))
+        final boolean writeCall = SimpleCypherStatement.isWriteProcedureCall(callClause);
+        if (writeCall)
           eagerness.observeWriteProcedure();
         final CallStep callStep =
             new CallStep(callClause, context, functionFactory);
         if (currentStep != null) {
           callStep.setPrevious(currentStep);
+          // A call that only reads, made for every row of the clauses before it, runs for a row when the rows of the one before
+          // were read, instead of for every row before the first is handed on, holding the rows of every invocation under no
+          // heap limit (issue #15421). When a later clause writes, it does so only behind a barrier, which is then what has
+          // the call read for every row before that write: with none, it keeps running up front
+          if (!writeCall) {
+            if (statement.isReadOnly() || !writeFollowsCall(clausesInOrder, entryIndex))
+              callStep.setRunsAsRowsAreRead(true);
+            else
+              eagerness.deferUntilBarrier(() -> callStep.setRunsAsRowsAreRead(true));
+          }
         }
         // Detect count-only pattern: CALL ... YIELD ... RETURN count(*)
         // When detected, enable fast-path that skips per-row Result object creation

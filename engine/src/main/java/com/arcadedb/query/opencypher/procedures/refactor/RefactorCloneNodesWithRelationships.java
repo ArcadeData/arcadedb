@@ -23,7 +23,6 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.IncomingEdgeLookup;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
@@ -198,12 +197,10 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
     final Vertex newOutVertex = cloneOf.containsKey(originalOut) ? cloneOf.get(originalOut) : originalOut.asVertex(true);
     final Identifiable newInTarget = cloneOf.containsKey(originalIn) ? cloneOf.get(originalIn) : originalIn;
 
-    final MutableEdge newEdge = newOutVertex.newEdge(edge.getTypeName(), newInTarget);
+    // A COPY WOULD DROP THE PROPERTIES THE USER MAY NOT READ: REFUSED BEFORE ANYTHING IS CREATED
     SecurityHelper.requireFullyReadable(edge, "clone an edge");
-    final Map<String, Object> properties = edge.propertiesAsMap();
-    if (!properties.isEmpty())
-      newEdge.set(properties);
-    newEdge.save();
+    // CREATED WITH ITS PROPERTIES IN ONE SAVE: A SAVE WITHOUT THEM REFUSED A MANDATORY ONE (issue #15443)
+    newOutVertex.newEdge(edge.getTypeName(), newInTarget, edge.propertiesAsMap());
   }
 
   private Result row(final Vertex input, final Vertex output, final String error) {

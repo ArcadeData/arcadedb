@@ -1378,4 +1378,79 @@ class CypherPointTest {
       return (String) rs.next().getProperty("v");
     }
   }
+
+  /**
+   * {@code point.distance()} and {@code point.withinBBox()} of a value of the wrong kind that arrives at run time answer {@code null}, as Neo4j does,
+   * instead of refusing it with a type or argument error.
+   */
+  // Regression: #13988
+  @Nested
+  class PointFunctionsOfAWrongKind extends TestHelper {
+    private static final String POINT = "point({x: 1, y: 2})";
+
+    @BeforeEach
+    void createData() {
+      database.command("sql", "CREATE VERTEX TYPE T13988 IF NOT EXISTS");
+      database.transaction(() -> database.command("opencypher", "CREATE (:T13988 {name: 'a'})"));
+    }
+
+    private Object value(final String query) {
+      try (final ResultSet result = database.query("opencypher", query)) {
+        final Result row = result.next();
+        return row.getProperty("v");
+      }
+    }
+
+    @Test
+    void distanceOfAValueThatIsNoPointIsNull() {
+      for (final String x : List.of("5", "'abc'", "true", "[1, 2]", "date('2024-01-01')", "{a: 1}", "{x: 'a', y: 2}")) {
+        assertThat(value("WITH " + x + " AS x RETURN point.distance(x, " + POINT + ") AS v")).as(x).isNull();
+        assertThat(value("WITH " + x + " AS x RETURN point.distance(" + POINT + ", x) AS v")).as(x).isNull();
+      }
+      assertThat(value("MATCH (n:T13988) RETURN point.distance(n, " + POINT + ") AS v")).isNull();
+    }
+
+    @Test
+    void distanceOfTwoPointsStillAnswers() {
+      assertThat(value("RETURN point.distance(point({x: 0, y: 0}), point({x: 3, y: 4})) AS v")).isEqualTo(5.0);
+      assertThat(value("RETURN distance(point({x: 0, y: 0}), point({x: 3, y: 4})) AS v")).isEqualTo(5.0);
+    }
+
+    @Test
+    void withinBBoxOfAValueThatIsNoPointIsNull() {
+      for (final String x : List.of("5", "'abc'", "true", "[1, 2]", "date('2024-01-01')", "{a: 1}", "{x: 'a', y: 2}")) {
+        assertThat(value("WITH " + x + " AS x RETURN point.withinBBox(x, " + POINT + ", " + POINT + ") AS v")).as(x).isNull();
+        assertThat(value("WITH " + x + " AS x RETURN point.withinBBox(" + POINT + ", x, " + POINT + ") AS v")).as(x).isNull();
+        assertThat(value("WITH " + x + " AS x RETURN point.withinBBox(" + POINT + ", " + POINT + ", x) AS v")).as(x).isNull();
+      }
+      assertThat(value("MATCH (n:T13988) RETURN point.withinBBox(n, " + POINT + ", " + POINT + ") AS v")).isNull();
+    }
+
+    /**
+     * Neo4j refuses a point function argument whose type the query text gives, before the query runs: only the value that
+     * arrives at run time answers null. A map literal is a point here and stays accepted, as a null literal does.
+     */
+    @Test
+    void aLiteralThatIsNoPointIsStillRefusedBeforeTheQueryRuns() {
+      for (final String x : List.of("5", "1.5", "'abc'", "true", "[1, 2]")) {
+        assertThatThrownBy(() -> value("RETURN point.distance(" + x + ", " + POINT + ") AS v")).as(x)
+            .isInstanceOf(CommandSemanticException.class).hasMessageContaining("point.distance() expects a POINT");
+        assertThatThrownBy(() -> value("RETURN point.withinBBox(" + POINT + ", " + POINT + ", " + x + ") AS v")).as(x)
+            .isInstanceOf(CommandSemanticException.class).hasMessageContaining("point.withinBBox() expects a POINT");
+      }
+      assertThat(value("RETURN point.distance(null, " + POINT + ") AS v")).isNull();
+      assertThat(value("RETURN point.distance({x: 1, y: 6}, " + POINT + ") AS v")).isEqualTo(4.0);
+      assertThat(value("RETURN point.withinBBox({x: 1, y: 2}, {x: 0, y: 0}, " + POINT + ") AS v")).isEqualTo(true);
+      // a parameter is a run-time value
+      try (final ResultSet result = database.query("opencypher", "RETURN point.distance($x, " + POINT + ") AS v", Map.of("x", 5))) {
+        assertThat(result.next().<Object>getProperty("v")).isNull();
+      }
+    }
+
+    @Test
+    void withinBBoxOfPointsStillAnswers() {
+      assertThat(value("RETURN point.withinBBox(point({x: 1, y: 1}), point({x: 0, y: 0}), point({x: 2, y: 2})) AS v")).isEqualTo(true);
+      assertThat(value("RETURN point.withinBBox(point({x: 3, y: 1}), point({x: 0, y: 0}), point({x: 2, y: 2})) AS v")).isEqualTo(false);
+    }
+  }
 }

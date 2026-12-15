@@ -3878,27 +3878,32 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
     final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "GraphBatchLoad");
-    // Ends a terminated load: the batch is dropped like after any other failure - what it flushed stays committed, and
-    // the trailers say how much - and the entry goes. Idempotent: whatever runs it next finds no batch left, and the
-    // synchronized observer drops a second terminal call. Never under a
-    // running chunk (the termination listener runs it only between two), so it reads the stream's state safely
+    // Ends a terminated load: the batch is dropped like after any other failure - what it flushed stays committed and is
+    // finished into whole edges by abandon() (issue #13163), the trailers say how much - and the entry goes. Idempotent:
+    // whatever runs it next finds no batch left, and the synchronized observer drops a second terminal call. Runs on a
+    // thread of the call's own (a chunk, the half-close, the close, cancel or error callback), never under a running
+    // chunk's binding, so the commits of abandon() are not refused as part of the terminated statement
     final Runnable endTerminated = () -> {
       errorSent[0] = true;
       final GraphBatch abandoned = batchRef.getAndSet(null);
       try {
-        if (abandoned != null)
-          abandoned.abandon();
-        out.onError(graphBatchLoadError(entry.terminated(
-                "what it flushed before the termination stays committed (see the result trailer), the rest was dropped"),
-            partialCommitTrailer(abandoned, counts, tempIdMap, startedAt), ha(), conceal));
+        abandonAsStreamUser(abandoned, dbRef.get(), principal[0], streamUser[0]);
+        out.onError(terminatedLoadError(entry, abandoned, counts, tempIdMap, startedAt, conceal));
       } finally {
         entry.close();
       }
     };
 
+    // A load terminated between two chunks only had its call closed by the terminating thread (see entry.open below): the
+    // batch is dropped by whichever callback of the call comes next, and the close handler is only one of them. The status
+    // of a call the client has already half-closed may never reach it, and then the transport reports a cancellation
+    // and no close; a batch left behind there would keep the database's single-batch slot and its relaxed settings until
+    // the restart (the #5666 class of leak)
     call.setOnCancelHandler(() -> {
       cancelled.set(true);
       out.markTerminated();
+      if (entry.isTerminated())
+        endTerminated.run();
     });
     setOnCloseHandler(call, () -> {
       if (entry.isTerminated())
@@ -3921,6 +3926,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // Bound for the chunk: the commits of the flushes it triggers obey a termination, and the termination listener
         // leaves a running chunk alone
         final StreamingLoadEntry.Bound bound = entry.enter();
+        Exception failure = null;
         PrincipalScope principalScope = null;
         try {
           // Terminated between the check above and the lock: the finally below ends the load
@@ -3987,8 +3993,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             streamUser[0] = GrpcCallUser.of(arcadeServer, principal[0]);
 
             // Once the database has authenticated the caller: the entry names who runs the load, and where
+            // Between two chunks the termination only closes the call: abandon() writes what the batch flushed (issue
+            // #13163), which must not block the terminating thread, nor run inside a transaction it may hold, nor as the
+            // user that asked for the termination. The close handler drops the batch on the call's thread as soon as the
+            // transport reports the call closed, and the entry stays listed until then. The trailer is the same either way:
+            // abandon() writes no edge of its own
             entry.open(db.getName(), principal[0], null, () -> "GraphBatchLoad",
-                () -> entry.runIfIdle(endTerminated));
+                () -> entry.runIfIdle(() -> {
+                  errorSent[0] = true;
+                  out.onError(terminatedLoadError(entry, batchRef.get(), counts, tempIdMap, startedAt, conceal));
+                }));
             // getDatabase() set this thread up: only the rights are brought up to date, so a user changed since the call
             // started is refused before anything is written
             if (streamUser[0] != null)
@@ -4040,23 +4054,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           }
         } catch (final Exception e) {
           errorSent[0] = true;
-          // Null batchRef so onCompleted skips processing; skip closeQuietly to avoid blocking the
-          // gRPC thread via async.waitCompletion() (buffered edges have no open transaction). The batch
-          // still has to hand its slot back, or one failed load would stop the database batching for good.
-          final GraphBatch abandoned = batchRef.getAndSet(null);
-          if (abandoned != null)
-            abandoned.abandon();
-          // What the batch already flushed is committed and stays committed: report it on the trailers so the
-          // caller can reconcile instead of re-sending a load that is partly in the database already. The
-          // abandoned batch is still the one holding the flushed-edge count, and abandon() drops what was
-          // buffered without touching what it had already committed.
-          final Metadata trailers = partialCommitTrailer(abandoned, counts, tempIdMap, startedAt);
-          out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
-          return;
+          // Handled below, once the chunk's binding is closed
+          failure = e;
         } finally {
           if (principalScope != null)
             principalScope.close();
           bound.close();
+          if (failure != null) {
+            // Null batchRef so onCompleted skips processing. The batch is abandoned rather than closed, so the edges
+            // still buffered are dropped and not written by a load that failed; abandon() still finishes the edges
+            // an earlier flush committed (issue #13163), and hands the slot back, or one failed load would stop the
+            // database batching for good. After the binding is closed: on a terminated load the commits of that
+            // finishing pass would otherwise be refused as part of the terminated statement. And as the user of the stream,
+            // bound again here: the pass asks that user for the grants on what it writes, and the scope of the chunk is
+            // closed above.
+            final GraphBatch abandoned = batchRef.getAndSet(null);
+            abandonAsStreamUser(abandoned, dbRef.get(), principal[0], streamUser[0]);
+            // What the batch already flushed is committed and stays committed: report it on the trailers so the
+            // caller can reconcile instead of re-sending a load that is partly in the database already. The
+            // abandoned batch is still the one holding the flushed-edge count, and abandon() writes no edge of its own.
+            final Metadata trailers = partialCommitTrailer(abandoned, counts, tempIdMap, startedAt);
+            out.onError(graphBatchLoadError(failure, trailers, ha(), conceal));
+          }
           // Requested while the chunk ran: the load ends here. endTerminated sets errorSent, so no chunk is asked for below
           if (entry.isTerminated())
             endTerminated.run();
@@ -4080,6 +4099,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       @Override
       public void onCompleted() {
         if (errorSent[0]) {
+          // Terminated between two chunks: the terminating thread closed the call and left the batch to the call's own
+          // thread, and this half-close may be the last callback that reaches it (no close is reported for a status the
+          // transport could not deliver). After a failed chunk there is no batch left and this drops nothing
+          if (entry.isTerminated())
+            endTerminated.run();
           entry.close();
           return;
         }
@@ -4968,6 +4992,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         .build();
   }
 
+  /** What the client of a terminated {@code graphBatchLoad} is told, with the partial-commit counters of {@code batch} on the trailers. */
+  private StatusException terminatedLoadError(final StreamingLoadEntry entry, final GraphBatch batch, final long[] counts,
+      final Map<String, RID> tempIdMap, final long startedAt, final boolean conceal) {
+    return graphBatchLoadError(entry.terminated(
+            "what it flushed before the termination stays committed (see the result trailer), the rest was dropped"),
+        partialCommitTrailer(batch, counts, tempIdMap, startedAt), ha(), conceal);
+  }
+
   /**
    * Builds the trailers that carry a failed load's partial-commit counters. The whole point of them is that a
    * caller can reconcile instead of re-sending, so they have to count what is durable and nothing more.
@@ -5177,7 +5209,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /**
    * Closes the batch of a stream that ended, as the user of that stream: closing writes the edges the batch still buffers, on
    * whichever thread runs the end of the call. A stream whose user can no longer be resolved drops them instead, which gives the
-   * batch slot of the database back without writing anything.
+   * batch slot of the database back and writes no edge (see {@link #abandonAsStreamUser}).
    */
   private void closeQuietly(final GraphBatch batch, final Database db, final String principal, final GrpcCallUser user) {
     if (batch == null)
@@ -5189,7 +5221,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING,
           "graphBatchLoad: the edges still buffered by an ended stream were dropped: its user is not valid any more");
-      batch.abandon();
+      abandonAsNoUser(batch, db);
       return;
     }
     try {
@@ -5197,6 +5229,48 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     } catch (final Exception e) {
       // The call is over, so there is nobody to answer: what could not be written is dropped
       LogManager.instance().log(this, Level.FINE, "graphBatchLoad: error on closing the batch of an ended stream", e);
+    } finally {
+      scope.close();
+    }
+  }
+
+  /**
+   * Drops the batch of a load that failed or was terminated, as the user of its stream. {@link GraphBatch#abandon()} writes no
+   * edge of its own, but it finishes the edges the load already committed (issue #13163): the incoming side of their
+   * destination vertices and the head pointers of both ends, for which the engine asks the user bound to the thread. Every
+   * caller runs on a callback of the call (a chunk, the half-close, the close, cancel or error callback) after the scope of
+   * that callback is closed, or on one that never opened any, so the user is bound here.
+   * <p>
+   * A stream whose user is not valid any more is finished with no user bound ({@link #abandonAsNoUser}).
+   */
+  private void abandonAsStreamUser(final GraphBatch batch, final Database db, final String principal, final GrpcCallUser user) {
+    if (batch == null)
+      return;
+
+    final PrincipalScope scope;
+    try {
+      scope = bindStreamUser(db, principal, user);
+    } catch (final RuntimeException e) {
+      abandonAsNoUser(batch, db);
+      return;
+    }
+    try {
+      batch.abandon();
+    } finally {
+      scope.close();
+    }
+  }
+
+  /**
+   * {@link GraphBatch#abandon()} for a stream whose user was dropped, or given other credentials, since its first chunk. No
+   * user is bound for it, rather than whichever one the pooled thread was left with: nothing the stream still buffers is
+   * written, and what is left to write are the two ends of edges that are committed already, each of which the stream's user
+   * was asked for when the edge was buffered. Left unwritten, those edges are in the database and reachable from no vertex.
+   */
+  private void abandonAsNoUser(final GraphBatch batch, final Database db) {
+    final PrincipalScope scope = bindCallback(db, () -> null);
+    try {
+      batch.abandon();
     } finally {
       scope.close();
     }
@@ -5444,14 +5518,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 // idempotent replay guard
                 if (c.getChunkSeq() <= hi) {
                   // A replay of a chunk that was answered as failed applies nothing either, and says so: its rows were not all
-                  // stored, and the client resends the ones its acknowledgement listed as failed under a new sequence
+                  // stored, and the client resends the ones its acknowledgement listed as failed under a new sequence. So is a chunk
+                  // acknowledged as applied whose rows a later chunk's failed commit took with it (issue #15520): those rows are in
+                  // the failed tally of that later chunk
                   final BatchAck.Builder replay = BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
                       .setInserted(0).setUpdated(0).setIgnored(0).setFailed(0);
                   if (failedChunks.get(Math.toIntExact(c.getChunkSeq())))
                     replay.setFailed(c.getRowsCount()).addErrors(InsertError.newBuilder().setRowIndex(-1).setCode(CHUNK_ALREADY_FAILED)
                         .setField("").setMessage("insertBidirectional: chunk " + c.getChunkSeq() + " was already answered as failed, "
-                            + "so its sequence is spent and a replay applies nothing. Resend the rows its acknowledgement lists as "
-                            + "failed under a new chunk_seq").build());
+                            + "or lost rows to the failed commit of a later chunk of the same batch, so its sequence is spent and a replay "
+                            + "applies nothing. Resend the rows that were not stored under a new chunk_seq").build());
 
                   out.onNext(InsertResponse.newBuilder().setBatchAck(replay.build()).build());
 
@@ -5461,6 +5537,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
                 // Filled row by row, so a chunk that fails part way still acknowledges what its rows did (issue #12130)
                 final Counts perChunk = new Counts();
+                ctx.applyingChunk = Math.toIntExact(c.getChunkSeq());
                 try {
                   if (ctx.externalTransaction) {
                     // Issue #6795: dispatch onto the external transaction's own dedicated executor, the same
@@ -5525,6 +5602,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   // reported failed to be resent under a new sequence) and is answered as a failure, see the replay guard above
                   sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
                   failedChunks.set(Math.toIntExact(c.getChunkSeq()));
+                  // The open rows counted as failed above are not all this chunk's: under PER_BATCH the batch spans chunks, so the
+                  // earlier chunks of the batch were acknowledged as applied and lost their rows here too. A replay of one of them
+                  // is answered as failed as well, not as the replay of an applied chunk with its rows gone (issue #15520). Before
+                  // restartTransaction(), which forgets the open rows
+                  ctx.addOpenChunksTo(failedChunks);
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -6059,8 +6141,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         c.err(insertError(c.received - 1, "DB_ERROR", e));
       }
       if (ctx.ownsTransaction) {
+        final long written = c.inserted - insertedBefore + c.updated - updatedBefore;
         ctx.openInserted += c.inserted - insertedBefore;
         ctx.openUpdated += c.updated - updatedBefore;
+        if (written > 0)
+          ctx.chunkWroteOpenRow();
       }
 
       // The batch is the stream's, not the chunk's: it spans chunks smaller than server_batch_size (issue #12130)
@@ -6638,6 +6723,37 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     long openInserted;
     long openUpdated;
 
+    // Issue #15520: the InsertBidirectional chunk being applied (0 for the other insert calls, which answer no chunk on its own),
+    // and the chunks with a row in the open transaction. That transaction spans chunks under PER_BATCH and PER_STREAM, so a commit
+    // that fails, or a rollback, takes rows of chunks acknowledged before with it, not only rows of the chunk it ends in. One bit
+    // per chunk, set only for the chunks that wrote into the transaction (a chunk whose rows were all ignored or failed lost
+    // nothing), cleared by every commit over the range [firstOpenChunk, lastOpenChunk] alone, so a commit per row stays cheap
+    int            applyingChunk;
+    private BitSet openChunks;
+    private int    firstOpenChunk;
+    private int    lastOpenChunk;
+
+    /** The chunk being applied ({@link #applyingChunk}) has written a row into the open transaction. */
+    void chunkWroteOpenRow() {
+      if (applyingChunk < 1 || applyingChunk == lastOpenChunk)
+        return;
+      if (openChunks == null)
+        openChunks = new BitSet();
+      openChunks.set(applyingChunk);
+      if (firstOpenChunk == 0)
+        firstOpenChunk = applyingChunk;
+      lastOpenChunk = applyingChunk;
+    }
+
+    /**
+     * Adds to {@code chunks} every chunk with a row in the open transaction: what a failure of that transaction loses. To be called
+     * before the transaction is ended, while the open rows are still known.
+     */
+    void addOpenChunksTo(final BitSet chunks) {
+      if (firstOpenChunk > 0)
+        chunks.or(openChunks);
+    }
+
     // Issue #4644: ArcadeDB transactions are bound to the calling thread via the DatabaseContext
     // ThreadLocal. The gRPC serializing executor may run onNext (which calls db.begin()) and
     // onCompleted (which calls db.commit()) on different pool threads, so the transaction begun on
@@ -6906,6 +7022,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       openInserted = 0;
       openUpdated = 0;
       inBatch = 0;
+      if (firstOpenChunk > 0) {
+        openChunks.clear(firstOpenChunk, lastOpenChunk + 1);
+        firstOpenChunk = 0;
+        lastOpenChunk = 0;
+      }
     }
 
     InsertSummary summary(Counts c, long startedAtMs) {

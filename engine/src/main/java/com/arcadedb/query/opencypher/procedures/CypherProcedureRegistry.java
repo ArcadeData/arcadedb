@@ -18,12 +18,16 @@
  */
 package com.arcadedb.query.opencypher.procedures;
 
+import com.arcadedb.query.opencypher.procedures.coll.CollElements;
+import com.arcadedb.query.opencypher.procedures.coll.CollSplit;
+import com.arcadedb.query.opencypher.procedures.coll.CollZipToRows;
 import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewCreate;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewDrop;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewList;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewRebuild;
+import com.arcadedb.query.opencypher.procedures.db.DbAwaitIndexes;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexFulltextQueryNodes;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexFulltextQueryRelationships;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexVectorQueryNodes;
@@ -118,6 +122,12 @@ import com.arcadedb.query.opencypher.procedures.meta.MetaSchema;
 import com.arcadedb.query.opencypher.procedures.meta.MetaStats;
 import com.arcadedb.query.opencypher.procedures.path.PathExpand;
 import com.arcadedb.query.opencypher.procedures.path.PathExpandConfig;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsToHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsToHopCount;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsAtHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsAtHopCount;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsByHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsByHopCount;
 import com.arcadedb.query.opencypher.procedures.path.PathSpanningTree;
 import com.arcadedb.query.opencypher.procedures.path.PathSubgraphAll;
 import com.arcadedb.query.opencypher.procedures.path.PathSubgraphNodes;
@@ -411,9 +421,19 @@ public final class CypherProcedureRegistry {
     register(new PathSubgraphNodes());
     register(new PathSubgraphAll());
     register(new PathSpanningTree());
+    register(new NeighborsToHop());
+    register(new NeighborsToHopCount());
+    register(new NeighborsAtHop());
+    register(new NeighborsAtHopCount());
+    register(new NeighborsByHop());
+    register(new NeighborsByHopCount());
   }
 
   private static void registerDbProcedures() {
+    register(new DbAwaitIndexes());
+    register(new CollZipToRows());
+    register(new CollSplit());
+    register(new CollElements());
     register(new DbIndexVectorQueryNodes());
     register(new DbIndexVectorQueryRelationships());
     register(new DbIndexFulltextQueryNodes());

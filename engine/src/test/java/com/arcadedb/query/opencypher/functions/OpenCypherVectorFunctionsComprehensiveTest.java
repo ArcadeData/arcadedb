@@ -15,15 +15,20 @@
  */
 package com.arcadedb.query.opencypher.functions;
 
+import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Map;
+
 import static org.assertj.core.api.Assertions.assertThat;
-import org.assertj.core.api.Assertions;
 import static org.assertj.core.api.Assertions.within;
 
 /**
@@ -444,5 +449,72 @@ class OpenCypherVectorFunctionsComprehensiveTest {
     final Number manhattan = (Number) row.getProperty("manhattan");
     assertThat(euclidean.doubleValue()).isGreaterThan(0.0);
     assertThat(manhattan.doubleValue()).isGreaterThan(0.0);
+  }
+
+  // ==================== similarity range and DOT distance ====================
+
+  // vector.similarity.cosine() answers (1 + cos) / 2, in [0, 1], as Neo4j and a COSINE vector index score do, so a threshold ported
+  // from Neo4j selects the same rows
+  // Regression: #14116
+  @Test
+  void theSimilarityIsTheCosineMappedOntoZeroToOne() {
+    assertThat(similarity("RETURN vector.similarity.cosine([1.0, 0.0], [1.0, 0.0]) AS x")).isCloseTo(1.0, within(1e-6));
+    assertThat(similarity("RETURN vector.similarity.cosine([0.0, 1.0], [1.0, 0.0]) AS x")).isCloseTo(0.5, within(1e-6));
+    assertThat(similarity("RETURN vector.similarity.cosine([1.0, 1.0], [1.0, 0.0]) AS x")).isCloseTo(0.8535534, within(1e-6));
+    assertThat(similarity("RETURN vector.similarity.cosine([-1.0, 0.0], [1.0, 0.0]) AS x")).isCloseTo(0.0, within(1e-6));
+    assertThat(similarity("RETURN vector.similarity.cosine([1, 2], [3, 4]) AS x")).isCloseTo(0.99193, within(1e-5));
+    assertThat(similarity("RETURN vector.similarity.cosine([1.0, 2.0, 3.0], [1.0, 1.0, 1.0]) AS x")).isCloseTo(0.96291, within(1e-5));
+  }
+
+  // Regression: #14116
+  @Test
+  void aThresholdSelectsWhatNeo4jSelects() {
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (:Doc {id: 1, embedding: [1.0, 0.0]}), (:Doc {id: 2, embedding: [0.0, 1.0]}), (:Doc {id: 3, embedding: [1.0, 1.0]}), "
+            + "(:Doc {id: 4, embedding: [-1.0, 0.0]})"));
+    try (final ResultSet rs = database.query("opencypher",
+        "MATCH (d:Doc) WHERE vector.similarity.cosine(d.embedding, [1.0, 0.0]) >= 0.5 RETURN d.id AS id ORDER BY id")) {
+      assertThat(rs.stream().map(r -> ((Number) r.getProperty("id")).intValue()).toList()).containsExactly(1, 2, 3);
+    }
+  }
+
+  // vector_distance(a, b, DOT) is a distance like the other metrics, the negated dot product: the smaller, the more similar
+  // Regression: #14791
+  @Test
+  void dotIsTheNegatedDotProduct() {
+    final Result row = database.query("opencypher",
+        "RETURN vector_distance([1, 0], [1, 0], DOT) AS same, vector_distance([1, 0], [-1, 0], DOT) AS opposite, "
+            + "vector_distance([1, 0], [0, 1], DOT) AS orthogonal, "
+            + "vector_distance(vector([1, 2, 3], 3, INTEGER8), vector([1, 2, 4], 3, INTEGER8), DOT) AS int8").next();
+    assertThat(row.<Number>getProperty("same").doubleValue()).isEqualTo(-1.0);
+    assertThat(row.<Number>getProperty("opposite").doubleValue()).isEqualTo(1.0);
+    assertThat(row.<Number>getProperty("orthogonal").doubleValue()).isEqualTo(0.0);
+    assertThat(row.<Number>getProperty("int8").doubleValue()).isEqualTo(-17.0);
+  }
+
+  // Regression: #14791
+  @Test
+  void orderByDotDistanceRanksTheMostSimilarFirst() {
+    try (final ResultSet rs = database.query("opencypher",
+        "UNWIND [[1, 0], [-1, 0], [0, 1]] AS v RETURN v, vector_distance([1, 0], v, DOT) AS d ORDER BY d")) {
+      final List<Object> order = rs.stream().map(r -> r.getProperty("v")).toList();
+      assertThat(order).containsExactly(List.of(1L, 0L), List.of(0L, 1L), List.of(-1L, 0L));
+    }
+  }
+
+  // Regression: #14791
+  @Test
+  void aNullVectorStillAnswersNull() {
+    final Result row = database.query("opencypher", "RETURN vector_distance(null, [1, 0], DOT) AS d").next();
+    assertThat(row.<Object>getProperty("d")).isNull();
+  }
+
+  private double similarity(final String query) {
+    try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+      assertThat(rs.hasNext()).isTrue();
+      final double value = ((Number) rs.next().getProperty("x")).doubleValue();
+      assertThat(rs.hasNext()).isFalse();
+      return value;
+    }
   }
 }

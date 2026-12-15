@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
@@ -141,6 +142,195 @@ class CypherSetRemoveTargetValueRegressionTest {
     private Object property(final String query) {
       try (final ResultSet rs = database.query("opencypher", query)) {
         return rs.next().getProperty("v");
+      }
+    }
+  }
+
+  /**
+   * Issue #13595 (#13535): a SET, REMOVE, DELETE or DETACH DELETE whose target variable holds a link - the record identity a LINK
+   * property or a list of them stores - reported success and wrote nothing, while the same link as an expression target
+   * ({@code SET (b.mentor).name = ...}) is refused. A link is no node and no relationship, so it is refused the same way, before
+   * anything is written.
+   */
+  @Nested
+  class SetRemoveDeleteLinkTarget extends TestHelper {
+
+    @BeforeEach
+    void createData() {
+      database.getSchema().createVertexType("person");
+      database.getSchema().createDocumentType("note");
+      database.transaction(() -> {
+        final RID first = database.newDocument("note").set("title", "first").save().getIdentity();
+        final RID second = database.newDocument("note").set("title", "second").save().getIdentity();
+        final RID ada = database.newVertex("person").set("name", "Ada").save().getIdentity();
+        database.newVertex("person").set("name", "Bo").set("mentor", ada).set("notes", List.of(first, second)).save();
+      });
+    }
+
+    // Regression: #13595
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m SET m.name = 'Zed' RETURN m.name AS name",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m SET m += {name: 'Zed'} RETURN m.name AS name",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m SET m = {name: 'Zed'} RETURN m.name AS name",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m SET m['name'] = 'Zed' RETURN m.name AS name",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m SET m:Boss RETURN m.name AS name",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m REMOVE m:person RETURN m.name AS name",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m REMOVE m.name RETURN m.name AS name",
+        "MATCH (b:person {name: 'Bo'}) UNWIND b.notes AS n SET n.title = 'changed' RETURN n.title AS title",
+        "MATCH (b:person {name: 'Bo'}) UNWIND b.notes AS n REMOVE n.title RETURN n.title AS title",
+        "MATCH (b:person {name: 'Bo'}) WITH b, b.mentor AS m SET b.name = 'Bob', m.name = 'Zed'",
+        "MATCH (b:person {name: 'Bo'}) WITH b, b.mentor AS m REMOVE b.name, m.name",
+        "MATCH (b:person {name: 'Bo'}) UNWIND b.notes AS n DELETE n",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m DELETE m",
+        "MATCH (b:person {name: 'Bo'}) WITH b.mentor AS m DETACH DELETE m",
+        "MATCH (b:person {name: 'Bo'}) DELETE b.mentor",
+        "MATCH (b:person {name: 'Bo'}) WITH b.notes AS ns DELETE ns",
+        "MATCH (b:person {name: 'Bo'}) WITH b.notes AS ns FOREACH (n IN ns | DELETE n)" })
+    void aLinkTargetIsRefusedAndNothingIsWritten(final String statement) {
+      final Throwable thrown = catchThrowable(() -> database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          while (rs.hasNext())
+            rs.next();
+        }
+      }));
+
+      assertThat(thrown).as(statement).isNotNull();
+      Throwable cause = thrown;
+      while (cause != null && !(cause instanceof TypeMismatchException))
+        cause = cause.getCause();
+      assertThat(cause).as(statement + ": " + thrown).isInstanceOf(TypeMismatchException.class);
+      assertThat(cause.getMessage()).as(statement).contains("DATABASERID");
+
+      assertThat(column("MATCH (p:person) RETURN p.name AS v ORDER BY v")).containsExactly("Ada", "Bo");
+      assertThat(column("MATCH (p:person) RETURN labels(p) AS v").toString()).isEqualTo("[[person], [person]]");
+      try (final ResultSet rs = database.query("sql", "SELECT title AS v FROM note ORDER BY title")) {
+        final List<Object> titles = new ArrayList<>();
+        while (rs.hasNext())
+          titles.add(rs.next().getProperty("v"));
+        assertThat(titles).containsExactly("first", "second");
+      }
+    }
+
+    // Regression: #13595
+    @Test
+    void readsThroughTheLinkAndWritesToTheMatchedRecordStillWork() {
+      assertThat(column("MATCH (b:person {name: 'Bo'}) RETURN b.mentor.name AS v")).containsExactly("Ada");
+
+      database.transaction(() -> database.command("opencypher", "MATCH (p:person {name: 'Ada'}) SET p.name = 'Zed'").close());
+      database.transaction(() -> database.command("opencypher", "MATCH (p:person {name: 'Bo'}) REMOVE p.notes").close());
+
+      assertThat(column("MATCH (b:person {name: 'Bo'}) RETURN b.mentor.name AS v")).containsExactly("Zed");
+      assertThat(column("MATCH (b:person {name: 'Bo'}) RETURN b.notes AS v")).containsOnlyNulls();
+    }
+
+    private List<Object> column(final String query) {
+      final List<Object> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          values.add(rs.next().getProperty("v"));
+      }
+      return values;
+    }
+  }
+
+  /**
+   * Issue #13595 (#13512): {@code SET n = $p}, {@code SET n += $p}, {@code SET r = $p} and {@code SET r += $p} with a map that is null
+   * (a null parameter, a missing or null key of an UNWIND row) succeeded and wrote nothing. Neo4j 5.26 refuses every one of them
+   * ("Expected $p to be a map, but it was :`NO_VALUE`"), as it refuses a value that is not a map, and as this engine refuses
+   * {@code CREATE (n $p)} with a null map since #13288. A null TARGET (an OPTIONAL MATCH that found nothing) is still a no-op: the
+   * map is then never read, as in Neo4j.
+   */
+  @Nested
+  class SetNullMap extends TestHelper {
+
+    @BeforeEach
+    void createData() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:A {k: 1, keep: 1})-[:R {w: 1}]->(:B)").close());
+    }
+
+    // Regression: #13595
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {
+        "MATCH (n:A {k: 1}) SET n += $p RETURN n.k AS k",
+        "MATCH (n:A {k: 1}) SET n = $p RETURN n.k AS k",
+        "MATCH (:A {k: 1})-[r:R]->(:B) SET r += $p RETURN r.w AS w",
+        "MATCH (:A {k: 1})-[r:R]->(:B) SET r = $p RETURN r.w AS w",
+        "MATCH (n:A {k: 1}) SET n = null",
+        "MATCH (n:A {k: 1}) SET n += CASE WHEN n.k = 2 THEN {x: 1} END",
+        "MATCH (n:A {k: 1}) SET n.keep = 2, n += $p",
+        "UNWIND $missing AS row MATCH (n:A {k: row.k}) SET n += row.props RETURN n.k AS k",
+        "UNWIND $nullProps AS row MATCH (n:A {k: row.k}) SET n += row.props RETURN n.k AS k",
+        "UNWIND $missing AS row MERGE (n:A {k: row.k}) SET n += row.props RETURN n.k AS k",
+        "MERGE (n:A {k: 1}) ON MATCH SET n += $p",
+        "MERGE (n:A {k: 1}) ON MATCH SET n = $p",
+        "MERGE (n:A {k: 2}) ON CREATE SET n += $p",
+        "MERGE (n:A {k: 2}) ON CREATE SET n = $p",
+        "CREATE (n:A {k: 2}) SET n += $p",
+        "MATCH (n:A {k: 1}) FOREACH (x IN [1] | SET n += $p)" })
+    void aNullMapIsRefusedAndNothingIsWritten(final String statement) {
+      final Map<String, Object> params = new HashMap<>();
+      params.put("p", null);
+      params.put("missing", List.of(Map.of("k", 1)));
+      final Map<String, Object> rowWithNullProps = new HashMap<>();
+      rowWithNullProps.put("k", 1);
+      rowWithNullProps.put("props", null);
+      params.put("nullProps", List.of(rowWithNullProps));
+
+      final Throwable thrown = catchThrowable(() -> database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement, params)) {
+          while (rs.hasNext())
+            rs.next();
+        }
+      }));
+
+      assertThat(thrown).as(statement).isNotNull();
+      assertThat(messages(thrown)).as(statement).contains("must be a map").contains("NULL");
+
+      assertThat(property("MATCH (n:A) RETURN count(n) AS v")).isEqualTo(1L);
+      assertThat(property("MATCH (n:A {k: 1}) RETURN n.keep AS v")).isEqualTo(1L);
+      assertThat(property("MATCH ()-[r:R]->() RETURN r.w AS v")).isEqualTo(1L);
+    }
+
+    // Regression: #13595
+    @Test
+    void aNullTargetIsStillANoOpWithANullMap() {
+      final Map<String, Object> params = new HashMap<>();
+      params.put("p", null);
+      database.transaction(() -> {
+        database.command("opencypher", "OPTIONAL MATCH (n:Nope) SET n += $p", params).close();
+        database.command("opencypher", "OPTIONAL MATCH (n:Nope) SET n = $p", params).close();
+        database.command("opencypher", "OPTIONAL MATCH ()-[r:Nope]->() SET r += $p", params).close();
+      });
+
+      assertThat(property("MATCH (n:A {k: 1}) RETURN n.keep AS v")).isEqualTo(1L);
+    }
+
+    // Regression: #13595
+    @Test
+    void aMapIsStillWritten() {
+      database.transaction(() -> {
+        database.command("opencypher", "MATCH (n:A {k: 1}) SET n += $p", Map.of("p", Map.of("x", 1))).close();
+        database.command("opencypher", "MATCH ()-[r:R]->() SET r = $p", Map.of("p", Map.of("w", 2))).close();
+        database.command("opencypher", "MATCH (n:A {k: 1}) SET n += {}").close();
+      });
+
+      assertThat(property("MATCH (n:A {k: 1}) RETURN n.x AS v")).isEqualTo(1L);
+      assertThat(property("MATCH (n:A {k: 1}) RETURN n.keep AS v")).isEqualTo(1L);
+      assertThat(property("MATCH ()-[r:R]->() RETURN r.w AS v")).isEqualTo(2L);
+    }
+
+    private String messages(final Throwable thrown) {
+      final StringBuilder all = new StringBuilder();
+      for (Throwable cause = thrown; cause != null; cause = cause.getCause())
+        all.append(cause.getMessage()).append('\n');
+      return all.toString();
+    }
+
+    private Object property(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        final Object value = rs.next().getProperty("v");
+        return value instanceof Number number ? number.longValue() : value;
       }
     }
   }

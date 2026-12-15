@@ -51,6 +51,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A failed chunk now spends its sequence: the watermark moves to it, so the chunk after it is the next due as on the {@code /ws}
  * insert session, and a replay of it is answered as a failure that applied nothing, which tells the client to resend the rows
  * its acknowledgement lists as failed under a new sequence. A replay of a chunk that was applied is still a zero-count replay.
+ * <p>
+ * Issue #15520: the same holds for the earlier chunks of a {@code PER_BATCH} batch that a later chunk's failed commit rolled back.
+ * They were acknowledged as applied, but their rows went with the batch, so their replays are answered as failed too.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -125,6 +128,78 @@ public class Issue15386InsertBidirectionalFailedChunkReplayIT extends BaseGrpcSe
     assertThat(summary.getInserted()).isEqualTo(2);
     assertThat(summary.getFailed()).isEqualTo(3);
     assertThat(storedRows(1, 2, 3, 4, 5)).as("the rows of the chunks 4 and 5").isEqualTo(2);
+  }
+
+  /**
+   * Issue #15520: the commit that fails inside chunk 3 also takes the rows of chunks 1 and 2 with it, which belong to the same
+   * {@code PER_BATCH} batch and were acknowledged as inserted at the time. Their replays must be answered as failed like the one of
+   * chunk 3, not as replays of applied chunks, and must not count their rows a second time.
+   */
+  @Test
+  void aReplayOfAnEarlierChunkOfABatchThatALaterChunkLostIsAnsweredAsFailed() throws Exception {
+    final BidiSession session = new BidiSession(InsertOptions.TransactionMode.PER_BATCH, 3);
+    assertThat(session.sendChunk(1, 1).getInserted()).isEqualTo(1);
+    assertThat(session.sendChunk(2, 2).getInserted()).isEqualTo(1);
+
+    sql("INSERT INTO " + typeName + " SET n = 2, existing = true");
+
+    final BatchAck failed = session.sendChunk(3, 3);
+    assertThat(failed.getFailed()).as("the rolled-back batch 1..3").isEqualTo(3);
+
+    for (final int seq : new int[] { 1, 2, 3 }) {
+      final BatchAck replay = session.sendChunk(seq, seq);
+      assertThat(replay.getChunkSeq()).isEqualTo(seq);
+      assertThat(replay.getInserted()).as("the replay of chunk %s is not applied", seq).isZero();
+      assertThat(replay.getFailed()).as("and says so: its row was lost with the batch").isEqualTo(1);
+      assertThat(replay.getErrorsList()).hasSize(1);
+      assertThat(replay.getErrors(0).getCode()).isEqualTo(CHUNK_ALREADY_FAILED);
+    }
+
+    final InsertSummary summary = session.commit();
+    assertThat(summary.getReceived()).as("the replays do not count their rows a second time").isEqualTo(3);
+    assertThat(summary.getInserted()).isZero();
+    assertThat(summary.getFailed()).isEqualTo(3);
+    assertThat(storedRows(1, 2, 3)).isZero();
+  }
+
+  /**
+   * Only the chunks with a row in the lost transaction are answered as failed. With a batch of 3 and two rows per chunk the
+   * batch commits after {@code n = 3}, in the middle of chunk 2: chunk 1 is stored whole and its replay stays a zero-count replay,
+   * chunk 2 lost {@code n = 4} with the batch that chunk 3 failed to commit, and its replay is answered as failed. A chunk that
+   * wrote nothing into the lost batch (here an empty one) is not either.
+   */
+  @Test
+  void onlyTheChunksWithARowInTheLostBatchAreAnsweredAsFailedOnReplay() throws Exception {
+    final BidiSession session = new BidiSession(InsertOptions.TransactionMode.PER_BATCH, 3);
+    assertThat(session.sendChunk(1, 1, 2).getInserted()).isEqualTo(2);
+    assertThat(session.sendChunk(2, 3, 4).getInserted()).isEqualTo(2);
+    assertThat(session.sendChunk(3).getInserted()).as("an empty chunk").isZero();
+
+    sql("INSERT INTO " + typeName + " SET n = 6, existing = true");
+
+    final BatchAck failed = session.sendChunk(4, 5, 6);
+    assertThat(failed.getFailed()).as("n = 4, 5 and 6 of the rolled-back batch").isEqualTo(3);
+
+    final BatchAck replayOfStored = session.sendChunk(1, 1, 2);
+    assertThat(replayOfStored.getFailed()).as("chunk 1 committed with the first batch").isZero();
+    assertThat(replayOfStored.getErrorsList()).isEmpty();
+
+    final BatchAck replayOfEmpty = session.sendChunk(3);
+    assertThat(replayOfEmpty.getFailed()).as("the empty chunk lost nothing").isZero();
+    assertThat(replayOfEmpty.getErrorsList()).isEmpty();
+
+    final BatchAck replayOfStraddling = session.sendChunk(2, 3, 4);
+    assertThat(replayOfStraddling.getInserted()).isZero();
+    assertThat(replayOfStraddling.getFailed()).as("n = 4 went with the lost batch").isEqualTo(2);
+    assertThat(replayOfStraddling.getErrors(0).getCode()).isEqualTo(CHUNK_ALREADY_FAILED);
+
+    assertThat(session.sendChunk(5, 4).getInserted()).as("n = 4 resent under a new sequence").isEqualTo(1);
+
+    final InsertSummary summary = session.commit();
+    assertThat(summary.getReceived()).isEqualTo(7);
+    assertThat(summary.getInserted()).isEqualTo(4);
+    assertThat(summary.getFailed()).isEqualTo(3);
+    assertThat(storedRows(1, 2, 3, 4, 5, 6)).as("n = 1, 2, 3 and the resent 4").isEqualTo(4);
   }
 
   /**

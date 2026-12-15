@@ -171,6 +171,11 @@ final class NewNodeSetFolding {
    * ({@link #fillsDefaults}) the vertex is saved first and the items are applied to the saved record, so the defaults a SET
    * replaces or removes are gone as they are when the SET step applies it.
    *
+   * <p>
+   * A vertex a before-create listener refused is left with no identity, which is how the caller tells it. On a type that fills
+   * default values it is not saved a second time: the second save of a record with no identity is another create, which asked the
+   * listeners again (issue #14698).
+   *
    * @return the number of properties the items count as set
    */
   static int applyAndSave(final List<SetClause.SetItem> items, final MutableVertex vertex, final Result result,
@@ -181,6 +186,8 @@ final class NewNodeSetFolding {
       return counted;
     }
     vertex.save();
+    if (vertex.getIdentity() == null)
+      return 0;
     // The second save completes the creation, so a READONLY property it gives a value to is allowed as it is when the SET is folded
     // into the first save (issue #14551)
     final CreatedReadonlyRecords created = CreatedReadonlyRecords.of(context);
@@ -320,10 +327,8 @@ final class NewNodeSetFolding {
     return 1;
   }
 
-  /** {@code SET n = map}, as {@code SetClauseApplier.applyReplaceMap} writes it. A null map is a no-op. */
+  /** {@code SET n = map}, as {@code SetClauseApplier.applyReplaceMap} writes it. A null map was refused when it was read. */
   private static int replaceMap(final PropertyTarget target, final Map<String, Object> map) {
-    if (map == null)
-      return 0;
     final Set<String> existing = new HashSet<>(target.names());
     for (final String property : existing)
       if (!MutableDocument.isReservedName(property))
@@ -338,10 +343,8 @@ final class NewNodeSetFolding {
     return counted + CypherStatisticsHelper.countRemovedProperties(existing, map);
   }
 
-  /** {@code SET n += map}, as {@code SetClauseApplier.applyMergeMap} writes it. A null map is a no-op. */
+  /** {@code SET n += map}, as {@code SetClauseApplier.applyMergeMap} writes it. A null map was refused when it was read. */
   private static int mergeMap(final PropertyTarget target, final Map<String, Object> map) {
-    if (map == null)
-      return 0;
     int counted = 0;
     for (final Map.Entry<String, Object> entry : map.entrySet())
       counted += setOrRemove(target, entry.getKey(), entry.getValue());
