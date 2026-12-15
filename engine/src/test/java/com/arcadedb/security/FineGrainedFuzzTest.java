@@ -34,6 +34,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -240,9 +241,19 @@ class FineGrainedFuzzTest {
 
   // ---- the test -----------------------------------------------------------------------------------------------------------
 
+  /** The seed the run starts from, {@code -Dfgac.fuzz.seed=N} to replay a failure (every assertion message names its seed). */
+  private static final long FIRST_SEED = Long.getLong("fgac.fuzz.seed", 1L);
+
   @Test
-  void everyPathAgreesWithTheReferenceModel() {
-    for (long seed = 1; seed <= 250; seed++)
+  void smokeSeedsAgreeWithTheReferenceModel() {
+    for (long seed = FIRST_SEED; seed < FIRST_SEED + 20; seed++)
+      runSeed(seed);
+  }
+
+  @Test
+  @Tag("slow")
+  void manySeedsAgreeWithTheReferenceModel() {
+    for (long seed = FIRST_SEED; seed < FIRST_SEED + 250; seed++)
       runSeed(seed);
   }
 

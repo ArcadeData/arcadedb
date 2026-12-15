@@ -461,4 +461,13 @@ class FineGrainedRecordAccessTest {
     assertThat(a.countEdges(Vertex.DIRECTION.OUT, "K2")).isEqualTo(1);
     database.rollback();
   }
+
+  @Test
+  void aVisibleRecordCanBeUpdatedUnderAConditionalDeny() {
+    restrict();
+    // the update reloads each visible record, which evaluates the condition again on a record that carries its previous mask
+    database.transaction(() -> database.command("sql", "UPDATE Post SET name = name + '!' WHERE secret = false").close());
+    PolicyTestUser.unbind(database);
+    assertThat(names("SELECT FROM Post")).containsExactlyInAnyOrder("a!", "b!", "s");
+  }
 }
