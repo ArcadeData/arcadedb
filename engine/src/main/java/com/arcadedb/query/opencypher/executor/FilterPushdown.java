@@ -37,7 +37,9 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -160,6 +162,42 @@ final class FilterPushdown {
       result = result == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, result, conjunct);
     }
     return result;
+  }
+
+  /**
+   * The top-level conjuncts of a MATCH clause's WHERE that read only variables the clauses before it bound, so they answer the same
+   * on every row the clause's patterns produce from one input row: a filter applies them once per input row, before the patterns
+   * fan out, where the clause's filter evaluated them once per row produced (issues #15390, #15417). A correlated {@code EXISTS} or
+   * {@code COUNT} on the carried binding is the costly case. Never for an OPTIONAL MATCH, whose WHERE decides which rows the clause
+   * matches and not which input rows survive.
+   * <p>
+   * A conjunct is moved only when it answers the same on each of those evaluations: deterministic, and reading the graph (a pattern,
+   * a subquery) only in a statement that writes nothing. The free variables are the ones {@link CypherReferencedVariables} resolves
+   * through the scopes of subqueries and comprehensions, so a name a subquery body binds for itself does not keep its conjunct in
+   * place, and a conjunct whose names cannot all be resolved (a procedure CALL in a subquery body) stays where it is.
+   *
+   * @param whereClause    the WHERE of the MATCH clause
+   * @param boundVariables the variables the clauses before the MATCH bound
+   * @param readOnly       whether the statement writes nothing
+   *
+   * @return the conjuncts to apply before the patterns, empty when there is none
+   */
+  static List<BooleanExpression> extractInputConjuncts(final WhereClause whereClause, final Set<String> boundVariables,
+      final boolean readOnly) {
+    if (whereClause == null || whereClause.getConditionExpression() == null || boundVariables.isEmpty())
+      return List.of();
+    List<BooleanExpression> result = null;
+    for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
+      final CypherReferencedVariables free = CypherReferencedVariables.freeOf(conjunct);
+      if (!free.isComplete() || !boundVariables.containsAll(free.getNames()))
+        continue;
+      if (!RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct), readOnly))
+        continue;
+      if (result == null)
+        result = new ArrayList<>(2);
+      result.add(conjunct);
+    }
+    return result != null ? result : List.of();
   }
 
   private static boolean readsAVariableBoundLater(final Set<String> vars, final Set<String> available,
