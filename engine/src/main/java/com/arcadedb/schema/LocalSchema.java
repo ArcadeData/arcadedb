@@ -8175,6 +8175,14 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Whether a type owns the bucket {@code bucketId} as one of its own, in the graph this thread works on ({@link #getBucketOwner}):
+   * a bucket named by another type's convention (a super-node stripe) is not that type's when one does (PR #15546).
+   */
+  public boolean isBucketOwnedByAType(final int bucketId) {
+    return getBucketOwner(bucketId) != null;
+  }
+
+  /**
    * The type that keeps the bucket {@code bucketId} for its own use, in the published graph: the paired bucket of its EXTERNAL
    * values, an edge-list bucket of one of its vertex buckets, a bucket of its super-node stripe pool. A bucket a type owns is
    * the one the type's own list answers with, so it is found here as well. {@code null} while a load is assembling the graph:
@@ -8307,7 +8315,9 @@ public class LocalSchema implements Schema {
     // COMPUTE INVOLVED BUCKETS FOR SECURITY
     final Map<Integer, LocalDocumentType> newBucketId2InvolvedTypeMap = new ConcurrentHashMap<>();
     for (final LocalDocumentType t : typeMap().values()) {
-      for (final Bucket b : t.getInvolvedBuckets()) {
+      // Under the ownership being computed, never the one it replaces: a bucket a type let go since must not stay out of the
+      // pool of the type named in it here and be found in it by every later walk (PR #15546)
+      for (final Bucket b : t.getInvolvedBuckets(newBucketId2TypeMap::containsKey)) {
         // A type's own bucket answers to that type, whatever another type's naming convention claims (a vertex type's
         // stripe pool is found by name, issue #9780): the grants that cover a user bucket stay the grants of its type
         final LocalDocumentType owner = newBucketId2TypeMap.get(b.getFileId());

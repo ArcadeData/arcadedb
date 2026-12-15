@@ -31,6 +31,7 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.InternalBucketNaming;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.utility.InterleavedIterator;
@@ -44,6 +45,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntPredicate;
 import java.util.logging.Level;
 
 /**
@@ -159,32 +161,38 @@ public class StripedEdgeList extends EdgeLinkedList {
    * <p>
    * A bucket a TYPE owns is never a stripe, whatever its name: the promotion refuses to adopt one ({@link #ensureStripePool}),
    * so it holds that type's records and its slot reads as a gap. Taken for a stripe, the type named in it locked another
-   * type's data, moved it on a rename and dropped it with itself. Read from the published bucket-to-type map, never one being
-   * computed, so the walk can run while the maps are rebuilt from the involved buckets.
+   * type's data, moved it on a rename and dropped it with itself. Ownership is the schema's current answer
+   * ({@link LocalSchema#isBucketOwnedByAType}), the one the per-file maps are rebuilt to.
    */
   public static Bucket[] getStripePool(final Schema schema, final String typeName, final int configuredStripes) {
+    final LocalSchema localSchema = schema.getEmbedded();
+    return getStripePool(schema, typeName, configuredStripes, localSchema::isBucketOwnedByAType);
+  }
+
+  /**
+   * {@link #getStripePool(Schema, String, int)} under the ownership {@code ownedByAType} answers: the rebuild of the per-file maps
+   * passes the bucket-to-type map it is computing, so the pool it records is the one every later walk finds.
+   */
+  public static Bucket[] getStripePool(final Schema schema, final String typeName, final int configuredStripes,
+      final IntPredicate ownedByAType) {
     // POOLS ARE CREATED FROM SLOT 0: no slot 0 = this type never promoted. The common case, one lookup.
     final Bucket first = schema.getBucketByNameIfExists(stripeBucketName(typeName, 0));
     if (first == null)
       return EMPTY_POOL;
 
     final List<Bucket> pool = new ArrayList<>(Math.max(configuredStripes, 1));
-    pool.add(notOwnedByAType(schema, first));
+    pool.add(ownedByAType.test(first.getFileId()) ? null : first);
     for (int i = 1; ; i++) {
       final Bucket bucket = schema.getBucketByNameIfExists(stripeBucketName(typeName, i));
       if (bucket == null && i >= configuredStripes)
         break;
-      pool.add(bucket != null ? notOwnedByAType(schema, bucket) : null);
+      pool.add(bucket != null && !ownedByAType.test(bucket.getFileId()) ? bucket : null);
     }
     // Trailing gaps below the configured count carry no bucket, nor does a slot a type owns
     int size = pool.size();
     while (size > 0 && pool.get(size - 1) == null)
       --size;
     return size == 0 ? EMPTY_POOL : pool.subList(0, size).toArray(new Bucket[size]);
-  }
-
-  private static Bucket notOwnedByAType(final Schema schema, final Bucket bucket) {
-    return schema.getTypeByBucketId(bucket.getFileId()) == null ? bucket : null;
   }
 
   /**

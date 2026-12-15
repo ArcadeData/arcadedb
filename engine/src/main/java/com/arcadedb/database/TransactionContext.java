@@ -411,6 +411,8 @@ public class TransactionContext implements Transaction {
   private       long[]                               columnarRecordBuffer  = new long[0];
   private       int                                  columnarRecordCount;
   private       List<Integer>                        lockedFiles;
+  // A MUTABLE list (lockFilesInOrder hands over the ArrayList tryLockFiles builds): tryExtendExplicitLock appends to it, and
+  // takes back what it appended, in place (#15542)
   private       List<Integer>                        explicitLockedFiles   = null;
   private       long                                 txId                  = -1;
   /**

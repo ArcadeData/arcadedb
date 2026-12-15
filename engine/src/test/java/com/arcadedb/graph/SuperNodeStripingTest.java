@@ -650,6 +650,33 @@ class SuperNodeStripingTest extends TestHelper {
     assertThat(database.getSchema().getTypeByBucketName(collisionName).getName()).isEqualTo("Src");
   }
 
+  /**
+   * Once its type lets it go, a bucket carrying a stripe name is the named type's again, and every view says so at once: the pool
+   * walk, the type's involved buckets and the per-file permission map built from them. The map is rebuilt from the ownership the
+   * rebuild computes, never from the one it replaces, which still named the former owner (PR #15546 review).
+   */
+  @Test
+  void aStripeNamedBucketLetGoByItsTypeJoinsThePoolInEveryView() {
+    final String collisionName = StripedEdgeList.stripeBucketName("Hub", 0);
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Src", 8);
+      final Bucket collision = database.getSchema().createBucket(collisionName);
+      database.getSchema().getType("Src").addBucket(collision);
+      database.getSchema().createVertexType("Hub", 1);
+      database.getSchema().createEdgeType("LINK", 8);
+    });
+    final Bucket collision = database.getSchema().getBucketByName(collisionName);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(collision.getFileId()).getName()).isEqualTo("Src");
+
+    database.getSchema().getType("Src").removeBucket(collision);
+
+    final int stripes = GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.getValueAsInteger();
+    assertThat(StripedEdgeList.getStripePool(database.getSchema(), "Hub", stripes)).containsExactly(collision);
+    assertThat(database.getSchema().getType("Hub").getInvolvedBuckets()).contains(collision);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(collision.getFileId()))
+        .as("the per-file permission map agrees with the pool walk").isSameAs(database.getSchema().getType("Hub"));
+  }
+
   @Test
   void dropTypeRemovesStripePool() {
     GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD.setValue(64);
