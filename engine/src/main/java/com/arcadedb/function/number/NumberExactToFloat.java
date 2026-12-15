@@ -21,7 +21,6 @@ package com.arcadedb.function.number;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.math.BigDecimal;
-import java.math.MathContext;
 
 /**
  * number.exact.toFloat - Read a decimal number given as text as a float, rounded to a precision (0: not rounded) with a rounding mode
@@ -49,9 +48,7 @@ public class NumberExactToFloat extends AbstractNumberExactFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    if (args[0] == null || args[0].toString().isEmpty())
-      return null;
     final BigDecimal a = decimal(args[0]);
-    return a.round(mathContext(args, 1)).doubleValue();
+    return a == null ? null : a.round(mathContext(args, 1)).doubleValue();
   }
 }

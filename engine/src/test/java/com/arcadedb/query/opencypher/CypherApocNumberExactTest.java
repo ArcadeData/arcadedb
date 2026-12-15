@@ -291,6 +291,33 @@ class CypherApocNumberExactTest extends TestHelper {
       assertThatThrownBy(() -> single("RETURN " + expression + " AS v")).as(expression).isInstanceOf(RuntimeException.class);
   }
 
+  /**
+   * The text and the precision come from a client: {@code '1e999999999'} is a valid BigDecimal, and adding 1 to it, or writing it out in
+   * plain notation, built a number of a billion digits on the server. Both are held to the bound of every other decimal the engine reads.
+   */
+  @Test
+  void anOperandOrAPrecisionBeyondTheDecimalBoundIsRefused() {
+    for (final String expression : new String[] { "apoc.number.exact.add('1e999999999', '1')", "apoc.number.exact.sub('1', '1e-999999999')",
+        "apoc.number.exact.mul('1e999999999', '1')", "apoc.number.exact.div('1e999999999', '7', 5)",
+        "apoc.number.exact.toFloat('1e-999999999')", "apoc.number.exact.add('" + "9".repeat(5_000) + "', '1')" })
+      assertThatThrownBy(() -> single("RETURN " + expression + " AS v")).as(expression).hasMessageContaining("is not a number, or one beyond");
+
+    assertThatThrownBy(() -> single("RETURN apoc.number.exact.div('1', '3', 1000000000) AS v"))//
+        .hasMessageContaining("does not take the precision 1000000000");
+
+    // the widest decimal within the bound is still read
+    assertThat(single("RETURN apoc.number.exact.add('1e2000', '1') AS v")).asString().hasSize(2001).startsWith("1").endsWith("01");
+    assertThat(single("RETURN apoc.number.exact.div('1', '3', 50) AS v")).isEqualTo("0." + "3".repeat(50));
+  }
+
+  /** APOC declares the argument of toExact an INTEGER: anything else is refused rather than handed back as it came. */
+  @Test
+  void toExactTakesOnlyAnInteger() {
+    for (final String argument : new String[] { "1.5", "'12'", "true", "[1]" })
+      assertThatThrownBy(() -> single("RETURN apoc.number.exact.toExact(" + argument + ") AS v")).as(argument)
+          .hasMessageContaining("takes an INTEGER");
+  }
+
   private Object single(final String query) {
     try (final ResultSet rs = database.command("opencypher", query)) {
       return rs.next().getProperty("v");

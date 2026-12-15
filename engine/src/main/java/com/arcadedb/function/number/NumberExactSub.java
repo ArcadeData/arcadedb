@@ -21,7 +21,6 @@ package com.arcadedb.function.number;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.math.BigDecimal;
-import java.math.MathContext;
 
 /**
  * number.exact.sub - Subtract two decimal numbers given as text, without rounding

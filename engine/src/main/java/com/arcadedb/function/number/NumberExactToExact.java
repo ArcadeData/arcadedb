@@ -18,10 +18,9 @@
  */
 package com.arcadedb.function.number;
 
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
-
-import java.math.BigDecimal;
-import java.math.MathContext;
 
 /**
  * number.exact.toExact - An integer, exactly as it is (null stays null)
@@ -49,6 +48,15 @@ public class NumberExactToExact extends AbstractNumberExactFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    return args[0];
+    // APOC declares the argument an INTEGER: an integer is answered as one, anything else is refused instead of passed through
+    return switch (args[0]) {
+      case null -> null;
+      case Long value -> value;
+      case Integer value -> value.longValue();
+      case Short value -> value.longValue();
+      case Byte value -> value.longValue();
+      default -> throw new InvalidArgumentException(
+          getName() + "() takes an INTEGER, not a " + CypherFunctionHelper.cypherTypeName(args[0]));
+    };
   }
 }
