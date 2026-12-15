@@ -117,6 +117,14 @@ public class ImporterSettings {
    */
   public Boolean allowLocalUrls;
 
+  /**
+   * The directories local sources may be read from, as the caller resolved them from the configuration it runs with (see {@link
+   * com.arcadedb.integration.importer.Importer#setAllowedLocalPaths}). {@code null} (the default) falls back to {@link
+   * com.arcadedb.GlobalConfiguration#SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS}. Like {@link #allowLocalUrls}, deliberately
+   * absent from {@link #parseParameter}: it must never be settable from SQL {@code WITH ...} syntax.
+   */
+  public String allowedLocalPaths;
+
   public final Map<String, Object> options = new HashMap<>();
 
   public ImporterSettings() {
@@ -295,7 +303,14 @@ public class ImporterSettings {
     case "forceDatabaseCreate" -> forceDatabaseCreate = parseStrictBoolean(name, value);
     case "wal" -> wal = parseStrictBoolean(name, value);
     case "commitEvery" -> commitEvery = Integer.parseInt(value);
-    case "parallel" -> parallel = Integer.parseInt(value);
+    case "parallel" -> {
+      // IT IS THE NUMBER OF BUCKETS OF EVERY TYPE THE IMPORT CREATES AND THE SIZE OF THE ASYNC POOL: 0 OR LESS CREATED A TYPE WITH NO
+      // BUCKET AND THEN FAILED ON THE FIRST RECORD, "Cannot retrieve a bucket for type"
+      final int parsed = Integer.parseInt(value);
+      if (parsed < 1)
+        throw new IllegalArgumentException("Invalid value '" + value + "' for -parallel. It must be at least 1");
+      parallel = parsed;
+    }
     case "typeIdProperty" -> typeIdProperty = value;
     case "typeIdUnique" -> typeIdPropertyIsUnique = parseStrictBoolean(name, value);
     case "typeIdType" -> typeIdType = value;

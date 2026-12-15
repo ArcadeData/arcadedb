@@ -33,7 +33,7 @@ import java.util.List;
  * - denseVectorToSparse(vector, threshold) - filters values with |value| <= threshold
  *
  * Example: denseVectorToSparse([0.5, 0.0, 0.3], 0.0)
- * → SparseVector with indices=[0, 2], values=[0.5, 0.3]
+ * → {indices: [0, 2], values: [0.5, 0.3], dimensions: 3} (see SparseVector.toMap())
  *
  * Contract: this function is stateless (all work lives in execute() locals) and must remain so, so a single
  * instance can be safely shared across concurrent queries. Do not add mutable instance fields.
@@ -101,7 +101,8 @@ public class SQLFunctionVectorDenseToSparse extends SQLFunctionVectorAbstract {
       valuesArray[i] = values.get(i);
     }
 
-    return new SparseVector(indicesArray, valuesArray, dense.length);
+    // A map, not the SparseVector: the object has no representation outside the engine
+    return new SparseVector(indicesArray, valuesArray, dense.length).toMap();
   }
 
 
