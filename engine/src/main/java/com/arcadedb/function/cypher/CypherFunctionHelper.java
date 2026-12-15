@@ -183,6 +183,15 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * The type a refused operand is named by in a type error: {@link #cypherTypeName}, except that a link is a LINK. Reading a link as the
+   * NODE or RELATIONSHIP it points to is right for valueType(), but a write or a label check that refuses the link would then report
+   * "expected Node but was NODE" (#15011): the error must say the value is a link, which is why it is refused.
+   */
+  public static String cypherTypeNameForError(final Object value) {
+    return value instanceof RID ? "LINK" : cypherTypeName(value);
+  }
+
+  /**
    * Returns the Cypher name of the runtime type of a value: INTEGER, FLOAT, STRING, BOOLEAN, LIST&lt;ANY&gt;, MAP,
    * NODE, RELATIONSHIP, PATH, DATE, LOCAL DATETIME, ZONED DATETIME, LOCAL TIME, ZONED TIME, DURATION, POINT or NULL. Used to
    * phrase type errors (and by valueType()) with the vocabulary of the language instead of Java class names. A map is
@@ -235,12 +244,13 @@ public final class CypherFunctionHelper {
 
   /**
    * The type of the record a link points to. This names the operands of type errors too, so it never throws: a link whose
-   * record is gone or cannot be read is ANY.
+   * record is gone, or that the user is not allowed to read, is ANY (both alike, so the answer tells nothing about a record the
+   * user cannot read).
    */
   private static String linkedTypeName(final RID rid) {
     try {
       return cypherTypeName(rid.getRecord());
-    } catch (final ArcadeDBException e) {
+    } catch (final ArcadeDBException | SecurityException e) {
       return "ANY";
     }
   }
@@ -322,6 +332,9 @@ public final class CypherFunctionHelper {
 
     final List<ValueType> combined = new ArrayList<>(sorted.size());
     for (final ValueType current : sorted) {
+      // the order puts a supertype after its subtypes, except for ANY: a list of ANY sorts before a list of a union it encapsulates
+      if (isEncapsulatedByAnAny(current, combined))
+        continue;
       combined.removeIf(kept -> kept.isSubtypeOf(current));
       combined.add(current);
     }
@@ -337,6 +350,14 @@ public final class CypherFunctionHelper {
       combined.replaceAll(type -> type.withNullable(true));
     combined.sort(ValueType::compare);
     return combined;
+  }
+
+  /** Whether {@code type} is a subtype of a member of {@code kept} that is ANY or a list of ANY, at any depth. */
+  private static boolean isEncapsulatedByAnAny(final ValueType type, final List<ValueType> kept) {
+    for (final ValueType member : kept)
+      if (member.endsInAny() && type.isSubtypeOf(member))
+        return true;
+    return false;
   }
 
   /**
@@ -437,11 +458,17 @@ public final class CypherFunctionHelper {
             return false;
         return true;
       }
+      // ANY is the supertype of every type (CIP-100), so a union that holds it normalizes to it. A value takes it only when it is of a
+      // Java class the language has no type for (#15011)
+      if (other.isAny())
+        return nullableSubtypeOf(other);
       if (isList()) {
         if (other.isUnion())
           return isSubtypeOfAnyOf(other.members);
         if (!other.isList())
           return false;
+        if (other.inner.isAny())
+          return inner.isSubtypeOf(other.inner) && nullableSubtypeOf(other);
         if (inner.isUnion()) {
           if (!other.inner.isUnion())
             return false;
@@ -463,6 +490,15 @@ public final class CypherFunctionHelper {
         return false;
       }
       return !other.isList() && name.equals(other.name) && nullableSubtypeOf(other);
+    }
+
+    private boolean isAny() {
+      return "ANY".equals(name);
+    }
+
+    /** ANY, or a list of ANY at any depth. */
+    private boolean endsInAny() {
+      return isList() ? inner.endsInAny() : isAny();
     }
 
     private boolean isSubtypeOfAnyOf(final List<ValueType> types) {

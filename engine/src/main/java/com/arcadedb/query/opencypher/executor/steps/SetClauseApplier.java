@@ -383,7 +383,7 @@ public final class SetClauseApplier {
           // any item of the group is written, instead of being skipped as if the write had happened.
           if (targets[i] != null && !(targets[i] instanceof Document))
             throw new TypeMismatchException("TypeError: Type mismatch: expected Node or Relationship but was "
-                + CypherFunctionHelper.cypherTypeName(targets[i]));
+                + CypherFunctionHelper.cypherTypeNameForError(targets[i]));
         }
         if (item.getKeyExpression() != null) {
           final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
@@ -470,7 +470,7 @@ public final class SetClauseApplier {
     if (bound instanceof Document && (!label || bound instanceof Vertex))
       return;
     throw new TypeMismatchException("TypeError: Type mismatch: expected " + (label ? "Node" : "Node or Relationship") + " but was "
-        + CypherFunctionHelper.cypherTypeName(bound));
+        + CypherFunctionHelper.cypherTypeNameForError(bound));
   }
 
   /**
