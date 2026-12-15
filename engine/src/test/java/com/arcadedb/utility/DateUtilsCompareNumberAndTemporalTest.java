@@ -246,6 +246,22 @@ class DateUtilsCompareNumberAndTemporalTest {
     assertThat(DateUtils.epochMillisOf(beforeTheEpoch)).isEqualTo(new BigDecimal("-0.999500"));
     assertThat(DateUtils.compareNumberAndTemporal(DateUtils.epochMillisOf(beforeTheEpoch), beforeTheEpoch)).isZero();
 
+    // a double or a float reads as its shortest decimal, as against any other decimal: 100.0005 is the datetime at 100.0005 ms,
+    // although its binary expansion is a little above it (issue #14658)
+    final LocalDateTime atAFraction = LocalDateTime.of(1970, 1, 1, 0, 0, 0, 100_000_500);
+    assertThat(new BigDecimal(100.0005d)).isGreaterThan(new BigDecimal("100.0005"));
+    assertThat(DateUtils.compareNumberAndTemporal(100.0005d, atAFraction)).isZero();
+    assertThat(DateUtils.compareNumberAndTemporal(100.0005f, atAFraction)).isZero();
+    assertThat(DateUtils.compareNumberAndTemporal(100.000501d, atAFraction)).isEqualTo(1);
+    assertThat(DateUtils.compareNumberAndTemporal(100.000499d, atAFraction)).isEqualTo(-1);
+    assertThat(DateUtils.compareNumberAndTemporal(atAFraction, 100.0005d)).isZero();
+
+    // the first millisecond a long counts lies in a second whose start it cannot: no overflow on the way to it
+    final Instant firstMillisecond = Instant.ofEpochMilli(Long.MIN_VALUE);
+    assertThat(DateUtils.epochMillisOf(firstMillisecond)).isEqualTo(Long.MIN_VALUE);
+    assertThat(DateUtils.compareNumberAndTemporal(Long.MIN_VALUE, firstMillisecond)).isZero();
+    assertThat(DateUtils.compareNumberAndTemporal(Long.MIN_VALUE + 1, firstMillisecond)).isEqualTo(1);
+
     // what the comparison leaves to the caller is no datetime here either
     assertThat(DateUtils.epochMillisOf(LocalDate.of(2020, 1, 1))).isNull();
     assertThat(DateUtils.epochMillisOf("2000")).isNull();

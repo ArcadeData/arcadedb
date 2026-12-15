@@ -1249,7 +1249,7 @@ public class DateUtils {
 
     final long millis;
     try {
-      millis = Math.addExact(Math.multiplyExact(epochSecond, 1_000L), nanos / 1_000_000);
+      millis = secondsToUnit(epochSecond, nanos, 1_000L);
     } catch (final ArithmeticException e) {
       return null;
     }
@@ -1286,7 +1286,8 @@ public class DateUtils {
       } else
         return NOT_NUMBER_AND_TEMPORAL;
       try {
-        millis = Math.addExact(Math.multiplyExact(epochSecond, 1_000L), nanos / 1_000_000);
+        // the second above first when it is negative: the millisecond Long.MIN_VALUE lies in a second whose start a long cannot count
+        millis = secondsToUnit(epochSecond, nanos, 1_000L);
       } catch (final ArithmeticException e) {
         // a year no long of milliseconds reaches: not a comparison this class answers
         return NOT_NUMBER_AND_TEMPORAL;
@@ -1328,7 +1329,10 @@ public class DateUtils {
         if (subMillisecondNanos == 0)
           return 1;
       }
-      exact = new BigDecimal(value);
+      // The decimal the double reads as, its shortest spelling, not its binary expansion: the reading of a double against a decimal
+      // everywhere else (Type.floatingToBigDecimal), and of an index key against its bound (FloatingKeyBound.isLossy). With the
+      // expansion a DOUBLE holding 100.0005 was above the datetime at 100.0005 ms, while an index on it found the key (issue #14658)
+      exact = BigDecimal.valueOf(value);
     }
 
     final BigDecimal dateTimeMillis = BigDecimal.valueOf(millis).add(BigDecimal.valueOf(subMillisecondNanos, 6));

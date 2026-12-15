@@ -124,6 +124,56 @@ class NumericKeyDateTimeOperandTest extends TestHelper {
     }
   }
 
+  /**
+   * A fractional key against a datetime with a fraction of a millisecond: the datetime reads as the exact decimal 100.000500, which a
+   * FLOAT or DOUBLE key cannot hold, while the scan compares the binary value of the key with it exactly. The index has to answer as
+   * the scan does, also through the index target ({@code FROM index:...}), where the key is the only thing there is to compare.
+   */
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(strings = { "NOTUNIQUE", "UNIQUE" })
+  void aFractionalKeyAnswersAgainstASubMillisecondDateTimeAsTheScanDoes(final String indexKind) {
+    final List<String> types = List.of("FLOAT", "DOUBLE", "DECIMAL");
+    for (final String type : types) {
+      for (final String prefix : new String[] { "I_", "N_" }) {
+        database.command("sql", "CREATE VERTEX TYPE " + prefix + type).close();
+        database.command("sql", "CREATE PROPERTY " + prefix + type + ".id INTEGER").close();
+        database.command("sql", "CREATE PROPERTY " + prefix + type + ".v " + type).close();
+      }
+      database.command("sql", "CREATE INDEX ON I_" + type + " (v) " + indexKind).close();
+      database.transaction(() -> {
+        for (final String prefix : new String[] { "I_", "N_" }) {
+          database.command("sql", "INSERT INTO " + prefix + type + " SET id = 1, v = 100").close();
+          database.command("sql", "INSERT INTO " + prefix + type + " SET id = 2, v = 100.0005").close();
+          database.command("sql", "INSERT INTO " + prefix + type + " SET id = 3, v = 101").close();
+        }
+      });
+    }
+
+    final List<String> differences = new ArrayList<>();
+    for (final Object operand : new Object[] { LocalDateTime.of(1970, 1, 1, 0, 0, 0, 100_000_500),
+        LocalDateTime.of(1970, 1, 1, 0, 0, 0, 100_000_499) }) {
+      final Map<String, Object> parameters = Map.of("x", operand);
+      for (final String type : types) {
+        for (final String predicate : SQL_PREDICATES)
+          compare(differences, "sql", type, predicate, operand.toString(), parameters, "SELECT id FROM %s WHERE " + predicate);
+
+        // the index target: the same predicates on the key, against the scan of the type without the index
+        final String index = "index:`I_" + type + "[v]`";
+        for (final String[] keyed : new String[][] { { "key = :x", "v = :x" }, { "key > :x", "v > :x" }, { "key >= :x", "v >= :x" },
+            { "key < :x", "v < :x" }, { "key <= :x", "v <= :x" }, { "key BETWEEN :x AND 1000", "v BETWEEN :x AND 1000" },
+            { "key BETWEEN 0 AND :x", "v BETWEEN 0 AND :x" } }) {
+          final String indexed = run("sql", "SELECT rid.id AS id FROM " + index + " WHERE " + keyed[0], parameters);
+          final String scanned = run("sql", "SELECT id FROM N_" + type + " WHERE " + keyed[1], parameters);
+          if (!indexed.equals(scanned))
+            differences.add("index target | " + type + " | " + keyed[0] + " | " + operand + " | " + indexed + " | " + scanned);
+        }
+      }
+    }
+
+    assertThat(differences).as("cases where the index and the scan answer differently on %s "
+        + "(language | type | predicate | operand | with the index | without the index)", indexKind).isEmpty();
+  }
+
   /** The differential is worth something only if the indexed types are read through their index. */
   @Test
   void theIndexedTypesAreReadThroughTheirIndex() {
