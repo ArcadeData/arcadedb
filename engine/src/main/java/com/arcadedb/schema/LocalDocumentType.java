@@ -68,6 +68,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.IntPredicate;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -2586,6 +2587,16 @@ public class LocalDocumentType implements DocumentType {
         result.add(external);
     }
     return result;
+  }
+
+  /**
+   * {@link #getInvolvedBuckets()} under the bucket ownership {@code ownedByAType} answers, for the rebuild of the per-file maps
+   * that is computing it: a bucket a type involves by naming convention is involved only while no type owns it.
+   */
+  List<Bucket> getInvolvedBuckets(final IntPredicate ownedByAType) {
+    // A plain type involves no bucket by naming convention, so the ownership changes nothing here: LocalVertexType's stripe pool
+    // is what reads it
+    return getInvolvedBuckets();
   }
 
   @Override

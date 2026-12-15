@@ -100,8 +100,8 @@ public class TransactionContext implements Transaction {
   private static final int                           MAX_LOCK_MIGRATION_RETRIES = 10;
 
   // #11526: how long a commit waits for a file it acquires on top of the locks it holds, out of the lock order (see
-  // lockLateJoiningFilesInPlace). The lock manager has no acquisition without a wait (a timeout of 0 waits forever), so this is the
-  // shortest one: it bounds the deadlock two such acquisitions could otherwise form.
+  // lockLateJoiningFilesInPlace, and tryExtendExplicitLock for #15542). The lock manager has no acquisition without a wait (a
+  // timeout of 0 waits forever), so this is the shortest one: it bounds the deadlock two such acquisitions could otherwise form.
   private static final long                          LATE_JOINER_IN_PLACE_LOCK_TIMEOUT_MS = 1L;
 
   // The SHAPE a slot tracked by the disjoint-slot merge has (#6129), kept per slot in SlotRebaseBuffer: the replay
@@ -418,6 +418,8 @@ public class TransactionContext implements Transaction {
   private       long[]                               columnarRecordBuffer  = new long[0];
   private       int                                  columnarRecordCount;
   private       List<Integer>                        lockedFiles;
+  // A MUTABLE list (lockFilesInOrder hands over the ArrayList tryLockFiles builds): tryExtendExplicitLock appends to it, and
+  // takes back what it appended, in place (#15542)
   private       List<Integer>                        explicitLockedFiles   = null;
   private       long                                 txId                  = -1;
   /**
@@ -6303,6 +6305,45 @@ public class TransactionContext implements Transaction {
     // setting existed and documented exactly that, but nothing read it and every explicit lock silently used the
     // commit-time budget instead (issue #7121).
     explicitLockedFiles = lockFilesInOrder(filesToLock, GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT);
+  }
+
+  /** Whether the explicit lock of this transaction ({@code LOCK TYPE} / {@code LOCK BUCKET}) holds {@code fileId}. */
+  public boolean holdsExplicitLockOn(final int fileId) {
+    final List<Integer> locked = explicitLockedFiles;
+    return locked != null && containsFileId(locked, fileId);
+  }
+
+  /**
+   * Takes files that did not exist, or were not known as part of what the application locked, when the explicit lock was
+   * acquired into it, so the commit finds them covered (issue #15542: the super-node stripe pool a promotion inside the
+   * transaction creates, or finds created since, for a type the application locked). They are acquired out of the lock order,
+   * on top of the locks held, so none is waited for beyond {@link #LATE_JOINER_IN_PLACE_LOCK_TIMEOUT_MS}, as for the late
+   * joiners of the commit: a file another transaction holds answers false, with every file this call took released again, and
+   * the caller does without the work that needed them. A file an enclosing frame of the same requester holds answers false too:
+   * only that frame may release it.
+   *
+   * @return whether every file is now covered by the explicit lock; false as well when the transaction holds no explicit lock
+   */
+  public boolean tryExtendExplicitLock(final int[] fileIds) {
+    final List<Integer> locked = explicitLockedFiles;
+    if (locked == null)
+      return false;
+
+    final TransactionManager manager = database.getTransactionManager();
+    final Object requester = captureRequester();
+    final int heldBefore = locked.size();
+    for (final int fileId : fileIds) {
+      if (containsFileId(locked, fileId))
+        continue;
+      if (manager.tryLockFile(fileId, LATE_JOINER_IN_PLACE_LOCK_TIMEOUT_MS, requester) != LockManager.LOCK_STATUS.YES) {
+        final List<Integer> taken = locked.subList(heldBefore, locked.size());
+        manager.unlockFilesInOrder(new ArrayList<>(taken), requester);
+        taken.clear();
+        return false;
+      }
+      locked.add(fileId);
+    }
+    return true;
   }
 
   /**

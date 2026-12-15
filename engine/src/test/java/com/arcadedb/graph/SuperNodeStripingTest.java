@@ -20,12 +20,14 @@ package com.arcadedb.graph;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.LockManager;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -598,6 +600,81 @@ class SuperNodeStripingTest extends TestHelper {
       assertThat(hub.countEdges(Vertex.DIRECTION.IN, "LINK")).isEqualTo(total);
       assertThat(hub.isConnectedTo(sources.getFirst(), Vertex.DIRECTION.IN)).isTrue();
     });
+  }
+
+  /**
+   * The same collision seen by everything that finds the pool by name (PR #15546): a bucket another type owns is that type's data,
+   * never a stripe of the type it is named after. It is not among that type's involved buckets, a {@code LOCK BUCKET} of the
+   * type's bucket or a {@code LOCK TYPE} does not wait for it, a rename does not move it and a drop does not take it.
+   */
+  @Test
+  void aUserBucketNamedLikeAStripeIsNotPartOfThePool() throws Exception {
+    final String collisionName = StripedEdgeList.stripeBucketName("Hub", 0);
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Src", 8);
+      final Bucket collision = database.getSchema().createBucket(collisionName);
+      database.getSchema().getType("Src").addBucket(collision);
+      database.getSchema().createVertexType("Hub", 1);
+      database.getSchema().createEdgeType("LINK", 8);
+    });
+    final int collisionId = database.getSchema().getBucketByName(collisionName).getFileId();
+
+    assertThat(StripedEdgeList.getStripePool(database.getSchema(), "Hub", GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.getValueAsInteger()))
+        .isEmpty();
+    assertThat(database.getSchema().getType("Hub").getInvolvedBuckets().stream().map(Bucket::getFileId)).doesNotContain(collisionId);
+
+    // Held by another transaction: a lock that took it would time out
+    final Object otherTransaction = new Object();
+    database.getConfiguration().setValue(GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT, 200L);
+    assertThat(((DatabaseInternal) database).getTransactionManager().tryLockFile(collisionId, 1_000, otherTransaction)).isEqualTo(LockManager.LOCK_STATUS.YES);
+    try {
+      final String hubBucket = database.getSchema().getType("Hub").getBuckets(false).getFirst().getName();
+      database.transaction(() -> {
+        database.acquireLock().bucket(hubBucket).lock();
+        database.newVertex("Hub").save();
+      });
+      database.transaction(() -> {
+        database.acquireLock().type("Hub").lock();
+        database.newVertex("Hub").save();
+      });
+    } finally {
+      ((DatabaseInternal) database).getTransactionManager().unlockFile(collisionId, otherTransaction);
+    }
+
+    database.getSchema().getType("Hub").rename("Hub2");
+    assertThat(database.getSchema().getBucketByName(collisionName).getFileId()).as("the rename leaves it in place").isEqualTo(collisionId);
+
+    database.transaction(() -> database.command("sql", "DELETE FROM Hub2").close());
+    database.getSchema().dropType("Hub2");
+    assertThat(database.getSchema().existsBucket(collisionName)).as("the drop leaves it to its type").isTrue();
+    assertThat(database.getSchema().getTypeByBucketName(collisionName).getName()).isEqualTo("Src");
+  }
+
+  /**
+   * Once its type lets it go, a bucket carrying a stripe name is the named type's again, and every view says so at once: the pool
+   * walk, the type's involved buckets and the per-file permission map built from them. The map is rebuilt from the ownership the
+   * rebuild computes, never from the one it replaces, which still named the former owner (PR #15546 review).
+   */
+  @Test
+  void aStripeNamedBucketLetGoByItsTypeJoinsThePoolInEveryView() {
+    final String collisionName = StripedEdgeList.stripeBucketName("Hub", 0);
+    database.transaction(() -> {
+      database.getSchema().createVertexType("Src", 8);
+      final Bucket collision = database.getSchema().createBucket(collisionName);
+      database.getSchema().getType("Src").addBucket(collision);
+      database.getSchema().createVertexType("Hub", 1);
+      database.getSchema().createEdgeType("LINK", 8);
+    });
+    final Bucket collision = database.getSchema().getBucketByName(collisionName);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(collision.getFileId()).getName()).isEqualTo("Src");
+
+    database.getSchema().getType("Src").removeBucket(collision);
+
+    final int stripes = GlobalConfiguration.GRAPH_SUPERNODE_STRIPES.getValueAsInteger();
+    assertThat(StripedEdgeList.getStripePool(database.getSchema(), "Hub", stripes)).containsExactly(collision);
+    assertThat(database.getSchema().getType("Hub").getInvolvedBuckets()).contains(collision);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(collision.getFileId()))
+        .as("the per-file permission map agrees with the pool walk").isSameAs(database.getSchema().getType("Hub"));
   }
 
   @Test
