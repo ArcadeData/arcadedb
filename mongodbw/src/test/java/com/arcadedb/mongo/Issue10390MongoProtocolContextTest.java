@@ -183,22 +183,20 @@ class Issue10390MongoProtocolContextTest extends BaseGraphServerTest {
   }
 
   /**
-   * The {@code renameCollection} door: an admin command, so it enters through {@code handleCommand} on the admin namespace
-   * (with a login), and the library resolves the source collection on the user database before anything else. With
-   * ArcadeDB's wrapper that lookup answers {@code null}, so the rename stops there with "source namespace does not exist":
-   * the lookup must still run tagged, and the failure must not leave the tag behind on the pooled thread.
+   * The {@code renameCollection} door: an admin command, so it enters through {@code handleCommand} on the admin namespace (with a
+   * login). The backend refuses it before the library resolves a collection or drops a target, and the refusal must not leave the tag
+   * behind on the pooled thread.
    */
   @Test
-  void aRenameCollectionResolvesUnderTheMongoTagAndAFailureLeavesNoTagBehind() {
+  void aRefusedRenameCollectionLeavesNoTagBehind() {
     authenticate();
     backend.resolveDatabase(getDatabaseName());
 
     final Document rename = new Document("renameCollection", getDatabaseName() + ".Person");
     rename.put("to", getDatabaseName() + ".People");
     assertThatThrownBy(() -> backend.handleCommand(channel, "admin", "renameCollection", rename)).isInstanceOf(
-        MongoServerException.class).hasMessageContaining("source namespace does not exist");
+        MongoServerException.class).hasMessageContaining("renameCollection is not supported");
 
-    assertThat(backend.recorded("resolveCollection")).isEqualTo(MongoDBBackend.MONGO_PROTOCOL);
     assertThat(ProtocolContext.get()).as("a failed command clears the tag too").isEqualTo(ProtocolContext.INTERNAL);
   }
 
@@ -322,8 +320,6 @@ class Issue10390MongoProtocolContextTest extends BaseGraphServerTest {
 
     @Override
     public MongoCollection<?> resolveCollection(final String collectionName, final boolean throwIfNotFound) {
-      record("resolveCollection");
-      // LIKE MongoDBDatabaseWrapper.resolveCollection
       return null;
     }
 

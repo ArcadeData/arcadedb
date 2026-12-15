@@ -48,9 +48,11 @@ final class Judge {
         final Point baseline = baselineOf(points, newest, statusLine);
         if (baseline == null || (!statusLine && !newest.valid()))
           out.add(new Verdict(key, trigger, Verdict.Kind.NOT_JUDGED, newest, baseline, 0, 0));
-        else
-          out.add(new Verdict(key, trigger, Rule.compare(baseline, newest), newest, baseline, Rule.change(baseline, newest),
-              statusLine ? 0 : Rule.band(baseline, newest)));
+        else {
+          final double minBand = Rule.minBand(key);
+          out.add(new Verdict(key, trigger, Rule.compare(baseline, newest, minBand), newest, baseline, Rule.change(baseline, newest),
+              statusLine ? 0 : Rule.band(baseline, newest, minBand)));
+        }
       }
     }
     return out;
