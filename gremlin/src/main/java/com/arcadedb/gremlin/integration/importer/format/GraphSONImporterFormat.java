@@ -100,6 +100,8 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     } else {
       // Standard TinkerPop import for RID-format IDs, or a first line with no id at all. Inside a caller-owned
       // transaction the reader must not commit it (issue #9783): see AbstractTinkerPopImporterFormat.
+      // TinkerPop's GraphSONReader adds each edge bare and then sets its properties one by one, so on this path an edge type
+      // with partitioned bucket selection or a MANDATORY property refuses the edge: unlike createEdges() below (issue #15443)
       completeIncomingEdges(lines);
       final String content = String.join("\n", lines);
       try (final InputStream is = new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8))) {

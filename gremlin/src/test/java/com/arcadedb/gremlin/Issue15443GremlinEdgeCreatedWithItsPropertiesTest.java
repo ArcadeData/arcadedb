@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.utility.FileUtils;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.structure.Edge;
+import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -88,6 +89,39 @@ class Issue15443GremlinEdgeCreatedWithItsPropertiesTest {
 
     assertThat(edge.<Integer>value("k")).isEqualTo(50);
     assertPartitionedEdgeStored();
+  }
+
+  /** The graph does not support null values, so a later null of a repeated key removes the value an earlier pair gave it. */
+  @Test
+  void addEdgeWithARepeatedKeyEndingInNullCreatesTheEdgeWithoutIt() {
+    graph.tx().open();
+    final Vertex a = graph.addVertex("MV");
+    final Vertex b = graph.addVertex("MV");
+    final Edge removed = a.addEdge("MANDATORY_E", b, "w", 1, "x", 1, "x", null);
+    final Edge restored = a.addEdge("MANDATORY_E", b, "w", 2, "x", null, "x", 3);
+    graph.tx().commit();
+
+    assertThat(removed.keys()).containsExactly("w");
+    assertThat(restored.<Integer>value("x")).isEqualTo(3);
+    assertThat(database.query("sql", "SELECT FROM MANDATORY_E WHERE w = 1").next().hasProperty("x")).isFalse();
+  }
+
+  /**
+   * A null the graph does not support means "no such property", so on a CREATE the schema default fills it, as it does for
+   * {@code addVertex}: the engine applies a default to the properties a new record does not carry (issue #10194).
+   */
+  @Test
+  void aNullPropertyOfANewEdgeTakesTheDefaultAsANewVertexDoes() {
+    database.command("sql", "CREATE PROPERTY MV.d INTEGER (default 7)");
+    database.command("sql", "CREATE PROPERTY MANDATORY_E.d INTEGER (default 7)");
+    graph.tx().open();
+    final Vertex a = graph.addVertex(T.label, "MV", "d", null);
+    final Vertex b = graph.addVertex("MV");
+    final Edge edge = a.addEdge("MANDATORY_E", b, "w", 1, "d", null);
+    graph.tx().commit();
+
+    assertThat(a.<Integer>value("d")).isEqualTo(7);
+    assertThat(edge.<Integer>value("d")).isEqualTo(7);
   }
 
   @Test
