@@ -41,9 +41,6 @@ public record PropertyMask(boolean whitelist, boolean allowAll, Set<String> allo
 
   /** Removes from {@code map} the properties this mask hides. */
   public void removeFrom(final Map<String, Object> map) {
-    if (denyAll)
-      map.clear();
-    else
-      map.keySet().removeIf(this::hides);
+    map.keySet().removeIf(this::hides);
   }
 }

@@ -151,6 +151,29 @@ class PropertyConditionTest extends TestHelper {
   }
 
   @Test
+  void textOfAnyCharSequenceClassIsComparable() {
+    assertThat(PropertyCondition.comparable("a", new StringBuilder("a"))).isTrue();
+    assertThat(PropertyCondition.comparable(true, Boolean.FALSE)).isTrue();
+    assertThat(PropertyCondition.comparable(true, "true")).isFalse();
+  }
+
+  @Test
+  void aJsonListIsReadAsTheValuesOfAnInCondition() {
+    final PropertyCondition c = PropertyCondition.fromJSON(new JSONObject("{\"property\":\"n\",\"operator\":\"in\",\"value\":[5,\"x\",null]}"));
+    assertThat(c.evaluate(doc().set("n", 5))).isEqualTo(PropertyCondition.MATCH);
+    assertThat(c.evaluate(doc().set("n", 6))).isEqualTo(PropertyCondition.NO_MATCH);
+    // a null item is shown, not a failure of the rendering
+    assertThat(c.toString()).startsWith("n in [").endsWith(", x, null]");
+  }
+
+  @Test
+  void theTextOfAConditionNamesItsPartsForTheAdministrator() {
+    assertThat(new PropertyCondition("level", Operator.EQ, "A").toString()).isEqualTo("level = A");
+    assertThat(new PropertyCondition("x", Operator.IS_NULL, null).toString()).isEqualTo("x isNull");
+    assertThat(new PropertyCondition("x", Operator.IN, List.of(1, 2)).toString()).isEqualTo("x in [1, 2]");
+  }
+
+  @Test
   void instantsOfDifferentClassesAreComparable() {
     final java.util.Date date = new java.util.Date(0);
     assertThat(PropertyCondition.comparable(date, java.time.LocalDateTime.of(2026, 1, 1, 0, 0))).isTrue();

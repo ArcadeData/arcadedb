@@ -141,6 +141,18 @@ class FineGrainedIndexBuildTest {
   }
 
   @Test
+  void aSubtypeOrABucketWithNoRecordsCanStillBeAddedToAnIndexedType() {
+    // new buckets hold no record, so there is nothing a rule could leave out of their index
+    rowRule();
+    database.command("sql", "CREATE DOCUMENT TYPE SubItem EXTENDS Item").close();
+    database.command("sql", "CREATE BUCKET ItemExtra").close();
+    database.command("sql", "ALTER TYPE Item BUCKET +ItemExtra").close();
+    PolicyTestUser.unbind(database);
+    assertThat(database.getSchema().existsType("SubItem")).isTrue();
+    assertOriginalIndexesComplete();
+  }
+
+  @Test
   void aUserWithoutReadRulesStillBuildsCompleteIndexes() {
     database.command("sql", "CREATE INDEX ON Item (code) NOTUNIQUE").close();
     database.command("sql", "REBUILD INDEX `Item[key]`").close();

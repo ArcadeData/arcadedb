@@ -46,8 +46,6 @@ import java.util.logging.Level;
 public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   private static final JSONObject  NO_ACCESS_GROUP   = new JSONObject().put("types",
       new JSONObject().put(SecurityManager.ANY, new JSONObject().put("access", new JSONArray())));
-  // SHARED, NEVER WRITTEN: the answer for a principal no group configuration restricts
-  private static final boolean[]   ALL_ACCESS        = { true, true, true, true };
   private final        String      databaseName;
   private final        String      userName;
   private              String[]    groups;
@@ -172,12 +170,9 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       return true;
 
     final boolean[] permissions = fileId < currentMap.length ? currentMap[fileId] : fileNotInSnapshot(snapshot, fileId);
-    final int index = access.ordinal();
-    if (permissions != null) {
-      if (index >= permissions.length)
-        throw new ServerSecurityException("Attempt to access to a profiled resources while the security map was refreshing");
-      return permissions[index];
-    }
+    // every access array has one slot per ACCESS: the snapshot is replaced whole, never resized in place
+    if (permissions != null)
+      return permissions[access.ordinal()];
     // A FILE NO TYPE OWNS OR INVOLVES (A BUCKET OF NO TYPE, AN INDEX FILE) IS RESTRICTED BY NO TYPE
     return true;
   }
@@ -277,23 +272,14 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    * once it is in the snapshot.
    */
   private boolean[] typeNotInSnapshot(final AccessSnapshot snapshot, final String typeName) {
-    String name = typeName;
     final LocalSchema schema = snapshot.schema() != null ? snapshot.schema().get() : null;
-    if (schema != null) {
-      final DocumentType type = schema.getTypeOrNull(typeName);
-      if (type != null) {
-        name = type.getName();
-        final boolean[] permissions = snapshot.typeAccess().get(name);
-        if (permissions != null)
-          return permissions;
-      }
-    }
+    // an alias is answered under the name of its type
+    final DocumentType type = schema != null ? schema.getTypeOrNull(typeName) : null;
+    final String name = type != null ? type.getName() : typeName;
+    // the type map exists only once built from a configuration, so the configuration is there too
     final JSONObject configuredGroups = snapshot.configuredGroups();
-    if (configuredGroups == null)
-      return ALL_ACCESS;
     final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
-    final DocumentType resolved = schema != null ? schema.getTypeOrNull(name) : null;
-    return resolveTypeAccess(name, resolved instanceof LocalTimeSeriesType, configuredGroups, defaultGroupTypes,
+    return resolveTypeAccess(name, type instanceof LocalTimeSeriesType, configuredGroups, defaultGroupTypes,
         defaultGroupTypes.getJSONObject(SecurityManager.ANY));
   }
 
@@ -345,20 +331,9 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       final JSONObject group = configuredGroups.getJSONObject(groupName);
       if (group.has("access"))
         access = group.getJSONArray("access");
-
-      if (group.has("resultSetLimit")) {
-        final long value = group.getLong("resultSetLimit");
-        if (value > -1 && (resultSetLimit == -1 || value < resultSetLimit))
-          // SET THE MOST RESTRICTIVE TIMEOUT IN CASE OF MULTIPLE GROUP SETTINGS
-          resultSetLimit = value;
-      }
-
-      if (group.has("readTimeout")) {
-        final long value = group.getLong("readTimeout");
-        if (value > -1 && (readTimeout == -1 || value < readTimeout))
-          // SET THE MOST RESTRICTIVE TIMEOUT IN CASE OF MULTIPLE GROUP SETTINGS
-          readTimeout = value;
-      }
+      // THE MOST RESTRICTIVE LIMIT OF THE GROUPS
+      resultSetLimit = tightest(resultSetLimit, group.getLong("resultSetLimit", -1));
+      readTimeout = tightest(readTimeout, group.getLong("readTimeout", -1));
     }
 
     if (access == null && configuredGroups.has(SecurityManager.ANY)) {
@@ -366,20 +341,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       final JSONObject defaultGroup = configuredGroups.getJSONObject(SecurityManager.ANY);
       if (defaultGroup.has("access"))
         access = defaultGroup.getJSONArray("access");
-
-      if (defaultGroup.has("resultSetLimit")) {
-        final long value = defaultGroup.getLong("resultSetLimit");
-        if (value > -1 && (resultSetLimit == -1 || value < resultSetLimit))
-          // SET THE MOST RESTRICTIVE TIMEOUT IN CASE OF MULTIPLE GROUP SETTINGS
-          resultSetLimit = value;
-      }
-
-      if (defaultGroup.has("readTimeout")) {
-        final long value = defaultGroup.getLong("readTimeout");
-        if (value > -1 && (readTimeout == -1 || value < readTimeout))
-          // SET THE MOST RESTRICTIVE TIMEOUT IN CASE OF MULTIPLE GROUP SETTINGS
-          readTimeout = value;
-      }
+      resultSetLimit = tightest(resultSetLimit, defaultGroup.getLong("resultSetLimit", -1));
+      readTimeout = tightest(readTimeout, defaultGroup.getLong("readTimeout", -1));
     }
 
     if (access != null) {
@@ -408,6 +371,13 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         current.hasRecordReadPolicies());
   }
 
+  /** The more restrictive of two limits, where a negative one means none. */
+  private static long tightest(final long current, final long value) {
+    if (value < 0)
+      return current;
+    return current < 0 ? value : Math.min(current, value);
+  }
+
   public synchronized void updateFileAccess(final DatabaseInternal database, final JSONObject configuredGroups) {
     this.access = withFileAccess(this.access, database, configuredGroups);
   }
@@ -431,13 +401,11 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    * leaving the database-level half as it was. Pure, for the same reason as
    * {@link #withDatabaseConfiguration}.
    *
-   * @param changes the schema whose types change serial the result is checked against, {@code null} for none
+   * @param changes          the schema whose types change serial the result is checked against, {@code null} for none
+   * @param configuredGroups not null: both callers return the current snapshot for a missing configuration
    */
   private AccessSnapshot withFileAccess(final AccessSnapshot current, final Schema schema, final FileManager fileManager,
       final LocalSchema changes, final JSONObject configuredGroups) {
-    if (configuredGroups == null)
-      return current;
-
     // READ BEFORE THE MAPS: A CHANGE MADE WHILE THEY ARE BUILT MOVES THE SERIAL PAST THIS VALUE AND THE NEXT CHECK REBUILDS
     final long typesSerial = changes != null ? changes.getTypesChangeSerial() : -1;
 
@@ -451,7 +419,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
     final JSONObject defaultType = defaultGroupTypes.getJSONObject(SecurityManager.ANY);
 
-    for (int i = 0; i < newFileAccessMap.length; ++i) {
+    for (int i = 0, fileCount = newFileAccessMap.length; i != fileCount; ++i) {
       final DocumentType type = schema.getInvolvedTypeByBucketId(i);
       if (type == null)
         continue;
@@ -476,15 +444,9 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       newTypeAccessMap.put(type.getName(),
           resolveTypeAccess(type.getName(), type instanceof LocalTimeSeriesType, configuredGroups, defaultGroupTypes, defaultType));
 
-    final WeakReference<LocalSchema> schemaRef;
-    if (changes == null)
-      schemaRef = null;
-    else if (current.schema() != null && current.schema().get() == changes)
-      schemaRef = current.schema();
-    else
-      schemaRef = new WeakReference<>(changes);
     return new AccessSnapshot(current.databaseAccess(), newFileAccessMap, newTypeAccessMap, current.resultSetLimit(),
-        current.readTimeout(), schemaRef, configuredGroups, typesSerial, newPolicies, hasReadPolicies);
+        current.readTimeout(), changes != null ? new WeakReference<>(changes) : null, configuredGroups, typesSerial, newPolicies,
+        hasReadPolicies);
   }
 
   /** The {@code "types"} of the configuration's default group, or of a group granting nothing when it has none. */
@@ -610,14 +572,12 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       }
     }
 
-    if (privileges == null)
-      return new TypeResolution(access, null);
-
-    // every entry was validated above, so this cannot throw
+    // every entry was validated above, so this cannot throw; no privilege at all compiles to a trivial policy that changes no bit
     final TypeAccessPolicy policy = TypeAccessPolicy.of(readByAccess, privileges);
     final boolean[] denies = policy.unconditionalDenies();
     access[0] &= !denies[0];
-    access[1] = (access[1] || policy.grantsRead()) && !denies[1];
+    // readByAccess is the read bit of the access arrays, which grantsRead includes
+    access[1] = policy.grantsRead() && !denies[1];
     access[2] &= !denies[2];
     access[3] &= !denies[3];
     return new TypeResolution(access, policy.isTrivial() ? null : policy);
@@ -670,7 +630,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     return access;
   }
 
-  private static boolean[] updateAccessArray(final boolean[] array, final JSONArray access) {
+  private static void updateAccessArray(final boolean[] array, final JSONArray access) {
     for (int i = 0; i < access.length(); i++) {
       switch (access.getString(i)) {
       case "createRecord":
@@ -687,6 +647,5 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         break;
       }
     }
-    return array;
   }
 }

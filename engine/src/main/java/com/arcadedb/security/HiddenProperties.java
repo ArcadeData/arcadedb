@@ -45,22 +45,20 @@ public final class HiddenProperties {
 
   /** The id of {@code mask}. */
   public static char intern(final PropertyMask mask) {
-    final Character known = IDS.get(mask);
-    if (known != null)
-      return known;
+    // a known mask costs one map lookup: computeIfAbsent returns a present mapping without running the function
+    return IDS.computeIfAbsent(mask, HiddenProperties::register);
+  }
 
+  /** The id of a mask seen for the first time, registered under the lock that replaces {@link #masks}. */
+  private static Character register(final PropertyMask mask) {
     synchronized (LOCK) {
-      final Character again = IDS.get(mask);
-      if (again != null)
-        return again;
-      final int next = masks.length;
-      final char id = idFor(next);
-      if (id == HIDE_ALL)
-        return HIDE_ALL;
-      final PropertyMask[] grown = Arrays.copyOf(masks, next + 1);
-      grown[next] = mask;
-      masks = grown;
-      IDS.put(mask, id);
+      final int slot = masks.length;
+      final char id = idFor(slot);
+      if (id != HIDE_ALL) {
+        final PropertyMask[] grown = Arrays.copyOf(masks, slot + 1);
+        grown[slot] = mask;
+        masks = grown;
+      }
       return id;
     }
   }

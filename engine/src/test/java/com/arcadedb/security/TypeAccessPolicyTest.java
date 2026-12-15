@@ -337,6 +337,22 @@ class TypeAccessPolicyTest extends TestHelper {
   }
 
   @Test
+  void recordsMatchingTheSameRulesShareOneMaskUpToSixtyFourRules() {
+    // a scan builds the mask once per combination, not once per record
+    final TypeAccessPolicy p = policy(true, DENY_SSN_OF_VIP);
+    final PropertyMask vip = p.maskOf(doc().set("vip", true).set("a", 1));
+    assertThat(p.maskOf(doc().set("vip", true).set("b", 2))).isSameAs(vip);
+
+    final TypeAccessPolicy sixtyFour = flaggedDenies(64);
+    final PropertyMask first = sixtyFour.maskOf(flagged(64, 63));
+    assertThat(sixtyFour.maskOf(flagged(64, 63))).isSameAs(first);
+
+    // no property rule: nothing is hidden
+    assertThat(policy(true, DENY_SECRET).maskOf(doc().set("secret", true))).isNull();
+    assertThat(policy(true).maskIdOf(doc())).isEqualTo((char) 0);
+  }
+
+  @Test
   void theLastRulesOfLargePoliciesKeepTheirOwnResult() {
     // 64 rules: the last one is the sign bit of the cached key
     final TypeAccessPolicy sixtyFour = flaggedDenies(64);

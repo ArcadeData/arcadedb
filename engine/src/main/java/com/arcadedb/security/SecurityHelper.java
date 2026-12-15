@@ -105,7 +105,8 @@ public final class SecurityHelper {
     for (int i = 0; i < bucketIndexes.size(); i++) {
       final Index index = bucketIndexes.get(i);
       final int bucketId = index.getAssociatedBucketId();
-      if (bucketId >= 0)
+      // -1 is the index of no single bucket (a type index)
+      if (bucketId != -1)
         database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
       else
         // an index that does not say which bucket it covers: every bucket of its type is asked
@@ -179,7 +180,7 @@ public final class SecurityHelper {
     if (index instanceof TypeIndex typeIndex) {
       for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
         database.checkPermissionsOnFile(bucketIndex.getAssociatedBucketId(), access);
-    } else if (index.getAssociatedBucketId() >= 0)
+    } else if (index.getAssociatedBucketId() != -1)
       database.checkPermissionsOnFile(index.getAssociatedBucketId(), access);
   }
 
@@ -334,9 +335,7 @@ public final class SecurityHelper {
    */
   public static Collection<? extends DocumentType> readableTypes(final Database database, final SecurityDatabaseUser user) {
     final Collection<? extends DocumentType> types = database.getSchema().getTypes();
-    if (user == null)
-      return types;
-
+    // a null user is answered yes by canAccessType for every type
     final List<DocumentType> readable = new ArrayList<>(types.size());
     for (final DocumentType type : types)
       if (canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD))
@@ -385,9 +384,6 @@ public final class SecurityHelper {
    * asks it of each index it walks. A {@code null} user (embedded usage or an internal caller) sees every index.
    */
   public static boolean canAccessIndex(final Database database, final SecurityDatabaseUser user, final Index index) {
-    if (user == null)
-      return true;
-
     final String typeName = index.getTypeName();
     return typeName == null || canAccessType(user, database.getSchema().getTypeOrNull(typeName), SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
@@ -397,9 +393,6 @@ public final class SecurityHelper {
    * no one type and may name any of them, such as the dictionary. A {@code null} user may.
    */
   public static boolean canReadEveryType(final Database database, final SecurityDatabaseUser user) {
-    if (user == null)
-      return true;
-
     for (final DocumentType type : database.getSchema().getTypes())
       if (!canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD))
         return false;
@@ -462,7 +455,7 @@ public final class SecurityHelper {
    * ({@link #readableTypes(Database)}).
    */
   public static String readableOfType(final Database database, final Property property) {
-    return property.getOfType() == null ? null : readableOfType(database, currentUser(database), property);
+    return readableOfType(database, currentUser(database), property);
   }
 
   /**
@@ -471,8 +464,8 @@ public final class SecurityHelper {
    */
   public static String readableOfType(final Database database, final SecurityDatabaseUser user, final Property property) {
     final String ofType = property.getOfType();
-    if (ofType == null || user == null)
-      return ofType;
+    if (ofType == null)
+      return null;
 
     // the scalar wins for a collection, as it does when the declaration is set: LIST OF STRING names no schema type
     final Type propertyType = property.getType();

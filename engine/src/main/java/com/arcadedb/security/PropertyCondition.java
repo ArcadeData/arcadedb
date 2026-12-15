@@ -24,14 +24,13 @@ import com.arcadedb.query.sql.parser.GeOperator;
 import com.arcadedb.query.sql.parser.GtOperator;
 import com.arcadedb.query.sql.parser.LeOperator;
 import com.arcadedb.query.sql.parser.LtOperator;
-import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
-import java.util.List;
 
 /**
  * A single-property condition of a fine-grained privilege ({@code where}), evaluated against a record. The answer is tri-state:
@@ -118,22 +117,13 @@ public final class PropertyCondition {
   }
 
   public static PropertyCondition fromJSON(final JSONObject json) {
+    // the constructor refuses a missing property
     final String property = json.getString("property", null);
-    if (property == null)
-      throw new IllegalArgumentException("A condition needs a 'property'");
     final Operator operator = Operator.fromSymbol(json.getString("operator", null));
 
-    final Object value;
-    if (!json.has("value") || json.isNull("value"))
-      value = null;
-    else {
-      final Object raw = json.get("value");
-      if (raw instanceof JSONArray array)
-        value = array.toList();
-      else
-        value = raw;
-    }
-    return new PropertyCondition(property, operator, value);
+    // a missing value and a JSON null both read as no value
+    // a JSON array is iterable, so the constructor takes it as the list of an IN or NOT IN and refuses it as a scalar
+    return new PropertyCondition(property, operator, json.get("value", null));
   }
 
   /**
@@ -146,40 +136,22 @@ public final class PropertyCondition {
   }
 
   byte evaluateValue(final Object actual) {
-    switch (operator) {
-    case IS_NULL:
-      return actual == null ? MATCH : NO_MATCH;
-    case IS_NOT_NULL:
-      return actual != null ? MATCH : NO_MATCH;
-    default:
-      break;
-    }
-
-    if (actual == null)
-      return UNKNOWN;
-
-    switch (operator) {
-    case EQ:
-      return comparable(actual, value) ? bool(QueryOperatorEquals.equals(actual, value)) : UNKNOWN;
-    case NE:
-      return comparable(actual, value) ? bool(!QueryOperatorEquals.equals(actual, value)) : UNKNOWN;
-    case LT:
-      return comparable(actual, value) ? bool(new LtOperator().execute(null, actual, value)) : UNKNOWN;
-    case LE:
-      return comparable(actual, value) ? bool(new LeOperator().execute(null, actual, value)) : UNKNOWN;
-    case GT:
-      return comparable(actual, value) ? bool(new GtOperator().execute(null, actual, value)) : UNKNOWN;
-    case GE:
-      return comparable(actual, value) ? bool(new GeOperator().execute(null, actual, value)) : UNKNOWN;
-    case IN:
-      return in(actual);
-    case NOT_IN: {
-      final byte in = in(actual);
-      return in == UNKNOWN ? UNKNOWN : bool(in == NO_MATCH);
-    }
-    default:
-      return UNKNOWN;
-    }
+    // a missing value is comparable with nothing, so every comparison below answers UNKNOWN for it
+    return switch (operator) {
+      case IS_NULL -> bool(actual == null);
+      case IS_NOT_NULL -> bool(actual != null);
+      case EQ -> comparable(actual, value) ? bool(QueryOperatorEquals.equals(actual, value)) : UNKNOWN;
+      case NE -> comparable(actual, value) ? bool(!QueryOperatorEquals.equals(actual, value)) : UNKNOWN;
+      case LT -> comparable(actual, value) ? bool(new LtOperator().execute(null, actual, value)) : UNKNOWN;
+      case LE -> comparable(actual, value) ? bool(new LeOperator().execute(null, actual, value)) : UNKNOWN;
+      case GT -> comparable(actual, value) ? bool(new GtOperator().execute(null, actual, value)) : UNKNOWN;
+      case GE -> comparable(actual, value) ? bool(new GeOperator().execute(null, actual, value)) : UNKNOWN;
+      case IN -> actual == null ? UNKNOWN : in(actual);
+      case NOT_IN -> {
+        final byte in = actual == null ? UNKNOWN : in(actual);
+        yield in == UNKNOWN ? UNKNOWN : bool(in == NO_MATCH);
+      }
+    };
   }
 
   private byte in(final Object actual) {
@@ -206,8 +178,6 @@ public final class PropertyCondition {
       return true;
     if (a instanceof CharSequence && b instanceof CharSequence)
       return true;
-    if (a instanceof Boolean && b instanceof Boolean)
-      return true;
     if (isInstant(a) && isInstant(b))
       return true;
     return a.getClass().equals(b.getClass());
@@ -219,6 +189,7 @@ public final class PropertyCondition {
 
   @Override
   public String toString() {
-    return property + " " + operator.symbol + (values != null ? " " + List.of(values) : value != null ? " " + value : "");
+    // Arrays.asList, not List.of: a list value may hold null, which List.of refuses
+    return property + " " + operator.symbol + (values != null ? " " + Arrays.asList(values) : value != null ? " " + value : "");
   }
 }

@@ -267,10 +267,6 @@ public final class TypeAccessPolicy {
    * before any mask is installed on {@code record}: the conditions read the stored values.
    */
   public PropertyMask maskOf(final Document record) {
-    if (!hasPropertyReadRules())
-      return null;
-    if (propertyReadGrants.length + propertyReadDenies.length > Long.SIZE)
-      return buildMask(matchedRules(record));
     return maskEntry(record).mask();
   }
 
@@ -279,16 +275,20 @@ public final class TypeAccessPolicy {
    * {@link #maskOf}.
    */
   public char maskIdOf(final Document record) {
-    if (!hasPropertyReadRules())
-      return 0;
-    if (propertyReadGrants.length + propertyReadDenies.length > Long.SIZE) {
-      final PropertyMask mask = buildMask(matchedRules(record));
-      return mask == null ? 0 : HiddenProperties.intern(mask);
-    }
     return maskEntry(record).id();
   }
 
+  /**
+   * The mask of {@code record} with its id. Up to {@link Long#SIZE} rules the combination of matching rules is the key of the cached
+   * last entry (with no property rule at all that is the null mask, reached without evaluating anything); past it every call
+   * evaluates the rules in full.
+   */
   private MaskEntry maskEntry(final Document record) {
+    if (propertyReadGrants.length + propertyReadDenies.length > Long.SIZE) {
+      final PropertyMask mask = buildMask(matchedRules(record));
+      return new MaskEntry(0L, mask, mask == null ? 0 : HiddenProperties.intern(mask));
+    }
+
     long matches = 0L;
     for (int i = 0; i < propertyReadGrants.length; i++) {
       final PropertyCondition where = propertyReadGrants[i].where();
