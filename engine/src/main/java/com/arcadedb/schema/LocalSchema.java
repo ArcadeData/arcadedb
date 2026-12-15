@@ -7791,6 +7791,11 @@ public class LocalSchema implements Schema {
         .withIndexName(indexName)
         .withMetadata(metadata);
 
+    // AN INLINE BUILD SCANS THE BUCKET THROUGH THE CALLER'S READ RULES (ALTER TYPE ... SUPERTYPE, A BUCKET ATTACHED TO AN INDEXED
+    // TYPE): REFUSED BEFORE ANYTHING IS REGISTERED WHEN THE BUCKET HOLDS RECORDS A RULE COULD LEAVE OUT. AN EMPTY BUCKET IS FINE
+    if (build && SecurityHelper.hasFineGrainedReadRules(database) && bucket.count() > 0)
+      SecurityHelper.requireUnfilteredIndexBuild(database);
+
     final IndexInternal index = indexFactory.createIndex(builder);
 
     // Copy collation settings from builder metadata to the index

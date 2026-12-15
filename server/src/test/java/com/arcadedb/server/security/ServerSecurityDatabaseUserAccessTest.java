@@ -21,9 +21,11 @@ package com.arcadedb.server.security;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser.ACCESS;
 import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
@@ -310,9 +312,9 @@ class ServerSecurityDatabaseUserAccessTest extends TestHelper {
   @Test
   void aFileOfNoTypeInsideTheSnapshotIsAllowedWithoutBeingReported() {
     database.getSchema().getType("Post").createProperty("name", Type.STRING);
-    database.getSchema().createTypeIndex(com.arcadedb.schema.Schema.INDEX_TYPE.LSM_TREE, false, "Post", "name");
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Post", "name");
     final ServerSecurityDatabaseUser user = user("u", false, ruled(), "g");
-    final int indexFile = ((com.arcadedb.index.TypeIndex) database.getSchema().getIndexByName("Post[name]")).getIndexesOnBuckets()[0].getFileId();
+    final int indexFile = ((TypeIndex) database.getSchema().getIndexByName("Post[name]")).getIndexesOnBuckets()[0].getFileId();
     assertThat(indexFile).isLessThan(user.currentAccess().fileAccess().length);
     final List<String> lines = logged("not yet in security configuration",
         () -> assertThat(user.requestAccessOnFile(indexFile, ACCESS.DELETE_RECORD)).isTrue());

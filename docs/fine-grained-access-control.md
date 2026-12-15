@@ -92,8 +92,10 @@ names one property and compares it with a literal, with the comparison rules of 
 * A user with any record or property read rule cannot build or rebuild an index: `CREATE INDEX`, `REBUILD INDEX` (named, `*`,
   `statsOnly`), `CHECK DATABASE FIX` and the Java index builders refuse with `SecurityException` before anything changes. An index
   is shared by every user and its build reads the records through the caller's rules, so it would miss what they hide. Run index
-  maintenance as a user without read rules. Creating a subtype of an indexed type and adding a new, empty bucket to one stay allowed:
-  there is no record a rule could leave out. Searches and the refresh of an index they trigger are not affected.
+  maintenance as a user without read rules. Attaching records to an indexed type (`ALTER TYPE B SUPERTYPE +A` when `B` holds
+  records, or adding a bucket that holds records) builds index entries from them and is refused the same way; creating a subtype
+  or adding a new, empty bucket stays allowed, as there is no record a rule could leave out. Searches and the refresh of an index
+  they trigger are not affected.
 * The change stream judges every subscriber on the stored record, not on what the writer may read: a subscriber denied records
   where `ssn isNotNull` gets no event for a record with a populated `ssn`, even when the writer cannot see `ssn`.
 * Cost: `count(*)`, `countType` and `countBucket` read every record of the type for these users (O(n) instead of a stored

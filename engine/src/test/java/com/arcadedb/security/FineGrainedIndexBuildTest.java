@@ -153,6 +153,33 @@ class FineGrainedIndexBuildTest {
   }
 
   @Test
+  void aPopulatedTypeIsNotAttachedUnderAnIndexedSupertypeByAUserWithReadRules() {
+    final DocumentType loose = database.getSchema().createDocumentType("Loose");
+    loose.createProperty("key", Type.STRING);
+    loose.createProperty("secret", Type.BOOLEAN);
+    database.transaction(() -> {
+      database.newDocument("Loose").set("key", "l-visible", "secret", false).save();
+      database.newDocument("Loose").set("key", "l-hidden", "secret", true).save();
+    });
+
+    PolicyTestUser.forDatabase(database).type("Loose", ALL, DENY_SECRET).bind();
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE Loose SUPERTYPE +Item").close()).satisfies(e -> {
+      boolean refused = false;
+      for (Throwable t = e; t != null; t = t.getCause())
+        refused |= t instanceof SecurityException;
+      assertThat(refused).as("a SecurityException in %s", e).isTrue();
+    });
+
+    PolicyTestUser.unbind(database);
+    assertThat(database.getSchema().getType("Loose").isSubTypeOf("Item")).isFalse();
+    assertOriginalIndexesComplete();
+    // attached by a user without rules, both rows are in the supertype's index
+    database.command("sql", "ALTER TYPE Loose SUPERTYPE +Item").close();
+    assertThat(entries("Item[key]", "l-visible")).isEqualTo(1);
+    assertThat(entries("Item[key]", "l-hidden")).isEqualTo(1);
+  }
+
+  @Test
   void aUserWithoutReadRulesStillBuildsCompleteIndexes() {
     database.command("sql", "CREATE INDEX ON Item (code) NOTUNIQUE").close();
     database.command("sql", "REBUILD INDEX `Item[key]`").close();

@@ -25,6 +25,10 @@ import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -175,24 +179,24 @@ class PropertyConditionTest extends TestHelper {
 
   @Test
   void instantsOfDifferentClassesAreComparable() {
-    final java.util.Date date = new java.util.Date(0);
-    assertThat(PropertyCondition.comparable(date, java.time.LocalDateTime.of(2026, 1, 1, 0, 0))).isTrue();
-    assertThat(PropertyCondition.comparable(java.util.Calendar.getInstance(), date)).isTrue();
-    assertThat(PropertyCondition.comparable(java.time.Instant.EPOCH, java.util.Calendar.getInstance())).isTrue();
+    final Date date = new Date(0);
+    assertThat(PropertyCondition.comparable(date, LocalDateTime.of(2026, 1, 1, 0, 0))).isTrue();
+    assertThat(PropertyCondition.comparable(Calendar.getInstance(), date)).isTrue();
+    assertThat(PropertyCondition.comparable(Instant.EPOCH, Calendar.getInstance())).isTrue();
     assertThat(PropertyCondition.comparable(1, null)).isFalse();
   }
 
   @Test
   void temporalValuesAreComparableWithEachOther() {
-    final java.time.LocalDateTime now = java.time.LocalDateTime.of(2026, 1, 1, 0, 0);
+    final LocalDateTime now = LocalDateTime.of(2026, 1, 1, 0, 0);
     final MutableDocument d = doc().set("t", now);
     assertThat(new PropertyCondition("t", Operator.LT, now.plusDays(1)).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
     assertThat(new PropertyCondition("t", Operator.GT, now.plusDays(1)).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
     assertThat(new PropertyCondition("t", Operator.EQ, "2026-01-01").evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
-    assertThat(PropertyCondition.comparable(new java.util.Date(), new java.util.Date())).isTrue();
-    assertThat(PropertyCondition.comparable(new java.util.Date(), "x")).isFalse();
-    assertThat(PropertyCondition.comparable(java.util.List.of(), java.util.List.of())).isTrue();
-    assertThat(PropertyCondition.comparable(java.util.List.of(), 1)).isFalse();
+    assertThat(PropertyCondition.comparable(new Date(), new Date())).isTrue();
+    assertThat(PropertyCondition.comparable(new Date(), "x")).isFalse();
+    assertThat(PropertyCondition.comparable(List.of(), List.of())).isTrue();
+    assertThat(PropertyCondition.comparable(List.of(), 1)).isFalse();
     assertThat(PropertyCondition.comparable(null, 1)).isFalse();
   }
 }
