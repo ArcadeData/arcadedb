@@ -24,6 +24,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -239,6 +241,18 @@ public final class SecurityHelper {
       return false;
     final SecurityDatabaseUser user = context.getCurrentUser();
     return user != null && user.hasRecordReadPolicies();
+  }
+
+  /** Filters RID-only candidates after the caller has checked access to the index and its buckets. */
+  public static boolean isRecordReadable(final DatabaseInternal database, final RID rid) {
+    if (!hasFineGrainedReadRules(database))
+      return true;
+    try {
+      database.lookupByRID(rid, true);
+      return true;
+    } catch (final RecordNotFoundException ignored) {
+      return false;
+    }
   }
 
   private static final String FINE_GRAINED_PLAN_KEY = "\u0000fine-grained-read";

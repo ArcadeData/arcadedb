@@ -21,6 +21,7 @@ package com.arcadedb.security;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -115,6 +116,15 @@ class FineGrainedRecordAccessTest {
       names.add(rs.next().getProperty("name"));
     rs.close();
     return names;
+  }
+
+  @Test
+  void indexCandidatesMustBeReadable() {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    assertThat(SecurityHelper.isRecordReadable(db, ridSecret)).isTrue();
+    restrict();
+    assertThat(SecurityHelper.isRecordReadable(db, ridSecret)).isFalse();
+    assertThat(SecurityHelper.isRecordReadable(db, ridA)).isTrue();
   }
 
   @Test
