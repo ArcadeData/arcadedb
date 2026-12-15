@@ -4095,18 +4095,17 @@ public class GraphEngine {
         throw RecordVetoedException.ofCreate(typeName);
       final RID newIdentity = newVertex.getIdentity();
 
+      // EACH EDGE IS CREATED ONCE, WITH ITS PROPERTIES (ISSUE #15443): A CREATE WITHOUT THEM FOLLOWED BY AN UPDATE CHANGED THE KEY OF A
+      // PARTITIONED EDGE TYPE ON A STORED RECORD, WHICH IS REFUSED, FAILED A MANDATORY PROPERTY AT THE FIRST SAVE, AND RAN THE UPDATE
+      // LISTENERS AND TRIGGERS ON AN EDGE THAT IS BEING CREATED
       for (Edge oe : outEdges) {
         // A SELF-LOOP NAMES THE OLD RID AS ITS DESTINATION TOO: RE-POINT IT AT THE NEW RECORD, WHICH IS THE ONLY
         // ENDPOINT LEFT. THE MATCHING ENTRY IN inEdges IS SKIPPED BELOW SO THE LOOP IS NOT RECREATED TWICE.
         final RID inV = oe.getIn().equals(oldIdentity) ? newIdentity : oe.getIn();
         if (oe instanceof LightEdge)
           newVertex.newLightEdge(oe.getTypeName(), inV);
-        else {
-          final MutableEdge e = newVertex.newEdge(oe.getTypeName(), inV);
-          final Map<String, Object> edgeProperties = oe.propertiesAsMap();
-          if (!edgeProperties.isEmpty())
-            e.set(edgeProperties).save();
-        }
+        else
+          newVertex.newEdge(oe.getTypeName(), inV, oe.propertiesAsMap());
       }
 
       // AN INCOMING EDGE MUST BE RECREATED FROM ITS ORIGINAL SOURCE VERTEX, NOT FROM newVertex: BUILDING IT FROM
@@ -4125,12 +4124,8 @@ public class GraphEngine {
         final Vertex outVertex = sourceVertices.computeIfAbsent(outV, rid -> rid.asVertex(true));
         if (ie instanceof LightEdge)
           outVertex.newLightEdge(ie.getTypeName(), newIdentity);
-        else {
-          final MutableEdge e = outVertex.newEdge(ie.getTypeName(), newIdentity);
-          final Map<String, Object> edgeProperties = ie.propertiesAsMap();
-          if (!edgeProperties.isEmpty())
-            e.set(edgeProperties).save();
-        }
+        else
+          outVertex.newEdge(ie.getTypeName(), newIdentity, ie.propertiesAsMap());
       }
 
       if (moveTx)
