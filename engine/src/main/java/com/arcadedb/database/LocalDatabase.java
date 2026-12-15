@@ -4850,6 +4850,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   private boolean closeSteps(final boolean drop, final boolean keepRegistration) {
+    try {
+      executeCallbacks(CALLBACK_EVENT.DB_CLOSING);
+    } catch (final Throwable e) {
+      LogManager.instance().log(this, Level.WARNING, "Error on executing the closing callbacks of database '%s'", e, name);
+    }
+
     // Graceful async drain FIRST, with the caller's interrupt flag INTACT so an interrupted caller bails
     // this wait fast; the warning distinguishes an interrupt from a real timeout.
     if (async != null) {
