@@ -89,6 +89,32 @@ class CypherApocNeighborsIssue14012Test extends TestHelper {
   }
 
   @Test
+  void byhopRefusesADistanceAboveItsRowCapInsteadOfAnsweringFewerHops() {
+    assertThatThrownBy(() -> values("CALL apoc.neighbors.byhop(a, 'R>', 100001) YIELD nodes RETURN size(nodes) AS v")).isInstanceOf(RuntimeException.class)
+        .hasMessageContaining("100000");
+    assertThatThrownBy(() -> values("CALL apoc.neighbors.byhop.count(a, '', 100001) YIELD value RETURN value AS v")).isInstanceOf(RuntimeException.class);
+    assertThat(values("CALL apoc.neighbors.byhop.count(a, 'R>', 100000) YIELD value RETURN size(value) AS v")).containsExactly(100000L);
+  }
+
+  @Test
+  void byhopOverALongChainFirstReachesEachNodeAtItsOwnHop() {
+    database.command("opencypher", "UNWIND range(1, 300) AS i CREATE (:CH {i: i})").close();
+    database.command("opencypher", "MATCH (x:CH), (y:CH) WHERE y.i = x.i + 1 CREATE (x)-[:NEXT]->(y)").close();
+    database.command("opencypher", "MATCH (x:CH {i: 1}), (y:CH {i: 300}) CREATE (x)-[:NEXT]->(y)").close();
+    try (final ResultSet rs = database.command("opencypher",
+        "MATCH (s:CH {i: 1}) CALL apoc.neighbors.byhop(s, 'NEXT>', 305) YIELD nodes RETURN [x IN nodes | x.i] AS v")) {
+      final List<List<Object>> hops = rs.stream().map(r -> r.<List<Object>>getProperty("v")).toList();
+      assertThat(hops).hasSize(305);
+      // hop 1 reaches 2 and 300, hop 2 reaches 3 and (from 300 there is nothing), then one new node per hop up to 299
+      assertThat(hops.get(0)).containsExactlyInAnyOrder(2L, 300L);
+      assertThat(hops.get(1)).containsExactly(3L);
+      assertThat(hops.get(297)).containsExactly(299L);
+      assertThat(hops.get(298)).isEmpty();
+      assertThat(hops.get(304)).isEmpty();
+    }
+  }
+
+  @Test
   void anEmptyListFilterFollowsNothingLikeAnEmptyString() {
     assertThat(values("CALL apoc.neighbors.tohop(a, [], 2) YIELD node RETURN node.n AS v")).isEmpty();
   }

@@ -41,7 +41,7 @@ import java.util.stream.Stream;
 abstract class AbstractNeighborsProcedure extends AbstractPathProcedure {
   enum Kind {TO_HOP, AT_HOP, BY_HOP}
 
-  /** byhop answers one row per hop, so a distance past this is read as this. */
+  /** byhop answers one row per hop, so a distance past this is refused: a result that left hops out would not be the one asked for. */
   private static final long MAX_DISTANCE = 100_000;
 
   private final String  name;
@@ -90,13 +90,15 @@ abstract class AbstractNeighborsProcedure extends AbstractPathProcedure {
     if (!(args[2] instanceof Number number) || number.doubleValue() != Math.rint(number.doubleValue()))
       throw new IllegalArgumentException(name + "(): distance must be a whole number, got " + args[2]);
     final long distance = number.longValue();
+    if (kind == Kind.BY_HOP && distance > MAX_DISTANCE)
+      throw new IllegalArgumentException(name + "(): distance " + distance + " is above the limit of " + MAX_DISTANCE + " hops (one result row per hop)");
     final Object filter = args[1];
     final boolean followsNothing = filter instanceof String text && text.isBlank() || filter instanceof java.util.Collection<?> list && list.isEmpty();
 
     final List<List<Vertex>> perHop = new ArrayList<>();
     if (distance > 0) {
       // a walk ends when a level reaches nothing, so a large distance costs nothing for tohop and athop; only byhop answers a row per hop
-      final long levels = Math.min(distance, kind == Kind.BY_HOP ? MAX_DISTANCE : Integer.MAX_VALUE);
+      final long levels = Math.min(distance, Integer.MAX_VALUE);
       if (followsNothing) {
         // an empty filter follows no relationship: every hop reaches nothing (byhop still answers one empty row per hop)
         if (kind == Kind.BY_HOP)
@@ -108,13 +110,20 @@ abstract class AbstractNeighborsProcedure extends AbstractPathProcedure {
         case TO_HOP -> perHop.add(walk(start, filters, 1, (int) levels, context));
         case AT_HOP -> perHop.add(walk(start, filters, (int) levels, (int) levels, context));
         case BY_HOP -> {
-          // the walk is node-global: the nodes it reports at min = max = level are the ones first reached there, and once a level
-          // reaches nothing every later one does too
-          boolean exhausted = false;
-          for (long level = 1; level <= levels; level++) {
-            final List<Vertex> reached = exhausted ? List.of() : walk(start, filters, (int) level, (int) level, context);
-            exhausted |= reached.isEmpty();
-            perHop.add(reached);
+          // one walk for every hop: it is node-global, so the nodes it reports after a level are the ones first reached there, and once the
+          // frontier runs dry every later hop is an empty row
+          final List<Vertex> reached = new ArrayList<>();
+          final int[] levelEnds = new int[(int) levels];
+          final int[] completed = { 0 };
+          collectReachableComponent(start, filters, 1, (int) levels, Integer.MAX_VALUE, reached, null,
+              size -> levelEnds[completed[0]++] = size, context);
+          int from = 0;
+          for (int level = 0; level < levels; level++) {
+            if (level < completed[0]) {
+              perHop.add(new ArrayList<>(reached.subList(from, levelEnds[level])));
+              from = levelEnds[level];
+            } else
+              perHop.add(List.of());
           }
         }
         }

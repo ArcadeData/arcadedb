@@ -19,10 +19,13 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.opencypher.procedures.db.DbAwaitIndexes;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for GitHub issue #13468: {@code CALL db.awaitIndexes()}, which a Neo4j client calls after {@code CREATE INDEX}, was
@@ -43,5 +46,10 @@ class CypherAwaitIndexesIssue13468Test extends TestHelper {
     try (final ResultSet rs = database.query("opencypher", "MATCH (n:Idx13468 {p: 7}) RETURN count(n) AS c")) {
       assertThat(rs.next().<Long>getProperty("c")).isEqualTo(1L);
     }
+  }
+
+  @Test
+  void aDirectCallWithTooManyArgumentsIsRefused() {
+    assertThatThrownBy(() -> new DbAwaitIndexes().execute(new Object[] { 1L, 2L }, null, null)).isInstanceOf(CommandSemanticException.class);
   }
 }

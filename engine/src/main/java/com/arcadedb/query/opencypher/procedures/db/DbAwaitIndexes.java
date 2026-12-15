@@ -62,6 +62,7 @@ public class DbAwaitIndexes implements CypherProcedure {
 
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
+    validateArgs(args);
     return Stream.empty();
   }
 }
