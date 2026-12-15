@@ -70,12 +70,14 @@ final class PlanEntries {
   }
 
   /** Follows a tracked line to its newest run: recovered when that run is not worse than the recorded baseline. Never touches worse*. */
-  static void follow(final JSONObject entry, final Point newest, final boolean statusLine) {
+  static void follow(final JSONObject entry, final Point newest, final LineKey key) {
+    final boolean statusLine = LineKey.STATUS.equals(key.metric());
+    final double minBand = Rule.minBand(key);
     final Point recorded = recordedBaseline(entry, newest.trigger());
     final boolean judged = statusLine || newest.valid();
-    final boolean recovered = judged && Rule.compare(recorded, newest) != Verdict.Kind.WORSE;
+    final boolean recovered = judged && Rule.compare(recorded, newest, minBand) != Verdict.Kind.WORSE;
     final boolean metric = !Double.isNaN(recorded.median()) && !Double.isNaN(newest.median());
-    setLast(entry, newest, metric ? Rule.change(recorded, newest) : Double.NaN, metric ? Rule.band(recorded, newest) : Double.NaN, recovered,
+    setLast(entry, newest, metric ? Rule.change(recorded, newest) : Double.NaN, metric ? Rule.band(recorded, newest, minBand) : Double.NaN, recovered,
         recovered ? entry.getInt("streak", 0) + 1 : 0);
   }
 
