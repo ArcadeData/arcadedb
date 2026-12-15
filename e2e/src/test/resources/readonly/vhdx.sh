@@ -27,9 +27,14 @@ mount_ntfs() {
 mkdir -p /mnt/vhdx
 qemu-img create -q -f vhdx /tmp/disk.vhdx 200M || exit 1
 qemu-nbd --connect=$NBD --format=vhdx /tmp/disk.vhdx || exit $MOUNT_UNSUPPORTED
-# the size is given: mkntfs cannot always read it from an nbd device that was attached a moment ago (200M of 512-byte sectors)
-echo "NBD-SIZE $(blockdev --getsize64 $NBD 2>&1)"
-mkntfs -F -Q $NBD 409600 >/dev/null || { qemu-nbd --disconnect $NBD >/dev/null; exit $MOUNT_UNSUPPORTED; }
+# the kernel reports the size a moment after the attach: wait for it, mkntfs cannot read a device that still reports 0
+i=0
+while [ "$(blockdev --getsize64 $NBD 2>/dev/null)" = 0 ] && [ $i -lt 20 ]; do
+  i=$((i + 1))
+  sleep 0.5
+done
+echo "NBD-SIZE $(blockdev --getsize64 $NBD 2>&1) sys=$(cat /sys/block/nbd0/size 2>&1) pid=$(cat /sys/block/nbd0/pid 2>&1)"
+mkntfs -F -Q $NBD >/dev/null || { qemu-nbd --disconnect $NBD >/dev/null; exit $MOUNT_UNSUPPORTED; }
 mount_ntfs rw || { qemu-nbd --disconnect $NBD >/dev/null; exit $MOUNT_UNSUPPORTED; }
 cp -a /data/. /mnt/vhdx/ && umount /mnt/vhdx || exit 1
 qemu-nbd --disconnect $NBD >/dev/null || exit 1
