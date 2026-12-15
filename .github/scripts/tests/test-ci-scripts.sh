@@ -3035,10 +3035,20 @@ if grep -qE '^  merge_group:' .github/workflows/mvn-test.yml; then
 else
     fail "mvn-test.yml runs on merge_group so a merge queue tests the merge result (#9850)" "no merge_group trigger"
 fi
-if grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" .github/workflows/mvn-test.yml; then
+# cancel-in-progress may name only the events whose runs a newer commit supersedes (a PR's own pushes,
+# pushes to main since #14783): an expression made of nothing but `github.event_name == 'pull_request'`
+# and `github.event_name == 'push'` terms joined by `||`, so a merge_group entry is never cancelled.
+cancel_line=$(grep -E '^  cancel-in-progress:' .github/workflows/mvn-test.yml | head -n 1)
+cancel_expr=""
+if [[ $cancel_line == *'${{'*'}}'* ]]; then
+    cancel_expr=${cancel_line#*'${{'}
+    cancel_expr=${cancel_expr%'}}'*}
+fi
+cancel_rest=$(sed -E "s/github\.event_name == '(pull_request|push)'//g; s/\|\|//g; s/[[:space:]]//g" <<<"$cancel_expr")
+if [[ $cancel_expr == *"github.event_name == 'pull_request'"* && -z $cancel_rest ]]; then
     pass "merge_group runs are never cancelled in progress (#9850)"
 else
-    fail "merge_group runs are never cancelled in progress (#9850)" "cancel-in-progress is not limited to pull_request"
+    fail "merge_group runs are never cancelled in progress (#9850)" "cancel-in-progress is not limited to pull_request and push: $cancel_line"
 fi
 
 # The release SBOMs must carry the fields BSI TR-03183-2 and the NTIA minimum elements ask for. A

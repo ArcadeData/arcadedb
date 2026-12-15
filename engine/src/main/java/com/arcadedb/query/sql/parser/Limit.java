@@ -81,6 +81,20 @@ public class Limit extends SimpleNode {
   }
 
   /**
+   * The value of this LIMIT as a planner may use it as a hint: {@link #getValue(CommandContext)}, or 0 (no limit) when the value is
+   * not known yet. A script plans each statement before its LET statements run, so {@code LIMIT $y} reads null while the statement
+   * is planned (issue #14675). The {@code LimitExecutionStep} reads the value again when the statement runs, and refuses one that
+   * is still not a number then.
+   */
+  public int getPlanningValue(final CommandContext context) {
+    try {
+      return getValue(context);
+    } catch (final RuntimeException e) {
+      return 0;
+    }
+  }
+
+  /**
    * Whether this clause truncates the result to nothing, decidable from the statement alone: {@code LIMIT 0}, the
    * other common spelling of a schema probe. A limit that resolves through a bound parameter or an expression is
    * deliberately not folded - its value belongs to one execution, and the plan is reused across them.

@@ -23,6 +23,12 @@ function openRecordEditor(rid, type, properties, source) {
     showGraphRecordEditor();
 }
 
+// A lightweight edge has no record: the graph shows it under its element id, #<bucket>:-1/<out>/<in> (issue #14915), which no
+// UPDATE or DELETE FROM can address, and it holds no properties to edit. Its editor offers no write.
+function isRecordWritable(rid) {
+  return String(rid).indexOf("/") < 0;
+}
+
 // The text a stored value is shown as in the form. A null is an empty field, an object or an array is pretty-printed JSON.
 // Line breaks are normalized to LF because a field cannot hold anything else (a textarea turns CRLF and a lone CR into LF),
 // so an untouched multi-line value compares equal to what the field reads back and is not rewritten by a Save. Editing
@@ -46,6 +52,7 @@ function renderRecordEditorContent() {
   var type = globalRecordEditorState.type;
   var properties = globalRecordEditorState.properties;
   var source = globalRecordEditorState.source;
+  var writable = isRecordWritable(rid);
 
   var html = "";
 
@@ -87,16 +94,19 @@ function renderRecordEditorContent() {
       html += "<input type='text' class='form-control record-editor-field' data-prop='" + escapeHtml(p) + "' value='" + escapeHtml(displayValue) + "'" + (isMetadata ? " disabled" : "") + " />";
     html += "</div>";
   }
-  html += "<button class='btn btn-sm btn-outline-secondary w-100 mt-1'" + studioAction("addPropertyToRecord") + "><i class='fa fa-plus'></i> Add Property</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-outline-secondary w-100 mt-1'" + studioAction("addPropertyToRecord") + "><i class='fa fa-plus'></i> Add Property</button>";
   html += "</div>";
 
   // Action buttons
   html += "<div class='record-editor-buttons'>";
-  html += "<button class='btn btn-sm btn-primary'" + studioAction("saveRecordEditor") + "><i class='fa fa-save'></i> Save</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-primary'" + studioAction("saveRecordEditor") + "><i class='fa fa-save'></i> Save</button>";
   html += "<button class='btn btn-sm btn-secondary'" + studioAction("cancelRecordEditor") + ">Cancel</button>";
   if (source === "table")
     html += "<button class='btn btn-sm btn-outline-primary'" + studioAction("showRecordInGraph") + "><i class='fa fa-project-diagram'></i> Graph</button>";
-  html += "<button class='btn btn-sm btn-outline-danger ms-auto'" + studioAction("deleteRecord") + "><i class='fa fa-trash'></i> Delete</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-outline-danger ms-auto'" + studioAction("deleteRecord") + "><i class='fa fa-trash'></i> Delete</button>";
   html += "</div>";
 
   // Graph appearance + actions (only for graph source)
