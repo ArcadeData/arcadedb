@@ -294,6 +294,29 @@ public final class CypherFunctionRegistry {
     register(new CollToSet());
     register(new CollUnion());
     register(new CollUnionAll());
+    register(new CollContains());
+    register(new CollContainsAll());
+    register(new CollContainsDuplicates());
+    register(new CollDuplicates());
+    register(new CollDuplicatesWithCount());
+    register(new CollOccurrences());
+    register(new CollDisjunction());
+    register(new CollFill());
+    register(new CollFrequencies());
+    register(new CollFrequenciesAsMap());
+    register(new CollInsertAll());
+    register(new CollIntersection());
+    register(new CollIsEqualCollection());
+    register(new CollPairWithOffset());
+    register(new CollPairs());
+    register(new CollPartition());
+    register(new CollRemoveAll());
+    register(new CollSet());
+    register(new CollSubtract());
+    register(new CollZip());
+    register(new CollStdev());
+    register(new CollSumLongs());
+    register(new CollRunningTotal());
   }
 
   private static void registerTextFunctions() {
@@ -337,6 +360,13 @@ public final class CypherFunctionRegistry {
     register(new MapFromLists());
     register(new MapFromPairs());
     register(new MapSetKey());
+    register(new MapFromValues());
+    register(new MapSetValues());
+    register(new MapSetPairs());
+    register(new MapSetLists());
+    register(new MapSetEntry());
+    register(new MapGet());
+    register(new MapMget());
     register(new MapRemoveKey());
     register(new MapRemoveKeys());
     register(new MapClean());

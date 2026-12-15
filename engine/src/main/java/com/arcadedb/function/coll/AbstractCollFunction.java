@@ -25,8 +25,11 @@ import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -97,5 +100,71 @@ public abstract class AbstractCollFunction implements StatelessFunction {
     final List<Object> result = new ArrayList<>();
     addDistinct(new HashSet<>(), result, source);
     return result;
+  }
+
+  /** The canonical keys of the values of a list, null included, so 1 and 1.0 are one key as under Cypher's {@code =}. */
+  protected static Set<Object> keysOf(final List<Object> source) {
+    final Set<Object> keys = new HashSet<>();
+    for (final Object element : source)
+      keys.add(DistinctNumericKey.canonicalize(element));
+    return keys;
+  }
+
+  /** How many times each canonical value appears in a list. */
+  protected static Map<Object, Long> countsOf(final List<Object> source) {
+    final Map<Object, Long> counts = new HashMap<>();
+    for (final Object element : source)
+      counts.merge(DistinctNumericKey.canonicalize(element), 1L, Long::sum);
+    return counts;
+  }
+
+  /** For each distinct canonical value in order of first appearance: {first value seen, count}. */
+  protected static Map<Object, Object[]> frequencyOf(final List<Object> source) {
+    final Map<Object, Object[]> frequencies = new LinkedHashMap<>();
+    for (final Object element : source) {
+      final Object[] entry = frequencies.computeIfAbsent(DistinctNumericKey.canonicalize(element), key -> new Object[] { element, 0L });
+      entry[1] = (Long) entry[1] + 1;
+    }
+    return frequencies;
+  }
+
+  /** The values of {@code first} each paired with the value of {@code second} at the same position, null past its end; empty when either is empty. */
+  protected static List<Object> zip(final List<Object> first, final List<Object> second) {
+    if (first.isEmpty() || second.isEmpty())
+      return new ArrayList<>();
+    final List<Object> result = new ArrayList<>(first.size());
+    for (int i = 0; i < first.size(); i++) {
+      final List<Object> pair = new ArrayList<>(2);
+      pair.add(first.get(i));
+      pair.add(i < second.size() ? second.get(i) : null);
+      result.add(pair);
+    }
+    return result;
+  }
+
+  /** A whole-number argument; a null one is refused, as the INTEGER parameters of APOC's functions are. */
+  protected long requireLong(final Object value, final String argumentName) {
+    if (value == null)
+      throw new CommandSemanticException(getName() + "(): the " + argumentName + " cannot be null");
+    return CypherFunctionHelper.requireWholeNumberArgument(value, getName(), argumentName);
+  }
+
+  /** The numbers of a list; a null element is refused, as APOC does. */
+  protected List<Number> numbers(final List<Object> list) {
+    final List<Number> numbers = new ArrayList<>(list.size());
+    for (final Object item : list) {
+      if (item == null)
+        throw new CommandSemanticException(getName() + "(): the list cannot hold null");
+      numbers.add(CypherFunctionHelper.requireNumberArgument(item, getName()));
+    }
+    return numbers;
+  }
+
+  /** A whole double that a long holds exactly as the long, any other (NaN, infinite, fractional, or 2^63 and beyond) as the double. */
+  protected static Object wholeOrDouble(final double value) {
+    // -2^63 <= value < 2^63: the range where the cast to long is exact (2^63 itself saturates to Long.MAX_VALUE, which is another number)
+    if (value >= -0x1p63 && value < 0x1p63 && value == (long) value)
+      return (long) value;
+    return value;
   }
 }
