@@ -311,18 +311,73 @@ class CypherTemporalClockTest extends TestHelper {
     }
   }
 
-  // Regression: #15230
+  // Regression: #15230, #15389
+  /**
+   * The transaction clock is the instant the transaction began at, as in Neo4j, not the one of the first statement that read a clock:
+   * a later statement's own clock is later than it. Only the FIRST statement of the transaction answers it as its statement clock.
+   */
   @Test
-  void aStatementThatReadNoClockDoesNotPinTheTransactionClock() throws InterruptedException {
+  void aLaterStatementReadsItsOwnClockAfterTheTransactionClock() throws InterruptedException {
     database.begin();
     database.command("opencypher", "CREATE (:Plain {n: 1})").close();
     waitForTheClockToMove();
-    final Object second = row("RETURN datetime() AS v").getProperty("v");
+    final Result second = row("RETURN datetime() AS v, datetime.transaction() < datetime() AS later");
     waitForTheClockToMove();
     final Object transaction = row("RETURN datetime.transaction() AS v").getProperty("v");
     database.rollback();
 
-    assertThat(transaction).isEqualTo(second);
+    assertThat(second.<Boolean>getProperty("later")).isTrue();
+    assertThat(transaction).isNotEqualTo(second.getProperty("v"));
+  }
+
+  // Regression: #15389
+  /**
+   * Every wall-clock reading of the transaction is inside the window of the transaction clock, whatever reads it: an openCypher
+   * function that does not go through the statement clock ({@code apoc.date.currentTimestamp()}), SQL {@code sysdate()} run in the same
+   * transaction, and the application writing {@code System.currentTimeMillis()} through the Java API.
+   */
+  @Test
+  void aRowStampedByAnyWallClockOfTheTransactionIsInsideTheWindowOfTheTransactionClock() throws InterruptedException {
+    database.command("sql", "CREATE VERTEX TYPE Stamp").close();
+    final String inside = "MATCH (e:Stamp) RETURN count(e) AS total, sum(CASE WHEN e.ms >= datetime.transaction().epochMillis THEN 1 ELSE 0 END) AS c";
+
+    database.begin();
+    database.command("opencypher", "CREATE (e:Stamp {ms: apoc.date.currentTimestamp()})").close();
+    waitForTheClockToMove();
+    final Result apoc = row(inside);
+    database.rollback();
+
+    database.begin();
+    database.command("sql", "INSERT INTO Stamp SET ms = sysdate().asLong()").close();
+    waitForTheClockToMove();
+    final Result sql = row(inside);
+    database.rollback();
+
+    database.begin();
+    database.newVertex("Stamp").set("ms", System.currentTimeMillis()).save();
+    waitForTheClockToMove();
+    final Result api = row(inside);
+    database.rollback();
+
+    for (final Result result : new Result[] { apoc, sql, api }) {
+      assertThat(result.<Number>getProperty("total").longValue()).isEqualTo(1L);
+      assertThat(result.<Number>getProperty("c").longValue()).isEqualTo(1L);
+    }
+  }
+
+  // Regression: #15389
+  /** The transaction clock is fixed when the transaction begins, so a statement run later in it never moves it. */
+  @Test
+  void theTransactionClockIsTheBeginOfTheTransaction() throws InterruptedException {
+    final long before = System.currentTimeMillis();
+    database.begin();
+    waitForTheClockToMove();
+    final long first = row("RETURN datetime.transaction().epochMillis AS v").<Number>getProperty("v").longValue();
+    final long statement = row("RETURN datetime().epochMillis AS v").<Number>getProperty("v").longValue();
+    database.rollback();
+
+    assertThat(first).isGreaterThanOrEqualTo(before);
+    assertThat(statement).isGreaterThan(first);
   }
 
   // Regression: #15230

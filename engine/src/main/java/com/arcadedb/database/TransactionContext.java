@@ -76,6 +76,7 @@ import com.arcadedb.utility.RidHashSet;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -500,6 +501,12 @@ public class TransactionContext implements Transaction {
   // so that a nested transaction (a context of its own) can never share a value with the one it is nested in.
   private static final AtomicLong                    BEGIN_SEQUENCE        = new AtomicLong();
   private       long                                 beginSequence         = -1;
+  // #15389: the wall-clock instant this transaction began at, the transaction clock of openCypher (datetime.transaction()): every
+  // wall-clock reading of the transaction, whatever its language or function, is at or after it, as in Neo4j
+  private       Instant                              beginInstant;
+  // #15389: the statements begun in this transaction (beginStatement() outside another statement), so the first one can be told apart:
+  // in Neo4j its statement clock is the transaction clock
+  private       int                                  statementsBegun;
   // ISSUE #11713: THE COMMITS PUBLISHED WHEN THIS TRANSACTION BEGAN, SEE getPublishedCommitsAtBegin(), AND HOW MANY OF THE ONES
   // PUBLISHED SINCE WERE TRANSACTIONS NESTED IN IT, SEE getNestedPublications()
   private       long                                 publishedCommitsAtBegin = -1;
@@ -666,6 +673,8 @@ public class TransactionContext implements Transaction {
     if (unidirectionalEdgeChanges != null)
       unidirectionalEdgeChanges.transactionEnded();
     beginSequence = BEGIN_SEQUENCE.incrementAndGet();
+    beginInstant = Instant.now();
+    statementsBegun = 0;
     indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequence();
     publishedCommitsAtBegin = database.getTransactionManager().getPublishedCommits();
     nestedPublications = 0;
@@ -1230,6 +1239,8 @@ public class TransactionContext implements Transaction {
    * {@link GlobalConfiguration#TX_STATEMENT_SAVEPOINT_MAX_ENTRIES} disables them
    */
   public StatementSavepoint beginStatement() {
+    if (statement == null && status == STATUS.BEGUN)
+      ++statementsBegun;
     if (statement != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
       return null;
     StatementSavepoint savepoint = pooledStatement;
@@ -1238,6 +1249,24 @@ public class TransactionContext implements Transaction {
     savepoint.begin(statementJournalLimit);
     statement = savepoint;
     return savepoint;
+  }
+
+  /**
+   * The wall-clock instant this transaction began at, or {@code null} before the first {@link #begin}. It is the openCypher
+   * transaction clock ({@code datetime.transaction()}): fixed when the transaction begins, as in Neo4j, so every wall-clock reading
+   * taken in the transaction, by any statement, language or function, is at or after it (issue #15389).
+   */
+  public Instant getBeginInstant() {
+    return beginInstant;
+  }
+
+  /**
+   * Whether no statement but the one running, if any, has begun in this transaction: a statement run after {@link #begin} through
+   * {@link #beginStatement} is counted, a statement it runs is not. In Neo4j the statement clock of the first statement of a
+   * transaction is the transaction clock (issue #15389).
+   */
+  public boolean isInFirstStatement() {
+    return statementsBegun <= 1;
   }
 
   /** The savepoint of the statement running in this transaction, or null. */
