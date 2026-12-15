@@ -1370,9 +1370,13 @@ public class RemoteHttpComponent extends RWLockContext {
 
   /**
    * A database name as one segment of a URL path: a space, a quote or a '#', '?' or ';' inside a name the server accepts
-   * would otherwise end the path early or make the request URI invalid.
+   * would otherwise end the path early or make the request URI invalid. A space is written as {@code %20}: the '+' that
+   * {@link URLEncoder} writes for it means a space in a query string only, in a path the server reads it as a plus sign.
+   * No name gives no segment, which leaves the answer to the server as before.
    */
   static String pathSegment(final String name) {
+    if (name == null)
+      return null;
     return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
   }
 
