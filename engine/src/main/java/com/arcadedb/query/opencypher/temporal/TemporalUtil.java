@@ -569,6 +569,25 @@ public final class TemporalUtil {
   }
 
   /**
+   * Reads {@code propertyName} from {@code document} as {@link #convertFromStorage(Document, String)} would once the schema declares
+   * the property as {@code declaredType} ({@code null}: undeclared), without the declaration being in place. The stored value does
+   * not depend on the declaration, only its reading does, and only through the three cases of that method: a zoned datetime keeps
+   * its zone on an undeclared or ZONED_DATETIME property, legacy temporal text is restored on an undeclared one, and a DATE read
+   * back as an instant is the day. A schema change that must refuse what the stored records hold asks this BEFORE it changes
+   * anything, so a refusal has nothing to undo (issue #15506).
+   */
+  public static Object convertFromStorage(final Document document, final String propertyName, final Type declaredType) {
+    final Object value = document.get(propertyName);
+    if (value instanceof ZonedDateTime zoned && (declaredType == null || declaredType == Type.ZONED_DATETIME))
+      return new CypherDateTime(zoned);
+    if (value instanceof String text)
+      return declaredType == null && mayBeTemporalString(text) && isLegacyTemporalText(document) ? parseLegacyText(text) : text;
+    if (declaredType == Type.DATE && isDateReadAsInstant(value))
+      return new CypherDate(LocalDate.ofEpochDay(DateUtils.dateToEpochDays(value)));
+    return convertFromStorage(value);
+  }
+
+  /**
    * The value of {@code propertyName} as the Cypher type its schema declares: a property declared DATE that
    * {@code arcadedb.dateImplementation} read back as a {@code java.util.Date}, a {@code java.util.Calendar} or a
    * {@code LocalDateTime} is the {@link CypherDate} of that day, so it compares with a {@code date()} literal under every
