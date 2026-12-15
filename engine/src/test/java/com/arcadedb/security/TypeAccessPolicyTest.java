@@ -93,6 +93,12 @@ class TypeAccessPolicyTest extends TestHelper {
     assertThat(p.isTrivial()).isTrue();
     assertThat(p.hasRecordReadRules()).isFalse();
     assertThat(p.canRead(doc())).isTrue();
+
+    // no read access and no rule: nothing is readable, but there is no rule to evaluate per record either
+    final TypeAccessPolicy none = policy(false);
+    assertThat(none.hasRecordReadRules()).isFalse();
+    assertThat(none.grantsRead()).isFalse();
+    assertThat(none.canRead(doc())).isFalse();
   }
 
   @Test
@@ -195,6 +201,19 @@ class TypeAccessPolicyTest extends TestHelper {
   }
 
   @Test
+  void aMalformedPrivilegeIsRefusedWithTheReasonTheAdministratorCanAct() {
+    final String[][] cases = {
+        { "{\"effect\":\"deny\",\"action\":\"drop\"}", "unknown 'action' 'drop'" },
+        { "{\"effect\":\"deny\",\"action\":\"readProperty\"}", "'readProperty' needs a 'properties' array" },
+        { "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":null}", "'readProperty' needs a 'properties' array" },
+        { "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[1]}", "'properties' must hold non-empty names" },
+        { "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"\"]}", "'properties' must hold non-empty names" },
+        { "{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":null}", "'where' must be an object" } };
+    for (final String[] c : cases)
+      assertThatThrownBy(() -> policy(true, c[0])).as(c[0]).isInstanceOf(IllegalArgumentException.class).hasMessageContaining(c[1]);
+  }
+
+  @Test
   void theMaskDependsOnTheMatchingRulesNotOnThePropertyNamesOfTheRecord() {
     final TypeAccessPolicy p = policy(true, "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"name\"]}");
     // a schemaless record may carry any names: the masks stay one
@@ -220,6 +239,24 @@ class TypeAccessPolicyTest extends TestHelper {
     // interning the same mask twice is one id; a mask that hides nothing in particular is not the denyAll one
     assertThat(HiddenProperties.intern(mask)).isEqualTo(HiddenProperties.intern(p.maskOf(doc().set("zz", 1)))).isNotEqualTo((char) 0);
     assertThat(p.maskIdOf(doc().set("a", 1))).isEqualTo(HiddenProperties.intern(mask));
+  }
+
+  @Test
+  void aNewMaskGetsItsOwnIdOnceAndTheIdsFailClosedWhenUsedUp() {
+    // a name no other test uses, so this is the first time the mask is interned in this JVM
+    final String name = "never-interned-" + System.nanoTime();
+    final PropertyMask mask = new PropertyMask(false, false, Set.of(), false, Set.of(name));
+    final char id = HiddenProperties.intern(mask);
+    assertThat(id).isNotEqualTo((char) 0).isNotEqualTo(HiddenProperties.HIDE_ALL);
+    assertThat(HiddenProperties.hides(id, name)).isTrue();
+    assertThat(HiddenProperties.hides(id, "other")).isFalse();
+    assertThat(HiddenProperties.intern(new PropertyMask(false, false, Set.of(), false, Set.of(name)))).isEqualTo(id);
+
+    // the last usable slot keeps its id; past it every mask hides everything, and a slot never wraps onto an id in use
+    assertThat(HiddenProperties.idFor(1)).isEqualTo((char) 1);
+    assertThat(HiddenProperties.idFor(Character.MAX_VALUE - 1)).isEqualTo((char) (Character.MAX_VALUE - 1));
+    assertThat(HiddenProperties.idFor(Character.MAX_VALUE)).isEqualTo(HiddenProperties.HIDE_ALL);
+    assertThat(HiddenProperties.idFor(Character.MAX_VALUE + 2)).isEqualTo(HiddenProperties.HIDE_ALL);
   }
 
   private static final String DENY_SSN_OF_VIP =
@@ -316,6 +353,22 @@ class TypeAccessPolicyTest extends TestHelper {
         assertThat(mask.hides("p" + probe)).isEqualTo(probe == set);
       }
     }
+
+    // past the key with grants: the whitelist and a conditional grant still apply
+    final String[] whitelist = new String[66];
+    whitelist[0] = "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"name\"]}";
+    whitelist[1] = "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"phone\"],\"where\":{\"property\":\"consent\",\"operator\":\"=\",\"value\":true}}";
+    for (int i = 2; i < whitelist.length; i++)
+      whitelist[i] = "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"p" + i + "\"]}";
+    final TypeAccessPolicy large = policy(true, whitelist);
+    final char consented = large.maskIdOf(doc().set("consent", true));
+    assertThat(HiddenProperties.hides(consented, "name")).isFalse();
+    assertThat(HiddenProperties.hides(consented, "phone")).isFalse();
+    assertThat(HiddenProperties.hides(consented, "other")).isTrue();
+    assertThat(HiddenProperties.hides(consented, "p2")).isTrue();
+    assertThat(large.maskOf(doc().set("consent", false)).hides("phone")).isTrue();
+    assertThat(large.maskOf(doc()).hides("phone")).isTrue();
+    assertThat(large.maskOf(doc().set("consent", true)).hides("name")).isFalse();
 
     // 65 rules: past the key, evaluated in full every time
     final TypeAccessPolicy sixtyFive = flaggedDenies(65);

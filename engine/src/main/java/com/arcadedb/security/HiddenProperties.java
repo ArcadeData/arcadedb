@@ -54,14 +54,20 @@ public final class HiddenProperties {
       if (again != null)
         return again;
       final int next = masks.length;
-      if (next > MAX_MASKS)
+      final char id = idFor(next);
+      if (id == HIDE_ALL)
         return HIDE_ALL;
       final PropertyMask[] grown = Arrays.copyOf(masks, next + 1);
       grown[next] = mask;
       masks = grown;
-      IDS.put(mask, (char) next);
-      return (char) next;
+      IDS.put(mask, id);
+      return id;
     }
+  }
+
+  /** The id of the mask registered in slot {@code slot}: {@link #HIDE_ALL} once the ids are used up, never a wrap-around to an id in use. */
+  static char idFor(final int slot) {
+    return slot > MAX_MASKS ? HIDE_ALL : (char) slot;
   }
 
   /** Whether the mask with id {@code id} (not 0) hides {@code property}. */

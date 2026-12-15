@@ -122,6 +122,44 @@ class PropertyConditionTest extends TestHelper {
   }
 
   @Test
+  void anEmptyListMatchesNoPresentValueAndLeavesAMissingOneUnknown() {
+    final MutableDocument d = doc().set("level", "A");
+    assertThat(new PropertyCondition("level", Operator.IN, List.of()).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("level", Operator.NOT_IN, List.of()).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("missing", Operator.IN, List.of()).evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("missing", Operator.NOT_IN, List.of()).evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    // an array value is taken as the list
+    assertThat(new PropertyCondition("level", Operator.IN, new Object[] { "B", "A" }).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+  }
+
+  @Test
+  void aConditionWithoutAPropertyOperatorOrUsableValueIsRefused() {
+    assertThatThrownBy(() -> new PropertyCondition(null, Operator.EQ, 1)).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("needs a 'property'");
+    assertThatThrownBy(() -> new PropertyCondition("", Operator.EQ, 1)).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("needs a 'property'");
+    assertThatThrownBy(() -> new PropertyCondition("x", null, 1)).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("needs an 'operator'");
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"\",\"operator\":\"=\",\"value\":1}")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("needs a 'property'");
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"=\",\"value\":null}")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("needs a 'value'");
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"=\",\"value\":[1,2]}")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("needs a scalar 'value'");
+    assertThatThrownBy(() -> new PropertyCondition("x", Operator.LT, new Object[] { 1 })).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("needs a scalar 'value'");
+  }
+
+  @Test
+  void instantsOfDifferentClassesAreComparable() {
+    final java.util.Date date = new java.util.Date(0);
+    assertThat(PropertyCondition.comparable(date, java.time.LocalDateTime.of(2026, 1, 1, 0, 0))).isTrue();
+    assertThat(PropertyCondition.comparable(java.util.Calendar.getInstance(), date)).isTrue();
+    assertThat(PropertyCondition.comparable(java.time.Instant.EPOCH, java.util.Calendar.getInstance())).isTrue();
+    assertThat(PropertyCondition.comparable(1, null)).isFalse();
+  }
+
+  @Test
   void temporalValuesAreComparableWithEachOther() {
     final java.time.LocalDateTime now = java.time.LocalDateTime.of(2026, 1, 1, 0, 0);
     final MutableDocument d = doc().set("t", now);

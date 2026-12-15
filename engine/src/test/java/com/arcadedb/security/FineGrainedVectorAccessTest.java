@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Tag("vector")
 class FineGrainedVectorAccessTest {
@@ -80,6 +82,39 @@ class FineGrainedVectorAccessTest {
           PolicyTestUser.unbind(reopened);
         }
         assertThat(neighbours(reopened, 1)).containsExactly(0);
+      }
+    }
+  }
+
+  @Test
+  void aSearchRankingByAVectorTheUserMayNotReadIsRefused(@TempDir final Path directory) {
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("masked").toString()).setSecurity(db -> {
+    })) {
+      final Database db = factory.create();
+      try {
+        db.getSchema().createDocumentType("Doc").createProperty("vector", Type.ARRAY_OF_FLOATS);
+        db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA { 'dimensions': 3, 'similarity': 'COSINE' }");
+        db.transaction(() -> {
+          for (int i = 0; i < 4; i++)
+            db.newDocument("Doc").set("id", i, "vector", new float[] { 1, i, i * i }).save();
+        });
+
+        PolicyTestUser.forDatabase(db).type("Doc", new String[] { "readRecord" },
+            "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"vector\"]}").bind();
+        try {
+          // the ranking is by the stored vector, which the user may not read: the order alone would disclose it
+          assertThatThrownBy(() -> neighbours(db, 2)).satisfies(e -> {
+            boolean refused = false;
+            for (Throwable t = e; t != null; t = t.getCause())
+              refused |= t instanceof SecurityException;
+            assertThat(refused).as("a SecurityException in %s", e).isTrue();
+          });
+        } finally {
+          PolicyTestUser.unbind(db);
+        }
+        assertThat(neighbours(db, 1)).containsExactly(0);
+      } finally {
+        db.drop();
       }
     }
   }

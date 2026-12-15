@@ -45,6 +45,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -107,6 +108,43 @@ class FineGrainedRecordAccessTest {
 
   private void restrict() {
     PolicyTestUser.forDatabase(database).type("Post", ALL, DENY_SECRET).bind();
+  }
+
+  @Test
+  void theReadRulesAreSuspendedOnlyInsideTheBypassAndComeBackWhenNested() throws Exception {
+    assertThat(SecurityHelper.hasFineGrainedReadRules(database)).isFalse();
+    restrict();
+    assertThat(SecurityHelper.hasFineGrainedReadRules(database)).isTrue();
+
+    final boolean outer = SecurityHelper.suspendReadPolicy(database);
+    try {
+      assertThat(outer).isFalse();
+      assertThat(SecurityHelper.hasFineGrainedReadRules(database)).isFalse();
+      assertThat(database.lookupByRID(ridSecret, true).getIdentity()).isEqualTo(ridSecret);
+      final boolean inner = SecurityHelper.suspendReadPolicy(database);
+      assertThat(inner).isTrue();
+      SecurityHelper.restoreReadPolicy(database, inner);
+      // the inner restore leaves the outer bypass in force
+      assertThat(database.lookupByRID(ridSecret, true).getIdentity()).isEqualTo(ridSecret);
+    } finally {
+      SecurityHelper.restoreReadPolicy(database, outer);
+    }
+    assertThat(SecurityHelper.hasFineGrainedReadRules(database)).isTrue();
+    assertThatThrownBy(() -> database.lookupByRID(ridSecret, true)).isInstanceOf(RecordNotFoundException.class);
+
+    // a thread that never used the database has no context to suspend
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread fresh = new Thread(() -> {
+      try {
+        assertThat(SecurityHelper.suspendReadPolicy(database)).isFalse();
+        SecurityHelper.restoreReadPolicy(database, false);
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    });
+    fresh.start();
+    fresh.join();
+    assertThat(failure.get()).isNull();
   }
 
   private List<String> names(final String sql) {

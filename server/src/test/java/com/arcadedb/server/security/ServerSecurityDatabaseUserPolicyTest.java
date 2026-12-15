@@ -133,6 +133,53 @@ class ServerSecurityDatabaseUserPolicyTest extends TestHelper {
   }
 
   @Test
+  void aConditionalRuleKeepsTheGrantedBitsAndTheAccessReadGrantOfTheRecords() {
+    final ServerSecurityDatabaseUser user = user(new JSONObject(
+        "{\"g\":{\"types\":{\"Post\":{\"access\":[\"createRecord\",\"readRecord\",\"updateRecord\",\"deleteRecord\"],\"privileges\":["
+            + DENY_SECRET + "]}}}}"), "g");
+
+    final int file = fileOf("Post");
+    for (final ACCESS access : ACCESS.values())
+      assertThat(user.requestAccessOnFile(file, access)).as(access.name()).isTrue();
+    // readRecord in access reads every record the deny does not match
+    final TypeAccessPolicy policy = user.getAccessPolicy(file);
+    assertThat(policy.canRead(database.newDocument("Post").set("secret", false))).isTrue();
+    assertThat(policy.canRead(database.newDocument("Post").set("secret", true))).isFalse();
+
+    // a rule grants no bit the access array does not
+    final ServerSecurityDatabaseUser readOnly = user(new JSONObject(
+        "{\"r\":{\"types\":{\"Post\":{\"access\":[\"readRecord\"],\"privileges\":[" + DENY_SECRET + "]}}}}"), "r");
+    assertThat(readOnly.requestAccessOnFile(file, ACCESS.READ_RECORD)).isTrue();
+    assertThat(readOnly.requestAccessOnFile(file, ACCESS.CREATE_RECORD)).isFalse();
+    assertThat(readOnly.requestAccessOnFile(file, ACCESS.UPDATE_RECORD)).isFalse();
+    assertThat(readOnly.requestAccessOnFile(file, ACCESS.DELETE_RECORD)).isFalse();
+
+    // an unconditional readRecord deny clears the read bit
+    final ServerSecurityDatabaseUser denied = user(new JSONObject(
+        "{\"g\":{\"types\":{\"Post\":{\"access\":[\"readRecord\",\"updateRecord\"],\"privileges\":[{\"effect\":\"deny\","
+            + "\"action\":\"readRecord\"}]}}}}"), "g");
+    assertThat(denied.requestAccessOnFile(file, ACCESS.READ_RECORD)).isFalse();
+    assertThat(denied.requestAccessOnFile(file, ACCESS.UPDATE_RECORD)).isTrue();
+  }
+
+  @Test
+  void entriesWithoutTypesOrWithNullPrivilegesStillResolve() {
+    final ServerSecurityDatabaseUser user = user(new JSONObject(
+        "{\"empty\":{},\"g\":{\"types\":{\"Post\":{\"access\":[\"readRecord\"],\"privileges\":null}}}}"), "empty", "g");
+    assertThat(user.requestAccessOnFile(fileOf("Post"), ACCESS.READ_RECORD)).isTrue();
+    assertThat(user.getAccessPolicy(fileOf("Post"))).isNull();
+  }
+
+  @Test
+  void theDefaultGroupEntryOfTheTypeWinsOverItsWildcard() {
+    final ServerSecurityDatabaseUser user = user(new JSONObject(
+        "{\"*\":{\"types\":{\"Post\":{\"access\":[\"readRecord\"],\"privileges\":[" + DENY_SECRET + "]},"
+            + "\"*\":{\"access\":[\"readRecord\"]}}}}"), "unknownGroup");
+    assertThat(user.getAccessPolicy(fileOf("Post"))).isNotNull();
+    assertThat(user.getAccessPolicy(fileOf("Plain"))).isNull();
+  }
+
+  @Test
   void plainAccessYieldsNoPolicy() {
     final ServerSecurityDatabaseUser user = user(new JSONObject(
         "{\"g\":{\"types\":{\"Post\":{\"access\":[\"readRecord\",\"updateRecord\"]}}}}"), "g");
