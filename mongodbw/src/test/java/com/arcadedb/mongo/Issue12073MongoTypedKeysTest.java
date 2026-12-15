@@ -492,12 +492,30 @@ class Issue12073MongoTypedKeysTest {
     insert("Refused", new Document("_id", 1).append("a", List.of(1, 2)), new Document("_id", 2).append("a", 2));
     assertThatThrownBy(() -> createUniqueIndex("Refused", new Document("a", 1))).isInstanceOf(RuntimeException.class);
     assertThat(uniqueIndexProperties("Refused")).containsExactly(MongoKeys.ID_KEY);
+
+    // and so is one over parallel arrays, with mongod's code
+    insert("RefusedParallel", new Document("_id", 1).append("a", List.of(1)).append("b", List.of(2)));
+    assertThatThrownBy(() -> createUniqueIndex("RefusedParallel", new Document("a", 1).append("b", 1))).isInstanceOf(MongoServerError.class)
+        .satisfies(e -> assertThat(((MongoServerError) e).getCode()).isEqualTo(ErrorCode.CannotIndexParallelArrays.getValue()));
+    assertThat(uniqueIndexProperties("RefusedParallel")).containsExactly(MongoKeys.ID_KEY);
   }
 
-  /** Builds the unique index createIndexes built in 26.12.1, on the single text key of one field. */
-  private void buildSingleTextIndex(final String collection, final String field) {
-    final String property = MongoKeys.propertyOf(new String[] { field });
-    MongoDBCollectionWrapper.backfillKeys(database, collection, property, new String[] { field });
+  @Test
+  void aSingleTextUniqueIndexOverParallelArraysStaysAsItWas() {
+    insert("KeptParallel", new Document("_id", 1).append("a", List.of(1)).append("b", List.of(2)));
+    buildSingleTextIndex("KeptParallel", "a", "b");
+
+    insert("KeptParallel", new Document("_id", 2).append("a", 1).append("b", 2));
+    final String singleText = MongoKeys.propertyOf(new String[] { "a", "b" });
+    assertThat(uniqueIndexProperties("KeptParallel")).containsExactlyInAnyOrder(MongoKeys.ID_KEY, singleText);
+    assertThatThrownBy(() -> insert("KeptParallel", new Document("_id", 3).append("a", 1).append("b", 2))).isInstanceOf(
+        DuplicatedKeyException.class);
+  }
+
+  /** Builds the unique index createIndexes built in 26.12.1, on the single text key of its fields. */
+  private void buildSingleTextIndex(final String collection, final String... fields) {
+    final String property = MongoKeys.propertyOf(fields);
+    MongoDBCollectionWrapper.backfillKeys(database, collection, property, fields);
     MongoDBCollectionWrapper.createKeyIndex(database, collection, property);
   }
 

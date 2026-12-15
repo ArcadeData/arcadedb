@@ -524,20 +524,33 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         if (database.countType(collectionName, false) > 0)
           backfillKeys(database, collectionName, property, paths);
         createKeyIndex(database, collectionName, indexProperty);
+      } catch (final MongoServerError e) {
+        // the documents hold parallel arrays: permanent
+        if (!hasSingleText)
+          throw e;
+        return !keptSingleTextIndex(collectionName, paths, e, true);
       } catch (final RuntimeException e) {
         if (!hasSingleText)
           throw e;
-        final boolean permanent = ErrorCategory.of(e) == ErrorCategory.DUPLICATED_KEY || e instanceof MongoServerError;
-        LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
-            "Cannot replace the unique index on %s of collection '%s' with one that keys each element of an array: the index keeps taking an array as one value (%s)",
-            null, Arrays.toString(paths), collectionName, e.getMessage());
-        return !permanent;
+        return !keptSingleTextIndex(collectionName, paths, e, ErrorCategory.of(e) == ErrorCategory.DUPLICATED_KEY);
       }
     }
     if (hasSingleText)
       retireKeyProperty(database, collectionName, singleText);
     dropLegacyUniqueIndexes(database, database.getSchema().getType(collectionName), paths);
     return true;
+  }
+
+  /**
+   * Logs that the single text index of {@code paths} stays, and answers whether it stays for good ({@code permanent}: the documents
+   * cannot have the multikey index), rather than until the next attempt.
+   */
+  private static boolean keptSingleTextIndex(final String collectionName, final String[] paths, final RuntimeException e,
+      final boolean permanent) {
+    LogManager.instance().log(MongoDBCollectionWrapper.class, Level.WARNING,
+        "Cannot replace the unique index on %s of collection '%s' with one that keys each element of an array: the index keeps taking an array as one value (%s)",
+        null, Arrays.toString(paths), collectionName, e.getMessage());
+    return permanent;
   }
 
   /**
