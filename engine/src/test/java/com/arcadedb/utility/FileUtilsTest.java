@@ -40,11 +40,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystems;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -54,12 +56,67 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 import static org.mockito.Mockito.mockStatic;
 
 class FileUtilsTest {
 
   @TempDir
   Path tempDir;
+
+  /** Issue #15518: {@code atomicWriteFile} carries secrets, so it keeps publishing files only their owner can read. */
+  @Test
+  void atomicWriteFilePublishesAnOwnerOnlyFile(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path target = dir.resolve("secret.json");
+    FileUtils.atomicWriteFile(target.toFile(), "{}");
+    assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
+
+    Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("rw-r--r--"));
+    FileUtils.atomicWriteFile(target.toFile(), "{}");
+    assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
+  }
+
+  @Test
+  void atomicWriteSharedFileCreatesAFileLikeAnyOtherNewOne(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path target = dir.resolve("shared.json");
+    FileUtils.atomicWriteSharedFile(target.toFile(), "{}");
+    assertThat(Files.getPosixFilePermissions(target)).isEqualTo(
+        Files.getPosixFilePermissions(Files.createFile(dir.resolve("reference"))));
+    assertThat(Files.readString(target)).isEqualTo("{}");
+  }
+
+  @Test
+  void atomicWriteSharedFileKeepsThePermissionsOfTheReplacedFile(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path target = dir.resolve("shared.json");
+    FileUtils.atomicWriteSharedFile(target.toFile(), "1");
+    for (final String mode : new String[] { "rw-------", "rw-rw-rw-", "r--r-----" }) {
+      Files.setPosixFilePermissions(target, PosixFilePermissions.fromString(mode));
+      FileUtils.atomicWriteSharedFile(target.toFile(), mode);
+      assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString(mode));
+      assertThat(Files.readString(target)).isEqualTo(mode);
+    }
+  }
+
+  @Test
+  void atomicCopyFileGivesTheCopyThePermissionsOfTheSource(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path source = Files.writeString(dir.resolve("source"), "content");
+    final Path target = dir.resolve("target");
+    for (final String mode : new String[] { "rw-r--r--", "rw-------" }) {
+      Files.setPosixFilePermissions(source, PosixFilePermissions.fromString(mode));
+      FileUtils.atomicCopyFile(source.toFile(), target.toFile());
+      assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString(mode));
+      FileUtils.atomicCopyFileUnsynced(source.toFile(), target.toFile());
+      assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString(mode));
+    }
+  }
+
+  private static void assumePosix() {
+    assumeThat(FileSystems.getDefault().supportedFileAttributeViews()).contains("posix");
+  }
 
   @Test
   void atomicByteWritePreservesContentWithoutCharacterConversion() throws Exception {

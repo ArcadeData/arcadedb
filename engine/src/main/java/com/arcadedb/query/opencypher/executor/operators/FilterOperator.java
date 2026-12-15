@@ -19,12 +19,15 @@
 package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.IteratorResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
@@ -40,21 +43,42 @@ import java.util.NoSuchElementException;
  *
  * Cost: O(N) where N is input cardinality
  * Cardinality: input_cardinality * selectivity
+ * <p>
+ * A predicate that reads no row ({@code WHERE false}, {@code WHERE $enabled}, see {@link RowIndependentPredicates}) is decided once
+ * per execution instead of once per row: one that never holds answers no row without pulling the input, which would otherwise be
+ * drained to its end to throw every row away (issue #15432), and one that always holds hands the input on as it is.
  */
 public class FilterOperator extends AbstractPhysicalOperator {
   private final BooleanExpression predicate;
   // The variable whose record alone decides the predicate, or null: see RecordPredicateMemo
   private final String            memoVariable;
+  // Whether the predicate answers the same for every row, so that one evaluation decides them all
+  private final boolean           rowIndependent;
 
   public FilterOperator(final PhysicalOperator child, final BooleanExpression predicate,
                        final double estimatedCost, final long estimatedCardinality) {
     super(child, estimatedCost, estimatedCardinality);
     this.predicate = predicate;
     this.memoVariable = RecordPredicateMemo.variableOf(predicate);
+    this.rowIndependent = RowIndependentPredicates.isRowIndependent(predicate);
   }
 
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
+    if (rowIndependent)
+      switch (RowIndependentPredicates.verdict(predicate, context)) {
+      // The input is not executed: nothing it produced could be let through
+      case NEVER_HOLDS -> {
+        return new IteratorResultSet(Collections.emptyIterator());
+      }
+      case HOLDS -> {
+        return child.execute(context, nRecords);
+      }
+      case UNDECIDED -> {
+        // Evaluating it raised: left to the rows, so that an input with none still answers as it did
+      }
+      }
+
     // Bounds this operator's row loop by the command deadline - see WorkGuard for why between-batches is
     // not enough (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
