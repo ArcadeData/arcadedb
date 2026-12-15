@@ -7314,6 +7314,7 @@ public class LocalSchema implements Schema {
     }
 
     // The primary is replaced by an atomic rename, so a reader sees either this generation or the previous one.
+    // Shared (#15518): the schema holds no secret, and another OS user must be able to open the database.
     //
     // UTF-8 UNCONDITIONALLY, NOT `encoding`. readConfiguration() reads this file back with `encoding`, but that field
     // is a transient per-instance setting that is never persisted and starts every open at DEFAULT_ENCODING: a file
@@ -7322,7 +7323,7 @@ public class LocalSchema implements Schema {
     // normalises the primary back onto UTF-8 - which is also what makes the recovery in readConfiguration() self-heal
     // a legacy database instead of perpetuating its charset. This replaces a FileWriter that used the JVM's DEFAULT
     // charset, which was asymmetric with the reader on any platform whose default is not UTF-8 (issue #6114).
-    primaryPublishedAtomically = FileUtils.atomicWriteFile(configurationFile, latestSchema);
+    primaryPublishedAtomically = FileUtils.atomicWriteSharedFile(configurationFile, latestSchema);
 
     // Only after the bytes are on disk: a failed publication must not leave the in-memory version claiming a
     // generation that no file holds.

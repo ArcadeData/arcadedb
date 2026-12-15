@@ -1760,6 +1760,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (!pq.exists() && legacyBasePath != null) {
       final LSMVectorIndexPQFile legacyPQ = new LSMVectorIndexPQFile(legacyBasePath);
       if (legacyPQ.exists()) {
+        if (getDatabase().getMode() == ComponentFile.MODE.READ_ONLY)
+          return legacyPQ;
         try {
           final var targetParent = pq.getFilePath().getParent();
           if (targetParent != null && !Files.exists(targetParent)) {
@@ -2245,6 +2247,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         return;
       }
 
+      if (isDatabaseReadOnly())
+        return;
+
       // No persisted graph - build now for new indexes
       // NOTE: buildGraphFromScratch() manages locking internally
       // Don't hold lock here - JVector uses parallel threads during graph build
@@ -2403,9 +2408,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // synchronous arm - and the timer dispatches an async rebuild for an index this session has never loaded
       // (issue #6798), which is precisely the state this method is in. Waiting for a permit while holding the
       // lock its holder is blocked on is a deadlock, broken only by the permit timeout ten minutes later.
-      buildFromScratch = prefixReuseCandidate == null;
-      if (buildFromScratch)
-        searchRebuildPending = true;
+      if (prefixReuseCandidate == null && isDatabaseReadOnly())
+        publishScanWithoutGraph();
+      else {
+        buildFromScratch = prefixReuseCandidate == null;
+        if (buildFromScratch)
+          searchRebuildPending = true;
+      }
     } finally {
       // Cleared in a finally rather than on the success paths only, because the latch means "still to be decided",
       // not "decided successfully" (issue #6772): a graph loaded, a rebuild from scratch, and a load that threw and
@@ -2487,7 +2496,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null;
     if (productQuantized)
       vectorIndex();
-    final boolean needsGraphRebuildForPQ = productQuantized && !pqFile.hasUsableData();
+    final boolean needsGraphRebuildForPQ = productQuantized && !pqFile.hasUsableData() && !isDatabaseReadOnly();
     if (needsGraphRebuildForPQ) {
       LogManager.instance().log(this, Level.INFO,
           """
@@ -3803,6 +3812,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
+    if (isDatabaseReadOnly())
+      throw new DatabaseIsReadOnlyException("Cannot build the vector graph of index '" + indexName
+          + "': the database is open in read-only mode");
     // A compaction rewrites the data file outside transactional control, so it may not run under a caller's
     // transaction. That guard belongs to rewriteDataFileWithLiveEntries and still stands there, but from here on
     // the build runs with the caller's transaction suspended and would therefore never see one: asked here,
@@ -6209,6 +6221,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * the PQ file. A failure leaves the index on exact scoring, which is correct, and is logged, never thrown.
    */
   private void rebuildProductQuantizationFor(final int[] ordinals, final String vectorProp, final Long graphFingerprint) {
+    if (isDatabaseReadOnly())
+      return; // Training a codebook reads every vector: a read-only database walks the graph on the stored vectors instead
     try {
       final RandomAccessVectorValues vectors = ArcadePageVectorValues.forGraphBuild(getDatabase(), metadata.dimensions,
           vectorProp, snapshotOf(vectorIndex(), ordinals), ordinals, this, computeGraphBuildCacheCapacity(ordinals.length));
@@ -6474,7 +6488,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @see <a href="https://github.com/ArcadeData/arcadedb/issues/3679">Issue #3679</a>
    */
   private void rebuildGraphBeforeSearch(final WorkGuard guard) {
-    if (graphState != GraphState.MUTABLE || mutationsSinceSerialize.get() <= 0)
+    if (isDatabaseReadOnly() || graphState != GraphState.MUTABLE || mutationsSinceSerialize.get() <= 0)
       return;
 
     final int mutations = mutationsSinceSerialize.get();
@@ -6622,8 +6636,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * when multiple indexes trigger rebuilds simultaneously (issue #3868).
    */
   private synchronized void startAsyncGraphRebuild() {
-    if (asyncRebuildInProgress)
-      return; // Another rebuild is already running
+    if (asyncRebuildInProgress || isDatabaseReadOnly())
+      return; // Another rebuild is already running, or the database never builds a graph
 
     if (superseded)
       return; // Retired by a schema reload: its successor does this work (issue #8310)
@@ -10799,6 +10813,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return underSearchLocks("Error performing vector search", fromMemory, () -> {
         // The counts of this index cannot change under the read lock, so the k of the search is exact here (issue #13262)
         final int k = addressableRows(requestedK, overlay);
+        if (scansWithoutGraph())
+          return scanWithoutGraph(queryVector, k, allowedRIDs, guard);
+
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet — still return delta-only results if available, and the calling transaction's own
           // uncommitted rows are such results too (issue #7378): an empty index written to inside one transaction
@@ -11425,6 +11442,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // The buffer as this transaction sees it, taken once and used by every plan below: the cursors the
         // GroupedSearchState builds point back into it by position, so the two must be the same list.
         final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaVectors : overlay.augment(deltaVectors);
+
+        if (scansWithoutGraph()) {
+          // The read-only database has no writes, so no delta row or overlay is left out of the ordinal map the scan reads
+          final GroupedSearchState scanned = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
+              allowedRIDs, groupKeyResolver, candidateScorer(queryVector, queryVectorFloat, null, null), deltaSnapshot, candidates,
+              guard);
+          scanGroupedWithoutGraph(scanned, queryVector, allowedRIDs, maxDistance, guard);
+          return scanned.finish();
+        }
 
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph to walk yet - but the delta buffer can still answer, which is the same courtesy
@@ -12237,6 +12263,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       final List<Pair<RID, Float>> answered = underSearchLocks("Error performing PQ approximate search", fromMemory, () -> {
         final int k = addressableRows(requestedK, overlay);
+        if (scansWithoutGraph())
+          return scanWithoutGraph(queryVector, k, allowedRIDs, guard);
+
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet - still return delta-only results if available.
           //
@@ -12508,7 +12537,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     try {
       // Perform scored search via findNeighborsFromVector (includes delta scan)
       final List<RID> resultRIDs;
-      if (graphIndex == null && deltaVectors.isEmpty()) {
+      if (graphIndex == null && deltaVectors.isEmpty() && !scansWithoutGraph()) {
         resultRIDs = Collections.emptyList();
       } else {
         final List<Pair<RID, Float>> scoredResults = findNeighborsFromVector(queryVector, k, -1, null, guard);
@@ -14634,6 +14663,104 @@ public class LSMVectorIndex implements Index, IndexInternal {
                 graphState);
       }
     }
+  }
+
+  private boolean isDatabaseReadOnly() {
+    return getDatabase().getMode() == ComponentFile.MODE.READ_ONLY;
+  }
+
+  /**
+   * Settles a read-only database on having no graph (issue #15517): only the ordinal map is published, and searches compare the
+   * query with every vector in it. Called under {@link #graphBuildLock}.
+   */
+  private void publishScanWithoutGraph() {
+    final VectorLocationIndex locations = vectorIndex();
+    final int[] liveIds = locations.getAllVectorIds().filter(locations::isLive).sorted().toArray();
+    lock.writeLock().lock();
+    try {
+      ordinalToVectorId = liveIds;
+      graphState = GraphState.IMMUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+    if (liveIds.length > 0)
+      LogManager.instance().log(this, Level.WARNING,
+          "Vector index %s of database %s has no usable saved graph and the database is read-only: every search compares the "
+              + "query with all %d vectors. Open the database read-write and search the index once to build the graph",
+          indexName, getDatabase().getName(), liveIds.length);
+  }
+
+  private boolean scansWithoutGraph() {
+    return graphIndex == null && ordinalToVectorId.length > 0 && isDatabaseReadOnly();
+  }
+
+  /** The nearest {@code k} of all the vectors, nearest first. */
+  private List<Pair<RID, Float>> scanWithoutGraph(final float[] queryVector, final int k, final Set<RID> allowedRIDs,
+      final WorkGuard guard) {
+    final int[] ordinalMap = ordinalToVectorId;
+    final VectorLocationIndex locations = vectorIndex();
+    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
+    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(k, nearest.size()));
+    while (results.size() < k && !nearest.isEmpty()) {
+      final float distance = nearest.peekDistance();
+      final int vectorId = ordinalMap[nearest.poll()];
+      final RID rid = locations.getRid(vectorId);
+      if (rid != null)
+        results.add(scoredNeighbor(rid, vectorId, locations, distance));
+    }
+    return results;
+  }
+
+  /**
+   * Offers every vector to the group cap, nearest first. A full group turns rows away, so no number of nearest rows is known to
+   * be enough: the cap decides how far into them the search walks.
+   */
+  private void scanGroupedWithoutGraph(final GroupedSearchState state, final float[] queryVector, final Set<RID> allowedRIDs,
+      final float maxDistance, final WorkGuard guard) {
+    final int[] ordinalMap = ordinalToVectorId;
+    final VectorLocationIndex locations = vectorIndex();
+    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
+    for (int polled = 0; !nearest.isEmpty() && !state.isFull(); polled++) {
+      guard.checkPeriodically(polled);
+      final float distance = nearest.peekDistance();
+      if (distance >= maxDistance)
+        break;
+      final int vectorId = ordinalMap[nearest.poll()];
+      final RID rid = locations.getRid(vectorId);
+      if (rid != null)
+        state.admit(rid, vectorId, distance);
+    }
+  }
+
+  /**
+   * The distance of every vector from the query, payload being the ordinal. Kept in primitive arrays, so a row is built only for
+   * the candidates a search takes off the cursor.
+   */
+  private ScoredCandidateCursor scoreAllVectors(final float[] queryVector, final int[] ordinalMap, final Set<RID> allowedRIDs,
+      final WorkGuard guard) {
+    metrics.incrementBruteForceScans();
+    final VectorLocationIndex locations = vectorIndex();
+    final CandidateScorer scorer = candidateScorer(queryVector, vts.createFloatVector(queryVector), searchVectorValues(ordinalMap),
+        ordinalMap);
+    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
+    final float[] distances = new float[ordinalMap.length];
+    final int[] ordinals = new int[ordinalMap.length];
+    int size = 0;
+    for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
+      guard.checkPeriodically(ordinal);
+      if (filtered) {
+        final RID rid = locations.getRid(ordinalMap[ordinal]);
+        if (rid == null || !allowedRIDs.contains(rid))
+          continue;
+      }
+      // An unreadable vector (see exactScorer) is skipped rather than scored
+      final float score = scorer.ordinal(ordinal);
+      if (Float.isNaN(score))
+        continue;
+      distances[size] = scoreToDistance(metadata.similarityFunction, score);
+      ordinals[size++] = ordinal;
+    }
+    return new ScoredCandidateCursor(distances, ordinals, size);
   }
 
   /**
@@ -17389,6 +17516,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * see that method for why the two cases are treated differently.
    */
   private void scheduleInactivityRebuild() {
+    if (isDatabaseReadOnly())
+      return;
     lastMutationNanos = System.nanoTime();
     if (inactivityRebuildTask == null)
       armInactivityRebuild(getInactivityRebuildTimeoutMs());

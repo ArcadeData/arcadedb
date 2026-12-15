@@ -3130,7 +3130,10 @@ public enum GlobalConfiguration {
       """
       Maximum time in milliseconds the bootstrap leader waits for every configured peer to report its \
       (fingerprint, lastTxId) before falling back to majority. A SEVERE log is emitted on timeout so the operator \
-      knows which peer was unreachable.""",
+      knows which peer was unreachable. Also bounds the listing of the leader's databases a follower makes during a \
+      leader snapshot install (with arcadedb.ha.autoAcquireDatabases): it asks for the names alone, and an install \
+      whose listing does not complete in time fails and is retried, rather than finishing without the databases the \
+      follower lacks.""",
       Long.class, 120_000L),
 
   HA_AUTO_ACQUIRE_DATABASES("arcadedb.ha.autoAcquireDatabases", SCOPE.SERVER,

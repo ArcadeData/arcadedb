@@ -111,9 +111,7 @@ class ReadOnlyServerIT {
   @Order(3)
   void logHasNoFilesystemErrors() throws Exception {
     single("sql", "SELECT count(*) AS c FROM Person");
-    assertThat(server.getLogs()).doesNotContain("ReadOnlyFileSystemException");
-    assertThat(server.getLogs().lines()
-        .filter(line -> line.contains("Read-only file system") && !ProbeContainers.isKnownDefect(line))).isEmpty();
+    assertThat(server.getLogs()).doesNotContain("ReadOnlyFileSystemException", "Read-only file system");
   }
 
   private static long single(final String language, final String query) throws IOException, InterruptedException {

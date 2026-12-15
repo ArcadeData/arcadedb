@@ -56,10 +56,14 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -642,6 +646,9 @@ public class FileUtils {
    * When the underlying filesystem cannot perform an atomic move, it falls back to a
    * {@code REPLACE_EXISTING} move (still a single rename, just without the cross-crash guarantee).
    * <p>
+   * On a POSIX file system the published file is readable and writable by its owner only, whatever the mode of the file
+   * it replaces. A file other users must read, and that holds no secret, goes through {@link #atomicWriteSharedFile}.
+   * <p>
    * The parent directory is fsync'd after the rename, so the guarantee holds across a MACHINE crash and not only a
    * process one - the rename is directory metadata, and forcing the file does not make it durable (issue #7465). On
    * a platform that will not fsync a directory (Windows) the attempt is skipped; see {@link #forceDirectory}.
@@ -661,11 +668,34 @@ public class FileUtils {
    * @return {@code true} when the file was replaced by an atomic rename, see {@link #atomicWriteFile(File, String)}
    */
   public static boolean atomicWriteFile(final File file, final byte[] content) throws IOException {
-    return atomicWriteFile(file, content, true, true);
+    return atomicWriteFile(file, content, true, true, Access.PRIVATE, null);
+  }
+
+  /**
+   * {@link #atomicWriteFile(File, String)} for a file that holds NO secret and that other OS users must be able to read,
+   * like the schema (issue #15518). On a POSIX file system a replaced file keeps its permissions, and a new one gets
+   * what any new file gets ({@code rw-rw-rw-} less the umask). {@link #atomicWriteFile} instead always publishes a file
+   * only its owner can read, which is what a file holding credentials needs: use this one only after checking that no
+   * secret can end up in the content.
+   *
+   * @return {@code true} when the file was replaced by an atomic rename, see {@link #atomicWriteFile(File, String)}
+   */
+  public static boolean atomicWriteSharedFile(final File file, final String content) throws IOException {
+    return atomicWriteFile(file, content.getBytes(StandardCharsets.UTF_8), true, true, Access.SHARED, null);
+  }
+
+  /** Who can read a file {@link #atomicWriteFile} publishes. */
+  private enum Access {
+    /** The owner only. */
+    PRIVATE,
+    /** The permissions of the replaced file, or those of any new file. */
+    SHARED,
+    /** The permissions of the file being copied. */
+    AS_SOURCE
   }
 
   private static boolean atomicWriteFile(final File file, final byte[] content, final boolean syncContent,
-      final boolean syncDirectory) throws IOException {
+      final boolean syncDirectory, final Access access, final Path source) throws IOException {
     // Resolve to an absolute path so getParent() is never null for relative inputs (e.g. new
     // File("ai.json")); this keeps the temp file on the same file store as the target, which is
     // required for the ATOMIC_MOVE below to actually be atomic instead of falling back to a copy.
@@ -673,9 +703,23 @@ public class FileUtils {
     final Path dir = target.getParent();
     createDirectoriesDurably(dir);
 
-    final Path tmp = Files.createTempFile(dir, file.getName() + ".", ".tmp");
+    final Set<PosixFilePermission> permissions = switch (access) {
+      case PRIVATE -> null;
+      case SHARED -> posixPermissionsOf(target);
+      case AS_SOURCE -> posixPermissionsOf(source);
+    };
+
+    final String prefix = file.getName() + ".";
+    // Without explicit attributes the temporary file is owner-only, and the rename keeps that mode. Asking for
+    // rw-rw-rw- at creation is what lets the kernel apply the umask, which Java cannot read
+    final Path tmp = access == Access.SHARED && permissions == null && dir.getFileSystem().supportedFileAttributeViews().contains("posix") ?
+        Files.createTempFile(dir, prefix, ".tmp", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))) :
+        Files.createTempFile(dir, prefix, ".tmp");
     try {
       try (final FileOutputStream fos = new FileOutputStream(tmp.toFile())) {
+        // After the open, so a read-only mode cannot refuse it, and before the fsync, which then covers the mode too
+        if (permissions != null)
+          setPosixPermissions(tmp, permissions, target);
         fos.write(content);
         fos.flush();
         if (syncContent)
@@ -684,6 +728,28 @@ public class FileUtils {
       return publishAtomically(tmp, target, syncDirectory);
     } finally {
       Files.deleteIfExists(tmp);
+    }
+  }
+
+  /** The POSIX permissions of {@code file}, or {@code null} when it does not exist or its file system has none. */
+  private static Set<PosixFilePermission> posixPermissionsOf(final Path file) throws IOException {
+    final PosixFileAttributeView view = Files.getFileAttributeView(file, PosixFileAttributeView.class);
+    if (view == null)
+      return null;
+    try {
+      return view.readAttributes().permissions();
+    } catch (final NoSuchFileException e) {
+      return null;
+    }
+  }
+
+  /** Best effort: some mounts refuse to change a mode, and that must not stop the content from being written. */
+  private static void setPosixPermissions(final Path tmp, final Set<PosixFilePermission> permissions, final Path target) {
+    try {
+      Files.setPosixFilePermissions(tmp, permissions);
+    } catch (final IOException e) {
+      LogManager.instance().log(FileUtils.class, Level.WARNING, "Cannot set the permissions of '%s': only its owner can read it (%s)",
+          null, target, e.getMessage());
     }
   }
 
@@ -698,6 +764,9 @@ public class FileUtils {
    * system can accept {@code createLink} and still lose the data under the second name once the first is replaced
    * (a SeaweedFS FUSE mount does), which no exception announces and which would leave the one file a recovery relies
    * on unreadable.
+   * <p>
+   * On a POSIX file system the copy gets the permissions of {@code source}, so it is readable by exactly who can read the
+   * original (issue #15518).
    *
    * @param source the file to copy; must exist
    * @param target the name to publish the copy under, replaced if it already exists
@@ -720,7 +789,8 @@ public class FileUtils {
    * @param syncDirectory {@code false} only when the caller fsyncs the target's directory itself right after
    */
   public static void atomicCopyFile(final File source, final File target, final boolean syncDirectory) throws IOException {
-    atomicWriteFile(target, Files.readAllBytes(source.toPath().toAbsolutePath()), true, syncDirectory);
+    final Path path = source.toPath().toAbsolutePath();
+    atomicWriteFile(target, Files.readAllBytes(path), true, syncDirectory, Access.AS_SOURCE, path);
   }
 
   /**
@@ -734,7 +804,8 @@ public class FileUtils {
    * primary is damaged, and the primary is published fully durably right after.
    */
   public static void atomicCopyFileUnsynced(final File source, final File target) throws IOException {
-    atomicWriteFile(target, Files.readAllBytes(source.toPath().toAbsolutePath()), false, false);
+    final Path path = source.toPath().toAbsolutePath();
+    atomicWriteFile(target, Files.readAllBytes(path), false, false, Access.AS_SOURCE, path);
   }
 
   /**

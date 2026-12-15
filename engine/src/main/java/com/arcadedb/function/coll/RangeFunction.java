@@ -94,7 +94,7 @@ public class RangeFunction implements StatelessFunction {
     return new LongRangeList(start, step, (int) cardinality);
   }
 
-  private static long maxRangeSize(final CommandContext context) {
+  static long maxRangeSize(final CommandContext context) {
     final Database database = context == null ? null : context.getDatabase();
     return database == null ?
         GlobalConfiguration.QUERY_MAX_RANGE_SIZE.getValueAsLong() :
