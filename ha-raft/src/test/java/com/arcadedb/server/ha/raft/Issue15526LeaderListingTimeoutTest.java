@@ -175,10 +175,9 @@ class Issue15526LeaderListingTimeoutTest {
   /** A leader that cannot be reached at all fails the install the same way, whether or not the follower holds databases. */
   @Test
   void theInstallFailsWhenTheLeaderCannotBeReached() {
-    leader.stop(0);
-    leader = null;
-
-    assertThatThrownBy(() -> reconciler().reconcileDatabasesFromLeader(LEADER_ID, leaderAddress, null, null, -1L))
+    // Port 1 (tcpmux) has no listener anywhere this runs, unlike the stub's ephemeral port once released, which another
+    // process could take before the dial.
+    assertThatThrownBy(() -> reconciler().reconcileDatabasesFromLeader(LEADER_ID, "127.0.0.1:1", null, null, -1L))
         .isInstanceOf(IOException.class)
         .hasMessageContaining("#15526");
     assertThat(liveCount(EXISTING_DB)).isEqualTo(LIVE_COUNT);
