@@ -21,7 +21,6 @@ package com.arcadedb.gremlin.integration.importer.format;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.gremlin.io.graphson.ArcadeGraphSONValuesModule;
@@ -45,6 +44,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -372,26 +372,25 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
         throw new ImportException("Type '" + edgeData.label + "' is not an edge type");
       }
 
-      // Create edge
-      final Vertex outVertex = outRid.asVertex();
-      final MutableEdge edge = outVertex.newEdge(edgeData.label, inRid.asVertex());
+      // The edge is created with its properties in one save (issue #15443): created bare and then updated, it was refused on a
+      // partitioned edge type (the update changes the key of a stored record) and on a MANDATORY property (the create has none)
+      final Map<String, Object> edgeProperties = new LinkedHashMap<>();
 
       // Store original edge ID if present
-      if (edgeData.edgeId != null) {
-        edge.set(ORIGINAL_ID_PROPERTY, String.valueOf(edgeData.edgeId));
-      }
+      if (edgeData.edgeId != null)
+        edgeProperties.put(ORIGINAL_ID_PROPERTY, String.valueOf(edgeData.edgeId));
 
       // Copy edge properties
       if (edgeData.properties != null) {
         for (final String propName : edgeData.properties.keySet()) {
           final Object propValue = extractPropertyValue(edgeData.properties, propName);
-          if (propValue != null) {
-            edge.set(propName, propValue);
-          }
+          if (propValue != null)
+            edgeProperties.put(propName, propValue);
         }
       }
 
-      edge.save();
+      final Vertex outVertex = outRid.asVertex();
+      outVertex.newEdge(edgeData.label, inRid.asVertex(), edgeProperties);
       context.createdEdges.incrementAndGet();
       // createVertices() above already counts context.parsed once per vertex actually created, so this pass adds
       // one per edge actually created, matching the TinkerPop-reader route's context.parsed = createdVertices +

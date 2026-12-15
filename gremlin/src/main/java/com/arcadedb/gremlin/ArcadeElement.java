@@ -241,13 +241,10 @@ public abstract class ArcadeElement<T extends Document> implements Element, Iden
     mutableElement.clearBasedOnStaleRead();
 
     for (int i = 0; i < propertyKeyValues.length; i = i + 2) {
-      if (!propertyKeyValues[i].equals(org.apache.tinkerpop.gremlin.structure.T.id) && !propertyKeyValues[i].equals(
-          org.apache.tinkerpop.gremlin.structure.T.label)) {
+      if (isPropertyKey(propertyKeyValues[i])) {
         final String propertyName = (String) propertyKeyValues[i];
         final Object propertyValue = propertyKeyValues[i + 1];
-
-        ElementHelper.validateProperty(propertyName, propertyValue);
-        ArcadeProperty.validateValue(propertyValue);
+        validateProperty(propertyName, propertyValue);
 
         if (!allowNullPropertyValues && null == propertyValue)
           mutableElement.remove(propertyName);
@@ -259,6 +256,39 @@ public abstract class ArcadeElement<T extends Document> implements Element, Iden
     if (mutableElement != baseElement)
       // REPLACE WITH MUTABLE ELEMENT
       baseElement = (T) mutableElement;
+  }
+
+  /**
+   * The key/value pairs of a traversal as the name/value pairs of an element that is not created yet, validated as
+   * {@link #attachProperties(Object...)} validates them, so that the element is created with its properties in one save (issue
+   * #15443). A null value the graph does not support is left out, which on a new element is what removing it is.
+   */
+  static Object[] propertiesOfNewElement(final boolean allowNullPropertyValues, final Object... propertyKeyValues) {
+    final Object[] properties = new Object[propertyKeyValues.length];
+    int size = 0;
+    for (int i = 0; i < propertyKeyValues.length; i = i + 2) {
+      if (isPropertyKey(propertyKeyValues[i])) {
+        final String propertyName = (String) propertyKeyValues[i];
+        final Object propertyValue = propertyKeyValues[i + 1];
+        validateProperty(propertyName, propertyValue);
+
+        if (allowNullPropertyValues || null != propertyValue) {
+          properties[size++] = propertyName;
+          properties[size++] = propertyValue;
+        }
+      }
+    }
+    return size == properties.length ? properties : Arrays.copyOf(properties, size);
+  }
+
+  /** {@code false} for {@link org.apache.tinkerpop.gremlin.structure.T#id} and {@link org.apache.tinkerpop.gremlin.structure.T#label}. */
+  private static boolean isPropertyKey(final Object key) {
+    return !key.equals(org.apache.tinkerpop.gremlin.structure.T.id) && !key.equals(org.apache.tinkerpop.gremlin.structure.T.label);
+  }
+
+  private static void validateProperty(final String propertyName, final Object propertyValue) {
+    ElementHelper.validateProperty(propertyName, propertyValue);
+    ArcadeProperty.validateValue(propertyValue);
   }
 
   @Override
