@@ -524,7 +524,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
     final MongoCollection<Long> collection = getCollection(collectionName);
 
-    final List<Document> pipeline = boundedPipeline(document.get("pipeline"));
+    // an array cannot hold a missing value: where mongod writes a null for one, the expression is told to before the library runs it
+    final List<Document> pipeline = MongoMissingValues.nullWhereAnArrayTakesMissing(boundedPipeline(document.get("pipeline")));
     if (!pipeline.isEmpty()) {
       final Document changeStream = (Document) pipeline.getFirst().get("$changeStream");
       if (changeStream != null) {
@@ -586,7 +587,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
       stream = split ? runSegment(segment, stream, collection, oplog) : aggregation.runStagesAsStream(stream);
 
-      final boolean computes = computesValues(pipeline);
+      final boolean computes = MongoMissingValues.computesValues(pipeline);
       final List<Document> result = new ArrayList<>();
       stream.forEach(document -> {
         if (quota < 0 || result.size() < quota) {
@@ -615,14 +616,6 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
    * both.
    */
-  /** Whether a stage of the pipeline computes the values it answers, which is where the library leaves a missing value in them. */
-  private static boolean computesValues(final List<Document> pipeline) {
-    for (final Document stage : pipeline)
-      if (!stage.containsKey("$match") && !stage.containsKey("$sort") && !stage.containsKey("$limit") && !stage.containsKey("$skip"))
-        return true;
-    return false;
-  }
-
   private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
     final long[] held = { 0L };
     return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));

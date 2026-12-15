@@ -83,11 +83,49 @@ class MongoAggregateMissingValueTest extends BaseMongoServerTest {
   }
 
   @Test
-  void aSetOperatorOverAPathThroughAnArrayAnswersInsteadOfClosingTheConnection() {
+  void aSetOperatorOverAPathThroughAnArrayHoldsNoMissingElement() {
     collection.insertOne(Document.parse("{_id: 4, arr: [2]}"));
 
-    // mongod answers []: the library answers a set that holds the missing element of the path, which is no element of the reply
-    assertThat(run("{$match: {_id: 4}}", "{$project: {_id: 0, u: {$setUnion: '$arr.0'}}}")).hasSize(1);
+    // the library answers a set that holds the missing element of the path, which is no element of the reply
+    assertThat(run("{$match: {_id: 4}}", "{$project: {_id: 0, u: {$setUnion: '$arr.0'}}}")).containsExactly(Document.parse("{u: []}"));
+    assertThat(run("{$match: {_id: 4}}", "{$project: {_id: 0, u: {$setUnion: ['$arr.0', [7, 5]]}}}")).containsExactly(
+        Document.parse("{u: [5, 7]}"));
+  }
+
+  @Test
+  void aPathThroughAnArrayLeavesOutTheElementsThatHaveNotTheField() {
+    collection.insertOne(Document.parse("{_id: 4, arr: [2], ad: [{x: 1}, {y: 2}, 3]}"));
+
+    assertThat(run("{$match: {_id: 4}}", "{$project: {_id: 0, f: '$ad.x', g: '$arr.0'}}")).containsExactly(Document.parse("{f: [1], g: []}"));
+  }
+
+  @Test
+  void anArrayLiteralOverAPathThroughAnArrayHoldsTheArrayOfThePath() {
+    collection.insertOne(Document.parse("{_id: 4, arr: [2]}"));
+
+    // the path answers an array, which is no missing value: only its own missing elements are left out
+    assertThat(run("{$match: {_id: 4}}", "{$project: {_id: 0, w: ['$arr.0', '$t']}}")).containsExactly(Document.parse("{w: [[], null]}"));
+  }
+
+  @Test
+  void aMissingResultOfAMapIsNull() {
+    collection.insertOne(Document.parse("{_id: 5, items: [{a: 1}, {b: 2}, {a: null}]}"));
+
+    assertThat(run("{$match: {_id: 5}}", "{$project: {_id: 0, m: {$map: {input: '$items', in: '$$this.a'}}}}")).containsExactly(
+        Document.parse("{m: [1, null, null]}"));
+  }
+
+  @Test
+  void theNullOfAnArrayLiteralIsWhatTheNextStageReads() {
+    // the element is null as soon as the array is built, not only in the reply: the stage after it tests a null
+    assertThat(run("{$project: {w: ['$t']}}", "{$unwind: '$w'}", "{$match: {w: null}}", "{$sort: {_id: 1}}")).containsExactly(
+        Document.parse("{_id: 2, w: null}"), Document.parse("{_id: 3, w: null}"));
+  }
+
+  @Test
+  void aMissingFieldInAnArrayLiteralOfASubPipelineIsNull() {
+    assertThat(run("{$sort: {_id: 1}}", "{$facet: {f: [{$project: {_id: 0, w: ['$t']}}]}}")).containsExactly(
+        Document.parse("{f: [{w: [3]}, {w: [null]}, {w: [null]}]}"));
   }
 
   @Test
