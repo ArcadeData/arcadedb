@@ -2212,7 +2212,10 @@ public class TransactionRetryAndRollbackTest {
 
       assertThat(attempts.get()).as("a block that created a view cannot be run again").isEqualTo(1);
       assertThat(GraphAnalyticalViewCommands.exists(database, "gavCy")).as("the definition is not transactional, it stays").isTrue();
-      assertThat(database.countType("Keyed", true)).isZero();
+      // a record scan, not the cached bucket counter: the rolled back inserts left no record behind
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM Keyed")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+      }
     }
 
     // Regression: #15388

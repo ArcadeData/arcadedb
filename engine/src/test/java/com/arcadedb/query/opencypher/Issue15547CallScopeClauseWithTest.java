@@ -68,8 +68,8 @@ class Issue15547CallScopeClauseWithTest extends TestHelper {
       }
     });
 
-    assertThat(database.countType("A", false)).isEqualTo(1);
-    assertThat(database.countType("B", false)).isEqualTo(1);
+    assertThat(scannedCount("A")).isEqualTo(1);
+    assertThat(scannedCount("B")).isEqualTo(1);
     try (final ResultSet rs = database.query("opencypher", "MATCH (x:A)-[:R]->(y:B) RETURN x.k AS x, y.k AS y")) {
       final Result row = rs.next();
       assertThat(((Number) row.getProperty("x")).intValue()).isEqualTo(1);
@@ -85,6 +85,13 @@ class Issue15547CallScopeClauseWithTest extends TestHelper {
         "MATCH (a:A {k: 1}), (b:B {k: 2}) CALL { WITH a CREATE (a)-[:R]->(b) RETURN 1 AS ok } RETURN ok").close()))
         .isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("Variable 'b' not defined");
-    assertThat(database.countType("R", false)).isZero();
+    assertThat(scannedCount("R")).isZero();
+  }
+
+  /** Counts by scanning the records, not through the cached bucket counter, so a stray record cannot hide behind it. */
+  private long scannedCount(final String type) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM " + type)) {
+      return rs.next().<Number>getProperty("c").longValue();
+    }
   }
 }
