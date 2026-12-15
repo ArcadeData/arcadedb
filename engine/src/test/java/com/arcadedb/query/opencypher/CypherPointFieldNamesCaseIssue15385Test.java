@@ -24,6 +24,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.Locale;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -87,6 +88,20 @@ class CypherPointFieldNamesCaseIssue15385Test extends TestHelper {
       assertThat(row.<Object>getProperty("x")).isEqualTo(1.0);
       assertThat(row.<Object>getProperty("crs")).isEqualTo("cartesian");
       assertThat(row.<Object>getProperty("srid")).isEqualTo(7203);
+    }
+  }
+
+  @Test
+  void aMapProjectionAndASubscriptAnswerInAnyLetterCaseOnAPoint() {
+    try (final ResultSet result = database.query("opencypher",
+        "WITH point({x: 1, y: 2}) AS p RETURN p{.X, .Crs} AS projected, p['Y'] AS y, p['SRID'] AS srid, {x: 1}['X'] AS plain")) {
+      final Result row = result.next();
+      final Map<String, Object> projected = row.getProperty("projected");
+      assertThat(projected.get("X")).isEqualTo(1.0);
+      assertThat(projected.get("Crs")).isEqualTo("cartesian");
+      assertThat(row.<Object>getProperty("y")).isEqualTo(2.0);
+      assertThat(row.<Object>getProperty("srid")).isEqualTo(7203);
+      assertThat(row.<Object>getProperty("plain")).isNull();
     }
   }
 

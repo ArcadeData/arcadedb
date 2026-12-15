@@ -195,10 +195,13 @@ public class CypherPointFunction implements StatelessFunction {
    */
   public static Object readField(final Map<?, ?> map, final String name) {
     final Object value = map.get(name);
-    if (value != null || name == null || map.containsKey(name) || !CypherValues.isPointShaped(map))
+    if (value != null || name == null)
       return value;
+    // the cheap tests first: a miss on a plain map, or on a name no point field is spelled with, never probes the map's shape
     final String lowerCase = name.toLowerCase(Locale.ROOT);
-    return !lowerCase.equals(name) && FIELDS.contains(lowerCase) ? map.get(lowerCase) : null;
+    if (lowerCase.equals(name) || !FIELDS.contains(lowerCase) || map.containsKey(name) || !CypherValues.isPointShaped(map))
+      return value;
+    return map.get(lowerCase);
   }
 
   private static Map<String, Object> fromXY(final Map<?, ?> map) {
