@@ -38,10 +38,12 @@ import com.arcadedb.server.grpc.GrpcTemporalCodec;
 import com.arcadedb.server.grpc.GrpcValue;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.stream.JsonReader;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 import com.arcadedb.log.LogManager;
 
+import java.io.IOException;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -62,10 +64,16 @@ public class ProtoUtils {
   // A number of a record sent as JSON (a vertex inside a map, a list or a path) is read by the decoder every JSON reader of ArcadeDB
   // shares: a whole number is a Long, a DECIMAL or a double token that a double cannot hold digit for digit stays a BigDecimal
   private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().
-      setObjectToNumberStrategy(in -> {
-        final Number number = JSONObject.parseNumber(in.nextString());
-        return number instanceof Integer ? (Number) number.longValue() : number;
-      }).create();
+      setObjectToNumberStrategy(ProtoUtils::readJsonNumber).create();
+
+  /**
+   * Reads a JSON number token with {@link JSONObject#parseNumber(String)}, the decoder the HTTP client uses. A whole number in the
+   * int range is widened to a Long, the type this client has always answered for it.
+   */
+  private static Number readJsonNumber(final JsonReader in) throws IOException {
+    final Number number = JSONObject.parseNumber(in.nextString());
+    return number instanceof Integer ? Long.valueOf(number.longValue()) : number;
+  }
 
   // Logging config via system properties (optional)
   private static final int     LOG_STR_PREVIEW       = Integer.getInteger("arcadedb.grpc.log.preview", 96);

@@ -23,6 +23,7 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,7 +54,7 @@ class ProtoUtilsJsonNumbersTest {
     assertThat(map.get("b")).isEqualTo(9007199254740993L);
     assertThat(map.get("c")).isEqualTo(Long.MIN_VALUE);
     assertThat(map.get("d")).isEqualTo(1.5D);
-    assertThat((java.util.List<Object>) map.get("e")).containsExactly(1L, 2.25D);
+    assertThat((List<Object>) map.get("e")).containsExactly(1L, 2.25D);
   }
 
   @Test
