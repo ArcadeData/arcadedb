@@ -38,6 +38,17 @@ public class NullSafeEqualsCompareOperator extends SimpleNode implements BinaryC
   @Override
   public boolean execute(final DatabaseInternal database, final Object iLeft, final Object iRight,
       final ConstantOperandConversion rightConversion) {
+    return nullSafeEquals(database, iLeft, iRight, rightConversion, false);
+  }
+
+  @Override
+  public boolean executeAgainstConstant(final DatabaseInternal database, final Object iLeft, final Object iRight,
+      final ConstantOperandConversion rightConversion) {
+    return nullSafeEquals(database, iLeft, iRight, rightConversion, true);
+  }
+
+  private static boolean nullSafeEquals(final DatabaseInternal database, final Object iLeft, final Object iRight,
+      final ConstantOperandConversion rightConversion, final boolean againstConstant) {
     if (iLeft == null && iRight == null)
       return true;
 
@@ -47,15 +58,23 @@ public class NullSafeEqualsCompareOperator extends SimpleNode implements BinaryC
       Iterator<?> valueIterator = MultiValue.getMultiValueIterator(iLeft);
       while (valueIterator.hasNext()) {
         Object val = valueIterator.next();
-        if ((val == null && iRight == null) || QueryOperatorEquals.equals(database, val, iRight, rightConversion)) {
+        if ((val == null && iRight == null) || valuesEqual(database, val, iRight, rightConversion, againstConstant)) {
           return true;
         }
       }
       return false;
     }
 
-    return QueryOperatorEquals.equals(database, iLeft, iRight, rightConversion);
+    return valuesEqual(database, iLeft, iRight, rightConversion, againstConstant);
   }
+
+  private static boolean valuesEqual(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion, final boolean againstConstant) {
+    return againstConstant ?
+        QueryOperatorEquals.equalsAgainstConstant(database, left, right, rightConversion) :
+        QueryOperatorEquals.equals(database, left, right, rightConversion);
+  }
+
 
   /**
    * Itself: two scalars are equal whichever side each stands on, so {@code '2024-06-01 12:00:00' <=> dt} reads the string as the

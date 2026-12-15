@@ -86,6 +86,8 @@ public class InCondition extends BooleanExpression {
 
   /** Lazily assigned key of {@link #operandIsSearched}'s per-execution memo. */
   private volatile String searchedKey;
+  /** Lazily assigned key of {@link #isRightRecordFree}'s per-execution memo. */
+  private volatile String rightRecordFreeKey;
 
   /** The right-hand expression last found not to be a literal, so a non-constant list is not walked again for every row. */
   private volatile MathExpression notConstantRight;
@@ -204,7 +206,7 @@ public class InCondition extends BooleanExpression {
         context.setCachedValue(key, new RowsProbe(rightVal, null, false));
       else if (state.source == rightVal) { // NOPMD: by identity, the same list instance stands for the same rows (see RowsProbe)
         if (!state.built) {
-          state = new RowsProbe(rightVal, InListMembership.buildFromRows(rows, operandIsSearched(context), context.getDatabase()), true);
+          state = new RowsProbe(rightVal, InListMembership.buildFromRows(rows, comparesByValue(context), context.getDatabase()), true);
           context.setCachedValue(key, state);
         }
         if (state.probe != null)
@@ -212,7 +214,7 @@ public class InCondition extends BooleanExpression {
       } else if (state != ROWS_CHANGE_PER_ROW)
         context.setCachedValue(key, ROWS_CHANGE_PER_ROW);
     }
-    return evaluateExpressionThreeValued(leftVal, rightVal, operandIsSearched(context), null, context.getDatabase());
+    return evaluateExpressionThreeValued(leftVal, rightVal, comparesByValue(context), null, context.getDatabase());
   }
 
   /**
@@ -320,6 +322,38 @@ public class InCondition extends BooleanExpression {
    * reused, so it is memoized per execution in the context, never on the node. It is decided on the first row and kept for the
    * rest of the execution.
    */
+  /**
+   * Whether the operand and the items are compared by their values alone, the {@code convertOperand} of
+   * {@link #evaluateExpressionThreeValued}: when the operand is a searched value ({@link #operandIsSearched}), and when the operand is
+   * a value of the record and so are the items ({@code s IN [n]}), which {@code =} compares by the values alone too (issue #14487).
+   * Only a value of the record against items that need no record (a literal list, a parameter, a sub-query) converts the items to it.
+   */
+  private boolean comparesByValue(final CommandContext context) {
+    return operandIsSearched(context) || !isRightRecordFree(context);
+  }
+
+  /** Whether the right side needs no record, asked once per execution as {@link #operandIsSearched} is. */
+  private boolean isRightRecordFree(final CommandContext context) {
+    if (rightStatement != null || rightParam != null)
+      return true;
+    String key = rightRecordFreeKey;
+    if (key == null) {
+      // Same benign race as memoKey
+      key = "$IN$F" + MEMO_KEY_SEQUENCE.incrementAndGet();
+      rightRecordFreeKey = key;
+    }
+    Boolean recordFree = (Boolean) context.getCachedValue(key);
+    if (recordFree == null) {
+      // a bare name is the record's property, even when a LET variable has the same name, as operandIsSearched reads the left side
+      recordFree = rightMathExpression != null ?
+          !OperandComparison.isPropertyName(rightMathExpression.isBaseIdentifier(), rightMathExpression)
+              && rightMathExpression.isEarlyCalculated(context) :
+          OperandComparison.isRecordFree(right, context);
+      context.setCachedValue(key, recordFree);
+    }
+    return recordFree;
+  }
+
   private boolean operandIsSearched(final CommandContext context) {
     String key = searchedKey;
     if (key == null) {
@@ -348,7 +382,8 @@ public class InCondition extends BooleanExpression {
   private static boolean equalsEitherWay(final Object left, final Object item, final boolean convertOperand,
       final ConstantOperandConversion itemConversion, final Database database) {
     if (!convertOperand)
-      return QueryOperatorEquals.equals(database, left, subQueryRowScalar(item), itemConversion);
+      // a value of the record is not converted to the items, which are converted to it, as "=" converts a constant (#8913)
+      return QueryOperatorEquals.equalsAgainstConstant(database, left, subQueryRowScalar(item), itemConversion);
     return QueryOperatorEquals.equals(database, left, item, itemConversion)
         || (mayMatchByConversion(left, item) && QueryOperatorEquals.equals(database, item, left, null));
   }
@@ -457,11 +492,11 @@ public class InCondition extends BooleanExpression {
           return Boolean.TRUE;
         if (set.isEmpty())
           return Boolean.FALSE;
-        // The hash probe is exact: a set whose items convert to the operand's class only needs a linear pass. A set is
-        // taken as homogeneous (judged by its first item), so a big same-class set stays one hash probe
-        if (convertOperand && iLeft != null && mayMatchByConversion(iLeft, firstItem(set)))
+        // The hash probe is exact: only an item that converts to the operand's class needs a comparison of its own. Every item is
+        // asked, not only the first: a set of record values is no more homogeneous than the list it was read from
+        if (convertOperand && iLeft != null)
           for (final Object o : set)
-            if (o != null && equalsEitherWay(iLeft, o, true, null, database))
+            if (o != null && mayMatchByConversion(iLeft, o) && equalsEitherWay(iLeft, o, true, null, database))
               return Boolean.TRUE;
         // No match: UNKNOWN if the search value is null or the set holds a null element, else FALSE.
         return iLeft == null || containsNullItem(set) ? null : Boolean.FALSE;
@@ -532,7 +567,7 @@ public class InCondition extends BooleanExpression {
         // A sub-query row is a Result: equals() compares its first property, converting either way inside comparesValues()/valueEquals(),
         // except for a record property on the left, which is not converted (#8913)
         if (convertOperand ? QueryOperatorEquals.equals(database, iLeft, o, null)
-            : QueryOperatorEquals.equals(database, iLeft, subQueryRowScalar(o), null))
+            : QueryOperatorEquals.equalsAgainstConstant(database, iLeft, subQueryRowScalar(o), null))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o))
           sawNull = true;

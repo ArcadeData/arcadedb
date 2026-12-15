@@ -19,10 +19,14 @@
 package com.arcadedb.function.cypher;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.graph.Edge;
@@ -44,6 +48,8 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -178,10 +184,24 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * The type a refused operand is named by in a type error: {@link #cypherTypeName}, except that a link is a LINK. Reading a link as the
+   * NODE or RELATIONSHIP it points to is right for valueType(), but a write or a label check that refuses the link would then report
+   * "expected Node but was NODE" (#15011): the error must say the value is a link, which is why it is refused.
+   */
+  public static String cypherTypeNameForError(final Object value) {
+    return value instanceof RID ? "LINK" : cypherTypeName(value);
+  }
+
+  /**
    * Returns the Cypher name of the runtime type of a value: INTEGER, FLOAT, STRING, BOOLEAN, LIST&lt;ANY&gt;, MAP,
    * NODE, RELATIONSHIP, PATH, DATE, LOCAL DATETIME, ZONED DATETIME, LOCAL TIME, ZONED TIME, DURATION, POINT or NULL. Used to
    * phrase type errors (and by valueType()) with the vocabulary of the language instead of Java class names. A map is
    * a POINT when it has the shape point() gives it: three key lookups, so classifying a map stays cheap.
+   * <p>
+   * The values ArcadeDB holds natively are named by what the language does with them (issue #15011): a DECIMAL or a big
+   * number is a FLOAT, as every operator computes it as a double; a document that is neither a vertex nor an edge (an
+   * EMBEDDED property) is a MAP, as {@code keys()} and {@code .x} read it; a LINK is the NODE or RELATIONSHIP it points to,
+   * as property access and equality read it. Any other class is ANY: a Java class name is never a Cypher type.
    */
   public static String cypherTypeName(final Object value) {
     return switch (value) {
@@ -196,6 +216,10 @@ public final class CypherFunctionHelper {
       case Boolean ignored -> "BOOLEAN";
       case Vertex ignored -> "NODE";
       case Edge ignored -> "RELATIONSHIP";
+      case Document ignored -> "MAP";
+      case RID rid -> linkedTypeName(rid);
+      case BigDecimal ignored -> "FLOAT";
+      case BigInteger ignored -> "FLOAT";
       case TraversalPath ignored -> "PATH";
       case List ignored -> "LIST<ANY>";
       // the temporal values by Neo4j's names, whether Cypher built them or the Java API stored them (#9709)
@@ -215,8 +239,24 @@ public final class CypherFunctionHelper {
       case Period ignored -> "DURATION";
       // a point is a map at runtime: point() builds one, and the storage returns one
       case Map<?, ?> map -> CypherValues.isPointShaped(map) ? "POINT" : "MAP";
-      default -> value.getClass().isArray() ? "LIST<ANY>" : value.getClass().getSimpleName().toUpperCase(Locale.ROOT);
+      default -> value.getClass().isArray() ? "LIST<ANY>" : "ANY";
     };
+  }
+
+  /**
+   * The type of the record a link points to. This names the operands of type errors too, so it never throws: a link whose
+   * record is gone, or that the user is not allowed to read, is ANY (both alike, so the answer tells nothing about a record the
+   * user cannot read).
+   */
+  private static String linkedTypeName(final RID rid) {
+    try {
+      return cypherTypeName(rid.getRecord());
+    } catch (final NeedRetryException e) {
+      // a concurrent write the read could not get past: the record exists, so the caller retries rather than reads ANY
+      throw e;
+    } catch (final ArcadeDBException | SecurityException e) {
+      return "ANY";
+    }
   }
 
   /**
@@ -296,6 +336,9 @@ public final class CypherFunctionHelper {
 
     final List<ValueType> combined = new ArrayList<>(sorted.size());
     for (final ValueType current : sorted) {
+      // the order puts a supertype after its subtypes, except for ANY: a list of ANY sorts before a list of a union it encapsulates
+      if (isEncapsulatedByAnAny(current, combined))
+        continue;
       combined.removeIf(kept -> kept.isSubtypeOf(current));
       combined.add(current);
     }
@@ -311,6 +354,14 @@ public final class CypherFunctionHelper {
       combined.replaceAll(type -> type.withNullable(true));
     combined.sort(ValueType::compare);
     return combined;
+  }
+
+  /** Whether {@code type} is a subtype of a member of {@code kept} that is ANY or a list of ANY, at any depth. */
+  private static boolean isEncapsulatedByAnAny(final ValueType type, final List<ValueType> kept) {
+    for (final ValueType member : kept)
+      if (member.endsInAny() && type.isSubtypeOf(member))
+        return true;
+    return false;
   }
 
   /**
@@ -411,11 +462,17 @@ public final class CypherFunctionHelper {
             return false;
         return true;
       }
+      // ANY is the supertype of every type (CIP-100), so a union that holds it normalizes to it. A value takes it only when it is of a
+      // Java class the language has no type for (#15011)
+      if (other.isAny())
+        return nullableSubtypeOf(other);
       if (isList()) {
         if (other.isUnion())
           return isSubtypeOfAnyOf(other.members);
         if (!other.isList())
           return false;
+        if (other.inner.endsInAny())
+          return inner.isSubtypeOf(other.inner) && nullableSubtypeOf(other);
         if (inner.isUnion()) {
           if (!other.inner.isUnion())
             return false;
@@ -437,6 +494,15 @@ public final class CypherFunctionHelper {
         return false;
       }
       return !other.isList() && name.equals(other.name) && nullableSubtypeOf(other);
+    }
+
+    private boolean isAny() {
+      return "ANY".equals(name);
+    }
+
+    /** ANY, or a list of ANY at any depth. */
+    private boolean endsInAny() {
+      return isList() ? inner.endsInAny() : isAny();
     }
 
     private boolean isSubtypeOfAnyOf(final List<ValueType> types) {

@@ -117,7 +117,7 @@ public class ContainsAnyCondition extends BooleanExpression {
     final Iterator<?> items = MultiValue.getMultiValueIterator(right);
     while (items.hasNext()) {
       final Object item = items.next();
-      if (o == null ? item == null : QueryOperatorEquals.equals(database, o, item, null))
+      if (o == null ? item == null : QueryOperatorEquals.equalsAgainstConstant(database, o, item, null))
         return true;
     }
     return false;
@@ -134,7 +134,7 @@ public class ContainsAnyCondition extends BooleanExpression {
       if (o == null) {
         if (item == null)
           return true;
-      } else if (QueryOperatorEquals.equals(database, o, item, null))
+      } else if (QueryOperatorEquals.equalsAgainstConstant(database, o, item, null))
         return true;
     }
     return false;

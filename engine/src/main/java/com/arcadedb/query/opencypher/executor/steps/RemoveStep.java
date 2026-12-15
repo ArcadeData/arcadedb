@@ -301,7 +301,7 @@ public class RemoveStep extends AbstractExecutionStep {
     DeletedEntityMarker.checkNotDeleted(target);
     if (target != null && !(target instanceof Document))
       throw new TypeMismatchException("TypeError: Type mismatch: expected Node or Relationship but was "
-          + CypherFunctionHelper.cypherTypeName(target));
+          + CypherFunctionHelper.cypherTypeNameForError(target));
     return target;
   }
 

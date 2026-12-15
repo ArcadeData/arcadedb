@@ -920,7 +920,7 @@ public class DeleteStep extends AbstractExecutionStep {
     if (obj == null || obj instanceof Document || obj instanceof Result || obj instanceof DeletedEntityMarker)
       return;
     throw new TypeMismatchException(
-        "Type mismatch: DELETE expects a node, a relationship or a path, but was " + CypherFunctionHelper.cypherTypeName(obj));
+        "Type mismatch: DELETE expects a node, a relationship or a path, but was " + CypherFunctionHelper.cypherTypeNameForError(obj));
   }
 
   private static boolean hasEdges(final Vertex vertex) {

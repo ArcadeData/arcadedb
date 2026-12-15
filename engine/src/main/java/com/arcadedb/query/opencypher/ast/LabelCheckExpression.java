@@ -173,7 +173,7 @@ public class LabelCheckExpression implements BooleanExpression {
     if (value instanceof Identifiable || value instanceof Result)
       return false;
     throw new TypeMismatchException(
-        "TypeError: Type mismatch: expected Node or Relationship but was " + CypherFunctionHelper.cypherTypeName(value));
+        "TypeError: Type mismatch: expected Node or Relationship but was " + CypherFunctionHelper.cypherTypeNameForError(value));
   }
 
   /**
