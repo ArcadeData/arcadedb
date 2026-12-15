@@ -1369,7 +1369,8 @@ public class LocalDocumentType implements DocumentType {
    * next open of the database would fail. The claim is a {@code putIfAbsent} on the schema's bucket map under the database write
    * lock, the lock {@link LocalSchema#createBucket} registers a new bucket under after checking its name again, so exactly one of
    * the two gets the name. A type rename calls it inside the recording session that publishes it, so under that lock already (issue
-   * #15037), and the move waits for the pages of the database still pending a flush. The claim is given back if the rename fails, and once it succeeded {@link #rekeyBucket} retires the previous key.
+   * #15037), and the move waits for the pages of the database still pending a flush. The claim is given back if the rename fails,
+   * and once it succeeded {@link #rekeyBucket} retires the previous key.
    *
    * @throws AlreadyExistsException if another bucket holds the name, with nothing moved
    */
