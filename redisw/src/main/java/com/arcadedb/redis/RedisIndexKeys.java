@@ -94,7 +94,11 @@ public class RedisIndexKeys {
         try (final IndexCursor cursor = index instanceof TypeIndex typeIndex ?
             ConsistentKeyLookup.getForQuery(database, typeIndex, keys) :
             index.get(keys)) {
-          return cursor.hasNext() ? cursor.next() : null;
+          if (!cursor.hasNext())
+            return null;
+          final Identifiable found = cursor.next();
+          // A record the read rules hide is a key that is not there, as it is for every other reader
+          return SecurityHelper.isRecordReadable(database, found.getIdentity()) ? found : null;
         }
       } catch (final RuntimeException e) {
         if (!TypeIndex.isStaleRead(index, e))
@@ -111,14 +115,16 @@ public class RedisIndexKeys {
   }
 
   /**
-   * Refuses the user who may not read the records of the type the index belongs to, or of a type under it, before the index is read,
-   * as the walk of their buckets does. The index of a type holds the records of its subtypes too, which may carry an access of their
+   * Refuses the user who may not read the records of the type the index belongs to, or of a type under it, or who may not read a
+   * property the index is over on every record, before the index is read, as the walk of their buckets does. The index of a type holds the records of its subtypes too, which may carry an access of their
    * own, so the buckets of every one of them are asked. An index that belongs to no type has none to ask.
    */
   private static void requireReadable(final DatabaseInternal database, final Index index) {
     final String typeName = index.getTypeName();
     if (typeName != null)
       SecurityHelper.checkReadOnTypeAndSubTypes(database, database.getSchema().getTypeOrNull(typeName));
+    // the key is the stored value of the property: a lookup over one a read rule may hide would answer it
+    SecurityHelper.checkIndexKeysReadable(database, index);
   }
 
   /** A short, growing pause between two attempts: a DDL on the index is usually over in a few milliseconds. */

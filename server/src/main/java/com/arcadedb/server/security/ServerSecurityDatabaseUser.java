@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
@@ -62,6 +63,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   private final        Set<Integer> warnedNotRegisteredFiles = ConcurrentHashMap.newKeySet();
   // the entries reported as carrying a malformed privilege, so the warning is not repeated for every file and refresh
   private final        Set<String>  warnedMalformedEntries   = ConcurrentHashMap.newKeySet();
+  // the TimeSeries types reported as carrying read rules they cannot enforce
+  private final        Set<String>  warnedTimeSeriesEntries  = ConcurrentHashMap.newKeySet();
 
   /**
    * The whole permission state of this (user, database) pair, published as ONE immutable value.
@@ -289,7 +292,9 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     if (configuredGroups == null)
       return ALL_ACCESS;
     final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
-    return resolveTypeAccess(name, configuredGroups, defaultGroupTypes, defaultGroupTypes.getJSONObject(SecurityManager.ANY));
+    final DocumentType resolved = schema != null ? schema.getTypeOrNull(name) : null;
+    return resolveTypeAccess(name, resolved instanceof LocalTimeSeriesType, configuredGroups, defaultGroupTypes,
+        defaultGroupTypes.getJSONObject(SecurityManager.ANY));
   }
 
   /**
@@ -302,6 +307,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   public synchronized void refresh(final DatabaseInternal database, final JSONObject configuredGroups) {
     // a new configuration is reported again
     warnedMalformedEntries.clear();
+    warnedTimeSeriesEntries.clear();
     final AccessSnapshot current = this.access;
     final AccessSnapshot withDatabase = withDatabaseConfiguration(current, configuredGroups);
     this.access = withFileAccess(withDatabase, database, configuredGroups);
@@ -467,7 +473,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     // does have buckets too.
     final Map<String, boolean[]> newTypeAccessMap = new HashMap<>();
     for (final DocumentType type : schema.getTypes())
-      newTypeAccessMap.put(type.getName(), resolveTypeAccess(type.getName(), configuredGroups, defaultGroupTypes, defaultType));
+      newTypeAccessMap.put(type.getName(),
+          resolveTypeAccess(type.getName(), type instanceof LocalTimeSeriesType, configuredGroups, defaultGroupTypes, defaultType));
 
     final WeakReference<LocalSchema> schemaRef;
     if (changes == null)
@@ -520,9 +527,22 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    * under {@code configuredGroups}: the first group (in {@link #groups} order) that names the type, or failing
    * that the group's {@code "*"} default type, or failing that the configuration's default group/type.
    */
-  private boolean[] resolveTypeAccess(final String typeName, final JSONObject configuredGroups,
+  private boolean[] resolveTypeAccess(final String typeName, final boolean timeSeries, final JSONObject configuredGroups,
       final JSONObject defaultGroupTypes, final JSONObject defaultType) {
-    return resolveTypeAccessAndPolicy(typeName, configuredGroups, defaultGroupTypes, defaultType).access();
+    final TypeResolution resolution = resolveTypeAccessAndPolicy(typeName, configuredGroups, defaultGroupTypes, defaultType);
+    final TypeAccessPolicy policy = resolution.policy();
+    if (!timeSeries || policy == null || !(policy.hasRecordReadRules() || policy.hasPropertyReadRules()))
+      return resolution.access();
+
+    // A TimeSeries type owns no bucket, so there is no file the record and property rules could be attached to and they would be
+    // silently ignored: the type is not readable at all rather than readable without them
+    if (warnedTimeSeriesEntries.add(typeName))
+      LogManager.instance().log(this, Level.WARNING,
+          "The TimeSeries type '%s' carries a record or property read rule for user '%s' on database '%s', which a TimeSeries "
+              + "type cannot enforce: it is not readable by this user", typeName, userName, databaseName);
+    final boolean[] access = resolution.access().clone();
+    access[SecurityDatabaseUser.ACCESS.READ_RECORD.ordinal()] = false;
+    return access;
   }
 
   private TypeResolution resolveTypeAccessAndPolicy(final String typeName, final JSONObject configuredGroups,

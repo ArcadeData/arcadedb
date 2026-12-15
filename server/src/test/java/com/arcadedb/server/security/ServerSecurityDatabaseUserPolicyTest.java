@@ -150,4 +150,22 @@ class ServerSecurityDatabaseUserPolicyTest extends TestHelper {
     database.getSchema().createDocumentType("Later");
     assertThat(user.getAccessPolicy(fileOf("Later"))).isNotNull();
   }
+
+  @Test
+  void aTimeSeriesTypeUnderAReadRuleIsNotReadable() {
+    database.command("sql", "CREATE TIMESERIES TYPE Sensor TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+    database.command("sql", "CREATE TIMESERIES TYPE Meter TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+    database.command("sql", "CREATE TIMESERIES TYPE Gauge TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+    final ServerSecurityDatabaseUser user = user(new JSONObject("{\"g\":{\"types\":{"
+        + "\"Sensor\":{\"access\":[\"readRecord\"],\"privileges\":[" + DENY_SECRET + "]},"
+        + "\"Meter\":{\"access\":[\"readRecord\"],\"privileges\":[{\"effect\":\"deny\",\"action\":\"readProperty\","
+        + "\"properties\":[\"host\"]}]},"
+        + "\"Gauge\":{\"access\":[\"readRecord\"]}}}}"), "g");
+
+    // a time series owns no bucket for the rule to be attached to: a rule it cannot enforce makes the type unreadable
+    assertThat(user.requestAccessOnType("Sensor", ACCESS.READ_RECORD)).isFalse();
+    assertThat(user.requestAccessOnType("Meter", ACCESS.READ_RECORD)).isFalse();
+    // without a rule it is read as before
+    assertThat(user.requestAccessOnType("Gauge", ACCESS.READ_RECORD)).isTrue();
+  }
 }
