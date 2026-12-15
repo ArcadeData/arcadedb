@@ -1181,7 +1181,10 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // patternExpression: pathPatternNonEmpty
     final Cypher25Parser.PathPatternNonEmptyContext pathCtx = ctx.pathPatternNonEmpty();
     if (pathCtx != null) {
-      return visitPathPatternNonEmpty(pathCtx);
+      final PathPattern path = visitPathPatternNonEmpty(pathCtx);
+      // A pattern predicate is checked as a MATCH pattern, as Neo4j checks it: a parameter map was ignored (issue #15548)
+      validateNoParameterProperties(List.of(path), "MATCH");
+      return path;
     }
     throw new CommandParsingException("Pattern expression must contain a path pattern");
   }
@@ -1517,7 +1520,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       return visitMap(ctx.map(), writeClause == null);
     }
     // Parameter used as node/relationship predicate (e.g., MATCH (n $param)) is invalid
-    throw new CommandParsingException("InvalidParameterUse: Parameters cannot be used as predicates in patterns");
+    throw new InvalidParameterUseException("Parameters cannot be used as predicates in patterns");
   }
 
   public Map<String, Object> visitMap(final Cypher25Parser.MapContext ctx) {
@@ -1672,19 +1675,19 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
   /**
    * Validates that no bare parameter properties are used in patterns.
    * Per the OpenCypher specification, bare parameter properties (e.g., $props) are only valid
-   * in CREATE patterns, not in MATCH or MERGE.
+   * in CREATE patterns, not in MATCH or MERGE, nor in a pattern predicate, which is a MATCH pattern (issue #15548).
    */
-  private static void validateNoParameterProperties(final List<PathPattern> patterns, final String clause) {
+  static void validateNoParameterProperties(final List<PathPattern> patterns, final String clause) {
     for (final PathPattern path : patterns) {
       for (int i = 0; i < path.getNodeCount(); i++) {
         final NodePattern node = path.getNode(i);
         if (node.getPropertiesParameterName() != null)
-          throw new CommandParsingException("InvalidParameterUse: Parameters cannot be used as predicates in " + clause + " patterns");
+          throw new InvalidParameterUseException("Parameters cannot be used as predicates in " + clause + " patterns");
       }
       for (int i = 0; i < path.getRelationshipCount(); i++) {
         final RelationshipPattern rel = path.getRelationship(i);
         if (rel.getPropertiesParameterName() != null)
-          throw new CommandParsingException("InvalidParameterUse: Parameters cannot be used as predicates in " + clause + " patterns");
+          throw new InvalidParameterUseException("Parameters cannot be used as predicates in " + clause + " patterns");
       }
     }
   }
