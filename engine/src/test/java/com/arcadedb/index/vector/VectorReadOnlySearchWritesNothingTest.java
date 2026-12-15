@@ -49,6 +49,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.stream.Stream;
 
@@ -218,6 +219,56 @@ class VectorReadOnlySearchWritesNothingTest {
 
       try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
         assertThatThrownBy(() -> vectorIndex(db).buildVectorGraphNow()).hasStackTraceContaining("read-only");
+      }
+    }
+  }
+
+  @Test
+  void legacyPQFileIsReadInPlaceAndNotMigrated() throws IOException {
+    final Path path = tempDir.resolve("legacypq");
+    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+      try (final Database db = factory.create()) {
+        populate(db, "\"similarity\": \"EUCLIDEAN\", \"quantization\": \"PRODUCT\", \"pqClusters\": 16");
+        vectorIndex(db).buildVectorGraphNow();
+      }
+      final String canonical = hashes(path).keySet().stream().filter(name -> name.endsWith("." + LSMVectorIndexPQFile.FILE_EXT))
+          .findFirst().orElseThrow();
+      final String legacy = canonical.substring(0, canonical.indexOf('.')) + "." + LSMVectorIndexPQFile.FILE_EXT;
+      Files.move(path.resolve(canonical), path.resolve(legacy));
+
+      final Map<String, String> before = hashes(path);
+      severe.clear();
+      try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
+        assertThat(vectorIndex(db).isPQSearchAvailable()).as("the PQ codes are read from the legacy file").isTrue();
+        assertThat(vectorIndex(db).findNeighborsFromVectorApproximate(vectorOf(NUM_VECTORS / 2), 10, null)).hasSize(10);
+      }
+      assertThat(hashes(path)).isEqualTo(before).containsKey(legacy).doesNotContainKey(canonical);
+      assertThat(severe).isEmpty();
+    }
+  }
+
+  @Test
+  void groupedScanOffersTheNearestRowsFirstAndHonorsTheDistanceBound() {
+    final Path path = tempDir.resolve("grouped");
+    try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
+      try (final Database db = factory.create()) {
+        populate(db, "\"similarity\": \"EUCLIDEAN\"");
+      }
+
+      try (final Database db = factory.open(ComponentFile.MODE.READ_ONLY)) {
+        final LSMVectorIndex index = vectorIndex(db);
+        final float[] query = vectorOf(NUM_VECTORS / 2);
+        final Function<RID, Object> group = rid -> ((Document) db.lookupByRID(rid, true)).getInteger("id") % 3;
+        final List<Integer> nearest = nearestIds(query, 0, NUM_VECTORS);
+
+        // EVERY GROUP FILLS ONLY AFTER MOST OF THE ROWS ARE OFFERED
+        final List<Pair<RID, Float>> all = index.findNeighborsFromVectorGrouped(query, 3, 400, 200, null, group);
+        assertThat(ids(db, all)).containsExactlyInAnyOrderElementsOf(nearest);
+        assertThat(all).extracting(Pair::getSecond).isSorted();
+
+        final float bound = all.get(30).getSecond();
+        assertThat(ids(db, index.findNeighborsFromVectorForGroups(query, Set.of(0, 1), 400, 200, null, group, bound)))
+            .containsExactlyElementsOf(nearest.subList(0, 30).stream().filter(id -> id % 3 != 2).toList());
       }
     }
   }

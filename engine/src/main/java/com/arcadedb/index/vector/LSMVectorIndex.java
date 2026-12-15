@@ -11444,16 +11444,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
         final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaVectors : overlay.augment(deltaVectors);
 
         if (scansWithoutGraph()) {
-          // Every row is offered to the group cap nearest first, as the graph walk offers its candidates
-          final List<Pair<RID, Float>> ranked = scanWithoutGraph(queryVector, ordinalToVectorId.length, allowedRIDs, guard);
+          // The read-only database has no writes, so no delta row or overlay is left out of the ordinal map the scan reads
           final GroupedSearchState scanned = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
               allowedRIDs, groupKeyResolver, candidateScorer(queryVector, queryVectorFloat, null, null), deltaSnapshot, candidates,
               guard);
-          for (final Pair<RID, Float> candidate : ranked) {
-            if (scanned.isFull() || candidate.getSecond() >= maxDistance)
-              break;
-            scanned.admit(candidate.getFirst(), scoredVectorIdOf(candidate), candidate.getSecond());
-          }
+          scanGroupedWithoutGraph(scanned, queryVector, allowedRIDs, maxDistance, guard);
           return scanned.finish();
         }
 
@@ -14699,33 +14694,73 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return graphIndex == null && ordinalToVectorId.length > 0 && isDatabaseReadOnly();
   }
 
-  /**
-   * The nearest {@code k} of all the vectors, nearest first. The candidates are trimmed while the scan runs, so it holds in
-   * memory a multiple of {@code k} rows and not one per vector.
-   */
+  /** The nearest {@code k} of all the vectors, nearest first. */
   private List<Pair<RID, Float>> scanWithoutGraph(final float[] queryVector, final int k, final Set<RID> allowedRIDs,
       final WorkGuard guard) {
-    metrics.incrementBruteForceScans();
     final int[] ordinalMap = ordinalToVectorId;
-    final CandidateScorer scorer = candidateScorer(queryVector, vts.createFloatVector(queryVector), searchVectorValues(ordinalMap),
-        ordinalMap);
-    final int trimAt = (int) Math.min(Integer.MAX_VALUE, 2L * k + 1_024);
-    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(trimAt, ordinalMap.length));
-    final RidHashSet seenRIDs = new RidHashSet(0);
-    for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
-      guard.checkPeriodically(ordinal);
-      scoreOrdinal(ordinal, scorer, allowedRIDs, results, ordinalMap, seenRIDs, null);
-      if (results.size() >= trimAt)
-        keepNearest(results, k);
+    final VectorLocationIndex locations = vectorIndex();
+    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
+    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(k, nearest.size()));
+    while (results.size() < k && !nearest.isEmpty()) {
+      final float distance = nearest.peekDistance();
+      final int vectorId = ordinalMap[nearest.poll()];
+      final RID rid = locations.getRid(vectorId);
+      if (rid != null)
+        results.add(scoredNeighbor(rid, vectorId, locations, distance));
     }
-    keepNearest(results, k);
     return results;
   }
 
-  private static void keepNearest(final List<Pair<RID, Float>> results, final int k) {
-    results.sort(Comparator.comparing(Pair::getSecond));
-    if (results.size() > k)
-      results.subList(k, results.size()).clear();
+  /**
+   * Offers every vector to the group cap, nearest first. A full group turns rows away, so no number of nearest rows is known to
+   * be enough: the cap decides how far into them the search walks.
+   */
+  private void scanGroupedWithoutGraph(final GroupedSearchState state, final float[] queryVector, final Set<RID> allowedRIDs,
+      final float maxDistance, final WorkGuard guard) {
+    final int[] ordinalMap = ordinalToVectorId;
+    final VectorLocationIndex locations = vectorIndex();
+    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
+    for (int polled = 0; !nearest.isEmpty() && !state.isFull(); polled++) {
+      guard.checkPeriodically(polled);
+      final float distance = nearest.peekDistance();
+      if (distance >= maxDistance)
+        break;
+      final int vectorId = ordinalMap[nearest.poll()];
+      final RID rid = locations.getRid(vectorId);
+      if (rid != null)
+        state.admit(rid, vectorId, distance);
+    }
+  }
+
+  /**
+   * The distance of every vector from the query, payload being the ordinal. Kept in primitive arrays, so a row is built only for
+   * the candidates a search takes off the cursor.
+   */
+  private ScoredCandidateCursor scoreAllVectors(final float[] queryVector, final int[] ordinalMap, final Set<RID> allowedRIDs,
+      final WorkGuard guard) {
+    metrics.incrementBruteForceScans();
+    final VectorLocationIndex locations = vectorIndex();
+    final CandidateScorer scorer = candidateScorer(queryVector, vts.createFloatVector(queryVector), searchVectorValues(ordinalMap),
+        ordinalMap);
+    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
+    final float[] distances = new float[ordinalMap.length];
+    final int[] ordinals = new int[ordinalMap.length];
+    int size = 0;
+    for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
+      guard.checkPeriodically(ordinal);
+      if (filtered) {
+        final RID rid = locations.getRid(ordinalMap[ordinal]);
+        if (rid == null || !allowedRIDs.contains(rid))
+          continue;
+      }
+      // An unreadable vector (see exactScorer) is skipped rather than scored
+      final float score = scorer.ordinal(ordinal);
+      if (Float.isNaN(score))
+        continue;
+      distances[size] = scoreToDistance(metadata.similarityFunction, score);
+      ordinals[size++] = ordinal;
+    }
+    return new ScoredCandidateCursor(distances, ordinals, size);
   }
 
   /**
