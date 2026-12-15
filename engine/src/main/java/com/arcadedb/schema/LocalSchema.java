@@ -95,6 +95,7 @@ import com.arcadedb.index.vector.LSMVectorIndexMutable;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.trigger.*;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONFactory;
@@ -2723,6 +2724,7 @@ public class LocalSchema implements Schema {
           else
             newRecord = db.newDocument(newTypeName);
 
+          SecurityHelper.requireFullyReadable(record, "copy a record");
           newRecord.fromMap(record.propertiesAsMap());
           newRecord.save();
 

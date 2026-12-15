@@ -26,6 +26,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.FloatingKeyBound;
@@ -210,6 +211,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     // the whole index past arcadedb.command.timeout without anything ever checking it (issue #6465).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
 
+    // THE ROWS ARE INDEX ENTRIES (KEY AND RID): FOR A USER WITH A READ RULE THE ONES OF A RECORD HE MAY NOT READ ARE LEFT OUT
+    final boolean readRules = SecurityHelper.hasFineGrainedReadRules(context.getDatabase());
+
     return new ResultSet() {
       int localCount = 0;
 
@@ -221,7 +225,21 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         if (nextEntry == null)
           fetchNextEntry();
 
+        while (readRules && nextEntry != null && !readable(nextEntry.getSecond())) {
+          nextEntry = null;
+          fetchNextEntry();
+        }
+
         return nextEntry != null;
+      }
+
+      private boolean readable(final Identifiable entry) {
+        try {
+          context.getDatabase().lookupByRID(entry.getIdentity(), true);
+          return true;
+        } catch (final RecordNotFoundException e) {
+          return false;
+        }
       }
 
       @Override

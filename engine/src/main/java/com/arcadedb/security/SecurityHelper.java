@@ -21,6 +21,9 @@ package com.arcadedb.security;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -103,6 +106,8 @@ public final class SecurityHelper {
       else
         // an index that does not say which bucket it covers: every bucket of its type is asked
         checkReadOnTypeAndSubTypes(database, database.getSchema().getType(index.getTypeName()));
+      // THE SEARCH RANKS THE RECORDS BY THE STORED VALUE OF THE PROPERTY: REFUSED WHEN A READ RULE MAY HIDE IT
+      checkIndexKeysReadable(database, index);
     }
   }
 
@@ -119,7 +124,44 @@ public final class SecurityHelper {
     if (typeName == null)
       return;
 
-    checkAccessOnType(database, database.getSchema().getType(typeName), access);
+    final DocumentType type = database.getSchema().getType(typeName);
+    checkAccessOnType(database, type, access);
+    if (access == SecurityDatabaseUser.ACCESS.READ_RECORD)
+      checkPropertiesReadable(database, type, index.getPropertyNames());
+  }
+
+  /**
+   * Refuses an index read over a property the user cannot read on every record. An index answers a lookup from the stored keys, so
+   * a key lookup (or a range, or a count) over a property a read rule may hide would tell the user the value of what the mask
+   * hides: the records it returns carry the property as null, but the fact that they were returned is the answer. The query fails
+   * instead of silently scanning; filtering on an unindexed hidden property scans and matches nothing, because the masked value
+   * reads as null.
+   *
+   * @throws SecurityException when the property may be hidden on a record of the type or of a subtype
+   */
+  public static void checkIndexKeysReadable(final DatabaseInternal database, final Index index) {
+    final String typeName = index.getTypeName();
+    if (typeName != null)
+      checkPropertiesReadable(database, database.getSchema().getTypeOrNull(typeName), index.getPropertyNames());
+  }
+
+  /** {@link #checkIndexKeysReadable} for a caller that knows the type and the properties but holds no index, such as a graph step. */
+  public static void checkPropertiesReadable(final DatabaseInternal database, final DocumentType type,
+      final Collection<String> properties) {
+    if (type == null || properties == null || properties.isEmpty() || !hasFineGrainedReadRules(database))
+      return;
+
+    final SecurityDatabaseUser user = currentUser(database);
+    final List<Integer> bucketIds = type.getBucketIds(true);
+    for (int i = 0; i < bucketIds.size(); i++) {
+      final TypeAccessPolicy policy = user.getAccessPolicy(bucketIds.get(i));
+      if (policy == null)
+        continue;
+      for (final String property : properties)
+        if (policy.mayHide(property))
+          throw new SecurityException("User '" + user.getName() + "' may not read property '" + property + "' of type '"
+              + type.getName() + "', so an index over it cannot be used");
+    }
   }
 
   /**
@@ -173,6 +215,76 @@ public final class SecurityHelper {
   public static SecurityDatabaseUser currentUser(final Database database) {
     final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
     return dbContext == null ? null : dbContext.getCurrentUser();
+  }
+
+  /**
+   * The fine-grained policy of the user bound to {@code database}'s context on the type that owns {@code fileId}, or
+   * {@code null} when no user is bound or the user has no policy on it.
+   */
+  public static TypeAccessPolicy policyOf(final Database database, final int fileId) {
+    final SecurityDatabaseUser user = currentUser(database);
+    return user == null ? null : user.getAccessPolicy(fileId);
+  }
+
+  /**
+   * Whether the user bound to {@code database}'s context holds any record or property read rule. A caller that answers without
+   * loading the records (a precomputed count, an index-only aggregate) must not run for such a user.
+   */
+  public static boolean hasFineGrainedReadRules(final Database database) {
+    // an unsecured database (embedded use) binds no user: no thread-local lookup
+    if (database instanceof DatabaseInternal internal && internal.getSecurity() == null)
+      return false;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (context == null || context.isReadPolicyBypassed())
+      return false;
+    final SecurityDatabaseUser user = context.getCurrentUser();
+    return user != null && user.hasRecordReadPolicies();
+  }
+
+  private static final String FINE_GRAINED_PLAN_KEY = "\u0000fine-grained-read";
+
+  /**
+   * The key a query plan is cached under. A plan decides at planning time whether a shortcut that never reads the records (an index
+   * count, a min/max off an index, a precomputed edge count) is taken, which a user with a read rule must not get: those users'
+   * plans are cached apart from everyone else's, so a plan built for one kind of user is never run for the other.
+   */
+  public static String planCacheKey(final Database database, final String statement) {
+    return hasFineGrainedReadRules(database) ? statement + FINE_GRAINED_PLAN_KEY : statement;
+  }
+
+  /**
+   * Refuses to copy a record into another one when a read rule hides some of its properties from the user: the copy would drop them
+   * (or, made from the whole content, hand the user a record that holds what they may not read).
+   *
+   * @throws SecurityException when {@code record} is masked
+   */
+  public static void requireFullyReadable(final Document record, final String action) {
+    if (record instanceof ImmutableDocument immutable && immutable.hasHiddenProperties()
+        || record instanceof MutableDocument mutable && mutable.hasHiddenProperties())
+      throw new SecurityException("Cannot " + action + ": record " + record.getIdentity()
+          + " has properties the current user may not read");
+  }
+
+  /**
+   * Suspends the fine-grained read privileges on the calling thread, for the structural work the engine performs on the stored graph
+   * for an operation the user is allowed to make (a vertex delete disconnects all its edges, hidden ones included). Pair with
+   * {@link #restoreReadPolicy} in a {@code finally}.
+   *
+   * @return the previous state, to hand to {@link #restoreReadPolicy}
+   */
+  public static boolean suspendReadPolicy(final Database database) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (context == null)
+      return false;
+    final boolean previous = context.isReadPolicyBypassed();
+    context.setReadPolicyBypassed(true);
+    return previous;
+  }
+
+  public static void restoreReadPolicy(final Database database, final boolean previous) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (context != null)
+      context.setReadPolicyBypassed(previous);
   }
 
   /**

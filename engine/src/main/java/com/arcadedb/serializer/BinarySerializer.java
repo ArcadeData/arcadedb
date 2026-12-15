@@ -1541,7 +1541,9 @@ public class BinarySerializer {
     final int headerSizePosition = header.position();
     header.putInt(0); // TEMPORARY PLACEHOLDER FOR HEADER SIZE
 
-    final Map<String, Object> properties = record.propertiesAsMap();
+    // THE WHOLE CONTENT: A MASK THAT HIDES PROPERTIES FROM THE USER MUST NOT TAKE THEM OUT OF THE STORED RECORD
+    final Map<String, Object> properties =
+        record instanceof MutableDocument mutable ? mutable.propertiesAsMapForStorage() : record.propertiesAsMap();
     final Dictionary dictionary = database.getSchema().getDictionary();
     final DocumentType documentType = getStorageType(database, record);
     // An embedded document has no bucket of its own, so it has no paired external bucket either: its values are always

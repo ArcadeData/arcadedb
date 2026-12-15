@@ -1,0 +1,123 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.security;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.security.PropertyCondition.Operator;
+import com.arcadedb.serializer.json.JSONObject;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PropertyConditionTest extends TestHelper {
+
+  @BeforeEach
+  void createType() {
+    database.getSchema().createDocumentType("T");
+  }
+
+  private MutableDocument doc() {
+    return database.newDocument("T");
+  }
+
+  @Test
+  void equalityAcrossNumericTypes() {
+    final MutableDocument d = doc().set("n", 5);
+    assertThat(new PropertyCondition("n", Operator.EQ, 5L).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("n", Operator.EQ, 5.0d).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("n", Operator.EQ, 6).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("n", Operator.NE, 6).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("n", Operator.NE, 5L).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+  }
+
+  @Test
+  void ordering() {
+    final MutableDocument d = doc().set("n", 5).set("s", "m");
+    assertThat(new PropertyCondition("n", Operator.LT, 6).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("n", Operator.LT, 5).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("n", Operator.LE, 5).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("n", Operator.GT, 4.5d).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("n", Operator.GE, 6).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("s", Operator.GT, "a").evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+  }
+
+  @Test
+  void inAndNotIn() {
+    final MutableDocument d = doc().set("level", "INTERNAL");
+    assertThat(new PropertyCondition("level", Operator.IN, List.of("PUBLIC", "INTERNAL")).evaluate(d))
+        .isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("level", Operator.IN, List.of("PUBLIC")).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("level", Operator.NOT_IN, List.of("PUBLIC")).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("level", Operator.NOT_IN, List.of("INTERNAL")).evaluate(d))
+        .isEqualTo(PropertyCondition.NO_MATCH);
+    // nothing comparable in the list
+    assertThat(new PropertyCondition("level", Operator.IN, List.of(1, 2)).evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("level", Operator.NOT_IN, List.of(1, 2)).evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+  }
+
+  @Test
+  void missingOrNullPropertyIsUnknownExceptForNullTests() {
+    final MutableDocument d = doc().set("present", 1);
+    for (final Operator op : new Operator[] { Operator.EQ, Operator.NE, Operator.LT, Operator.LE, Operator.GT, Operator.GE })
+      assertThat(new PropertyCondition("missing", op, 1).evaluate(d)).as(op.symbol).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("missing", Operator.IN, List.of(1)).evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("missing", Operator.NOT_IN, List.of(1)).evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+
+    assertThat(new PropertyCondition("missing", Operator.IS_NULL, null).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+    assertThat(new PropertyCondition("missing", Operator.IS_NOT_NULL, null).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("present", Operator.IS_NULL, null).evaluate(d)).isEqualTo(PropertyCondition.NO_MATCH);
+    assertThat(new PropertyCondition("present", Operator.IS_NOT_NULL, null).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+  }
+
+  @Test
+  void incomparableTypesAreUnknown() {
+    final MutableDocument d = doc().set("s", "text").set("n", 3).set("b", true);
+    assertThat(new PropertyCondition("s", Operator.EQ, 5).evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("n", Operator.EQ, "3").evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("n", Operator.LT, "3").evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("b", Operator.EQ, "true").evaluate(d)).isEqualTo(PropertyCondition.UNKNOWN);
+    assertThat(new PropertyCondition("b", Operator.EQ, true).evaluate(d)).isEqualTo(PropertyCondition.MATCH);
+  }
+
+  @Test
+  void fromJsonParsesAndValidates() {
+    final PropertyCondition c = PropertyCondition.fromJSON(
+        new JSONObject("{\"property\":\"level\",\"operator\":\"in\",\"value\":[\"A\",\"B\"]}"));
+    assertThat(c.evaluate(doc().set("level", "B"))).isEqualTo(PropertyCondition.MATCH);
+
+    assertThat(PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"isNull\"}"))
+        .evaluate(doc())).isEqualTo(PropertyCondition.MATCH);
+
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"~\",\"value\":1}")))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"operator\":\"=\",\"value\":1}")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("property");
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"=\"}")))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("value");
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"in\",\"value\":1}")))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> PropertyCondition.fromJSON(new JSONObject("{\"property\":\"x\",\"operator\":\"isNull\",\"value\":1}")))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+}

@@ -28,10 +28,12 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
+import com.arcadedb.security.TypeAccessPolicy;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -50,7 +52,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   private              String[]    groups;
 
   private static final AccessSnapshot NO_CONFIGURATION = new AccessSnapshot(
-      new boolean[DATABASE_ACCESS.values().length], null, null, -1, -1, null, null, -1);
+      new boolean[DATABASE_ACCESS.values().length], null, null, -1, -1, null, null, -1, null, false);
   // The whole permission state of this (user, database) pair, published as ONE immutable value. See
   // AccessSnapshot below for the invariant it carries.
   private volatile     AccessSnapshot access = NO_CONFIGURATION;
@@ -58,6 +60,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   // #5269: fileIds already reported as "not yet in security configuration", to log that line at most once per file
   // instead of on every access (which used to flood the logs at thousands of lines/sec under write load).
   private final        Set<Integer> warnedNotRegisteredFiles = ConcurrentHashMap.newKeySet();
+  // the entries reported as carrying a malformed privilege, so the warning is not repeated for every file and refresh
+  private final        Set<String>  warnedMalformedEntries   = ConcurrentHashMap.newKeySet();
 
   /**
    * The whole permission state of this (user, database) pair, published as ONE immutable value.
@@ -83,10 +87,14 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    *                         closed database reachable; {@code null} when the maps were never built
    * @param configuredGroups the group definitions the two maps were built from
    * @param typesSerial      {@link LocalSchema#getTypesChangeSerial()} read before the two maps were built
+   * @param policyByFile     indexed by bucket file id like {@code fileAccess}: the fine-grained privileges of the type that owns
+   *                         the file, {@code null} for a file whose type carries none (every user without {@code privileges})
+   * @param hasRecordReadPolicies true when any entry of {@code policyByFile} holds a record or property read rule
    */
   record AccessSnapshot(boolean[] databaseAccess, boolean[][] fileAccess, Map<String, boolean[]> typeAccess,
                         long resultSetLimit, long readTimeout, WeakReference<LocalSchema> schema,
-                        JSONObject configuredGroups, long typesSerial) {
+                        JSONObject configuredGroups, long typesSerial, TypeAccessPolicy[] policyByFile,
+                        boolean hasRecordReadPolicies) {
   }
 
   public ServerSecurityDatabaseUser(final String databaseName, final String userName, final String[] groups) {
@@ -186,6 +194,29 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     return permissions[access.ordinal()];
   }
 
+  @Override
+  public TypeAccessPolicy getAccessPolicy(final int fileId) {
+    if (denyAll)
+      return null;
+
+    final AccessSnapshot snapshot = accessForCurrentSchema();
+    final TypeAccessPolicy[] policies = snapshot.policyByFile();
+    if (policies == null)
+      return null;
+    if (fileId < policies.length)
+      return policies[fileId];
+
+    // a file created after the snapshot was built: resolved from the live schema, as fileNotInSnapshot does
+    final LocalSchema schema = snapshot.schema() != null ? snapshot.schema().get() : null;
+    final DocumentType type = schema != null ? schema.getInvolvedTypeByBucketId(fileId) : null;
+    return type == null ? null : resolveFileOfType(type, fileId, snapshot.configuredGroups()).policy();
+  }
+
+  @Override
+  public boolean hasRecordReadPolicies() {
+    return !denyAll && accessForCurrentSchema().hasRecordReadPolicies();
+  }
+
   /**
    * The current permission state, rebuilt first when the schema's types changed since it was built. The common case is
    * one volatile read of the schema's serial and a comparison: no lock, no allocation. After a change, a principal pays
@@ -269,6 +300,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    * rebuild one half only, and each is atomic in itself.
    */
   public synchronized void refresh(final DatabaseInternal database, final JSONObject configuredGroups) {
+    // a new configuration is reported again
+    warnedMalformedEntries.clear();
     final AccessSnapshot current = this.access;
     final AccessSnapshot withDatabase = withDatabaseConfiguration(current, configuredGroups);
     this.access = withFileAccess(withDatabase, database, configuredGroups);
@@ -295,7 +328,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
 
     if (configuredGroups == null)
       return new AccessSnapshot(newDatabaseAccessMap, current.fileAccess(), current.typeAccess(), -1, -1, current.schema(),
-          current.configuredGroups(), current.typesSerial());
+          current.configuredGroups(), current.typesSerial(), current.policyByFile(), current.hasRecordReadPolicies());
 
     JSONArray access = null;
     for (final String groupName : groups) {
@@ -365,7 +398,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     }
 
     return new AccessSnapshot(newDatabaseAccessMap, current.fileAccess(), current.typeAccess(), resultSetLimit,
-        readTimeout, current.schema(), current.configuredGroups(), current.typesSerial());
+        readTimeout, current.schema(), current.configuredGroups(), current.typesSerial(), current.policyByFile(),
+        current.hasRecordReadPolicies());
   }
 
   public synchronized void updateFileAccess(final DatabaseInternal database, final JSONObject configuredGroups) {
@@ -405,6 +439,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
 
     // WORK ON A COPY AND SWAP IT AT THE END
     final boolean[][] newFileAccessMap = new boolean[files.size()][];
+    final TypeAccessPolicy[] newPolicies = new TypeAccessPolicy[files.size()];
+    boolean hasReadPolicies = false;
 
     final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
     final JSONObject defaultType = defaultGroupTypes.getJSONObject(SecurityManager.ANY);
@@ -414,7 +450,11 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       if (type == null)
         continue;
 
-      newFileAccessMap[i] = fileAccessOfType(type, i, configuredGroups, defaultGroupTypes, defaultType);
+      final TypeResolution resolution = resolveFile(type, i, configuredGroups, defaultGroupTypes, defaultType);
+      newFileAccessMap[i] = resolution.access();
+      newPolicies[i] = resolution.policy();
+      if (resolution.policy() != null && (resolution.policy().hasRecordReadRules() || resolution.policy().hasPropertyReadRules()))
+        hasReadPolicies = true;
     }
 
     // #5269: the refreshed map may now cover files previously reported as missing; reset the throttle so a genuinely
@@ -437,7 +477,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     else
       schemaRef = new WeakReference<>(changes);
     return new AccessSnapshot(current.databaseAccess(), newFileAccessMap, newTypeAccessMap, current.resultSetLimit(),
-        current.readTimeout(), schemaRef, configuredGroups, typesSerial);
+        current.readTimeout(), schemaRef, configuredGroups, typesSerial, newPolicies, hasReadPolicies);
   }
 
   /** The {@code "types"} of the configuration's default group, or of a group granting nothing when it has none. */
@@ -449,17 +489,30 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   }
 
   private boolean[] fileAccessOfType(final DocumentType type, final int fileId, final JSONObject configuredGroups) {
-    final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
-    return fileAccessOfType(type, fileId, configuredGroups, defaultGroupTypes, defaultGroupTypes.getJSONObject(SecurityManager.ANY));
+    return resolveFileOfType(type, fileId, configuredGroups).access();
   }
 
-  /** The access array of the file {@code fileId} that {@code type} owns or involves. */
-  private boolean[] fileAccessOfType(final DocumentType type, final int fileId, final JSONObject configuredGroups,
+  private TypeResolution resolveFileOfType(final DocumentType type, final int fileId, final JSONObject configuredGroups) {
+    final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
+    return resolveFile(type, fileId, configuredGroups, defaultGroupTypes, defaultGroupTypes.getJSONObject(SecurityManager.ANY));
+  }
+
+  /**
+   * The access array and the fine-grained policy of the file {@code fileId} that {@code type} owns or involves. The policy of a
+   * paired external bucket is null: the bucket holds property values written on behalf of the primary record, not records of
+   * their own.
+   */
+  private TypeResolution resolveFile(final DocumentType type, final int fileId, final JSONObject configuredGroups,
       final JSONObject defaultGroupTypes, final JSONObject defaultType) {
-    final boolean[] typeAccess = resolveTypeAccess(type.getName(), configuredGroups, defaultGroupTypes, defaultType);
+    final TypeResolution resolution = resolveTypeAccessAndPolicy(type.getName(), configuredGroups, defaultGroupTypes,
+        defaultType);
     return type instanceof LocalDocumentType localType && localType.isExternalBucket(fileId) ?
-        externalBucketAccess(typeAccess) :
-        typeAccess;
+        new TypeResolution(externalBucketAccess(resolution.access()), null) :
+        resolution;
+  }
+
+  /** The permission bits of a type and its fine-grained policy, resolved from the same group entries so they always agree. */
+  private record TypeResolution(boolean[] access, TypeAccessPolicy policy) {
   }
 
   /**
@@ -469,7 +522,14 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    */
   private boolean[] resolveTypeAccess(final String typeName, final JSONObject configuredGroups,
       final JSONObject defaultGroupTypes, final JSONObject defaultType) {
+    return resolveTypeAccessAndPolicy(typeName, configuredGroups, defaultGroupTypes, defaultType).access();
+  }
+
+  private TypeResolution resolveTypeAccessAndPolicy(final String typeName, final JSONObject configuredGroups,
+      final JSONObject defaultGroupTypes, final JSONObject defaultType) {
     boolean[] access = null;
+    List<JSONObject> privileges = null;
+    boolean readByAccess = false;
 
     for (final String groupName : groups) {
       if (!configuredGroups.has(groupName))
@@ -496,7 +556,17 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         access = new boolean[] { false, false, false, false };
 
       // APPLY THE FOUND TYPE FROM THE FOUND GROUP
+      final List<JSONObject> entryPrivileges = privilegesOf(typeName, groupName, groupType);
+      if (entryPrivileges == null)
+        // A MALFORMED ENTRY GRANTS NOTHING
+        continue;
       updateAccessArray(access, groupType.getJSONArray("access"));
+      readByAccess |= access[1];
+      if (!entryPrivileges.isEmpty()) {
+        if (privileges == null)
+          privileges = new ArrayList<>();
+        privileges.addAll(entryPrivileges);
+      }
     }
 
     if (access == null) {
@@ -511,10 +581,53 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         // APPLY DEFAULT TYPE FROM DEFAULT GROUP
         t = defaultType;
 
-      updateAccessArray(access, t.getJSONArray("access"));
+      final List<JSONObject> entryPrivileges = privilegesOf(typeName, SecurityManager.ANY, t);
+      if (entryPrivileges != null) {
+        updateAccessArray(access, t.getJSONArray("access"));
+        readByAccess = access[1];
+        if (!entryPrivileges.isEmpty())
+          privileges = new ArrayList<>(entryPrivileges);
+      }
     }
 
-    return access;
+    if (privileges == null)
+      return new TypeResolution(access, null);
+
+    // every entry was validated above, so this cannot throw
+    final TypeAccessPolicy policy = TypeAccessPolicy.of(readByAccess, privileges);
+    final boolean[] denies = policy.unconditionalDenies();
+    access[0] &= !denies[0];
+    access[1] = (access[1] || policy.grantsRead()) && !denies[1];
+    access[2] &= !denies[2];
+    access[3] &= !denies[3];
+    return new TypeResolution(access, policy.isTrivial() ? null : policy);
+  }
+
+  /**
+   * The {@code privileges} of one {@code types.<T>} entry, empty when it has none, or {@code null} when one of them is malformed:
+   * a hand-edited groups file can carry one, and the entry then grants nothing (the route that stores a group refuses it).
+   */
+  private List<JSONObject> privilegesOf(final String typeName, final String groupName, final JSONObject entry) {
+    if (!entry.has("privileges") || entry.isNull("privileges"))
+      return List.of();
+    try {
+      final JSONArray array = entry.getJSONArray("privileges");
+      final List<JSONObject> list = new ArrayList<>(array.length());
+      for (int i = 0; i < array.length(); i++) {
+        if (!(array.get(i) instanceof JSONObject privilege))
+          throw new IllegalArgumentException("a privilege must be an object but was " + array.get(i));
+        list.add(privilege);
+      }
+      TypeAccessPolicy.of(true, list);
+      return list;
+    } catch (final RuntimeException e) {
+      // ONCE PER ENTRY AND CONFIGURATION: THIS RUNS FOR EVERY FILE OF THE TYPE ON EVERY REFRESH, AND ON THE OUT-OF-SNAPSHOT PATHS
+      if (warnedMalformedEntries.add(groupName + "/" + typeName))
+        LogManager.instance().log(this, Level.WARNING,
+            "Ignoring the entry of type '%s' in group '%s' for user '%s' on database '%s': it carries a malformed privilege and "
+                + "grants nothing (%s)", typeName, groupName, userName, databaseName, e.getMessage());
+      return null;
+    }
   }
 
   /**

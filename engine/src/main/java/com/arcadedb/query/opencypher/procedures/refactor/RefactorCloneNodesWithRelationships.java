@@ -32,6 +32,7 @@ import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -198,6 +199,7 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
     final Identifiable newInTarget = cloneOf.containsKey(originalIn) ? cloneOf.get(originalIn) : originalIn;
 
     final MutableEdge newEdge = newOutVertex.newEdge(edge.getTypeName(), newInTarget);
+    SecurityHelper.requireFullyReadable(edge, "clone an edge");
     final Map<String, Object> properties = edge.propertiesAsMap();
     if (!properties.isEmpty())
       newEdge.set(properties);

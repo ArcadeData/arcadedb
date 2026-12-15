@@ -34,6 +34,7 @@ import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
 import com.arcadedb.query.sql.executor.IndexedMatchSource;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.query.sql.executor.RIDFilter;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.FromClause;
@@ -113,6 +114,13 @@ final class FullTextFunctionSearch {
     }
   }
 
+  /** A full-text search matches on the stored text: refused for a user a read rule may hide the indexed property from. */
+  private void checkKeysReadable(final CommandContext context) {
+    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+    for (final TypeIndex index : indexes)
+      SecurityHelper.checkIndexKeysReadable(database, index);
+  }
+
   static long getCompleteSearchesForTesting() {
     return completeSearches.get();
   }
@@ -122,6 +130,7 @@ final class FullTextFunctionSearch {
    * record, a cursor over every match, best first.
    */
   Object evaluate(final Identifiable currentRecord, final CommandContext context) {
+    checkKeysReadable(context);
     @SuppressWarnings("unchecked")
     Map<RID, Float> allResults = (Map<RID, Float>) context.getCachedValue(cacheKey);
 
@@ -184,6 +193,7 @@ final class FullTextFunctionSearch {
    * handed the limit; the heap still loads only the rows pulled.
    */
   Iterable<Record> search(final FromClause target, final CommandContext context, final IndexedFunctionPushdown pushdown) {
+    checkKeysReadable(context);
     if (pushdown.limit() == 0)
       // LIMIT 0 consumes no row: nothing to search
       return List.of();

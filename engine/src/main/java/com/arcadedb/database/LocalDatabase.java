@@ -65,6 +65,7 @@ import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordNotReadableException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
@@ -120,8 +121,11 @@ import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.PropertyMask;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.security.SecurityManager;
+import com.arcadedb.security.TypeAccessPolicy;
+import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
@@ -154,6 +158,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1120,7 +1125,31 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public long countBucket(final String bucketName) {
     stats.countBucket.incrementAndGet();
-    return (Long) executeInReadLock((Callable<Object>) () -> schema.getBucketByName(bucketName).count());
+    return (Long) executeInReadLock((Callable<Object>) () -> countVisible(schema.getBucketByName(bucketName)));
+  }
+
+  /**
+   * The records of {@code bucket} the bound user may read: the bucket's own counter unless a read rule can hide some of them, in
+   * which case they are counted through the read path, the same one every other read of the bucket takes. An edge bucket is counted
+   * that way too for a user with any read rule, because an edge is readable only when both its endpoints are.
+   */
+  private long countVisible(final Bucket bucket) {
+    if (security != null) {
+      final SecurityDatabaseUser user = getBoundUserIfOpen();
+      if (user != null && user.hasRecordReadPolicies()) {
+        final TypeAccessPolicy policy = user.getAccessPolicy(bucket.getFileId());
+        if ((policy != null && policy.hasRecordReadRules()) || schema.getTypeByBucketId(bucket.getFileId()) instanceof EdgeType) {
+          long counted = 0L;
+          final Iterator<Record> iterator = bucket.iterator();
+          while (iterator.hasNext()) {
+            iterator.next();
+            ++counted;
+          }
+          return counted;
+        }
+      }
+    }
+    return bucket.count();
   }
 
   @Override
@@ -1139,7 +1168,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       long total = 0;
       for (final Bucket b : type.getBuckets(polymorphic))
-        total += b.count();
+        total += countVisible(b);
 
       return total;
     });
@@ -1199,7 +1228,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
               final Document record = (Document) recordFactory.newImmutableRecord(wrappedDatabaseInstance, recordType, rid,
                   view, null);
               markScanned(record, fromOwnImage, readInTransaction);
-              continueScan.set(callback.onRecord(record));
+              // A RECORD THE USER MAY NOT READ DOES NOT EXIST FOR THE SCAN: THE SAME RULE THE ITERATORS APPLY (applyReadPolicy)
+              final Record visible = security == null ? record : applyReadPolicy(record, record);
+              if (visible == null)
+                return true;
+              continueScan.set(callback.onRecord((Document) visible));
               return continueScan.get();
             }
           }, errorRecordCallback);
@@ -1253,7 +1286,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         public boolean onRecord(final RID rid, final Binary view, final boolean fromOwnImage, final long readInTransaction) {
           final Record record = recordFactory.newImmutableRecord(wrappedDatabaseInstance, type, rid, view, null);
           markScanned(record, fromOwnImage, readInTransaction);
-          return callback.onRecord(record);
+          final Record visible = security == null ? record : applyReadPolicy(record, record);
+          return visible == null || callback.onRecord(visible);
         }
       }, errorRecordCallback);
       return null;
@@ -1453,7 +1487,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return (Record) executeInReadLock((Callable<Object>) () -> {
       // CHECK IN TX CACHE FIRST. THE THREAD'S CONTEXT IS RESOLVED ONCE FOR THE OPEN CHECK AND THE TRANSACTION: A GRAPH WALK READS
       // A RECORD PER ADJACENCY ENTRY, AND THE SECOND THREAD-LOCAL LOOK-UP WAS A VISIBLE SHARE OF IT
-      final TransactionContext tx = transactionOf(checkDatabaseIsOpenAndGetContext(false, null));
+      final DatabaseContext.DatabaseContextTL dbContext = checkDatabaseIsOpenAndGetContext(false, null);
+      final TransactionContext tx = transactionOf(dbContext);
       if (tx == null)
         throw new TransactionException("Transaction not started on current thread");
       Record record = tx.getRecordFromCache(rid);
@@ -1462,12 +1497,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
 
-      final boolean loadRecordContent;
-      if (!loadContent && tx.isRepeatableRead())
-        // FORCE LOAD OF CONTENT TO GUARANTEE THE LOADING OF MULTI-PAGE RECORD INTO THE TX CONTEXT
-        loadRecordContent = true;
-      else
-        loadRecordContent = loadContent;
+      // A USER WITH A READ RULE NEVER GETS A LAZY STUB: THE RULE NEEDS THE CONTENT, SO IT IS EVALUATED HERE AND A HIDDEN RECORD
+      // FAILS AT ONCE INSTEAD OF ON THE FIRST PROPERTY ACCESS
+      final SecurityDatabaseUser boundUser = security != null ? dbContext.getCurrentUser() : null;
+      final boolean readPolicyActive = boundUser != null && !dbContext.isReadPolicyBypassed() && boundUser.hasRecordReadPolicies();
+
+      // loadContent || tx.isRepeatableRead(): FORCE LOAD OF CONTENT TO GUARANTEE THE LOADING OF MULTI-PAGE RECORD INTO THE TX CONTEXT
+      final boolean loadRecordContent = loadContent || readPolicyActive || tx.isRepeatableRead();
 
       if (loadRecordContent || type == null) {
         // A dangling index entry can reference an RID whose bucket no longer exists (e.g. the record/bucket
@@ -1488,7 +1524,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           vertex.markReadFromOwnImage();
         record = invokeAfterReadEvents(record);
         if (record == null)
-          throw new RecordNotFoundException("Record " + rid + " not found", rid);
+          throw readPolicyActive ?
+              new RecordNotReadableException("Record " + rid + " not found", rid) :
+              new RecordNotFoundException("Record " + rid + " not found", rid);
         return record;
       }
 
@@ -1741,6 +1779,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // records) stay checked by their bucket
     if (bucketName == null && security != null && record instanceof Document doc)
       SecurityHelper.checkAccessOnType(this, doc.getType(), SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    if (record instanceof MutableDocument created)
+      enforcePropertyRulesOnCreate(created, bucketName);
 
     setDefaultValues(record);
 
@@ -2088,6 +2128,115 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return rid;
   }
 
+  /**
+   * The user whose fine-grained rules apply to a write: the bound user, unless there is none (embedded use) or the engine is working
+   * on the stored graph for an operation the user may make (see {@link SecurityHelper#suspendReadPolicy}).
+   */
+  private SecurityDatabaseUser userOfWritePolicy() {
+    if (security == null)
+      return null;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    return context == null || context.isReadPolicyBypassed() ? null : context.getCurrentUser();
+  }
+
+  /** The record as its slot holds it now, with no read event and no read rule applied; null when the slot holds none. */
+  private Document storedOriginal(final RID rid) {
+    final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
+    if (bucket == null)
+      return null;
+    final Binary stored = bucket.getRecordForDeleteCleanup(rid);
+    if (stored == null)
+      return null;
+    return recordFactory.newImmutableRecord(wrappedDatabaseInstance, schema.getTypeByBucketId(rid.getBucketId()), rid,
+        stored.copyOfContent(), null) instanceof final Document document ? document : null;
+  }
+
+  /** A record a read rule hides is refused a write as it is refused a read: not found. */
+  private void enforceReadRuleOnWrite(final Document document) {
+    final SecurityDatabaseUser user = userOfWritePolicy();
+    if (user == null)
+      return;
+    final TypeAccessPolicy policy = user.getAccessPolicy(document.getIdentity().getBucketId());
+    if (policy == null || !policy.hasRecordReadRules())
+      return;
+    final Document stored = storedOriginal(document.getIdentity());
+    if (stored != null && !policy.canRead(stored))
+      throw new RecordNotFoundException("Record " + document.getIdentity() + " not found", document.getIdentity());
+  }
+
+  /** A new record may not carry a property the user may not set. */
+  private void enforcePropertyRulesOnCreate(final MutableDocument record, final String bucketName) {
+    final SecurityDatabaseUser user = userOfWritePolicy();
+    if (user == null)
+      return;
+    final int fileId;
+    if (bucketName != null) {
+      final Bucket target = schema.getBucketByNameIfExists(bucketName);
+      if (target == null)
+        return;
+      fileId = target.getFileId();
+    } else {
+      final List<Integer> bucketIds = record.getType().getBucketIds(false);
+      if (bucketIds.isEmpty())
+        return;
+      fileId = bucketIds.getFirst();
+    }
+    final TypeAccessPolicy policy = user.getAccessPolicy(fileId);
+    if (policy == null || !policy.hasPropertyUpdateRules())
+      return;
+    for (final String name : record.propertiesAsMapForStorage().keySet())
+      if (!policy.canUpdateProperty(name))
+        throw new SecurityException(
+            "User '" + user.getName() + "' is not allowed to set property '" + record.getTypeName() + "." + name + "'");
+  }
+
+  /**
+   * The rules of an update: a record the user may not read is not found; a property the user may not read can be neither changed nor
+   * taken away (the mutable copy {@code modify()} handed out holds its stored value, hidden by a mask, and is saved with it); a
+   * property the user may not update cannot change. Evaluated against the record as its slot holds it, on the whole content of the
+   * record, whatever its mask hides.
+   */
+  private void enforcePropertyRulesOnUpdate(final MutableDocument record) {
+    final SecurityDatabaseUser user = userOfWritePolicy();
+    if (user == null)
+      return;
+    final RID rid = record.getIdentity();
+    final TypeAccessPolicy policy = user.getAccessPolicy(rid.getBucketId());
+    if (policy == null)
+      return;
+    final Document stored = storedOriginal(rid);
+    if (stored == null)
+      return;
+    if (!policy.canRead(stored))
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+
+    final Set<String> hidden = policy.hiddenNames(stored);
+    if (hidden != null)
+      for (final String name : hidden) {
+        final boolean has = record.storedHas(name);
+        if (has != stored.has(name) || has && !sameValue(record.storedGet(name), stored.get(name)))
+          throw new SecurityException(
+              "User '" + user.getName() + "' may not change property '" + record.getTypeName() + "." + name + "'");
+      }
+    // the mask follows the record as it is stored now, also on an instance that did not come from a masked read
+    record.setHiddenMask(policy.maskOf(stored));
+
+    if (policy.hasPropertyUpdateRules()) {
+      final Set<String> names = new HashSet<>(record.propertiesAsMapForStorage().keySet());
+      names.addAll(stored.getPropertyNames());
+      for (final String name : names)
+        if (!policy.canUpdateProperty(name) && !sameValue(record.storedGet(name), stored.get(name)))
+          throw new SecurityException(
+              "User '" + user.getName() + "' is not allowed to update property '" + record.getTypeName() + "." + name + "'");
+    }
+  }
+
+  private static boolean sameValue(final Object a, final Object b) {
+    if (a == null || b == null)
+      return a == b;
+    return BinaryComparator.equals(a, b);
+  }
+
   @Override
   public void updateRecord(final Record record) {
     // the same path as the caller that counts: updateRecordReportingVeto(), so the two cannot drift (issue #9974)
@@ -2139,6 +2288,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // by their bucket
     if (record instanceof Document)
       checkPermissionsOnFile(record.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+    if (record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record))
+      enforcePropertyRulesOnUpdate(document);
 
     try {
       // A vertex whose edge-list head was set and whose properties were never decoded holds them exactly as they were stored: there is
@@ -2615,6 +2766,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     checkPermissionsOnFile(schema.getBucketById(record.getIdentity().getBucketId()).getFileId(),
         SecurityDatabaseUser.ACCESS.DELETE_RECORD);
 
+    // A RECORD THE USER MAY NOT READ DOES NOT EXIST FOR THEM: IT IS NOT DELETED EITHER (the rule of an update)
+    if (record instanceof Document document && record.getIdentity().getPosition() >= 0)
+      enforceReadRuleOnWrite(document);
+
     // INVOKE EVENT CALLBACKS. This is the ONE place the delete listeners are dispatched from: every caller, the
     // asynchronous delete task included, reaches the listeners through here (issue #7003).
     if (!events.onBeforeDelete(record))
@@ -2830,6 +2985,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final RID rid = document.getIdentity();
     if (rid == null || rid.getPosition() < 0 || !(document instanceof BaseRecord base))
       return document;
+    // A RECORD A READ RULE MASKED ANSWERS ITS HIDDEN PROPERTIES AS ABSENT, WHICH WOULD LEAVE THEIR INDEX ENTRIES AND EXTERNAL VALUES
+    // BEHIND: THE CLEANUP READS WHAT THE SLOT HOLDS
+    if (document instanceof ImmutableDocument immutable && immutable.hasHiddenProperties()
+        || document instanceof MutableDocument mutable && mutable.hasHiddenProperties()) {
+      final Document whole = storedOriginal(rid);
+      if (whole != null)
+        return whole;
+    }
     // THE STORED IMAGE, NOT THE CONTENT AN AFTER-READ LISTENER RETURNED FOR IT (ISSUE #12579): THE SLOT NEVER HELD THAT, SO THE RECORD
     // WOULD BE REFUSED AS CHANGED BY A CONCURRENT TRANSACTION ON EVERY ATTEMPT
     final Binary readImage = base.getStoredBuffer();
@@ -4652,7 +4815,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * and while one is, no read event of either kind should fire.
    */
   @Override
-  public Record invokeAfterReadEvents(Record record) {
+  public Record invokeAfterReadEvents(final Record record) {
+    final Record dispatched = dispatchAfterReadEvents(record);
+    return security == null ? dispatched : applyReadPolicy(record, dispatched);
+  }
+
+  private Record dispatchAfterReadEvents(final Record record) {
     // The type's own listeners and the triggers of its lineage, a trigger on a super type included (issue #10207)
     final LocalDocumentType typeEvents = record instanceof Document document ? (LocalDocumentType) document.getType() : null;
 
@@ -4674,9 +4842,58 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
   }
 
+  /**
+   * Applies the fine-grained read privileges of the bound user to a record about to be handed out: {@code null} when the record is
+   * hidden (it does not exist for this user: lookups, scans, iterators and walks all skip or refuse it), otherwise the record with
+   * the properties the user may not read masked. A user with no read rule (every embedded caller, and every server user whose
+   * groups carry no {@code privileges}) costs one bound-user lookup and one null test.
+   * <p>
+   * Order is load-bearing: the conditions are evaluated BEFORE the mask is installed, so they see the stored values.
+   * <p>
+   * An edge is readable only when its own type rules pass and both endpoint vertices are readable. The endpoints are looked up
+   * with the full read path, so they are subject to their own rules; a vertex never recurses into this step.
+   *
+   * @param original the record as it was loaded
+   * @param result   what the read listeners made of it, possibly another record or {@code null}
+   */
+  private Record applyReadPolicy(final Record original, final Record result) {
+    if (result == null || !(result instanceof final Document document))
+      return result;
+    final RID rid = document.getIdentity();
+    if (rid == null)
+      return result;
+
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    final SecurityDatabaseUser user = context != null ? context.getCurrentUser() : null;
+    if (user == null || context.isReadPolicyBypassed() || !user.hasRecordReadPolicies())
+      return result;
+
+    final TypeAccessPolicy policy = user.getAccessPolicy(rid.getBucketId());
+    if (policy != null && !policy.canRead(document))
+      return null;
+
+    if (document instanceof final Edge edge) {
+      try {
+        lookupByRID(edge.getOut(), true);
+        lookupByRID(edge.getIn(), true);
+      } catch (final RecordNotFoundException e) {
+        return null;
+      }
+    }
+
+    if (policy != null) {
+      final PropertyMask mask = policy.maskOf(document);
+      if (result instanceof final ImmutableDocument immutable)
+        immutable.setHiddenMask(mask);
+      if (original != result && original instanceof final ImmutableDocument immutableOriginal)
+        immutableOriginal.setHiddenMask(mask);
+    }
+    return result;
+  }
+
   private Record dispatchAfterRead(Record record, final LocalDocumentType typeEvents) {
     // INVOKE EVENT CALLBACKS
-    // only reached when a listener is registered: invokeAfterReadEvents returns first otherwise
+    // only reached when a listener is registered: dispatchAfterReadEvents returns first otherwise
     final int edgeAppend = suspendEdgeAppendForListeners(true);
     try {
       record = events.onAfterRead(record);

@@ -32,6 +32,7 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.Pair;
 
 import java.io.IOException;
@@ -399,14 +400,15 @@ public final class EdgeListScanner {
   /** A vertex read in place fires no read event, so a type that listens to its reads has its vertices read as records. */
   private boolean vertexTypeHasReadListeners(final int vertexBucketId) {
     final DocumentType type = database.getSchema().getTypeByBucketId(vertexBucketId);
+    // a vertex read in place is not a record a read rule applies to
     return type != null && (!(type instanceof LocalDocumentType localType) || localType.hasBeforeReadListeners()
-        || localType.hasAfterReadListeners());
+        || localType.hasAfterReadListeners() || SecurityHelper.hasFineGrainedReadRules(database));
   }
 
   private boolean hasReadListeners() {
     final RecordEvents events = database.getEvents();
     return !(events instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners()
-        || registry.hasAfterReadListeners();
+        || registry.hasAfterReadListeners() || SecurityHelper.hasFineGrainedReadRules(database);
   }
 
   /** Receives the entries of a list, one call per entry, newest first like every walk of the list. */

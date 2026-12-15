@@ -109,6 +109,15 @@ public class EdgeIterator extends ResettableIteratorBase<Edge> {
             nextVertexRID = null;
             continue;
           }
+        } else if (readRules) {
+          // A LIGHTWEIGHT EDGE HAS NO RECORD TO ASK: IT IS READABLE WHEN THE VERTEX AT ITS OTHER END IS
+          try {
+            ((DatabaseInternal) currentContainer.getDatabase()).lookupThroughGraph(nextVertexRID, walkMark);
+          } catch (final RecordNotFoundException e) {
+            nextEdgeRID = null;
+            nextVertexRID = null;
+            continue;
+          }
         }
 
         pending = true;

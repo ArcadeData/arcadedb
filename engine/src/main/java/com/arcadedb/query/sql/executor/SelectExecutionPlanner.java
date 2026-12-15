@@ -866,6 +866,10 @@ public class SelectExecutionPlanner {
     // a hardwired plan answers without the rows the facets are collected from
     if (info.facets != null)
       return false;
+    // THE COUNT OF AN INDEX AND THE MIN/MAX OF ONE ANSWER WITHOUT READING THE RECORDS, SO THEY WOULD ANSWER FOR THE ONES A READ RULE
+    // HIDES. THE COUNT OF A TYPE COUNTS THROUGH THE READ PATH (LocalDatabase.countType). THE PLAN IS CACHED APART FOR SUCH A USER
+    if (SecurityHelper.hasFineGrainedReadRules(context.getDatabase()))
+      return handleHardwiredCountOnType(result, info, context);
     return handleHardwiredCountOnIndex(result, info, context) || handleHardwiredCountOnType(result, info, context)
         || handleHardwiredMaxMinOnIndex(result, info, context);
   }

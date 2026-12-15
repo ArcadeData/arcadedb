@@ -25,6 +25,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.ResettableIterator;
 
 import java.util.ConcurrentModificationException;
@@ -55,6 +56,9 @@ public abstract class ResettableIteratorBase<T> implements ResettableIterator<T>
   // THE MARK OF THIS WALK, TAKEN WHEN IT BEGINS: EVERY RECORD IT HANDS OUT FROM AN ENTRY CARRIES IT (ISSUE #11713, SEE
   // DatabaseInternal.lookupThroughGraph())
   protected final char             walkMark;
+  // WHETHER THE USER THIS WALK RUNS FOR HOLDS A READ RULE: THE RECORDS AN ENTRY NAMES ARE THEN LOADED AT ONCE, FOR THE RULE TO
+  // APPLY, AND AN ENTRY THAT LEADS TO A RECORD THE USER MAY NOT READ IS PASSED OVER
+  protected final boolean          readRules;
   // THE LIST THIS ITERATION READS, WHICH COUNTS THE TWINS OF ITS LIGHTWEIGHT EDGES WHEN ASKED (ISSUE #10008)
   private         EdgeLinkedList   censusSource;
 
@@ -65,6 +69,7 @@ public abstract class ResettableIteratorBase<T> implements ResettableIterator<T>
     this.initialContainer = current;
     this.currentContainer = walkable(current);
     this.walkMark = ((DatabaseInternal) current.getDatabase()).graphWalkMark();
+    this.readRules = SecurityHelper.hasFineGrainedReadRules(current.getDatabase());
   }
 
   /**

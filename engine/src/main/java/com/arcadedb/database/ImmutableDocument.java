@@ -27,6 +27,8 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.security.HiddenProperties;
+import com.arcadedb.security.PropertyMask;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Interruptions;
@@ -34,6 +36,7 @@ import com.arcadedb.utility.Interruptions;
 import java.io.IOException;
 import java.lang.reflect.Array;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
@@ -73,6 +76,9 @@ public class ImmutableDocument extends BaseDocument {
   // CONCURRENT DELETE (SEE readContentOfLazyRecord()). TWO BYTES OF THE FOUR OF PADDING THIS CLASS ENDS WITH: NEITHER THIS CLASS,
   // NOR ImmutableVertex, NOR ImmutableEdge GROWS BY IT (48, 56 AND 56 BYTES WITH COMPRESSED POINTERS)
   private char reachedAtCommit;
+  // THE ID (see HiddenProperties) OF THE SET OF PROPERTIES A READ PRIVILEGE HIDES FROM THE USER THIS RECORD WAS READ FOR, 0 WHEN
+  // NONE. THE OTHER TWO SPARE BYTES OF PADDING, SO MASKING COSTS A RECORD NO MEMORY
+  private char hiddenSet;
 
   protected ImmutableDocument(final Database graph, final DocumentType type, final RID rid, final Binary buffer) {
     super(graph, type, rid, buffer);
@@ -84,6 +90,8 @@ public class ImmutableDocument extends BaseDocument {
       return false;
 
     checkForLazyLoading();
+    if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, propertyName))
+      return false;
     return database.getSerializer().hasProperty(database, requireBuffer("check a property of"), propertyName, rid);
   }
 
@@ -93,6 +101,8 @@ public class ImmutableDocument extends BaseDocument {
       return null;
 
     checkForLazyLoading();
+    if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, propertyName))
+      return null;
     // OUTSIDE THE try: A MISSING CONTENT IS NOT A DESERIALIZATION ERROR TO BE LOGGED AND ANSWERED WITH null. THE
     // SERIALIZER SWALLOWS THE NPE A null BUFFER RAISES AND LOGS IT AS "Possible corrupted record", SO A FILTERED OR
     // CONCURRENTLY UNLOADED RECORD USED TO BE INDISTINGUISHABLE FROM ONE WITHOUT THAT PROPERTY
@@ -118,6 +128,8 @@ public class ImmutableDocument extends BaseDocument {
       return absentValue;
 
     checkForLazyLoading();
+    if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, propertyName))
+      return absentValue;
     final Binary content = requireBuffer("read a property of");
     try {
       return database.getSerializer().deserializePropertyOf(database, content, this, propertyName, rid, absentValue);
@@ -151,6 +163,9 @@ public class ImmutableDocument extends BaseDocument {
    */
   public Binary locateProperties(final int[] slotByNameId, final int[] positions, final int wanted) {
     checkForLazyLoading();
+    // THE POSITIONS WOULD LEAD TO THE HIDDEN PROPERTIES TOO: THE CALLER READS ONE BY ONE THROUGH THE MASKED getIfPresent()
+    if (hiddenSet != 0)
+      return null;
     final Binary content = buffer;
     if (content == null || !database.getSerializer().locateProperties(content, slotByNameId, positions, wanted))
       return null;
@@ -428,12 +443,12 @@ public class ImmutableDocument extends BaseDocument {
   @Override
   public MutableDocument modify() {
     if (prepareForModify("document") instanceof MutableDocument fromCache)
-      return fromCache;
+      return maskHidden(fromCache);
 
     checkForLazyLoading();
     final Binary content = requireBuffer("modify");
     content.rewind();
-    return markIfReadWentStale(new MutableDocument(database, type, rid, copyOfContentForModify(content)));
+    return maskHidden(markIfReadWentStale(new MutableDocument(database, type, rid, copyOfContentForModify(content))));
   }
 
   @Override
@@ -441,6 +456,7 @@ public class ImmutableDocument extends BaseDocument {
     checkForLazyLoading();
     final Map<String, Object> map = database.getSerializer()
         .deserializeProperties(database, requireBuffer("serialize to JSON"), new EmbeddedModifierObject(this), rid);
+    removeHidden(map);
     final JSONObject result = new JsonSerializer(database).map2json(map, type, includeMetadata);
     if (includeMetadata) {
       result.put(CAT_PROPERTY, "d");
@@ -475,7 +491,10 @@ public class ImmutableDocument extends BaseDocument {
     // BELT AND BRACES: checkForLazyLoading() already guarantees this position (see its Javadoc), but the failure mode
     // of getting it wrong here is a SILENTLY empty map - which is how #5723 made copyType() copy empty records
     content.position(propertiesStartingPosition);
-    return database.getSerializer().deserializeProperties(database, content, new EmbeddedModifierObject(this), rid);
+    final Map<String, Object> map = database.getSerializer()
+        .deserializeProperties(database, content, new EmbeddedModifierObject(this), rid);
+    removeHidden(map);
+    return map;
   }
 
   /**
@@ -496,8 +515,10 @@ public class ImmutableDocument extends BaseDocument {
     if (content == null)
       return Collections.emptyMap();
     content.position(propertiesStartingPosition);
-    return database.getSerializer()
+    final Map<String, Object> map = database.getSerializer()
         .deserializeProperties(database, content, new EmbeddedModifierObject(this), rid, fieldNames);
+    removeHidden(map);
+    return map;
   }
 
   @Override
@@ -513,6 +534,7 @@ public class ImmutableDocument extends BaseDocument {
     // SECOND MAP PER RECORD ON EVERY toMap() (issue #10098)
     final Map<String, Object> result = database.getSerializer()
         .deserializeProperties(database, content, new EmbeddedModifierObject(this), rid);
+    removeHidden(result);
     if (includeMetadata) {
       result.put(CAT_PROPERTY, "d");
       if (type != null)
@@ -539,7 +561,10 @@ public class ImmutableDocument extends BaseDocument {
   public Map<String, Object> toMapReportingDamage(final String[] damage) {
     checkForLazyLoading();
     final Binary content = requireBuffer("convert to a map");
-    return database.getSerializer().deserializePropertiesReportingDamage(database, content, new EmbeddedModifierObject(this), rid, damage);
+    final Map<String, Object> result = database.getSerializer()
+        .deserializePropertiesReportingDamage(database, content, new EmbeddedModifierObject(this), rid, damage);
+    removeHidden(result);
+    return result;
   }
 
   @Override
@@ -558,6 +583,7 @@ public class ImmutableDocument extends BaseDocument {
         content.position(propertiesStartingPosition);
         final Map<String, Object> map = this.database.getSerializer()
             .deserializeProperties(database, content, new EmbeddedModifierObject(this), rid);
+        removeHidden(map);
 
         content.position(currPosition);
 
@@ -599,8 +625,41 @@ public class ImmutableDocument extends BaseDocument {
   @Override
   public Set<String> getPropertyNames() {
     checkForLazyLoading();
-    return Collections.unmodifiableSet(
-        database.getSerializer().getPropertyNames(database, requireBuffer("read the property names of"), rid));
+    final Set<String> names = database.getSerializer().getPropertyNames(database, requireBuffer("read the property names of"), rid);
+    if (hiddenSet == 0)
+      return Collections.unmodifiableSet(names);
+    final Set<String> visible = new LinkedHashSet<>(names);
+    visible.removeIf(name -> HiddenProperties.hides(hiddenSet, name));
+    return Collections.unmodifiableSet(visible);
+  }
+
+  /**
+   * Installs the mask of the properties the user this record was read for may not read ({@code null} for none), see
+   * {@code LocalDatabase.applyReadPolicy}. It hides them from every accessor, and {@link #modify()} leaves them out of the mutable
+   * copy, so a hidden value can be read neither directly nor through a statement that copies one property into another.
+   */
+  public void setHiddenMask(final PropertyMask mask) {
+    hiddenSet = mask == null ? 0 : HiddenProperties.intern(mask);
+  }
+
+  /** Whether a mask hides some of the properties of this record. */
+  public boolean hasHiddenProperties() {
+    return hiddenSet != 0;
+  }
+
+  private void removeHidden(final Map<String, Object> map) {
+    if (hiddenSet != 0)
+      HiddenProperties.removeFrom(hiddenSet, map);
+  }
+
+  /**
+   * Hides from the mutable copy {@code modify()} hands back the properties this record hides, so a statement that updates the record
+   * can neither read a value the user cannot read nor copy it elsewhere. The copy keeps the values, which it is saved with.
+   */
+  protected <T extends MutableDocument> T maskHidden(final T mutable) {
+    if (hiddenSet != 0)
+      mutable.setHiddenSet(hiddenSet);
+    return mutable;
   }
 
   /**

@@ -37,9 +37,49 @@ public class VertexIterator extends ResettableIteratorBase<Vertex> {
     this.direction = direction;
   }
 
+  // The entry hasNext() looked ahead to, for a user with a read rule: the walk must know there is a vertex to hand out before it says so,
+  // because the entries that lead to a record the user may not read are passed over
+  private Vertex      pending;
+  private EdgeSegment pendingContainer;
+  private int         pendingBegin;
+  private int         pendingEnd;
+  private RID         pendingEdge;
+  private RID         pendingVertex;
+
   @Override
   public boolean hasNext() {
     checkNotInvalidated();
+    if (!readRules)
+      return hasEntry();
+    if (pending != null)
+      return true;
+
+    while (hasEntry()) {
+      final EdgeSegment container = currentContainer;
+      final int begin = currentPosition.get();
+      final RID edgeRID = container.getRID(currentPosition);
+      final RID rid = container.getRID(currentPosition);
+      ++browsed;
+      try {
+        // A USER WITH A READ RULE FOLLOWS AN EDGE ONLY WHEN IT MAY READ IT (ITS OWN RULES AND BOTH ITS ENDPOINTS): THE EDGE RECORD IS
+        // LOADED, WHICH A WALK OF THE VERTICES OTHERWISE NEVER DOES. A LIGHTWEIGHT EDGE HAS NO RECORD
+        if (edgeRID.getPosition() > -1)
+          database.lookupThroughGraph(edgeRID, walkMark);
+        pending = (Vertex) database.lookupThroughGraph(rid, walkMark);
+        pendingContainer = container;
+        pendingBegin = begin;
+        pendingEnd = currentPosition.get();
+        pendingEdge = edgeRID;
+        pendingVertex = rid;
+        return true;
+      } catch (final RecordNotFoundException e) {
+        // SKIP
+      }
+    }
+    return false;
+  }
+
+  private boolean hasEntry() {
     if (currentContainer == null)
       return false;
 
@@ -58,8 +98,18 @@ public class VertexIterator extends ResettableIteratorBase<Vertex> {
 
   @Override
   public Vertex next() {
-    while (true) {
+    if (readRules) {
       if (!hasNext())
+        throw new NoSuchElementException();
+      final Vertex result = pending;
+      pending = null;
+      entryReturned(pendingContainer, pendingBegin, pendingEnd, pendingEdge, pendingVertex);
+      return result;
+    }
+
+    while (true) {
+      checkNotInvalidated();
+      if (!hasEntry())
         throw new NoSuchElementException();
 
       final int begin = currentPosition.get();
@@ -77,6 +127,12 @@ public class VertexIterator extends ResettableIteratorBase<Vertex> {
         // SKIP
       }
     }
+  }
+
+  @Override
+  public void reset() {
+    super.reset();
+    pending = null;
   }
 
   /**

@@ -39,6 +39,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.DateUtils;
 
 import java.lang.reflect.Array;
@@ -311,7 +312,8 @@ public final class FacetFallbackScanner {
    */
   public static boolean firesReadEvents(final DatabaseInternal db, final DocumentType type) {
     final RecordEventsRegistry events = (RecordEventsRegistry) db.getEmbedded().getEvents();
-    if (events.hasBeforeReadListeners() || events.hasAfterReadListeners())
+    // a read rule is applied to the record a read builds, which the projection never builds
+    if (events.hasBeforeReadListeners() || events.hasAfterReadListeners() || SecurityHelper.hasFineGrainedReadRules(db))
       return true;
     if (!(type instanceof LocalDocumentType local))
       return false;

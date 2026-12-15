@@ -91,6 +91,23 @@ public interface SecurityDatabaseUser {
     return false;
   }
 
+  /**
+   * The fine-grained privileges (conditional record read, property read/update) this user holds on the type that owns
+   * {@code fileId}, or {@code null} when it has none, which is the case for every user that only carries plain {@code access}
+   * arrays. The hot read paths test this for null before doing any per-record work.
+   */
+  default TypeAccessPolicy getAccessPolicy(final int fileId) {
+    return null;
+  }
+
+  /**
+   * True when any file of the database carries a policy with a record read rule or a property read rule, so a caller that
+   * serves records without loading them (counts, index-only answers, precomputed graph views) must take the record path.
+   */
+  default boolean hasRecordReadPolicies() {
+    return false;
+  }
+
   String getName();
 
   long getResultSetLimit();
