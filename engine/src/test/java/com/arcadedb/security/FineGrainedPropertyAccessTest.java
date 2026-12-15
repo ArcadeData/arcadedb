@@ -265,6 +265,58 @@ class FineGrainedPropertyAccessTest {
   }
 
   @Test
+  void writingTheStoredValueOfAHiddenPropertyIsRefusedAsWellSoAGuessIsNoOracle() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+
+    // n1 holds ssn '1': the right guess and a wrong one must fail the same way
+    for (final String guess : new String[] { "1", "nope" })
+      assertThatThrownBy(
+          () -> database.transaction(() -> database.command("sql", "UPDATE Person SET ssn = '" + guess + "' WHERE name = 'n1'").close()))
+          .isInstanceOf(SecurityException.class);
+    // the same for a record that has no value for it
+    database.transaction(() -> database.newDocument("Person").set("name", "n3").save());
+    assertThatThrownBy(
+        () -> database.transaction(() -> database.command("sql", "UPDATE Person SET ssn = 'x' WHERE name = 'n3'").close()))
+        .isInstanceOf(SecurityException.class);
+    assertThatThrownBy(
+        () -> database.transaction(() -> database.command("sql", "UPDATE Person REMOVE ssn WHERE name = 'n3'").close()))
+        .isInstanceOf(SecurityException.class);
+    // CONTENT naming a hidden property is refused whatever it holds
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "UPDATE Person CONTENT {\"name\":\"n1\",\"ssn\":\"1\"} WHERE name = 'n1'").close()))
+        .isInstanceOf(SecurityException.class);
+  }
+
+  @Test
+  void aValidationErrorAndSizeDoNotRevealTheHiddenValues() {
+    database.getSchema().getType("Person").getProperty("copy").setMax("3");
+    database.transaction(() -> database.command("sql", "UPDATE Person SET ssn = 'TOPSECRET-1234' WHERE name = 'n1'").close());
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "UPDATE Person SET copy = 'far too long' WHERE name = 'n1'").close()))
+        .satisfies(e -> {
+          for (Throwable t = e; t != null; t = t.getCause())
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("TOPSECRET").doesNotContain("salary");
+        });
+
+    final Result r = rows("SELECT @this.size() AS s FROM Person WHERE name = 'n1'").getFirst();
+    assertThat((Integer) r.getProperty("s")).isEqualTo(person("n1").getPropertyNames().size());
+  }
+
+  @Test
+  void updateContentWithoutTheHiddenPropertyKeepsItsStoredValue() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+
+    database.transaction(() -> database.command("sql", "UPDATE Person CONTENT {\"name\":\"renamed\"} WHERE name = 'n1'").close());
+
+    PolicyTestUser.unbind(database);
+    final Result r = rows("SELECT FROM Person WHERE name = 'renamed'").getFirst();
+    assertThat((String) r.getProperty("ssn")).isEqualTo("1");
+    assertThat((Integer) r.getProperty("salary")).isEqualTo(10);
+  }
+
+  @Test
   void aHiddenRecordCannotBeUpdatedOrDeletedByRid() {
     PolicyTestUser.unbind(database);
     final RID n2 = rows("SELECT FROM Person WHERE name = 'n2'").getFirst().getIdentity().get();

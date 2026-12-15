@@ -25,6 +25,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -220,15 +221,6 @@ public final class SecurityHelper {
   }
 
   /**
-   * The fine-grained policy of the user bound to {@code database}'s context on the type that owns {@code fileId}, or
-   * {@code null} when no user is bound or the user has no policy on it.
-   */
-  public static TypeAccessPolicy policyOf(final Database database, final int fileId) {
-    final SecurityDatabaseUser user = currentUser(database);
-    return user == null ? null : user.getAccessPolicy(fileId);
-  }
-
-  /**
    * Whether the user bound to {@code database}'s context holds any record or property read rule. A caller that answers without
    * loading the records (a precomputed count, an index-only aggregate) must not run for such a user.
    */
@@ -273,10 +265,15 @@ public final class SecurityHelper {
    * @throws SecurityException when {@code record} is masked
    */
   public static void requireFullyReadable(final Document record, final String action) {
-    if (record instanceof ImmutableDocument immutable && immutable.hasHiddenProperties()
-        || record instanceof MutableDocument mutable && mutable.hasHiddenProperties())
+    if (isMasked(record))
       throw new SecurityException("Cannot " + action + ": record " + record.getIdentity()
           + " has properties the current user may not read");
+  }
+
+  /** Whether a read rule hides some of the properties of {@code record} from the user it was read for. */
+  public static boolean isMasked(final Record record) {
+    return record instanceof ImmutableDocument immutable && immutable.hasHiddenProperties()
+        || record instanceof MutableDocument mutable && mutable.hasHiddenProperties();
   }
 
   /**

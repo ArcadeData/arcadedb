@@ -77,6 +77,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   private   String              undecodableContent;
   // THE ID (see HiddenProperties) OF THE SET OF PROPERTIES A READ PRIVILEGE HIDES FROM THE USER THIS RECORD WAS MODIFIED FOR, 0 WHEN NONE
   private   char                hiddenSet;
+  /** The mask of the record an {@link #unmasked()} copy stands for: used by {@link #toString()} only, so a message never prints it. */
+  private   char                printMask;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -200,11 +202,23 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
+    if (hiddenSet != 0) {
+      // refused whatever the record holds, so the answer tells nothing about the hidden properties
+      for (final String name : map.keySet())
+        requireNotHidden(name);
+      checkForLazyLoadingProperties();
+    }
+    final Map<String, Object> kept = hiddenSet != 0 ? this.map : null;
     this.map = new LinkedHashMap<>(map.size());
     // AN EXPLICIT OVERWRITE OF THE WHOLE CONTENT: WHAT COULD NOT BE READ IS REPLACED ON PURPOSE
     this.undecodableContent = null;
     for (final Map.Entry<String, Object> entry : map.entrySet())
       putFromMap(entry.getKey(), entry.getValue());
+    // what the user may not read is not theirs to replace: it stays as it is stored
+    if (kept != null)
+      for (final Map.Entry<String, Object> entry : kept.entrySet())
+        if (HiddenProperties.hides(hiddenSet, entry.getKey()))
+          this.map.put(entry.getKey(), entry.getValue());
 
     dirty = true;
     propertiesAssigned = assignedAfterSave = true;
@@ -567,6 +581,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * {@link #checkPropertyName}, map keys by {@link #putFromMap}.
    */
   private void putProperty(final String name, final Object value) {
+    requireNotHidden(name);
     if (isReservedName(name))
       setMetadata(name, value);
     else
@@ -589,12 +604,21 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       putProperty(name, value);
   }
 
+  /**
+   * A property the mask hides can be neither set nor removed, whether or not the record holds it: accepting a write that leaves the
+   * stored value as it is would tell the user whether a guess was right.
+   */
+  private void requireNotHidden(final String name) {
+    if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, name))
+      throw new SecurityException("The current user may not change property '" + getTypeName() + "." + name + "'");
+  }
+
   public Object remove(final String name) {
+    requireNotHidden(name);
     checkForLazyLoadingProperties();
     dirty = true;
     propertiesAssigned = assignedAfterSave = true;
-    final Object removed = map.remove(name);
-    return hiddenSet != 0 && HiddenProperties.hides(hiddenSet, name) ? null : removed;
+    return map.remove(name);
   }
 
   public MutableDocument save() {
@@ -659,7 +683,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     } else {
       int i = 0;
       for (final Map.Entry<String, Object> entry : map.entrySet()) {
-        if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, entry.getKey()))
+        if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, entry.getKey())
+            || printMask != 0 && HiddenProperties.hides(printMask, entry.getKey()))
           continue;
         if (i > 0)
           result.append(',');
@@ -792,6 +817,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     checkForLazyLoadingProperties();
     final MutableDocument copy = newUnmaskedShell();
     copy.map = new LinkedHashMap<>(map);
+    copy.printMask = hiddenSet;
     return copy;
   }
 

@@ -128,6 +128,18 @@ class FineGrainedRecordAccessTest {
   }
 
   @Test
+  void aHiddenRecordIsTheSameExceptionAsAMissingOneAndDoesNotExist() {
+    restrict();
+    // exactly the class a missing record raises, so nothing that serializes the exception can tell the two apart
+    assertThatThrownBy(() -> database.lookupByRID(ridSecret, true)).isExactlyInstanceOf(RecordNotFoundException.class)
+        .hasMessage("Record " + ridSecret + " not found");
+    assertThat(database.existsRecord(ridSecret)).isFalse();
+    assertThat(database.existsRecord(ridA)).isTrue();
+    PolicyTestUser.unbind(database);
+    assertThat(database.existsRecord(ridSecret)).isTrue();
+  }
+
+  @Test
   void lookupOfAHiddenRecordFailsAsNotFound() {
     restrict();
     for (final boolean loadContent : new boolean[] { false, true })

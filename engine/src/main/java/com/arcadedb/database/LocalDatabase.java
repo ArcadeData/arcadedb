@@ -65,7 +65,6 @@ import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.RecordNotFoundException;
-import com.arcadedb.exception.RecordNotReadableException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
@@ -1451,12 +1450,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // CHECK IN TX CACHE FIRST
       final TransactionContext tx = getTransaction();
       Record record = tx.getRecordFromCache(rid);
-      if (record != null)
-        return true;
-
-      // A dangling RID can reference a bucket that no longer exists: the record simply does not exist. See issue #4501.
-      final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
-      return bucket != null && bucket.existsRecord(rid);
+      boolean exists = record != null;
+      if (!exists) {
+        // A dangling RID can reference a bucket that no longer exists: the record simply does not exist. See issue #4501.
+        final LocalBucket bucket = schema.getBucketById(rid.getBucketId(), false);
+        exists = bucket != null && bucket.existsRecord(rid);
+      }
+      // a record the user may not read does not exist for them: answered by the read path, which applies the rules
+      if (exists && SecurityHelper.hasFineGrainedReadRules(this)) {
+        try {
+          lookupByRID(rid, false);
+        } catch (final RecordNotFoundException e) {
+          return false;
+        }
+      }
+      return exists;
     });
   }
 
@@ -1525,7 +1533,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         record = invokeAfterReadEvents(record);
         if (record == null)
           throw readPolicyActive ?
-              new RecordNotReadableException("Record " + rid + " not found", rid) :
+              RecordNotFoundException.hiddenByReadRule(rid) :
               new RecordNotFoundException("Record " + rid + " not found", rid);
         return record;
       }

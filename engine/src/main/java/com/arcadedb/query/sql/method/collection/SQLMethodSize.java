@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.method.collection;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -26,6 +27,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.security.SecurityHelper;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -47,13 +49,13 @@ public class SQLMethodSize extends AbstractSQLMethod {
     if (value != null) {
       switch (value) {
       case CSRVertexIterable csr -> size = csr.size(); // O(1) via CSR array length
-      case Result result -> size = result.getRecord().isPresent() ? result.getRecord().get().size() : -1;
+      case Result result -> size = result.getRecord().isPresent() ? sizeOf(result.getRecord().get()) : -1;
       case Identifiable rid -> {
         int s = 0;
         try {
           final Record record = rid.getRecord(true);
           if (record != null)
-            s = record.size();
+            s = sizeOf(record);
         } catch (final Exception e) {
           // NO DATABASE CONTEXT AVAILABLE
         }
@@ -69,5 +71,13 @@ public class SQLMethodSize extends AbstractSQLMethod {
     }
 
     return size;
+  }
+
+  /**
+   * The stored length of a record whose content is whole. A masked record answers the count of the properties the user can read:
+   * its stored length would tell how long a hidden value is.
+   */
+  private static int sizeOf(final Record record) {
+    return SecurityHelper.isMasked(record) ? ((Document) record).getPropertyNames().size() : record.size();
   }
 }

@@ -30,7 +30,6 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
-import com.arcadedb.exception.RecordNotReadableException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
@@ -100,10 +99,10 @@ public interface DatabaseInternal extends Database {
     final Record record;
     try {
       record = lookupByRID(rid, false);
-    } catch (final RecordNotReadableException e) {
-      // HIDDEN BY A READ PRIVILEGE, NOT DELETED: NEVER A RETRYABLE CONFLICT, THE WALK SKIPS IT LIKE A DANGLING ENTRY
-      throw e;
     } catch (final RecordNotFoundException e) {
+      // HIDDEN BY A READ PRIVILEGE, NOT DELETED: NEVER A RETRYABLE CONFLICT, THE WALK SKIPS IT LIKE A DANGLING ENTRY
+      if (e.isHiddenByReadRule())
+        throw e;
       throw ImmutableDocument.missingGraphRecord(this, rid, walkMark, e);
     }
     if (record instanceof ImmutableDocument document)

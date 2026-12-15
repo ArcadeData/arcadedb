@@ -23,7 +23,6 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
-import com.arcadedb.exception.RecordNotReadableException;
 import com.arcadedb.log.LogManager;
 
 import java.util.logging.Level;
@@ -119,7 +118,11 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
             } catch (final ConcurrentModificationException e) {
               // A RECORD A CONCURRENT COMMIT DELETED AFTER THE WALK BEGAN IS NOT A CORRUPTION TO SKIP (ISSUE #11713)
               throw e;
-            } catch (final RecordNotReadableException e) {
+            } catch (final RecordNotFoundException e) {
+              if (!e.isHiddenByReadRule()) {
+                handleCorruption(e, nextEdge, nextVertex);
+                continue;
+              }
               // HIDDEN BY A READ PRIVILEGE (THE EDGE, OR ONE OF ITS ENDPOINTS): THE ENTRY IS FINE, SO IT MUST NOT GO THROUGH
               // handleCorruption(), WHICH PRUNES A DANGLING ENTRY OUT OF THE LIST FOR EVERY USER
               next = null;
@@ -159,7 +162,11 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
             validatedRecord = database.lookupThroughGraph(nextVertex, walkMark);
           } catch (final ConcurrentModificationException e) {
             throw e;
-          } catch (final RecordNotReadableException e) {
+          } catch (final RecordNotFoundException e) {
+            if (!e.isHiddenByReadRule()) {
+              handleCorruption(e, nextEdge, nextVertex);
+              continue;
+            }
             next = null;
             nextEdge = null;
             nextVertex = null;
