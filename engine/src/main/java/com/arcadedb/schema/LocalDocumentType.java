@@ -2594,6 +2594,8 @@ public class LocalDocumentType implements DocumentType {
    * that is computing it: a bucket a type involves by naming convention is involved only while no type owns it.
    */
   List<Bucket> getInvolvedBuckets(final IntPredicate ownedByAType) {
+    // A plain type involves no bucket by naming convention, so the ownership changes nothing here: LocalVertexType's stripe pool
+    // is what reads it
     return getInvolvedBuckets();
   }
 

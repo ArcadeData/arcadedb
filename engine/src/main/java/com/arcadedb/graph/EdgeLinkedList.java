@@ -25,6 +25,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -936,10 +937,15 @@ public class EdgeLinkedList {
     if (!tx.holdsExplicitLockOn(lastSegment.getIdentity().getBucketId()))
       return false;
 
+    // ensureStripePool answered every slot ready; a slot gone since (a concurrent drop) is no pool to promote into
     final Schema schema = database.getSchema();
     final int[] pool = new int[stripes];
-    for (int i = 0; i < stripes; i++)
-      pool[i] = schema.getBucketByName(StripedEdgeList.stripeBucketName(typeName, i)).getFileId();
+    for (int i = 0; i < stripes; i++) {
+      final Bucket stripe = schema.getBucketByNameIfExists(StripedEdgeList.stripeBucketName(typeName, i));
+      if (stripe == null)
+        return false;
+      pool[i] = stripe.getFileId();
+    }
     return tx.tryExtendExplicitLock(pool);
   }
 
