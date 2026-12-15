@@ -42,8 +42,14 @@ final class ExpressionPatternParser {
   }
 
   /**
-   * Parse a pathPatternNonEmpty into a PathPattern.
+   * Parse a pathPatternNonEmpty into a PathPattern: the pattern of a pattern comprehension or of a pattern predicate.
    * Grammar: nodePattern (relationshipPattern nodePattern)+
+   * <p>
+   * Both are MATCH patterns, and a parameter given as a whole property map ({@code (b $props)}, {@code -[:E $props]->}) is not a
+   * filter there: Neo4j checks them in its MATCH context and refuses it ("Parameter maps cannot be used in MATCH patterns"), as
+   * {@code MATCH} and {@code MERGE} refuse it here (TCK Match2 [8]). It was accepted and ignored, so the pattern matched every
+   * element its labels allowed (issue #15548). The entries of a map parameter remain available through a literal map,
+   * {@code {w: $props.w}}. A {@code shortestPath()} expression is parsed elsewhere and keeps enforcing such a map (issue #5481).
    */
   PathPattern parsePathPatternNonEmpty(final Cypher25Parser.PathPatternNonEmptyContext ctx) {
     final List<NodePattern> nodes = new ArrayList<>();
@@ -58,7 +64,9 @@ final class ExpressionPatternParser {
       nodes.add(parseNodePattern(ctx.nodePattern(i + 1)));
     }
 
-    return new PathPattern(nodes, relationships);
+    final PathPattern path = new PathPattern(nodes, relationships);
+    CypherASTBuilder.validateNoParameterProperties(List.of(path), "MATCH");
+    return path;
   }
 
   /**
