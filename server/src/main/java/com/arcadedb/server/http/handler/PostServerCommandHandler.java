@@ -138,7 +138,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       closeDatabase(extractTarget(command, CLOSE_DATABASE));
     else if (isCommand(command_lc, OPEN_DATABASE))
       openDatabase(extractTarget(command, OPEN_DATABASE));
-    else if (isCommand(command_lc, CREATE_USER))
+    else if (isCreateUser(command_lc))
       createUser(extractTarget(command, CREATE_USER));
     else if (isCommand(command_lc, DROP_USER))
       dropUser(extractTarget(command, DROP_USER));
@@ -270,17 +270,25 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
 
   /**
    * Whether {@code command_lc} (lower-cased and trimmed) is the command spelled {@code keyword}, followed by its arguments or
-   * by nothing. The keyword has to end at a word boundary: a plain prefix test read {@code create databases foo} as
-   * {@code create database} of a database named {@code s foo}, {@code drop databases} as a drop of a database named {@code s}
-   * and {@code create database1} as the creation of {@code 1}.
+   * by nothing. The keyword has to end where the text ends or at a whitespace: a plain prefix test read
+   * {@code create databases foo} as {@code create database} of a database named {@code s foo}, {@code drop databases} as a
+   * drop of a database named {@code s} and {@code create database1} as the creation of {@code 1}. A punctuation mark does not
+   * end the keyword either, otherwise {@code drop database-s} would still drop the database named {@code -s}.
    */
   static boolean isCommand(final String command_lc, final String keyword) {
     if (!command_lc.startsWith(keyword))
       return false;
-    if (command_lc.length() == keyword.length())
-      return true;
-    final char next = command_lc.charAt(keyword.length());
-    return !Character.isLetterOrDigit(next) && next != '_';
+    return command_lc.length() == keyword.length() || Character.isWhitespace(command_lc.charAt(keyword.length()));
+  }
+
+  /**
+   * {@code create user} is the one command whose argument is a JSON object, and the object was always accepted right after
+   * the keyword (<code>create user{"name":...}</code>), so the opening brace ends this keyword too. Shared by the dispatch
+   * and by {@link #isForwardedToLeader}, which have to agree.
+   */
+  static boolean isCreateUser(final String command_lc) {
+    return isCommand(command_lc, CREATE_USER)
+        || (command_lc.startsWith(CREATE_USER) && command_lc.charAt(CREATE_USER.length()) == '{');
   }
 
   private static boolean startsWithKeyword(final String text, final String keyword) {
@@ -875,7 +883,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    */
   static boolean isForwardedToLeader(final String command_lc) {
     return isCommand(command_lc, CREATE_DATABASE) || isCommand(command_lc, DROP_DATABASE) ||
-        isCommand(command_lc, CREATE_USER) || isCommand(command_lc, DROP_USER) ||
+        isCreateUser(command_lc) || isCommand(command_lc, DROP_USER) ||
         isCommand(command_lc, RESTORE_BACKUP) || isCommand(command_lc, RESTORE_DATABASE) ||
         isCommand(command_lc, IMPORT_DATABASE) ||
         isCommand(command_lc, TRIGGER_BACKUP) || isCommand(command_lc, LIST_BACKUPS) ||
