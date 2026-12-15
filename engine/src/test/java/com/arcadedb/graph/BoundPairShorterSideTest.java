@@ -215,6 +215,133 @@ class BoundPairShorterSideTest extends TestHelper {
     assertSameAsWalk(ends[0], ends[1]);
   }
 
+  /**
+   * Issue #13147: a hub whose list is striped, named first, was fully opened before the race started - the head chunk of every
+   * stripe was loaded for each probe - while the same pair named from the leaf end read one chunk. A list is striped only past the
+   * promotion threshold, so against a leaf that is not the hub is the longer end and the pair is read off the leaf without opening
+   * the hub's stripes. The probe costs about what the leaf-first probe does, whichever end is named first.
+   */
+  @Test
+  void aStripedHubNamedFirstDoesNotOpenItsStripes() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 100);
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    final RID[] ends = hubWithLeaf(1_500);
+    database.transaction(() -> {
+      final VertexInternal hub = (VertexInternal) ends[0].asVertex();
+      // THE PREMISE: THE HUB LIST IS STRIPED, SO OPENING IT LOADS THE HEAD OF EVERY STRIPE
+      assertThat(engine().getEdgeHeadChunk(hub, Vertex.DIRECTION.OUT)).isInstanceOf(StripedEdgeList.class);
+      assertThat(engine().getEdgeHeadChunk((VertexInternal) ends[1].asVertex(), Vertex.DIRECTION.IN)).isNotInstanceOf(
+          StripedEdgeList.class);
+    });
+
+    final long hubFirst = pagesOfProbe(ends[0], Vertex.DIRECTION.OUT, ends[1]);
+    final long leafFirst = pagesOfProbe(ends[1], Vertex.DIRECTION.IN, ends[0]);
+    assertThat(hubFirst).as("page lookups of the probe naming the striped hub first, against %d for naming the leaf first", leafFirst)
+        .isLessThanOrEqualTo(leafFirst + 8);
+  }
+
+  /**
+   * The converse of the test above: a list is striped only once past the promotion threshold, but a list that is not striped is not
+   * always the shorter one. A bulk load (GraphBatch) never promotes, nor does a database with promotion off or a stripe pool that is
+   * not ready, so a hub can keep one classic chain of any length next to a striped list of a few thousand entries. The pair is read
+   * off the shorter of the two whichever end is named first, so the cost does not grow with the classic list: it used to be walked
+   * whole whenever the other end was striped.
+   */
+  @Test
+  void aLongClassicListAgainstAShorterStripedOneIsNotWalked() {
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    final RID[] small = classicHubAndStripedPeer(5_000);
+    final RID[] large = classicHubAndStripedPeer(40_000);
+
+    // THE PREMISE: THE HUB LIST IS CLASSIC, THE PEER LIST IS STRIPED, AND THE PAIR ANSWERS AS THE WALK OF EITHER END
+    database.transaction(() -> {
+      for (final RID[] ends : new RID[][] { small, large }) {
+        final VertexInternal hub = (VertexInternal) ends[0].asVertex();
+        final VertexInternal peer = (VertexInternal) ends[1].asVertex();
+        assertThat(engine().getEdgeHeadChunk(hub, Vertex.DIRECTION.OUT)).isNotInstanceOf(StripedEdgeList.class);
+        assertThat(engine().getEdgeHeadChunk(peer, Vertex.DIRECTION.IN)).isInstanceOf(StripedEdgeList.class);
+        final String[] types = { "T" };
+        assertThat(describe(engine().getEdgesConnectedTo(hub, Vertex.DIRECTION.OUT, peer, types))).hasSize(3)
+            .containsExactlyInAnyOrderElementsOf(walk(hub, Vertex.DIRECTION.OUT, peer.getIdentity(), types));
+        assertThat(describe(engine().getEdgesConnectedTo(peer, Vertex.DIRECTION.IN, hub, types))).hasSize(3)
+            .containsExactlyInAnyOrderElementsOf(walk(peer, Vertex.DIRECTION.IN, hub.getIdentity(), types));
+      }
+    });
+
+    final long classicFirstSmall = pagesOfProbe(small[0], Vertex.DIRECTION.OUT, small[1], 3);
+    final long classicFirstLarge = pagesOfProbe(large[0], Vertex.DIRECTION.OUT, large[1], 3);
+    assertThat(classicFirstLarge).as("pages read probing from a classic 40,000-edge list towards a striped peer, against %d for 5,000",
+        classicFirstSmall).isLessThanOrEqualTo(classicFirstSmall + 2);
+
+    final long stripedFirstSmall = pagesOfProbe(small[1], Vertex.DIRECTION.IN, small[0], 3);
+    final long stripedFirstLarge = pagesOfProbe(large[1], Vertex.DIRECTION.IN, large[0], 3);
+    assertThat(stripedFirstLarge).as("pages read probing from a striped peer towards a classic 40,000-edge list, against %d for 5,000",
+        stripedFirstSmall).isLessThanOrEqualTo(stripedFirstSmall + 2);
+  }
+
+  /**
+   * A hub whose outgoing list is one classic chain of {@code hubDegree} entries, next to a peer it has 3 edges to whose incoming list
+   * is striped (1,500 entries past a threshold of 100). Returns the hub and the peer.
+   */
+  private RID[] classicHubAndStripedPeer(final int hubDegree) {
+    final RID[] ends = new RID[2];
+    // PROMOTION OFF WHILE THE HUB IS BUILT, THE WAY A BULK LOAD LEAVES IT: ONE CLASSIC CHAIN, WHATEVER ITS LENGTH
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 0);
+    database.transaction(() -> {
+      final MutableVertex hub = database.newVertex("N").save();
+      final MutableVertex peer = database.newVertex("N").save();
+      for (int i = 0; i < 3; i++)
+        hub.newEdge("T", peer);
+      for (int i = 0; i < hubDegree; i++)
+        hub.newEdge("T", database.newVertex("N").save());
+      ends[0] = hub.getIdentity();
+      ends[1] = peer.getIdentity();
+    });
+    // PROMOTION ON FOR THE PEER, WHICH CROSSES THE THRESHOLD ON ITS INCOMING SIDE
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 100);
+    database.transaction(() -> {
+      final MutableVertex peer = ends[1].asVertex().modify();
+      for (int i = 0; i < 1_500; i++)
+        database.newVertex("N").save().newEdge("T", peer);
+    });
+    return ends;
+  }
+
+  /** The same pair read when both ends are striped, the one case that still races the two lists: the answer is the walk's. */
+  @Test
+  void answersAsTheWalkWhenBothEndsAreStriped() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 100);
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    database.command("sql", "CREATE EDGE TYPE S");
+    final RID[] ends = new RID[2];
+    database.transaction(() -> {
+      final MutableVertex hub = database.newVertex("N").save();
+      final MutableVertex other = database.newVertex("N").save();
+      for (int i = 0; i < 600; i++) {
+        hub.newEdge("T", database.newVertex("N").save());
+        database.newVertex("N").save().newEdge("T", other);
+        other.newEdge("T", database.newVertex("N").save());
+      }
+      for (int i = 0; i < 3; i++)
+        hub.newEdge("T", other, "p", i);
+      other.newEdge("T", hub, "p", 9);
+      hub.newEdge("S", other);
+      ends[0] = hub.getIdentity();
+      ends[1] = other.getIdentity();
+    });
+    database.transaction(() -> {
+      assertThat(engine().getEdgeHeadChunk((VertexInternal) ends[0].asVertex(), Vertex.DIRECTION.OUT)).isInstanceOf(
+          StripedEdgeList.class);
+      assertThat(engine().getEdgeHeadChunk((VertexInternal) ends[1].asVertex(), Vertex.DIRECTION.IN)).isInstanceOf(
+          StripedEdgeList.class);
+    });
+
+    assertSameAsWalk(ends[0], ends[1]);
+  }
+
   /** Inside the transaction that writes them, the edges just added are found from either end too. */
   @Test
   void seesTheEdgesTheTransactionAdds() {
@@ -326,6 +453,30 @@ class BoundPairShorterSideTest extends TestHelper {
       final PageManager.PPageManagerStats after = pageManager.getStats();
       pages[0] = after.cacheHits + after.cacheMiss - before.cacheHits - before.cacheMiss;
     });
+    return pages[0];
+  }
+
+  /** The page-cache lookups of one probe of the edge from {@code from} to {@code to}, after a warm-up probe. */
+  private long pagesOfProbe(final RID from, final Vertex.DIRECTION direction, final RID to) {
+    return pagesOfProbe(from, direction, to, 1);
+  }
+
+  /** The page-cache lookups of one probe of the {@code edges} edges from {@code from} to {@code to}, after a warm-up probe. */
+  private long pagesOfProbe(final RID from, final Vertex.DIRECTION direction, final RID to, final int edges) {
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final long[] pages = new long[1];
+    for (int round = 0; round < 2; round++) {
+      final boolean measured = round == 1;
+      database.transaction(() -> {
+        final VertexInternal source = (VertexInternal) from.asVertex();
+        final VertexInternal target = (VertexInternal) to.asVertex();
+        final PageManager.PPageManagerStats before = pageManager.getStats();
+        assertThat(drain(engine().getEdgesConnectedTo(source, direction, target, "T"))).hasSize(edges);
+        final PageManager.PPageManagerStats after = pageManager.getStats();
+        if (measured)
+          pages[0] = after.cacheHits + after.cacheMiss - before.cacheHits - before.cacheMiss;
+      });
+    }
     return pages[0];
   }
 

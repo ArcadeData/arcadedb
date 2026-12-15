@@ -47,6 +47,7 @@ import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.WALFileFactory;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.GraphEngine;
@@ -68,8 +69,10 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.TestHelper;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -82,6 +85,8 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 class SQLMethodTransformTest {
   private SQLMethod method;
@@ -776,5 +781,63 @@ class SQLMethodTransformTest {
       }
     });
     return context;
+  }
+
+  /**
+   * {@code transform()} runs each named method with no arguments. A method that needs an argument read {@code params[0]} and failed
+   * with an {@code ArrayIndexOutOfBoundsException} (HTTP 500). It is now refused with the message a direct call with no arguments
+   * gives.
+   */
+  @Nested
+  class ArgumentArity extends TestHelper {
+    // THE 15 METHODS THE ISSUE LISTS (AIOOBE BEFORE THE FIX), THEN THE ONES WITH A MINIMUM OF 1 THAT ANSWERED A MEANINGLESS VALUE
+    private static final List<String> METHODS_THAT_NEED_AN_ARGUMENT = List.of("charAt", "convert", "field", "format", "ifnull",
+        "indexOf", "lastIndexOf", "left", "prefix", "replace", "right", "split", "substring", "trimPrefix", "trimSuffix", "append",
+        "include", "exclude", "ifempty", "remove", "removeAll");
+
+    // Regression: #14646
+    @Test
+    void methodThatNeedsAnArgumentIsRefusedWithTheMessageOfTheDirectCall() {
+      for (final String method : METHODS_THAT_NEED_AN_ARGUMENT) {
+        final Throwable direct = catchThrowable(() -> value("SELECT 'abc'." + method + "() AS v"));
+        assertThat(direct).as(method).isInstanceOf(CommandSemanticException.class);
+        assertThat(direct.getMessage()).as(method).containsIgnoringCase("Method '" + method + "' expects");
+
+        assertThatThrownBy(() -> value("SELECT ['abc'].transform('" + method + "') AS v")).as(method)
+            .isInstanceOf(CommandSemanticException.class).hasMessage(direct.getMessage());
+      }
+    }
+
+    // Regression: #14646
+    @Test
+    void sameMessageAsTheDirectCall() {
+      assertThatThrownBy(() -> value("SELECT ['abc'].transform('left') AS v")).hasMessageContaining(
+          "Method 'left' expects 1 argument but got 0");
+      assertThatThrownBy(() -> value("SELECT 'abc'.left() AS v")).hasMessageContaining("Method 'left' expects 1 argument but got 0");
+    }
+
+    // Regression: #14646
+    @Test
+    void refusedWhateverTheReceiverHolds() {
+      // A DIRECT CALL CHECKS THE ARGUMENTS BEFORE IT LOOKS AT THE VALUE, SO A NULL, AN EMPTY LIST OR A MAP DO NOT HIDE THE MISTAKE
+      assertThatThrownBy(() -> value("SELECT missing.left() AS v")).isInstanceOf(CommandSemanticException.class);
+      for (final String receiver : List.of("missing", "[]", "{'a': 'abc'}"))
+        assertThatThrownBy(() -> value("SELECT " + receiver + ".transform('left') AS v")).as(receiver)
+            .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Method 'left' expects 1 argument but got 0");
+    }
+
+    // Regression: #14646
+    @Test
+    void methodWithNoRequiredArgumentStillRuns() {
+      assertThat(value("SELECT [' a ', 'b'].transform('trim', 'toUpperCase') AS v")).isEqualTo(List.of("A", "B"));
+      assertThat(value("SELECT ['abc'].transform('length') AS v")).isEqualTo(List.of(3));
+      assertThat(value("SELECT missing.transform('toUpperCase') AS v")).isNull();
+    }
+
+    private Object value(final String sql) {
+      try (final ResultSet rs = database.query("sql", sql)) {
+        return rs.next().getProperty("v");
+      }
+    }
   }
 }

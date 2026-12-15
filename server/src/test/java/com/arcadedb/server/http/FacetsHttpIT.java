@@ -285,6 +285,22 @@ public class FacetsHttpIT extends BaseGraphServerTest {
     assertThat(response.body()).contains("FACETS must come before SKIP and LIMIT");
   }
 
+  // Regression: #13418
+  @Test
+  void literalThatIsNotAValueOfThePropertyIs400() throws Exception {
+    // a RANGES bound, a BOUNDS literal and an AFTER cursor the caller wrote: its mistake, never a server failure
+    final String[][] cases = {
+        { "SELECT FROM " + TYPE + " FACETS f: fileSize RANGES (['a', 'b') AS 'x')", "FACETS f: the bound a is not a value of 'fileSize' (LONG)" },
+        { "SELECT FROM " + TYPE + " FACETS f: publishDate HISTOGRAM FIXED '1d' BOUNDS ['a', 'b']",
+            "FACETS f: the bound a is not a value of 'publishDate' (DATETIME)" },
+        { "SELECT FROM " + TYPE + " FACETS f: fileSize TERMS TOP 3 AFTER 'abc'", "FACETS f: the AFTER cursor 'abc' is not a value of 'fileSize' (LONG)" } };
+    for (final String[] c : cases) {
+      final HttpResponse<String> response = send(postRequest(c[0], null, null, null, null));
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+      assertThat(response.body()).contains(c[1]);
+    }
+  }
+
   @Test
   void graphSerializerKeepsFacets() throws Exception {
     final JSONObject response = post(QUERY, null, "graph", null);

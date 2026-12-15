@@ -45,10 +45,20 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
           server-id: central
           server-username: MAVEN_USERNAME
           server-password: MAVEN_PASSWORD
+
+      - name: Restore Maven repository cache
+        # Read-only: only mvn-test.yml's build-and-package writes this cache, from main (see the comment there).
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       # -Dmaven.repository.credentialScope=id (#10023): Maven 3.10 binds the credentials of server
       # 'central' to Maven Central's own origin (https://repo.maven.apache.org) and refuses to send them
