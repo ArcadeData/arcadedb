@@ -85,6 +85,10 @@
               live state before relying on it after a version bump.
             - JVectorProviderSelectionTest matches jvector's log text "Native vector API was not enabled" to tell a
               native load failure from an ignored property - re-check that wording in the new jvector release.
+            - The graph and PQ files are written in LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION, never in the
+              library's OnDiskGraphIndex.CURRENT_VERSION (issue #15575), so a bump keeps the files readable by the
+              previous jvector release. Check the new release still writes that format; raising it is a separate,
+              deliberate decision (4.1's format 7 is unreadable by 4.0.x and needs withSimilarity on the writers).
         -->
         <jvector.version>4.0.2</jvector.version>
         <spatial4j.version>0.8</spatial4j.version>
