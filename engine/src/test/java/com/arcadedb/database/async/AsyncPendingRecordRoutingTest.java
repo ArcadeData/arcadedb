@@ -32,6 +32,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -139,6 +141,46 @@ class AsyncPendingRecordRoutingTest extends TestHelper {
     assertThat(followUps.get()).isEqualTo(ROUNDS);
     assertThat(scanCount("V")).isEqualTo(2L * ROUNDS);
     assertThat(scanCount("E")).isZero();
+    assertCheckDatabaseClean();
+  }
+
+  /**
+   * The follow-up edge between a pending vertex and a committed one is part of the batch that created the vertex: when that batch is
+   * rolled back, no side of the edge survives, the committed vertex's adjacency included.
+   */
+  @ParameterizedTest
+  @CsvSource({ "4,8,true", "4,8,false", "8,8,true", "4,1,true" })
+  @Timeout(120)
+  void aFollowUpEdgeOnAPendingVertexIsRolledBackWithItsBatch(final int parallelLevel, final int buckets,
+      final boolean bidirectional) throws InterruptedException {
+    createSchema(buckets, bidirectional, null);
+    final CountDownLatch scheduled = new CountDownLatch(1);
+    final RID[] hubHolder = new RID[1];
+    database.transaction(() -> hubHolder[0] = database.newVertex("Hub").save().getIdentity());
+    final RID hub = hubHolder[0];
+    final DatabaseAsyncExecutor async = async(parallelLevel);
+    async.setCommitEvery(1000);
+
+    async.newEdgeByKeys("V", "id", 1, "V", "id", 2, true, "E", true, false, (edge, createdSource, createdDestination) -> {
+      final Vertex source = edge.getOutVertex();
+      async.newEdge(source, "F", hub, false, (e, s, d) -> followUps.incrementAndGet());
+      async.newEdge(hub.asVertex(), "F", source.getIdentity(), false, (e, s, d) -> followUps.incrementAndGet());
+      // A DESTINATION THAT DOES NOT EXIST FAILS THIS THIRD TASK, AFTER THE TWO EDGES, ON THE SAME WORKER: THE BATCH IS ROLLED BACK WHOLE
+      async.newEdge(source, "F", new RID(hub.getBucketId(), 999_999L), false, (e, s, d) -> followUps.incrementAndGet());
+      scheduled.countDown();
+    });
+    // A waitCompletion() MARKER COMMITS THE BATCH: IT MUST QUEUE BEHIND THE THREE TASKS, NOT BETWEEN THEM AND THE VERTICES
+    scheduled.await(60, TimeUnit.SECONDS);
+    async.waitCompletion();
+
+    assertThat(followUps.get()).as(errors.toString()).isEqualTo(2);
+    assertThat(errors).hasSize(1);
+    errors.clear();
+    final Vertex hubVertex = hub.asVertex();
+    assertThat(scanCount("V") + "/" + scanCount("E") + "/" + scanCount("F") + "/" + hubVertex.countEdges(Vertex.DIRECTION.OUT, "F") + "/"
+        + hubVertex.countEdges(Vertex.DIRECTION.IN, "F")).isEqualTo("0/0/0/0/0");
+    assertThat(hubVertex.countEdges(Vertex.DIRECTION.OUT, "F")).isZero();
+    assertThat(hubVertex.countEdges(Vertex.DIRECTION.IN, "F")).isZero();
     assertCheckDatabaseClean();
   }
 
