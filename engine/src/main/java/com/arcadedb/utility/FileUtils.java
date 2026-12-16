@@ -81,6 +81,9 @@ public class FileUtils {
   /** Integer digits past which a decimal size mantissa is out of the long range whatever the unit (a long has 19). */
   private static final int        MAX_INTEGER_DIGITS = 40;
 
+  // Suffix of the staging file of an atomic write, see atomicWriteFile() and deleteAtomicWriteLeftovers()
+  private static final String TEMP_FILE_SUFFIX = ".tmp";
+
   /** One warning per JVM when the file store cannot replace files atomically (see {@link #publishAtomically}). */
   private static final AtomicBoolean NON_ATOMIC_MOVE_REPORTED   = new AtomicBoolean();
   /** One warning per JVM when the platform cannot fsync a directory (see {@link #forceDirectory}). */
@@ -709,12 +712,13 @@ public class FileUtils {
       case AS_SOURCE -> posixPermissionsOf(source);
     };
 
+    // THE NAME deleteAtomicWriteLeftovers() MATCHES: KEEP THE TWO IN STEP
     final String prefix = file.getName() + ".";
     // Without explicit attributes the temporary file is owner-only, and the rename keeps that mode. Asking for
     // rw-rw-rw- at creation is what lets the kernel apply the umask, which Java cannot read
     final Path tmp = access == Access.SHARED && permissions == null && dir.getFileSystem().supportedFileAttributeViews().contains("posix") ?
-        Files.createTempFile(dir, prefix, ".tmp", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))) :
-        Files.createTempFile(dir, prefix, ".tmp");
+        Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))) :
+        Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX);
     try {
       try (final FileOutputStream fos = new FileOutputStream(tmp.toFile())) {
         // After the open, so a read-only mode cannot refuse it, and before the fsync, which then covers the mode too
@@ -806,6 +810,64 @@ public class FileUtils {
   public static void atomicCopyFileUnsynced(final File source, final File target) throws IOException {
     final Path path = source.toPath().toAbsolutePath();
     atomicWriteFile(target, Files.readAllBytes(path), false, false, Access.AS_SOURCE, path);
+  }
+
+  /**
+   * Deletes the temporary files that interrupted {@link #atomicWriteFile} / {@link #atomicCopyFile} calls left in
+   * {@code directory} for the files named {@code targetNames} (issue #14337). A write stages its bytes in
+   * {@code <name>.<random>.tmp} next to the target and removes that file itself only when it returns or throws, so a
+   * process killed (or a machine that lost power) between the creation and the rename leaves it behind, and nothing
+   * ever reads or deletes it afterwards: one more file per interrupted write, for the life of the directory.
+   * <p>
+   * Only a caller that owns {@code directory} may call it, at a point where none of its writes of these files can be in
+   * flight: a write running meanwhile would have its staging file deleted before the rename and fail. Only the exact
+   * shape {@code atomicWriteFile} creates is matched (the target name, a dot, the decimal random part
+   * {@link Files#createTempFile} generates, {@code .tmp}), so a file of another name is never touched. Best effort: a
+   * leftover that cannot be deleted is logged and left, nothing reads it.
+   *
+   * @return the number of leftovers deleted
+   */
+  public static int deleteAtomicWriteLeftovers(final File directory, final String... targetNames) {
+    final File[] leftovers = directory.listFiles((dir, name) -> isAtomicWriteLeftoverOf(name, targetNames));
+    if (leftovers == null)
+      return 0;
+
+    int deleted = 0;
+    for (final File leftover : leftovers) {
+      try {
+        Files.delete(leftover.toPath());
+        ++deleted;
+      } catch (final NoSuchFileException e) {
+        // ALREADY GONE: NOTHING TO DO
+      } catch (final IOException e) {
+        LogManager.instance().log(FileUtils.class, Level.WARNING, "Cannot delete the temporary file '%s' of an interrupted write", e,
+            leftover);
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Whether {@code fileName} is a staging file {@link #atomicWriteFile} creates for one of {@code targetNames}:
+   * {@code <target>.<digits>.tmp}.
+   */
+  static boolean isAtomicWriteLeftoverOf(final String fileName, final String... targetNames) {
+    if (!fileName.endsWith(TEMP_FILE_SUFFIX))
+      return false;
+    final int randomEnd = fileName.length() - TEMP_FILE_SUFFIX.length();
+    for (final String target : targetNames) {
+      final int randomStart = target.length() + 1;
+      if (randomEnd <= randomStart || !fileName.startsWith(target) || fileName.charAt(target.length()) != '.')
+        continue;
+      boolean digits = true;
+      for (int i = randomStart; i < randomEnd && digits; i++) {
+        final char c = fileName.charAt(i);
+        digits = c >= '0' && c <= '9';
+      }
+      if (digits)
+        return true;
+    }
+    return false;
   }
 
   /**
