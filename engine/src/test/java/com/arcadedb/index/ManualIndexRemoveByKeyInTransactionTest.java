@@ -21,6 +21,7 @@ package com.arcadedb.index;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.schema.DocumentType;
@@ -147,6 +148,34 @@ class ManualIndexRemoveByKeyInTransactionTest extends TestHelper {
     assertThat(entries(index)).as("in the transaction").containsExactly(rids[1]);
     database.rollback();
     assertThat(entries(index)).as("after the rollback").containsExactly(rids[0]);
+  }
+
+  /**
+   * A statement taken back takes back its removal of the whole key, and with it the cancellation of the entries the transaction put
+   * under the key before the statement: they are restored, not lost (the journal of {@code cancelPendingEntriesOfKey}).
+   */
+  @ParameterizedTest
+  @CsvSource({ "LSM_TREE,false", "LSM_TREE,true", "HASH,false", "HASH,true" })
+  void aStatementTakenBackRestoresWhatTheRemovalCancelled(final Schema.INDEX_TYPE type, final boolean unique) {
+    final Index index = index(type, unique);
+    final Set<RID> put = unique ? Set.of(rids[1]) : Set.of(rids[1], rids[2]);
+
+    database.begin();
+    for (final RID rid : put)
+      index.put(KEY, new RID[] { rid });
+
+    final TransactionIndexContext indexChanges = ((DatabaseInternal) database).getTransaction().getIndexChanges();
+    final int mark = indexChanges.beginStatementJournal(1_000);
+    try {
+      index.remove(KEY);
+      assertThat(entries(index)).as("in the statement").isEmpty();
+      indexChanges.undoStatementChanges(mark);
+    } finally {
+      indexChanges.endStatementJournal();
+    }
+    assertThat(entries(index)).as("after the statement is taken back").isEqualTo(put);
+    database.commit();
+    assertThat(entries(index)).as("committed").isEqualTo(put);
   }
 
   /** A REMOVE naming the new holder after a key-wide removal leaves the key empty: the committed holder was removed too. */
