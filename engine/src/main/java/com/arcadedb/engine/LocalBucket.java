@@ -39,7 +39,6 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalVertexType;
@@ -3022,8 +3021,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     final TransactionContext tx = database.getTransactionIfExists();
     final int edgeAppend = tx != null ? tx.suspendEdgeAppend() : 0;
     try {
-      // A BUCKET OF EDGE LIST RECORDS IS NOT THE APPLICATION'S: ITS RECORDS ARE NO DOCUMENT, VERTEX OR EDGE, WHICH IS WHAT A LISTENER IS PROMISED
-      if (!InternalBucketNaming.holdsEdgeListRecords(componentName) && !databaseEvents.onBeforeRead(rid))
+      // A BUCKET NO TYPE OWNS AND A TYPE KEEPS FOR ITS OWN USE (THE EDGE LISTS OF A VERTEX BUCKET, THE STRIPE POOL OF A PROMOTED
+      // SUPER-NODE) IS NOT THE APPLICATION'S: ITS RECORDS ARE NO DOCUMENT, VERTEX OR EDGE, WHICH IS WHAT A LISTENER IS PROMISED.
+      // ASKED OF THE SCHEMA AND NOT OF THE BUCKET NAME: A BUCKET OF THE APPLICATION THAT IS ONLY NAMED LIKE ONE OF THOSE KEEPS
+      // ITS LISTENERS, WHICH MAY BE WHAT FILTERS ITS READS
+      final boolean engineBucket = typeEvents == null && database.getSchema().getInvolvedTypeByBucketId(rid.getBucketId()) != null;
+      if (!engineBucket && !databaseEvents.onBeforeRead(rid))
         return false;
       return typeEvents == null || typeEvents.fireBeforeRead(rid);
     } finally {

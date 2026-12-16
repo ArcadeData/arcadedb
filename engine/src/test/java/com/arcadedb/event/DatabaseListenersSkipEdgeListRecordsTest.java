@@ -18,12 +18,16 @@
  */
 package com.arcadedb.event;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.StripedEdgeList;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.schema.DocumentType;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -32,6 +36,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The record listeners of a database are promised "documents, vertices and edges". The engine also creates, updates, reads and
@@ -41,6 +46,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * to neither of its vertices.
  */
 class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
+  private static final int EDGES_OF_THE_HUB = 400;
+
   @Override
   public void beginTest() {
     database.getSchema().createVertexType("Person");
@@ -135,6 +142,99 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
       assertThat(readRecords).isNotEmpty().allMatch(Document.class::isInstance);
     } finally {
       database.getEvents().unregisterListener(beforeRead).unregisterListener(afterRead);
+    }
+  }
+
+  /** A promoted super-node keeps its edge lists in the stripe pool of its type: buckets of the engine as the edge-list ones are. */
+  @Test
+  void listenersAreNotToldOfTheStripePoolOfAPromotedSuperNode() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 16);
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_STRIPES, 4);
+
+    final List<Object> written = Collections.synchronizedList(new ArrayList<>());
+    final BeforeRecordCreateListener beforeCreate = record -> written.add(record) || true;
+    final BeforeRecordUpdateListener beforeUpdate = record -> written.add(record) || true;
+    final List<String> readBuckets = Collections.synchronizedList(new ArrayList<>());
+    final List<Object> readRecords = Collections.synchronizedList(new ArrayList<>());
+    final BeforeRecordReadListener beforeRead = rid -> readBuckets.add(database.getSchema().getBucketById(rid.getBucketId()).getName())
+        || true;
+    final AfterRecordReadListener afterRead = record -> {
+      readRecords.add(record);
+      return record;
+    };
+    database.getEvents().registerListener(beforeCreate).registerListener(beforeUpdate).registerListener(beforeRead)
+        .registerListener(afterRead);
+    try {
+      final AtomicReference<RID> hub = new AtomicReference<>();
+      database.transaction(() -> {
+        final MutableVertex h = database.newVertex("Person").set("name", "hub").save();
+        hub.set(h.getIdentity());
+        for (int i = 0; i < EDGES_OF_THE_HUB; i++)
+          h.newEdge("Knows", database.newVertex("Person").set("name", "n" + i).save());
+      });
+      assertThat(database.getSchema().existsBucket(StripedEdgeList.stripeBucketName("Person", 0))).as("the hub was promoted").isTrue();
+
+      readBuckets.clear();
+      readRecords.clear();
+      database.transaction(() -> {
+        final Vertex h = database.lookupByRID(hub.get(), true).asVertex();
+        int neighbours = 0;
+        for (final Vertex neighbour : h.getVertices(Vertex.DIRECTION.OUT)) {
+          assertThat(neighbour.getString("name")).startsWith("n");
+          ++neighbours;
+        }
+        assertThat(neighbours).isEqualTo(EDGES_OF_THE_HUB);
+        assertThat(h.countEdges(Vertex.DIRECTION.OUT, "Knows")).isEqualTo(EDGES_OF_THE_HUB);
+      });
+
+      assertThat(written).isNotEmpty().allMatch(Document.class::isInstance);
+      assertThat(readBuckets).as("the vertices are still read through the listener").anyMatch(name -> name.startsWith("Person_"));
+      assertThat(readBuckets).as("neither the stripe pool nor the edge lists are the application's")
+          .noneMatch(name -> name.contains("_sn_stripe_") || name.endsWith("_out_edges") || name.endsWith("_in_edges"));
+      assertThat(readRecords).isNotEmpty().allMatch(Document.class::isInstance);
+    } finally {
+      database.getEvents().unregisterListener(beforeCreate).unregisterListener(beforeUpdate).unregisterListener(beforeRead)
+          .unregisterListener(afterRead);
+    }
+  }
+
+  /**
+   * What makes a bucket the engine's is the schema, not its name: a bucket a type of the application owns holds the application's
+   * records whatever it is called, and a listener that filters the reads of the database must keep being asked about them.
+   */
+  @Test
+  void aBucketOfTheApplicationNamedLikeAnInternalOneStillFiresItsListeners() {
+    final DocumentType striped = database.getSchema().createDocumentType("Hub_sn_stripe_x", 1);
+    final DocumentType notes = database.getSchema().buildDocumentType().withName("Notes").withTotalBuckets(0).create();
+    notes.addBucket(database.getSchema().createBucket("Notes_out_edges"));
+    notes.addBucket(database.getSchema().createBucket("Notes_in_edges"));
+
+    final List<RID> rids = new ArrayList<>();
+    database.transaction(() -> {
+      rids.add(database.newDocument(striped.getName()).set("name", "a").save().getIdentity());
+      rids.add(database.newDocument("Notes").set("name", "b").save("Notes_out_edges").getIdentity());
+      rids.add(database.newDocument("Notes").set("name", "c").save("Notes_in_edges").getIdentity());
+    });
+
+    final List<RID> asked = Collections.synchronizedList(new ArrayList<>());
+    final BeforeRecordReadListener beforeRead = rid -> asked.add(rid) || true;
+    final BeforeRecordReadListener refuseAll = rid -> false;
+    database.getEvents().registerListener(beforeRead);
+    try {
+      database.transaction(() -> {
+        for (final RID rid : rids)
+          assertThat(database.lookupByRID(rid, true).asDocument().getString("name")).isNotNull();
+      });
+      assertThat(asked).containsAll(rids);
+
+      // THE LISTENER IS A READ FILTER: ITS REFUSAL HIDES THE RECORD OF EVERY ONE OF THOSE BUCKETS
+      database.getEvents().registerListener(refuseAll);
+      database.transaction(() -> {
+        for (final RID rid : rids)
+          assertThatThrownBy(() -> database.lookupByRID(rid, true)).isInstanceOf(RecordNotFoundException.class);
+      });
+    } finally {
+      database.getEvents().unregisterListener(beforeRead).unregisterListener(refuseAll);
     }
   }
 }
