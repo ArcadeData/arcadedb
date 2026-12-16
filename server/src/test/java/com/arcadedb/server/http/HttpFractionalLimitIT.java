@@ -49,6 +49,21 @@ class HttpFractionalLimitIT extends BaseGraphServerTest {
     }
   }
 
+  /**
+   * A token with more digits than a double holds is decoded as a decimal, whose double value is the integral 5.0: the fraction has
+   * to be read from the decimal, or it is cut like the one of 5.5 was.
+   */
+  @Test
+  void aFractionTooSmallForADoubleIsRefusedToo() throws Exception {
+    for (final String endpoint : new String[] { "query", "command" }) {
+      final HttpResponse<String> response = post("/api/v1/" + endpoint + "/" + getDatabaseName(),
+          "{\"language\":\"sql\",\"command\":\"select 1 as a\",\"limit\":5.00000000000000001}");
+
+      assertThat(response.statusCode()).as(endpoint).isEqualTo(400);
+      assertThat(response.body()).as(endpoint).contains("'limit' must be an integer");
+    }
+  }
+
   @Test
   void aLimitWithNoFractionIsAnInteger() throws Exception {
     for (final String limit : new String[] { "5.0", "1e1", "5" }) {
