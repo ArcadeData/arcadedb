@@ -28,6 +28,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -97,6 +99,20 @@ class ClosedDatabaseApiTest {
         .isNotInstanceOf(DatabaseIsReopeningException.class);
     assertThatThrownBy(() -> schema.getBucketByName(bucketName)).isInstanceOf(DatabaseIsClosedException.class);
     assertThatThrownBy(() -> type.createProperty("title", Type.STRING)).isInstanceOf(DatabaseIsClosedException.class);
+  }
+
+  @Test
+  void aSchemaChangeReachingTheWriteLockAfterTheCloseIsRefusedBeforeItRuns() {
+    database.close();
+
+    // What a schema change that waited for the write lock while a close took it finds: the check under the lock refuses it
+    // before the callback reaches the dictionary the close released
+    final AtomicBoolean ran = new AtomicBoolean();
+    assertThatThrownBy(() -> database.recordFileChanges(() -> {
+      ran.set(true);
+      return null;
+    })).isInstanceOf(DatabaseIsClosedException.class);
+    assertThat(ran.get()).isFalse();
   }
 
   @Test
