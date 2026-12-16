@@ -25,7 +25,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,22 +42,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * statistics.
  */
 class OpenOfADirectoryWithNoDatabaseTest {
-  private Path directory;
+  private final Path directory = Path.of("target", "databases", "OpenOfADirectoryWithNoDatabaseTest");
 
   @BeforeEach
   void createDirectory() throws IOException {
-    directory = Files.createTempDirectory("open-no-database");
+    FileUtils.deleteRecursively(directory.toFile());
+    Files.createDirectories(directory);
   }
 
   @AfterEach
   void deleteDirectory() {
+    // A failed assertion can leave a database of this directory open: close it, or the next test finds it in use
+    final Database stillOpen = DatabaseFactory.getActiveDatabaseInstance(directory.toString());
+    if (stillOpen != null && stillOpen.isOpen())
+      stillOpen.close();
     FileUtils.deleteRecursively(directory.toFile());
   }
 
   @Test
   void anEmptyDirectoryIsNotADatabaseInEitherMode() {
     for (final ComponentFile.MODE mode : ComponentFile.MODE.values()) {
-      assertThatThrownBy(() -> new DatabaseFactory(directory.toString()).open(mode)).isInstanceOf(DatabaseNotFoundException.class);
+      assertThatThrownBy(() -> new DatabaseFactory(directory.toString()).open(mode)).isInstanceOf(DatabaseNotFoundException.class)
+          .hasMessageContaining("holds no database");
       assertThat(listing()).as("the directory after a refused open in %s mode", mode).isEmpty();
     }
     assertThat(new DatabaseFactory(directory.toString()).exists()).isFalse();

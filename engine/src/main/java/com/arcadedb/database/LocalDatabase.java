@@ -434,16 +434,16 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   protected void open() {
-    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE SAME RULE DatabaseFactory.exists() AND create() APPLY: OPENING IT USED TO SUCCEED
+    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE RULE DatabaseFactory.exists() AND create() APPLY TOO (ISSUE #14365): OPENING IT USED TO SUCCEED
     // AND WRITE A DICTIONARY, A WAL AND A LOCK FILE (A READ_ONLY OPEN: THE DICTIONARY, THE LAST TRANSACTION ID AND THE STATISTICS) INTO
     // WHATEVER DIRECTORY THE PATH NAMED, AN EMPTY ONE, A DIRECTORY OF DATABASES OR AN UNRELATED ONE
     final File databaseDirectory = new File(databasePath);
-    if (!databaseDirectory.exists() || !new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists()
-        && !new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME).exists())
+    if (!DatabaseFactory.holdsDatabase(databaseDirectory))
       // The narrower type, not the generic DatabaseOperationException: "you named a database that is not here" is
       // permanent and the caller's, and a protocol that can say so - HTTP's 404, Bolt's DatabaseNotFound - could
       // otherwise tell it apart only by matching on this message's wording (issue #7874).
-      throw new DatabaseNotFoundException("Database '" + databasePath + "' does not exist");
+      throw new DatabaseNotFoundException(
+          "Database '" + databasePath + "' does not exist" + (databaseDirectory.exists() ? ": the directory holds no database" : ""));
 
     if (configurationFile.exists()) {
       try {
@@ -477,8 +477,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   protected void create() {
     final File databaseDirectory = new File(databasePath);
-    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists() || new File(databaseDirectory,
-        LocalSchema.SCHEMA_PREV_FILE_NAME).exists())
+    if (DatabaseFactory.holdsDatabase(databaseDirectory))
       throw new DatabaseOperationException("Database '" + databasePath + "' already exists");
 
     if (!databaseDirectory.exists() && !databaseDirectory.mkdirs())
