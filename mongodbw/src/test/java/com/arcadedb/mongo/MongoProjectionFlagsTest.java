@@ -21,8 +21,8 @@ package com.arcadedb.mongo;
 import com.arcadedb.GlobalConfiguration;
 import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
-import com.mongodb.MongoException;
 import com.mongodb.MongoCredential;
+import com.mongodb.MongoException;
 import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoCollection;
 import org.bson.Document;
@@ -110,6 +110,13 @@ class MongoProjectionFlagsTest extends BaseMongoServerTest {
     assertThat(catchThrowableOfType(MongoException.class, () -> find("{'a.': 1}")).getCode()).isEqualTo(40353);
     assertThat(catchThrowableOfType(MongoException.class, () -> find("{'.a': 1}")).getCode()).isEqualTo(15998);
     assertThat(catchThrowableOfType(MongoException.class, () -> find("{'a..b': 1}")).getCode()).isEqualTo(15998);
+  }
+
+  @Test
+  void aPathEndingWithADotIsRefusedBeforeItsEmptyNames() {
+    // mongod checks the whole path first: these hold an empty name before the last one, and still answer the trailing dot
+    for (final String projection : new String[] { "{'.': 1}", "{'a..': 1}", "{'.a.': 1}", "{'..': 1}" })
+      assertThat(catchThrowableOfType(MongoException.class, () -> find(projection)).getCode()).as(projection).isEqualTo(40353);
   }
 
   private List<Document> find(final String projection) {

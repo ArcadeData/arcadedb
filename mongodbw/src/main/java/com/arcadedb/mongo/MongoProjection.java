@@ -109,13 +109,18 @@ final class MongoProjection {
   }
 
   private void add(final String path) {
+    // mongod checks the whole path before any of its names, so '.' and 'a..' end with a dot before they hold an empty name
+    if (path.isEmpty())
+      throw new MongoServerError(40352, "Location40352", "FieldPath cannot be constructed with empty string");
+    if (path.charAt(path.length() - 1) == '.')
+      throw new MongoServerError(40353, "Location40353", "FieldPath must not end with a '.'.");
     Node node = root;
     int start = 0;
     while (true) {
       final int dot = path.indexOf('.', start);
       final String segment = dot < 0 ? path.substring(start) : path.substring(start, dot);
       if (segment.isEmpty())
-        throw emptyFieldName(path, dot < 0);
+        throw new MongoServerError(15998, "Location15998", "FieldPath field names may not be empty strings.");
       // the positional projection ({'items.$': 1}) is an operator, not a field named "$"
       if (segment.startsWith("$"))
         throw new IllegalArgumentException("Projection operator in '" + path + "' is not supported");
@@ -135,15 +140,6 @@ final class MongoProjection {
       node = next;
       start = dot + 1;
     }
-  }
-
-  /** What mongod answers a path with an empty field name: 40352 for an empty path, 40353 for one ending in a dot, 15998 for the others. */
-  private static MongoServerError emptyFieldName(final String path, final boolean last) {
-    if (path.isEmpty())
-      return new MongoServerError(40352, "Location40352", "FieldPath field names may not be empty strings.");
-    if (last)
-      return new MongoServerError(40353, "Location40353", "FieldPath must not end with a '.'.");
-    return new MongoServerError(15998, "Location15998", "FieldPath field names may not be empty strings.");
   }
 
   private static MongoServerError collision(final String path, final String remaining) {
