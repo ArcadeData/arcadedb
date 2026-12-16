@@ -43,6 +43,7 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.sql.parser.BaseExpression;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -1786,9 +1787,14 @@ public class OrientDBImporter {
         // that are already defined in a supertype.
         final Property property = t.getOrCreateProperty(entry.getKey(), Type.valueOf(orientdbType), orientdbProperty.ofType);
 
-        if (orientdbProperty.customFields != null)
-          for (Map.Entry<String, Object> customEntry : orientdbProperty.customFields.entrySet())
-            property.setCustomValue(customEntry.getKey(), customEntry.getValue());
+        if (orientdbProperty.customFields != null) {
+          // All of them in one schema change: set one by one, each is a copy of the map and a save of the schema (#14831)
+          if (property instanceof LocalProperty local)
+            local.setCustomValues(orientdbProperty.customFields, null);
+          else
+            for (Map.Entry<String, Object> customEntry : orientdbProperty.customFields.entrySet())
+              property.setCustomValue(customEntry.getKey(), customEntry.getValue());
+        }
 
         if (orientdbProperty.mandatory != null)
           property.setMandatory(orientdbProperty.mandatory);

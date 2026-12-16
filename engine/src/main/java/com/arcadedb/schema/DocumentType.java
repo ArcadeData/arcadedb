@@ -195,12 +195,17 @@ public interface DocumentType {
     applyAttribute(prop, "regexp", onRefusedAttribute, () -> p.setRegexp(prop.getString("regexp")));
 
     if (prop.has("custom")) {
-      for (Map.Entry<String, Object> entry : prop.getJSONObject("custom").toMap().entrySet())
-        try {
-          p.setCustomValue(entry.getKey(), entry.getValue());
-        } catch (final RuntimeException e) {
-          onRefusedAttribute.accept("custom." + entry.getKey(), e);
-        }
+      final Map<String, Object> custom = prop.getJSONObject("custom").toMap();
+      // All of them in one copy of the property's map: set one by one, each copies the values before it (#14831)
+      if (p instanceof LocalProperty local)
+        local.setCustomValues(custom, (key, e) -> onRefusedAttribute.accept("custom." + key, e));
+      else
+        for (final Map.Entry<String, Object> entry : custom.entrySet())
+          try {
+            p.setCustomValue(entry.getKey(), entry.getValue());
+          } catch (final RuntimeException e) {
+            onRefusedAttribute.accept("custom." + entry.getKey(), e);
+          }
     }
 
     return p;
