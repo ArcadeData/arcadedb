@@ -267,7 +267,8 @@ public class JSONArray implements Iterable<Object> {
   public long getLong(final int i) {
     final JsonElement value = getNotNullElement(i);
     try {
-      return value.getAsLong();
+      // as getInt(): a NUMBER outside the long range is refused rather than read as its low 64 bits
+      return value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber() ? JSONObject.toLong(value.getAsNumber()) : value.getAsLong();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(i, "long", value, e);
     }

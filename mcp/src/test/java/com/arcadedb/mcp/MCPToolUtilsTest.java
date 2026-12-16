@@ -136,12 +136,14 @@ class MCPToolUtilsTest {
     final JSONObject wrappedK = new JSONObject().put("indexName", "V[emb]").put("queryVector", new JSONArray().put(1).put(2).put(3))
         .put("k", 4294967297L);
     assertThatThrownBy(() -> MCPToolUtils.validateArguments(() -> VectorSearch.validateArguments(wrappedK)))
-        .isInstanceOf(MCPToolArgumentException.class);
+        .isInstanceOf(MCPToolArgumentException.class)
+        .hasMessageContaining("[k]");
 
     final JSONObject wrappedEf = new JSONObject().put("indexName", "V[emb]").put("queryVector", new JSONArray().put(1).put(2).put(3))
         .put("k", 3).put("efSearch", 4294967297L);
     assertThatThrownBy(() -> MCPToolUtils.validateArguments(() -> VectorSearch.validateArguments(wrappedEf)))
-        .isInstanceOf(MCPToolArgumentException.class);
+        .isInstanceOf(MCPToolArgumentException.class)
+        .hasMessageContaining("[efSearch]");
   }
 
   @Test
