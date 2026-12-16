@@ -128,6 +128,11 @@ public class MoveVertexExecutionPlanner {
     sourceStatement.setTarget(new FromClause());
     sourceStatement.getTarget().setItem(source);
     final SelectExecutionPlanner planner = new SelectExecutionPlanner(sourceStatement);
-    result.chain(new SubQueryStep(planner.createExecutionPlan(ctx, false), ctx, ctx));
+    final InternalExecutionPlan sourcePlan = planner.createExecutionPlan(ctx, false);
+    result.chain(new SubQueryStep(sourcePlan, ctx, ctx));
+    // #15537 (HALLOWEEN PROBLEM): THE VERTICES TO MOVE ARE THE ONES THE SOURCE NAMES BEFORE THE FIRST MOVE. THE BARRIER IS NOT LIMITED TO
+    // A SOURCE THAT READS A BUCKET OF THE TARGET, AS THE ONE OF INSERT IS: A MOVE ALSO DELETES THE VERTEX AND REWRITES ITS EDGES, SO ONE
+    // THAT RETURNS A VERTEX TWICE, OR WALKS THE EDGES, IS DISTURBED WHATEVER THE TARGET. IT COSTS AN ADDRESS PER VERTEX
+    result.chain(new MaterializeRecordsInOrderStep(sourcePlan, ctx));
   }
 }
