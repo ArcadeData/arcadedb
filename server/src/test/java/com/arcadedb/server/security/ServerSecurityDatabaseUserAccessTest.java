@@ -374,6 +374,44 @@ class ServerSecurityDatabaseUserAccessTest extends TestHelper {
   }
 
   @Test
+  void everyKindOfRuleOnATimeSeriesTypeClearsExactlyTheBitItCannotEnforce() {
+    final String recordRule = DENY_SECRET;
+    final String propertyRead = "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"host\"]}";
+    final String propertyWrite = "{\"effect\":\"deny\",\"action\":\"updateProperty\",\"properties\":[\"host\"]}";
+    // privileges of the entry -> whether the type stays readable, whether a sample can be appended
+    final Object[][] cases = { { "[]", true, true }, { "[" + recordRule + "]", false, true }, { "[" + propertyRead + "]", false, true },
+        { "[" + propertyWrite + "]", true, false }, { "[" + recordRule + "," + propertyWrite + "]", false, false },
+        { "[{\"effect\":\"deny\",\"action\":\"deleteRecord\"}]", true, true } };
+    for (final Object[] c : cases) {
+      database.command("sql", "DROP TYPE Series IF EXISTS UNSAFE");
+      database.command("sql", "CREATE TIMESERIES TYPE Series TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+      final ServerSecurityDatabaseUser user = user("u", false, new JSONObject("{\"g\":{\"types\":{\"Series\":{\"access\":" + FULL
+          + ",\"privileges\":" + c[0] + "}}}}"), "g");
+      assertThat(user.requestAccessOnType("Series", ACCESS.READ_RECORD)).as("read with %s", c[0]).isEqualTo(c[1]);
+      assertThat(user.requestAccessOnType("Series", ACCESS.CREATE_RECORD)).as("create with %s", c[0]).isEqualTo(c[2]);
+      // no other bit is touched
+      assertThat(user.requestAccessOnType("Series", ACCESS.UPDATE_RECORD)).as("update with %s", c[0]).isTrue();
+    }
+  }
+
+  @Test
+  void aTimeSeriesTypeWithNoEntryAtAllIsAppendedToAndRead() {
+    database.command("sql", "CREATE TIMESERIES TYPE Bare TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+    final ServerSecurityDatabaseUser user = user("u", false, new JSONObject("{\"g\":{\"types\":{\"*\":{\"access\":" + FULL + "}}}}"), "g");
+    assertThat(user.requestAccessOnType("Bare", ACCESS.READ_RECORD)).isTrue();
+    assertThat(user.requestAccessOnType("Bare", ACCESS.CREATE_RECORD)).isTrue();
+  }
+
+  @Test
+  void aPropertyWriteRuleOnATypeWithBucketsKeepsItsCreateBit() {
+    final ServerSecurityDatabaseUser user = user("u", false, new JSONObject("{\"g\":{\"types\":{\"Post\":{\"access\":" + FULL
+        + ",\"privileges\":[{\"effect\":\"deny\",\"action\":\"updateProperty\",\"properties\":[\"ssn\"]}]}}}}"), "g");
+    // the rule is enforced per record by the engine, so the type stays creatable
+    assertThat(user.requestAccessOnType("Post", ACCESS.CREATE_RECORD)).isTrue();
+    assertThat(user.requestAccessOnType("Post", ACCESS.READ_RECORD)).isTrue();
+  }
+
+  @Test
   void aTimeSeriesTypeWithoutAReadRuleKeepsItsReadBit() {
     database.command("sql", "CREATE TIMESERIES TYPE Sensor TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
     final ServerSecurityDatabaseUser user = user("u", false, new JSONObject("{\"g\":{\"types\":{"

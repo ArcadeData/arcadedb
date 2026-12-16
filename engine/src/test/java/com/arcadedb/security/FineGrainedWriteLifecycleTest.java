@@ -168,6 +168,45 @@ class FineGrainedWriteLifecycleTest {
   }
 
   @Test
+  void aRefusedSaveOfAQueuedRecordThatTheCallerSwallowsIsRefusedAgainByTheCommit() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_OWNER_UPDATE).bind();
+
+    database.begin();
+    final MutableDocument d = database.lookupByRID(ridOne, true).asDocument().modify();
+    d.set("name", "queued").save();
+    d.set("ownerId", 99);
+    // the save refuses the update-denied property: the record stays queued with the refused value on it
+    assertThatThrownBy(d::save).isInstanceOf(SecurityException.class).hasMessageContaining("ownerId");
+
+    // the caller handles the refusal and goes on to commit
+    assertThatThrownBy(database::commit).isInstanceOf(SecurityException.class).hasMessageContaining("ownerId");
+
+    assertThat(database.isTransactionActive()).isFalse();
+    assertThat(stored().getInteger("ownerId")).isEqualTo(7);
+    assertThat(stored().getString("name")).isEqualTo("n1");
+  }
+
+  @Test
+  void aRefusedSaveOfAQueuedRecordLeavesTheOtherRecordsOfTheTransactionCommittable() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_OWNER_UPDATE).bind();
+
+    database.begin();
+    database.newDocument("Person").set("name", "other").save();
+    final MutableDocument d = database.lookupByRID(ridOne, true).asDocument().modify();
+    d.set("name", "queued").save();
+    d.set("ownerId", 99);
+    assertThatThrownBy(d::save).isInstanceOf(SecurityException.class);
+    // the caller puts the refused value back and commits: nothing is left to refuse
+    d.set("ownerId", 7);
+    database.commit();
+
+    assertThat(stored().getString("name")).isEqualTo("queued");
+    assertThat(stored().getInteger("ownerId")).isEqualTo(7);
+    PolicyTestUser.unbind(database);
+    assertThat(rows("SELECT FROM Person WHERE name = 'other'")).hasSize(1);
+  }
+
+  @Test
   void aVisibleChangeAfterTheSaveStillCommits() {
     PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_OWNER_UPDATE).bind();
 

@@ -123,6 +123,21 @@ class FineGrainedAccessControlWritesIT extends ArcadeContainerTemplate {
   }
 
   @Test
+  void aRefusedCommandInsideATransactionDoomsTheSessionSoACommitStoresNothing() {
+    try (final RemoteDatabase database = remote()) {
+      database.begin();
+      database.command("sql", "UPDATE Person SET nickname = 'allowed' WHERE name = 'alice'").close();
+      assertThatThrownBy(() -> database.command("sql", "UPDATE Person SET ssn = '0', level = 'TOP' WHERE name = 'alice'"))
+          .isInstanceOf(SecurityException.class);
+      // the caller handles the refusal and commits: the server rolled the session back, so the commit says so and stores nothing
+      assertThatThrownBy(database::commit).hasStackTraceContaining("was rolled back after a failed command");
+    }
+    assertThat(acl.rootPersonProperty(DATABASE, "alice", "ssn")).isEqualTo("111");
+    assertThat(acl.rootPersonProperty(DATABASE, "alice", "level")).isEqualTo("PUBLIC");
+    assertThat(acl.rootPersonProperty(DATABASE, "alice", "nickname")).isNull();
+  }
+
+  @Test
   void aWriteToAHiddenRecordInsideATransactionFindsNothingToWrite() {
     try (final RemoteDatabase database = remote()) {
       database.begin();

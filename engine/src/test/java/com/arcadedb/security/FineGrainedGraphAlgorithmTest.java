@@ -46,6 +46,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class FineGrainedGraphAlgorithmTest {
   private static final String   PATH        = "target/databases/FineGrainedGraphAlgorithmTest";
   private static final String[] ALL         = { "createRecord", "readRecord", "updateRecord", "deleteRecord" };
+  private static final String   DENY_SECRET_NODE =
+      "{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"secret\",\"operator\":\"=\",\"value\":true}}";
   private static final String   DENY_HIDDEN =
       "{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"hid\",\"operator\":\"=\",\"value\":true}}";
 
@@ -62,6 +64,7 @@ class FineGrainedGraphAlgorithmTest {
 
     final VertexType node = database.getSchema().createVertexType("Node");
     node.createProperty("name", Type.STRING);
+    node.createProperty("secret", Type.BOOLEAN);
     database.getSchema().createEdgeType("E");
     database.getSchema().createEdgeType("K").createProperty("hid", Type.BOOLEAN);
 
@@ -82,7 +85,7 @@ class FineGrainedGraphAlgorithmTest {
   }
 
   private MutableVertex node(final String name) {
-    return database.newVertex("Node").set("name", name).save();
+    return database.newVertex("Node").set("name", name).set("secret", false).save();
   }
 
   @AfterEach
@@ -164,6 +167,27 @@ class FineGrainedGraphAlgorithmTest {
     restrict();
     assertThat(byName(query, "other")).isEqualTo(restricted);
     assertThat(restricted).doesNotContainKeys("x", "y");
+  }
+
+  @Test
+  void aHiddenVertexOnTheFarEndOfAnEdgeOfAnUnruledTypeConnectsNothing() {
+    // the E edges carry no rule: it is the vertex rule alone that hides the far end, which only the node mapping can drop
+    database.transaction(() -> {
+      final MutableVertex hidden = node("hidden");
+      hidden.set("secret", true).save();
+      database.lookupByRID(database.query("sql", "SELECT FROM Node WHERE name = 'a'").next().getIdentity().get(), true).asVertex().modify()
+          .newEdge("E", hidden);
+      hidden.newEdge("E", database.lookupByRID(database.query("sql", "SELECT FROM Node WHERE name = 'q'").next().getIdentity().get(), true));
+    });
+    PolicyTestUser.forDatabase(database).type("K", ALL, DENY_HIDDEN).type("Node", ALL, DENY_SECRET_NODE).bind();
+    final Map<String, Integer> restricted = componentSizes();
+
+    PolicyTestUser.unbind(database);
+    database.transaction(() -> database.command("sql", "DELETE VERTEX FROM Node WHERE name = 'hidden'").close());
+    PolicyTestUser.forDatabase(database).type("K", ALL, DENY_HIDDEN).type("Node", ALL, DENY_SECRET_NODE).bind();
+    assertThat(componentSizes()).isEqualTo(restricted);
+    // a-b-c is one component and p-q another: the hidden vertex does not join them
+    assertThat(restricted).containsEntry("a", 3).containsEntry("p", 2).doesNotContainKey("hidden");
   }
 
   @Test

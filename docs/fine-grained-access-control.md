@@ -22,6 +22,23 @@ narrows that grant per record and per property, with a DENY that always wins, as
 The group is stored through the groups API (`POST /api/v1/server/groups`), which refuses a malformed privilege. A hand-edited
 `server-groups.json` carrying one makes that type entry grant nothing for the group and logs a warning.
 
+## Recipe: multi-tenant rows
+
+Grant `readRecord` conditionally on the tenant column and deny updates of that column, so a user can neither read another tenant's rows nor move a row between tenants:
+
+```json
+"acme-readers": { "types": { "Order": {
+  "access": ["updateRecord"],
+  "privileges": [
+    { "effect": "grant", "action": "readRecord",     "where": { "property": "tenant", "operator": "=", "value": "acme" } },
+    { "effect": "deny",  "action": "updateProperty", "properties": ["tenant"] } ] } } },
+"order-writers": { "types": { "Order": { "access": ["createRecord", "readRecord", "updateRecord"] } } }
+```
+
+The same `deny updateProperty` refuses naming the tenant when a row is created, so the readers' group has no `createRecord`: rows are created by
+a separate group with no rules (an ingest or service account that stamps the tenant), or by a before-create trigger that sets the tenant from the
+session. The rule judges the values the caller supplied, before defaults and before-create triggers run.
+
 ## Format
 
 | Field        | Values                                                                                                   |
