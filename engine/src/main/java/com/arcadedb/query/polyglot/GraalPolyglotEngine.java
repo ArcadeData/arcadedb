@@ -490,6 +490,19 @@ public class GraalPolyglotEngine implements AutoCloseable {
     return msg.contains("invalid literal");
   }
 
+  /**
+   * Whether {@code e} is a failure the guest itself raised: a {@code throw}, a name it does not define, a syntax error. The one
+   * definition both a script command and a script trigger classify a failure with (issues #14073, #14980).
+   * <p>
+   * Not one: a <b>host</b> exception, which is a Java one thrown by what the script called and is what it is whoever issued
+   * the statement; an <b>internal</b> error of the language; a script that was cancelled, interrupted or made the context
+   * exit; one that exhausted a resource. Nothing the script wrote is established as wrong by any of them.
+   */
+  public static boolean isRaisedByGuest(final PolyglotException e) {
+    return !e.isHostException() && !e.isInternalError() && !e.isCancelled() && !e.isInterrupted() && !e.isResourceExhausted()
+        && !e.isExit();
+  }
+
   public static String endUserMessage(final Throwable e, final boolean includePosition) {
     if (e == null)
       return "no message";

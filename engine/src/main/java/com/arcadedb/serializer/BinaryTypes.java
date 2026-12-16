@@ -32,17 +32,24 @@ import org.locationtech.spatial4j.shape.Shape;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -176,7 +183,100 @@ public class BinaryTypes {
     return DateUtils.getBestBinaryTypeForPrecision(precision);
   }
 
+  /**
+   * Returns the binary type the serializer stores {@code value} as, or -1 when it cannot store it, after logging a warning.
+   */
   public static byte getTypeFromValue(final Object value, final Property propertyType) {
+    final byte type = getTypeFromValueOrUnknown(value, propertyType);
+    if (type == -1)
+      LogManager.instance()
+          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
+              value.getClass());
+    return type;
+  }
+
+  /**
+   * Tells whether the record serializer can store {@code value} as a property, a list element or a map key or value. A value it
+   * cannot store is written as null (list element, map value) or dropped (property, map key), so anything that must agree with
+   * the stored record, an index over a collection for instance (issue #14855), asks this. Logs nothing, and answers a number
+   * without parsing its text.
+   */
+  public static boolean isStorable(final Object value) {
+    // ORDERED BY THE MOST COMMON FIRST. EVERY NUMBER IS STORED (THE GENERIC BRANCH PICKS INT, LONG OR DOUBLE FROM ITS TEXT)
+    if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
+      return true;
+    return getTypeFromValueOrUnknown(value, null) != -1;
+  }
+
+  /**
+   * Returns {@code value} as the record serializer stores it, at any depth: {@code null} for a value it cannot store, and a
+   * collection, an object array or a map whose elements, keys or values it cannot store with them replaced as it replaces them
+   * (a list element or a map value becomes {@code null}, a map entry whose key it cannot store is dropped). An index keys this,
+   * so its key is the one a reload of the record yields (issues #14855, #15391). An embedded document is returned as it is: its
+   * own properties are not part of a key. A collection, array or map that holds nothing to replace is returned as the same
+   * instance, so the ordinary key costs one walk and no allocation; only one that does is copied (as an {@link ArrayList} or a
+   * {@link LinkedHashMap}, the shapes a reload answers).
+   */
+  public static Object asStored(final Object value) {
+    if (value == null || value instanceof String || value instanceof Number || value instanceof RID)
+      return value;
+    if (value instanceof Collection<?> collection)
+      return asStoredList(collection, collection.size(), value);
+    if (value instanceof Object[] array)
+      return asStoredList(Arrays.asList(array), array.length, value);
+    if (value instanceof Map<?, ?> map)
+      return asStoredMap(map);
+    return getTypeFromValueOrUnknown(value, null) != -1 ? value : null;
+  }
+
+  private static Object asStoredList(final Collection<?> elements, final int size, final Object original) {
+    // IDENTITY, NOT EQUALITY: asStored() ANSWERS THE SAME INSTANCE WHEN NOTHING NEEDS REPLACING
+    int changedAt = -1;
+    int index = 0;
+    for (final Object element : elements) {
+      if (asStored(element) != element) {
+        changedAt = index;
+        break;
+      }
+      ++index;
+    }
+    if (changedAt < 0)
+      return original;
+
+    final List<Object> copy = new ArrayList<>(size);
+    index = 0;
+    for (final Object element : elements)
+      copy.add(index++ < changedAt ? element : asStored(element));
+    return copy;
+  }
+
+  private static Object asStoredMap(final Map<?, ?> map) {
+    boolean changed = false;
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      final Object key = entry.getKey();
+      final Object value = entry.getValue();
+      if (!isStorable(key) || asStored(key) != key || asStored(value) != value) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed)
+      return map;
+
+    final Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      final Object key = entry.getKey();
+      if (isStorable(key))
+        copy.put(asStored(key), asStored(entry.getValue()));
+    }
+    return copy;
+  }
+
+  /**
+   * Same as {@link #getTypeFromValue(Object, Property)} without the warning: -1 for a value the serializer cannot store, for a
+   * caller that logs the case with its own context (a list element, a map key or value) or only needs the answer.
+   */
+  public static byte getTypeFromValueOrUnknown(final Object value, final Property propertyType) {
     final byte type;
 
     // ORDERED BY THE MOST COMMON FIRST
@@ -213,7 +313,10 @@ public class BinaryTypes {
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_OFFSET_TIME;
     else if (value instanceof LocalTime)
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_LOCAL_TIME;
-    else if (value instanceof CypherDuration)
+    else if (value instanceof CypherDuration || value instanceof Duration || value instanceof Period)
+      // A java.time.Duration (what SQL date - date answers) or Period is the duration a declared DURATION property converts it to:
+      // it used to fall to the unknown branch below, so the property was left out of the record and a list or map element became
+      // null (issue #13935). BinarySerializer converts it to the CypherDuration it writes
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_DURATION;
     else if (value instanceof OffsetDateTime time) {
       if (propertyType != null)
@@ -319,12 +422,8 @@ public class BinaryTypes {
       // FROM Type.convert) AND READ BACK AS A String: THEY USED TO FALL TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF
       // THE RECORD AND A LIST OR MAP ELEMENT BECAME null (ISSUES #12021, #12624)
       type = TYPE_STRING;
-    else {
-      LogManager.instance()
-          .log(BinaryTypes.class, Level.WARNING, "Cannot serialize value '%s' of type %s. The value will be ignored", value,
-              value.getClass());
+    else
       type = -1; // UNKNOWN TYPE
-    }
 
     return type;
   }
