@@ -21,7 +21,6 @@ package com.arcadedb.database;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ConcurrentModificationException;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -35,14 +34,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * first one included, as the documentation of both says.
  */
 class TransactionAttemptsTest extends TestHelper {
+  // TX_RETRY_DELAY is a DATABASE-scope setting and TestHelper drops the database after each test, so nothing to restore
   @BeforeEach
   void noDelay() {
     database.getConfiguration().setValue(GlobalConfiguration.TX_RETRY_DELAY, 0);
-  }
-
-  @AfterEach
-  void restoreDelay() {
-    database.getConfiguration().setValue(GlobalConfiguration.TX_RETRY_DELAY, GlobalConfiguration.TX_RETRY_DELAY.getDefValue());
   }
 
   private int executionsOfAConflictingBlock(final int attempts) {
@@ -76,5 +71,23 @@ class TransactionAttemptsTest extends TestHelper {
       throw new ConcurrentModificationException("forced");
     }, false)).isInstanceOf(ConcurrentModificationException.class);
     assertThat(runs.get()).isEqualTo(configured);
+  }
+
+  /**
+   * The asynchronous API documents and counts retries after the first run, which is the other meaning the description of
+   * {@code arcadedb.txRetries} names: the same number gives one run more there.
+   */
+  @Test
+  void theAsynchronousExecutorCountsRetriesAfterTheFirstRun() {
+    final AtomicInteger runs = new AtomicInteger();
+    final AtomicInteger errors = new AtomicInteger();
+    database.async().transaction(() -> {
+      runs.incrementAndGet();
+      throw new ConcurrentModificationException("forced");
+    }, 3, null, e -> errors.incrementAndGet());
+    database.async().waitCompletion();
+
+    assertThat(runs.get()).isEqualTo(4);
+    assertThat(errors.get()).isEqualTo(1);
   }
 }
