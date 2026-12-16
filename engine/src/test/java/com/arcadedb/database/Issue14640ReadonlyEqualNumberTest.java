@@ -85,6 +85,26 @@ class Issue14640ReadonlyEqualNumberTest extends TestHelper {
     assertThat(sameReadonlyValue(-0.0d, 0.0d)).isFalse();
   }
 
+  /**
+   * A negative zero is kept apart from a zero across classes as well, as it is inside one class: the comparison by value reads
+   * {@code -0.0} as {@code 0}, and accepting the write would replace the stored negative zero.
+   */
+  @Test
+  void aNegativeZeroOfAnotherClassIsStillAChange() {
+    assertThat(sameReadonlyValue(-0.0d, 0)).isFalse();
+    assertThat(sameReadonlyValue(0, -0.0d)).isFalse();
+    assertThat(sameReadonlyValue(-0.0f, 0.0d)).isFalse();
+    assertThat(sameReadonlyValue(0.0d, -0.0f)).isFalse();
+    assertThat(sameReadonlyValue(-0.0d, BigDecimal.ZERO)).isFalse();
+    assertThat(sameReadonlyValue(-0.0d, -0.0f)).isTrue();
+    assertThat(sameReadonlyValue(0.0d, 0L)).isTrue();
+    assertThat(sameReadonlyValue(0.0f, BigDecimal.ZERO)).isTrue();
+
+    database.transaction(() -> database.newVertex("T").set("k", 3).set("p", List.of(-0.0d)).save());
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE T SET p = [0] WHERE k = 3")))
+        .hasStackTraceContaining("is immutable");
+  }
+
   private long updated(final String sql) {
     try (final ResultSet rs = database.command("sql", sql)) {
       return ((Number) rs.next().getProperty("count")).longValue();
