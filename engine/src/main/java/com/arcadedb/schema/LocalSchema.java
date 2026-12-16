@@ -3215,7 +3215,7 @@ public class LocalSchema implements Schema {
         && MaterializedViewQueryClassifier.isPerRecord(registered.getQuery(), database);
 
     // The failure of the upgrade or catch-up pass, caught inside the frame and reported after it (issue #11475)
-    final AtomicReference<RuntimeException> upgradePassFailure = new AtomicReference<>();
+    final AtomicReference<RuntimeException> passFailure = new AtomicReference<>();
     try (final AsyncQuiesce asyncPaused = upgradeCandidate ? database.quiesceAsync() : null) {
       recordFileChanges(() -> {
         final MaterializedViewImpl oldView;
@@ -3235,7 +3235,8 @@ public class LocalSchema implements Schema {
 
         final boolean upgrade = upgradeCandidate && !newView.isPerRecord();
         // A view that was MANUAL or PERIODIC missed every commit since it left INCREMENTAL, and a per-record view only ever
-        // re-reads the records a later commit reports: without a full pass here it kept the old rows and said VALID
+        // re-reads the records a later commit reports: without a full pass here it kept the old rows and said VALID (#15043). That
+        // pass alone builds no index and never waits for the async workers, so it needs no quiescence: only the upgrade takes one
         final boolean catchUp = upgrade || (newMode == MaterializedViewRefreshMode.INCREMENTAL
             && oldView.getRefreshMode() != MaterializedViewRefreshMode.INCREMENTAL);
         if (upgrade) {
@@ -3273,11 +3274,11 @@ public class LocalSchema implements Schema {
               MaterializedViewRefresher.fullRefresh(database, newView);
               saveConfiguration();
             } catch (final RuntimeException e) {
-              // The link, its index and the flag are in the schema already, and the failed pass left the view in ERROR with a
-              // recovery full pass owed, persisted. The frame must still end normally: under HA a frame that throws ships
+              // The new mode (and on an upgrade the link, its index and the flag) are in the schema already, and the failed pass
+              // left the view in ERROR with a recovery full pass owed, persisted. The frame must still end normally: under HA a frame that throws ships
               // nothing (RaftReplicatedDatabase.recordFileChanges), and the followers would lack the index file the leader's
               // next pass writes pages of. The failure is reported once the frame is over
-              upgradePassFailure.set(new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL"
+              passFailure.set(new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL"
                   + (upgrade ? " and carries the " + MaterializedViewPerRecordRefresher.SOURCE_RID + " link, but the full pass that "
                   + "writes the link on every row failed" : ", but the full pass that applies the changes made meanwhile failed")
                   + ": the view is in ERROR and owes a recovery full pass, which the next commit on a source type hands to the "
@@ -3285,7 +3286,7 @@ public class LocalSchema implements Schema {
             }
           }
         } finally {
-          // Set up new refresh infrastructure, also after a failed upgrade pass: the view then owes a recovery full pass, which
+          // Set up new refresh infrastructure, also after a failed upgrade or catch-up pass: the view then owes a recovery full pass, which
           // the next commit hands to the scheduler, rather than being left with no listener at all
           if (newMode == MaterializedViewRefreshMode.INCREMENTAL)
             MaterializedViewBuilder.registerListeners(this, newView, newView.getSourceTypeNames());
@@ -3297,7 +3298,7 @@ public class LocalSchema implements Schema {
       });
     }
 
-    final RuntimeException failure = upgradePassFailure.get();
+    final RuntimeException failure = passFailure.get();
     if (failure != null)
       throw failure;
   }
