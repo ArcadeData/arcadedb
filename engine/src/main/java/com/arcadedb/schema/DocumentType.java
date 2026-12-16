@@ -177,6 +177,10 @@ public interface DocumentType {
    * ({@code "custom.<key>"} for a custom value), and the next attribute is applied whatever the handler does unless it throws.
    * The schema loader uses this to restore every attribute it can rather than abandon the rest of the schema on the first one it
    * cannot (issue #11301). A refusal to create the property itself is thrown.
+   * <p>
+   * The custom values are one step: all of them are checked, each refused one handed to {@code onRefusedAttribute}, before the
+   * accepted ones are set together ({@link LocalProperty#setCustomValues}, issue #14831). A handler therefore sees the property
+   * without any of the custom values of {@code prop}, and one that throws leaves the property without them.
    */
   default Property createProperty(final String propName, final JSONObject prop,
       final BiConsumer<String, RuntimeException> onRefusedAttribute) {

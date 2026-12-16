@@ -1789,9 +1789,17 @@ public class OrientDBImporter {
 
         if (orientdbProperty.customFields != null) {
           // All of them in one schema change: set one by one, each is a copy of the map and a save of the schema (#14831)
-          if (property instanceof LocalProperty local)
-            local.setCustomValues(orientdbProperty.customFields, null);
-          else
+          if (property instanceof LocalProperty local) {
+            // A refused value does not take the accepted ones with it: they are set, and the first refusal is thrown after them, so
+            // the property keeps what it kept when each value was set on its own
+            final RuntimeException[] refusal = new RuntimeException[1];
+            local.setCustomValues(orientdbProperty.customFields, (key, e) -> {
+              if (refusal[0] == null)
+                refusal[0] = e;
+            });
+            if (refusal[0] != null)
+              throw refusal[0];
+          } else
             for (Map.Entry<String, Object> customEntry : orientdbProperty.customFields.entrySet())
               property.setCustomValue(customEntry.getKey(), customEntry.getValue());
         }
