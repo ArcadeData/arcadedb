@@ -32,10 +32,13 @@ import com.arcadedb.engine.DatabaseChecker;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseMetadataException;
+import com.arcadedb.exception.ExplicitLockViolationException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.utility.LockManager;
 import com.arcadedb.utility.Pair;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 
@@ -2557,6 +2560,204 @@ class EdgeStripeDirectoryTest {
             .as("the per-file permission map resolves stripe %d to its type", i).isSameAs(type);
         assertThat(schema.getTypeByBucketId(stripe.getFileId()))
             .as("the stripe stays out of the primary-bucket map: the pool's collision guard relies on it").isNull();
+      }
+    }
+  }
+
+  /**
+   * Issue #15542: a vertex promoted to a super-node INSIDE a transaction that took an explicit lock writes the stripe pool of
+   * its type, and the pool may not exist yet when the lock is taken: the promotion creates it. The lock snapshot of the type's
+   * files could not name it, so the commit refused the pool's files as "not all the modified resources were locked" although the
+   * application had locked the type they belong to. The promotion now takes the pool into the transaction's explicit lock, or,
+   * when it cannot have a stripe at once, leaves the vertex in the classic layout and promotes it at a later chunk-full.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class SuperNodePromotionUnderExplicitLock extends TestHelper {
+    private static final int STRIPES = 4;
+    private static final int EDGES   = 50;
+
+    @Override
+    protected void beginTest() {
+      database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 1);
+      database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_STRIPES, STRIPES);
+      database.getSchema().createVertexType("zone");
+      database.getSchema().createVertexType("device");
+      database.getSchema().createEdgeType("zone_has_device");
+    }
+
+    /** The reporter's case: the pool is created by the promotion, after the lock. */
+    @Test
+    void aPromotionThatCreatesThePoolCommitsUnderTheTypeLock() {
+      final RID zone = createZoneAndDevices();
+      assertThat(poolExists()).as("no vertex of the type was promoted yet").isFalse();
+
+      database.transaction(() -> {
+        database.acquireLock().type("zone").type("device").type("zone_has_device").lock();
+        linkAllDevices(zone);
+      });
+
+      assertThat(poolExists()).isTrue();
+      assertThat(isSuperNode(zone)).as("the promotion is kept, not given up").isTrue();
+      assertThat(countOut(zone)).isEqualTo(EDGES);
+      assertDatabaseIsConsistent();
+    }
+
+    /** The same through SQL: {@code LOCK TYPE} goes through the same lock request. */
+    @Test
+    void theSqlLockTypeStatementCoversThePromotionToo() {
+      final RID zone = createZoneAndDevices();
+
+      database.command("sqlscript",
+          "BEGIN; LOCK TYPE zone, device, zone_has_device; CREATE EDGE zone_has_device FROM " + zone + " TO (SELECT FROM device); COMMIT;")
+          .close();
+
+      assertThat(isSuperNode(zone)).isTrue();
+      assertThat(countOut(zone)).isEqualTo(EDGES);
+      assertDatabaseIsConsistent();
+    }
+
+    /**
+     * A pool created after the lock by someone else (on a server the pool is created by a helper thread outside any transaction)
+     * is taken the same way.
+     */
+    @Test
+    void aPoolCreatedAfterTheLockIsTakenByThePromotion() {
+      final RID zone = createZoneAndDevices();
+
+      database.transaction(() -> {
+        database.acquireLock().type("zone").type("device").type("zone_has_device").lock();
+        createPool();
+        linkAllDevices(zone);
+      });
+
+      assertThat(isSuperNode(zone)).isTrue();
+      assertThat(countOut(zone)).isEqualTo(EDGES);
+      assertDatabaseIsConsistent();
+    }
+
+    /**
+     * A stripe another transaction holds is not waited for, out of the lock order: the vertex stays in the classic layout and the
+     * commit goes through. The next transaction locks the pool with the type and promotes the vertex.
+     */
+    @Test
+    void aStripeHeldElsewhereLeavesTheVertexUnpromotedAndTheCommitGoesThrough() {
+      final RID zone = createZoneAndDevices();
+      final Object otherTransaction = new Object();
+      final DatabaseInternal db = (DatabaseInternal) database;
+
+      database.transaction(() -> {
+        database.acquireLock().type("zone").type("device").type("zone_has_device").lock();
+        createPool();
+        final int heldStripe = database.getSchema().getBucketByName(StripedEdgeList.stripeBucketName("zone", STRIPES - 1)).getFileId();
+        assertThat(db.getTransactionManager().tryLockFile(heldStripe, 1_000, otherTransaction)).isEqualTo(LockManager.LOCK_STATUS.YES);
+        try {
+          linkAllDevices(zone);
+        } finally {
+          db.getTransactionManager().unlockFile(heldStripe, otherTransaction);
+        }
+      });
+
+      assertThat(isSuperNode(zone)).as("a stripe held elsewhere leaves the vertex in the classic layout").isFalse();
+      assertThat(countOut(zone)).isEqualTo(EDGES);
+
+      final RID[] extra = new RID[1];
+      database.transaction(() -> extra[0] = database.newVertex("device").save().getIdentity());
+      database.transaction(() -> {
+        database.acquireLock().type("zone").type("device").type("zone_has_device").lock();
+        for (int i = 0; i < 4 * EDGES && !isSuperNode(zone); i++)
+          zone.asVertex().newEdge("zone_has_device", extra[0].asVertex());
+      });
+
+      assertThat(isSuperNode(zone)).as("a later chunk-full promotes the vertex").isTrue();
+      assertDatabaseIsConsistent();
+    }
+
+    /**
+     * A lock that does not cover the vertex's own edge list is refused for that list, as before: the promotion does not take
+     * the pool of a type the application did not lock.
+     */
+    @Test
+    void aLockWithoutTheVertexTypeIsStillRefusedForItsOwnFiles() {
+      final RID zone = createZoneAndDevices();
+
+      database.begin();
+      try {
+        database.acquireLock().type("device").type("zone_has_device").lock();
+        linkAllDevices(zone);
+        assertThatThrownBy(() -> database.commit()).isInstanceOf(ExplicitLockViolationException.class)
+            .hasMessageContaining("zone_0_out_edges").hasMessageNotContaining("_sn_stripe_");
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+      assertThat(countOut(zone)).isZero();
+    }
+
+    /**
+     * A {@code LOCK BUCKET} of the vertex's bucket locks the files a write of a vertex in it touches, as {@code LOCK TYPE} does
+     * for a whole type: its edge-list buckets, and the stripe pool its promoted vertices keep their edges in. Appending to an
+     * existing vertex of the locked bucket used to be refused for its edge-list bucket.
+     */
+    @Test
+    void aBucketLockOfTheVertexCoversItsEdgeListsAndItsPromotion() {
+      final RID zone = createZoneAndDevices();
+      final String zoneBucket = database.getSchema().getBucketById(zone.getBucketId()).getName();
+
+      database.transaction(() -> {
+        database.acquireLock().bucket(zoneBucket).type("device").type("zone_has_device").lock();
+        linkAllDevices(zone);
+      });
+      assertThat(isSuperNode(zone)).isTrue();
+      assertThat(countOut(zone)).isEqualTo(EDGES);
+
+      // The pool exists now: the bucket lock takes it up front, and appends to the promoted vertex land in it
+      database.transaction(() -> {
+        database.acquireLock().bucket(zoneBucket).type("device").type("zone_has_device").lock();
+        linkAllDevices(zone);
+      });
+      assertThat(countOut(zone)).isEqualTo(2 * EDGES);
+      assertDatabaseIsConsistent();
+    }
+
+    private RID createZoneAndDevices() {
+      final RID[] zone = new RID[1];
+      database.transaction(() -> {
+        zone[0] = database.newVertex("zone").save().getIdentity();
+        for (int i = 0; i < EDGES; i++)
+          database.newVertex("device").save();
+      });
+      return zone[0];
+    }
+
+    private void linkAllDevices(final RID zone) {
+      final Vertex z = zone.asVertex();
+      database.iterateType("device", false).forEachRemaining(d -> z.newEdge("zone_has_device", d.asVertex()));
+    }
+
+    private void createPool() {
+      for (int i = 0; i < STRIPES; i++)
+        database.getSchema().createBucket(StripedEdgeList.stripeBucketName("zone", i));
+    }
+
+    private boolean poolExists() {
+      return database.getSchema().existsBucket(StripedEdgeList.stripeBucketName("zone", 0));
+    }
+
+    private boolean isSuperNode(final RID vertex) {
+      final RID head = ((VertexInternal) database.lookupByRID(vertex, true).asVertex()).getOutEdgesHeadChunk();
+      return head != null && database.lookupByRID(head, true) instanceof StripeDirectory;
+    }
+
+    private long countOut(final RID vertex) {
+      return database.lookupByRID(vertex, true).asVertex().countEdges(Vertex.DIRECTION.OUT, "zone_has_device");
+    }
+
+    private void assertDatabaseIsConsistent() {
+      try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
+        final Result result = rs.next();
+        assertThat(result.<Number>getProperty("totalErrors").intValue()).as("CHECK DATABASE: %s", result).isZero();
       }
     }
   }

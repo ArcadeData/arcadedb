@@ -133,6 +133,22 @@ public interface DatabaseInternal extends Database {
     return null;
   }
 
+  /**
+   * The statements begun in the transactions open on this thread, nested ones included (see
+   * {@link TransactionContext#getStatementsBegun()}): a statement run in a transaction nested in another is a statement of the
+   * outermost one too, which is the one the openCypher transaction clock belongs to (issue #15389). 0 without a transaction.
+   */
+  default int statementsBegunInTransaction() {
+    final DatabaseContext.DatabaseContextTL current = DatabaseContext.INSTANCE.getContextIfExists(getDatabasePath());
+    if (current == null)
+      return 0;
+    int begun = 0;
+    for (final TransactionContext tx : current.transactions)
+      if (tx.isActive())
+        begun += tx.getStatementsBegun();
+    return begun;
+  }
+
   default TransactionContext getTransaction() {
     final TransactionContext tx = getTransactionIfExists();
     if (tx == null)
@@ -476,6 +492,16 @@ public interface DatabaseInternal extends Database {
    * the renames.
    */
   default void checkFileRenamesCanBePublished() {
+  }
+
+  /**
+   * Runs a schema change that renames component files, from the first file it moves to the publication of the renames, or
+   * their undoing. A type rename moves its files before the {@link #recordFileChanges} frame that publishes them, so a
+   * replicated database marks its copy for the whole run (issue #14585): a node that dies in between restarts with files
+   * under names the cluster never heard of. Nothing to mark on an embedded database.
+   */
+  default void runFileRenames(final Runnable renames) {
+    renames.run();
   }
 
   /**
