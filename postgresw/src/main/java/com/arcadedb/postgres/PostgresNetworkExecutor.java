@@ -5208,10 +5208,12 @@ public class PostgresNetworkExecutor extends Thread {
     // A refused SET/DISCARD is text the protocol layer wrote, with no user data in it, and the explanation is what the
     // client is owed; it is also a client mistake, never a server fault (issue #9327). A refused catalog query is the same: text
     // this server wrote, with at most the relation the client named in it (issue #10371). So is a refused language marker,
-    // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312)
+    // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312),
+    // and a parameter value that is no value of its type, with at most the value the client sent itself (issue #14424): no stored
+    // data, and a client mistake that must not be logged as a server fault with its stack trace once per malformed Bind
     if (!server.isProductionMode() || cause instanceof PostgresSessionSettings.SettingException
         || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal
-        || cause instanceof PostgresType.UnsupportedTypeException)
+        || cause instanceof PostgresType.UnsupportedTypeException || cause instanceof PostgresType.MalformedValueException)
       return message;
     // The client no longer sees the text, so the server log is the only copy the operator has. A routine, client-driven
     // failure (syntax error, duplicated key, ...) is not an incident: the message alone, no stack trace. Anything the

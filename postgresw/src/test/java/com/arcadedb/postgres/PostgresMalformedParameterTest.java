@@ -22,6 +22,9 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -92,6 +95,37 @@ class PostgresMalformedParameterTest {
       assertThat(refused).as("int4[] element of %d bytes", elementWidth).isNotNull();
       assertThat(PostgresNetworkExecutor.sqlStateFor(refused)).isEqualTo("22P03");
     }
+  }
+
+  @Test
+  void anArrayElementReadAsItsScalarIsHeldToTheWidthOfItsTypeToo() {
+    // date[] (element oid 1082, 4 bytes), whose elements are read by the scalar decoder: {x} with x of 4, then 2, then 8 bytes
+    assertThat(PostgresType.deserialize(1182, BINARY_FORMAT, binaryArray(1082, 4))).isEqualTo(List.of(LocalDate.of(2000, 1, 1)));
+    for (final int elementWidth : new int[] { 2, 8 }) {
+      final Throwable refused = catchThrowable(() -> PostgresType.deserialize(1182, BINARY_FORMAT, binaryArray(1082, elementWidth)));
+      assertThat(refused).as("date[] element of %d bytes", elementWidth).isNotNull();
+      assertThat(PostgresNetworkExecutor.sqlStateFor(refused)).isEqualTo("22P03");
+      assertThat(refused.getMessage()).contains("date").contains("4 bytes");
+    }
+  }
+
+  @Test
+  void aWellFormedArrayIsStillReadWithItsNullElements() {
+    // int4[] {7, NULL, 9}: the width check must not refuse the -1 length that marks a NULL element
+    final ByteBuffer array = ByteBuffer.allocate(20 + 8 + 4 + 8);
+    array.putInt(1).putInt(1).putInt(23).putInt(3).putInt(1).putInt(4).putInt(7).putInt(-1).putInt(4).putInt(9);
+    assertThat(PostgresType.deserialize(1007, BINARY_FORMAT, array.array())).isEqualTo(Arrays.asList(7, null, 9));
+    // text[] {"abc"}: an element of a type with no fixed width takes any length
+    final ByteBuffer texts = ByteBuffer.allocate(20 + 4 + 3);
+    texts.putInt(1).putInt(0).putInt(25).putInt(1).putInt(1).putInt(3).put("abc".getBytes(StandardCharsets.UTF_8));
+    assertThat(PostgresType.deserialize(1009, BINARY_FORMAT, texts.array())).isEqualTo(List.of("abc"));
+  }
+
+  /** A one-dimensional binary array of one zeroed element of {@code elementWidth} bytes. */
+  private static byte[] binaryArray(final int elementOid, final int elementWidth) {
+    final ByteBuffer array = ByteBuffer.allocate(20 + 4 + elementWidth);
+    array.putInt(1).putInt(0).putInt(elementOid).putInt(1).putInt(1).putInt(elementWidth).put(new byte[elementWidth]);
+    return array.array();
   }
 
   @Test
