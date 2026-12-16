@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.map;
 
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.LinkedHashMap;
@@ -64,9 +65,11 @@ public class MapMergeList extends AbstractMapFunction {
     final Map<String, Object> result = new LinkedHashMap<>();
 
     for (final Object item : list) {
-      if (item instanceof Map) {
+      if (item instanceof Map)
         result.putAll((Map<String, Object>) item);
-      }
+      else if (item != null)
+        // An element that is not a MAP is a type mismatch, as Neo4j refuses it, and not an element to skip (issue #13812)
+        throw CypherFunctionHelper.typeMismatch(getName(), "a MAP", item);
     }
 
     return result;

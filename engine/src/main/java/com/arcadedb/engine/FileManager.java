@@ -324,7 +324,13 @@ public class FileManager {
    */
   public synchronized void recordRename(final int fileId, final String newComponentName) {
     final Map<Integer, String> renames = recordedRenames;
-    if (renames != null)
+    if (renames == null)
+      return;
+    // A file this session created and no instalment announced yet (#6142): no other node holds it, so it is announced under the
+    // name it has now. Shipped as a rename beside the create, a follower was asked to move a file it did not have (issue #14585)
+    if (unshippedCreates != null && unshippedCreates.containsKey(fileId))
+      refreshRecordedFileName(fileIdMap.get(fileId));
+    else
       renames.put(fileId, newComponentName);
   }
 
