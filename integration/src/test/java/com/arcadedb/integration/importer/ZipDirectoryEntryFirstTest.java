@@ -37,6 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class ZipDirectoryEntryFirstTest {
   private static final String DATABASE = "target/databases/test-import-zip-directory-first";
+  private static final String CSV      = "id,name\n1,Alice\n2,Bob\n3,Carol\n";
 
   private File writeZip(final String name) throws Exception {
     final File file = new File("target", name);
@@ -44,7 +45,7 @@ class ZipDirectoryEntryFirstTest {
       zip.putNextEntry(new ZipEntry("data/"));
       zip.closeEntry();
       zip.putNextEntry(new ZipEntry("data/nodes.csv"));
-      zip.write("id,name\n1,Alice\n2,Bob\n3,Carol\n".getBytes(StandardCharsets.UTF_8));
+      zip.write(CSV.getBytes(StandardCharsets.UTF_8));
       zip.closeEntry();
     }
     return file;
@@ -67,6 +68,24 @@ class ZipDirectoryEntryFirstTest {
       zipFile.delete();
     }
     TestHelper.checkActiveDatabases();
+  }
+
+  /**
+   * A reset replaces the consumed stream with a new one, positioned by its own code: it has to land on the same entry as the first
+   * open, not on the directory.
+   */
+  @Test
+  void aResetLeavesTheStreamOnTheFirstFileEntry() throws Exception {
+    final File zipFile = writeZip("importer-zip-directory-reset.zip");
+    try (final Source source = new SourceDiscovery("file://" + zipFile.getAbsolutePath()).getSource()) {
+      assertThat(new String(source.inputStream.readAllBytes(), StandardCharsets.UTF_8)).isEqualTo(CSV);
+
+      source.reset();
+
+      assertThat(new String(source.inputStream.readAllBytes(), StandardCharsets.UTF_8)).isEqualTo(CSV);
+    } finally {
+      zipFile.delete();
+    }
   }
 
   @Test

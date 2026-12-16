@@ -181,11 +181,9 @@ public class SourceDiscovery {
 
             if (source.inputStream instanceof GZIPInputStream)
               source.inputStream = new GZIPInputStream(body1, 2048);
-            else if (source.inputStream instanceof ZipInputStream) {
-              final ZipInputStream zip = new ZipInputStream(body1);
-              positionZipStream(zip, resource);
-              source.inputStream = zip;
-            } else
+            else if (source.inputStream instanceof ZipInputStream)
+              source.inputStream = reopenZipStream(body1, resource);
+            else
               source.inputStream = new BufferedInputStream(body1);
           } catch (final Exception e) {
             throw new ImportException("Error on reset remote resource", e);
@@ -219,11 +217,9 @@ public class SourceDiscovery {
         source.inputStream.close();
         if (source.inputStream instanceof GZIPInputStream)
           source.inputStream = new GZIPInputStream(openLocalStream(file, resolvedPath), 2048);
-        else if (source.inputStream instanceof ZipInputStream) {
-          final ZipInputStream zip = new ZipInputStream(openLocalStream(file, resolvedPath));
-          positionZipStream(zip, resource);
-          source.inputStream = zip;
-        } else
+        else if (source.inputStream instanceof ZipInputStream)
+          source.inputStream = reopenZipStream(openLocalStream(file, resolvedPath), resource);
+        else
           source.inputStream = openLocalStream(file, resolvedPath);
       } catch (final IOException e) {
         throw new ImportException("Error on reset local resource", e);
@@ -1256,10 +1252,11 @@ public class SourceDiscovery {
 
   /**
    * Positions a freshly opened {@link ZipInputStream} exactly the way {@link #getSourceFromContent} positioned the
-   * original one: on the entry named {@code resource}, or on the first entry when no resource was requested. The
-   * reset callbacks used to call {@code getNextEntry()} on the <b>old</b>, already closed stream instead, so the new
-   * one was left with no current entry - and a {@link ZipInputStream} with no current entry reads as an empty file
-   * rather than failing, which turned every ZIP import into a silent "0 records imported, completed" (issue #6810).
+   * original one: on the entry named {@code resource}, or on the first entry that is not a directory when no resource
+   * was requested. The reset callbacks used to call {@code getNextEntry()} on the <b>old</b>, already closed stream
+   * instead, so the new one was left with no current entry - and a {@link ZipInputStream} with no current entry reads
+   * as an empty file rather than failing, which turned every ZIP import into a silent "0 records imported, completed"
+   * (issue #6810).
    */
   private static void positionZipStream(final ZipInputStream zip, final String resource) throws IOException {
     final ZipEntry entry = zip.getNextEntry();
@@ -1267,6 +1264,27 @@ public class SourceDiscovery {
       seekZipEntry(zip, entry, resource);
     else
       skipDirectoryEntries(zip, entry);
+  }
+
+  /**
+   * Opens {@code in} as the ZIP stream a reset replaces the consumed one with, positioned by {@link #positionZipStream}.
+   * The positioning reads the archive, so it can fail (the archive changed since the first read, the requested entry is
+   * gone, the remote body broke off): the stream is closed before the failure leaves, because the caller has not stored
+   * it anywhere yet and nothing else would ever close it.
+   */
+  private static ZipInputStream reopenZipStream(final InputStream in, final String resource) throws IOException {
+    final ZipInputStream zip = new ZipInputStream(in);
+    try {
+      positionZipStream(zip, resource);
+    } catch (final IOException | RuntimeException e) {
+      try {
+        zip.close();
+      } catch (final IOException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
+    return zip;
   }
 
   /**
