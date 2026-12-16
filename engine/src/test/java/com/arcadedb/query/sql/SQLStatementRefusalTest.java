@@ -76,6 +76,8 @@ class SQLStatementRefusalTest extends TestHelper {
   // Regression: #15033
   @Test
   void aConstructThatThrewARawUnsupportedOperationExceptionIsASemanticError() {
+    // the message change is deliberate: "will be supported soon" promised nothing the caller can act on, the refusal names the
+    // filter instead
     assertRefused("UPDATE V SET l[@this = 1] = 5", CommandSemanticException.class).hasMessageContaining("conditional filter");
     assertRefused("UPDATE V REMOVE l[@this = 1]", CommandSemanticException.class).hasMessageContaining("conditional filter");
     assertRefused("UPDATE V REMOVE l[null]", CommandSemanticException.class).hasMessageContaining("conditional filter");
