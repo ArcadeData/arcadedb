@@ -23,8 +23,10 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.function.polyglot.JavascriptFunctionDefinition;
 import com.arcadedb.query.polyglot.HostBackedProxy;
+import org.graalvm.polyglot.Context;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.Proxy;
+import org.graalvm.polyglot.proxy.ProxyArray;
 
 import java.util.ArrayList;
 import java.util.Date;
@@ -85,10 +87,16 @@ final class TriggerRecordProxy implements HostBackedProxy {
     return (Document) record;
   }
 
+  /**
+   * The record as a value of the context the script runs in, which is the one the calling thread is inside while a member of the
+   * proxy is asked: what the value answers is decided by the host access policy of that context, the one the record itself was
+   * bound under before. Not synchronized: a proxy is used by the thread of the firing it was built for, under the run lock of the
+   * trigger.
+   */
   private Value host() {
     Value value = host;
     if (value == null)
-      host = value = Value.asValue(record);
+      host = value = Context.getCurrent().asValue(record);
     return value;
   }
 
@@ -111,12 +119,14 @@ final class TriggerRecordProxy implements HostBackedProxy {
 
   @Override
   public boolean hasMember(final String key) {
+    // a name that is no property is asked to the record as a Java object: one lookup more, paid by a method call or a missing name
     return RID_PROPERTY.equals(key) || TYPE_PROPERTY.equals(key) || document().has(key) || host().hasMember(key);
   }
 
   @Override
   public Object getMemberKeys() {
-    return document().getPropertyNames().toArray(new String[0]);
+    // a proxy array, read by the script whatever the host access policy says of Java arrays
+    return ProxyArray.fromArray(document().getPropertyNames().toArray());
   }
 
   @Override

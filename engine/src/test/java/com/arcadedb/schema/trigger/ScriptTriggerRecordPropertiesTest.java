@@ -178,13 +178,70 @@ class ScriptTriggerRecordPropertiesTest extends TestHelper {
   /** The assignment was dropped in silence when the record was the Java object: a write that changes nothing has to say so. */
   @Test
   void anAssignmentOnTheOldRecordIsRefused() {
-    trigger("rewrite", "BEFORE UPDATE", "User", "oldRecord.name = \"x\";");
+    trigger("rewrite", "BEFORE UPDATE", "User", "if (record.name == \"b\") oldRecord.name = \"x\"; else delete oldRecord.name;");
     insert("INSERT INTO User SET name = 'a'");
 
     final Throwable refused = catchThrowable(() -> insert("UPDATE User SET name = 'b'"));
+    final Throwable refusedDelete = catchThrowable(() -> insert("UPDATE User SET name = 'c'"));
 
     assertThat(refused).hasMessageContaining("Cannot assign property 'name'").hasMessageContaining("read only");
+    assertThat(refusedDelete).hasMessageContaining("Cannot delete property 'name'").hasMessageContaining("read only");
     assertThat(scalar("SELECT name FROM User", "name")).isEqualTo("a");
+  }
+
+  /**
+   * The members that are not properties are the ones the record answers under the host access policy of the context: what the sandbox
+   * refuses on the record, and on what the record hands out, is refused through {@code record.<member>} too.
+   */
+  @Test
+  void whatTheSandboxRefusesOnTheRecordStaysRefused() {
+    trigger("engines", "BEFORE CREATE", "User",
+        "if (record.name == \"engine\") record.getDatabase().getQueryEngine(\"java\").registerFunctions(\"java.lang.Math\");"
+            + " if (record.name == \"loader\") record.getClass().getClassLoader();"
+            + " if (record.name == \"user\") record.getDatabase().getContext().getCurrentUser();"
+            + " if (record.name == \"embedded\") record.address.getClass().getClassLoader();");
+    database.command("sql", "CREATE DOCUMENT TYPE Address").close();
+
+    assertThat(catchThrowable(() -> insert("INSERT INTO User SET name = 'engine'"))).hasMessageContaining("registerFunctions");
+    assertThat(catchThrowable(() -> insert("INSERT INTO User SET name = 'loader'"))).hasMessageContaining("getClassLoader");
+    assertThat(catchThrowable(() -> insert("INSERT INTO User SET name = 'user'"))).hasMessageContaining("getCurrentUser");
+    assertThat(catchThrowable(
+        () -> insert("INSERT INTO User SET name = 'embedded', address = {\"@type\": \"Address\", \"city\": \"Rome\"}"))).hasMessageContaining(
+        "getClassLoader");
+    // positive control: the same trigger lets a record through when no refused member is asked
+    insert("INSERT INTO User SET name = 'fine'");
+    assertThat(database.countType("User", false)).isEqualTo(1);
+  }
+
+  /** A script that is not a trigger hands its values to Java methods as it did: only the record of a trigger is read through a proxy. */
+  @Test
+  void aScriptCommandStillPassesItsValuesToJavaMethods() {
+    insert("INSERT INTO User SET name = 'n'");
+    final Document user = database.query("sql", "SELECT FROM User").next().toElement();
+
+    // the script runs on a thread of its own: the transaction is the script's
+    database.command("js", "database.begin();"
+        + " database.command('sql', 'INSERT INTO Audit SET k = ?, ref = ?, n = ?, f = ?, b = ?', 'js', doc, 5, 1.5, true);"
+        + " database.newDocument('Audit').set('k', 'set').set('ref', doc).set('n', 7).save();"
+        + " database.commit();", Map.of("doc", user)).close();
+
+    assertThat(((Identifiable) scalar("SELECT ref FROM Audit WHERE k = 'js'", "ref")).getIdentity()).isEqualTo(user.getIdentity());
+    assertThat(scalar("SELECT n FROM Audit WHERE k = 'js'", "n")).isEqualTo(5);
+    assertThat(scalar("SELECT f FROM Audit WHERE k = 'js'", "f")).isEqualTo(1.5D);
+    assertThat(scalar("SELECT b FROM Audit WHERE k = 'js'", "b")).isEqualTo(true);
+    assertThat(((Identifiable) scalar("SELECT ref FROM Audit WHERE k = 'set'", "ref")).getIdentity()).isEqualTo(user.getIdentity());
+    assertThat(scalar("SELECT n FROM Audit WHERE k = 'set'", "n")).isEqualTo(7);
+  }
+
+  /** A trigger that is not on an update has no old record: the name is not bound at all. */
+  @Test
+  void thereIsNoOldRecordOutsideAnUpdate() {
+    trigger("kinds", "BEFORE CREATE", "User", "record.old = typeof oldRecord; record.oldDollar = typeof $oldRecord;");
+
+    insert("INSERT INTO User SET name = 'a'");
+
+    assertThat(scalar("SELECT old FROM User", "old")).isEqualTo("undefined");
+    assertThat(scalar("SELECT oldDollar FROM User", "oldDollar")).isEqualTo("undefined");
   }
 
   /** The identity and the type are read as members and are not properties: the record refuses to store one, as it does for set(). */
