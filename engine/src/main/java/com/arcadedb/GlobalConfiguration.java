@@ -1029,6 +1029,13 @@ public enum GlobalConfiguration {
       a shorter one is refused, so a query cannot flood the server with background runs. Default is 1""",
       Integer.class, 1),
 
+  OPENCYPHER_OPTIMIZER_STRICT("arcadedb.opencypher.optimizerStrict", SCOPE.JVM, """
+      Makes an openCypher query fail when the cost-based optimizer throws on it, instead of running without the optimizer. \
+      For tests and diagnosis: by default the failure is logged at WARNING, at most once a minute, and the query is answered. \
+      The default follows the JVM system property of the same name, so a test run that sets it keeps it across \
+      GlobalConfiguration.resetAll()""",
+      Boolean.class, false, null, value -> Boolean.getBoolean("arcadedb.opencypher.optimizerStrict")),
+
   OPENCYPHER_BULK_CREATE_BATCH_SIZE("arcadedb.opencypher.bulkCreateBatchSize", SCOPE.DATABASE,
       """
       Batch size for bulk CREATE operations. When a CREATE follows an UNWIND producing multiple rows, records are accumulated and created in batches to reduce transaction overhead. \

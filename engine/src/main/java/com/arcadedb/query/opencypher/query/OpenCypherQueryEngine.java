@@ -135,8 +135,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * {@code "\0ELSE\0<query>"}. The NUL inside the key is refused by the lexer outside a string literal, so no query text
    * that plans can be equal to a key.
    */
-  private static final String WHEN_BRANCH_KEY_PREFIX = "\u0000WHEN#";
-  private static final String ELSE_BRANCH_KEY_PREFIX = "\u0000ELSE\u0000";
+  public static final String WHEN_BRANCH_KEY_PREFIX = "\u0000WHEN#";
+  public static final String ELSE_BRANCH_KEY_PREFIX = "\u0000ELSE\u0000";
 
   /** The plan text of an EXPLAIN of a statement that is run directly, around the kind of the command (issue #13927). */
   private static final String EXPLAIN_COMMAND_HEADER       = "OpenCypher Query Plan\n=====================\n";
@@ -878,7 +878,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // planning and skip caching a plan already built against stale schema/index state (issue #6671).
         final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
         final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-            EXPRESSION_EVALUATOR);
+            EXPRESSION_EVALUATOR, queryString);
         try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
           plan = planner.createExecutionPlan(configuration);
 
@@ -892,7 +892,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     } else {
       // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
       final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-          EXPRESSION_EVALUATOR);
+          EXPRESSION_EVALUATOR, queryString);
       plan = planner.createExecutionPlan(configuration);
     }
     return plan;
