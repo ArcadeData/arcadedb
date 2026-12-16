@@ -375,17 +375,23 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     logger.logLine(2, "Loading schema... ");
     var databaseSchema = database.getSchema();
     var importedSettings = importedSchema.getJSONObject("settings");
-    databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
-    databaseSchema.setDateTimeFormat(importedSettings.getString("dateTimeFormat"));
-    databaseSchema.setZoneId(ZoneId.of(importedSettings.getString("zoneId")));
-
     var types = importedSchema.getJSONObject("types");
 
-    // A type the database already has refuses the import before the first type is made, with the error its creation gives (issue
-    // #14644): a schema change is not part of the transaction that the refusal rolls back, so the types made before it stayed behind
-    for (final String typeName : types.keySet())
+    // Everything that can refuse the schema line without changing anything is checked before its first change (issue #14644): a
+    // schema change is not part of the transaction the refusal rolls back, so the settings and the types made before a refusal
+    // stayed behind. A type the database already has is refused with the error its creation gives
+    final ZoneId zoneId = ZoneId.of(importedSettings.getString("zoneId"));
+    for (final String typeName : types.keySet()) {
       if (databaseSchema.existsType(typeName))
         throw new TypeAlreadyExistsException(typeName);
+      final String typeType = types.getJSONObject(typeName).getString("type");
+      if (!"v".equals(typeType) && !"e".equals(typeType) && !"d".equals(typeType) && !"t".equals(typeType))
+        throw new IllegalStateException("Unexpected value: " + typeType);
+    }
+
+    databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
+    databaseSchema.setDateTimeFormat(importedSettings.getString("dateTimeFormat"));
+    databaseSchema.setZoneId(zoneId);
 
     //create types
     types.keySet()
