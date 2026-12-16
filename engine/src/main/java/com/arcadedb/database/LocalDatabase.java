@@ -613,8 +613,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return closedForReopen;
   }
 
-  /** What an operation on this closed handle is refused with: the retryable {@link DatabaseIsReopeningException} when it was closed for a reopen, the permanent one otherwise. */
-  public DatabaseIsClosedException closedException() {
+  /**
+   * What an operation on this closed handle is refused with: the retryable {@link DatabaseIsReopeningException} when it was closed
+   * for a reopen, the permanent one otherwise.
+   */
+  private DatabaseIsClosedException closedException() {
     return closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
   }
 
@@ -1117,23 +1120,25 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public long countBucket(final String bucketName) {
-    checkDatabaseIsOpen();
     stats.countBucket.incrementAndGet();
     return (Long) executeInReadLock((Callable<Object>) () -> {
-      // again under the lock: a close that completed since the check above has emptied the schema
-      checkDatabaseIsOpen();
+      // Under the read lock (issue #14391): a close flips the flag and empties the schema under the write lock, so a closed
+      // database is refused as closed instead of answering that the bucket was not found
+      if (!open)
+        throw closedException();
       return schema.getBucketByName(bucketName).count();
     });
   }
 
   @Override
   public long countType(final String typeName, final boolean polymorphic) {
-    checkDatabaseIsOpen();
     stats.countType.incrementAndGet();
 
     final Object counted = executeInReadLock((Callable<Object>) () -> {
-      // again under the lock: a close that completed since the check above has emptied the schema
-      checkDatabaseIsOpen();
+      // Under the read lock (issue #14391): a close flips the flag and empties the schema under the write lock, so a closed
+      // database is refused as closed instead of answering that the type was not found
+      if (!open)
+        throw closedException();
       final DocumentType type = schema.getType(typeName);
 
       // TimeSeries types store data in their own engine, not in regular buckets
@@ -1376,7 +1381,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
     final SecurityDatabaseUser user = dbContext != null ? dbContext.getCurrentUser() : null;
     if (user == null && !open)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     return user;
   }
 
@@ -3225,7 +3230,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public MutableDocument newDocument(final String typeName) {
-    checkDatabaseIsOpen();
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
 
@@ -3239,7 +3243,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public MutableEmbeddedDocument newEmbeddedDocument(final EmbeddedModifier modifier, final String typeName) {
-    checkDatabaseIsOpen();
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
 
@@ -3254,7 +3257,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public MutableVertex newVertex(final String typeName) {
-    checkDatabaseIsOpen();
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
 
@@ -3948,6 +3950,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // awaitCommitsInFlight() that took the lock first and returned, so the check above is all that would have stood between
       // this schema change and a restore that has already stopped waiting for writers
       checkWritesAccepted();
+      // A schema change that waited for the lock while a close took it finds the schema emptied (issue #14391): refused as closed
+      // instead of failing on what the close released, the dictionary among them
+      if (!open)
+        throw closedException();
       return callback.call();
     });
   }

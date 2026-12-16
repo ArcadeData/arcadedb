@@ -20,77 +20,94 @@ package com.arcadedb.database;
 
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
-import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Most of the API of a closed database says so with a {@link DatabaseIsClosedException}. The creation of a record, the counts and the
- * lookups of a type, which the close empties, said that the type "was not found", and a property created on a type kept past the close
- * failed with a NullPointerException.
+ * Issue #14391: most of the API of a closed database says so with a {@link DatabaseIsClosedException}. The creation of a record,
+ * the counts and the lookups of a schema kept past the close, which the close empties, said that the type "was not found", and a
+ * property created on a type kept past the close failed with a NullPointerException.
  */
 class ClosedDatabaseApiTest {
-  private Path     directory;
-  private Database database;
-  private Schema   schema;
-  private DocumentType type;
+  private static final String PATH = "target/databases/ClosedDatabaseApiTest";
+
+  private DatabaseFactory factory;
+  private LocalDatabase   database;
+  private Schema          schema;
+  private DocumentType    type;
+  private String          bucketName;
 
   @BeforeEach
-  void closeADatabase() throws IOException {
-    directory = Files.createTempDirectory("closed-database");
-    database = new DatabaseFactory(directory.toString()).create();
+  void createDatabase() {
+    factory = new DatabaseFactory(PATH);
+    if (factory.exists())
+      factory.open().drop();
+    database = (LocalDatabase) factory.create();
     database.getSchema().createVertexType("Person");
     database.getSchema().createDocumentType("Note");
     schema = database.getSchema();
     type = schema.getType("Note");
-    database.close();
+    bucketName = type.getBuckets(false).getFirst().getName();
   }
 
   @AfterEach
-  void deleteDirectory() {
-    FileUtils.deleteRecursively(directory.toFile());
+  void dropDatabase() {
+    if (!database.isOpen())
+      database = (LocalDatabase) factory.open();
+    database.drop();
+    factory.close();
+  }
+
+  @Test
+  void anOpenDatabaseStillSaysAMissingTypeOrBucketWasNotFound() {
+    assertThatThrownBy(() -> schema.getType("Missing")).isInstanceOf(SchemaException.class)
+        .isNotInstanceOf(DatabaseIsClosedException.class);
+    assertThatThrownBy(() -> schema.getBucketByName("Missing")).isInstanceOf(SchemaException.class);
+    assertThatThrownBy(() -> schema.getIndexByName("Missing")).isInstanceOf(SchemaException.class);
+    assertThatThrownBy(() -> database.countType("Missing", true)).isInstanceOf(SchemaException.class);
+    assertThatThrownBy(() -> database.countBucket("Missing")).isInstanceOf(SchemaException.class);
+    assertThatThrownBy(() -> database.newDocument("Missing")).isInstanceOf(SchemaException.class);
+    assertThat(database.countType("Note", true)).isZero();
   }
 
   @Test
   void creatingRecordsAndCountingAreRefusedAsClosed() {
+    database.close();
+
     assertThatThrownBy(() -> database.newDocument("Note")).isInstanceOf(DatabaseIsClosedException.class);
+    assertThatThrownBy(() -> database.newEmbeddedDocument(null, "Note")).isInstanceOf(DatabaseIsClosedException.class);
     assertThatThrownBy(() -> database.newVertex("Person")).isInstanceOf(DatabaseIsClosedException.class);
     assertThatThrownBy(() -> database.countType("Note", true)).isInstanceOf(DatabaseIsClosedException.class);
-    assertThatThrownBy(() -> database.countBucket("Note_0")).isInstanceOf(DatabaseIsClosedException.class);
+    assertThatThrownBy(() -> database.countBucket(bucketName)).isInstanceOf(DatabaseIsClosedException.class);
   }
 
   @Test
   void aSchemaKeptPastTheCloseIsRefusedAsClosed() {
-    assertThatThrownBy(() -> schema.getType("Note")).isInstanceOf(DatabaseIsClosedException.class);
+    database.close();
+
+    assertThatThrownBy(() -> schema.getType("Note")).isInstanceOf(DatabaseIsClosedException.class)
+        .isNotInstanceOf(DatabaseIsReopeningException.class);
+    assertThatThrownBy(() -> schema.getBucketByName(bucketName)).isInstanceOf(DatabaseIsClosedException.class);
     assertThatThrownBy(() -> type.createProperty("title", Type.STRING)).isInstanceOf(DatabaseIsClosedException.class);
   }
 
   @Test
-  void aSchemaKeptPastTheCloseForAReopenIsRefusedAsReopening() throws IOException {
-    final Path reopenDirectory = Files.createTempDirectory("reopening-database");
-    try {
-      final Database reopening = new DatabaseFactory(reopenDirectory.toString()).create();
-      reopening.getSchema().createDocumentType("Note");
-      final Schema keptSchema = reopening.getSchema();
-      final DocumentType keptType = keptSchema.getType("Note");
-      ((LocalDatabase) reopening).closeForReopen();
+  void aSchemaKeptPastTheCloseForAReopenIsRefusedAsReopening() {
+    database.closeForReopen();
 
-      // the retryable refusal, as the rest of the API of a handle closed to be reopened answers
-      assertThatThrownBy(() -> keptSchema.getType("Note")).isInstanceOf(DatabaseIsReopeningException.class);
-      assertThatThrownBy(() -> keptType.createProperty("title", Type.STRING)).isInstanceOf(DatabaseIsReopeningException.class);
-      assertThatThrownBy(() -> reopening.countType("Note", true)).isInstanceOf(DatabaseIsReopeningException.class);
-    } finally {
-      FileUtils.deleteRecursively(reopenDirectory.toFile());
-    }
+    // The retryable refusal, as the rest of the API of a handle closed to be reopened answers
+    assertThatThrownBy(() -> schema.getType("Note")).isInstanceOf(DatabaseIsReopeningException.class);
+    assertThatThrownBy(() -> schema.getBucketByName(bucketName)).isInstanceOf(DatabaseIsReopeningException.class);
+    assertThatThrownBy(() -> type.createProperty("title", Type.STRING)).isInstanceOf(DatabaseIsReopeningException.class);
+    assertThatThrownBy(() -> database.newDocument("Note")).isInstanceOf(DatabaseIsReopeningException.class);
+    assertThatThrownBy(() -> database.countType("Note", true)).isInstanceOf(DatabaseIsReopeningException.class);
   }
 }
