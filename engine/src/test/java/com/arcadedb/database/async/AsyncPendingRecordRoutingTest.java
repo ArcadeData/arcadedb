@@ -170,15 +170,16 @@ class AsyncPendingRecordRoutingTest extends TestHelper {
       scheduled.countDown();
     });
     // A waitCompletion() MARKER COMMITS THE BATCH: IT MUST QUEUE BEHIND THE THREE TASKS, NOT BETWEEN THEM AND THE VERTICES
-    scheduled.await(60, TimeUnit.SECONDS);
+    assertThat(scheduled.await(60, TimeUnit.SECONDS)).as("the callback scheduled its follow-ups").isTrue();
     async.waitCompletion();
 
     assertThat(followUps.get()).as(errors.toString()).isEqualTo(2);
     assertThat(errors).hasSize(1);
     errors.clear();
+    assertThat(scanCount("V")).as("vertices of the rolled back batch").isZero();
+    assertThat(scanCount("E")).as("E edges of the rolled back batch").isZero();
+    assertThat(scanCount("F")).as("F edges of the rolled back batch").isZero();
     final Vertex hubVertex = hub.asVertex();
-    assertThat(scanCount("V") + "/" + scanCount("E") + "/" + scanCount("F") + "/" + hubVertex.countEdges(Vertex.DIRECTION.OUT, "F") + "/"
-        + hubVertex.countEdges(Vertex.DIRECTION.IN, "F")).isEqualTo("0/0/0/0/0");
     assertThat(hubVertex.countEdges(Vertex.DIRECTION.OUT, "F")).isZero();
     assertThat(hubVertex.countEdges(Vertex.DIRECTION.IN, "F")).isZero();
     assertCheckDatabaseClean();
