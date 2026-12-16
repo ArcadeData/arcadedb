@@ -342,6 +342,42 @@ class QuantizedBuildVectorsTest {
     assertThat(out[2] - out[0]).isCloseTo(range, within(tolerance(min, max)));
   }
 
+  @Test
+  void aRowWhoseBoundsSpanMoreThanTheFloatRangeComesBackFinite() {
+    // Issue #13597: max - min overflows a float, and the infinite step rebuilt NaN and infinite components
+    final float min = -3e38f;
+    final float max = 3e38f;
+    final float[] out = new float[3];
+    QuantizedBuildVectors.dequantizeInt8(new byte[] { -128, 0, 127 }, 0, 3, min, max, out);
+
+    final double step = ((double) max - min) / 255.0;
+    assertThat(out[0]).isEqualTo(min);
+    assertThat((double) out[1]).isCloseTo(128 * step + min, within(step * 1e-6));
+    assertThat(out[2]).isCloseTo(max, within((float) (step * 1e-6)));
+    for (final float component : out)
+      assertThat(Float.isFinite(component)).as("component %s", component).isTrue();
+  }
+
+  @Test
+  void aFiniteRangeNearTheFloatMaximumDoesNotOverflowAtTheTopCode() {
+    // Issue #13597: the range is finite here, but the rounded step times 255 plus the minimum rounded past the maximum
+    final float min = 3e33f;
+    final float max = Float.MAX_VALUE;
+    final float[] out = new float[2];
+    QuantizedBuildVectors.dequantizeInt8(new byte[] { -128, 127 }, 0, 2, min, max, out);
+
+    assertThat(out[0]).isEqualTo(min);
+    assertThat(Float.isFinite(out[1])).as("top code %s", out[1]).isTrue();
+    assertThat(out[1]).isCloseTo(max, within(max * 1e-6f));
+  }
+
+  @Test
+  void aConstantRowOfHugeMagnitudeDequantizesToItsValue() {
+    final float[] out = new float[3];
+    QuantizedBuildVectors.dequantizeInt8(new byte[3], 0, 3, -3e38f, -3e38f, out);
+    assertThat(out).containsExactly(-3e38f, -3e38f, -3e38f);
+  }
+
   /** What the fast reconstruction may differ from the documented one by: a small fraction of one quantization step. */
   private static float tolerance(final float min, final float max) {
     return 1e-4f * Math.max(Math.abs(max - min), Math.ulp(Math.max(Math.abs(min), Math.abs(max))));
