@@ -241,7 +241,8 @@ class DefaultVsOwnConstraintsTest extends TestHelper {
     assertThat(type.getProperty("k").getMin()).isEqualTo("10");
     assertThat(type.getProperty("s").getRegexp()).isEqualTo("[a-z]+");
     assertThat(type.getProperty("t").getDefaultValueDefinition()).isEqualTo("now()");
-    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("L").save())).isNotNull();
+    // every record create is refused, by whichever of the three properties is reached first
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("L").save())).hasMessageContaining("'L.");
 
     // declaring the same pair again is refused: the load accepted it without the check
     assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY L.k DEFAULT 5")).hasMessageContaining("own constraint");

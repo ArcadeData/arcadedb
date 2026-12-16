@@ -292,11 +292,13 @@ public abstract class AbstractProperty implements Property {
             sql.getFunction(call.getName().getStringValue());
           return true;
         });
+      } catch (final UnknownFunctionException e) {
+        unresolvedCall = e;
+        reason = "it calls a function that does not exist" + (e.getMessage() == null ? "" : ": " + e.getMessage());
       } catch (final RuntimeException e) {
         // any refusal of the lookup, not only an unknown name: `distinct(x)` is refused with another exception
         unresolvedCall = e;
-        reason = (e instanceof UnknownFunctionException ? "it calls a function that does not exist" : "it calls a function that cannot be resolved")
-            + (e.getMessage() == null ? "" : ": " + e.getMessage());
+        reason = "it calls a function that cannot be resolved" + (e.getMessage() == null ? "" : ": " + e.getMessage());
       }
     }
 

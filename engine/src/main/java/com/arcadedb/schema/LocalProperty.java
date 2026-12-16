@@ -130,6 +130,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // where new == old and the caller still has to be told it is invalid.
     final Expression compiled = compileDefaultValue(convertedValue, database);
     final DefaultValue candidate = new DefaultValue(convertedValue, compiled);
+    // fails fast, before the write lock is taken and whether or not the value changed; the check that counts is repeated under it
     requireDefaultWithin(candidate, min, max, usableRegexp());
 
     if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
