@@ -272,7 +272,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
           lock.writeLock().unlock();
         }
       }
-      return insertInTransaction(list);
+      // a duplicated key of an insert is the client's: it is reported, never run again
+      return MongoWriteConflicts.retry(database, lock.readLock(), false, () -> insertInTransaction(list));
     } finally {
       lock.readLock().unlock();
     }

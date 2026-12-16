@@ -116,6 +116,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
               + "': " + e.getMessage(), e);
     }
 
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(convertedValue))
+      throw SchemaValueNesting.refusal("the default value of property '" + owner.getName() + "." + name + "'");
+
     if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
       checkTimeSeriesAttributeHonoured("DEFAULT", "no write path of a TIMESERIES type fills in an absent column: the line protocol, "
           + "gRPC and Prometheus remote write store an absent value as null, and so does INSERT");
@@ -558,6 +562,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
     checkTimeSeriesRoleNotCustomised(key, value);
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
 
     // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
     // trip) for nothing

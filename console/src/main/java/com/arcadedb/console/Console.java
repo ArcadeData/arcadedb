@@ -26,6 +26,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.async.AsyncResultsetCallback;
 import com.arcadedb.engine.ComponentFile;
@@ -73,6 +74,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 public class Console {
   private static final String               PROMPT                   = "%n%s> ";
@@ -85,6 +87,7 @@ public class Console {
   private static final String               CONNECT_PORTAL_USAGE_SHORT = "connect portal remote:<host>[:<port>] <user> [<password>]";
   private static final String               CONNECT_PORTAL_USAGE     = "Syntax: connect portal [remote:<host>[:<port>] <user> [<password>]]";
   private static final long                 PORTAL_POLL_INTERVAL_MS  = 2_000L;
+  private static final Pattern              CYPHER_LOAD_CSV          = Pattern.compile("(?s)load\\s+csv\\s+(from|with)(?![\\w.]).*");
   /** The server gives up on an unapproved code by itself; the console stops this long after its expiry too. */
   private static final long                 PORTAL_WAIT_SLACK_MS     = 30_000L;
   private final        Terminal             terminal;
@@ -178,7 +181,7 @@ public class Console {
                     .variable(LineReader.HISTORY_FILE, HISTORY_FILE).history(new DefaultHistory() {
                         @Override
                         public void add(final Instant time, final String line) {
-                            super.add(time, ConsoleCredentials.mask(line));
+                            super.add(time, ConsoleCredentials.mask(line, parser.isBackTickEscapedByBackslash()));
                         }
                     }).completer(completer).build();
         }
@@ -376,15 +379,15 @@ public class Console {
                 return false;
             } else if ("help".equals(lineLowerCase) || "?".equals(line))
                 executeHelp();
-            else if (lineLowerCase.startsWith("begin"))
-                executeBegin();
-            else if (lineLowerCase.startsWith("close"))
+            else if (isCommandWord(lineLowerCase, "begin"))
+                executeBegin(lineTrimmed.substring("begin".length()).trim());
+            else if (isCommandWord(lineLowerCase, "close"))
                 executeClose();
-            else if (lineLowerCase.startsWith("commit"))
+            else if (isCommandWord(lineLowerCase, "commit"))
                 executeCommit();
-            else if (lineLowerCase.startsWith("rollback"))
+            else if (isCommandWord(lineLowerCase, "rollback"))
                 executeRollback();
-            else if (lineLowerCase.startsWith("list databases"))
+            else if (isCommandWord(lineLowerCase, "list databases"))
                 executeListDatabases(lineTrimmed.substring("list databases".length()).trim());
             else if (lineLowerCase.equals(CONNECT_PORTAL) || lineLowerCase.startsWith(CONNECT_PORTAL + " "))
                 executeConnectPortal(lineTrimmed.substring(CONNECT_PORTAL.length()).trim());
@@ -398,13 +401,13 @@ public class Console {
                 executeDropDatabase(lineTrimmed.substring("drop database".length()).trim());
             else if (lineLowerCase.startsWith("drop user "))
                 executeDropUser(lineTrimmed.substring("drop user".length()).trim());
-            else if (lineLowerCase.startsWith("info"))
+            else if (isCommandWord(lineLowerCase, "info"))
                 executeInfo(lineTrimmed.substring("info".length()).trim());
-            else if (lineLowerCase.startsWith("load"))
+            else if (isCommandWord(lineLowerCase, "load") && !isCypherLoadCsv(lineLowerCase))
                 executeLoad(lineTrimmed.substring("load".length()).trim());
             else if (lineLowerCase.startsWith("set ") && !lineLowerCase.startsWith("set global"))
                 executeSet(lineTrimmed.substring("set".length()).trim());
-            else if (lineLowerCase.startsWith("pwd"))
+            else if (isCommandWord(lineLowerCase, "pwd"))
                 outputLine(3, "Current directory: " + new File(".").getAbsolutePath());
             else
                 executeSQL(lineTrimmed);
@@ -437,7 +440,7 @@ public class Console {
         // THE SETTING NAMES ARE ASCII, SO THE CASE MUST FOLD IN ENGLISH: WITH A TURKISH DEFAULT LOCALE `LIMIT` WOULD NOT MATCH
         switch (key.toLowerCase(Locale.ENGLISH)) {
             case "limit" -> {
-                limit = Integer.parseInt(value);
+                limit = integerSetting(key, value);
                 outputLine(3, "Set new limit to %d", limit);
             }
             case "asyncmode" -> {
@@ -453,7 +456,7 @@ public class Console {
                 outputLine(3, "Set asyncMode to %s", asyncMode);
             }
             case "transactionbatchsize" -> {
-                transactionBatchSize = Integer.parseInt(value);
+                transactionBatchSize = integerSetting(key, value);
                 outputLine(3, "Set new transactionBatch to %d", transactionBatchSize);
             }
             case "language" -> {
@@ -467,15 +470,19 @@ public class Console {
                 outputLine(3, "Set expanded result set to %s", expandResultSet);
             }
             case "maxmultivalueentries" -> {
-                maxMultiValueEntries = Integer.parseInt(value);
+                maxMultiValueEntries = integerSetting(key, value);
                 outputLine(3, "Set maximum multi value entries to %d", maxMultiValueEntries);
             }
             case "verbose" -> {
-                verboseLevel = Integer.parseInt(value);
+                verboseLevel = integerSetting(key, value);
                 outputLine(3, "Set verbose level to %d", verboseLevel);
             }
             case "maxwidth" -> {
-                maxWidth = Integer.parseInt(value);
+                final int width = integerSetting(key, value);
+                // A WIDTH BELOW 1 CANNOT HOLD A TABLE: A NEGATIVE ONE FAILED WHILE THE ROWS WERE LAID OUT, ON EVERY LATER RESULT
+                if (width < 1)
+                    throw new ConsoleException("Invalid value for SET maxwidth: " + width + ", the width must be at least 1");
+                maxWidth = width;
                 outputLine(3, "Set maximum width to %d", maxWidth);
             }
             default -> {
@@ -485,6 +492,18 @@ public class Console {
         }
 
         flushOutput();
+    }
+
+    /**
+     * The integer a numeric {@code SET} value stands for, refused with a message that names the setting and the value instead of the
+     * bare {@code NumberFormatException} text.
+     */
+    private static int integerSetting(final String key, final String value) {
+        try {
+            return Integer.parseInt(value);
+        } catch (final NumberFormatException e) {
+            throw new ConsoleException("Invalid value for SET " + key + ": '" + value + "' is not an integer");
+        }
     }
 
     /**
@@ -553,9 +572,42 @@ public class Console {
         }
     }
 
-    private void executeBegin() {
+    /**
+     * Whether the statement starts with the console command {@code command} as a whole word. A prefix test also took a statement
+     * that merely begins with the letters of a command for that command.
+     */
+    private static boolean isCommandWord(final String lineLowerCase, final String command) {
+        return lineLowerCase.startsWith(command)
+                && (lineLowerCase.length() == command.length() || Character.isWhitespace(lineLowerCase.charAt(command.length())));
+    }
+
+    /**
+     * Whether the statement is an openCypher {@code LOAD CSV} clause, which the query engine runs: the console's own {@code load
+     * <file>} command must not take it, or it looks for a file named "csv from ...". The clause is told from a script named
+     * {@code csv.cypher} by the {@code FROM} or {@code WITH HEADERS FROM} that must follow {@code CSV}. Only for the languages other than SQL and SQL
+     * script (both start with "sql"), as neither grammar has such a statement and {@code load csv ...} stays a file load there.
+     */
+    private boolean isCypherLoadCsv(final String lineLowerCase) {
+        return !language.toLowerCase(Locale.ENGLISH).startsWith("sql") && CYPHER_LOAD_CSV.matcher(lineLowerCase).matches();
+    }
+
+    /**
+     * {@code begin} or {@code begin isolation <level>}: the level is the one the SQL statement takes and is refused the same way when
+     * the engine does not provide it, instead of the statement being run as a plain {@code begin}.
+     */
+    private void executeBegin(final String arguments) {
         checkDatabaseIsOpen();
-        databaseProxy.begin();
+
+        if (arguments.isEmpty()) {
+            databaseProxy.begin();
+            return;
+        }
+
+        final String[] words = arguments.split("\\s+");
+        if (words.length != 2 || !"isolation".equalsIgnoreCase(words[0]))
+            throw new ConsoleException("Invalid syntax for BEGIN, use BEGIN [ISOLATION <level>]");
+
+        databaseProxy.begin(IsolationLevels.parse(words[1].toUpperCase(Locale.ENGLISH)));
     }
 
     private void executeCommit() {
@@ -991,14 +1043,17 @@ public class Console {
 
         if (expandOnThisQuery) {
             // EXPAND THE RECORD
-            if (first != null) {
-                printRecord(first);
-
-                for (int i = 0; resultSet.hasNext(); ++i) {
-                    printRecord(resultSet.next());
-                    if (limit > -1 && i > limit)
-                        break;
+            // THE LIMIT IS CHECKED BEFORE PRINTING AND COUNTS `first` TOO (ISSUE #11512). A RECORD IN HAND WHEN THE LIMIT IS REACHED
+            // MEANS THE RESULT HAS MORE ITEMS THAN THE LIMIT ADMITS, SO THE NOTICE IS DUE ONLY THEN, AS THE TABLE FORMAT DOES
+            Result current = first;
+            for (int printed = 0; current != null; ++printed) {
+                if (limit > -1 && printed >= limit) {
+                    outputLine(3, "LIMIT EXCEEDED: result set contains more items not displayed (limit=%d)", limit);
+                    break;
                 }
+
+                printRecord(current);
+                current = resultSet.hasNext() ? resultSet.next() : null;
             }
 
             elapsed = System.currentTimeMillis() - beginTime;
@@ -1196,7 +1251,7 @@ public class Console {
                 // USE THE TRIMMED WORD: AN UNTERMINATED LAST COMMAND CARRIES ITS TRAILING NEWLINE AS PART OF THE WORD, WHICH
                 // WOULD OTHERWISE PUSH THE RESULT DOWN BY AN EXTRA BLANK LINE (issue #6372). MASK ANY INLINE PASSWORD: THIS
                 // ECHO IS WHAT BATCH MODE WRITES TO STDOUT, I.E. STRAIGHT INTO A CI LOG (issue #6829)
-                output(3, getPrompt() + ConsoleCredentials.mask(trimmedWord));
+                output(3, getPrompt() + ConsoleCredentials.mask(trimmedWord, parser.isBackTickEscapedByBackslash()));
 
             // THE UNCLOSED BRACE, IF ANY, IS ALWAYS SOMEWHERE INSIDE THE LAST WORD: EVERY SEMICOLON FROM THE BRACE ONWARD FAILED
             // TO SEPARATE ANYTHING, SO THE REST OF THE INPUT WAS NEVER SPLIT
