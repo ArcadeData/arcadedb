@@ -45,15 +45,8 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
  */
 @ExtendWith(ArcadeContainerTemplate.ContainerLogOnFailure.class)
 public abstract class ArcadeContainerTemplate {
-  static final String             IMAGE  = System.getProperty("arcadedb.test.image",
-      System.getenv().getOrDefault("ARCADEDB_DOCKER_IMAGE", "arcadedata/arcadedb:latest"));
-  /**
-   * Whether the image runs the native binary: {@code -Darcadedb.test.native=true|false}, else guessed from the TAG only
-   * ({@code latest-native}, {@code <version>-native-<arch>}), so a registry or repository name containing "-native" does
-   * not count. The native image does not bundle Gremlin.
-   */
-  static final boolean            NATIVE = Boolean.parseBoolean(
-      System.getProperty("arcadedb.test.native", String.valueOf(tagOf(IMAGE).contains("native"))));
+  static final String             IMAGE  = TestImage.NAME;
+  static final boolean            NATIVE = TestImage.NATIVE;
   static final GenericContainer<?> ARCADE;
 
   static {
@@ -93,12 +86,6 @@ public abstract class ArcadeContainerTemplate {
   protected int    mongoPort = ARCADE.getMappedPort(27017);
   protected int    grpcPort  = ARCADE.getMappedPort(50051);
   protected int    boltPort  = ARCADE.getMappedPort(7687);
-
-  /** The tag of an image reference: what follows the last ':' after the last '/', or "" when there is none. */
-  static String tagOf(final String image) {
-    final int colon = image.lastIndexOf(':');
-    return colon > image.lastIndexOf('/') ? image.substring(colon + 1) : "";
-  }
 
   /** Gremlin is bundled in the JVM image only. */
   protected static void assumeGremlin() {

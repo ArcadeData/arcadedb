@@ -22,13 +22,17 @@ package com.arcadedb.query.sql.executor;
  * Created by luigidellaquila on 17/10/16.
  */
 public class OptionalMatchStep extends MatchStep {
+  /** The other hops into the same optional node, built once for every row (issue #14947). */
+  private final EdgeTraversal[] otherHops;
+
   public OptionalMatchStep(final CommandContext context, final EdgeTraversal edge) {
     super(context, edge);
+    this.otherHops = OptionalMatchEdgeTraverser.otherHopsInto(edge);
   }
 
   @Override
   protected MatchEdgeTraverser createTraverser(final Result lastUpstreamRecord) {
-    return new OptionalMatchEdgeTraverser(lastUpstreamRecord, edge);
+    return new OptionalMatchEdgeTraverser(lastUpstreamRecord, edge, otherHops);
   }
 
   @Override

@@ -30,6 +30,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
+import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -182,9 +183,10 @@ public class PatternComprehensionExpression implements Expression {
     // is not bound to a vertex): iterate over candidate vertices in the graph
     // (issue #4106).
     if (startVertex == null) {
-      // A leading variable in scope but bound to null (an OPTIONAL MATCH miss, WITH null AS a) matches nothing; only a
-      // variable not in scope at all is an uncorrelated start (issue #11685).
-      if (hopIndex == 0 && !isBoundToNull(startNodePattern, currentResult))
+      // A leading variable in scope but bound to null (an OPTIONAL MATCH miss, WITH null AS a) or to a value that is not a
+      // node (a link, a string) matches nothing; only a variable not in scope at all is an uncorrelated start (issues #11685,
+      // #13534).
+      if (hopIndex == 0 && !isBoundToNonNode(startNodePattern, currentResult))
         traverseUncorrelatedStart(baseResult, context, currentResult, resultList, pathElements, usedEdges, startNodePattern);
       return;
     }
@@ -475,10 +477,12 @@ public class PatternComprehensionExpression implements Expression {
     // bound in the outer scope, the candidate target must equal that vertex.
     if (baseResult != null && endNodePattern.getVariable() != null) {
       final Object bound = baseResult.getProperty(endNodePattern.getVariable());
-      if (bound instanceof Vertex boundVertex && !boundVertex.getIdentity().equals(vertex.getIdentity()))
-        return false;
-      // An end variable in scope but bound to null matches no vertex (issue #11685)
-      if (bound == null && baseResult.hasProperty(endNodePattern.getVariable()))
+      if (bound instanceof Vertex boundVertex) {
+        if (!boundVertex.getIdentity().equals(vertex.getIdentity()))
+          return false;
+      } else if (BoundNodeCheckStep.isUnmatchableNodeBinding(baseResult, endNodePattern.getVariable(), bound))
+        // An end variable in scope but bound to null (issue #11685) or to a value that is not a node, such as a link or a
+        // string (issue #13534), matches no vertex
         return false;
     }
     // Inline WHERE predicate, e.g. the WHERE x.v = 2 in [(a)-[:E]->(x:A WHERE x.v = 2) | x] (issue #5480).
@@ -677,9 +681,15 @@ public class PatternComprehensionExpression implements Expression {
     return null;
   }
 
-  private static boolean isBoundToNull(final NodePattern nodePattern, final Result result) {
+  /**
+   * Whether the node variable is in scope bound to something no vertex is: null (an OPTIONAL MATCH miss, issue #11685) or a value
+   * that is not a node, such as a link or a string a WITH projected (issue #13534). Such a node matches nothing.
+   */
+  private static boolean isBoundToNonNode(final NodePattern nodePattern, final Result result) {
     final String variable = nodePattern.getVariable();
-    return variable != null && !variable.isEmpty() && result.hasProperty(variable) && result.getProperty(variable) == null;
+    if (variable == null || variable.isEmpty())
+      return false;
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(result, variable, result.getProperty(variable));
   }
 
   @Override

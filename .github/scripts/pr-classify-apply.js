@@ -218,6 +218,43 @@ const sanitizeReview = (text, prShas) => {
   return { text: out.slice(0, PR_REVIEW_LIMIT), redactions };
 };
 
+// The review of a PR whose head branch matches WITHHOLD_HEAD_REF (a regular expression, set as a repository variable; unset means
+// no branch) says what the code does and not why it matters: a line that names the purpose of the change is replaced by a neutral
+// one. The marker, the labels and every other line are untouched, so review-pr and resolve-issues read it as before. Only a branch
+// of this repository counts: a fork can name its branch anything.
+const withholdPattern = () => {
+  const text = String(process.env.WITHHOLD_HEAD_REF ?? "").trim();
+  if (!text || text.length > 200) return null;
+  try {
+    return new RegExp(text);
+  } catch {
+    return null;
+  }
+};
+const PURPOSE_WORDS = new RegExp(
+  [
+    "ghsa-", "cve-\\d", "cwe-\\d", "vulnerab", "exploit", "attack", "malicious", "embargo", "injection", "traversal", "ssrf", "csrf",
+    "xss", "bypass", "escalat", "remote code", "arbitrary (code|file|command)", "denial.of.service", "proof.of.concept",
+    "security (fix|issue|bug|flaw|hole|patch)", "advisory", "forg(e|ed|es|ing)\\b", "permission gap", "privilege", "unauthori[sz]ed",
+    "spoof", "hijack", "weakness",
+  ].join("|"),
+  "i",
+);
+const WITHHELD_LINE = "- (line withheld: it names the purpose of the change; read the diff)";
+
+/** `text` without the lines that name the purpose of the change, and how many lines that was. */
+const withholdPurpose = (text) => {
+  let withheld = 0;
+  const out = String(text ?? "")
+    .split("\n")
+    .map((line) => {
+      if (!PURPOSE_WORDS.test(line)) return line;
+      withheld++;
+      return WITHHELD_LINE;
+    });
+  return { text: out.join("\n"), withheld };
+};
+
 /** The first line of the comment, the one review-pr and resolve-issues parse. */
 const markerLine = (sha, verdict) => `${PR_MARKER_PREFIX} sha=${sha} verdict=${verdict} -->`;
 
@@ -249,6 +286,7 @@ const apply = async ({ github, context, core }) => {
     areas: "-",
     link: "-",
     redacted: 0,
+    withheld: 0,
   };
   const audit = (action) =>
     core.info(
@@ -268,8 +306,10 @@ const apply = async ({ github, context, core }) => {
   }
 
   // A newer push owns the new head, and its own run will label and comment.
+  let limited = false;
   try {
     const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+    limited = !!withholdPattern()?.test(String(pr?.head?.ref ?? "")) && pr?.head?.repo?.full_name === `${owner}/${repo}`;
     if (pr?.head?.sha !== headSha) {
       audit("moved");
       return;
@@ -391,13 +431,18 @@ const apply = async ({ github, context, core }) => {
         prShas,
       );
       state.redacted += reason.redactions;
-      lines.push(`**Security concern**: ${reason.text}`, "");
+      const concern = limited ? withholdPurpose(reason.text) : { text: reason.text, withheld: 0 };
+      state.withheld += concern.withheld;
+      lines.push(`**Security concern**: ${concern.text}`, "");
     }
     const review = sanitizeReview(decision.review, prShas);
     state.redacted += review.redactions;
-    lines.push(review.text);
+    const shown = limited ? withholdPurpose(review.text) : { text: review.text, withheld: 0 };
+    state.withheld += shown.withheld;
+    lines.push(shown.text);
   }
   if (state.redacted > 0) lines.push("", `_${state.redacted} value(s) redacted._`);
+  if (state.withheld > 0) lines.push("", `_${state.withheld} line(s) withheld: on this branch the review is limited to what the code does._`);
   const body = lines.join("\n");
 
   if (dryRun) {
@@ -456,4 +501,5 @@ module.exports.readDecision = readDecision;
 module.exports.noDecisionReason = noDecisionReason;
 module.exports.sanitizeReview = sanitizeReview;
 module.exports.markerLine = markerLine;
+module.exports.withholdPurpose = withholdPurpose;
 module.exports.isArea = isArea;
