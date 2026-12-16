@@ -42,7 +42,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class Issue14644JsonlImportIntoExistingTypeTest {
   private static final String SOURCE_PATH = "target/databases/issue14644-source";
   private static final String TARGET_PATH = "target/databases/issue14644-target";
-  private static final String JSONL_PATH  = "target/databases/issue14644-unknown-kind.jsonl";
+  private static final String JSONL_PATH  = "target/databases/issue14644-schema-line.jsonl";
   private static final String FILE        = "issue14644.jsonl.tgz";
 
   @BeforeEach
@@ -95,16 +95,34 @@ class Issue14644JsonlImportIntoExistingTypeTest {
     }
   }
 
+  /**
+   * With {@code onRowError=skip} the refused schema line is skipped as a whole: no type of it is made and the database keeps its
+   * settings, where the types listed before the existing one used to be made.
+   */
+  @Test
+  void aSkippedSchemaLineLeavesNoTypeBehind() {
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      source.getSchema().setZoneId(ZoneId.of("Asia/Tokyo"));
+      source.command("sql", "CREATE DOCUMENT TYPE A");
+      source.command("sql", "CREATE DOCUMENT TYPE C");
+      source.transaction(() -> source.command("sql", "INSERT INTO A SET x = 1"));
+      source.command("sql", "EXPORT DATABASE file://" + FILE + " WITH overwrite = true");
+    }
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.getSchema().setZoneId(ZoneId.of("America/Los_Angeles"));
+      target.command("sql", "CREATE DOCUMENT TYPE C");
+
+      target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath() + " WITH onRowError=skip");
+      assertThat(target.getSchema().getTypes().stream().map(DocumentType::getName).toList()).containsExactly("C");
+      assertThat(target.getSchema().getZoneId()).isEqualTo(ZoneId.of("America/Los_Angeles"));
+    }
+  }
+
   /** A type of a kind the importer does not know is refused the same way: before the types listed ahead of it are made. */
   @Test
   void aTypeOfAnUnknownKindLeavesNoTypeBehind() throws Exception {
-    final File file = new File(JSONL_PATH);
-    file.getParentFile().mkdirs();
-    Files.writeString(file.toPath(), "{\"t\":\"schema\",\"c\":{\"settings\":{\"zoneId\":\"Asia/Tokyo\",\"dateFormat\":\"dd/MM/yyyy\","
-        + "\"dateTimeFormat\":\"dd/MM/yyyy HH:mm:ss\"},\"types\":{"
-        + "\"A\":{\"type\":\"d\",\"parents\":[],\"properties\":{},\"indexes\":{},\"custom\":{}},"
-        + "\"Z\":{\"type\":\"x\",\"parents\":[],\"properties\":{},\"indexes\":{},\"custom\":{}}}}}\n");
-
+    final File file = schemaLine("Asia/Tokyo", "x");
     try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
       target.getSchema().setZoneId(ZoneId.of("America/Los_Angeles"));
 
@@ -113,5 +131,32 @@ class Issue14644JsonlImportIntoExistingTypeTest {
       assertThat(target.getSchema().getTypes()).isEmpty();
       assertThat(target.getSchema().getZoneId()).isEqualTo(ZoneId.of("America/Los_Angeles"));
     }
+  }
+
+  /** A time zone that does not parse is refused before the date formats listed ahead of it in the settings are applied. */
+  @Test
+  void anUnknownTimeZoneLeavesTheDateFormatsAsTheyWere() throws Exception {
+    final File file = schemaLine("Not/AZone", "d");
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.getSchema().setDateFormat("yyyy-MM-dd");
+      target.getSchema().setDateTimeFormat("yyyy-MM-dd HH:mm:ss");
+
+      assertThatThrownBy(() -> target.command("sql", "IMPORT DATABASE file://" + file.getAbsolutePath())).hasStackTraceContaining(
+          "Not/AZone");
+      assertThat(target.getSchema().getTypes()).isEmpty();
+      assertThat(target.getSchema().getDateFormat()).isEqualTo("yyyy-MM-dd");
+      assertThat(target.getSchema().getDateTimeFormat()).isEqualTo("yyyy-MM-dd HH:mm:ss");
+    }
+  }
+
+  /** A file holding only a schema line, whose settings differ from the target's, with a document type A then a type Z of {@code zKind}. */
+  private static File schemaLine(final String zoneId, final String zKind) throws Exception {
+    final File file = new File(JSONL_PATH);
+    file.getParentFile().mkdirs();
+    Files.writeString(file.toPath(), "{\"t\":\"schema\",\"c\":{\"settings\":{\"zoneId\":\"" + zoneId + "\",\"dateFormat\":\"dd/MM/yyyy\","
+        + "\"dateTimeFormat\":\"dd/MM/yyyy HH:mm:ss\"},\"types\":{"
+        + "\"A\":{\"type\":\"d\",\"parents\":[],\"properties\":{},\"indexes\":{},\"custom\":{}},"
+        + "\"Z\":{\"type\":\"" + zKind + "\",\"parents\":[],\"properties\":{},\"indexes\":{},\"custom\":{}}}}}\n");
+    return file;
   }
 }

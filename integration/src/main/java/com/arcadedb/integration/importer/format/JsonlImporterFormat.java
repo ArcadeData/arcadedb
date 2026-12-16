@@ -367,15 +367,23 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     return exportedBuckets >= 0 ? builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)) : builder;
   }
 
+  /** Whether loadSchema() creates a type of this exported kind: a case added to its creation switch is added here too. */
+  private static boolean isTypeKind(final String typeType) {
+    return switch (typeType) {
+      case "v", "e", "d", "t" -> true;
+      default -> false;
+    };
+  }
+
   private void loadSchema(DatabaseInternal database,
       ImporterContext context,
       ImporterSettings settings,
       JSONObject importedSchema) {
 
     logger.logLine(2, "Loading schema... ");
-    var databaseSchema = database.getSchema();
-    var importedSettings = importedSchema.getJSONObject("settings");
-    var types = importedSchema.getJSONObject("types");
+    final var databaseSchema = database.getSchema();
+    final var importedSettings = importedSchema.getJSONObject("settings");
+    final var types = importedSchema.getJSONObject("types");
 
     // Everything that can refuse the schema line without changing anything is checked before its first change (issue #14644): a
     // schema change is not part of the transaction the refusal rolls back, so the settings and the types made before a refusal
@@ -385,7 +393,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       if (databaseSchema.existsType(typeName))
         throw new TypeAlreadyExistsException(typeName);
       final String typeType = types.getJSONObject(typeName).getString("type");
-      if (!"v".equals(typeType) && !"e".equals(typeType) && !"d".equals(typeType) && !"t".equals(typeType))
+      if (!isTypeKind(typeType))
         throw new IllegalStateException("Unexpected value: " + typeType);
     }
 
@@ -417,6 +425,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
             // A TIMESERIES type is exported as "t" and had no case here at all, so the switch's default threw and
             // the whole import aborted at the schema line - not a partial restore, no restore (issue #7032).
             case "t" -> createTimeSeriesType(databaseSchema, typeName, type);
+            // Not reached: the check before the first change refused it (see isTypeKind, which lists the same cases)
             default -> throw new IllegalStateException("Unexpected value: " + typeType);
           };
 
