@@ -25,16 +25,21 @@ mount_ntfs() {
   return 1
 }
 
+# the kernel reports the size of a freshly attached device a moment later: wait for it, as both mkntfs and the NTFS drivers
+# fail on a device that still reports 0
+wait_for_size() {
+  i=0
+  while [ "$(blockdev --getsize64 $NBD 2>/dev/null)" = 0 ] && [ $i -lt 20 ]; do
+    i=$((i + 1))
+    sleep 0.5
+  done
+  blockdev --getsize64 $NBD 2>&1
+}
+
 mkdir -p /mnt/vhdx
 qemu-img create -q -f vhdx /tmp/disk.vhdx 200M || exit 1
 qemu-nbd --connect=$NBD --format=vhdx /tmp/disk.vhdx || exit $MOUNT_UNSUPPORTED
-# the kernel reports the size a moment after the attach: wait for it, mkntfs cannot read a device that still reports 0
-i=0
-while [ "$(blockdev --getsize64 $NBD 2>/dev/null)" = 0 ] && [ $i -lt 20 ]; do
-  i=$((i + 1))
-  sleep 0.5
-done
-echo "NBD-SIZE $(blockdev --getsize64 $NBD 2>&1) sys=$(cat /sys/block/nbd0/size 2>&1) pid=$(cat /sys/block/nbd0/pid 2>&1)"
+echo "NBD-SIZE $(wait_for_size)"
 mkntfs -F -Q $NBD >/dev/null || { qemu-nbd --disconnect $NBD >/dev/null; exit $MOUNT_UNSUPPORTED; }
 mount_ntfs rw || { qemu-nbd --disconnect $NBD >/dev/null; exit $MOUNT_UNSUPPORTED; }
 cp -a /data/. /mnt/vhdx/ && umount /mnt/vhdx || exit 1
@@ -42,6 +47,7 @@ qemu-nbd --disconnect $NBD >/dev/null || exit 1
 
 # the image as an examiner would attach it: read-only at the block device, then read-only again at the file system
 qemu-nbd --connect=$NBD --read-only --format=vhdx /tmp/disk.vhdx || exit $MOUNT_UNSUPPORTED
+echo "NBD-SIZE $(wait_for_size)"
 echo "NBD-READONLY $(blockdev --getro $NBD)"
 mount_ntfs ro || { qemu-nbd --disconnect $NBD >/dev/null; exit $MOUNT_UNSUPPORTED; }
 grep " /mnt/vhdx " /proc/mounts
