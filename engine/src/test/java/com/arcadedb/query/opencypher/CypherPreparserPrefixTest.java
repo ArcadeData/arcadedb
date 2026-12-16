@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandParsingException;
@@ -33,6 +34,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Regression test for issue #13556: Neo4j's {@code CYPHER <version> [option=value ...]} preparser prefix, which
  * {@code @neo4j/graphql} puts before every statement, was a syntax error. It selects nothing in ArcadeDB and is dropped.
+ * <p>
+ * Also how the {@code EXPLAIN} and {@code PROFILE} keywords are recognised.
  */
 class CypherPreparserPrefixTest extends TestHelper {
   private static final String[] PREFIXES = { "CYPHER 5\n", "CYPHER 5 ", "cypher 25\n", "CYPHER 5 runtime=slotted\n",
@@ -152,5 +155,77 @@ class CypherPreparserPrefixTest extends TestHelper {
       assertThatThrownBy(() -> database.query("opencypher", text).close()).as(text).isInstanceOf(CommandParsingException.class);
       assertThatThrownBy(() -> database.command("opencypher", text).close()).as(text).isInstanceOf(CommandParsingException.class);
     }
+  }
+
+  /**
+   * {@code EXPLAIN} and {@code PROFILE} are recognised whatever whitespace or comment separates them from the statement they wrap, as Neo4j
+   * recognises them and as its manual writes them, on a line of their own.
+   */
+  private static final String[] PLAN_KEYWORD_SEPARATORS = { "\n", "\t", "\r\n", "  ", " \n ", "/* c */", "// c\n" };
+
+  // Regression: #14355
+  @Test
+  void profileRunsTheStatementWhateverSeparatesIt() {
+    for (final String separator : PLAN_KEYWORD_SEPARATORS)
+      for (final String text : new String[] { "PROFILE" + separator + "RETURN 1 AS x", "profile" + separator + "RETURN 1 AS x",
+          "CYPHER 5\nPROFILE" + separator + "RETURN 1 AS x" }) {
+        try (final ResultSet rs = database.query("opencypher", text)) {
+          assertThat(rs.next().<Number>getProperty("x").intValue()).as(text).isEqualTo(1);
+          assertThat(rs.getExecutionPlan()).as(text).isPresent();
+        }
+        try (final ResultSet rs = database.command("opencypher", text)) {
+          assertThat(rs.next().<Number>getProperty("x").intValue()).as(text).isEqualTo(1);
+          assertThat(rs.getExecutionPlan()).as(text).isPresent();
+        }
+      }
+  }
+
+  // Regression: #14355
+  @Test
+  void explainPlansTheStatementWithoutRunningIt() {
+    database.getSchema().createVertexType("Plan14355");
+    for (final String separator : PLAN_KEYWORD_SEPARATORS) {
+      final String text = "EXPLAIN" + separator + "CREATE (:Plan14355 {x: 1})";
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", text)) {
+          final Result row = rs.next();
+          assertThat(row.<Object>getProperty("executionPlan")).as(text).isNotNull();
+        }
+      });
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN" + separator + "MATCH (n:Plan14355) RETURN n")) {
+        assertThat(rs.next().<Object>getProperty("executionPlan")).as(separator).isNotNull();
+      }
+    }
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:Plan14355) RETURN count(n) AS c")) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(0L);
+    }
+  }
+
+  // Regression: #14355
+  @Test
+  void theStatementIsAnalyzedAsTheOneTheKeywordWraps() {
+    database.getSchema().createVertexType("Plan14355");
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final QueryEngine engine = QueryEngineManager.getInstance().getEngine("opencypher", db);
+
+    for (final String separator : PLAN_KEYWORD_SEPARATORS) {
+      assertThat(engine.analyze("EXPLAIN" + separator + "CREATE (:Plan14355 {x: 1})").isIdempotent()).as(separator).isTrue();
+      assertThat(engine.analyze("PROFILE" + separator + "CREATE (:Plan14355 {x: 1})").isIdempotent()).as(separator).isFalse();
+      assertThat(engine.analyze("PROFILE" + separator + "MATCH (n:Plan14355) RETURN n").isIdempotent()).as(separator).isTrue();
+      assertThat(OpenCypherQueryEngine.declaredColumns(db, "PROFILE" + separator + "MATCH (n:Plan14355) RETURN n.x AS x"))
+          .as(separator).containsExactly("x");
+    }
+  }
+
+  // Regression: #14355
+  @Test
+  void onlyTheWholeKeywordIsAPlanKeyword() {
+    assertThat(OpenCypherQueryEngine.startsWithPlanKeyword("EXPLAIN\nRETURN 1", "EXPLAIN")).isTrue();
+    assertThat(OpenCypherQueryEngine.startsWithPlanKeyword("explain\tRETURN 1", "EXPLAIN")).isTrue();
+    assertThat(OpenCypherQueryEngine.startsWithPlanKeyword("PROFILE/* c */RETURN 1", "PROFILE")).isTrue();
+    assertThat(OpenCypherQueryEngine.startsWithPlanKeyword("PROFILE", "PROFILE")).isFalse();
+    assertThat(OpenCypherQueryEngine.startsWithPlanKeyword("PROFILEX RETURN 1", "PROFILE")).isFalse();
+    assertThat(OpenCypherQueryEngine.startsWithPlanKeyword("PROFILE/2", "PROFILE")).isFalse();
+    assertThat(OpenCypherQueryEngine.startsWithPlanKeyword("PROFILE RETURN 1", "EXPLAIN")).isFalse();
   }
 }

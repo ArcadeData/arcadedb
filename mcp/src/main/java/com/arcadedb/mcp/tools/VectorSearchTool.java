@@ -110,6 +110,10 @@ public class VectorSearchTool {
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
     final Database database = access.database();
 
+    // The one fault of the request that takes the index to see: a query of all zeros against a COSINE index. The check
+    // raises that refusal only, which names no schema object; every other refusal of the search stays the engine's (issue #15496)
+    MCPToolUtils.validateArguments(() -> VectorLeg.validateQueryAgainstIndex(database, args, "indexName"));
+
     return VectorSearch.search(database, args);
   }
 }
