@@ -2959,6 +2959,45 @@ class MCPServerPluginTest extends BaseGraphServerTest {
     assertThat(countOf("MATCH ()-[r:ListKeyEdge]->() RETURN count(r) AS c")).isEqualTo(1);
   }
 
+  /**
+   * A list written through setProperties is the same value a match key of the next call names: the node is found by it, with a
+   * scalar key next to it, and by a plain Cypher comparison with the literal.
+   */
+  @Test
+  void upsertMatchesAListThatSetPropertiesStored() throws Exception {
+    saveMCPConfig(new JSONObject()
+        .put("enabled", true)
+        .put("allowReads", true)
+        .put("allowInsert", true)
+        .put("allowUpdate", true)
+        .put("allowSchemaChange", true)
+        .put("allowedUsers", new JSONArray().put("root")));
+
+    final JSONObject created = callTool("upsert_entity", new JSONObject()
+        .put("database", "graph")
+        .put("typeName", "SetListEntity")
+        .put("matchKeys", new JSONObject().put("name", "one"))
+        .put("setProperties", new JSONObject()
+            .put("tags", new JSONArray().put("a").put("b"))
+            .put("codes", new JSONArray().put(7).put(8))));
+    assertThat(created.getBoolean("isError", true)).as(created.toString()).isFalse();
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+      final JSONObject matched = callTool("upsert_entity", new JSONObject()
+          .put("database", "graph")
+          .put("typeName", "SetListEntity")
+          .put("matchKeys", new JSONObject()
+              .put("name", "one")
+              .put("tags", new JSONArray().put("a").put("b"))
+              .put("codes", new JSONArray().put(7).put(8)))
+          .put("setProperties", new JSONObject().put("attempt", attempt)));
+      assertThat(matched.getBoolean("isError", true)).as(matched.toString()).isFalse();
+    }
+
+    assertThat(countOf("MATCH (n:SetListEntity) RETURN count(n) AS c")).isEqualTo(1);
+    assertThat(countOf("MATCH (n:SetListEntity) WHERE n.tags = ['a', 'b'] AND n.codes = [7, 8] AND n.attempt = 1 RETURN count(n) AS c")).isEqualTo(1);
+  }
+
   private int countOf(final String cypher) throws Exception {
     final JSONObject response = callTool("query", new JSONObject()
         .put("database", "graph")
