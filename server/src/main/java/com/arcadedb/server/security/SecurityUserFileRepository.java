@@ -277,7 +277,7 @@ public class SecurityUserFileRepository {
    * <p>
    * A blank line is not a record and is skipped (an empty line at the end of a hand-edited file used to make the whole file
    * unreadable). A line that is not a JSON object is reported with its number: the caller keeps a copy of the file as
-   * {@link #ERROR_FILE_NAME} and the message says which line to fix.
+   * {@link #ERROR_FILE_NAME} and the message says which line to fix, without quoting it.
    *
    * @throws IOException   if the file cannot be read
    * @throws JSONException if a line is not a JSON object, naming the line
@@ -289,7 +289,8 @@ public class SecurityUserFileRepository {
     if (file.exists()) {
       fileLastModified = file.lastModified();
 
-      try (final InputStreamReader is = new InputStreamReader(new FileInputStream(file));//
+      // THE CHARSET save() WRITES WITH, NOT THE PLATFORM DEFAULT: A USER NAME OUTSIDE ASCII MUST READ BACK AS IT WAS WRITTEN
+      try (final InputStreamReader is = new InputStreamReader(new FileInputStream(file), DatabaseFactory.getDefaultCharset());//
           final BufferedReader reader = new BufferedReader(is, BUFFER_SIZE)) {
         int lineNumber = 0;
         String line;
@@ -300,7 +301,10 @@ public class SecurityUserFileRepository {
           try {
             resultSet.add(new JSONObject(line));
           } catch (final JSONException e) {
-            throw new JSONException("Line " + lineNumber + " of '" + file.getName() + "' is not a JSON object (" + e.getMessage() + ")", e);
+            // NEITHER THE PARSER'S MESSAGE NOR THE PARSER'S EXCEPTION AS A CAUSE: BOTH QUOTE THE START OF THE LINE, WHICH IS A
+            // USER RECORD (NAME, SALT, THE START OF THE PASSWORD HASH), AND THIS EXCEPTION IS LOGGED WITH ITS STACK TRACE. THE
+            // LINE NUMBER IS ENOUGH TO FIND IT IN THE COPY KEPT AS ERROR_FILE_NAME
+            throw new JSONException("Line " + lineNumber + " of '" + file.getName() + "' is not a JSON object");
           }
         }
       }

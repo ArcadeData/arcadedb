@@ -183,4 +183,29 @@ class SecurityUserFileRepositoryTest {
     assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
         .hasMessageContaining("Line 4").hasMessageContaining(SecurityUserFileRepository.FILE_NAME);
   }
+
+  /**
+   * The exception of a line that cannot be parsed ends up in the server log with its stack trace, and a line of this file is a
+   * user record: neither the message nor a chained cause may quote it.
+   */
+  @Test
+  void aLineThatIsNotJsonIsReportedWithoutItsContent() throws Exception {
+    final List<JSONObject> users = users(1);
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(),
+        users.get(0) + "\n{\"name\":\"alice\",\"password\":\"PBKDF2WithHmacSHA256$65536$c2FsdA==$aGFzaA\n\"onlyAString\"\n");
+
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
+        .hasMessageContaining("Line 2").satisfies(e -> {
+          for (Throwable t = e; t != null; t = t.getCause())
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("alice").doesNotContain("PBKDF2").doesNotContain("c2FsdA");
+        });
+
+    // A LINE THAT IS VALID JSON BUT NOT AN OBJECT IS QUOTED BY THE PARSER TOO
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), users.get(0) + "\n\"onlyAString\"\n");
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
+        .hasMessageContaining("Line 2").satisfies(e -> {
+          for (Throwable t = e; t != null; t = t.getCause())
+            assertThat(String.valueOf(t.getMessage())).doesNotContain("onlyAString");
+        });
+  }
 }
