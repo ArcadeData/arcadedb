@@ -1027,6 +1027,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
       final TransactionContext committing = current.getLastTransaction();
+      // before the commit runs its after-commit callbacks, which can begin and end this context again (issue #15389)
+      current.handStatementsToOuterTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
         final Binary result = committing.commit();

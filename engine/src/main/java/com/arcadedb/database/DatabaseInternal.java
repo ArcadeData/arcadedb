@@ -133,6 +133,22 @@ public interface DatabaseInternal extends Database {
     return null;
   }
 
+  /**
+   * The statements begun in the transactions open on this thread, nested ones included (see
+   * {@link TransactionContext#getStatementsBegun()}): a statement run in a transaction nested in another is a statement of the
+   * outermost one too, which is the one the openCypher transaction clock belongs to (issue #15389). 0 without a transaction.
+   */
+  default int statementsBegunInTransaction() {
+    final DatabaseContext.DatabaseContextTL current = DatabaseContext.INSTANCE.getContextIfExists(getDatabasePath());
+    if (current == null)
+      return 0;
+    int begun = 0;
+    for (final TransactionContext tx : current.transactions)
+      if (tx.isActive())
+        begun += tx.getStatementsBegun();
+    return begun;
+  }
+
   default TransactionContext getTransaction() {
     final TransactionContext tx = getTransactionIfExists();
     if (tx == null)

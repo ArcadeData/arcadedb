@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
@@ -167,6 +168,23 @@ final class MatchStepBuilder {
     // The WHERE conjuncts a node step of this clause already decides on every row it passes on: a later node step does not take
     // them again, and the clause's filter applies only the rest (issue #11102). By identity: the conjuncts are the parsed nodes.
     final Set<BooleanExpression> pushedConjuncts = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    // The WHERE conjuncts that read only what the clauses before this one bound answer the same on every row the patterns produce from
+    // one input row: they filter the input rows, once each, before the patterns fan out, where the clause's filter evaluated them once
+    // per row produced (issues #15390, #15417)
+    if (!isOptional && stepBeforeMatch != null && matchClause.hasWhereClause()) {
+      final List<BooleanExpression> inputConjuncts = FilterPushdown.extractInputConjuncts(matchClause, boundVariables,
+          statement.isReadOnly());
+      if (!inputConjuncts.isEmpty()) {
+        BooleanExpression condition = null;
+        for (final BooleanExpression conjunct : inputConjuncts)
+          condition = condition == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, condition, conjunct);
+        final FilterPropertiesStep inputFilter = new FilterPropertiesStep(new WhereClause(condition), context);
+        inputFilter.setPrevious(currentStep);
+        currentStep = inputFilter;
+        pushedConjuncts.addAll(inputConjuncts);
+      }
+    }
 
     // Reorder independent (disconnected) comma-separated pattern parts so the expensive edge-bearing
     // component drives the Cartesian product as the outer loop regardless of the written order
