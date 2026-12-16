@@ -56,6 +56,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   // AccessSnapshot below for the invariant it carries.
   private volatile     AccessSnapshot access = NO_CONFIGURATION;
   private final        boolean     denyAll;
+  private volatile     RecordRules  recordRules;
   // #5269: fileIds already reported as "not yet in security configuration", to log that line at most once per file
   // instead of on every access (which used to flood the logs at thousands of lines/sec under write load).
   private final        Set<Integer> warnedNotRegisteredFiles = ConcurrentHashMap.newKeySet();
@@ -218,8 +219,6 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   /** The answer of {@link #hasRecordReadRules()} for one snapshot: found once per snapshot, in one volatile field so the two never disagree. */
   private record RecordRules(AccessSnapshot snapshot, boolean any) {
   }
-
-  private volatile RecordRules recordRules;
 
   @Override
   public boolean hasRecordReadRules() {
