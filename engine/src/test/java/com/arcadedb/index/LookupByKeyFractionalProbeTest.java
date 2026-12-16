@@ -116,6 +116,11 @@ class LookupByKeyFractionalProbeTest extends TestHelper {
     assertThat(keys(index.range(true, new Object[] { Double.NEGATIVE_INFINITY }, true, new Object[] { 4.5d }, true))).containsExactly(3, 4);
     assertThat(keys(index.range(true, new Object[] { 6.5d }, true, new Object[] { Double.POSITIVE_INFINITY }, true))).containsExactly(7);
     assertThat(keys(index.range(true, new Object[] { Double.POSITIVE_INFINITY }, true, null, true))).isEmpty();
+    // an open end on either side, in both directions
+    assertThat(keys(index.range(true, new Object[] { 4.5d }, true, null, true))).containsExactly(5, 6, 7);
+    assertThat(keys(index.range(true, null, true, new Object[] { 5.5d }, true))).containsExactly(3, 4, 5);
+    assertThat(keys(index.range(false, new Object[] { 5.5d }, true, null, true))).containsExactly(5, 4, 3);
+    assertThat(keys(index.range(false, null, true, new Object[] { 4.5d }, false))).containsExactly(7, 6, 5);
 
     assertThat(keys(index.iterator(true, new Object[] { 5.5d }, true))).containsExactly(6, 7);
     assertThat(keys(index.iterator(true, new Object[] { 5.5d }, false))).containsExactly(6, 7);
