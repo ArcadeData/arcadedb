@@ -3319,10 +3319,10 @@ public class LocalSchema implements Schema {
               MaterializedViewRefresher.fullRefresh(database, newView);
               saveConfiguration();
             } catch (final RuntimeException e) {
-              // The new mode (and on an upgrade the link, its index and the flag) are in the schema already, and the failed pass
-              // left the view in ERROR with a recovery full pass owed, persisted. The frame must still end normally: under HA a frame that throws ships
-              // nothing (RaftReplicatedDatabase.recordFileChanges), and the followers would lack the index file the leader's
-              // next pass writes pages of. The failure is reported once the frame is over
+              // The new mode (and on an upgrade the link, its index and the flag) are in the schema already, and the failed
+              // pass left the view in ERROR with a recovery full pass owed, persisted. The frame must still end normally: under
+              // HA a frame that throws ships nothing (RaftReplicatedDatabase.recordFileChanges), and the followers would lack
+              // the index file the leader's next pass writes pages of. The failure is reported once the frame is over
               passFailure.set(new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL"
                   + (upgrade ? " and carries the " + MaterializedViewPerRecordRefresher.SOURCE_RID + " link, but the full pass that "
                   + "writes the link on every row failed" : ", but the full pass that applies the changes made meanwhile failed")
@@ -3331,8 +3331,8 @@ public class LocalSchema implements Schema {
             }
           }
         } finally {
-          // Set up new refresh infrastructure, also after a failed upgrade or catch-up pass: the view then owes a recovery full pass, which
-          // the next commit hands to the scheduler, rather than being left with no listener at all
+          // Set up new refresh infrastructure, also after a failed upgrade or catch-up pass: the view then owes a recovery
+          // full pass, which the next commit hands to the scheduler, rather than being left with no listener at all
           if (newMode == MaterializedViewRefreshMode.INCREMENTAL)
             MaterializedViewBuilder.registerListeners(this, newView, newView.getSourceTypeNames());
           if (newMode == MaterializedViewRefreshMode.PERIODIC && newIntervalMs > 0)
