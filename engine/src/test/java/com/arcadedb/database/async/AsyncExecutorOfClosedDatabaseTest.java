@@ -20,7 +20,10 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.Test;
 
@@ -33,7 +36,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * {@code database.async()} on a database that is already closed used to create an executor and start its whole worker pool:
  * nothing is left to stop those daemon threads, so every such database leaked one worker per core. It is refused, as every
- * other operation on a closed database is.
+ * other operation on a closed database is (issue #14460, fixed by the closing gate of {@code LocalDatabase.getAsyncUnlessClosing()}
+ * added for #14191). These tests guard the fully closed state, after the close has returned.
  */
 class AsyncExecutorOfClosedDatabaseTest {
 
@@ -49,6 +53,50 @@ class AsyncExecutorOfClosedDatabaseTest {
       database.close();
 
       assertThatThrownBy(database::async).isInstanceOf(DatabaseIsClosedException.class);
+      assertThat(embedded(database).getAsyncIfExists()).isNull();
+      assertThat(workersOf(name)).isZero();
+    } finally {
+      FileUtils.deleteRecursively(new File(path));
+    }
+  }
+
+  @Test
+  void asyncOfADatabaseClosedForAReopenIsRefusedAsRetryableAndStartsNoWorker() {
+    final String name = "async-reopen-" + UUID.randomUUID();
+    final String path = "./target/databases/" + name;
+    FileUtils.deleteRecursively(new File(path));
+
+    try (final DatabaseFactory factory = new DatabaseFactory(path)) {
+      final Database database = factory.create();
+      database.getSchema().createDocumentType("T");
+      ((DatabaseInternal) database).closeForReopen();
+
+      assertThatThrownBy(database::async).isInstanceOf(DatabaseIsReopeningException.class);
+      assertThat(embedded(database).getAsyncIfExists()).isNull();
+      assertThat(workersOf(name)).isZero();
+    } finally {
+      FileUtils.deleteRecursively(new File(path));
+    }
+  }
+
+  /**
+   * The background-work entry point (the index compaction hook, which runs after the WAL point of no return where an exception
+   * fences the database) must get {@code null} on a closed database, never an exception, and must start no worker either.
+   */
+  @Test
+  void getAsyncUnlessClosingOfAClosedDatabaseAnswersNullWithoutThrowing() {
+    final String name = "async-unless-closing-" + UUID.randomUUID();
+    final String path = "./target/databases/" + name;
+    FileUtils.deleteRecursively(new File(path));
+
+    try (final DatabaseFactory factory = new DatabaseFactory(path)) {
+      final Database database = factory.create();
+      database.getSchema().createDocumentType("T");
+      final LocalDatabase local = embedded(database);
+      database.close();
+
+      assertThat(local.getAsyncUnlessClosing()).isNull();
+      assertThat(local.getAsyncIfExists()).isNull();
       assertThat(workersOf(name)).isZero();
     } finally {
       FileUtils.deleteRecursively(new File(path));
@@ -73,6 +121,10 @@ class AsyncExecutorOfClosedDatabaseTest {
     } finally {
       FileUtils.deleteRecursively(new File(path));
     }
+  }
+
+  private static LocalDatabase embedded(final Database database) {
+    return (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
   }
 
   private static long workersOf(final String databaseName) {
