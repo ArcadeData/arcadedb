@@ -709,14 +709,15 @@ div.dt-search {
   color: #fff !important;
   text-decoration: none;
   max-width: 100%;
-  transition: opacity 0.15s, transform 0.15s;
+  transition: box-shadow 0.15s, transform 0.15s;
   line-height: 1.3;
 }
 
-/* Darken rather than fade on hover: an opacity below 1 lets the page background bleed into the badge, which lifts it
-   toward white and drops the white text under 4.5:1 in the light theme (issue #15369). */
+/* Lift and shadow on hover, never change the colors: an opacity below 1 lets the page show through and lifts the badge
+   toward white, and a brightness filter dims the white text along with the background. Either one drops the text
+   under 4.5:1 on some palette entries (issue #15369). */
 .sidebar-badge:hover {
-  filter: brightness(0.9);
+  box-shadow: 0 2px 4px var(--shadow-dropdown);
   transform: translateY(-1px);
   text-decoration: none;
   color: #fff !important;

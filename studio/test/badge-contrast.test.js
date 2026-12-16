@@ -106,9 +106,14 @@ test("every sidebar type badge color keeps white text at 4.5:1", () => {
   assert.equal(cssDeclaration(badge, "color"), "#fff");
 });
 
-test("sidebar badge text is not faded by opacity, at rest or on hover", () => {
-  assert.equal(cssDeclaration(cssRule(css, ".sidebar-badge-count"), "opacity"), null);
-  assert.equal(cssDeclaration(cssRule(css, ".sidebar-badge:hover"), "opacity"), null);
+test("sidebar badge colors are not altered by opacity or a filter, at rest or on hover", () => {
+  // Both lower the contrast the palette test above measures: opacity blends the badge with the page, and a filter such
+  // as brightness() dims the white text together with the background.
+  for (const selector of [".sidebar-badge", ".sidebar-badge:hover", ".sidebar-badge-name", ".sidebar-badge-count"]) {
+    const rule = cssRule(css, selector);
+    assert.equal(cssDeclaration(rule, "opacity"), null, selector + " sets an opacity");
+    assert.equal(cssDeclaration(rule, "filter"), null, selector + " sets a filter");
+  }
 });
 
 test("the type category badge colors keep white text at 4.5:1", () => {
