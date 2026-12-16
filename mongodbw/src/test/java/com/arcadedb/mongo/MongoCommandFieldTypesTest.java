@@ -77,32 +77,72 @@ class MongoCommandFieldTypesTest extends BaseMongoServerTest {
         "{find: 'doc', singleBatch: null}", "{find: 'doc', allowDiskUse: 's'}", "{aggregate: 'doc', pipeline: [], cursor: 's'}",
         "{aggregate: 'doc', pipeline: [], cursor: {}, allowDiskUse: 5}", "{insert: 'doc', documents: 's'}", "{insert: 'doc', documents: [1]}",
         "{insert: 'doc', documents: [{_id: 5}], ordered: 's'}", "{update: 'doc', updates: 5}", "{update: 'doc', updates: [{q: {}, u: {$set: {a: 1}}}], ordered: []}",
-        "{delete: 'doc', deletes: {a: 1}}", "{delete: 'doc', deletes: [{q: {_id: 9}, limit: 1}], ordered: 5}" };
+        "{delete: 'doc', deletes: {a: 1}}", "{delete: 'doc', deletes: [{q: {_id: 9}, limit: 1}], ordered: 5}",
+        // the nulls mongod refuses: a document and an optional boolean have no null
+        "{find: 'doc', sort: null}", "{find: 'doc', projection: null}", "{find: 'doc', noCursorTimeout: null}", "{find: 'doc', allowDiskUse: null}",
+        "{find: 'doc', allowPartialResults: 's'}", "{find: 'doc', allowPartialResults: null}", "{aggregate: 'doc', pipeline: [], cursor: null}",
+        "{aggregate: 'doc', pipeline: [], cursor: {}, allowDiskUse: null}",
+        // a flag is a boolean or a number, the order of a batch a boolean only
+        "{aggregate: 'doc', pipeline: [], cursor: {}, bypassDocumentValidation: 's'}", "{insert: 'doc', documents: [{_id: 5}], bypassDocumentValidation: 's'}",
+        "{update: 'doc', updates: [{q: {}, u: {$set: {a: 1}}}], bypassDocumentValidation: []}", "{insert: 'doc', documents: [{_id: 5}], ordered: 1}",
+        "{update: 'doc', updates: [1]}", "{delete: 'doc', deletes: [1]}", "{count: 'doc', query: 's'}" };
     for (final String command : commands)
       assertCode(command, 14);
+    // nothing was written by a refused command
+    assertThat(database.getCollection("doc").countDocuments()).isEqualTo(1);
   }
 
   @Test
   void otherMistakesHaveTheirOwnCodes() {
-    assertCode("{insert: 'doc', documents: null}", 10065);
+    final MongoCommandException nullBatch = assertCode("{insert: 'doc', documents: null}", 10065);
+    assertThat(nullBatch.getErrorMessage()).isEqualTo("invalid parameter: expected an object (documents)");
+    assertCode("{update: 'doc', updates: null}", 10065);
+    assertCode("{delete: 'doc', deletes: null}", 10065);
+    assertCode("{insert: 'doc'}", 40414);
+    assertCode("{update: 'doc'}", 40414);
+    assertCode("{delete: 'doc'}", 40414);
     assertCode("{insert: 'doc', documents: []}", 16);
     assertCode("{update: 'doc', updates: []}", 16);
     assertCode("{delete: 'doc', deletes: []}", 16);
     assertCode("{find: 5}", 2);
+    assertCode("{find: null}", 2);
     assertCode("{insert: 5, documents: [{_id: 1}]}", 2);
+    assertCode("{update: 5, updates: [{q: {}, u: {$set: {a: 1}}}]}", 2);
+    assertCode("{delete: 5, deletes: [{q: {_id: 9}, limit: 1}]}", 2);
+    assertCode("{create: 5}", 2);
+    assertCode("{createIndexes: 5, indexes: [{key: {a: 1}, name: 'a_1'}]}", 2);
+    assertCode("{killCursors: 5, cursors: [NumberLong(1)]}", 2);
     assertCode("{count: 5}", 73);
+    // a number never named a collection: insert: 5 used to create the collection "5"
+    assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("5")).isFalse();
   }
 
   @Test
   void aNullIsTheFieldNotGivenWhereMongodReadsItSo() {
     assertThat(database.runCommand(Document.parse("{find: 'doc', skip: null, limit: null, batchSize: null}")).get("ok")).isEqualTo(1.0);
     assertThat(database.runCommand(Document.parse("{insert: 'doc', documents: [{_id: 7}], ordered: null}")).get("n")).isEqualTo(1);
+    assertThat(database.runCommand(Document.parse("{insert: 'doc', documents: [{_id: 8}], bypassDocumentValidation: null}")).get("n")).isEqualTo(1);
+    assertThat(database.runCommand(Document.parse("{update: 'doc', updates: [{q: {_id: 7}, u: {$set: {a: 2}}}], ordered: null}")).get("n")).isEqualTo(1);
+    assertThat(database.runCommand(Document.parse("{delete: 'doc', deletes: [{q: {_id: 7}, limit: 1}], ordered: null}")).get("n")).isEqualTo(1);
+    assertThat(database.runCommand(Document.parse("{count: 'doc', query: null}")).get("n")).isEqualTo(2);
   }
 
-  private void assertCode(final String command, final int code) {
+  @Test
+  void aFieldOfTheRightTypeIsStillAccepted() {
+    assertThat(database.runCommand(Document.parse(
+        "{find: 'doc', filter: {}, sort: {a: 1}, projection: {a: 1}, skip: 0, limit: NumberLong(5), batchSize: 5.0, singleBatch: true,"
+            + " noCursorTimeout: false, allowDiskUse: true, allowPartialResults: false}")).get("ok")).isEqualTo(1.0);
+    assertThat(database.runCommand(Document.parse("{insert: 'doc', documents: [{_id: 20}], ordered: false, bypassDocumentValidation: 1}")).get("n"))
+        .isEqualTo(1);
+    assertThat(database.runCommand(Document.parse("{aggregate: 'doc', pipeline: [], cursor: {}, allowDiskUse: false, bypassDocumentValidation: true}"))
+        .get("ok")).isEqualTo(1.0);
+  }
+
+  private MongoCommandException assertCode(final String command, final int code) {
     final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class, () -> database.runCommand(Document.parse(command)));
 
     assertThat(refused).as(command).isNotNull();
     assertThat(refused.getErrorCode()).as(command).isEqualTo(code);
+    return refused;
   }
 }
