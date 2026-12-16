@@ -28,6 +28,7 @@ import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
 import com.mongodb.MongoCredential;
 import com.mongodb.ServerAddress;
+import java.sql.SQLException;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -126,7 +127,7 @@ class FineGrainedAccessControlAdminIT extends ArcadeContainerTemplate {
             final java.sql.ResultSet rs = statement.executeQuery("SELECT name FROM Person ORDER BY name")) {
           while (rs.next())
             names.add(rs.getString(1));
-        } catch (final java.sql.SQLException e) {
+        } catch (final SQLException e) {
           throw new IllegalStateException(e);
         }
         return names;

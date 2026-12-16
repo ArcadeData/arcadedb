@@ -21,9 +21,11 @@ package com.arcadedb.security;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.index.IndexCursor;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -107,7 +109,7 @@ class FineGrainedPropertyAccessTest {
   /** How many entries the index over Indexed.ssn holds for {@code key}, read from the index itself. */
   private int indexEntries(final String key) {
     int count = 0;
-    final com.arcadedb.index.IndexCursor cursor = database.getSchema().getIndexByName("Indexed[ssn]").get(new Object[] { key });
+    final IndexCursor cursor = database.getSchema().getIndexByName("Indexed[ssn]").get(new Object[] { key });
     while (cursor.hasNext()) {
       cursor.next();
       ++count;
@@ -560,7 +562,7 @@ class FineGrainedPropertyAccessTest {
 
     // a mutable copy taken while the user could read the record is saved after a rule hides it: the write is refused as not found
     assertThatThrownBy(() -> database.transaction(() -> {
-      final com.arcadedb.database.MutableDocument copy = database.lookupByRID(hidden, true).asDocument().modify();
+      final MutableDocument copy = database.lookupByRID(hidden, true).asDocument().modify();
       PolicyTestUser.forDatabase(database).type("Person", ALL, denyPrivate).bind();
       copy.set("name", "hacked").save();
     })).isInstanceOf(RecordNotFoundException.class);

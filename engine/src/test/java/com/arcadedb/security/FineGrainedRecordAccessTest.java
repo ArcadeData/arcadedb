@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
@@ -383,7 +384,7 @@ class FineGrainedRecordAccessTest {
     assertThat(scalar("sql", "SELECT count(*) AS c FROM Post")).isEqualTo(2);
     assertThat(database.countType("Post", true)).isEqualTo(2);
     long inBuckets = 0;
-    for (final com.arcadedb.engine.Bucket b : database.getSchema().getType("Post").getBuckets(false))
+    for (final Bucket b : database.getSchema().getType("Post").getBuckets(false))
       inBuckets += database.countBucket(b.getName());
     assertThat(inBuckets).isEqualTo(2);
     assertThat(postBucket).isNotNull();

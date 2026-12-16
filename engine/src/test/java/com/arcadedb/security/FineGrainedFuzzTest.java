@@ -27,6 +27,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.IndexCursor;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -486,7 +487,7 @@ class FineGrainedFuzzTest {
         for (final Map<String, Object> rec : data.values())
           if (rec.get("k").equals(key))
             ++expected;
-        final com.arcadedb.index.IndexCursor cursor = db.getSchema().getIndexByName("F[k]").get(new Object[] { key });
+        final IndexCursor cursor = db.getSchema().getIndexByName("F[k]").get(new Object[] { key });
         int entries = 0;
         while (cursor.hasNext()) {
           cursor.next();

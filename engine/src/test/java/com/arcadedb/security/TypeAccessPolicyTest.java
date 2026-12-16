@@ -21,6 +21,8 @@ package com.arcadedb.security;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.serializer.json.JSONObject;
+import java.util.HashMap;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -228,11 +230,11 @@ class TypeAccessPolicyTest extends TestHelper {
     final TypeAccessPolicy p = policy(true, "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"*\"]}");
     final PropertyMask mask = p.maskOf(doc().set("a", 1));
     assertThat(mask.denyAll()).isTrue();
-    final java.util.Map<String, Object> map = new java.util.HashMap<>(java.util.Map.of("a", 1, "b", 2));
+    final Map<String, Object> map = new HashMap<>(Map.of("a", 1, "b", 2));
     mask.removeFrom(map);
     assertThat(map).isEmpty();
 
-    final java.util.Map<String, Object> again = new java.util.HashMap<>(java.util.Map.of("a", 1));
+    final Map<String, Object> again = new HashMap<>(Map.of("a", 1));
     HiddenProperties.removeFrom(HiddenProperties.HIDE_ALL, again);
     assertThat(again).isEmpty();
     assertThat(HiddenProperties.hides(HiddenProperties.HIDE_ALL, "anything")).isTrue();
