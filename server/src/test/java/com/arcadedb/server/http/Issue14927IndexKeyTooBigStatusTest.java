@@ -53,7 +53,8 @@ class Issue14927IndexKeyTooBigStatusTest extends BaseGraphServerTest {
       assertThat(response.body).contains("is too big to fit in a single page").contains("ValidationException");
     }
 
-    assertThat(command("SELECT count(*) AS c FROM Doc14927", null).body).as("nothing is stored").contains("\"c\":0");
+    // count(@rid) scans the records: count(*) answers from the cached counter of the bucket
+    assertThat(command("SELECT count(@rid) AS c FROM Doc14927", null).body).as("nothing is stored").contains("\"c\":0");
   }
 
   /** The same refusal raised by an index built over a value already stored, under the index builder's wrapper. */
