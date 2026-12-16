@@ -415,7 +415,11 @@ public final class SecurityHelper {
    */
   public static Collection<? extends DocumentType> readableTypes(final Database database, final SecurityDatabaseUser user) {
     final Collection<? extends DocumentType> types = database.getSchema().getTypes();
-    // a null user is answered yes by canAccessType for every type
+    // no bound user (embedded usage or an internal caller) reads every type: the schema's own collection is answered as it is, not a copy
+    // of it, so a walk over it stays lazy (a caller that stops the walk between two types, MCP get_schema, issue #10928, stops it there)
+    if (user == null)
+      return types;
+
     final List<DocumentType> readable = new ArrayList<>(types.size());
     for (final DocumentType type : types)
       if (canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD))

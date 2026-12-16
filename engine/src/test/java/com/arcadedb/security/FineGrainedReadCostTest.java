@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -68,7 +69,7 @@ class FineGrainedReadCostTest {
     person.createProperty("ssn", Type.STRING);
     person.createProperty("secret", Type.BOOLEAN);
     person.createProperty("k", Type.INTEGER);
-    database.getSchema().createEdgeType("Knows");
+    database.getSchema().createEdgeType("Knows").createProperty("hid", Type.BOOLEAN);
     database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Person", "k");
     database.transaction(() -> {
       MutableVertex previous = null;
@@ -76,7 +77,7 @@ class FineGrainedReadCostTest {
         final MutableVertex v = database.newVertex("Person").set("name", "n" + i).set("ssn", "s" + i).set("secret", i % 5 == 0)
             .set("k", 1).save();
         if (previous != null)
-          previous.newEdge("Knows", v);
+          previous.newEdge("Knows", v, "hid", false);
         previous = v;
       }
     });
@@ -139,6 +140,34 @@ class FineGrainedReadCostTest {
 
     assertThat(edgeScanReads()).isEqualTo(9);
     assertThat(reads.get()).isEqualTo(9);
+  }
+
+  /** The edge records read while {@code algo.wcc} builds its adjacency: counted by an after-read listener that only counts edges. */
+  private int edgeReadsOfWcc() {
+    final AtomicInteger edgeReads = new AtomicInteger();
+    database.getEvents().registerListener((AfterRecordReadListener) record -> {
+      if (record instanceof Edge)
+        edgeReads.incrementAndGet();
+      return record;
+    });
+    try (final ResultSet rs = database.query("opencypher", "CALL algo.wcc() YIELD node, componentId RETURN count(node) AS c")) {
+      rs.next();
+    }
+    return edgeReads.get();
+  }
+
+  @Test
+  void anAlgorithmReadsNoEdgeRecordOfATypeNoRecordRuleCanHide() {
+    // a rule on the vertices: the edges are not asked, their ends are the nodes the mapping holds
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SECRET).type("Knows", ALL).bind();
+    assertThat(edgeReadsOfWcc()).isZero();
+  }
+
+  @Test
+  void anAlgorithmStillReadsTheEdgeRecordsOfATypeCarryingARecordRule() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL).type("Knows", ALL,
+        "{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"hid\",\"operator\":\"=\",\"value\":true}}").bind();
+    assertThat(edgeReadsOfWcc()).isPositive();
   }
 
   @Test
