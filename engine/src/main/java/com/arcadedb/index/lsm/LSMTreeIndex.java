@@ -1540,7 +1540,9 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
       db.scanBucket(db.getSchema().getBucketById(metadata.associatedBucketId).getName(), record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
-        // what DocumentIndexer#addToIndex does, with the keys converted as the ones of a stored record (issue #15035)
+        // what DocumentIndexer#addToIndex does, with the keys converted as the ones of a stored record (issue #15035). Its
+        // isMaintainedInTransaction guard only turns away a COLUMNAR index, which this class never is, and the validity check of
+        // put() was made once at the start of the build
         final RID rid = record.getIdentity();
         db.getIndexer().forEachIndexKey(LSMTreeIndex.this, source,
             keys -> putConverted(normalizeKeysForBulkBuild(keys, rid), new RID[] { rid }));
