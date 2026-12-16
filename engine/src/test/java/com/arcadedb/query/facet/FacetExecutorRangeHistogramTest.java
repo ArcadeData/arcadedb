@@ -366,11 +366,12 @@ class FacetExecutorRangeHistogramTest extends TestHelper {
   }
 
   /**
-   * GROUP BY the Rome month. Formatted from the epoch milliseconds: a DATETIME reads back as a UTC wall-clock {@code LocalDateTime},
-   * which {@code format(pattern, zone)} renders as if it were already the zone's local time (no conversion).
+   * GROUP BY the Rome month. A DATETIME reads back as a UTC wall-clock {@code LocalDateTime}, which {@code format(pattern, zone)}
+   * converts into the zone. Not through {@code asDate()}: that is the UTC day of the instant (issue #14648), which near midnight is
+   * not the Rome day.
    */
   private Map<Object, Long> romeMonths(final String where) {
-    return groupBy("publishDate.asLong().asDate().format('yyyy-MM', 'Europe/Rome')",TYPE, and(where, "publishDate IS NOT NULL"), Map.of());
+    return groupBy("publishDate.format('yyyy-MM', 'Europe/Rome')",TYPE, and(where, "publishDate IS NOT NULL"), Map.of());
   }
 
   @Test
