@@ -440,7 +440,7 @@ public class Console {
         // THE SETTING NAMES ARE ASCII, SO THE CASE MUST FOLD IN ENGLISH: WITH A TURKISH DEFAULT LOCALE `LIMIT` WOULD NOT MATCH
         switch (key.toLowerCase(Locale.ENGLISH)) {
             case "limit" -> {
-                limit = Integer.parseInt(value);
+                limit = integerSetting(key, value);
                 outputLine(3, "Set new limit to %d", limit);
             }
             case "asyncmode" -> {
@@ -456,7 +456,7 @@ public class Console {
                 outputLine(3, "Set asyncMode to %s", asyncMode);
             }
             case "transactionbatchsize" -> {
-                transactionBatchSize = Integer.parseInt(value);
+                transactionBatchSize = integerSetting(key, value);
                 outputLine(3, "Set new transactionBatch to %d", transactionBatchSize);
             }
             case "language" -> {
@@ -470,15 +470,19 @@ public class Console {
                 outputLine(3, "Set expanded result set to %s", expandResultSet);
             }
             case "maxmultivalueentries" -> {
-                maxMultiValueEntries = Integer.parseInt(value);
+                maxMultiValueEntries = integerSetting(key, value);
                 outputLine(3, "Set maximum multi value entries to %d", maxMultiValueEntries);
             }
             case "verbose" -> {
-                verboseLevel = Integer.parseInt(value);
+                verboseLevel = integerSetting(key, value);
                 outputLine(3, "Set verbose level to %d", verboseLevel);
             }
             case "maxwidth" -> {
-                maxWidth = Integer.parseInt(value);
+                final int width = integerSetting(key, value);
+                // A WIDTH BELOW 1 CANNOT HOLD A TABLE: A NEGATIVE ONE FAILED WHILE THE ROWS WERE LAID OUT, ON EVERY LATER RESULT
+                if (width < 1)
+                    throw new ConsoleException("Invalid value for SET maxwidth: " + width + ", the width must be at least 1");
+                maxWidth = width;
                 outputLine(3, "Set maximum width to %d", maxWidth);
             }
             default -> {
@@ -488,6 +492,18 @@ public class Console {
         }
 
         flushOutput();
+    }
+
+    /**
+     * The integer a numeric {@code SET} value stands for, refused with a message that names the setting and the value instead of the
+     * bare {@code NumberFormatException} text.
+     */
+    private static int integerSetting(final String key, final String value) {
+        try {
+            return Integer.parseInt(value);
+        } catch (final NumberFormatException e) {
+            throw new ConsoleException("Invalid value for SET " + key + ": '" + value + "' is not an integer");
+        }
     }
 
     /**
