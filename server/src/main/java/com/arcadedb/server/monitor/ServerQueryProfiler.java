@@ -38,6 +38,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.Timer;
@@ -497,13 +498,14 @@ public class ServerQueryProfiler {
       // same second (a script that profiles one statement after the other) get a sequence number after the timestamp
       final String timestamp = LocalDateTime.now().format(DateUtils.FILE_NAME_TIMESTAMP_SECONDS);
       final byte[] content = results.toString(2).getBytes(StandardCharsets.UTF_8);
-      File file = new File(dir, "profiler-run-" + timestamp + ".json");
-      for (int sequence = 1; ; sequence++) {
+      File file;
+      for (int sequence = 0; ; sequence++) {
+        file = new File(dir, runFileName(timestamp, sequence));
         try {
           Files.write(file.toPath(), content, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
           break;
         } catch (final FileAlreadyExistsException e) {
-          file = new File(dir, "profiler-run-" + timestamp + "-" + sequence + ".json");
+          // TAKEN BY AN EARLIER RUN OF THE SAME SECOND: TRY THE NEXT SEQUENCE
         }
       }
 
@@ -514,6 +516,19 @@ public class ServerQueryProfiler {
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING, "Error saving profiler results to disk", e);
     }
+  }
+
+  /**
+   * The name of the run saved at {@code timestamp} with the given sequence within that second (issue #15050): the first run
+   * of a second has none, the next ones {@code _001}, {@code _002}, ... A run of one second can share its modification
+   * time with the others on a filesystem with a coarse one, and {@link #listSavedRuns()} and {@link #cleanOldFiles(File)}
+   * break that tie by name, so each name must sort after the one saved before it: '_' sorts after the '.' of the unsuffixed
+   * name, and the zero padding puts the tenth after the ninth.
+   */
+  static String runFileName(final String timestamp, final int sequence) {
+    if (sequence == 0)
+      return "profiler-run-" + timestamp + ".json";
+    return "profiler-run-" + timestamp + "_" + String.format(Locale.ROOT, "%03d", sequence) + ".json";
   }
 
   static void cleanOldFiles(final File dir) {

@@ -197,7 +197,7 @@ class ServerQueryProfilerTest extends StaticBaseServerTest {
     final List<Integer> totals = new ArrayList<>();
     for (int i = 0; i < savedRuns.length(); i++)
       totals.add(profiler.loadSavedRun(savedRuns.getJSONObject(i).getString("fileName")).getInt("totalQueries"));
-    assertThat(totals).as("every run keeps its own queries").containsExactlyInAnyOrder(3, 1, 2);
+    assertThat(totals).as("every run keeps its own queries, listed newest first").containsExactly(2, 1, 3);
   }
 
   @Test
