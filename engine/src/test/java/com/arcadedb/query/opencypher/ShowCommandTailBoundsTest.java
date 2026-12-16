@@ -243,4 +243,218 @@ class ShowCommandTailBoundsTest extends TestHelper {
   private ShowCommandTail.Table call(final String query) {
     return ShowCommandTail.apply(database, query, COMPONENT_FIELDS, COMPONENT_ROWS, Map.of());
   }
+
+  /*
+   * Regression for issue #7946: the YIELD/WHERE tail of a SHOW command was parsed and then dropped, so
+   * SHOW DATABASES WHERE name = $dbName - the Neo4j driver's own multi-database bootstrap check - answered with every database
+   * on the server whatever was bound to $dbName, and could never report that a database did not exist. The tail is applied by
+   * ShowCommandTail, which hands the rows back to the openCypher engine, so what a predicate means here is what it means in a
+   * query. These tests exercise it directly on a table of rows, which is what every SHOW command answered outside a query plan
+   * produces.
+   */
+  private static final List<String> TAIL_FIELDS = List.of("name", "type", "access", "default");
+
+  private static final List<List<Object>> TAIL_ROWS = List.of(
+      List.of("pipeshub_test", "standard", "read-write", true),
+      List.of("beer", "standard", "read-only", false),
+      List.of("system", "system", "read-write", false));
+
+  // Regression: #7946
+  @Test
+  void aWhereOnAParameterKeepsOnlyTheMatchingDatabase() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES WHERE name = $dbName", Map.of("dbName", "beer"));
+
+    assertThat(table.fields()).isEqualTo(TAIL_FIELDS);
+    assertThat(table.rows()).hasSize(1);
+    assertThat(table.rows().getFirst().getFirst()).isEqualTo("beer");
+  }
+
+  // Regression: #7946
+  /**
+   * The failure the issue is really about: the existence check must be able to answer "no".
+   */
+  @Test
+  void aWhereThatMatchesNothingAnswersNothing() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES WHERE name = $dbName",
+        Map.of("dbName", "totally_bogus_never_created_xyz"));
+
+    assertThat(table.fields()).isEqualTo(TAIL_FIELDS);
+    assertThat(table.rows()).isEmpty();
+  }
+
+  // Regression: #7946
+  @Test
+  void aCommandWithNoTailIsLeftAlone() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES", Map.of());
+
+    assertThat(ShowCommandTail.hasTail("SHOW DATABASES")).isFalse();
+    assertThat(table.fields()).isEqualTo(TAIL_FIELDS);
+    assertThat(table.rows()).isEqualTo(TAIL_ROWS);
+  }
+
+  // Regression: #7946
+  @Test
+  void aWhereMayUseAnyOperatorTheEngineHas() {
+    assertThat(applyTail("SHOW DATABASES WHERE name STARTS WITH 'pipes'", Map.of()).rows()).hasSize(1);
+    assertThat(applyTail("SHOW DATABASES WHERE type <> 'system'", Map.of()).rows()).hasSize(2);
+    assertThat(applyTail("SHOW DATABASES WHERE name IN ['beer', 'system']", Map.of()).rows()).hasSize(2);
+    assertThat(applyTail("SHOW DATABASES WHERE `default`", Map.of()).rows()).hasSize(1);
+  }
+
+  // Regression: #7946
+  @Test
+  void aYieldProjectsTheColumnsItNames() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES YIELD name, type", Map.of());
+
+    assertThat(table.fields()).containsExactly("name", "type");
+    assertThat(table.rows()).hasSize(3);
+    assertThat(table.rows().getFirst()).containsExactly("pipeshub_test", "standard");
+  }
+
+  // Regression: #7946
+  @Test
+  void aYieldRenamesWithAs() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES YIELD name AS db WHERE db = 'beer'", Map.of());
+
+    assertThat(table.fields()).containsExactly("db");
+    assertThat(table.rows()).hasSize(1);
+    assertThat(table.rows().getFirst()).containsExactly("beer");
+  }
+
+  // Regression: #7946
+  @Test
+  void aYieldHonoursOrderBySkipAndLimit() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES YIELD name ORDER BY name SKIP 1 LIMIT 1", Map.of());
+
+    assertThat(table.rows()).hasSize(1);
+    assertThat(table.rows().getFirst()).containsExactly("pipeshub_test");
+  }
+
+  // Regression: #7946
+  @Test
+  void aYieldMayBeFollowedByItsOwnReturn() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES YIELD name, type RETURN count(name) AS total", Map.of());
+
+    assertThat(table.fields()).containsExactly("total");
+    assertThat(table.rows()).hasSize(1);
+    assertThat(((Number) table.rows().getFirst().getFirst()).longValue()).isEqualTo(3L);
+  }
+
+  // Regression: #7946
+  @Test
+  void aYieldOfEverythingKeepsEveryColumn() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES YIELD * WHERE name = 'system'", Map.of());
+
+    assertThat(table.fields()).containsExactlyInAnyOrderElementsOf(TAIL_FIELDS);
+    assertThat(table.rows()).hasSize(1);
+  }
+
+  // Regression: #7946
+  /**
+   * A {@code WHERE} that appears inside a value is a value: the tail is found with the openCypher lexer, not by
+   * searching the text.
+   */
+  @Test
+  void aWhereInsideAStringLiteralIsNotATail() {
+    assertThat(ShowCommandTail.hasTail("SHOW DATABASES YIELD name WHERE name = 'where'")).isTrue();
+    assertThat(ShowCommandTail.hasTail("CALL dbms.components()")).isFalse();
+  }
+
+  // Regression: #7946
+  @Test
+  void aReturnMayOrderAndLimitTheProjection() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES YIELD name RETURN name ORDER BY name DESC LIMIT 2",
+        Map.of());
+
+    assertThat(table.fields()).containsExactly("name");
+    assertThat(table.rows()).hasSize(2);
+    assertThat(table.rows().getFirst()).containsExactly("system");
+  }
+
+  // Regression: #7946
+  /**
+   * A UNION is several commands, each with a tail of its own, and each answered separately by whoever produced its
+   * rows - the shape Neo4j Desktop sends to read the schema. There is no single table for a trailing clause to
+   * apply to, so the command is left exactly as it was answered before.
+   */
+  @Test
+  void aUnionIsLeftAlone() {
+    final String query = "CALL db.labels() YIELD label RETURN collect(label) AS result "
+        + "UNION CALL db.propertyKeys() YIELD propertyKey RETURN collect(propertyKey) AS result";
+
+    assertThat(ShowCommandTail.hasTail(query)).isFalse();
+    assertThat(ShowCommandTail.apply(database, query, TAIL_FIELDS, TAIL_ROWS, Map.of()).rows()).isEqualTo(TAIL_ROWS);
+  }
+
+  // Regression: #7946
+  /**
+   * The rows reach the rewritten query as a parameter bound to a synthetic variable, and neither name may be one
+   * the caller is already using: the parameter would be shadowed, and the variable would silently resolve to the
+   * synthetic binding instead of failing as an unknown variable.
+   */
+  @Test
+  void theSyntheticParameterAndVariableGiveWayToTheCallersOwn() {
+    final ShowCommandTail.Table byParameter = ShowCommandTail.apply(database, "SHOW DATABASES WHERE name = $__showRows",
+        TAIL_FIELDS, TAIL_ROWS, Map.of("__showRows", "beer"));
+    assertThat(byParameter.rows()).hasSize(1);
+    assertThat(byParameter.rows().getFirst().getFirst()).isEqualTo("beer");
+
+    // A tail naming the row variable must not see the synthetic binding: it is an unknown variable, refused like any
+    // other in a WHERE (it evaluated to null, matching no row, until the WHERE of a WITH was scope-checked). A tail that
+    // reached the rows would have matched every one of them.
+    assertThatThrownBy(() -> applyTail("SHOW DATABASES WHERE __showRow IS NOT NULL", Map.of()))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("UndefinedVariable");
+
+    // Backticks quote the same name, so a collision written that way counts as one too.
+    assertThatThrownBy(() -> applyTail("SHOW DATABASES WHERE `__showRow` IS NOT NULL", Map.of()))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("UndefinedVariable");
+  }
+
+  // Regression: #7946
+  /**
+   * A terminating semicolon is punctuation. Clients send it (the issue report's own repro does), and left in the
+   * tail it would be spliced into the middle of the rewritten query, right before its RETURN.
+   */
+  @Test
+  void aTerminatingSemicolonIsNotPartOfTheTail() {
+    final ShowCommandTail.Table table = applyTail("SHOW DATABASES WHERE name = $dbName;", Map.of("dbName", "beer"));
+
+    assertThat(table.fields()).isEqualTo(TAIL_FIELDS);
+    assertThat(table.rows()).hasSize(1);
+    assertThat(table.rows().getFirst().getFirst()).isEqualTo("beer");
+
+    assertThat(applyTail("SHOW DATABASES YIELD name ORDER BY name;", Map.of()).rows()).hasSize(3);
+  }
+
+  // Regression: #7946
+  /**
+   * DISTINCT belongs to the clause, not to the item after it, so the column it projects is still called name.
+   */
+  @Test
+  void aDistinctProjectionKeepsTheItemName() {
+    assertThat(applyTail("SHOW DATABASES YIELD type RETURN DISTINCT type", Map.of()).fields()).containsExactly("type");
+
+    // With no row to ask, the column list is the one derived from the query text - which is where DISTINCT would
+    // otherwise have been read as part of the name.
+    final ShowCommandTail.Table empty = applyTail("SHOW DATABASES YIELD name WHERE name = 'nope' RETURN DISTINCT name",
+        Map.of());
+    assertThat(empty.rows()).isEmpty();
+    assertThat(empty.fields()).containsExactly("name");
+  }
+
+  // Regression: #7946
+  /**
+   * A tail that cannot be parsed is a client error, and reaches the client as one instead of being swallowed
+   * along with the filtering it asked for.
+   */
+  @Test
+  void aBrokenTailIsReported() {
+    assertThatThrownBy(() -> applyTail("SHOW DATABASES WHERE name ==== 'beer'", Map.of()))
+        .isInstanceOf(CommandParsingException.class);
+  }
+
+  private ShowCommandTail.Table applyTail(final String query, final Map<String, Object> parameters) {
+    return ShowCommandTail.apply(database, query, TAIL_FIELDS, TAIL_ROWS, parameters);
+  }
+
 }
