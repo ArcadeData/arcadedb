@@ -36,6 +36,7 @@ import java.time.temporal.TemporalAdjusters;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.logging.Level;
+import java.util.zip.ZipFile;
 
 /**
  * Manages backup retention with support for both simple max-files and tiered retention policies.
@@ -62,8 +63,16 @@ public class BackupRetentionManager {
   /** How long a partial archive must have gone unwritten before it is taken for what a backup cut by a crash left. */
   static final long STALE_PARTIAL_MILLIS = TimeUnit.HOURS.toMillis(1);
 
-  private static final FilenameFilter PARTIAL_FILE_FILTER =
-      (dir, name) -> name.endsWith(".zip" + PARTIAL_SUFFIX) && name.contains("-backup-");
+  /**
+   * Any partial archive, whatever the name in front of the suffix. A complete archive is taken for a backup only under the
+   * default {@code <db>-backup-<timestamp>.zip} name, because the retention policy reads its age from that name; a partial one
+   * has no such reader. An on-demand backup may carry a name of the caller's own ({@code BACKUP DATABASE 'mybackup.zip'}), and
+   * the partial it leaves when it is killed is as unreachable as any other, so asking for the default name here left it on disk
+   * for good (issue #13533). Nor is the {@code .zip} extension required of that name ({@code BACKUP DATABASE 'nightly.bak'} and
+   * {@code BACKUP DATABASE 'nightly'} are accepted as they are), and the backup names its partial {@code <backupFile>.partial}
+   * whatever the backup file is called, so the suffix is the only thing that tells a partial archive apart (issue #15237).
+   */
+  private static final FilenameFilter PARTIAL_FILE_FILTER = (dir, name) -> name.endsWith(PARTIAL_SUFFIX);
 
   private final String                            backupDirectory;
   private final Map<String, DatabaseBackupConfig> databaseConfigs;
@@ -204,6 +213,19 @@ public class BackupRetentionManager {
    * trigger backup}, SQL {@code BACKUP DATABASE}) write partial archives whether or not auto-backup is enabled, and with it off
    * (the default) no retention runs, so this is the only thing that can remove what a crashed one left. The caller must hold the
    * database's BACKUP slot, which is what keeps it from running next to a backup of that database on this server.
+   * <p>
+   * Every file named {@code *.partial} in the directory is a candidate, not only one under the default archive name (issue
+   * #13533) and not only one whose name ends {@code .zip} (issue #15237): the directory is the one this server keeps the backups
+   * of that database in, and a backup given a name of its own writes its partial there too, named after whatever that name is.
+   * <p>
+   * A candidate that reads as a complete zip archive is kept (issue #15387). The suffix alone cannot tell a partial archive apart
+   * from a complete one the caller NAMED that way: 26.12.1 accepted {@code BACKUP DATABASE 'weekly.partial'}, so such archives can
+   * be on disk, and deleting one loses a backup no retention policy asked to remove. A backup cut by a crash never wrote the
+   * central directory, which the zip format puts at the end of the archive, so it does not read as one. The only crash that leaves
+   * a complete archive under the suffix is one between its last byte and its rename, and that archive is a complete backup too:
+   * keeping it loses nothing. Either way it is logged, for the operator to rename. An encrypted archive cannot be read either
+   * way and is still taken for a partial one: no caller name ends in the suffix since #15387, so only an archive written before
+   * can be one of those.
    *
    * @param dbBackupDir the backup directory of ONE database; a missing one is nothing to sweep
    *
@@ -217,8 +239,14 @@ public class BackupRetentionManager {
     int deleted = 0;
     final long staleBefore = System.currentTimeMillis() - STALE_PARTIAL_MILLIS;
     for (final File partial : partials) {
-      if (partial.lastModified() >= staleBefore)
+      if (partial.lastModified() >= staleBefore || !partial.isFile())
         continue;
+      if (isCompleteZipArchive(partial)) {
+        LogManager.instance().log(BackupRetentionManager.class, Level.WARNING,
+            "Kept '%s': its name ends in '%s', which marks the archive of a backup that did not complete, but it is a complete "
+                + "archive. Rename it so that it no longer ends in '%s'", partial.getName(), PARTIAL_SUFFIX, PARTIAL_SUFFIX);
+        continue;
+      }
       try {
         if (Files.deleteIfExists(partial.toPath())) {
           ++deleted;
@@ -231,6 +259,18 @@ public class BackupRetentionManager {
       }
     }
     return deleted;
+  }
+
+  /**
+   * Whether {@code file} is a zip archive whose central directory is readable. A writer cut before the end never wrote it, so a
+   * partial archive left by a crash is never one (issue #15387). Opening the archive reads its end only, not its entries.
+   */
+  static boolean isCompleteZipArchive(final File file) {
+    try (final ZipFile ignored = new ZipFile(file)) {
+      return true;
+    } catch (final IOException e) {
+      return false;
+    }
   }
 
   // Maximum number of backup files to process to prevent unbounded memory usage

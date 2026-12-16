@@ -36,7 +36,9 @@ public interface TriggerExecutor {
    *
    * @param database  The database instance
    * @param record    The current record being operated on
-   * @param oldRecord The original record (for UPDATE events only, null otherwise)
+   * @param oldRecord The record the update replaces, as it was read before the update assigned anything to it (for UPDATE events
+   *                  only, null otherwise). The update of a transaction is written when the transaction commits, so for a record
+   *                  updated more than once in a transaction it is the content stored before the transaction, every time
    * @return true to continue the operation, false to abort it
    */
   boolean execute(Database database, Record record, Record oldRecord);

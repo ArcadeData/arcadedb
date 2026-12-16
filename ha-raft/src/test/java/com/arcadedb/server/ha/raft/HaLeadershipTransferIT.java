@@ -197,6 +197,11 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
       final RaftHAServer exLeader = getRaftPlugin(exLeaderIndex).getRaftHAServer();
       final RaftPeerId exLeaderId = exLeader.getLocalPeerId();
 
+      // A leader elected by the previous round has heard from no follower yet, so it has no candidate to hand off to
+      // and falls back to the bare step-down, whose election may re-elect it. That is the documented answer (false),
+      // not the hand-off this round measures.
+      awaitHandOffCandidate(exLeader, "round " + round);
+
       assertThat(exLeader.transferLeadership(10_000))
           .as("round %d: the no-target transfer must report a handoff", round).isTrue();
 
@@ -363,6 +368,10 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
       final JSONArray alerts = ClusterAlerts.scan(getServer(replacingIndex), replacingSm);
       assertThat(alerts.toString()).contains("leader-replacing-database");
 
+      // The leader just elected has heard from no follower yet. A hand-off asked now finds no candidate, backs off for
+      // 10 s, and with the health check off in this fixture nothing asks again.
+      awaitHandOffCandidate(replacingRaft, "the replacing leader");
+
       // The health tick's hook (RaftHAServer is the monitor's target) hands leadership to a peer.
       replacingRaft.handOffLeadershipWhileReplacingDatabase();
       Awaitility.await("leadership leaves the replacing node").atMost(30, TimeUnit.SECONDS)
@@ -517,5 +526,16 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
   }
 
   private record HttpResult(int code, String body) {
+  }
+
+  /**
+   * Waits until {@code leader} has a peer its hand-off would pick: the same screen {@link RaftClusterManager} applies
+   * (lag, stalled, proven reachable, no service gap). A leader has none until a follower answered it, which is right
+   * after the election these tests make.
+   */
+  private static void awaitHandOffCandidate(final RaftHAServer leader, final String what) {
+    Awaitility.await(what + ": the leader has a peer to hand off to").atMost(30, TimeUnit.SECONDS)
+        .pollInterval(50, TimeUnit.MILLISECONDS).until(() -> !StepDownTargets.selectStepDownTargets(leader.getLivePeers(),
+            leader.getLocalPeerId(), leader.getClusterMonitor(), leader.handoffReachablePeers()).isEmpty());
   }
 }

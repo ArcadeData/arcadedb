@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests for WITH and UNWIND clauses in native OpenCypher implementation.
@@ -754,6 +755,46 @@ class WithAndUnwindTest {
     } finally {
       db.drop();
       FileUtils.deleteRecursively(new File(isolatedDbPath));
+    }
+  }
+
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/14026
+   * A WITH item that is not *, a variable or a map projection of one must be aliased, as in Neo4j: it used to be accepted and its column
+   * silently dropped.
+   */
+  @Test
+  @Order(64)
+  void unaliasedWithExpressionIsRefused_Issue14026() {
+    for (final String tail : new String[] { "WITH n.age RETURN 1 AS x", "WITH n.age + 1 RETURN 1 AS x", "WITH 's1' RETURN 1 AS x",
+        "WITH 1 RETURN 1 AS x", "WITH $p RETURN 1 AS x", "WITH count(n) RETURN 1 AS x", "WITH n, n.age RETURN 1 AS x",
+        "WITH DISTINCT n.age RETURN 1 AS x", "WITH [n.age] RETURN 1 AS x", "WITH n:Person RETURN 1 AS x",
+        "WITH n.age ORDER BY n.age RETURN 1 AS x", "WITH [x IN [1] | x] RETURN 1 AS x" })
+      assertThatThrownBy(() -> firstX("MATCH (n:Person {name: 'Alice'}) " + tail)).as(tail).hasMessageContaining("must be aliased");
+  }
+
+  @Test
+  @Order(65)
+  void variableMapProjectionStarAndAliasedWithItemsAreAccepted_Issue14026() {
+    for (final String tail : new String[] { "WITH n RETURN 1 AS x", "WITH (n) RETURN 1 AS x", "WITH `n` RETURN 1 AS x",
+        "WITH n {.age} RETURN 1 AS x", "WITH * RETURN 1 AS x", "WITH n, n.age AS a RETURN 1 AS x", "WITH n AS m RETURN 1 AS x",
+        "WITH n.age AS a, count(*) AS c WITH a, c RETURN 1 AS x", "WITH n LIMIT 1 WITH n RETURN 1 AS x" })
+      assertThat(firstX("MATCH (n:Person {name: 'Alice'}) " + tail)).as(tail).isEqualTo(1L);
+  }
+
+  @Test
+  @Order(66)
+  void unaliasedWithExpressionIsRefusedInsideUnionBranchesAndSubqueries_Issue14026() {
+    for (final String query : new String[] {
+        "MATCH (n:Person) WITH n.age RETURN 1 AS x UNION MATCH (n:Person) WITH n RETURN 1 AS x",
+        "MATCH (n:Person) WITH n RETURN 1 AS x UNION ALL MATCH (n:Person) WITH n.age RETURN 1 AS x",
+        "CALL { MATCH (n:Person) WITH n.age RETURN 1 AS y } RETURN y AS x" })
+      assertThatThrownBy(() -> firstX(query)).as(query).hasMessageContaining("must be aliased");
+  }
+
+  private static Object firstX(final String query) {
+    try (final ResultSet rs = database.query("opencypher", query, Map.of("p", 1))) {
+      return rs.hasNext() ? ((Number) rs.next().getProperty("x")).longValue() : null;
     }
   }
 }
