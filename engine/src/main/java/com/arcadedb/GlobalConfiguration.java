@@ -826,7 +826,17 @@ public enum GlobalConfiguration {
   COMMIT_LOCK_TIMEOUT("arcadedb.commitLockTimeout", SCOPE.DATABASE, "Timeout in ms to lock resources during commit", Long.class,
       5000),
 
-  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE, "Number of retries in case of MVCC exception", Integer.class, 3),
+  /**
+   * Read with two meanings (issue #14937). As the total number of executions, the first one included, by
+   * {@code Database.transaction()} (LocalDatabase and RemoteDatabase) and by the auto-commit retry of the HTTP handler, gRPC,
+   * Bolt and the Cypher and Gremlin engines. As the number of retries after the first run by the asynchronous executor
+   * ({@code DatabaseAsyncTransaction} and the batch replay of {@code DatabaseAsyncExecutorImpl.commitBatch}), by the apply
+   * retry of a replicated transaction ({@code EntryApplyRetry}) and by the re-read of a multi-page record
+   * ({@code LocalBucket.loadMultiPageRecord}).
+   */
+  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE,
+      "Retry budget in case of MVCC exception. Transactions run by the API or a server request count every execution: 3 means the first run and at most two retries, a value below 1 runs once. The asynchronous executor and the internal replays (HA apply, multi-page record re-read) count the retries after the first run: 3 means up to four runs",
+      Integer.class, 3),
 
   TX_RETRY_DELAY("arcadedb.txRetryDelay", SCOPE.DATABASE,
       "Cap in milliseconds on the random wait before the next transaction retry (issue #5587: exponential backoff with full jitter, min(this cap, TX_RETRY_DELAY_BASE * 2^attempt)). Helpful in case of high concurrency on the same pages (multi-thread insertion over the same bucket). Set to 0 to disable the delay entirely",
