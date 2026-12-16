@@ -963,8 +963,47 @@ public enum Type {
       text.append(mapText(map));
     else if (canonicalNumbers && (element instanceof Double || element instanceof Float || element instanceof BigDecimal))
       text.append(canonicalNumberKey(element));
+    else if (element instanceof Document document && hasRecordText(document))
+      recordText(text, document);
     else
       text.append(element);
+  }
+
+  /** Whether {@link #recordText} spells this document: a saved record, or an embedded document. */
+  private static boolean hasRecordText(final Document document) {
+    return document.getIdentity() != null || document instanceof EmbeddedDocument;
+  }
+
+  /**
+   * The text of a record as the STRING key of an index (issue #13414), the same whether a mutable or an immutable document holds
+   * it, which their {@code toString()} are not: an insert keys the mutable document it writes, while an update, a delete, a
+   * rebuild and CHECK DATABASE key the document read back from the stored record, so the two spellings left entries that no
+   * removal found and that the check reported as stale.
+   * <ul>
+   *   <li>a saved record is a link, named by its identity ({@code #3:0}), which is what the stored record holds for it;</li>
+   *   <li>an embedded document is its content, spelled as the mutable one always spelled it, so the entries an insert wrote
+   *   before keep their key: {@code @Emb[x=0,tags=[a, b]]}, the properties in the order the record stores them. An array is its
+   *   content, nested lists, maps and records are written by the same rules.</li>
+   * </ul>
+   */
+  private static StringBuilder recordText(final StringBuilder text, final Document document) {
+    final RID identity = document.getIdentity();
+    if (identity != null)
+      return text.append(identity);
+
+    final String typeName = document.getTypeName();
+    if (typeName != null)
+      text.append('@').append(typeName);
+    text.append('[');
+    boolean first = true;
+    for (final Map.Entry<String, Object> entry : document.propertiesAsMap().entrySet()) {
+      if (!first)
+        text.append(',');
+      first = false;
+      text.append(entry.getKey()).append('=');
+      appendElement(text, entry.getValue(), false);
+    }
+    return text.append(']');
   }
 
   /**
@@ -1036,6 +1075,10 @@ public enum Type {
         // A zoned datetime keeps the text form Cypher gave it before it had a native type (issue #8572)
         if (value instanceof ZonedDateTime zoned)
           return new CypherDateTime(zoned).toString();
+        // A record is one text whichever class holds it: the mutable document an insert keys and the one read back from the stored
+        // record that an update, a delete and CHECK DATABASE key spell it differently with toString() (issue #13414)
+        if (value instanceof Document document && hasRecordText(document))
+          return recordText(new StringBuilder(), document).toString();
         return value.toString();
       }
       else if (value instanceof Binary binary && targetClass.isAssignableFrom(byte[].class))
