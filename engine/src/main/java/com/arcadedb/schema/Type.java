@@ -28,6 +28,7 @@ import com.arcadedb.database.ImmutableEmbeddedDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ValueOutOfRangeException;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -3039,6 +3040,13 @@ public enum Type {
         entries.put(entry.getKey(), normalizeForKey(entry.getValue()));
       return entries;
     }
+    // A lightweight edge, as a record or as the row that holds one, keys as the relationship it is: two parallel lightweight edges
+    // of one type over the same ordered pair share their RID but are two relationships, as SELECT DISTINCT and openCypher tell them
+    // apart (issues #10008, #12132, #14858). Any other record keeps itself as its key
+    if (value instanceof Identifiable identifiable)
+      return identifiable.getIdentity() instanceof LightEdgeRID light ? light.distinctKey() : value;
+    if (value instanceof Result result && result.isElement() && result.getElement().get().getIdentity() instanceof LightEdgeRID light)
+      return light.distinctKey();
     if (value.getClass().isArray()) {
       if (value instanceof Object[] objects) {
         final List<Object> items = new ArrayList<>(objects.length);
