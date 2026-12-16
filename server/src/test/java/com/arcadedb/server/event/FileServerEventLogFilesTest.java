@@ -82,7 +82,9 @@ class FileServerEventLogFilesTest extends StaticBaseServerTest {
     assertThat(listed).hasSize(10);
     for (final File f : onDisk)
       assertThat(listed).as("every file on disk is listed").contains(f.getName());
-    assertThat(listed).as("the current file, the one with the highest counter").contains(
-        listed.stream().map(String::valueOf).filter(n -> n.endsWith(".12.jsonl")).findFirst().orElse("none"));
+    assertThat(listed.getFirst()).as("the current file, the one with the highest counter, is listed first").asString()
+        .endsWith(".12.jsonl");
+    assertThat(new File(ROOT + "/log/server-event-log-20200101-000000.2.jsonl")).as("the oldest ones are deleted").doesNotExist();
+    assertThat(new File(ROOT + "/log/server-event-log-20200101-000000.3.jsonl")).as("the newest ten are kept").exists();
   }
 }

@@ -87,7 +87,6 @@ public class FileServerEventLog implements ServerEventLog {
           }
         }
       }
-
     }
 
     // ASSIGN THE NEXT NUMBER
