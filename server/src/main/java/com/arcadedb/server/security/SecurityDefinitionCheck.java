@@ -23,75 +23,122 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.List;
 
 /**
- * Shape checks of the permission documents a caller hands to the security endpoints: the {@code types} of the group definitions of
+ * Shape checks of the permission documents a caller hands to the security endpoints: the group definitions of
  * {@code POST /api/v1/server/groups}, the per-database group lists of {@code POST/PUT /api/v1/server/users} and the
  * {@code permissions} of an API token.
  * <p>
  * They are shape checks, not semantic ones: a type or a group that does not exist yet is allowed, because it may be created
  * later. What is refused is what the permission evaluator cannot read: an access verb outside the ones the engine defines, an
- * access list that is not a list of strings, a group list holding anything but names. Such a document was stored as it came
- * and then failed every request evaluated against it ({@link NullPointerException}, {@link ArrayStoreException} or a
+ * access list that is missing or is not a list of strings, a group list holding anything but names. Such a document was stored
+ * as it came and then failed every request evaluated against it ({@link NullPointerException}, {@link ArrayStoreException} or a
  * {@code JSONException} that the HTTP layer reports as an "Invalid JSON payload" of a request that was well formed).
+ * <p>
+ * This is the single home of the access names, so the routes that store a document and the messages they answer cannot drift
+ * apart. The evaluator ({@link ServerSecurityDatabaseUser}, {@link ServerSecurityUser}) does not rely on these checks: a
+ * document can also come from a hand-edited file or from a release that did not check it, and there the unreadable part
+ * grants nothing.
  * <p>
  * Every method returns the complaint, or {@code null} when the document can be read.
  */
 public final class SecurityDefinitionCheck {
-  /** The record-level verbs of a type's {@code access} list, as {@code ServerSecurityDatabaseUser} reads them. */
-  private static final List<String> TYPE_ACCESS = List.of("createRecord", "readRecord", "updateRecord", "deleteRecord");
+  /**
+   * The record-level access names a group's {@code types} or a token's permissions may carry: the four the permission map
+   * reads.
+   */
+  public static final List<String> RECORD_ACCESS_NAMES = List.of("createRecord", "readRecord", "updateRecord", "deleteRecord");
 
-  /** The database-level verbs of a token's {@code database} list. */
-  private static final List<String> DATABASE_ACCESS = Arrays.stream(SecurityDatabaseUser.DATABASE_ACCESS.values())
+  /**
+   * The database-level access names a group or a token may carry: the ones the engine knows, the same the built-in
+   * {@code admin} group carries.
+   */
+  public static final List<String> DATABASE_ACCESS_NAMES = Arrays.stream(SecurityDatabaseUser.DATABASE_ACCESS.values())
       .map(access -> access.name).toList();
 
   private SecurityDefinitionCheck() {
   }
 
   /**
-   * The permissions of an API token: {@code types} is an object of objects whose {@code access} lists name record-level verbs,
-   * and {@code database} is a list of database-level verbs. A type without an {@code access} list grants nothing and is allowed.
+   * The permissions of an API token: {@code types} is an object of objects, each carrying the {@code access} list of
+   * record-level verbs, and {@code database} is a list of database-level verbs.
+   * <p>
+   * The {@code access} list of a type is required, as it is for a group: the token's {@code types} become the types of the
+   * group the token is evaluated as, so a type without it is the same document the evaluator could not read.
    */
   public static String tokenPermissionsProblem(final JSONObject permissions) {
     if (permissions.has("types")) {
-      final String problem = typesProblem(permissions.get("types"), "permissions.types", false);
+      final String problem = typesProblem(permissions.get("types"), "permissions.types");
       if (problem != null)
         return problem;
     }
 
     if (permissions.has("database")) {
-      if (!(permissions.get("database") instanceof JSONArray))
+      if (!(permissions.get("database") instanceof final JSONArray database))
         return "'permissions.database' must be a JSON array";
-      return accessProblem((JSONArray) permissions.get("database"), "permissions.database", DATABASE_ACCESS);
+
+      for (int i = 0; i < database.length(); i++) {
+        final Object value = database.get(i);
+        if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
+          return "Invalid access value '" + value + "' in permissions.database. Valid values: " + DATABASE_ACCESS_NAMES;
+      }
     }
 
     return null;
   }
 
   /**
-   * The {@code types} of a group definition: an object of objects, each carrying the {@code access} list of record-level verbs
-   * that the permission evaluator reads without a default. The database-level {@code access} list is checked where the group is
-   * saved (issue #14077).
+   * A group definition: its database-level {@code access} list (issue #14077) and its {@code types}, an object of objects each
+   * carrying the {@code access} list of record-level verbs. Both keys are optional, a type entry's {@code access} is not.
    */
-  public static String groupTypesProblem(final JSONObject group) {
-    return group.has("types") ? typesProblem(group.get("types"), "types", true) : null;
+  public static String groupProblem(final JSONObject group) {
+    if (group.has("access")) {
+      if (!(group.get("access") instanceof final JSONArray access))
+        return "'access' must be a JSON array";
+
+      final String problem = groupDatabaseAccessProblem(access);
+      if (problem != null)
+        return problem;
+    }
+
+    return group.has("types") ? typesProblem(group.get("types"), "types") : null;
+  }
+
+  /**
+   * The database-level access names of a group.
+   * <p>
+   * The names are read as they are written, so a name outside the known ones is a caller mistake - and a silent one: the group
+   * was stored as it was written, listed back as a valid group, and only failed when it was used (issue #14077).
+   * <p>
+   * The record-level accesses belong under the group's {@code types} key, and the database-level ones under {@code access}:
+   * saying {@code "read"} under {@code access} is the natural mistake, so the message says where the name belongs.
+   */
+  private static String groupDatabaseAccessProblem(final JSONArray access) {
+    for (int i = 0; i < access.length(); i++) {
+      // NOT getString(): it answers a JSON object or a null with a JSONException about the array position, and turns a
+      // number into its text. Anything that is not one of the known names is the same mistake and gets the same message
+      final Object value = access.get(i);
+      if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
+        return "Unknown database access '" + value + "': the allowed values are " + String.join(", ", DATABASE_ACCESS_NAMES)
+            + ". The record-level accesses (" + String.join(", ", RECORD_ACCESS_NAMES)
+            + ") belong under the 'types' key of the group";
+    }
+    return null;
   }
 
   /**
    * The {@code databases} of a user: an object whose values name the groups the user holds on that database, as a single name
    * or as a list of names.
+   *
+   * @param databases the value of the {@code databases} key
    */
-  public static String userDatabasesProblem(final JSONObject userConfiguration) {
-    if (!userConfiguration.has("databases"))
-      return null;
-
-    if (!(userConfiguration.get("databases") instanceof final JSONObject databases))
+  public static String userDatabasesProblem(final Object databases) {
+    if (!(databases instanceof final JSONObject databasesObject))
       return "'databases' must be a JSON object";
 
-    for (final String database : databases.keySet()) {
-      final Object groups = databases.get(database);
+    for (final String database : databasesObject.keySet()) {
+      final Object groups = databasesObject.get(database);
       if (groups instanceof String)
         continue;
       if (!(groups instanceof final JSONArray list))
@@ -103,7 +150,7 @@ public final class SecurityDefinitionCheck {
     return null;
   }
 
-  private static String typesProblem(final Object types, final String where, final boolean accessRequired) {
+  private static String typesProblem(final Object types, final String where) {
     if (!(types instanceof final JSONObject typesObject))
       return "'" + where + "' must be a JSON object";
 
@@ -111,27 +158,17 @@ public final class SecurityDefinitionCheck {
       if (!(typesObject.get(typeName) instanceof final JSONObject type))
         return "'" + where + "." + typeName + "' must be a JSON object";
 
-      if (!type.has("access")) {
-        if (accessRequired)
-          return "'" + where + "." + typeName + ".access' is required and must be a JSON array";
-        continue;
-      }
+      if (!type.has("access"))
+        return "'" + where + "." + typeName + ".access' is required and must be a JSON array";
 
       if (!(type.get("access") instanceof final JSONArray access))
         return "'" + where + "." + typeName + ".access' must be a JSON array";
 
-      final String problem = accessProblem(access, where + "." + typeName, TYPE_ACCESS);
-      if (problem != null)
-        return problem;
-    }
-    return null;
-  }
-
-  private static String accessProblem(final JSONArray access, final String where, final Collection<String> valid) {
-    for (int i = 0; i < access.length(); i++) {
-      final Object value = access.get(i);
-      if (!(value instanceof String name) || !valid.contains(name))
-        return "Invalid access value '" + value + "' in " + where + ". Valid values: " + valid;
+      for (int i = 0; i < access.length(); i++) {
+        final Object value = access.get(i);
+        if (!(value instanceof String) || !RECORD_ACCESS_NAMES.contains(value))
+          return "Invalid access value '" + value + "' in " + where + "." + typeName + ". Valid values: " + RECORD_ACCESS_NAMES;
+      }
     }
     return null;
   }

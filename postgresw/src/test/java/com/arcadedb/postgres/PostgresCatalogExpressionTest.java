@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -238,6 +239,48 @@ class PostgresCatalogExpressionTest {
     assertThat(evaluate("abs(-3)")).isEqualTo(3.0d);
     assertThat(evaluate("lower(description)")).isNull();
     assertThat(evaluate("lower(nosuchcolumn)")).isSameAs(PostgresCatalogExpression.UNKNOWN);
+  }
+
+  /** The lengths a resolver is charged for, in the order the expression asks for them, before the text each is the length of exists. */
+  private static List<Long> charged(final String expression) {
+    final List<Long> charged = new ArrayList<>();
+    final PostgresCatalogExpression parsed = PostgresCatalogExpression.parse(PostgresCatalogToken.tokenize(expression));
+    assertThat(parsed).as("expression did not parse: %s", expression).isNotNull();
+    parsed.evaluate(new TestResolver() {
+      @Override
+      public void building(final long characters) {
+        charged.add(characters);
+      }
+    });
+    return charged;
+  }
+
+  @Test
+  void aTextAFunctionBuildsIsChargedForItsLength() {
+    assertThat(charged("nspname || relname")).containsExactly(11L);
+    assertThat(charged("concat(nspname, '/', relname)")).containsExactly(4L, 1L, 7L);
+    assertThat(charged("lower(relname)")).containsExactly(7L);
+    assertThat(charged("upper(relname)")).containsExactly(7L);
+    assertThat(charged("trim('  x  ')")).containsExactly(1L);
+    assertThat(charged("substring(relname, 2, 3)")).containsExactly(3L);
+    // a call that is no text longer than the one it is given is charged for the length of that one
+    assertThat(charged("replace(relname, 'Art', 'x')")).containsExactly(7L);
+    // one occurrence of 'e' becomes three characters; an empty text is found before every character and after the last
+    assertThat(charged("replace(relname, 'e', 'eee')")).containsExactly(9L);
+    assertThat(charged("replace(relname, '', '-')")).containsExactly(15L);
+    // nested, each call is charged for the text it makes: the text of the call inside is the one the call around it reads
+    assertThat(charged("replace(replace(relname, 'e', 'eee'), 'e', 'eee')")).containsExactly(9L, 15L);
+  }
+
+  @Test
+  void aTextAFunctionDoesNotBuildIsNotCharged() {
+    assertThat(charged("trim('x')")).isEmpty();
+    assertThat(charged("lower('x')")).isEmpty();
+    assertThat(charged("upper(relkind) = 'R'")).containsExactly(1L);
+    assertThat(charged("nspname || description")).isEmpty();
+    assertThat(charged("length(relname)")).isEmpty();
+    assertThat(charged("replace(description, 'a', 'b')")).isEmpty();
+    assertThat(charged("relname")).isEmpty();
   }
 
   @Test

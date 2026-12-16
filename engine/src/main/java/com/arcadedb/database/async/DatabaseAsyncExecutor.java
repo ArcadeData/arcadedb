@@ -112,9 +112,10 @@ public interface DatabaseAsyncExecutor {
   void command(String language, String query, AsyncResultsetCallback callback, Map<String, Object> args);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback} in the overload below), every other bucket is still scanned to completion and the
@@ -129,9 +130,10 @@ public interface DatabaseAsyncExecutor {
   void scanType(String typeName, boolean polymorphic, DocumentCallback callback);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback}), every other bucket is still scanned to completion and the failure is then
@@ -310,6 +312,15 @@ public interface DatabaseAsyncExecutor {
   /**
    * Schedules the request to creates a new edge between two vertices specifying the key/value pairs to lookup for both source and destination vertices. The direction of the edge is from source
    * to destination. This API is useful for bulk import of edges.
+   * <p>
+   * With {@code createVertexIfNotExist} true every call is serialized on ONE worker, whatever the parallel level: the lookup, the
+   * creation of the missing vertices and the creation of the edge run in that worker's transaction, so a key named by several calls
+   * gets one vertex. This holds among these calls only. A vertex of the same key created concurrently through any other API (the
+   * synchronous one, {@code createRecord()}, a command) can still be created twice: only a UNIQUE index on the key protects from that.
+   * The lookup happens after this method returned, so the key and value arrays and the properties must not be modified afterwards.
+   * <p>
+   * With {@code createVertexIfNotExist} false the keys are looked up on the calling thread, among the committed records and the ones of
+   * its own transaction, and a missing vertex raises a {@code RecordNotFoundException} here.
    *
    * @param sourceVertexType          Source vertex type name
    * @param sourceVertexKeyName       Source vertex key
@@ -338,6 +349,10 @@ public interface DatabaseAsyncExecutor {
   /**
    * Schedules the request to creates a new edge between two vertices specifying the key/value pairs to lookup for both source and destination vertices. The direction of the edge is from source
    * to destination. This API is useful for bulk import of edges.
+   * <p>
+   * With {@code createVertexIfNotExist} true every call is serialized on one worker: see
+   * {@link #newEdgeByKeys(String, String, Object, String, String, Object, boolean, String, boolean, boolean, NewEdgeCallback, Object...)}
+   * for what that guarantees and what it does not.
    *
    * @param sourceVertexType           Source vertex type name
    * @param sourceVertexKeyNames       Source vertex keys
@@ -459,9 +474,13 @@ public interface DatabaseAsyncExecutor {
 
   /**
    * Sets the amount of operations contained in a batch to be automatically committed when the batch is full. The default value is defined in
-   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. If the size of the batch of operations is 0, then no automatic commit is performed.
+   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. A size below 1 is refused: a batch is always committed, at the latest when
+   * the worker is told to complete or to close. A worker that has had nothing to run for half a second commits the batch it holds open
+   * whatever its size, so the last operations of a load do not wait for the next one (issue #14681).
    *
    * @param commitEvery Number of operations in a batch
+   *
+   * @throws IllegalArgumentException if {@code commitEvery} is below 1
    *
    * @see #getCommitEvery()
    */
@@ -501,7 +520,8 @@ public interface DatabaseAsyncExecutor {
   /**
    * Defines a global callback invoked at every point a worker's shared batch transaction can commit: the periodic
    * {@link #setCommitEvery(int)} boundary, when a durability setting
-   * ({@link #setTransactionUseWAL(boolean)}/{@link #setTransactionSync(WALFile.FlushType)}) changes mid-batch, and
+   * ({@link #setTransactionUseWAL(boolean)}/{@link #setTransactionSync(WALFile.FlushType)}) changes mid-batch, when a
+   * worker has had nothing to run for half a second (issue #14681), and
    * the barrier {@link #waitCompletion()}/{@link #waitCompletion(long)} relies on. A worker also invokes it
    * unconditionally on shutdown, even when it had nothing left to commit, so a shutdown firing is not on its own
    * proof that a write became durable at that moment.

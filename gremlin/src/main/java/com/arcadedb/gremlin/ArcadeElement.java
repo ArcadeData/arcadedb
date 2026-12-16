@@ -241,13 +241,10 @@ public abstract class ArcadeElement<T extends Document> implements Element, Iden
     mutableElement.clearBasedOnStaleRead();
 
     for (int i = 0; i < propertyKeyValues.length; i = i + 2) {
-      if (!propertyKeyValues[i].equals(org.apache.tinkerpop.gremlin.structure.T.id) && !propertyKeyValues[i].equals(
-          org.apache.tinkerpop.gremlin.structure.T.label)) {
+      if (isPropertyKey(propertyKeyValues[i])) {
         final String propertyName = (String) propertyKeyValues[i];
         final Object propertyValue = propertyKeyValues[i + 1];
-
-        ElementHelper.validateProperty(propertyName, propertyValue);
-        ArcadeProperty.validateValue(propertyValue);
+        validateProperty(propertyName, propertyValue);
 
         if (!allowNullPropertyValues && null == propertyValue)
           mutableElement.remove(propertyName);
@@ -259,6 +256,48 @@ public abstract class ArcadeElement<T extends Document> implements Element, Iden
     if (mutableElement != baseElement)
       // REPLACE WITH MUTABLE ELEMENT
       baseElement = (T) mutableElement;
+  }
+
+  /**
+   * The key/value pairs of a traversal as the name/value pairs of an element that is not created yet, validated as
+   * {@link #attachProperties(Object...)} validates them, so that the element is created with its properties in one save (issue
+   * #15443). The pairs apply in order, as {@code attachProperties} applies them: a null value the graph does not support removes
+   * the value an earlier pair gave the same key, which on a new element is leaving the key out, so the element is created without
+   * it and its schema default, if any, fills it as it fills a property a new vertex does not carry.
+   */
+  static Object[] propertiesOfNewElement(final boolean allowNullPropertyValues, final Object... propertyKeyValues) {
+    final Map<String, Object> properties = new LinkedHashMap<>();
+    for (int i = 0; i < propertyKeyValues.length; i = i + 2) {
+      if (isPropertyKey(propertyKeyValues[i])) {
+        final String propertyName = (String) propertyKeyValues[i];
+        final Object propertyValue = propertyKeyValues[i + 1];
+        validateProperty(propertyName, propertyValue);
+
+        if (!allowNullPropertyValues && null == propertyValue)
+          properties.remove(propertyName);
+        else
+          properties.put(propertyName, propertyValue);
+      }
+    }
+
+    // A FLAT ARRAY, NOT THE MAP: A REMOTE VERTEX WRITES A SET CLAUSE FOR A MAP EVEN WHEN IT IS EMPTY
+    final Object[] pairs = new Object[properties.size() * 2];
+    int i = 0;
+    for (final Map.Entry<String, Object> entry : properties.entrySet()) {
+      pairs[i++] = entry.getKey();
+      pairs[i++] = entry.getValue();
+    }
+    return pairs;
+  }
+
+  /** {@code false} for {@link org.apache.tinkerpop.gremlin.structure.T#id} and {@link org.apache.tinkerpop.gremlin.structure.T#label}. */
+  private static boolean isPropertyKey(final Object key) {
+    return !key.equals(org.apache.tinkerpop.gremlin.structure.T.id) && !key.equals(org.apache.tinkerpop.gremlin.structure.T.label);
+  }
+
+  private static void validateProperty(final String propertyName, final Object propertyValue) {
+    ElementHelper.validateProperty(propertyName, propertyValue);
+    ArcadeProperty.validateValue(propertyValue);
   }
 
   @Override

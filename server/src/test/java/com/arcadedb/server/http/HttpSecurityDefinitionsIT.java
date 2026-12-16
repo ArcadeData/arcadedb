@@ -122,6 +122,45 @@ class HttpSecurityDefinitionsIT extends BaseGraphServerTest {
         .put("permissions", new JSONObject().put("database", new JSONArray().put("updateSchema")))).statusCode()).isEqualTo(201);
   }
 
+  /**
+   * The types of a token become the types of the group the token is evaluated as, so a type without an access list is the
+   * document a group is refused for: it was stored with a 201, and the first request of the token then failed.
+   */
+  @Test
+  void tokenWithATypeThatHasNoAccessListIsRefusedAndNotStored() throws Exception {
+    for (final JSONObject types : new JSONObject[] { new JSONObject().put("*", new JSONObject()),
+        new JSONObject().put("D", 5), new JSONObject().put("D", new JSONObject().put("access", "readRecord")),
+        new JSONObject().put("D", new JSONObject().put("access", new JSONArray().put(1))) }) {
+      final HttpResponse<String> response = post("/api/v1/server/api-tokens", new JSONObject().put("name", "badTypesToken")
+          .put("database", getDatabaseName()).put("permissions", new JSONObject().put("types", types)));
+      assertThat(response.statusCode()).as(types.toString()).isEqualTo(400);
+      assertThat(response.body()).as(types.toString()).contains("permissions.types.");
+    }
+    assertThat(get("/api/v1/server/api-tokens").body()).doesNotContain("badTypesToken");
+  }
+
+  /**
+   * A password change sends no {@code databases}, so it is not answered for the ones the user already has: the check is on
+   * what the request carries.
+   */
+  @Test
+  void passwordOnlyUpdateLeavesTheGroupsAlone() throws Exception {
+    assertThat(post("/api/v1/server/users", new JSONObject().put("name", "rotated").put("password", PASSWORD)
+        .put("databases", new JSONObject().put(getDatabaseName(), "admin"))).statusCode()).isEqualTo(201);
+
+    assertThat(put("/api/v1/server/users?name=rotated", new JSONObject().put("password", PASSWORD + "2")).statusCode())
+        .isEqualTo(200);
+
+    final JSONArray users = new JSONObject(get("/api/v1/server/users").body()).getJSONArray("result");
+    boolean found = false;
+    for (int i = 0; i < users.length(); i++)
+      if ("rotated".equals(users.getJSONObject(i).getString("name"))) {
+        found = true;
+        assertThat(users.getJSONObject(i).getJSONObject("databases").getString(getDatabaseName())).isEqualTo("admin");
+      }
+    assertThat(found).isTrue();
+  }
+
   private boolean storedGroup(final String name) throws Exception {
     final JSONObject databases = new JSONObject(get("/api/v1/server/groups").body()).getJSONObject("result")
         .getJSONObject("databases");

@@ -1012,12 +1012,18 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   }
 
   /**
-   * Refuses a user whose per-database group lists the permission evaluator cannot read (see {@link SecurityDefinitionCheck}). Stored
-   * as it came, such a user answered every request that reached a database with an internal error, and an HA cluster replicated it.
-   * Before the replication, like the name check: the entry is applied by every peer, which does not check it again.
+   * Refuses a new user whose per-database group lists the permission evaluator cannot read (see {@link SecurityDefinitionCheck}).
+   * Stored as it came, such a user answered every request that reached a database with an internal error, and an HA cluster
+   * replicated it. Before the replication, like the name check: the entry is applied by every peer, which does not check it again.
+   * <p>
+   * Only for a user being created, whose whole document is the caller's. An update is checked where the caller's part of it
+   * is still apart from the stored one ({@code ServerControlPlane.updateUser}): checked here, on the merged document, a
+   * password change of a user whose stored grants predate the check would be refused for something the request did not send.
    */
   private static void requireReadableDatabases(final JSONObject userConfiguration) {
-    final String problem = SecurityDefinitionCheck.userDatabasesProblem(userConfiguration);
+    if (!userConfiguration.has("databases"))
+      return;
+    final String problem = SecurityDefinitionCheck.userDatabasesProblem(userConfiguration.get("databases"));
     if (problem != null)
       throw new IllegalArgumentException(problem);
   }
@@ -1028,7 +1034,6 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * carries exactly one entry per user.
    */
   public void updateUserClusterWide(final JSONObject userConfiguration) {
-    requireReadableDatabases(userConfiguration);
     final HAServerPlugin ha = server != null ? server.getHA() : null;
     if (ha == null) {
       // updateUser() itself revokes the principal's sessions when the password changed.
