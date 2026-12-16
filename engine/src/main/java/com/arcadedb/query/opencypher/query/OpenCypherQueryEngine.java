@@ -878,7 +878,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // planning and skip caching a plan already built against stale schema/index state (issue #6671).
         final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
         final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-            EXPRESSION_EVALUATOR);
+            EXPRESSION_EVALUATOR, queryString);
         try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
           plan = planner.createExecutionPlan(configuration);
 
@@ -892,7 +892,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     } else {
       // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
       final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-          EXPRESSION_EVALUATOR);
+          EXPRESSION_EVALUATOR, queryString);
       plan = planner.createExecutionPlan(configuration);
     }
     return plan;
