@@ -20,7 +20,6 @@ package com.arcadedb.integration.restore;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
-import com.arcadedb.integration.TestHelper;
 import com.arcadedb.integration.backup.Backup;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -67,7 +66,6 @@ class Issue14829RestoreOpensTheArchiveBeforeItLandsTest {
       });
       new Backup(database, ARCHIVE).setVerboseLevel(0).backupDatabase();
     }
-    TestHelper.checkActiveDatabases();
 
     int dictionaries = 0;
     try (final ZipFile in = new ZipFile(ARCHIVE); final ZipOutputStream out = new ZipOutputStream(new FileOutputStream(CUT))) {
@@ -100,7 +98,7 @@ class Issue14829RestoreOpensTheArchiveBeforeItLandsTest {
 
     assertThat(new File(RESTORED_PATH)).as("nothing is restored").doesNotExist();
     assertThat(new File(BASE).list()).as("no staging directory is left behind").containsExactly("source");
-    TestHelper.checkActiveDatabases();
+    assertThat(DatabaseFactory.getActiveDatabaseInstances()).as("the open that checked the staged copy was closed").isEmpty();
   }
 
   @ParameterizedTest
@@ -119,7 +117,7 @@ class Issue14829RestoreOpensTheArchiveBeforeItLandsTest {
       assertThat(existing.countType("Kept", true)).as("the database -o would have replaced is intact").isEqualTo(1);
     }
     assertThat(new File(BASE).list()).as("no staging directory is left behind").containsExactlyInAnyOrder("source", "restored");
-    TestHelper.checkActiveDatabases();
+    assertThat(DatabaseFactory.getActiveDatabaseInstances()).as("the open that checked the staged copy was closed").isEmpty();
   }
 
   /** The open that checks the staged copy writes nothing to it and releases it: the restored database opens and is complete. */
@@ -134,7 +132,7 @@ class Issue14829RestoreOpensTheArchiveBeforeItLandsTest {
       assertThat(restored.countType("Doc", true)).isEqualTo(RECORDS);
     }
     assertThat(new File(BASE).list()).as("no staging directory is left behind").containsExactlyInAnyOrder("source", "restored");
-    TestHelper.checkActiveDatabases();
+    assertThat(DatabaseFactory.getActiveDatabaseInstances()).as("the open that checked the staged copy was closed").isEmpty();
   }
 
   /**
