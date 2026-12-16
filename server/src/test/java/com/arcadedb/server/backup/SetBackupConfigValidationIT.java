@@ -49,7 +49,8 @@ class SetBackupConfigValidationIT extends BaseGraphServerTest {
       "{\"enabled\":true,\"defaults\":{\"schedule\":{\"frequencyMinutes\":\"often\"}}}",
       "{\"enabled\":true,\"defaults\":{\"compressionLevel\":10}}",
       "{\"enabled\":true,\"defaults\":{\"schedule\":{\"type\":\"frequency\",\"timeWindow\":{\"start\":\"25:00\"}}}}",
-      "{\"enabled\":true,\"defaults\":\"yes\"}" };
+      "{\"enabled\":true,\"defaults\":\"yes\"}",
+      "{\"enabled\":true,\"backupDirectory\":{\"path\":\"backups\"}}" };
 
   private static final String GOOD = "{\"version\":1,\"enabled\":false,\"backupDirectory\":\"set-backup-config-validation\","
       + "\"defaults\":{\"schedule\":{\"type\":\"frequency\",\"frequencyMinutes\":30},\"retention\":{\"maxFiles\":3}}}";

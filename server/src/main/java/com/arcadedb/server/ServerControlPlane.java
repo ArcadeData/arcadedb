@@ -1889,19 +1889,23 @@ public class ServerControlPlane {
 
   public JSONObject setBackupConfig(final JSONObject configJson) throws IOException {
 
-    // Validate backup directory - must be relative path without traversal
-    if (configJson.has("backupDirectory"))
-      validateBackupDirectory(configJson.getString("backupDirectory"));
-
-    // THE WHOLE DOCUMENT IS VALIDATED THE WAY THE SERVER READS IT, BEFORE ANYTHING IS WRITTEN. THE FILE IS WHAT THE AUTO-BACKUP
-    // PLUGIN LOADS WHEN THE SERVER STARTS, AND A FILE IT REFUSES (A FREQUENCY BELOW ONE MINUTE, A CRON EXPRESSION THAT DOES NOT
-    // PARSE, A RETENTION OF ZERO FILES) STOPS THE SERVER FROM STARTING AT ALL: "Error starting plugin". WRITTEN FIRST, A DOCUMENT
-    // THE RELOAD BELOW THEN REFUSED WAS ANSWERED WITH AN ERROR AND STAYED ON DISK, REPLACING THE LAST GOOD ONE
+    // The whole document is validated the way the server reads it, before anything is written. The file is what the auto-backup
+    // plugin loads when the server starts, and a file it refuses (a frequency below one minute, a CRON expression that does not
+    // parse, a retention of zero files) stops the server from starting at all: "Error starting plugin". Written first, a document
+    // the reload below then refused was answered with an error and stayed on disk, replacing the last good one (issue #14624).
     try {
+      // Validate backup directory - must be relative path without traversal. Inside the try, so a backupDirectory of the wrong
+      // JSON type is refused like every other malformed field.
+      if (configJson.has("backupDirectory"))
+        validateBackupDirectory(configJson.getString("backupDirectory"));
+
       AutoBackupConfig.fromJSON(configJson);
     } catch (final IllegalArgumentException e) {
+      // Already the exception both callers answer as a client error (HTTP 400, gRPC INVALID_ARGUMENT), with the validation's
+      // own message: rethrown as is rather than wrapped by the clause below.
       throw e;
     } catch (final RuntimeException e) {
+      // A JSONException (wrong JSON type), a DateTimeParseException (time window) and the like: still the caller's document
       throw new IllegalArgumentException("Invalid backup configuration: " + e.getMessage(), e);
     }
 
