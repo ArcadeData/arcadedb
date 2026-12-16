@@ -837,8 +837,9 @@ final class MatchStepBuilder {
     if (rel instanceof QuantifiedPathPattern || rel.isVariableLength() || rel.hasWhereExpression()
         || rel.getPropertiesParameterName() != null)
       return null;
+    // An undirected hop binds each edge in both orders of its endpoints, a self-loop once, as its expansion does (issue #15225)
     final Direction dir = rel.getDirection();
-    if (dir != Direction.OUT && dir != Direction.IN)
+    if (dir != Direction.OUT && dir != Direction.IN && dir != Direction.BOTH)
       return null;
 
     final String edgeVar = rel.getVariable();
