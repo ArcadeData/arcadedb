@@ -18,6 +18,7 @@ package com.arcadedb.function.sql;/*
  */
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.query.OperationType;
@@ -142,8 +143,14 @@ public class SQLFunctionDefinition implements FunctionDefinition {
     }
 
     // The rows of the body are held in a list, so they are under the element cap like any other sub-plan materialised (issue #10080)
-    final List<Result> rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")
-        .materialize(database.command("sqlscript", implementation, paramMap));
+    final List<Result> rows;
+    final int outerNesting = UserCodeNesting.enter(database, "SQL function", functionName);
+    try {
+      rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")
+          .materialize(database.command("sqlscript", implementation, paramMap));
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
 
     if (rows.isEmpty())
       return null;

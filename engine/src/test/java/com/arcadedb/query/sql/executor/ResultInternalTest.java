@@ -19,8 +19,12 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
-
+import com.arcadedb.database.MutableDocument;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -111,5 +115,89 @@ class ResultInternalTest {
       // content is still non-empty (contains "unrelated"). The fix uses containsKey.
       assertThat(result.<String>getProperty("label")).isNull();
     });
+  }
+
+  /**
+   * Issue #12340: {@link Result#listsProperty(String)} is the column test {@code getPropertyNames().contains(name)} without the
+   * name set, so it must give the same answer for every shape of row: content only, element only, content over an element, a
+   * removed property, a column a projection excluded, and a subclass that lists its names its own way.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ListsProperty extends TestHelper {
+
+    private static final List<String> NAMES = List.of("a", "b", "name", "n", "missing", "@rid");
+
+    private static void assertAgreesWithTheNameSet(final Result row) {
+      final Set<String> names = row.getPropertyNames();
+      for (final String name : NAMES)
+        assertThat(row.listsProperty(name)).as("%s in %s", name, names).isEqualTo(names.contains(name));
+    }
+
+    private MutableDocument document() {
+      database.getSchema().getOrCreateDocumentType("Doc");
+      return database.newDocument("Doc").set("name", "x").set("b", 2);
+    }
+
+    // Regression: #12340
+    @Test
+    void contentOnlyRow() {
+      final ResultInternal row = new ResultInternal();
+      row.setProperty("a", 1);
+      row.setProperty("n", null);
+      assertThat(row.listsProperty("a")).isTrue();
+      assertThat(row.listsProperty("n")).isTrue();
+      assertThat(row.listsProperty("missing")).isFalse();
+      assertAgreesWithTheNameSet(row);
+
+      row.removeProperty("a");
+      assertThat(row.listsProperty("a")).isFalse();
+      assertAgreesWithTheNameSet(row);
+
+      row.setProperty("a", 3);
+      assertThat(row.listsProperty("a")).isTrue();
+      assertAgreesWithTheNameSet(row);
+    }
+
+    // Regression: #12340
+    @Test
+    void elementRows() {
+      database.transaction(() -> {
+        final MutableDocument doc = document();
+
+        final ResultInternal elementOnly = new ResultInternal(doc);
+        assertThat(elementOnly.listsProperty("name")).isTrue();
+        assertAgreesWithTheNameSet(elementOnly);
+
+        elementOnly.removeProperty("name");
+        assertThat(elementOnly.listsProperty("name")).isFalse();
+        assertAgreesWithTheNameSet(elementOnly);
+
+        // content over an element: the element is not listed once there is content, although hasProperty() answers for it
+        final ResultInternal projected = new ResultInternal().setElement(doc);
+        projected.setProperty("n", doc);
+        assertThat(projected.hasProperty("b")).isTrue();
+        assertThat(projected.listsProperty("b")).isFalse();
+        assertAgreesWithTheNameSet(projected);
+
+        final ResultInternal excluded = new ResultInternal(doc);
+        excluded.setProjectionExcludes(Set.of("b"));
+        assertThat(excluded.listsProperty("b")).isFalse();
+        assertAgreesWithTheNameSet(excluded);
+      });
+    }
+
+    // Regression: #12340
+    @Test
+    void subclassesAndWrappersAnswerWhatTheirNameSetSays() {
+      database.transaction(() -> {
+        final MutableDocument doc = document();
+        final UpdatableResult updatable = new UpdatableResult(doc);
+        updatable.setProperty("a", 1);
+        assertAgreesWithTheNameSet(updatable);
+        assertAgreesWithTheNameSet(new EmptyResult());
+      });
+    }
   }
 }

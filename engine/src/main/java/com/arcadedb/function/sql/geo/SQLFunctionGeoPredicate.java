@@ -129,7 +129,11 @@ public abstract class SQLFunctionGeoPredicate extends SQLFunctionAbstract implem
     final DocumentType docType = schema.getType(typeName);
 
     // Look for a GEOSPATIAL index on the field
-    return resolveGeoIndex(docType, fieldName) != null;
+    if (resolveGeoIndex(docType, fieldName) == null)
+      return false;
+
+    // A search shape read from the record is the one of each record, not the one the missing record resolves to (issue #13423)
+    return oExpressions.length < 2 || !IndexableSQLFunction.readsTheRecord(oExpressions[1], context);
   }
 
   /**

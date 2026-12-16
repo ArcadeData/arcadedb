@@ -21,6 +21,7 @@ package com.arcadedb.function.sql.text;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.utility.StringUtils;
 
 /**
@@ -45,9 +46,13 @@ public class SQLFunctionFormat extends SQLFunctionAbstract {
     if (params[0] == null)
       return null;
 
+    // An array argument has no text of its own: its toString() is the JVM identity, so it is read as asString() reads it
+    // (issue #14950). Any other argument stays typed, so %d and %f still see the number.
     final Object[] args = new Object[params.length - 1];
-
-    System.arraycopy(params, 1, args, 0, args.length);
+    for (int i = 0; i < args.length; i++) {
+      final Object arg = params[i + 1];
+      args[i] = arg != null && arg.getClass().isArray() ? SQLMethodAsString.toText(arg) : arg;
+    }
 
     // A pattern that does not match its arguments is a mistake in the query, so it answers a typed error rather than
     // the raw java.util.Formatter exception it used to leak (issue #6389).
