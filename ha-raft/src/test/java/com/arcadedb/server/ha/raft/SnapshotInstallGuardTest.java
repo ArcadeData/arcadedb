@@ -828,6 +828,11 @@ class SnapshotInstallGuardTest {
       assertThat(sm.getPendingBootstrapReplacements()).isEmpty();
       assertThat(sm.getBootstrapInstallsInFlight()).isEmpty();
       assertThat(sm.getBootstrapUnreconciledDatabases()).isEmpty();
+      // The install leaves the security documents unconfirmed until a leader answers the catch-up it starts; once that
+      // is answered, nothing is left
+      final SecurityCatchUp catchUp = sm.getSecurityCatchUp();
+      assertThat(catchUp.isUnconfirmedSinceInstall()).isTrue();
+      catchUp.confirmedSince(catchUp.installGeneration());
       assertThat(sm.hasLeaderServiceGap()).isFalse();
       assertPersisted(tempDir, MISSING_DB, false, false);
       assertPersisted(tempDir, REINSTALLED_DB, false, false);

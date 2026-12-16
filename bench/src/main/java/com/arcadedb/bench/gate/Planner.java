@@ -120,7 +120,7 @@ public final class Planner {
           continue;
         // every run since the last one followed moves the streak; the comment shows the newest
         for (final Point run : runs)
-          PlanEntries.follow(entry, run, LineKey.STATUS.equals(key.metric()));
+          PlanEntries.follow(entry, run, key);
         addRun(runsByIssue, number, runs.getLast());
       }
     }

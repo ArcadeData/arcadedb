@@ -357,6 +357,15 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
   }
 
   /**
+   * A TIMESERIES type is created under the rules of {@link #checkValidName}, not under those of a document type (a ',' is a name it
+   * can be created with), so those are the rules its rename asks of the new name (issue #14465).
+   */
+  @Override
+  protected void checkRenameTargetName(final String oldName, final String newName) {
+    checkValidName(newName);
+  }
+
+  /**
    * The rename steps of a TIMESERIES type (issue #10749): the document part, then the files of the engine, which hold every sample
    * and are named after the type - per shard a mutable bucket and the sealed file beside it, and one tag dictionary. The rename used
    * to move the document part only: the session kept reading the engine still open on the old files, and the next open built an

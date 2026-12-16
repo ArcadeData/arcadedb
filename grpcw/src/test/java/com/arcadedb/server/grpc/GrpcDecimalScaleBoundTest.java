@@ -20,6 +20,7 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.utility.NumberUtils;
 import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -94,6 +95,13 @@ class GrpcDecimalScaleBoundTest extends BaseGraphServerTest {
     final BigDecimal x = new BigDecimal(new BigInteger(unscaled.toByteArray()), 2);
     assertThat(answer(query(decimal(GrpcDecimal.newBuilder().setUnscaledBytes(unscaled).setScale(2))), "512 unscaled bytes"))
         .isEqualByComparingTo(x.add(BigDecimal.ONE));
+  }
+
+  // #14362: one bound for a decimal read from text, whichever surface it arrives through
+  @Test
+  void theGrpcDecimalBoundsAreTheEngineBounds() {
+    assertThat(GrpcTypeConverter.MAX_DECIMAL_SCALE).isEqualTo(NumberUtils.MAX_DECIMAL_SCALE);
+    assertThat(GrpcTypeConverter.MAX_DECIMAL_TEXT_LENGTH).isEqualTo(NumberUtils.MAX_DECIMAL_TEXT_LENGTH);
   }
 
   @Test
