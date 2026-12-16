@@ -189,6 +189,8 @@ public class PostgresNetworkExecutor extends Thread {
    * the longest password there is. Read before the client has authenticated, so it is refused on its declared length alone.
    */
   private static final long                                           MAX_PASSWORD_MESSAGE_LENGTH = 4L + BUFFER_LENGTH;
+  /** The longest statement text the read buffer took, its terminator apart: the configured statement limit is never less. */
+  private static final int                                            MIN_STATEMENT_TEXT_LIMIT = BUFFER_LENGTH - 1;
   /** For the messages of an authenticated client: each handler bounds what it reads, not the length the message declares. */
   private static final long                                           NO_LENGTH_LIMIT = Long.MAX_VALUE;
   /**
@@ -5436,7 +5438,7 @@ public class PostgresNetworkExecutor extends Thread {
    * Reads the null-terminated text of a statement, the one string of the protocol that is not a name: it may be far longer than the
    * {@link #BUFFER_LENGTH} a name is read into (a generated INSERT, a long IN list, a script), as in PostgreSQL where it can take
    * 1 GB. It is read into the buffer and, once that is full, into an array that grows with the bytes that actually arrive, up to
-   * {@link GlobalConfiguration#POSTGRES_MAX_PARAM_SIZE}, so a client that declares a long message and stops sending holds the bytes
+   * {@link #statementTextLimit()}, so a client that declares a long message and stops sending holds the bytes
    * it sent and not the length it declared.
    *
    * @param limit the bytes the message has left; nothing is read past it
@@ -5460,7 +5462,9 @@ public class PostgresNetworkExecutor extends Thread {
       }
       if (len >= maxLength) {
         // Too long is told from unterminated only by the message's own end: what is left of it is read, not kept, to see whether
-        // the terminator is in it. A text with no bound (limit) is read to its terminator by the caller
+        // the terminator is in it. A text with no bound (limit) is read to its terminator by the caller. Reading it costs no
+        // memory, and it is also what lets the client read the refusal: closing the socket on bytes it is still sending resets
+        // the connection, and a reset drops the error on its way to the client
         statementTextTooLong = limit == Long.MAX_VALUE || hasTerminatorWithin(limit - len - 1);
         return null;
       }
@@ -5478,12 +5482,18 @@ public class PostgresNetworkExecutor extends Thread {
     return false;
   }
 
+  /**
+   * The longest statement text accepted: {@link GlobalConfiguration#POSTGRES_MAX_PARAM_SIZE}, and never less than the
+   * {@link #MIN_STATEMENT_TEXT_LIMIT} a statement could be before that setting bounded it, so a server that lowered the setting for
+   * its bind parameters keeps running the statements it ran.
+   */
   private int statementTextLimit() {
-    return server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE);
+    return Math.max(MIN_STATEMENT_TEXT_LIMIT, server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE));
   }
 
   private String statementTooLongMessage() {
-    return "longer than " + statementTextLimit() + " bytes (" + GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE.getKey() + ")";
+    return "longer than " + statementTextLimit() + " bytes (" + GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE.getKey() + ", at least "
+        + MIN_STATEMENT_TEXT_LIMIT + ")";
   }
 
   private void writeString(final String text) throws IOException {
