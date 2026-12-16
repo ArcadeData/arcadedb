@@ -22,7 +22,6 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.SchemaException;
@@ -187,7 +186,7 @@ class MatchPatternRegressionTest extends TestHelper {
     assertThatThrownBy(() -> paths("""
         MATCH {type: S, as: s, where: (id = $matched.f.path)}, {type: F, as: f, where: (path = $matched.s.filePath)}
         RETURN f.path AS p"""))
-        .isInstanceOf(CommandExecutionException.class)
+        .isExactlyInstanceOf(CommandSQLParsingException.class)
         .hasMessageContaining("circular dependency");
   }
 
@@ -366,6 +365,56 @@ class MatchPatternRegressionTest extends TestHelper {
         final Result row = rs.next();
         out.add("(" + row.getProperty("x") + "," + row.getProperty("y") + ")");
       }
+    }
+    Collections.sort(out);
+    return out;
+  }
+
+  // ---- #14857: a NOT pattern node without an alias gets a default alias ----
+  /*
+   * Issue #14857: default aliases were assigned to the positive pattern only. A NOT item without a {...} filter threw a
+   * NullPointerException, and two alias-less {} nodes of a NOT pattern both bound the null alias, so the second hop had to
+   * land on the first node and the NOT kept rows it should have dropped.
+   */
+
+  /** Regression test for issue #14857. */
+  @Test
+  void notPatternItemWithoutFilterGetsDefaultAlias() {
+    notPatternGraph();
+    // only P3 has no outgoing K
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K') RETURN x.id AS x")).containsExactly(3L);
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}-K-> RETURN x.id AS x")).containsExactly(3L);
+    // only P1 reaches P3 in two hops (1->2->3), so the NOT drops P1 and keeps the others
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K').out('K'){where: (id = 3)} RETURN x.id AS x")).containsExactly(0L, 2L,
+        3L);
+  }
+
+  /** Regression test for issue #14857. */
+  @Test
+  void notPatternAnonymousNodesDoNotShareOneAlias() {
+    notPatternGraph();
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K'){}.out('K'){where: (id = 3)} RETURN x.id AS x")).containsExactly(0L,
+        2L, 3L);
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}-K->{}-K->{where: (id = 3)} RETURN x.id AS x")).containsExactly(0L, 2L, 3L);
+    // the NOT default aliases must not reuse the one the positive pattern gave its anonymous neighbour
+    assertThat(notIds("MATCH {type: P, as: x}.out('K'){}, NOT {as: x}.out('K'){}.out('K'){where: (id = 3)} RETURN DISTINCT x.id AS x"))
+        .containsExactly(0L, 2L);
+  }
+
+  /** Regression test for issue #14857: the default alias an alias-less NOT origin now gets keeps the existing refusal. */
+  @Test
+  void notPatternOriginWithoutAliasIsStillRefused() {
+    notPatternGraph();
+    assertThatThrownBy(() -> notIds("MATCH {type: P, as: x}, NOT {}.out('K'){as: x} RETURN x.id AS x"))
+        .isExactlyInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("The first alias in a NOT expression has to be present in the positive pattern");
+  }
+
+  private List<Long> notIds(final String query) {
+    final List<Long> out = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query)) {
+      while (rs.hasNext())
+        out.add(rs.next().getProperty("x"));
     }
     Collections.sort(out);
     return out;

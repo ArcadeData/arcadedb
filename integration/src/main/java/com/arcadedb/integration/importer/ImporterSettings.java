@@ -117,6 +117,14 @@ public class ImporterSettings {
    */
   public Boolean allowLocalUrls;
 
+  /**
+   * The directories local sources may be read from, as the caller resolved them from the configuration it runs with (see {@link
+   * com.arcadedb.integration.importer.Importer#setAllowedLocalPaths}). {@code null} (the default) falls back to {@link
+   * com.arcadedb.GlobalConfiguration#SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS}. Like {@link #allowLocalUrls}, deliberately
+   * absent from {@link #parseParameter}: it must never be settable from SQL {@code WITH ...} syntax.
+   */
+  public String allowedLocalPaths;
+
   public final Map<String, Object> options = new HashMap<>();
 
   public ImporterSettings() {
@@ -333,17 +341,8 @@ public class ImporterSettings {
 
     value = FileUtils.getStringContent(value);
 
-    // READ LATER BY NAME AS RAW TEXT (getIntValue), SO A VALUE THAT IS NOT A NUMBER ONLY FAILED THERE, AS AN UNNAMED NumberFormatException
-    // OR A NegativeArraySizeException FROM THE PARSER, OR WAS NEVER READ AT ALL. What is read later is the number that was checked here,
-    // not the text it was written as (" 10 " is 10)
+    // WHAT THE OPTIONS KEEP: THE TEXT AS WRITTEN, BUT THE CHECKED NUMBER FOR THE SETTINGS THAT ARE ONLY READ LATER, BY NAME (getIntValue)
     String optionValue = value;
-    switch (name) {
-    case "maxProperties", "maxPropertySize", "maxValueSampling", "objectNestLevel", "m", "beamWidth" ->
-        optionValue = Long.toString(parseNumber(name, value, 0, Integer.MAX_VALUE));
-    case "analyzingLimitEntries" -> optionValue = Long.toString(parseNumber(name, value, 0, Long.MAX_VALUE));
-    default -> {
-    }
-    }
 
     switch (name) {
     case "database" -> database = value;
@@ -351,7 +350,17 @@ public class ImporterSettings {
     case "forceDatabaseCreate" -> forceDatabaseCreate = parseStrictBoolean(name, value);
     case "wal" -> wal = parseStrictBoolean(name, value);
     case "commitEvery" -> commitEvery = (int) parseNumber(name, value, Integer.MIN_VALUE, Integer.MAX_VALUE);
+    // IT IS THE NUMBER OF BUCKETS OF EVERY TYPE THE IMPORT CREATES AND THE SIZE OF THE ASYNC POOL: 0 OR LESS CREATED A TYPE WITH NO
+    // BUCKET AND THEN FAILED ON THE FIRST RECORD, "Cannot retrieve a bucket for type"
     case "parallel" -> parallel = (int) parseNumber(name, value, 1, Integer.MAX_VALUE);
+    // THESE HAVE NO FIELD: THEY ARE READ LATER BY NAME (getIntValue), SO A VALUE THAT IS NOT A NUMBER ONLY FAILED THERE, AS AN UNNAMED
+    // NumberFormatException OR A NegativeArraySizeException FROM THE PARSER, OR WAS NEVER READ AT ALL. What is read later is the number
+    // that was checked here, not the text it was written as (" 10 " is 10)
+    case "maxProperties", "maxValueSampling", "objectNestLevel", "m", "beamWidth" ->
+        optionValue = Long.toString(parseNumber(name, value, 0, Integer.MAX_VALUE));
+    // -1 IS THE PARSER'S OWN "NO LIMIT" (setMaxCharsPerColumn), WHICH IMPORTS A VALUE OF ANY LENGTH: IT STAYS ACCEPTED
+    case "maxPropertySize" -> optionValue = Long.toString(parseNumber(name, value, -1, Integer.MAX_VALUE));
+    case "analyzingLimitEntries" -> optionValue = Long.toString(parseNumber(name, value, 0, Long.MAX_VALUE));
     case "typeIdProperty" -> typeIdProperty = value;
     case "typeIdUnique" -> typeIdPropertyIsUnique = parseStrictBoolean(name, value);
     case "typeIdType" -> typeIdType = value;
