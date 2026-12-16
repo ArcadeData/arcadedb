@@ -18,10 +18,15 @@
  */
 package com.arcadedb.server.backup;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -40,13 +45,35 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class Issue14074TriggerBackupMissingDatabaseTest extends BaseGraphServerTest {
 
-  private static final String MISSING_DATABASE = "issue14074_no_such_database";
+  private static final String MISSING_DATABASE    = "issue14074_no_such_database";
+  private static final String RECOVERING_DATABASE = "issue14074_recovering_database";
 
   @Test
   void triggerBackupOfAMissingDatabaseIs404() throws Exception {
     final HttpResponse<String> response = postCommand("trigger backup " + MISSING_DATABASE);
     assertThat(response.statusCode()).as(response.body()).isEqualTo(404);
     assertThat(response.body()).contains("Database not found").contains(MISSING_DATABASE);
+  }
+
+  /**
+   * The missing name was one refusal of the resolver among several: one it gives for a database that exists but cannot be
+   * served now (here a directory an interrupted HA snapshot install left behind, which must be reconciled first) went
+   * through the same wrapper and answered 500 too, where the classifier gives the 503 of its reason.
+   */
+  @Test
+  void triggerBackupOfADatabaseAwaitingRecoveryIs503() throws Exception {
+    final File directory = new File(
+        getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY), RECOVERING_DATABASE);
+    try {
+      assertThat(directory.mkdirs()).isTrue();
+      assertThat(new File(directory, ArcadeDBServer.SNAPSHOT_PENDING_FILE).createNewFile()).isTrue();
+
+      final HttpResponse<String> response = postCommand("trigger backup " + RECOVERING_DATABASE);
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(503);
+      assertThat(response.body()).contains(DatabaseNotAvailableException.Reason.RECOVERING.label());
+    } finally {
+      FileUtils.deleteRecursively(directory);
+    }
   }
 
   @Test

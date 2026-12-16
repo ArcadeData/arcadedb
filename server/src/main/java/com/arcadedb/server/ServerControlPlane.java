@@ -30,7 +30,6 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -2161,9 +2160,13 @@ public class ServerControlPlane {
 
   private JSONObject executeImmediateBackup(final String databaseName) {
     final Path dbBackupPath = resolveBackupDirectory().resolve(databaseName);
+    // Resolved before the catch-all below, as the sibling commands of the handler ('align', 'close', 'open database')
+    // resolve it: a name that is no database (DatabaseNotFoundException, 404) or one the server cannot serve now
+    // (DatabaseNotAvailableException: being dropped, awaiting HA recovery, 503) is the resolver's own refusal and must
+    // reach the caller as it is. Wrapped in a RuntimeException, every one of them read as a 500 server fault (issue #14074)
+    final Database database = server.getDatabaseForOperator(databaseName);
     try {
       // Perform backup using reflection (same as BackupTask)
-      final Database database = server.getDatabaseForOperator(databaseName);
       final Class<?> clazz = Class.forName("com.arcadedb.integration.backup.Backup");
 
       final String backupFileName = server.getBackupCoordinator().newArchiveName(databaseName);
@@ -2196,12 +2199,6 @@ public class ServerControlPlane {
       throw new RuntimeException("Backup libs not found in classpath. Make sure arcadedb-integration module is included.", e);
     } catch (final Exception e) {
       final Throwable cause = e.getCause() != null ? e.getCause() : e;
-      // The database the caller named is not there: the caller's mistake, and the same refusal the sibling commands
-      // of the handler - 'align database', 'close database', 'open database' - answer with 404 "Database not found".
-      // Wrapped in a RuntimeException it read as a server fault, and a 5xx sends a caller's retry policy after a
-      // condition that will never change (issue #14074).
-      if (cause instanceof DatabaseNotFoundException notFound)
-        throw notFound;
       throw new RuntimeException("Error triggering backup for database '" + databaseName + "': " + cause.getMessage(), cause);
     }
   }
