@@ -111,13 +111,14 @@ class MatchHashJoinStepTest extends TestHelper {
   void aTableThatDoesNotFitTheHeapLimitFallsBackToTheNestedLoop() {
     final String match = MATCH.formatted(FUNCTION + "('a') = true", FUNCTION + "('c') = true");
     final String joined = joinedAlias(plan(match));
-    final List<String> expected = rows(match);
+    final List<String> byHash = rowsInOrder(match);
 
     // the 10 candidates fit, the 19 walks they reach do not
     final Object previous = database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 15);
     try {
       walks.clear();
-      assertThat(rows(match)).isEqualTo(expected);
+      // the same rows, in the same order: per upstream row, by candidate, then by the walk's order
+      assertThat(rowsInOrder(match)).isEqualTo(byHash);
       // the build walked every candidate until it gave up, then every row walked every candidate again
       assertThat(walks.get(joined).get()).isGreaterThan(VERTICES);
     } finally {
@@ -170,6 +171,12 @@ class MatchHashJoinStepTest extends TestHelper {
   }
 
   private List<String> rows(final String match) {
+    final List<String> out = rowsInOrder(match);
+    out.sort(null);
+    return out;
+  }
+
+  private List<String> rowsInOrder(final String match) {
     final List<String> out = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", match)) {
       while (rs.hasNext()) {
@@ -183,7 +190,6 @@ class MatchHashJoinStepTest extends TestHelper {
         out.add(sb.toString());
       }
     }
-    out.sort(null);
     return out;
   }
 }
