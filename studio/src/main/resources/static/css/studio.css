@@ -30,6 +30,9 @@
   --text-lightest: #999;
   --text-placeholder: #bbb;
   --text-code: #e2e8f0;
+  --text-danger: #b91c1c;
+  --text-warning: #b45309;
+  --text-info: #0b5ed7;
 
   --border-main: #e0e0e0;
   --border-light: #eee;
@@ -79,6 +82,9 @@
   --text-lightest: #8494a7;
   --text-placeholder: #475569;
   --text-code: #e2e8f0;
+  --text-danger: #f87171;
+  --text-warning: #fbbf24;
+  --text-info: #60a5fa;
 
   --border-main: #2d3748;
   --border-light: #374151;
@@ -113,6 +119,19 @@ body {
   font-size: 0.9rem;
   color: var(--text-primary);
   font-weight: 400;
+}
+
+/* Error and warning text that keeps 4.5:1 on the page and card background in both themes (issue #15369) */
+.studio-text-danger {
+  color: var(--text-danger);
+}
+
+.studio-text-warning {
+  color: var(--text-warning);
+}
+
+.studio-text-info {
+  color: var(--text-info);
 }
 
 /* Global font overrides to ensure Poppins everywhere */
@@ -694,8 +713,10 @@ div.dt-search {
   line-height: 1.3;
 }
 
+/* Darken rather than fade on hover: an opacity below 1 lets the page background bleed into the badge, which lifts it
+   toward white and drops the white text under 4.5:1 in the light theme (issue #15369). */
 .sidebar-badge:hover {
-  opacity: 0.85;
+  filter: brightness(0.9);
   transform: translateY(-1px);
   text-decoration: none;
   color: #fff !important;
@@ -710,7 +731,6 @@ div.dt-search {
 
 .sidebar-badge-count {
   font-size: 0.62rem;
-  opacity: 0.8;
   white-space: nowrap;
 }
 
@@ -1985,20 +2005,21 @@ body.col-resizing * {
   min-width: 38px;
 }
 
+/* White text on every method pill: each background keeps at least 4.5:1 against #fff (issue #15369) */
 .api-method-get {
-  background-color: #28a745;
+  background-color: #157347;
 }
 
 .api-method-post {
-  background-color: #007bff;
+  background-color: #0b5ed7;
 }
 
 .api-method-put {
-  background-color: #fd7e14;
+  background-color: #c2410c;
 }
 
 .api-method-delete {
-  background-color: #dc3545;
+  background-color: #b02a37;
 }
 
 .api-path {

@@ -100,7 +100,7 @@ function importGraph(format) {
     console.log("files", files);
 
     if (file.size > 10 * 1024 * 1024) {
-      $("#importStatus").html("<span style='color:red;'>The maximum file size is 10MB.</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>The maximum file size is 10MB.</span>");
       return;
     } else {
       $("#importStatus").html("<span style='color:green;'> The file has been uploaded successfully.</span>");
@@ -110,7 +110,7 @@ function importGraph(format) {
       $("#importContent").val(reader.result);
     };
     reader.onerror = function () {
-      $("#importStatus").html("<span style='color:red;'>Error: " + reader.error + ".</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>Error: " + reader.error + ".</span>");
     };
     reader.readAsText(file);
   });
@@ -289,7 +289,7 @@ function importSettings() {
     console.log("files", files);
 
     if (file.size > 1024 * 1024) {
-      $("#importStatus").html("<span style='color:red;'>The maximum file size is 1MB.</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>The maximum file size is 1MB.</span>");
       return;
     } else {
       $("#importStatus").html("<span style='color:green;'> The file has been uploaded successfully.</span>");
@@ -299,7 +299,7 @@ function importSettings() {
       $("#importContent").val(reader.result);
     };
     reader.onerror = function () {
-      $("#importStatus").html("<span style='color:red;'>Error: " + reader.error + ".</span>");
+      $("#importStatus").html("<span class='studio-text-danger'>Error: " + reader.error + ".</span>");
     };
     reader.readAsText(file);
   });
