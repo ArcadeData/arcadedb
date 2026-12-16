@@ -826,7 +826,17 @@ public enum GlobalConfiguration {
   COMMIT_LOCK_TIMEOUT("arcadedb.commitLockTimeout", SCOPE.DATABASE, "Timeout in ms to lock resources during commit", Long.class,
       5000),
 
-  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE, "Number of retries in case of MVCC exception", Integer.class, 3),
+  /**
+   * Read with two meanings (issue #14937). As the total number of executions, the first one included, by
+   * {@code Database.transaction()} (LocalDatabase and RemoteDatabase) and by the auto-commit retry of the HTTP handler, gRPC,
+   * Bolt and the Cypher and Gremlin engines. As the number of retries after the first run by the asynchronous executor
+   * ({@code DatabaseAsyncTransaction} and the batch replay of {@code DatabaseAsyncExecutorImpl.commitBatch}), by the apply
+   * retry of a replicated transaction ({@code EntryApplyRetry}) and by the re-read of a multi-page record
+   * ({@code LocalBucket.loadMultiPageRecord}).
+   */
+  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE,
+      "Retry budget in case of MVCC exception. Transactions run by the API or a server request count every execution: 3 means the first run and at most two retries, a value below 1 runs once. The asynchronous executor and the internal replays (HA apply, multi-page record re-read) count the retries after the first run: 3 means up to four runs",
+      Integer.class, 3),
 
   TX_RETRY_DELAY("arcadedb.txRetryDelay", SCOPE.DATABASE,
       "Cap in milliseconds on the random wait before the next transaction retry (issue #5587: exponential backoff with full jitter, min(this cap, TX_RETRY_DELAY_BASE * 2^attempt)). Helpful in case of high concurrency on the same pages (multi-thread insertion over the same bucket). Set to 0 to disable the delay entirely",
@@ -998,6 +1008,26 @@ public enum GlobalConfiguration {
 
   OPENCYPHER_PLAN_CACHE("arcadedb.opencypher.planCache", SCOPE.DATABASE,
       "Maximum number of OpenCypher execution plans to keep in cache (frequency-based eviction)", Integer.class, 300),
+
+  OPENCYPHER_PERIODIC_JOB_THREADS("arcadedb.opencypher.periodic.jobThreads", SCOPE.JVM,
+      """
+      Threads of the JVM-wide pool that runs the background jobs of apoc.periodic.submit, repeat and countdown, so a long \
+      statement of a job never occupies a query or an async worker. Read once, at the pool's lazy initialization. \
+      0 = available cores (min 2). Default is 2""",
+      Integer.class, 2),
+
+  OPENCYPHER_PERIODIC_MAX_JOBS("arcadedb.opencypher.periodic.maxJobs", SCOPE.JVM,
+      """
+      Maximum number of background jobs (apoc.periodic.submit, repeat and countdown) a database holds at a time, finished \
+      ones included until they are cancelled or a new job needs the room. A call that would go past it is refused. \
+      Default is 100""",
+      Integer.class, 100),
+
+  OPENCYPHER_PERIODIC_MIN_RATE_SECONDS("arcadedb.opencypher.periodic.minRateSeconds", SCOPE.JVM,
+      """
+      Smallest rate, in seconds, of apoc.periodic.repeat and smallest delay of apoc.periodic.countdown. A statement given \
+      a shorter one is refused, so a query cannot flood the server with background runs. Default is 1""",
+      Integer.class, 1),
 
   OPENCYPHER_BULK_CREATE_BATCH_SIZE("arcadedb.opencypher.bulkCreateBatchSize", SCOPE.DATABASE,
       """

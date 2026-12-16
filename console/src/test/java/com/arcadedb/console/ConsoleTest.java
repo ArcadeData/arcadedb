@@ -1296,4 +1296,164 @@ class ConsoleTest {
 
     assertThat(buffer.toString()).as("the reported error reaches the output too").doesNotContain("MySecret1!");
   }
+
+  /**
+   * Issue <a href="https://github.com/ArcadeData/arcadedb/issues/11512">#11512</a>: a result rendered in expand mode printed
+   * `limit + 3` records and never said it was truncated, while the table mode printed exactly `limit` and the notice.
+   */
+  @Test
+  void expandedResultSetHonoursTheLimitAndSaysItWasTruncated() throws Exception {
+    final String output = runExpandedSelect(12, 5);
+
+    assertThat(countExpandedRecords(output)).as("the expand mode must show exactly `limit` records").isEqualTo(5);
+    assertThat(output).contains("LIMIT EXCEEDED: result set contains more items not displayed (limit=5)");
+  }
+
+  /**
+   * Same query, same limit, both render modes: the number of records a limit admits must not depend on the way they are rendered.
+   */
+  @Test
+  void expandedAndTableModeAgreeOnTheNumberOfDisplayedRecords() throws Exception {
+    prepareTypeWithRows(12);
+
+    final String expanded = runSelect(5, true);
+    final String table = runSelect(5, false);
+
+    assertThat(table).contains("LIMIT EXCEEDED: result set contains more items not displayed (limit=5)");
+    assertThat(countTableRecords(table)).isEqualTo(5).isEqualTo(countExpandedRecords(expanded));
+  }
+
+  /**
+   * A result with exactly `limit` records is complete: nothing was left out, so there is no notice to give.
+   */
+  @Test
+  void expandedResultSetWithExactlyTheLimitPrintsNoNotice() throws Exception {
+    final String output = runExpandedSelect(5, 5);
+
+    assertThat(countExpandedRecords(output)).isEqualTo(5);
+    assertThat(output).doesNotContain("LIMIT EXCEEDED");
+  }
+
+  /**
+   * One record more than the limit is the smallest truncated result.
+   */
+  @Test
+  void expandedResultSetWithOneRecordOverTheLimitIsTruncated() throws Exception {
+    final String output = runExpandedSelect(6, 5);
+
+    assertThat(countExpandedRecords(output)).isEqualTo(5);
+    assertThat(output).contains("LIMIT EXCEEDED: result set contains more items not displayed (limit=5)");
+  }
+
+  @Test
+  void expandedResultSetUnderTheLimitPrintsEverythingAndNoNotice() throws Exception {
+    final String output = runExpandedSelect(3, 5);
+
+    assertThat(countExpandedRecords(output)).isEqualTo(3);
+    assertThat(output).doesNotContain("LIMIT EXCEEDED");
+  }
+
+  @Test
+  void expandedResultSetWithTheLimitOfOneShowsOnlyTheFirstRecord() throws Exception {
+    final String output = runExpandedSelect(4, 1);
+
+    assertThat(countExpandedRecords(output)).isEqualTo(1);
+    assertThat(output).contains("LIMIT EXCEEDED: result set contains more items not displayed (limit=1)");
+  }
+
+  /**
+   * A negative limit is how the console is told not to cap the output.
+   */
+  @Test
+  void expandedResultSetWithoutALimitPrintsEverything() throws Exception {
+    final String output = runExpandedSelect(30, -1);
+
+    assertThat(countExpandedRecords(output)).isEqualTo(30);
+    assertThat(output).doesNotContain("LIMIT EXCEEDED");
+  }
+
+  /**
+   * The default limit (20) used to print 23 expanded records.
+   */
+  @Test
+  void expandedResultSetHonoursTheDefaultLimit() throws Exception {
+    prepareTypeWithRows(40);
+    final StringBuilder buffer = new StringBuilder();
+    console.setOutput(buffer::append);
+
+    assertThat(console.parse("set expandResultSet = true")).isTrue();
+    buffer.setLength(0);
+    assertThat(console.parse("select from T")).isTrue();
+
+    assertThat(countExpandedRecords(buffer.toString())).isEqualTo(20);
+    assertThat(buffer.toString()).contains("LIMIT EXCEEDED: result set contains more items not displayed (limit=20)");
+  }
+
+  /**
+   * A limit of zero admits no record at all, and the result is not empty, so the notice is due.
+   */
+  @Test
+  void expandedResultSetWithAZeroLimitPrintsNoRecordButTheNotice() throws Exception {
+    final String output = runExpandedSelect(3, 0);
+
+    assertThat(countExpandedRecords(output)).isZero();
+    assertThat(output).contains("LIMIT EXCEEDED: result set contains more items not displayed (limit=0)");
+  }
+
+  @Test
+  void expandedEmptyResultSetPrintsNoRecordAndNoNotice() throws Exception {
+    final String output = runExpandedSelect(0, 5);
+
+    assertThat(countExpandedRecords(output)).isZero();
+    assertThat(output).doesNotContain("LIMIT EXCEEDED");
+  }
+
+  private String runExpandedSelect(final int rows, final int limit) throws Exception {
+    prepareTypeWithRows(rows);
+    return runSelect(limit, true);
+  }
+
+  private String runSelect(final int limit, final boolean expand) throws Exception {
+    final StringBuilder buffer = new StringBuilder();
+    console.setOutput(buffer::append);
+
+    assertThat(console.parse("set expandResultSet = " + expand)).isTrue();
+    assertThat(console.parse("set limit = " + limit)).isTrue();
+    // ONLY WHAT THE SELECT PRINTS IS UNDER TEST, NOT THE ECHO OF THE TWO SETTINGS ABOVE
+    buffer.setLength(0);
+    assertThat(console.parse("select from T")).isTrue();
+    return buffer.toString();
+  }
+
+  private void prepareTypeWithRows(final int rows) throws Exception {
+    assertThat(console.parse("connect " + DB_NAME)).isTrue();
+    assertThat(console.parse("create document type T")).isTrue();
+    if (rows > 0)
+      console.getDatabase().transaction(() -> {
+        for (int i = 0; i < rows; i++)
+          console.getDatabase().newDocument("T").set("id", i).save();
+      });
+  }
+
+  private static int countExpandedRecords(final String output) {
+    return countOccurrences(output, "DOCUMENT @type:T @rid:");
+  }
+
+  /**
+   * A table row starts with its row number and carries the RID of the record.
+   */
+  private static int countTableRecords(final String output) {
+    int count = 0;
+    for (final String line : output.split("\n"))
+      if (line.matches("\\|\\s*\\d+\\s*\\|\\s*#\\d+:\\d+\\s*\\|.*"))
+        count++;
+    return count;
+  }
+
+  private static int countOccurrences(final String text, final String token) {
+    int count = 0;
+    for (int index = text.indexOf(token); index >= 0; index = text.indexOf(token, index + token.length()))
+      count++;
+    return count;
+  }
 }
