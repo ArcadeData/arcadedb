@@ -41,8 +41,9 @@ class BackupConfigInheritanceTest {
         "defaults": {
           "enabled": false,
           "runOnServer": "replica1",
-          "schedule": { "type": "cron", "expression": "0 0 2 * * *" },
-          "retention": { "maxFiles": 3 }
+          "schedule": { "type": "cron", "expression": "0 0 2 * * *", "timeWindow": { "start": "01:00", "end": "04:00" } },
+          "retention": { "maxFiles": 3 },
+          "compressionLevel": 3
         },
         "databases": {
           "scheduleOnly": { "schedule": { "type": "frequency", "frequencyMinutes": 30 } },
@@ -85,6 +86,43 @@ class BackupConfigInheritanceTest {
 
     assertThat(mydb.isEnabled()).isTrue();
     assertThat(mydb.getRunOnServer()).isEqualTo("$leader");
+  }
+
+  /**
+   * {@code get backup config} serialises the stored entries, and an API client sends that JSON back with {@code set backup
+   * config}. The entry has to come back as the operator wrote it: neither resolving it for the scheduler nor serialising it may
+   * write the inherited values into it, or the round trip freezes them there and the database stops following the defaults.
+   */
+  @Test
+  void readingTheConfigurationBackDoesNotFreezeTheDefaultsIntoAnEntry() {
+    final AutoBackupConfig config = AutoBackupConfig.fromJSON(new JSONObject(CONFIG));
+
+    // THE SCHEDULER RESOLVES EVERY DATABASE BEFORE AN OPERATOR READS THE CONFIGURATION BACK
+    final DatabaseBackupConfig resolved = config.getEffectiveConfig("scheduleOnly");
+    assertThat(resolved.isEnabled()).isFalse();
+    assertThat(resolved.getSchedule().hasTimeWindow()).isTrue();
+    assertThat(resolved.getCompressionLevel()).isEqualTo(3);
+
+    final JSONObject saved = config.toJSON();
+    final JSONObject entry = saved.getJSONObject("databases").getJSONObject("scheduleOnly");
+    assertThat(entry.has("enabled")).as("enabled was not written in the entry").isFalse();
+    assertThat(entry.has("runOnServer")).as("runOnServer was not written in the entry").isFalse();
+    assertThat(entry.has("retention")).as("retention was not written in the entry").isFalse();
+    assertThat(entry.has("compressionLevel")).as("compressionLevel was not written in the entry").isFalse();
+    assertThat(entry.getJSONObject("schedule").has("timeWindow")).as("the time window was not written in the entry").isFalse();
+
+    // THE OPERATOR THEN CHANGES THE DEFAULTS: THE ENTRY FOLLOWS THEM
+    saved.getJSONObject("defaults").put("enabled", true).put("runOnServer", "replica2").put("compressionLevel", 7);
+    final DatabaseBackupConfig reloaded = AutoBackupConfig.fromJSON(saved).getEffectiveConfig("scheduleOnly");
+    assertThat(reloaded.isEnabled()).isTrue();
+    assertThat(reloaded.getRunOnServer()).isEqualTo("replica2");
+    assertThat(reloaded.getCompressionLevel()).isEqualTo(7);
+    assertThat(reloaded.getSchedule().getFrequencyMinutes()).isEqualTo(30);
+
+    // AND THE ENTRY THAT SAID ITS OWN VALUES STILL SAYS THEM
+    final JSONObject says = saved.getJSONObject("databases").getJSONObject("says");
+    assertThat(says.getBoolean("enabled")).isTrue();
+    assertThat(says.getString("runOnServer")).isEqualTo("$leader");
   }
 
   @Test

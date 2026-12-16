@@ -138,6 +138,22 @@ public class DatabaseBackupConfig {
           "Backup setting '%s' must be between %d and %d, found %d".formatted(name, min, max, value));
   }
 
+  /**
+   * A copy that {@link #mergeWithDefaults} can fill in without touching this instance. The schedule and the retention are copied
+   * too, because their own merge writes into them; the tiered retention is shared, since no merge writes into it.
+   */
+  DatabaseBackupConfig copy() {
+    final DatabaseBackupConfig copy = new DatabaseBackupConfig(databaseName);
+    copy.enabled = enabled;
+    copy.runOnServer = runOnServer;
+    copy.schedule = schedule != null ? schedule.copy() : null;
+    copy.retention = retention != null ? retention.copy() : null;
+    copy.compressionLevel = compressionLevel;
+    copy.compressionThreads = compressionThreads;
+    copy.maxMBPerSecond = maxMBPerSecond;
+    return copy;
+  }
+
   public void mergeWithDefaults(final DatabaseBackupConfig defaults) {
     if (defaults == null)
       return;
@@ -235,8 +251,12 @@ public class DatabaseBackupConfig {
    */
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
-    json.put("enabled", isEnabled());
-    json.put("runOnServer", getRunOnServer());
+    // ONLY WHAT WAS SET, LIKE THE COMPRESSION OVERRIDES BELOW: WRITING THE BUILT-IN FALLBACK WOULD TURN A get/set backup config
+    // ROUND TRIP INTO AN EXPLICIT VALUE AND THE ENTRY WOULD STOP INHERITING THE SERVER DEFAULT
+    if (enabled != null)
+      json.put("enabled", enabled);
+    if (runOnServer != null)
+      json.put("runOnServer", runOnServer);
 
     if (schedule != null)
       json.put("schedule", schedule.toJSON());
@@ -293,6 +313,16 @@ public class DatabaseBackupConfig {
       }
 
       return config;
+    }
+
+    ScheduleConfig copy() {
+      final ScheduleConfig copy = new ScheduleConfig();
+      copy.type = type;
+      copy.frequencyMinutes = frequencyMinutes;
+      copy.cronExpression = cronExpression;
+      copy.windowStart = windowStart;
+      copy.windowEnd = windowEnd;
+      return copy;
     }
 
     public void mergeWithDefaults(final ScheduleConfig defaults) {
@@ -410,6 +440,13 @@ public class DatabaseBackupConfig {
         config.tiered = TieredConfig.fromJSON(json.getJSONObject("tiered"));
 
       return config;
+    }
+
+    RetentionConfig copy() {
+      final RetentionConfig copy = new RetentionConfig();
+      copy.maxFiles = maxFiles;
+      copy.tiered = tiered;
+      return copy;
     }
 
     public void mergeWithDefaults(final RetentionConfig defaults) {

@@ -112,7 +112,10 @@ public class AutoBackupConfig {
         dbConfig.setMaxMBPerSecond(defaults.getMaxMBPerSecond());
       }
     } else {
-      // Merge database-specific config with defaults
+      // MERGED INTO A COPY: MERGING INTO THE STORED ENTRY WROTE THE INHERITED VALUES INTO IT, SO 'get backup config' REPORTED THEM
+      // AS THE OPERATOR'S OWN AND A 'set backup config' OF THAT ANSWER FROZE THEM THERE (ISSUE #14626). IT ALSO WROTE INTO AN
+      // OBJECT THAT OTHER THREADS READ WITHOUT A LOCK
+      dbConfig = dbConfig.copy();
       dbConfig.mergeWithDefaults(defaults);
     }
 
