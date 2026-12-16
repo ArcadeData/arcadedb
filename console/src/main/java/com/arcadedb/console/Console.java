@@ -90,15 +90,8 @@ public class Console {
   private static final Pattern              CYPHER_LOAD_CSV          = Pattern.compile("(?s)load\\s+csv\\s+(from|with)(?![\\w.]).*");
   /** The server gives up on an unapproved code by itself; the console stops this long after its expiry too. */
   private static final long                 PORTAL_WAIT_SLACK_MS     = 30_000L;
-  /** A statement of more characters than this is not parsed again at every line read by {@code load}: see {@code executeLoad}. */
-  private static final int                  PARSE_EVERY_LINE_LIMIT   = 8 * 1024;
   private final        Terminal             terminal;
   private final        TerminalParser       parser                   = new TerminalParser();
-
-  /** The number of characters the statement splitter has gone through so far, for the tests. */
-  long parsedCharacters() {
-    return parser.getExaminedCharacters();
-  }
   private              ConsoleOutput        output;
   private              DatabaseFactory      databaseFactory;
   private              BasicDatabase        databaseProxy;
@@ -1081,6 +1074,14 @@ public class Console {
         flushOutput();
     }
 
+    /**
+     * The number of characters the statement splitter has gone through so far, so a test can tell how much text {@code load} made
+     * it parse, which the clock cannot say reliably.
+     */
+    long parsedCharacters() {
+        return parser.getExaminedCharacters();
+    }
+
     private void executeLoad(final String fileName) throws IOException {
         checkIsEmpty("File name", fileName);
 
@@ -1116,8 +1117,10 @@ public class Console {
         // RATHER THAN RELATIVE TO A BUFFER THAT RESTARTS AFTER EVERY EXECUTED STATEMENT (ISSUE #6439)
         int fileLineNumber = 0;
         int pendingStartLine = 1;
-        // THE LENGTH OF pending THE LAST TIME IT WAS PARSED: A STATEMENT THAT SPANS MANY LINES IS NOT PARSED AGAIN AT EVERY LINE
-        int lastParsedLength = 0;
+        // TELLS WHEN pending CAN END A STATEMENT, EXAMINING EVERY CHARACTER ONCE. PARSING THE WHOLE OF pending AGAIN AT EVERY LINE
+        // COST THE SQUARE OF THE LENGTH OF A STATEMENT THAT SPANS MANY LINES: 16,000 LINES TOOK ABOUT A MINUTE (ISSUE #14443).
+        // ONE PER CALL, SO THE load OF A SCRIPT RUN FROM THIS SCRIPT HAS ITS OWN
+        final TerminalParser.StatementEndScanner statementEnd = parser.newStatementEndScanner();
 
         try (final BufferedReader bufferedReader = new BufferedReader(new FileReader(file, DatabaseFactory.getDefaultCharset()))) {
             while (bufferedReader.ready()) {
@@ -1133,14 +1136,13 @@ public class Console {
 
                 pending.append(line).append('\n');
 
-                // PARSING THE WHOLE BUFFER AT EVERY LINE COSTS THE SQUARE OF ITS SIZE: A STATEMENT OF 16,000 LINES TOOK ABOUT 50 SECONDS.
-                // ONCE THE BUFFER IS LONG IT IS PARSED AGAIN ONLY WHEN IT HAS DOUBLED SINCE THE LAST TIME (AND AT THE END OF THE FILE),
-                // WHICH KEEPS THE TOTAL WORK LINEAR. THE STATEMENTS IT HOLDS ARE STILL RUN IN ORDER, A LITTLE LATER
-                if (pending.length() > PARSE_EVERY_LINE_LIMIT && pending.length() < 2 * lastParsedLength) {
+                // THE SCANNER SAYS NO EXACTLY WHEN THE PARSE BELOW WOULD FIND AN OPEN COMMENT, AN UNCLOSED BRACE OR AN UNTERMINATED
+                // LAST STATEMENT, I.E. WHEN THE NEXT LINE IS NEEDED ANYWAY: pending IS PARSED ONCE, WHEN IT CAN END A STATEMENT, SO
+                // A STATEMENT STILL RUNS AS SOON AS ITS LAST LINE IS READ AND pending IS STILL EMPTIED AT THE END OF EVERY STATEMENT
+                if (!statementEnd.mayEndStatement(pending)) {
                     byteReadFromFile += line.length() + 1;
                     continue;
                 }
-                lastParsedLength = pending.length();
                 final ParsedLine parsedLine = parser.parse(pending.toString(), 0);
                 if (parser.isBlockCommentOpen() || parser.getUnbalancedBraceOffset() >= 0) {
                     // THE COMMENT OR THE JSON OBJECT CONTINUES ON THE NEXT LINE
@@ -1173,7 +1175,7 @@ public class Console {
                 }
 
                 pending.setLength(0);
-                lastParsedLength = 0;
+                statementEnd.reset();
                 execute(parsedLine, true, pendingStartLine - 1);
 
                 ++executedLines;
