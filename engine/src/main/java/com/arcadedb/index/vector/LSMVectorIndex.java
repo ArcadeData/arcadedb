@@ -8050,10 +8050,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         quantized[i] = 0;
       }
     } else {
-      final float range = max - min;
+      // In double, as vector.quantizeInt8 computes it (issue #13597): max - min of two finite floats can overflow a float
+      // (-3e38 .. 3e38), which stored every component as the code of the minimum
+      final double range = (double) max - min;
       for (int i = 0; i < vector.length; i++) {
-        final float normalized = (vector[i] - min) / range; // [0, 1]
-        final int scaled = Math.round(normalized * 255.0f); // [0, 255]
+        final double normalized = ((double) vector[i] - min) / range; // [0, 1]
+        final int scaled = (int) Math.round(normalized * 255.0); // [0, 255]
         final byte shifted = (byte) (scaled - 128); // [-128, 127]
         quantized[i] = shifted;
       }
