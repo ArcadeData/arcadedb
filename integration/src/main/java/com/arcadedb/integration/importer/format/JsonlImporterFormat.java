@@ -41,6 +41,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract.NULL_STRATEGY;
 import com.arcadedb.integration.exporter.format.JsonlExporterFormat;
@@ -379,19 +380,39 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     return exportedBuckets >= 0 ? builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)) : builder;
   }
 
+  /** Whether loadSchema() creates a type of this exported kind: a case added to its creation switch is added here too. */
+  private static boolean isTypeKind(final String typeType) {
+    return switch (typeType) {
+      case "v", "e", "d", "t" -> true;
+      default -> false;
+    };
+  }
+
   private void loadSchema(DatabaseInternal database,
       ImporterContext context,
       ImporterSettings settings,
       JSONObject importedSchema) {
 
     logger.logLine(2, "Loading schema... ");
-    var databaseSchema = database.getSchema();
-    var importedSettings = importedSchema.getJSONObject("settings");
+    final var databaseSchema = database.getSchema();
+    final var importedSettings = importedSchema.getJSONObject("settings");
+    final var types = importedSchema.getJSONObject("types");
+
+    // Everything that can refuse the schema line without changing anything is checked before its first change (issue #14644): a
+    // schema change is not part of the transaction the refusal rolls back, so the settings and the types made before a refusal
+    // stayed behind. A type the database already has is refused with the error its creation gives
+    final ZoneId zoneId = ZoneId.of(importedSettings.getString("zoneId"));
+    for (final String typeName : types.keySet()) {
+      if (databaseSchema.existsType(typeName))
+        throw new TypeAlreadyExistsException(typeName);
+      final String typeType = types.getJSONObject(typeName).getString("type");
+      if (!isTypeKind(typeType))
+        throw new IllegalStateException("Unexpected value: " + typeType);
+    }
+
     databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
     databaseSchema.setDateTimeFormat(importedSettings.getString("dateTimeFormat"));
-    databaseSchema.setZoneId(ZoneId.of(importedSettings.getString("zoneId")));
-
-    var types = importedSchema.getJSONObject("types");
+    databaseSchema.setZoneId(zoneId);
 
     //create types
     types.keySet()
@@ -417,6 +438,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
             // A TIMESERIES type is exported as "t" and had no case here at all, so the switch's default threw and
             // the whole import aborted at the schema line - not a partial restore, no restore (issue #7032).
             case "t" -> createTimeSeriesType(databaseSchema, typeName, type);
+            // Not reached: the check before the first change refused it (see isTypeKind, which lists the same cases)
             default -> throw new IllegalStateException("Unexpected value: " + typeType);
           };
 
