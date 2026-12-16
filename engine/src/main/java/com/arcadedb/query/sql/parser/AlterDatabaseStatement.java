@@ -23,7 +23,6 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -91,8 +90,13 @@ public class AlterDatabaseStatement extends DDLStatement {
     // Externalized on the way into the result row for the same reason the new value is: for a Class-typed
     // setting the stored value may be the Class itself, and reporting it as "class java.time.LocalDate" would
     // make oldValue and newValue two different spellings of the same thing (issue #7163).
-    final Object oldValue = GlobalConfiguration.externalizeValue(db.getConfiguration().getValue(cfg));
-    Object finalValue = settingValue.execute((Identifiable) null, context);
+    // The two formats live in the schema, not in the database configuration, which only ever held the global default (issue #14883)
+    final Object oldValue = switch (cfg) {
+      case DATE_FORMAT -> db.getSchema().getDateFormat();
+      case DATE_TIME_FORMAT -> db.getSchema().getDateTimeFormat();
+      default -> GlobalConfiguration.externalizeValue(db.getConfiguration().getValue(cfg));
+    };
+    Object finalValue = PropertyAttributeValues.evaluateConstant(settingValue, context);
 
     boolean saveInDatabaseConfiguration = false;
 
@@ -100,10 +104,10 @@ public class AlterDatabaseStatement extends DDLStatement {
     // The schema setters save schema.json themselves, inside a schema recording session that under HA also ships it to
     // the followers. The bare save that used to follow here rewrote the leader's file only (issue #9747)
     case DATE_FORMAT:
-      db.getSchema().setDateFormat(finalValue.toString());
+      db.getSchema().setDateFormat(requireFormat(settingNameAsString, finalValue));
       break;
     case DATE_TIME_FORMAT:
-      db.getSchema().setDateTimeFormat(finalValue.toString());
+      db.getSchema().setDateTimeFormat(requireFormat(settingNameAsString, finalValue));
       break;
     case DATE_IMPLEMENTATION, DATE_TIME_IMPLEMENTATION:
       // Issue #7163: the class-name -> Class conversion and its "not found" refusal used to live here, hand
@@ -208,6 +212,16 @@ public class AlterDatabaseStatement extends DDLStatement {
     result.setProperty("oldValue", oldValue);
     result.setProperty("newValue", finalValue);
     return result;
+  }
+
+  /**
+   * The pattern a date or datetime format setting is set to. Null is refused as the caller's mistake, the IllegalArgumentException a
+   * value no setting can take is refused with: it reached the schema as a NullPointerException (issue #12809).
+   */
+  private static String requireFormat(final String settingName, final Object value) {
+    if (value == null)
+      throw new IllegalArgumentException("Setting '" + settingName + "' takes a format pattern, not null");
+    return value.toString();
   }
 
   /**

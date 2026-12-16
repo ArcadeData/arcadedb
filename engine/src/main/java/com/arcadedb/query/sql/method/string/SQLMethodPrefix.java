@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.method.string;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -39,6 +40,6 @@ public class SQLMethodPrefix extends AbstractSQLMethod {
     if (value == null || null == params || null == params[0])
       return value;
 
-    return params[0] + value.toString();
+    return SQLMethodAsString.toText(params[0]) + SQLMethodAsString.toText(value);
   }
 }

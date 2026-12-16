@@ -64,7 +64,9 @@ public interface JavaTrigger {
    *
    * @param database  The database instance where the operation is occurring
    * @param record    The current record being created/read/updated/deleted
-   * @param oldRecord The original record before modification (only for UPDATE events, null otherwise)
+   * @param oldRecord The original record before modification (only for UPDATE events, null otherwise). The update of a transaction
+   *                  is written when the transaction commits, so for a record updated more than once in a transaction it is the
+   *                  content stored before the transaction, every time
    * @return true to continue the operation, false to abort it (for BEFORE triggers only)
    * @throws Exception if the operation should be aborted with an error
    */

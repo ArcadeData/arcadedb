@@ -29,7 +29,11 @@ import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 public interface EmbeddedModifier {
   Document getOwner();
 
-  EmbeddedDocument getEmbeddedDocument();
+  /**
+   * Returns the most recent version, in the owner, of {@code current}: the document the property holds or, when the property
+   * holds a list or a map, the element of it that is {@code current} or, failing that, equal to it.
+   */
+  EmbeddedDocument getEmbeddedDocument(EmbeddedDocument current);
 
-  void setEmbeddedDocument(EmbeddedDocument replacement);
+  void setEmbeddedDocument(EmbeddedDocument current, EmbeddedDocument replacement);
 }

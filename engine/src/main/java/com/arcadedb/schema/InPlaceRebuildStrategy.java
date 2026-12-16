@@ -373,6 +373,18 @@ abstract class InPlaceRebuildStrategy {
     }
 
     /**
+     * Every entry is under its canonical key now, an entry an older build wrote included (issue #14794). The swap made the index convert
+     * its keys so and saved the marker with the new file; the marker is shipped again in a schema recording session, as for an LSM_TREE
+     * index, so that under HA a follower stops converting its keys as the older build did too.
+     */
+    @Override
+    void afterBucketIndexRebuilt(final DatabaseInternal database, final IndexInternal index) {
+      final HashIndex hashIndex = (HashIndex) index;
+      if (hashIndex.takeCanonicalKeysChange())
+        database.getSchema().getEmbedded().recordChange(hashIndex::markKeysCanonical);
+    }
+
+    /**
      * A hash index has no order to walk, so each key of a record is looked up in the bucket indexes after the one of its record: a
      * key another bucket also holds is confirmed against every bucket index before it is refused, since a commit can move a key
      * between two records while the walk runs.

@@ -19,12 +19,16 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.TransactionException;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -182,5 +186,97 @@ class RetryScopeTest extends TestHelper {
     }, false, 2);
 
     assertThat(seen).containsExactly(1, 2, 1, 2);
+  }
+
+  /*
+   * Issue #13437: a refusal of commits that never left this node ({@link RefusedBeforePublishingException}) stays retryable through
+   * the retry loops, unless the block also committed something before the refused commits started.
+   */
+  private void createDocType() {
+    if (!database.getSchema().existsType("Doc"))
+      database.getSchema().createDocumentType("Doc");
+  }
+
+  // Regression: #13437
+  @Test
+  void aBlockWhoseCommitsAllFollowTheWatermarkGetsTheRefusalAsItIs() {
+    createDocType();
+    final AtomicInteger attempts = new AtomicInteger();
+    final AtomicReference<RefusedBeforePublishingException> raised = new AtomicReference<>();
+
+    assertThatThrownBy(() -> database.transaction(() -> {
+      attempts.incrementAndGet();
+      final RefusedBeforePublishingException.Watermark watermark = watermark();
+      database.newDocument("Doc").set("n", 1).save();
+      database.commit();
+      raised.set(refused(watermark));
+      throw raised.get();
+    })).isSameAs(raised.get()).isInstanceOf(NeedRetryException.class);
+
+    assertThat(attempts.get()).as("never replayed on this node, which discards the commit").isEqualTo(1);
+  }
+
+  // Regression: #13437
+  @Test
+  void aBlockThatCommittedBeforeTheWatermarkIsStillNotReplayable() {
+    createDocType();
+    assertThatThrownBy(() -> database.transaction(() -> {
+      database.newDocument("Doc").set("n", 1).save();
+      // Published before the refused commits started: a replay would apply it twice
+      database.commit();
+      database.begin();
+      final RefusedBeforePublishingException.Watermark watermark = watermark();
+      database.newDocument("Doc").set("n", 2).save();
+      database.commit();
+      throw refused(watermark);
+    })).isInstanceOf(TransactionException.class)
+        .satisfies(e -> assertThat(e.getSuppressed()).singleElement().isInstanceOf(RefusedBeforePublishingException.class));
+  }
+
+  // Regression: #13437
+  @Test
+  void theDecisionIsTheWatermarkOfTheBlocksOwnTransaction() throws Exception {
+    createDocType();
+    database.begin();
+    try {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+      final long before = tx.getCommitCount();
+      final RefusedBeforePublishingException.Watermark watermark = watermark();
+      final RefusedBeforePublishingException refusal = refused(watermark);
+
+      assertThat(TransactionContext.notReplayable(refusal, "Block", tx, before)).isSameAs(refusal);
+      assertThat(TransactionContext.notReplayable(refusal, "Block", tx, before - 1)).as("a commit before the watermark")
+          .isInstanceOf(TransactionException.class);
+      assertThat(TransactionContext.notReplayable(refusal, "Block", new TransactionContext((DatabaseInternal) database), 0L))
+          .as("a transaction stacked after the watermark").isSameAs(refusal);
+      assertThat(TransactionContext.notReplayable(new NeedRetryException("plain"), "Block", tx, before))
+          .as("any other refusal is not replayable, as before").isInstanceOf(TransactionException.class);
+
+      // The watermark describes the thread it was taken on: another thread's commits have nothing to do with it
+      final AtomicReference<ArcadeDBException> onAnotherThread = new AtomicReference<>();
+      final Thread other = new Thread(() -> onAnotherThread.set(TransactionContext.notReplayable(refusal, "Block", tx, before)));
+      other.start();
+      other.join();
+      assertThat(onAnotherThread.get()).isInstanceOf(TransactionException.class);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #13437
+  @Test
+  void itIsNeverRetriedOnThisNode() {
+    createDocType();
+    final RefusedBeforePublishingException refusal = refused(watermark());
+    assertThat(refusal.isRetryableOnThisNode()).isFalse();
+    assertThat(refusal.getCause()).isInstanceOf(NeedRetryException.class);
+  }
+
+  private RefusedBeforePublishingException.Watermark watermark() {
+    return RefusedBeforePublishingException.Watermark.ofCurrentThread(((DatabaseInternal) database).getDatabasePath());
+  }
+
+  private static RefusedBeforePublishingException refused(final RefusedBeforePublishingException.Watermark watermark) {
+    return new RefusedBeforePublishingException(new NeedRetryException("Refused before anything was published"), watermark);
   }
 }

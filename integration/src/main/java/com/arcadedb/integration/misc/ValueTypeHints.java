@@ -476,7 +476,23 @@ public final class ValueTypeHints {
     final MutableDocument document = type instanceof LocalVertexType ?
         database.newVertex(typeName) :
         database.newEmbeddedDocument(null, typeName);
-    document.fromMap(values);
+    loadExportedProperties(document, values);
     return document;
+  }
+
+  /**
+   * Replaces the properties of {@code document} with the {@code "p"} properties of an exported record, a top-level one or an
+   * embedded one (issue #14170). {@link MutableDocument#fromMap} skips EVERY '@'-prefixed key as foreign metadata, but the
+   * exporter writes only the record's own properties under {@code "p"}: a name there that is not one of the reserved metadata
+   * names ({@code @special}, legal in Cypher and SQL SET) is an ordinary property and comes back with the record. A reserved
+   * name ({@code @rid}, {@code @in}, ...) is still left out, so an edge is never re-pointed by its own properties.
+   */
+  public static void loadExportedProperties(final MutableDocument document, final Map<String, Object> values) {
+    document.fromMap(values);
+    for (final Map.Entry<String, Object> entry : values.entrySet()) {
+      final String name = entry.getKey();
+      if (!name.isEmpty() && name.charAt(0) == '@' && !MutableDocument.isReservedName(name))
+        document.set(name, entry.getValue());
+    }
   }
 }
