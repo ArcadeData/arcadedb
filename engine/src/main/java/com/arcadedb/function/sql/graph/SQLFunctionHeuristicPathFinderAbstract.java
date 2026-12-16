@@ -21,8 +21,10 @@ package com.arcadedb.function.sql.graph;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.SQLQueryEngine;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.SQLFunction;
 import com.arcadedb.function.sql.math.SQLFunctionMathAbstract;
@@ -71,6 +73,8 @@ public abstract class SQLFunctionHeuristicPathFinderAbstract extends SQLFunction
    * once per visited node. Non-null exactly when {@link #paramHeuristicFormula} is {@link SQLHeuristicFormula#CUSTOM}.
    */
   protected SQLFunction         customHeuristicFunction;
+  // The context the custom heuristic function is called with: the one of the statement, marked as one that only reads
+  private   CommandContext      customHeuristicContext;
 
   protected       CommandContext context;
   protected final List<Vertex>   route = new LinkedList<>();
@@ -114,6 +118,12 @@ public abstract class SQLFunctionHeuristicPathFinderAbstract extends SQLFunction
       throw new CommandSQLParsingException(
           "Option '" + PARAM_CUSTOM_HEURISTIC_FORMULA + "' for function '" + getName() + "' must name a function");
 
+    // The function is named by a text of the query, which the classification of the query does not read as a call: the estimate of
+    // a search is a value, so a function that writes cannot be one
+    if (!SQLLibraryFunctionWrites.of(ctx.getDatabase(), new String[] { trimmed }).isEmpty())
+      throw new CommandSQLParsingException(
+          "Option '" + PARAM_CUSTOM_HEURISTIC_FORMULA + "' for function '" + getName() + "' cannot name a function that writes");
+
     try {
       customHeuristicFunction = ((SQLQueryEngine) ctx.getDatabase().getQueryEngine("sql")).getFunction(trimmed);
     } catch (final CommandExecutionException e) {
@@ -121,6 +131,13 @@ public abstract class SQLFunctionHeuristicPathFinderAbstract extends SQLFunction
           "Option '" + PARAM_CUSTOM_HEURISTIC_FORMULA + "' for function '" + getName() + "' names an unknown function '" + trimmed
               + "'", e);
     }
+    // The check above reads the body of a function written in SQL. The body of a script tells nothing before it runs, and the
+    // statement does not know this call either, the name being a text: the function is called as one a query calls, whatever
+    // statement runs the search, so the database refuses what its body asks to write (issue #14679)
+    final BasicCommandContext readOnly = new BasicCommandContext().setReadOnly(true);
+    readOnly.setDatabase(ctx.getDatabase());
+    readOnly.setParentWithoutOverridingChild(ctx);
+    customHeuristicContext = readOnly;
     paramCustomHeuristicFormula = trimmed;
     paramHeuristicFormula = SQLHeuristicFormula.CUSTOM;
   }
@@ -133,7 +150,7 @@ public abstract class SQLFunctionHeuristicPathFinderAbstract extends SQLFunction
   protected double getCustomHeuristicCost(final Vertex node, final Vertex parent, final Vertex target, final long depth,
                                           final CommandContext ctx) {
     final Object result = customHeuristicFunction.execute(null, node, null,
-        new Object[] { node, parent, target, paramSourceVertex, depth, paramDFactor }, ctx);
+        new Object[] { node, parent, target, paramSourceVertex, depth, paramDFactor }, customHeuristicContext);
 
     if (result instanceof Number number)
       return number.doubleValue();

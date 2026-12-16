@@ -180,24 +180,6 @@ class DatabaseReconcilerTest {
     assertThat(reconciler.getAcquireStatus("db")).isNull();
   }
 
-  // ---- issue #4799: a fresh/empty follower must not ACK the snapshot index when the leader's database list
-  //      could not be enumerated (auto-acquire fallback). It must fail the install so Ratis retries. ----
-
-  @Test
-  void freshEmptyFollowerFailsInstallWhenLeaderListUnavailable() {
-    // No local user databases and the leader's list is unavailable: ACKing would install nothing yet advance the
-    // applied index (the data gap the gap-detector cannot catch). Must fail the install so Ratis retries.
-    assertThat(DatabaseReconciler.mustFailInstallWhenLeaderListUnavailable(Set.of())).isTrue();
-  }
-
-  @Test
-  void populatedFollowerKeepsLegacyRefreshWhenLeaderListUnavailable() {
-    // The node already holds databases: keep the best-effort legacy refresh (do not fail the install); the
-    // missing databases are retried on the next reconcile.
-    assertThat(DatabaseReconciler.mustFailInstallWhenLeaderListUnavailable(Set.of("existing"))).isFalse();
-    assertThat(DatabaseReconciler.mustFailInstallWhenLeaderListUnavailable(Set.of("a", "b"))).isFalse();
-  }
-
   @Test
   void persistentFailureStopsForcingRetryAfterGiveUpThreshold() {
     final var reconciler = new DatabaseReconciler();
@@ -323,7 +305,7 @@ class DatabaseReconcilerTest {
 
     // Regression for #8374: ReconcileMarkerIndependentOfAutoAcquire
     @Test
-    void autoAcquireEnabledCarriesTheMarkerFromTheFullListing() throws Exception {
+    void autoAcquireEnabledCarriesTheMarkerFromTheListing() throws Exception {
       final StubReconciler reconciler = new StubReconciler(marker(MARKER), new AssertionError("marker-only read not expected"));
       configure(reconciler, true, Set.of());
 
@@ -334,45 +316,53 @@ class DatabaseReconcilerTest {
       assertThat(reconciler.markerCalls).isZero();
     }
 
-    // Regression for #8374: ReconcileMarkerIndependentOfAutoAcquire
+    /**
+     * Issue #15526: a populated follower whose listing of the leader's databases failed used to read the marker alone
+     * and refresh only the databases it held, finishing the install as complete without every database created while it
+     * was away. It fails the install now, so Ratis re-drives it, and spends no round trip on a marker it will not use.
+     */
     @Test
-    void autoAcquireEnabledReadsTheMarkerAloneWhenTheFullListingFails() throws Exception {
-      // The full listing fingerprints every database and can time out where the marker-only read does not. A populated
-      // follower keeps the legacy refresh (issue #4799), and now also the marker.
+    void autoAcquireEnabledFailsTheInstallWhenTheListingFailsOnAPopulatedFollower() {
       final StubReconciler reconciler = new StubReconciler(new IOException("listing timed out"), marker(MARKER));
-      configure(reconciler, true, Set.of("db"));
-
-      final DatabaseReconciler.ReconcileFromLeaderResult result =
-          reconciler.reconcileDatabasesFromLeader("leader", LEADER_HTTP, LEADER_HTTPS, CLUSTER_TOKEN, -1L);
-
-      assertThat(result.leaderSnapshotTermIndex())
-          .as("the listing failure used to register the approximate term (issue #8374)")
-          .isEqualTo(MARKER);
-      assertThat(reconciler.markerCalls).isEqualTo(1);
-    }
-
-    // Regression for #8374: ReconcileMarkerIndependentOfAutoAcquire
-    @Test
-    void autoAcquireEnabledFailsTheInstallWhenNeitherReadSucceeds() {
-      final StubReconciler reconciler = new StubReconciler(new IOException("listing failed"), new IOException("marker failed"));
       configure(reconciler, true, Set.of("db"));
 
       assertThatThrownBy(() -> reconciler.reconcileDatabasesFromLeader("leader", LEADER_HTTP, LEADER_HTTPS, CLUSTER_TOKEN, -1L))
           .isInstanceOf(IOException.class)
-          .hasMessageContaining("#8374");
+          .hasMessageContaining("#15526")
+          .hasMessageContaining("listing timed out");
+      assertThat(reconciler.markerCalls).as("no fallback to the marker read and the local refresh").isZero();
     }
 
-    // Regression for #8374: ReconcileMarkerIndependentOfAutoAcquire
+    /** Issue #4799 holds as a case of #15526: an empty follower that cannot list the leader's databases fails the install. */
     @Test
-    void autoAcquireEnabledStillFailsTheInstallOnAnEmptyFollower() {
-      // Issue #4799 is unchanged: an empty follower that cannot list the leader's databases must not ACK the index.
+    void autoAcquireEnabledFailsTheInstallWhenTheListingFailsOnAnEmptyFollower() {
       final StubReconciler reconciler = new StubReconciler(new IOException("listing failed"), marker(MARKER));
       configure(reconciler, true, Set.of());
 
       assertThatThrownBy(() -> reconciler.reconcileDatabasesFromLeader("leader", LEADER_HTTP, LEADER_HTTPS, CLUSTER_TOKEN, -1L))
           .isInstanceOf(IOException.class)
-          .hasMessageContaining("#4799");
-      assertThat(reconciler.markerCalls).as("the refusal is certain, so no round trip is spent on the marker").isZero();
+          .hasMessageContaining("#15526");
+      assertThat(reconciler.markerCalls).isZero();
+    }
+
+    /**
+     * Issue #15526: a database the leader names alone (its names-only answer carries no {@code lastTxId}) is one to
+     * acquire, not one to skip as unreadable: before, an absent {@code lastTxId} parsed as -1 and was skipped.
+     */
+    @Test
+    void aDatabaseTheLeaderNamesAloneIsNotSkippedAsUnreadable() throws Exception {
+      final LeaderDatabaseQuery.BootstrapState namesOnly = LeaderDatabaseQuery.parseBody("""
+          {"peerId":"leader","databases":[{"name":"fresh"},{"name":"broken","lastTxId":-1}]}""", "leader", LEADER_HTTP);
+      final StubReconciler reconciler = new StubReconciler(namesOnly, new AssertionError("marker-only read not expected"));
+      configure(reconciler, true, Set.of());
+      final List<String> installed = new ArrayList<>();
+      reconciler.setInstallGate((databaseName, boundary, install) -> installed.add(databaseName));
+
+      reconciler.reconcileDatabasesFromLeader("leader", LEADER_HTTP, LEADER_HTTPS, CLUSTER_TOKEN, -1L);
+
+      assertThat(installed).as("'fresh' is acquired; an entry the leader reported unreadable is still skipped")
+          .containsExactly("fresh");
+      assertThat(reconciler.getAcquireStatus("fresh").state()).isEqualTo(DatabaseReconciler.AcquireState.ACQUIRED);
     }
 
     // Regression for #8374: ReconcileMarkerIndependentOfAutoAcquire
@@ -424,7 +414,7 @@ class DatabaseReconcilerTest {
       }
 
       @Override
-      LeaderDatabaseQuery.BootstrapState fetchBootstrapState(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
+      LeaderDatabaseQuery.BootstrapState fetchLeaderDatabases(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
           final String clusterToken) throws IOException, InterruptedException {
         fullCalls++;
         return answer(full);

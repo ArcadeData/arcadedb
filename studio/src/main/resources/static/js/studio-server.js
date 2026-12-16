@@ -115,17 +115,17 @@ function displayServerSettings() {
     ordering: false,
     autoWidth: false,
     columns: [
-      { title: "Key", width: "25%" },
+      { title: "Key", width: "25%", render: renderEscaped },
       {
         title: "Value",
         width: "20%",
         render: function (data, type, row) {
-          return "<a href='#'" + studioAction("updateServerSetting", [String(row[0]), String(row[1])]) + " style='color: green;'><b>" + data + "</b></a>";
+          return "<a href='#'" + studioAction("updateServerSetting", [String(row[0]), String(row[1])]) + " style='color: green;'><b>" + escapeHtml(data) + "</b></a>";
         },
       },
-      { title: "Description", width: "33%" },
-      { title: "Default", width: "15%" },
-      { title: "Overridden", width: "7%" },
+      { title: "Description", width: "33%", render: renderEscaped },
+      { title: "Default", width: "15%", render: renderEscaped },
+      { title: "Overridden", width: "7%", render: renderEscaped },
     ],
     data: tableRecords,
   });
@@ -532,10 +532,10 @@ function loadServerSessions() {
         order: [[1, "desc"]],
         pageLength: 25,
         columns: [
-          { title: "User", width: "10%" },
-          { title: "Created", width: "15%" },
-          { title: "Last Activity", width: "15%" },
-          { title: "IP Address", width: "12%" },
+          { title: "User", width: "10%", render: renderEscaped },
+          { title: "Created", width: "15%", render: renderEscaped },
+          { title: "Last Activity", width: "15%", render: renderEscaped },
+          { title: "IP Address", width: "12%", render: renderEscaped },
           {
             title: "User Agent",
             width: "25%",
@@ -546,7 +546,7 @@ function loadServerSessions() {
               return data;
             },
           },
-          { title: "Location", width: "10%" },
+          { title: "Location", width: "10%", render: renderEscaped },
           {
             title: "Token",
             width: "13%",
@@ -812,7 +812,7 @@ function getServerEvents(file) {
       let html = "";
       for (let i in data.result.files) {
         let file = data.result.files[i];
-        html += "<option value='" + file + "'" + (i == 0 ? " selected" : "") + ">" + file + "</option>";
+        html += "<option value='" + escapeHtml(file) + "'" + (i == 0 ? " selected" : "") + ">" + escapeHtml(file) + "</option>";
       }
       $("#serverEventsFile").html(html);
 
@@ -831,11 +831,11 @@ function getServerEvents(file) {
       }
 
       html = "";
-      for (comp in components) html += "<option value='" + comp + "'>" + comp + "</option>";
+      for (comp in components) html += "<option value='" + escapeHtml(comp) + "'>" + escapeHtml(comp) + "</option>";
       $("#serverEventsComponent").html(html);
 
       html = "";
-      for (db in databases) html += "<option value='" + db + "'>" + db + "</option>";
+      for (db in databases) html += "<option value='" + escapeHtml(db) + "'>" + escapeHtml(db) + "</option>";
       $("#serverEventsDb").html(html);
 
       filterServerEvents();
@@ -891,11 +891,11 @@ function filterServerEvents() {
     paging: true,
     ordering: false,
     columns: [
-      { title: "Time", width: "10%" },
-      { title: "Type", width: "10%" },
-      { title: "Component", width: "10%" },
-      { title: "Database", width: "10%" },
-      { title: "Message", width: "60%" },
+      { title: "Time", width: "10%", render: renderEscaped },
+      { title: "Type", width: "10%", render: renderEscaped },
+      { title: "Component", width: "10%", render: renderEscaped },
+      { title: "Database", width: "10%", render: renderEscaped },
+      { title: "Message", width: "60%", render: renderEscaped },
     ],
     data: rows,
   });
