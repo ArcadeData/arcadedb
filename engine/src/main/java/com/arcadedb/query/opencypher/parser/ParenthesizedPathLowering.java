@@ -337,7 +337,8 @@ final class ParenthesizedPathLowering {
 
   /**
    * Apply a Cypher 25 quantifier ({@code +}, {@code *}, {@code {n}}, {@code {n,m}}) to a
-   * relationship pattern, returning a new pattern with minHops/maxHops populated.
+   * relationship pattern, returning a new pattern with minHops/maxHops populated. The inline {@code WHERE} of the relationship
+   * is kept: it filters every relationship of the repetition (issue #14345).
    */
   RelationshipPattern applyQuantifier(final RelationshipPattern rel, final Cypher25Parser.QuantifierContext q) {
     final Integer min;
@@ -349,14 +350,15 @@ final class ParenthesizedPathLowering {
       min = 0;
       max = null;
     } else if (q.from != null || q.to != null) {
-      min = q.from != null ? Integer.parseInt(q.from.getText()) : 0;
-      max = q.to != null ? Integer.parseInt(q.to.getText()) : null;
+      min = q.from != null ? ParserUtils.parseHopBound(q.from.getText()) : 0;
+      max = q.to != null ? ParserUtils.parseHopBound(q.to.getText()) : null;
     } else {
-      final int exact = Integer.parseInt(q.UNSIGNED_DECIMAL_INTEGER(0).getText());
+      final int exact = ParserUtils.parseHopBound(q.UNSIGNED_DECIMAL_INTEGER(0).getText());
       min = exact;
       max = exact;
     }
     return new RelationshipPattern(rel.getVariable(), rel.getTypes().isEmpty() ? null : rel.getTypes(), rel.getDirection(),
-        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max);
+        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max,
+        rel.getWhereExpression());
   }
 }

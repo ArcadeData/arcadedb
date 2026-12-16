@@ -32,6 +32,9 @@ public class MatchFirstStep extends AbstractExecutionStep {
   private final PatternNode           node;
   final         InternalExecutionPlan executionPlan;
   private final boolean               correlated;
+  // the context the sub-plan evaluates the node's where: in, where it leaves the $score and $similarity of the row it answered
+  // (issues #14935, #15398)
+  private final CommandContext        planContext;
 
   Iterator<Result> iterator;
   ResultSet        subResultSet;
@@ -54,10 +57,19 @@ public class MatchFirstStep extends AbstractExecutionStep {
    */
   public MatchFirstStep(final CommandContext context, final PatternNode node, final InternalExecutionPlan subPlan,
       final boolean correlated) {
+    this(context, node, subPlan, correlated, context);
+  }
+
+  /**
+   * @param planContext the context {@code subPlan} runs in, when it is not {@code context}
+   */
+  public MatchFirstStep(final CommandContext context, final PatternNode node, final InternalExecutionPlan subPlan,
+      final boolean correlated, final CommandContext planContext) {
     super(context);
     this.node = node;
     this.executionPlan = subPlan;
     this.correlated = correlated;
+    this.planContext = planContext;
   }
 
   @Override
@@ -104,13 +116,23 @@ public class MatchFirstStep extends AbstractExecutionStep {
           throw new NoSuchElementException();
 
         final ResultInternal result = new ResultInternal(context.getDatabase());
+        // NOT THE SEED'S $score: A CORRELATED LEG'S ROWS ARE REPLAYED FOR ANOTHER OUTER TUPLE, AND THE PRODUCT TAKES IT FROM THE
+        // OUTER LEVEL ITSELF (ISSUE #14935)
         if (seed != null)
           for (final String prop : seed.getPropertyNames())
             result.setProperty(prop, seed.getProperty(prop));
-        if (iterator != null)
-          result.setProperty(getAlias(), iterator.next());
-        else
+        if (iterator != null) {
+          final Object prefetched = iterator.next();
+          result.setProperty(getAlias(), prefetched);
+          // a prefetched row keeps the $score and $similarity it was answered with: the prefetch evaluated every candidate before
+          // this one
+          if (node.bindsScoring() && prefetched instanceof Result row)
+            MatchBindMatchedStep.copyScore(row, result);
+        } else {
           result.setProperty(getAlias(), subResultSet.next());
+          if (node.bindsScoring())
+            MatchBindMatchedStep.keepScore(result, planContext, node);
+        }
 
         currentCount++;
         return result;

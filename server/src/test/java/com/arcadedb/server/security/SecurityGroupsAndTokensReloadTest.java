@@ -45,6 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -643,15 +644,15 @@ class SecurityGroupsAndTokensReloadTest {
      */
     @Test
     void startServiceAloneLeavesTheNodeWatchingTheFile() {
-      final long before = securityWatcherThreadCount();
+      final Set<Thread> before = securityWatcherThreads();
 
       security = newSecurity();
-      assertThat(securityWatcherThreadCount())
-          .as("constructing the service does not schedule anything on its own").isEqualTo(before);
+      assertThat(watchersStartedSince(before))
+          .as("constructing the service does not schedule anything on its own").isZero();
 
       security.startService();
 
-      assertThat(securityWatcherThreadCount() - before)
+      assertThat(watchersStartedSince(before))
           .as("startService() schedules the group-file watcher without any document having been touched")
           .isEqualTo(1);
     }
@@ -761,7 +762,7 @@ class SecurityGroupsAndTokensReloadTest {
      */
     @Test
     void startWatchingIsIdempotent() throws Exception {
-      final long before = securityWatcherThreadCount();
+      final Set<Thread> before = securityWatcherThreads();
       final SecurityGroupFileRepository repo = new SecurityGroupFileRepository(CONFIG_PATH, 1_000_000);
       try {
         for (int i = 0; i < 5; i++)
@@ -769,7 +770,7 @@ class SecurityGroupsAndTokensReloadTest {
         repo.save(documentGranting(new JSONArray()));
         repo.getGroups();
 
-        assertThat(securityWatcherThreadCount() - before)
+        assertThat(watchersStartedSince(before))
             .as("repeated startWatching() calls schedule exactly one watcher").isEqualTo(1);
       } finally {
         repo.stop();
@@ -803,7 +804,7 @@ class SecurityGroupsAndTokensReloadTest {
      */
     @Test
     void aStopRacingAStartLeavesNoWatcherBehind() throws Exception {
-      final long before = securityWatcherThreadCount();
+      final Set<Thread> before = securityWatcherThreads();
 
       for (int i = 0; i < 200; i++) {
         final SecurityGroupFileRepository repo = new SecurityGroupFileRepository(CONFIG_PATH, 1_000_000);
@@ -827,7 +828,7 @@ class SecurityGroupsAndTokensReloadTest {
         repo.stop();
       }
 
-      assertThat(await(() -> securityWatcherThreadCount() <= before))
+      assertThat(await(() -> watchersStartedSince(before) == 0))
           .as("no watcher survives a stop racing a start").isTrue();
     }
 
@@ -876,12 +877,21 @@ class SecurityGroupsAndTokensReloadTest {
                   .put("types", new JSONObject())))));
     }
 
-    private static long securityWatcherThreadCount() {
+    private static Set<Thread> securityWatcherThreads() {
       return Thread.getAllStackTraces().keySet().stream()
           // Prefix, not equality: the watcher thread carries the watched document's path so that a JVM running
           // several embedded nodes can tell their watchers apart in a thread dump.
           .filter(t -> t.getName().startsWith(SecurityGroupFileRepository.WATCHER_PREFIX))
-          .count();
+          .collect(Collectors.toSet());
+    }
+
+    /**
+     * The watchers alive now that were not alive at {@code before}. Not a difference of counts: a watcher an earlier test
+     * in the same JVM stopped can still be winding down when {@code before} is taken and be gone by the next sample, which
+     * takes one off a count difference and hides the watcher the test is looking for.
+     */
+    private static long watchersStartedSince(final Set<Thread> before) {
+      return securityWatcherThreads().stream().filter(t -> !before.contains(t)).count();
     }
 
     private static boolean await(final BooleanSupplier condition) {

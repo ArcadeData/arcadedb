@@ -49,6 +49,11 @@ public class CreateRecordStep extends AbstractExecutionStep {
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     pullPrevious(context, nRecords);
 
+    if (total == 0)
+      // NOTHING TO CREATE (AN EMPTY CONTENT ARRAY, ISSUE #14546): THE TARGET IS STILL CHECKED, SO AN EMPTY INSERT INTO A MISSING
+      // TYPE OR AN EDGE TYPE FAILS AS A NON-EMPTY ONE DOES INSTEAD OF SUCCEEDING SILENTLY
+      checkTargetType(context);
+
     return new ResultSet() {
       int locallyCreated = 0;
 
@@ -70,13 +75,11 @@ public class CreateRecordStep extends AbstractExecutionStep {
           created++;
           locallyCreated++;
 
-          final DocumentType type = context.getDatabase().getSchema().getType(typeName);
+          final DocumentType type = checkTargetType(context);
 
           final MutableDocument instance;
           if (type instanceof LocalVertexType)
             instance = context.getDatabase().newVertex(typeName);
-          else if (type instanceof LocalEdgeType)
-            throw new IllegalArgumentException("Cannot instantiate an edge");
           else
             instance = context.getDatabase().newDocument(typeName);
 
@@ -89,6 +92,17 @@ public class CreateRecordStep extends AbstractExecutionStep {
       }
 
     };
+  }
+
+  /**
+   * @return the target type, which must exist ({@code SchemaException} otherwise) and must not be an edge
+   * type: an edge is created with CREATE EDGE, between two vertices
+   */
+  private DocumentType checkTargetType(final CommandContext context) {
+    final DocumentType type = context.getDatabase().getSchema().getType(typeName);
+    if (type instanceof LocalEdgeType)
+      throw new IllegalArgumentException("Cannot instantiate an edge");
+    return type;
   }
 
   @Override
