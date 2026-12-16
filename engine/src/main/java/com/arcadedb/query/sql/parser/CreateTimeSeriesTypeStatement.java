@@ -23,7 +23,7 @@ import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.DownsamplingTier;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.AlreadyExistsException;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -120,8 +120,7 @@ public class CreateTimeSeriesTypeStatement extends DDLStatement {
         builder = addColumn(builder, timestampColumn, Type.LONG, ColumnDefinition.ColumnRole.TIMESTAMP,
             timestampCodec);
       if (i < columns.size())
-        builder = addColumn(builder, columns.get(i).name, Type.getTypeByName(columns.get(i).type.getStringValue()),
-            columns.get(i).role, columns.get(i).codec);
+        builder = addColumn(builder, columns.get(i).name, columnType(columns.get(i)), columns.get(i).role, columns.get(i).codec);
     }
 
     if (shards != null)
@@ -139,6 +138,20 @@ public class CreateTimeSeriesTypeStatement extends DDLStatement {
     builder.create();
 
     return new InternalResultSet(describe(context, true));
+  }
+
+  /**
+   * The type a column names, refused with the types a TIMESERIES column can store when it names none (it was dereferenced as
+   * null). A type that exists but cannot be stored is refused by the builder, with the same list.
+   */
+  private static Type columnType(final ColumnDef column) {
+    final String typeName = column.type.getStringValue();
+    final Type type = Type.getTypeByName(typeName);
+    if (type == null)
+      throw new InvalidArgumentException(
+          "Unknown type '" + typeName + "' for the column '" + column.name.getStringValue() + "' of a TIMESERIES type. Supported types: "
+              + ColumnDefinition.storableTypeNames());
+    return type;
   }
 
   /**
@@ -162,7 +175,7 @@ public class CreateTimeSeriesTypeStatement extends DDLStatement {
   }
 
   /**
-   * Resolves a {@code CODEC} name to its enum constant, reporting an unknown one as a command error that names the
+   * Resolves a {@code CODEC} name to its enum constant, reporting an unknown one as an invalid argument that names the
    * codecs there are. {@code TimeSeriesCodec.valueOf} alone raises an {@code IllegalArgumentException} whose message
    * carries the enum's binary name and nothing about the column it came from.
    */
@@ -176,7 +189,7 @@ public class CreateTimeSeriesTypeStatement extends DDLStatement {
       for (final TimeSeriesCodec codec : TimeSeriesCodec.values())
         if (codec != TimeSeriesCodec.NONE)
           valid.append(valid.isEmpty() ? "" : ", ").append(codec.name());
-      throw new CommandExecutionException(
+      throw new InvalidArgumentException(
           "Column '" + column + "' declares the unknown codec '" + codecName + "'. Supported codecs: " + valid, e);
     }
   }

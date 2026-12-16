@@ -23,12 +23,14 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.utility.NumberUtils;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -55,27 +57,34 @@ class GrpcTypeConverter {
    * BigDecimal of a large scale is a few bytes, but any arithmetic with it ({@code select :x + 1}) builds 10^scale, which costs
    * seconds of CPU at 10^7 and minutes at 10^8 for a request of a dozen bytes. The HTTP API refuses a JSON number whose exponent is
    * beyond 1,000 or that is longer than 1,000 characters ({@code JSONObject.parseNumber}); the widest number it accepts has up to
-   * 1,000 digits after the point and an exponent of up to 1,000, so the bound here covers both.
+   * 1,000 digits after the point and an exponent of up to 1,000, so the bound here covers both. It is
+   * {@link NumberUtils#MAX_DECIMAL_SCALE}, the bound the engine reads decimal text with, so a decimal has one width whichever
+   * protocol it arrives through.
    */
-  static final int MAX_DECIMAL_SCALE          = 2_000;
+  static final int MAX_DECIMAL_SCALE          = NumberUtils.MAX_DECIMAL_SCALE;
   /** The longest {@code unscaled_bytes} a {@code decimal_value} may carry: 512 bytes hold the 1,000 digits of the widest JSON number. */
   static final int MAX_DECIMAL_UNSCALED_BYTES = 512;
   /**
    * The longest text a decimal may arrive as. Parsing the digits is quadratic in their number, so megabytes of them cost what a
    * wide scale costs. The widest {@code decimal_value} accepted above is about 3,250 characters in plain notation (1,234 digits
-   * followed by the 2,000 zeros of a scale of -2,000).
+   * followed by the 2,000 zeros of a scale of -2,000). It is {@link NumberUtils#MAX_DECIMAL_TEXT_LENGTH}, the engine's bound.
    */
-  static final int MAX_DECIMAL_TEXT_LENGTH    = 4_096;
+  static final int MAX_DECIMAL_TEXT_LENGTH    = NumberUtils.MAX_DECIMAL_TEXT_LENGTH;
 
   private GrpcTypeConverter() {
     // Utility class - prevent instantiation
   }
 
   /**
-   * Convert a protobuf Timestamp to milliseconds since epoch.
+   * Convert a protobuf Timestamp to milliseconds since epoch. A timestamp whose milliseconds do not fit a long is refused as a
+   * mistake of the caller instead of wrapping around to another date.
    */
   static long tsToMillis(final Timestamp ts) {
-    return ts.getSeconds() * 1000L + ts.getNanos() / 1_000_000L;
+    try {
+      return Math.addExact(Math.multiplyExact(ts.getSeconds(), 1000L), ts.getNanos() / 1_000_000L);
+    } catch (final ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
   }
 
   /**
@@ -86,7 +95,29 @@ class GrpcTypeConverter {
   static Instant tsToInstant(final Timestamp ts) {
     if (ts == null)
       return null;
-    return Instant.ofEpochSecond(ts.getSeconds(), ts.getNanos());
+    try {
+      return Instant.ofEpochSecond(ts.getSeconds(), ts.getNanos());
+    } catch (final DateTimeException | ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
+  }
+
+  /**
+   * Decodes a {@code timestamp_value}, as {@link GrpcTemporalCodec#decodeTimestamp} does, and refuses one that {@code java.time}
+   * cannot hold as a mistake of the caller ({@code INVALID_ARGUMENT}): the {@code DateTimeException} it throws is not an
+   * {@link IllegalArgumentException}, so it used to answer {@code INTERNAL}, as if the server had failed.
+   */
+  static Object decodeTimestamp(final Timestamp ts, final String logicalType) {
+    try {
+      return GrpcTemporalCodec.decodeTimestamp(ts, logicalType);
+    } catch (final DateTimeException | ArithmeticException e) {
+      throw timestampOutOfRange(ts, e);
+    }
+  }
+
+  private static IllegalArgumentException timestampOutOfRange(final Timestamp ts, final RuntimeException cause) {
+    return new IllegalArgumentException(
+        "A timestamp_value of " + ts.getSeconds() + " seconds and " + ts.getNanos() + " nanos is out of range: " + cause.getMessage(), cause);
   }
 
   /**
@@ -124,7 +155,7 @@ class GrpcTypeConverter {
     case TIMESTAMP_VALUE:
       // Issue #4149: an Instant keeps the full nanosecond precision, which Type.convert() truncates to a DATETIME_MICROS /
       // DATETIME_NANOS column's precision when storing. Issue #11956: a timestamp tagged "date" is a LocalDate
-      return GrpcTemporalCodec.decodeTimestamp(v.getTimestampValue(), v.getLogicalType());
+      return decodeTimestamp(v.getTimestampValue(), v.getLogicalType());
     case LINK_VALUE:
       return new RID(v.getLinkValue().getRid());
     case DECIMAL_VALUE: {
@@ -170,6 +201,18 @@ class GrpcTypeConverter {
     if (scalar != null)
       return scalar;
     return toGrpcValue(o, GrpcEncodingBudget.ofDefault());
+  }
+
+  /**
+   * As {@link #toGrpcValue(Object)} for the value of a facet bucket, which sits one message deeper in its response than the value
+   * of a row or of a hit does ({@link GrpcEncodingBudget#FACET_VALUE_DEPTH}): its nesting is counted from there (issue #14141).
+   */
+  static GrpcValue toGrpcFacetValue(final Object o) {
+    // a scalar is a message of its own, and the deepest one (a decimal, a timestamp) is far from the limit at this depth
+    final GrpcValue scalar = toGrpcScalar(o);
+    if (scalar != null)
+      return scalar;
+    return toGrpcValue(o, GrpcEncodingBudget.ofDefault().valuesAt(GrpcEncodingBudget.FACET_VALUE_DEPTH));
   }
 
   /**
@@ -259,59 +302,70 @@ class GrpcTypeConverter {
    * that asked for it with {@link GrpcPackedArrays#HEADER}, and as a list otherwise (issue #11714).
    * <p>
    * Each element is encoded by {@code element} as it is reached, and charged to {@code budget} there (the map keys here), so the
-   * encoding stops once the message would be larger than the budget allows. A {@code float[]}, {@code double[]}, {@code int[]}
-   * or {@code long[]} sent as a list is encoded without {@code element}, so it is charged here, one value per element, before
-   * its first element is built (issue #13257).
+   * encoding stops once the message would be larger than the budget allows. The nesting is counted here too, around the elements
+   * of each container this method opens, so the encoding stops as well once a value would sit deeper than a client reads
+   * (issue #14141). A {@code float[]}, {@code double[]}, {@code int[]} or {@code long[]} sent as a list is encoded without
+   * {@code element}, so it is charged here, one value per element, before its first element is built (issue #13257).
    */
   static GrpcValue toGrpcContainer(final Object o, final Function<Object, GrpcValue> element, final GrpcEncodingBudget budget) {
     if (o instanceof Map<?, ?> map) {
       final GrpcMap.Builder mb = GrpcMap.newBuilder();
-      for (final Map.Entry<?, ?> entry : map.entrySet()) {
-        final String key = String.valueOf(entry.getKey());
-        budget.charge(key.length());
-        mb.putEntries(key, element.apply(entry.getValue()));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (final Map.Entry<?, ?> entry : map.entrySet()) {
+          final String key = String.valueOf(entry.getKey());
+          budget.charge(key.length());
+          mb.putEntries(key, element.apply(entry.getValue()));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
       return GrpcValue.newBuilder().setMapValue(mb.build()).build();
     }
 
     if (o instanceof Iterable<?> iterable)
-      return toGrpcList(iterable.iterator(), element);
+      return toGrpcList(iterable.iterator(), element, budget);
     if (o instanceof Iterator<?> iterator)
-      return toGrpcList(iterator, element);
+      return toGrpcList(iterator, element, budget);
 
     if (o.getClass().isArray()) {
       if (o instanceof float[] floats && GrpcPackedArraysInterceptor.requested())
-        return GrpcPackedArrays.encode(floats);
+        return budget.placed(GrpcPackedArrays.encode(floats));
       if (o instanceof double[] doubles && GrpcPackedArraysInterceptor.requested())
-        return GrpcPackedArrays.encode(doubles);
+        return budget.placed(GrpcPackedArrays.encode(doubles));
       final GrpcList.Builder lb = GrpcList.newBuilder();
       // The numeric arrays a vector is (issue #13257) go element by element without Array.get's boxing, and without the builder
       // toGrpcScalar makes per element: a 1,024-dimension embedding is 1,024 messages, so each object saved is paid a thousand times
       // per row. Each element is the value toGrpcScalar answers for the boxed one: float_value, double_value, int32_value, int64_value.
       // These arms never call element, which is where the budget is charged for every other element, so each array is charged
       // here what its elements would be (one value each), before the first one is built: a result of vectors is refused at the
-      // ceiling, not after it has been encoded in full
+      // ceiling, not after it has been encoded in full. The nesting is counted around the elements too (issue #14141).
       final GrpcValue.Builder scalar = GrpcValue.newBuilder();
-      if (o instanceof float[] floats) {
-        budget.charge((long) floats.length * GrpcEncodingBudget.VALUE_COST);
-        for (final float v : floats)
-          lb.addValues(scalar.setFloatValue(v).build());
-      } else if (o instanceof double[] doubles) {
-        budget.charge((long) doubles.length * GrpcEncodingBudget.VALUE_COST);
-        for (final double v : doubles)
-          lb.addValues(scalar.setDoubleValue(v).build());
-      } else if (o instanceof int[] ints) {
-        budget.charge((long) ints.length * GrpcEncodingBudget.VALUE_COST);
-        for (final int v : ints)
-          lb.addValues(scalar.setInt32Value(v).build());
-      } else if (o instanceof long[] longs) {
-        budget.charge((long) longs.length * GrpcEncodingBudget.VALUE_COST);
-        for (final long v : longs)
-          lb.addValues(scalar.setInt64Value(v).build());
-      } else {
-        final int len = Array.getLength(o);
-        for (int i = 0; i < len; i++)
-          lb.addValues(element.apply(Array.get(o, i)));
+      budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+      try {
+        if (o instanceof float[] floats) {
+          chargeElements(budget, floats.length);
+          for (final float v : floats)
+            lb.addValues(scalar.setFloatValue(v).build());
+        } else if (o instanceof double[] doubles) {
+          chargeElements(budget, doubles.length);
+          for (final double v : doubles)
+            lb.addValues(scalar.setDoubleValue(v).build());
+        } else if (o instanceof int[] ints) {
+          chargeElements(budget, ints.length);
+          for (final int v : ints)
+            lb.addValues(scalar.setInt32Value(v).build());
+        } else if (o instanceof long[] longs) {
+          chargeElements(budget, longs.length);
+          for (final long v : longs)
+            lb.addValues(scalar.setInt64Value(v).build());
+        } else {
+          final int len = Array.getLength(o);
+          for (int i = 0; i < len; i++)
+            lb.addValues(element.apply(Array.get(o, i)));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
       }
       // a primitive numeric array keeps its class on the client (issue #12189)
       final GrpcValue.Builder vb = GrpcValue.newBuilder().setListValue(lb.build());
@@ -324,10 +378,28 @@ class GrpcTypeConverter {
     return null;
   }
 
-  private static GrpcValue toGrpcList(final Iterator<?> iterator, final Function<Object, GrpcValue> element) {
+  /**
+   * What the elements of a numeric array cost: one value each, and the first one meets the depth limit as every value an encoder
+   * writes does ({@link GrpcEncodingBudget#chargeValue()}), because these arms never call {@code element}, where that happens for
+   * every other element. An empty array at the last level is still sent.
+   */
+  private static void chargeElements(final GrpcEncodingBudget budget, final int length) {
+    if (length == 0)
+      return;
+    budget.chargeValue();
+    budget.charge((long) (length - 1) * GrpcEncodingBudget.VALUE_COST);
+  }
+
+  private static GrpcValue toGrpcList(final Iterator<?> iterator, final Function<Object, GrpcValue> element,
+      final GrpcEncodingBudget budget) {
     final GrpcList.Builder lb = GrpcList.newBuilder();
-    while (iterator.hasNext())
-      lb.addValues(element.apply(iterator.next()));
+    budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+    try {
+      while (iterator.hasNext())
+        lb.addValues(element.apply(iterator.next()));
+    } finally {
+      budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
+    }
     return GrpcValue.newBuilder().setListValue(lb.build()).build();
   }
 

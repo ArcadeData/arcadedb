@@ -23,6 +23,12 @@ final class Rule {
 
   static final double MIN_BAND = 0.10;
 
+  /**
+   * The minimum band of a correctness {@code check_s}. The check runs once, so it has no spread to widen {@link #MIN_BAND} with,
+   * and one sample per night has been seen to rise 15% on perf-01 with no change behind it.
+   */
+  private static final double CHECK_MIN_BAND = 0.25;
+
   private static final double MS_FLOOR       = 1.0;
   private static final double S_FLOOR        = 0.5;
   private static final double BYTE_FLOOR     = 1048576;
@@ -72,8 +78,12 @@ final class Rule {
     return (max - min) / Math.abs(median);
   }
 
-  static double band(final Point baseline, final Point newest) {
-    return Math.max(Math.max(spread(baseline.median(), baseline.values()), spread(newest.median(), newest.values())), MIN_BAND);
+  static double minBand(final LineKey key) {
+    return "correctness".equals(key.workload()) && "check_s".equals(key.metric()) ? CHECK_MIN_BAND : MIN_BAND;
+  }
+
+  static double band(final Point baseline, final Point newest, final double minBand) {
+    return Math.max(Math.max(spread(baseline.median(), baseline.values()), spread(newest.median(), newest.values())), minBand);
   }
 
   /** Relative change, positive = worse; 0 when the base is 0. */
@@ -83,8 +93,13 @@ final class Rule {
     return signedDiff(baseline, newest) / Math.abs(baseline.median());
   }
 
-  /** Compares a metric pair, or a status pair (NaN medians). */
+  /** Compares a metric pair, or a status pair (NaN medians), of a line with the default {@link #MIN_BAND}. */
   static Verdict.Kind compare(final Point baseline, final Point newest) {
+    return compare(baseline, newest, MIN_BAND);
+  }
+
+  /** Compares a metric pair, or a status pair (NaN medians). */
+  static Verdict.Kind compare(final Point baseline, final Point newest, final double minBand) {
     if (isStatus(baseline) || isStatus(newest)) {
       if (baseline.valid() && !newest.valid())
         return Verdict.Kind.WORSE;
@@ -97,7 +112,7 @@ final class Rule {
       return Verdict.Kind.SAME;
     final boolean zeroBase = baseline.median() == 0;
     final double change = change(baseline, newest);
-    final double band = band(baseline, newest);
+    final double band = band(baseline, newest, minBand);
     if (zeroBase ? diff > 0 : change > band)
       return Verdict.Kind.WORSE;
     if (zeroBase ? diff < 0 : change < -band)
