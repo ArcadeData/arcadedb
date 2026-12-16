@@ -103,9 +103,9 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
 
   /**
    * Forgets the database names admitted to the {@code db} tag. For tests only: a running server never releases one, because the
-   * registry filter it pairs with does not either.
+   * registry filter it pairs with does not either. Package-private for direct unit testing.
    */
-  public static void resetDatabaseBudget() {
+  static void resetDatabaseBudget() {
     DATABASE_BUDGET.reset();
   }
 
@@ -115,10 +115,11 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
    * <p>
    * The already-seen tuple is answered by the first lookup, so the hot path is exactly one concatenation and
    * one hash lookup, as before. Only a miss pays for the bounds, and it pays before anything is retained:
-   * an unregistered {@code language} collapses onto {@link #UNKNOWN_LANGUAGE_TAG} and past
-   * {@link #MAX_QUERY_TIMERS} entries the {@code db} half collapses onto {@link #OVERFLOW_DB_TAG}, so
-   * neither an invented language nor database-name churn can grow the cache (issue #7122). Recurses at most
-   * twice - once per collapse - because each collapsed value is itself in the bounded set.
+   * an unregistered {@code language} collapses onto {@link #UNKNOWN_LANGUAGE_TAG}, and the {@code db} half
+   * collapses onto {@link #OVERFLOW_DB_TAG} for a name past the {@link #MAX_DB_TAG_VALUES} names the tag
+   * takes (issue #15077) or past {@link #MAX_QUERY_TIMERS} entries, so neither an invented language nor
+   * database-name churn can grow the cache (issue #7122). Recurses at most twice - once for the language,
+   * once for the database - because each collapsed value is itself in the bounded set.
    * <p>
    * Package-private for direct unit testing.
    */

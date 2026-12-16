@@ -19,13 +19,18 @@
 package com.arcadedb.server.monitor;
 
 import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.config.MeterFilter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -40,6 +45,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class MicrometerQueryMetricsRecorderTest {
   private static final String OVERFLOW_PROTOCOL = "overflow-test";
+
+  @BeforeEach
+  void startFromAnEmptyBudgetAndCache() {
+    // Both are JVM-wide and the server tests share one fork: whatever ran before this class has admitted its own database names
+    // and cached its own tuples, and the tests below count from zero.
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    MicrometerQueryMetricsRecorder.resetDatabaseBudget();
+  }
 
   @AfterEach
   void dropTimersRegisteredByThisTest() {
@@ -170,5 +183,41 @@ class MicrometerQueryMetricsRecorderTest {
     // A name admitted earlier is still its own series
     assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "db0", "sql", "query").getId().getTag("db"))
         .isEqualTo("db0");
+  }
+
+  /**
+   * The registry filter the server installs DENIES a meter whose db would be one name too many, and a denied meter records nothing.
+   * The recorder has to collapse the names past the budget onto "other" before it gets there, or every sample of the 1,002nd
+   * database and of every one after it is dropped: neither its own series nor the "other" one carries it (issue #15077).
+   * <p>
+   * The series the recorder chose are replayed on a registry of this test's own carrying that filter, rather than read back from
+   * {@code Metrics.globalRegistry}: once any server has started in this fork the global registry carries the filter too, with the
+   * names earlier tests used already counted and no way to forget them, so what it denies depends on the test order.
+   */
+  @Test
+  void theQueriesOfDatabasesPastTheBudgetAreRecordedOnTheOverflowSeriesNotDropped() {
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    registry.config().meterFilter(MeterFilter.maximumAllowableTags("arcadedb.query.duration", "db",
+        MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + MicrometerQueryMetricsRecorder.RESERVED_DB_TAG_VALUES, MeterFilter.deny()));
+
+    final int extra = 50;
+    final int databases = MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + extra;
+    for (int i = 0; i < databases; i++) {
+      final Meter.Id id = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "db" + i, "sql", "query").getId();
+      assertThat(id.getTag("db")).isEqualTo(i < MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES ? "db" + i : "other");
+      Timer.builder(id.getName()).tags(id.getTags()).register(registry).record(1_000L, TimeUnit.NANOSECONDS);
+    }
+
+    long recorded = 0;
+    for (final Timer timer : registry.find("arcadedb.query.duration").timers())
+      recorded += timer.count();
+    assertThat(recorded).as("every query is counted on some series").isEqualTo(databases);
+
+    final Timer overflow = registry.find("arcadedb.query.duration").tag("db", "other").timer();
+    assertThat(overflow).as("the names past the budget share the overflow series").isNotNull();
+    assertThat(overflow.count()).isEqualTo(extra);
+
+    // The names inside the budget keep their own series
+    assertThat(registry.find("arcadedb.query.duration").tag("db", "db0").timer()).isNotNull();
   }
 }

@@ -127,7 +127,12 @@ class AbstractServerHttpHandlerMetricsTest {
   /**
    * The registry filter DENIES a meter whose db would be one name too many, and a denied meter records nothing: the handler has to
    * collapse the names past the budget onto "other" before it gets there, or every request on the 1,002nd database and on every one
-   * after it is left out of the series, the "other" one included. The registry here carries the same filter the server installs.
+   * after it is left out of the series, the "other" one included (issue #15077).
+   * <p>
+   * The series the handler chose are replayed on a registry of this test's own carrying the same filter the server installs, rather
+   * than read back from {@code Metrics.globalRegistry}: once any server has started in this fork the global registry carries the
+   * filter too, with the names earlier tests used already counted and no way to forget them, so what it denies depends on the test
+   * order.
    */
   @Test
   void requestsOnDatabasesPastTheBudgetAreRecordedOnTheOverflowSeriesNotDropped() {
@@ -137,12 +142,14 @@ class AbstractServerHttpHandlerMetricsTest {
         AbstractServerHttpHandler.MAX_DB_TAG_VALUES + AbstractServerHttpHandler.RESERVED_DB_TAG_VALUES, MeterFilter.deny()));
     AbstractServerHttpHandler.resetDatabaseBudget();
     AbstractServerHttpHandler.invalidateTimerCache();
-    Metrics.addRegistry(registry);
     try {
       final int extra = 50;
       final int databases = AbstractServerHttpHandler.MAX_DB_TAG_VALUES + extra;
-      for (int i = 0; i < databases; i++)
-        AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "db" + i).record(1_000L, TimeUnit.NANOSECONDS);
+      for (int i = 0; i < databases; i++) {
+        final Meter.Id id = AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "db" + i).getId();
+        assertThat(id.getTag("db")).isEqualTo(i < AbstractServerHttpHandler.MAX_DB_TAG_VALUES ? "db" + i : "other");
+        Timer.builder(id.getName()).tags(id.getTags()).register(registry).record(1_000L, TimeUnit.NANOSECONDS);
+      }
 
       long recorded = 0;
       for (final Timer timer : registry.find("arcadedb.http.requests").tag("path", path).timers())
@@ -158,7 +165,6 @@ class AbstractServerHttpHandlerMetricsTest {
       assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "none").getId().getTag("db")).isEqualTo("none");
       assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "unknown").getId().getTag("db")).isEqualTo("unknown");
     } finally {
-      Metrics.removeRegistry(registry);
       AbstractServerHttpHandler.invalidateTimerCache();
       AbstractServerHttpHandler.resetDatabaseBudget();
       for (final Meter meter : new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", path).meters()))
