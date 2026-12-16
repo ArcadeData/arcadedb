@@ -1575,7 +1575,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return transactionManager;
   }
 
-  /** The owner of this database's columnar projections, one per database. */
+  @Override
   public ColumnarIndexManager getColumnarIndexManager() {
     return columnarIndexManager;
   }
