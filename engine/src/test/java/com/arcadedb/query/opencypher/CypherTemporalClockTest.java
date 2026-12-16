@@ -446,6 +446,62 @@ class CypherTemporalClockTest extends TestHelper {
   }
 
   // Regression: #15389
+  /**
+   * A user-defined function's query belongs to the statement that called the function: the function runs while the command does,
+   * so the first statement's function body still answers the transaction clock when the rows are read later.
+   */
+  @Test
+  void aFunctionBodyReadLazilyBelongsToTheStatementThatCalledIt() throws InterruptedException {
+    database.command("sql", "DEFINE FUNCTION issue15389.lazyClock 'RETURN datetime() = datetime.transaction() AS same' LANGUAGE cypher");
+    database.begin();
+    try (final ResultSet result = database.command("opencypher", "RETURN issue15389.lazyClock() AS same")) {
+      waitForTheClockToMove();
+      assertThat(result.next().<Boolean>getProperty("same")).isTrue();
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /** The statements a nested transaction ran stay statements of the outer one once it ends: the next one reads its own clock. */
+  @Test
+  void theStatementsOfAnEndedNestedTransactionStillCount() throws InterruptedException {
+    database.begin();
+    try {
+      database.begin();
+      final Object first = row("RETURN datetime() AS v").getProperty("v");
+      database.rollback();
+      waitForTheClockToMove();
+      final Result second = row("RETURN datetime() AS v, datetime.transaction() AS tx");
+      assertThat(second.<Object>getProperty("tx")).isEqualTo(first);
+      assertThat(second.<Object>getProperty("v")).isNotEqualTo(first);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /** A statement of the outer transaction counts for a transaction nested in it: the nested one's first statement is not the first. */
+  @Test
+  void aNestedTransactionAfterAStatementOfTheOuterOneReadsItsOwnClock() throws InterruptedException {
+    database.begin();
+    try {
+      final Object outer = row("RETURN datetime() AS v").getProperty("v");
+      waitForTheClockToMove();
+      database.begin();
+      try {
+        final Result nested = row("RETURN datetime() AS v, datetime.transaction() AS tx");
+        assertThat(nested.<Object>getProperty("tx")).isEqualTo(outer);
+        assertThat(nested.<Object>getProperty("v")).isNotEqualTo(outer);
+      } finally {
+        database.rollback();
+      }
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
   /** The transaction clock is fixed when the transaction begins, so a statement run later in it never moves it. */
   @Test
   void theTransactionClockIsTheBeginOfTheTransaction() throws InterruptedException {

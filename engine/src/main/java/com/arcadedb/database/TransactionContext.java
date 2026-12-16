@@ -677,6 +677,8 @@ public class TransactionContext implements Transaction {
     beginSequence = BEGIN_SEQUENCE.incrementAndGet();
     beginInstant = Instant.now();
     statementsBegun = 0;
+    // a statement that began this transaction from inside another (a script's BEGIN) ends past it: the statements of this one count
+    statementDepth = 0;
     indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequence();
     publishedCommitsAtBegin = database.getTransactionManager().getPublishedCommits();
     nestedPublications = 0;
@@ -1269,6 +1271,14 @@ public class TransactionContext implements Transaction {
    */
   public int getStatementsBegun() {
     return statementsBegun;
+  }
+
+  /**
+   * Takes the statements a transaction nested in this one ran, when it ends: they were statements of this transaction too, so a
+   * statement run after it is not the first one (issue #15389).
+   */
+  void inheritStatementsBegun(final TransactionContext nested) {
+    statementsBegun += nested.statementsBegun;
   }
 
   /** The savepoint of the statement running in this transaction, or null. */

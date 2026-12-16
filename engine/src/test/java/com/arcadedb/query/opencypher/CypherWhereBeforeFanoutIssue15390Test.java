@@ -157,7 +157,8 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
   /** The wall clock read at each call is not a value of the input row: a conjunct reading it stays after the pattern. */
   @Test
   void aConjunctReadingTheWallClockIsStillEvaluatedPerRow() {
-    for (final String clock : new String[] { "date.currentTimestamp()", "apoc.date.currentTimestamp()" })
+    for (final String clock : new String[] { "date.currentTimestamp()", "apoc.date.currentTimestamp()", "size(sql.uuid())",
+        "size(randomUUID())" })
       probed(SOURCES * FANOUT, "MATCH (w:W) WITH w MATCH (w)-[:L]->(c:C) WHERE " + PROBE + "(" + clock + " > 0) RETURN c.m AS m");
   }
 

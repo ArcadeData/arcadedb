@@ -679,8 +679,12 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
       if (transactions.isEmpty())
         return null;
 
-      if (transactions.size() > 1)
-        return transactions.removeLast();
+      if (transactions.size() > 1) {
+        final TransactionContext nested = transactions.removeLast();
+        // the statements the nested transaction ran are statements of the one it was nested in (issue #15389)
+        transactions.getLast().inheritStatementsBegun(nested);
+        return nested;
+      }
 
       return transactions.getFirst();
     }

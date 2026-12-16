@@ -587,6 +587,15 @@ public final class TemporalUtil {
         return mayBeTemporalString(text) && isLegacyTemporalText(document) ? parseLegacyText(text) : text;
       if (!declaredType.isConvertedFromStoredString())
         return text;
+      // a declared ZONED_DATETIME reads Cypher datetime text first, a region or a week date included (Type.convert with the property)
+      if (declaredType == Type.ZONED_DATETIME)
+        try {
+          return CypherDateTime.parse(text);
+        } catch (final InvalidTemporalTextException e) {
+          return text;
+        } catch (final RuntimeException e) {
+          // not Cypher datetime text: the general parse below decides
+        }
       try {
         value = Type.convert(document.getDatabase(), text, declaredType.getDefaultJavaType(), null);
       } catch (final RuntimeException e) {

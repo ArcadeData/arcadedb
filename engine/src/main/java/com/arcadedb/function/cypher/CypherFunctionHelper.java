@@ -1461,12 +1461,12 @@ public final class CypherFunctionHelper {
       return clock;
     // A statement that read its clock before it began the transaction it runs in (a write opening its own) read an instant before
     // the begin: the transaction takes it, so it stays the earliest reading of the transaction and the statement's X() and
-    // X.transaction() agree
+    // X.transaction() agree. A transaction with no begin instant (never begun) has nothing else to give: the statement's clock is it
     final Instant begin = transaction.getBeginInstant();
     final StatementClock statementClock = statementClock(context);
     final StatementClock clock;
-    if (statementClock.values != null && (begin == null
-        || ((CypherDateTime) statementClock.values.get("datetime")).getValue().toInstant().isBefore(begin)))
+    if (begin == null || (statementClock.values != null
+        && ((CypherDateTime) statementClock.values.get("datetime")).getValue().toInstant().isBefore(begin)))
       clock = statementClock;
     else
       clock = new StatementClock(begin.atZone(ZoneOffset.UTC));

@@ -195,6 +195,8 @@ public class ExpressionOptimizer {
       // calling one is not moved before the fanout, where it would be evaluated once for every row of it)
       case "date.currenttimestamp", "apoc.date.currenttimestamp", "create.uuid", "apoc.create.uuid", "create.uuidbase64",
           "apoc.create.uuidbase64" -> false;
+      // The same through the SQL bridge: a random identifier and the current date (date() reads the clock without arguments)
+      case "sql.uuid", "sql.sysdate", "sql.date" -> false;
       // Date/time functions that return current time are non-deterministic
       case "date.realtime", "date.statement", "date.transaction" -> false;
       case "localtime.realtime", "localtime.statement", "localtime.transaction" -> false;
