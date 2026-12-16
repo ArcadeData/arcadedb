@@ -77,6 +77,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.columnar.ColumnarIndexFactoryHandler;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.index.hash.HashIndex;
@@ -1261,9 +1262,10 @@ public class LocalSchema implements Schema {
 
     // Only now can the columnar projections of the indexes this load registered be opened: they look their bucket and type up, which
     // answered the previous generation until the publication. Never fails the load: the generation is published already
-    if (database.getEmbedded() instanceof LocalDatabase local && local.getColumnarIndexManager() != null)
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
+    if (columnar != null)
       try {
-        local.getColumnarIndexManager().schemaLoadEnded(committed);
+        columnar.schemaLoadEnded(committed);
       } catch (final RuntimeException e) {
         LogManager.instance().log(this, Level.SEVERE, "Cannot open the columnar projections of the loaded schema", e);
       }
@@ -1274,8 +1276,9 @@ public class LocalSchema implements Schema {
 
   /** Spec 6.4: the columnar projections are reconciled with the COLUMNAR indexes of the schema by the next apply pass. */
   private void requestColumnarReconcile() {
-    if (database.getEmbedded() instanceof LocalDatabase local && local.getColumnarIndexManager() != null)
-      local.getColumnarIndexManager().requestReconcile();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
+    if (columnar != null)
+      columnar.requestReconcile();
   }
 
   /**
@@ -5576,7 +5579,7 @@ public class LocalSchema implements Schema {
                       // Same reason as the full-text branch above (issue #5742).
                       columnarMeta.inheritCommonSettingsFrom(index.getMetadata());
                       final ColumnarIndex columnarIndex = new ColumnarIndex((LSMTreeIndex) index, columnarMeta);
-                      ((LocalDatabase) database.getEmbedded()).getColumnarIndexManager().register(columnarIndex);
+                      database.getColumnarIndexManager().register(columnarIndex);
                       index = columnarIndex;
                       publishIndexDuringLoad(registeredName, index);
                     } else {

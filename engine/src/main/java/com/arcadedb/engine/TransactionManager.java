@@ -2234,9 +2234,7 @@ public class TransactionManager {
 
   /** The columnar manager of the database when a mark can reach a projection or a watched file, null otherwise. */
   private ColumnarIndexManager columnarMarkTarget() {
-    if (!(database instanceof LocalDatabase local))
-      return null;
-    final ColumnarIndexManager columnar = local.getColumnarIndexManager();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
     return columnar != null && columnar.hasMarkTargets() ? columnar : null;
   }
 
@@ -3276,9 +3274,7 @@ public class TransactionManager {
 
   /** The columnar recovery set of the database persisted (or nothing to persist): false when it could not be written. */
   private boolean persistColumnarRecoverySet() {
-    if (!(database instanceof LocalDatabase local))
-      return true;
-    final ColumnarIndexManager columnar = local.getColumnarIndexManager();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
     return columnar == null || columnar.persistRecoverySet();
   }
 

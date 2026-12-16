@@ -35,6 +35,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
@@ -301,6 +302,9 @@ public interface DatabaseInternal extends Database {
   GraphEngine getGraphEngine();
 
   TransactionManager getTransactionManager();
+
+  /** The owner of the columnar projections of this database, one per embedded database whatever wrapper is asked. */
+  ColumnarIndexManager getColumnarIndexManager();
 
   void createRecord(MutableDocument record);
 

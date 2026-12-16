@@ -89,6 +89,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.QuorumNotReachedException;
@@ -2425,6 +2426,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   @Override
   public TransactionManager getTransactionManager() {
     return proxied.getTransactionManager();
+  }
+
+  @Override
+  public ColumnarIndexManager getColumnarIndexManager() {
+    return proxied.getColumnarIndexManager();
   }
 
   @Override
