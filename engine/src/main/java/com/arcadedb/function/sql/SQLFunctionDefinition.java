@@ -18,9 +18,14 @@ package com.arcadedb.function.sql;/*
  */
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.UserCodeNesting;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.FunctionDefinition;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.parser.Statement;
 
 import java.util.*;
 
@@ -30,10 +35,18 @@ import java.util.*;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class SQLFunctionDefinition implements FunctionDefinition {
+  /** How many functions can call one another before the one at the bottom is taken to write: a chain no real library holds. */
+  private static final int MAX_CALL_DEPTH = 16;
+
+  private static final Statement[] NO_STATEMENTS = new Statement[0];
+
   private final Database database;
   private final String   functionName;
   private final String   implementation;
   private final String[] parameterNames;
+
+  /** The statements of the body, parsed the first time a statement that calls the function is classified. */
+  private volatile Statement[] body;
 
   /**
    * Creates the function with its name, implementation in form of text and optional parameters.
@@ -62,6 +75,63 @@ public class SQLFunctionDefinition implements FunctionDefinition {
     return parameterNames;
   }
 
+  /**
+   * Adds to {@code operations} what running this function does other than read, the operation types its statements declare and
+   * those of the functions they call in turn, so that a statement that calls it is classified by what it runs and not by the call
+   * alone. {@code inProgress} holds the functions being classified above this one: a function that is already in it adds nothing
+   * more, and a chain longer than {@link #MAX_CALL_DEPTH} is taken to write.
+   */
+  void addWritesTo(final EnumSet<OperationType> operations, final List<SQLFunctionDefinition> inProgress) {
+    if (inProgress.size() >= MAX_CALL_DEPTH) {
+      operations.add(OperationType.CREATE);
+      operations.add(OperationType.UPDATE);
+      operations.add(OperationType.DELETE);
+      return;
+    }
+    for (final SQLFunctionDefinition function : inProgress)
+      if (function == this)
+        return;
+
+    inProgress.add(this);
+    try {
+      for (final Statement statement : body()) {
+        boolean declared = false;
+        for (final OperationType type : statement.getOperationTypes())
+          if (type != OperationType.READ) {
+            operations.add(type);
+            declared = true;
+          }
+        // A statement that is not idempotent and declares no operation of its own is taken to write records
+        if (!declared && !statement.isIdempotent()) {
+          operations.add(OperationType.CREATE);
+          operations.add(OperationType.UPDATE);
+          operations.add(OperationType.DELETE);
+        }
+        SQLLibraryFunctionWrites.addTo(database, statement.getDottedFunctionNames(), operations, inProgress);
+      }
+    } finally {
+      inProgress.removeLast();
+    }
+  }
+
+  /**
+   * The statements of the body. None for a body that does not parse, which fails when it is called before it runs anything. Two
+   * threads that find it unset both parse the same text and store equal results, so the race is harmless.
+   */
+  private Statement[] body() {
+    Statement[] result = body;
+    if (result == null) {
+      try {
+        final List<Statement> statements = new SQLAntlrParser(database).parseScript(implementation);
+        result = statements == null ? NO_STATEMENTS : statements.toArray(NO_STATEMENTS);
+      } catch (final CommandSQLParsingException e) {
+        result = NO_STATEMENTS;
+      }
+      body = result;
+    }
+    return result;
+  }
+
   @Override
   public Object execute(final Object... parameters) {
     // Bind parameters to a Map with their names. A declared parameter the call omits is bound to null: optional by design, and
@@ -73,8 +143,14 @@ public class SQLFunctionDefinition implements FunctionDefinition {
     }
 
     // The rows of the body are held in a list, so they are under the element cap like any other sub-plan materialised (issue #10080)
-    final List<Result> rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")
-        .materialize(database.command("sqlscript", implementation, paramMap));
+    final List<Result> rows;
+    final int outerNesting = UserCodeNesting.enter(database, "SQL function", functionName);
+    try {
+      rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")
+          .materialize(database.command("sqlscript", implementation, paramMap));
+    } finally {
+      UserCodeNesting.exit(outerNesting);
+    }
 
     if (rows.isEmpty())
       return null;

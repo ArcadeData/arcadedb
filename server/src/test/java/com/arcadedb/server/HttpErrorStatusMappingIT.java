@@ -20,6 +20,7 @@ package com.arcadedb.server;
 
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
@@ -548,8 +549,7 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
       final JSONObject updated = postCommand(serverIndex, "sql", "UPDATE S11850D SET self = @this RETURN AFTER", 200);
       assertThat(updated.toString()).contains("\"self\"");
       for (final String cypher : new String[] { "MATCH (n:S11850P {i: 20}) SET n.z = n RETURN n.z",
-          "MATCH (n:S11850P {i: 20}) SET n.z = [1, n] RETURN n.z", "MATCH (n:S11850P {i: 20}) SET n += {z: n} RETURN n.z",
-          "MATCH p = (n:S11850P {i: 20})-[:S11850K]->() SET n.z = p RETURN n.z" })
+          "MATCH (n:S11850P {i: 20}) SET n.z = [1, n] RETURN n.z", "MATCH (n:S11850P {i: 20}) SET n += {z: n} RETURN n.z" })
         postCommand(serverIndex, "opencypher", cypher, 200);
 
       // 400: the statement's error
@@ -563,8 +563,53 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
         assertThat(error.getString("detail", "")).as(sql).isNotEmpty();
       }
       for (final String cypher : new String[] { "RETURN duration(1) AS d", "RETURN duration(true) AS d",
-          "WITH null AS x MERGE (n:S11850P {i: x}) RETURN n" })
+          "WITH null AS x MERGE (n:S11850P {i: x}) RETURN n",
+          // a path is no property value: refused as a type error, as in Neo4j (issue #15012)
+          "MATCH p = (n:S11850P {i: 20})-[:S11850K]->() SET n.z = p RETURN n.z" })
         postCommand(serverIndex, "opencypher", cypher, 400);
+    });
+  }
+
+  // Regression: #14123 a TIMESERIES statement the caller's input refuses is a 400 with its message, not a 500 (an NPE for an
+  // unknown column type)
+  @Test
+  void timeSeriesStatementsRefusedByTheCallersInputReturn400() throws Exception {
+    testEachServer(serverIndex -> {
+      executeSql(serverIndex, "CREATE TIMESERIES TYPE Issue14123 TIMESTAMP ts FIELDS (a DOUBLE) TAGS (h STRING)", 200);
+
+      final String[][] refusals = {
+          { "CREATE TIMESERIES TYPE Issue14123b TIMESTAMP ts FIELDS (a BOGUS)", "Unknown type 'BOGUS' for the column 'a'" },
+          { "CREATE TIMESERIES TYPE Issue14123c TIMESTAMP ts FIELDS (a DOUBLE CODEC BOGUS)", "unknown codec 'BOGUS'" },
+          { "INSERT INTO Issue14123 SET a = 1", "Cannot convert to timestamp" },
+          { "UPDATE Issue14123 SET a = 5", "cannot be updated once written" },
+          { "DELETE FROM Issue14123 WHERE a > 5", "Cannot DELETE from the TIMESERIES type 'Issue14123'" } };
+
+      for (final String[] refusal : refusals) {
+        final JSONObject json = executeSql(serverIndex, refusal[0], 400);
+        assertThat(json.getString("detail", "")).as(refusal[0]).contains(refusal[1]);
+      }
+    });
+  }
+
+  /**
+   * A negative SKIP is the caller's mistake: the statement is refused (issue #12683) and the refusal must be a client
+   * error. The SKIP step raised a plain execution exception, which the remote protocols can only answer with the
+   * generic internal error, so a negative SKIP was a 500 where openCypher refuses the same mistake with a 400
+   * (issue #14081). It is now refused as an invalid argument: the statement is well-formed, its value is not.
+   */
+  @Test
+  void negativeSkipReturns400() throws Exception {
+    testEachServer(serverIndex -> {
+      postCommand(serverIndex, "sql", "CREATE VERTEX TYPE NegSkip14081V", 200);
+      for (final String sql : new String[] { "SELECT id FROM NegSkip14081V SKIP -1",
+          "SELECT id FROM NegSkip14081V OFFSET -1",
+          "SELECT id FROM NegSkip14081V ORDER BY id SKIP -1 LIMIT 2",
+          "SELECT count(*) FROM NegSkip14081V SKIP -1",
+          "MATCH {type: NegSkip14081V, as: a} RETURN a SKIP -1" }) {
+        final JSONObject error = executeSql(serverIndex, sql, 400);
+        assertThat(error.getString("exception", "")).as(sql).isEqualTo(InvalidArgumentException.class.getName());
+        assertThat(error.getString("detail", "")).as(sql).contains("negative SKIP");
+      }
     });
   }
 
