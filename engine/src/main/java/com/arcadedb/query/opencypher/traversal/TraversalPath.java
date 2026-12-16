@@ -33,6 +33,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 /**
  * Represents a path through a graph during traversal.
@@ -319,6 +320,20 @@ public class TraversalPath {
   }
 
   /**
+   * Returns an independent copy of this path: it holds lists of its own, so a later {@link #addStep} or {@link #removeLastStep()}
+   * of this path cannot change what the copy reads.
+   */
+  TraversalPath copy() {
+    return new TraversalPath(new ArrayList<>(vertices), new ArrayList<>(edges), deletions);
+  }
+
+  /** Removes the last step added by {@link #addStep}: the walks that extend and retract one working path use it to backtrack. */
+  void removeLastStep() {
+    edges.remove(edges.size() - 1);
+    vertices.remove(vertices.size() - 1);
+  }
+
+  /**
    * Adds a step to this path (mutates the path).
    *
    * @param edge   edge to add
@@ -374,6 +389,38 @@ public class TraversalPath {
           liveEdges.set(i, (Edge) replacement);
       }
     return new TraversalPath(liveVertices, liveEdges, deletions);
+  }
+
+  /**
+   * Returns this path with each node and relationship replaced by what {@code replacement} answers for it, or this path itself
+   * when every member is answered unchanged. One pass and at most one copy, where {@link #withRecord} per changed member walked
+   * and copied the path once per member. The deletion check the path carries is kept.
+   *
+   * @param replacement the record to hold in place of a member, or the member itself to keep it
+   */
+  public TraversalPath withRecords(final UnaryOperator<Document> replacement) {
+    ArrayList<Vertex> liveVertices = null;
+    for (int i = 0; i < vertices.size(); i++) {
+      final Vertex vertex = vertices.get(i);
+      if (replacement.apply(vertex) instanceof Vertex live && live != vertex) { // NOPMD: by identity, an unchanged member is itself
+        if (liveVertices == null)
+          liveVertices = new ArrayList<>(vertices);
+        liveVertices.set(i, live);
+      }
+    }
+    ArrayList<Edge> liveEdges = null;
+    for (int i = 0; i < edges.size(); i++) {
+      final Edge edge = edges.get(i);
+      if (replacement.apply(edge) instanceof Edge live && live != edge) { // NOPMD: by identity, an unchanged member is itself
+        if (liveEdges == null)
+          liveEdges = new ArrayList<>(edges);
+        liveEdges.set(i, live);
+      }
+    }
+    if (liveVertices == null && liveEdges == null)
+      return this;
+    return new TraversalPath(liveVertices != null ? liveVertices : new ArrayList<>(vertices),
+        liveEdges != null ? liveEdges : new ArrayList<>(edges), deletions);
   }
 
   /**

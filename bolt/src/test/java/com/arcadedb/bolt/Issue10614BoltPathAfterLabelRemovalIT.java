@@ -41,7 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #10614 over the wire: a row produced before a later row's label removal held, in its path, the node and the
  * relationship that removal rewrote and deleted, and the Bolt PULL failed serializing it with
  * {@code Neo.ClientError.Statement.EntityNotFound: Record #4:0 not found}. The engine side is pinned by
- * {@link com.arcadedb.query.opencypher.CypherLabelWriteRedirectsEmittedRowsIssue10614Test}.
+ * {@code com.arcadedb.query.opencypher.CypherLabelWriteRebindRegressionTest} (the #10614 tests).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
