@@ -42,6 +42,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class MCPCypherNestedWritePermissionsTest extends BaseGraphServerTest {
   private static final String MARKER_PROPERTY = "nestedWriteMarker";
+  private static final String BRANCH_USER     = "branchprobeuser";
 
   private MCPConfiguration   config;
   private ServerSecurityUser root;
@@ -61,6 +62,12 @@ class MCPCypherNestedWritePermissionsTest extends BaseGraphServerTest {
     clearOverrides.put("databases", (Object) null);
     config.updateFrom(clearOverrides);
     root = getServer(0).getSecurity().authenticate("root", DEFAULT_PASSWORD_FOR_TESTS, null);
+  }
+
+  @AfterEach
+  void dropBranchUser() {
+    if (getServer(0).getSecurity().existsUser(BRANCH_USER))
+      getServer(0).getSecurity().dropUser(BRANCH_USER);
   }
 
   @AfterEach
@@ -139,6 +146,87 @@ class MCPCypherNestedWritePermissionsTest extends BaseGraphServerTest {
 
     assertThat(result.getInt("count")).isEqualTo(1);
     assertThat(count("MATCH (n:" + VERTEX1_TYPE_NAME + ") WHERE n." + MARKER_PROPERTY + " IS NOT NULL")).isEqualTo(2);
+  }
+
+  /** {@code apoc.do.when} with a literal branch that runs when the condition holds and a blank one that runs nothing. */
+  private static String doWhen(final String branch) {
+    return "CALL apoc.do.when(true, " + branch + ", '') YIELD value RETURN value";
+  }
+
+  private boolean existsUser(final String name) {
+    return getServer(0).getSecurity().existsUser(name);
+  }
+
+  @Test
+  void aBranchOfDoWhenNeedsThePermissionOfTheStatementItRuns() {
+    final String userBranch = "\"CREATE USER " + BRANCH_USER + " SET PASSWORD 'BranchPass123!'\"";
+
+    // The permissions of the writes and of the schema do not cover it
+    config.setAllowUpdate(true);
+    config.setAllowDelete(true);
+    config.setAllowSchemaChange(true);
+    assertRefusedWithoutChange(doWhen(userBranch), "Admin operations are not allowed");
+    assertThat(existsUser(BRANCH_USER)).isFalse();
+    assertRefusedWithoutChange(doWhen("\"CALL apoc.do.when(true, 'SHOW USERS', '') YIELD value RETURN value\""),
+        "Admin operations are not allowed");
+    assertRefusedWithoutChange("CALL { " + doWhen("'SHOW USERS'") + " } RETURN value", "Admin operations are not allowed");
+    assertRefusedWithoutChange(doWhen("'SHOW TRANSACTIONS'"), "Admin operations are not allowed");
+
+    // Nor do the insert permission alone
+    config.setAllowUpdate(false);
+    config.setAllowDelete(false);
+    config.setAllowSchemaChange(false);
+    assertRefusedWithoutChange(doWhen(userBranch), "Admin operations are not allowed");
+    assertThat(existsUser(BRANCH_USER)).isFalse();
+  }
+
+  @Test
+  void aSchemaChangingBranchOfDoWhenNeedsTheSchemaPermission() {
+    config.setAllowUpdate(true);
+    config.setAllowDelete(true);
+    config.setAllowAdmin(true);
+    assertRefusedWithoutChange(doWhen("'CREATE CONSTRAINT FOR (p:" + VERTEX1_TYPE_NAME + ") REQUIRE p.id IS UNIQUE'"),
+        "Schema change operations are not allowed");
+    assertRefusedWithoutChange(doWhen("'CALL db.analyticalView.drop(\\'branchprobe\\') YIELD name RETURN name'"),
+        "Schema change operations are not allowed");
+  }
+
+  @Test
+  void aBranchOfDoWhenThatIsNotWrittenOutNeedsEveryPermission() {
+    final String computed = "CALL apoc.do.when(true, 'RETURN ' + '1 AS one', '') YIELD value RETURN value";
+    assertRefusedWithoutChange(computed, "not allowed by MCP configuration");
+    config.setAllowUpdate(true);
+    config.setAllowDelete(true);
+    config.setAllowSchemaChange(true);
+    assertRefusedWithoutChange(computed, "Admin operations are not allowed");
+
+    config.setAllowAdmin(true);
+    assertThat(execute(computed).getInt("count")).isEqualTo(1);
+  }
+
+  @Test
+  void aBranchOfDoWhenRunsWhenThePermissionOfItsStatementIsGranted() {
+    config.setAllowAdmin(true);
+    assertThat(execute(doWhen("\"CREATE USER " + BRANCH_USER + " SET PASSWORD 'BranchPass123!'\"")).getInt("count")).isZero();
+    assertThat(existsUser(BRANCH_USER)).isTrue();
+  }
+
+  @Test
+  void anUpdatingBranchOfDoWhenNeedsTheUpdatePermissionAlone() {
+    final String update = doWhen("\"MATCH (n:" + VERTEX1_TYPE_NAME + ") SET n." + MARKER_PROPERTY + " = 9 RETURN n\"");
+    assertRefusedWithoutChange(update, "Update operations are not allowed");
+
+    config.setAllowUpdate(true);
+    execute(update);
+    assertThat(count("MATCH (n:" + VERTEX1_TYPE_NAME + ") WHERE n." + MARKER_PROPERTY + " = 9")).isPositive();
+  }
+
+  @Test
+  void aCreatingBranchOfDoWhenNeedsTheInsertPermissionAlone() {
+    final JSONObject result = execute(doWhen("\"CREATE (a:" + VERTEX1_TYPE_NAME + " {" + MARKER_PROPERTY + ": 8}) RETURN a\""));
+
+    assertThat(result.getInt("count")).isEqualTo(1);
+    assertThat(count("MATCH (n:" + VERTEX1_TYPE_NAME + ") WHERE n." + MARKER_PROPERTY + " = 8")).isEqualTo(1);
   }
 
   @Test

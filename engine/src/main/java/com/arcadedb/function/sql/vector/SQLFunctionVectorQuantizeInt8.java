@@ -22,6 +22,9 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * Quantizes a float vector to int8 (byte) representation using min-max scaling.
  * Reduces memory usage from 4 bytes/value to 1 byte/value (4x compression).
@@ -104,9 +107,8 @@ public class SQLFunctionVectorQuantizeInt8 extends SQLFunctionVectorAbstract {
       }
     }
 
-    // Return result with metadata for dequantization
-    final QuantizationResult result = new QuantizationResult(quantized, min, max);
-    return result;
+    // Return result with metadata for dequantization, as a map: the record itself has no representation outside the engine
+    return new QuantizationResult(quantized, min, max).toMap();
   }
 
 
@@ -115,8 +117,37 @@ public class SQLFunctionVectorQuantizeInt8 extends SQLFunctionVectorAbstract {
   }
 
   /**
-     * Result object containing quantized bytes and metadata.
+   * Result object containing quantized bytes and metadata.
+   */
+  public record QuantizationResult(byte[] quantized, float min, float max) {
+
+    /**
+     * The value {@code vector.quantizeInt8()} returns. A map, not this record, so that a client can read it and a record can
+     * store it: the record reached an HTTP client as its {@code toString()} and was stored as null (issue #15000).
      */
-    public record QuantizationResult(byte[] quantized, float min, float max) {
+    public Map<String, Object> toMap() {
+      final Map<String, Object> map = new LinkedHashMap<>(4);
+      map.put("quantized", quantized);
+      map.put("min", min);
+      map.put("max", max);
+      return map;
+    }
+
+    /**
+     * Reads a {@code vector.quantizeInt8()} result back: this record, or the map {@link #toMap()} builds, also once it has
+     * been stored in a record or sent by a client. Null when the value is neither, so the caller can try the other inputs
+     * it accepts.
+     */
+    public static QuantizationResult of(final Object value) {
+      if (value instanceof QuantizationResult result)
+        return result;
+      if (!(value instanceof Map<?, ?> map) || !map.containsKey("quantized"))
+        return null;
+      final float min = resultFloat(map, "min", NAME);
+      final float max = resultFloat(map, "max", NAME);
+      if (min > max)
+        throw new CommandSQLParsingException("A " + NAME + "() result needs min <= max, found min=" + min + ", max=" + max);
+      return new QuantizationResult(resultBytes(map, "quantized", NAME), min, max);
+    }
   }
 }

@@ -188,6 +188,9 @@ public class ExpressionOptimizer {
     return switch (functionName.toLowerCase(Locale.ROOT)) {
       // Non-deterministic functions
       case "rand", "randomuuid", "timestamp" -> false;
+      // The random functions of the apoc.coll and apoc.text families, under either spelling of their name
+      case "apoc.coll.shuffle", "coll.shuffle", "apoc.coll.randomitem", "coll.randomitem", "apoc.coll.randomitems", "coll.randomitems",
+          "apoc.text.random", "text.random" -> false;
       // Date/time functions that return current time are non-deterministic
       case "date.realtime", "date.statement", "date.transaction" -> false;
       case "localtime.realtime", "localtime.statement", "localtime.transaction" -> false;
