@@ -58,13 +58,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class FineGrainedFuzzTest {
   private static final String   PATH  = "target/databases/FineGrainedFuzzTest";
-  private static final String[] PROPS = { "a", "b", "c", "s" };
+  static final String[] PROPS = { "a", "b", "c", "s" };
   private static final String[] OPS   = { "=", "<>", "<", "<=", ">", ">=", "in", "notIn", "isNull", "isNotNull" };
-  private static final byte     MATCH = 1, NO_MATCH = 0, UNKNOWN = -1;
+  static final byte     MATCH = 1, NO_MATCH = 0, UNKNOWN = -1;
 
   // ---- the reference model ----------------------------------------------------------------------------------------------
 
-  private record Cond(String property, String op, Object value) {
+  record Cond(String property, String op, Object value) {
     byte eval(final Map<String, Object> rec) {
       final Object actual = rec.get(property);
       if (op.equals("isNull"))
@@ -121,14 +121,26 @@ class FineGrainedFuzzTest {
     }
   }
 
-  private record PropRule(boolean deny, List<String> names, Cond where) {
+  record PropRule(boolean deny, List<String> names, Cond where) {
   }
 
-  private static final class Model {
+  static final class Model {
     boolean readByAccess;
     final List<Cond> readGrants = new ArrayList<>();
     final List<Cond> readDenies = new ArrayList<>();
     final List<PropRule> propRules = new ArrayList<>();
+    // the properties under deny updateProperty: written only with the value they hold
+    final Set<String> updateDenies = new TreeSet<>();
+
+    Model copy() {
+      final Model m = new Model();
+      m.readByAccess = readByAccess;
+      m.readGrants.addAll(readGrants);
+      m.readDenies.addAll(readDenies);
+      m.propRules.addAll(propRules);
+      m.updateDenies.addAll(updateDenies);
+      return m;
+    }
 
     boolean readable(final Map<String, Object> rec) {
       boolean granted = readByAccess;
@@ -140,6 +152,21 @@ class FineGrainedFuzzTest {
         if (d.eval(rec) != NO_MATCH)
           return false;
       return true;
+    }
+
+    /** Whether the rules hide {@code property} on {@code rec}, whether or not the record holds it. */
+    boolean hides(final Map<String, Object> rec, final String property) {
+      boolean whitelist = false;
+      for (final PropRule r : propRules)
+        whitelist |= !r.deny;
+      boolean visible = !whitelist;
+      for (final PropRule r : propRules)
+        if (!r.deny && r.names.contains(property) && (r.where == null || r.where.eval(rec) == MATCH))
+          visible = true;
+      for (final PropRule r : propRules)
+        if (r.deny && r.names.contains(property) && (r.where == null || r.where.eval(rec) != NO_MATCH))
+          visible = false;
+      return !visible;
     }
 
     Set<String> hidden(final Map<String, Object> rec) {
@@ -174,11 +201,14 @@ class FineGrainedFuzzTest {
           o.put("where", r.where.json());
         list.add(o.toString());
       }
+      if (!updateDenies.isEmpty())
+        list.add(new JSONObject().put("effect", "deny").put("action", "updateProperty").put("properties", new JSONArray(new ArrayList<>(updateDenies)))
+            .toString());
       return list;
     }
   }
 
-  private static Cond randomCond(final Random rnd) {
+  static Cond randomCond(final Random rnd) {
     final String property = PROPS[rnd.nextInt(PROPS.length)];
     final String op = OPS[rnd.nextInt(OPS.length)];
     // a: INTEGER, b: STRING, c: BOOLEAN, s: STRING. Boolean has no ordering the rules rely on
@@ -198,7 +228,7 @@ class FineGrainedFuzzTest {
     return new Cond(property, chosen, value);
   }
 
-  private static Object randomValue(final Random rnd, final String property, final boolean mismatch) {
+  static Object randomValue(final Random rnd, final String property, final boolean mismatch) {
     final int kind = switch (property) {
       case "a" -> 0;
       case "c" -> 2;
@@ -212,7 +242,7 @@ class FineGrainedFuzzTest {
     };
   }
 
-  private static Model randomModel(final Random rnd) {
+  static Model randomModel(final Random rnd) {
     final Model m = new Model();
     m.readByAccess = rnd.nextBoolean();
     for (int i = 0; i < rnd.nextInt(3); i++)

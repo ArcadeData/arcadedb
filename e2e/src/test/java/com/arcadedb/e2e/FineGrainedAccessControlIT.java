@@ -206,8 +206,19 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
     // creating a record is refused the same way: a property under deny updateProperty, or one the member could not read on the
     // new record, whatever its value (a colliding ssn and a free one alike). A refused insert leaves nothing behind
     assertRefused(acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zed', secret = false, level = 'PUBLIC'", AUTH));
+    // control: the index over ssn is UNIQUE, and root's own insert of the key '111' is stopped by it. The member's refusals below are
+    // another one (a privilege, not a duplicate), and the same for the key that is taken and the key that is free
+    final FineGrainedAcl.Response duplicate = acl.command(DATABASE, "sql",
+        "INSERT INTO Person SET name = 'zed', secret = false, ssn = '111'", FineGrainedAcl.ROOT_AUTH);
+    assertThat(duplicate.status()).as(duplicate.body()).isNotEqualTo(200);
+    assertThat(duplicate.body()).containsIgnoringCase("duplicat");
     for (final String ssn : new String[] { "111", "000" })
-      assertRefused(acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zed', secret = false, ssn = '" + ssn + "'", AUTH));
+      for (final String statement : new String[] { "INSERT INTO Person SET name = 'zed', secret = false, ssn = '" + ssn + "'",
+          "INSERT INTO Person SET name = 'zed', secret = false, ssn = '" + ssn + "' ON DUPLICATE KEY SKIP" }) {
+        final FineGrainedAcl.Response refused = acl.command(DATABASE, "sql", statement, AUTH);
+        assertRefused(refused);
+        assertThat(refused.body()).as(statement).contains("ssn").doesNotContainIgnoringCase("duplicat").doesNotContain("@skipped");
+      }
     // salary is hidden where level = INTERNAL, and on a record without level the condition is unknown, which hides
     assertRefused(acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zed', secret = false, salary = 1", AUTH));
     assertThat(acl.rootCount(DATABASE, "SELECT count(*) AS c FROM Person WHERE name = 'zed'")).isZero();
@@ -282,7 +293,7 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
       assertThat(database.existsRecord(new RID(aliceRid))).isTrue();
 
       assertThatThrownBy(() -> database.command("sql", "UPDATE Person SET ssn = '0' WHERE name = 'alice'"))
-          .isInstanceOf(SecurityException.class);
+          .isInstanceOf(SecurityException.class).hasMessageContaining("ssn");
     }
     assertThat(acl.rootPersonProperty(DATABASE, "alice", "ssn")).isEqualTo("111");
   }
@@ -318,7 +329,8 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
   @Test
   void postgresRefusesWritingAHiddenProperty() throws Exception {
     try (final Connection connection = postgres(); final Statement statement = connection.createStatement()) {
-      assertThatThrownBy(() -> statement.execute("UPDATE Person SET ssn = '0' WHERE name = 'bob'")).isInstanceOf(SQLException.class);
+      assertThatThrownBy(() -> statement.execute("UPDATE Person SET ssn = '0' WHERE name = 'bob'")).isInstanceOf(SQLException.class)
+          .hasMessageContaining("ssn");
     }
     assertThat(acl.rootPersonProperty(DATABASE, "bob", "ssn")).isEqualTo("222");
   }
@@ -349,7 +361,7 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
   void boltRefusesWritingAHiddenPropertyAndCannotDeleteAHiddenNode() {
     try (final Driver driver = bolt(); final Session session = driver.session(SessionConfig.forDatabase(DATABASE))) {
       assertThatThrownBy(() -> session.run("MATCH (p:Person {name: 'alice'}) SET p.ssn = '0'").consume())
-          .isInstanceOf(Neo4jException.class);
+          .isInstanceOf(Neo4jException.class).hasMessageContaining("ssn");
       session.run("MATCH (p:Person {name: 'carol'}) DETACH DELETE p").consume();
     }
     assertThat(acl.rootPersonProperty(DATABASE, "alice", "ssn")).isEqualTo("111");
@@ -361,9 +373,9 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
 
   @Test
   void grpcReturnsOnlyTheVisibleRowsAndRefusesHiddenWrites() {
-    final RemoteGrpcServer server = new RemoteGrpcServer(host, grpcPort, USER, PASSWORD, true, List.of());
-    final RemoteGrpcDatabase database = new RemoteGrpcDatabase(server, host, grpcPort, httpPort, DATABASE, USER, PASSWORD);
-    try {
+    // the database is closed first, then the server that owns the channel and its event loop
+    try (final RemoteGrpcServer server = new RemoteGrpcServer(host, grpcPort, USER, PASSWORD, true, List.of());
+        final RemoteGrpcDatabase database = new RemoteGrpcDatabase(server, host, grpcPort, httpPort, DATABASE, USER, PASSWORD)) {
       database.setTimeout(60_000);
       assertThat(resultNames(database.query("sql", "SELECT name, ssn FROM Person ORDER BY name"))).containsExactlyElementsOf(VISIBLE_PEOPLE);
       try (final ResultSet rs = database.query("sql", "SELECT ssn FROM Person")) {
@@ -376,9 +388,7 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
       assertThatThrownBy(() -> database.lookupByRID(new RID(carolRid))).isInstanceOf(RecordNotFoundException.class);
 
       assertThatThrownBy(() -> database.command("sql", "UPDATE Person SET ssn = '0' WHERE name = 'alice'"))
-          .isInstanceOf(RuntimeException.class);
-    } finally {
-      database.close();
+          .isInstanceOf(RuntimeException.class).hasMessageContaining("ssn");
     }
     assertThat(acl.rootPersonProperty(DATABASE, "alice", "ssn")).isEqualTo("111");
   }

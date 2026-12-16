@@ -162,7 +162,7 @@ final class FineGrainedAcl {
         CREATE PROPERTY Person.ssn STRING;
         CREATE PROPERTY Person.salary INTEGER;
         CREATE INDEX ON Person (name) UNIQUE;
-        CREATE INDEX ON Person (ssn) NOTUNIQUE;
+        CREATE INDEX ON Person (ssn) UNIQUE;
         CREATE EDGE TYPE Knows;
         CREATE DOCUMENT TYPE Note;
         CREATE VERTEX Person SET name = 'alice', secret = false, level = 'PUBLIC', ssn = '111', salary = 100;

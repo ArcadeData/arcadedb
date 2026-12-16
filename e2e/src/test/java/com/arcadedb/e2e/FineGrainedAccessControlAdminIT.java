@@ -167,7 +167,9 @@ class FineGrainedAccessControlAdminIT extends ArcadeContainerTemplate {
       acl.saveGroup(DATABASE, GROUP, FineGrainedAcl.analystTypes());
       assertEveryView(views, VISIBLE_PEOPLE);
     } finally {
+      // the database first, then the server that owns the channel and its event loop
       grpc.close();
+      grpcServer.close();
       acl.saveGroup(DATABASE, GROUP, FineGrainedAcl.analystTypes());
     }
   }
