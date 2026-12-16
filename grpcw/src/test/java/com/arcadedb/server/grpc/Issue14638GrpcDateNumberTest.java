@@ -93,6 +93,7 @@ public class Issue14638GrpcDateNumberTest extends BaseGrpcServerTest {
     type.createProperty("k", Type.STRING);
     type.createProperty("d", Type.DATE);
     type.createProperty("t", Type.DATETIME);
+    type.createProperty("e", Type.EMBEDDED);
     database.getSchema().buildDocumentType().withName(SUB_TYPE).withSuperType(TYPE).create();
   }
 
@@ -132,6 +133,36 @@ public class Issue14638GrpcDateNumberTest extends BaseGrpcServerTest {
         .build());
 
     assertThat(formatted("update", "d")).isEqualTo("2024-01-31");
+  }
+
+  @Test
+  void aPartialUpdateOnASubTypeReadsANumberForAnInheritedDateAsADayCount() {
+    final String rid = create(SUB_TYPE, "update sub", "d", GrpcValue.newBuilder().setStringValue("2000-01-01").build());
+    stub.updateRecord(UpdateRecordRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).setRid(rid)
+        .setPartial(PropertiesUpdate.newBuilder().putProperties("d", GrpcValue.newBuilder().setInt64Value(DAYS).build()).build())
+        .build());
+
+    assertThat(formatted("update sub", "d")).isEqualTo("2024-01-31");
+  }
+
+  @Test
+  void anEmbeddedDocumentOfASubTypeReadsANumberForAnInheritedDateAsADayCount() {
+    // the embedded document's fields are converted against the embedded type, by the same lookup
+    create(TYPE, "embedded", "e", GrpcValue.newBuilder().setEmbeddedValue(
+        GrpcEmbedded.newBuilder().setType(SUB_TYPE).putFields("d", GrpcValue.newBuilder().setInt64Value(DAYS).build()).build()).build());
+
+    assertThat(formatted("embedded", "e.d")).isEqualTo("2024-01-31");
+  }
+
+  @Test
+  void aNumberNoDateCanHoldIsRefusedAsAnInvalidArgument() {
+    // the engine's refusal of the number, not a date built from it by the service
+    assertThatThrownBy(() -> create(TYPE, "out of range", "d", GrpcValue.newBuilder().setInt64Value(Long.MIN_VALUE).build()))
+        .satisfies(t -> assertThat(((StatusRuntimeException) t).getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
+    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "SELECT FROM " + TYPE + " WHERE k = ?",
+        "out of range")) {
+      assertThat(rs.hasNext()).isFalse();
+    }
   }
 
   @Test
