@@ -47,6 +47,7 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -176,6 +177,14 @@ class SqlEdgeEndpointWalkTest {
             "SELECT @in[name = 'x'] AS v FROM E", //
             "SELECT @in:{name} AS v FROM E", //
             "SELECT in:{*} AS v FROM E", //
+            "SELECT outE().in:{name} AS v FROM A", //
+            "SELECT outE().in[0]:{name} AS v FROM A", //
+            "SELECT outE().in[name = 'x']:{name} AS v FROM A", //
+            "SELECT @in.@this:{name} AS v FROM E", //
+            "SELECT @in.@rid.name AS v FROM E", //
+            "SELECT in.@this.name AS v FROM E", //
+            "SELECT outE().in.@rid.name AS v FROM A", //
+            "SELECT FROM E ORDER BY in.@rid.name", //
             "SELECT @in.in() AS v FROM E", //
             "SELECT in.inE() AS v FROM E", //
             "TRAVERSE in.in() FROM (SELECT FROM E)", //
@@ -243,11 +252,32 @@ class SqlEdgeEndpointWalkTest {
       assertThat(value("SELECT @in.@type AS v FROM E")).isEqualTo("B");
       assertThat(((Result) value("SELECT @in:{name} AS v FROM E")).<String>getProperty("name")).isEqualTo("x");
       assertThat(value("SELECT @in.in().id AS v FROM E")).isEqualTo(List.of(1));
+      assertThat(value("SELECT @in.@rid.name AS v FROM E")).isEqualTo("x");
+      assertThat(value("SELECT @in.@this.name AS v FROM E")).isEqualTo("x");
+      assertThat(value("SELECT outE().in.@rid.name AS v FROM A")).isEqualTo(List.of("x"));
+      assertThat((List<?>) value("SELECT outE().in:{name} AS v FROM A")).singleElement()
+          .satisfies(item -> assertThat(((Result) item).<String>getProperty("name")).isEqualTo("x"));
 
       // A FILTER ANSWERS THE ENDPOINTS IT KEPT, WHICH ARE RIDS; ONE OVER THE VERTICES OF A STEP ANSWERS THOSE VERTICES
       for (final String sql : new String[] { "SELECT @in[name = 'x'] AS v FROM E", "SELECT outE().in[name = 'x'] AS v FROM A" })
         assertThat((List<?>) value(sql)).as(sql).singleElement().isInstanceOf(RID.class).isEqualTo(b);
       assertThat((List<?>) value("SELECT @in.in()[id = 1] AS v FROM E")).singleElement().isInstanceOf(Vertex.class);
+    }
+
+    /** A filter that ends the sort key answers RIDs there too: they sort by position, where vertices would sort as text (10 before 2). */
+    @Test
+    void aFilteredEndpointIsSortedByItsRid() {
+      database.command("sql", "CREATE VERTEX TYPE C BUCKETS 1");
+      database.command("sql", "CREATE EDGE TYPE F");
+      final List<RID> targets = new ArrayList<>();
+      database.transaction(() -> {
+        for (int i = 0; i < 12; i++)
+          targets.add(database.command("sql", "INSERT INTO C SET name = 'x'").next().getIdentity().orElseThrow());
+        for (int i = targets.size() - 1; i >= 0; i--)
+          database.command("sql", "CREATE EDGE F FROM " + a + " TO " + targets.get(i));
+      });
+      assertThat(rows("SELECT FROM F ORDER BY in[name = 'x']").stream().map(row -> row.getEdge().orElseThrow().getIn()).toList())
+          .isEqualTo(targets);
     }
 
     @Test

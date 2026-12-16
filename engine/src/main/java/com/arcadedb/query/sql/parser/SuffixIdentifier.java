@@ -182,8 +182,29 @@ public class SuffixIdentifier extends SimpleNode {
    * ({@code @rid}) and the value as it is ({@code @this}, {@code *}) are answered by a bare RID with no lookup.
    */
   boolean readsRecord() {
-    return isMemberAccess() && (recordAttribute == null
-        || !RID_PROPERTY.equalsIgnoreCase(recordAttribute.name) && !THIS_PROPERTY.equalsIgnoreCase(recordAttribute.name));
+    return isMemberAccess() && !readsIdentity();
+  }
+
+  /** Whether this suffix is {@code @rid} or {@code @this}, which on a record name the record and read nothing of it. */
+  boolean readsIdentity() {
+    return recordAttribute != null && (RID_PROPERTY.equalsIgnoreCase(recordAttribute.name) || THIS_PROPERTY.equalsIgnoreCase(
+        recordAttribute.name));
+  }
+
+  /**
+   * {@link #execute(Object, CommandContext)} for a suffix that {@link #readsIdentity()}, applied to the endpoints of edges handed over
+   * as vertices and followed by a read of them ({@code @in.@rid.name}): a vertex stays the vertex instead of going back to its RID.
+   */
+  Object executeIdentityAsVertex(final Object currentValue, final CommandContext context) {
+    if (currentValue instanceof Vertex)
+      return currentValue;
+    if (!(currentValue instanceof List<?> items))
+      return execute(currentValue, context);
+
+    final List<Object> result = new ArrayList<>(items.size());
+    for (final Object item : items)
+      result.add(unwrapResultIfNeeded(executeIdentityAsVertex(item, context), context));
+    return result;
   }
 
   /**

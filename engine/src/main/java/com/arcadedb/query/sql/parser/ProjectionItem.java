@@ -22,7 +22,6 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.AggregationContext;
@@ -119,21 +118,30 @@ public class ProjectionItem extends SimpleNode {
     if (all) {
       result = currentRecord;
     } else {
-      result = expression.execute(currentRecord, context);
+      result = executeExpression(currentRecord, context);
     }
     if (nestedProjection != null) {
-      result = nestedProjection.apply(expression, endpointVertex(currentRecord, result), context);
+      result = nestedProjection.apply(expression, result, context);
     }
     return convert(result);
   }
 
   /**
-   * The vertex of an edge endpoint the nested projection reads ({@code @in:{name}}), looked up through the graph (issue #15036, see
-   * {@link SuffixIdentifier#endpointVertex}). The parser takes the nested projection out of the expression, whose value is the RID.
+   * The value of the expression. A nested projection reads the records it is applied to, and the parser takes it out of the expression:
+   * the expression is told, so that an edge endpoint ({@code @in:{name}}, {@code outE().in:{name}}) is answered as the vertex looked up
+   * through the graph and not as its RID (issue #15036, see {@link SuffixIdentifier#endpointVertex}).
    */
-  private Object endpointVertex(final Object row, final Object value) {
-    return value instanceof RID && expression != null && expression.mathExpression instanceof BaseExpression base
-        && base.identifier != null && base.modifier == null ? base.identifier.endpointVertex(row, value) : value;
+  private Object executeExpression(final Identifiable currentRecord, final CommandContext context) {
+    return nestedProjection != null && expression.mathExpression instanceof BaseExpression base && base.identifier != null ?
+        base.execute(currentRecord, context, true) :
+        expression.execute(currentRecord, context);
+  }
+
+  /** As {@link #executeExpression(Identifiable, CommandContext)}, off a row. */
+  private Object executeExpression(final Result currentRecord, final CommandContext context) {
+    return nestedProjection != null && expression.mathExpression instanceof BaseExpression base && base.identifier != null ?
+        base.execute(currentRecord, context, true) :
+        expression.execute(currentRecord, context);
   }
 
   public Object convert(Object value) {
@@ -156,10 +164,9 @@ public class ProjectionItem extends SimpleNode {
     if (all) {
       result = currentRecord;
     } else {
-      result = expression.execute(currentRecord, context);
+      result = executeExpression(currentRecord, context);
     }
     if (nestedProjection != null) {
-      result = endpointVertex(currentRecord, result);
       if (result instanceof Document document && document.getPropertyNames().isEmpty()) {
         document.reload();
       }

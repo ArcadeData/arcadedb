@@ -131,11 +131,9 @@ public class OrderByItem {
     } else if (expression != null)
       value = expression.execute(row, context);
 
-    if (modifier != null) {
-      // an edge endpoint whose vertex the modifier reads is looked up through the graph, as the projection does (issue #15036)
-      final Object target = modifier.readsVertex() ? SuffixIdentifier.endpointVertex(row, alias, value) : value;
-      value = modifier.execute(row, target, context);
-    }
+    // an edge endpoint whose vertex the modifier reads is looked up through the graph, as the projection does (issue #15036)
+    if (modifier != null)
+      value = modifier.execute(row, alias, value, context);
     return value;
   }
 

@@ -77,21 +77,25 @@ public class Modifier extends SimpleNode {
   }
 
   public Object execute(final Identifiable currentRecord, final Object result, final CommandContext context) {
-    return execute(currentRecord, result, context, false);
+    return execute(currentRecord, result, context, false, false);
   }
 
-  /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex()}. */
+  /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex(boolean)}. */
   @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
-  Object execute(final Identifiable currentRecord, final BaseIdentifier head, final Object value, final CommandContext context) {
-    final Object target = value instanceof Identifiable && head != null && readsVertex() ? head.endpointVertex(currentRecord, value) : value;
-    return execute(currentRecord, target, context, target != value);
+  Object execute(final Identifiable currentRecord, final BaseIdentifier head, final Object value, final CommandContext context,
+      final boolean answerIsRead) {
+    final Object target =
+        value instanceof Identifiable && head != null && readsVertex(answerIsRead) ? head.endpointVertex(currentRecord, value) : value;
+    return execute(currentRecord, target, context, target != value, answerIsRead);
   }
 
   /**
    * @param endpointAsVertex whether {@code result} holds edge endpoints handed over as vertices instead of RIDs, which a filter that
    *                         ends the read of them has to give back as the RIDs they are
+   * @param answerIsRead     whether the caller reads the records the chain answers: see {@link #readsVertex(boolean)}
    */
-  private Object execute(final Identifiable currentRecord, Object result, final CommandContext context, final boolean endpointAsVertex) {
+  private Object execute(final Identifiable currentRecord, Object result, final CommandContext context, final boolean endpointAsVertex,
+      final boolean answerIsRead) {
     // A POSITION AND A FILTER PICK SOME OF THE ENDPOINTS, EVERY OTHER LINK ANSWERS SOMETHING ELSE
     boolean nextEndpointAsVertex = endpointAsVertex && (arrayRange != null || arraySingleValues != null || condition != null);
     if (methodCall != null)
@@ -101,14 +105,20 @@ public class Modifier extends SimpleNode {
         result = ((CorrelatedSubQueryCache.ParentView) result).getVariableMember(suffix.identifier.getStringValue(), next.suffix, context);
         return next.next != null ? next.next.execute(currentRecord, result, context) : result;
       }
-      nextEndpointAsVertex = next != null && suffix.namesEdgeEndpoint() && next.readsVertex();
-      result = nextEndpointAsVertex ? suffix.executeEndpointAsVertex(result, context) : suffix.execute(result, context);
+      if (endpointAsVertex && suffix.readsIdentity() && answerIsReadAfterThis(answerIsRead)) {
+        // THE IDENTITY OF AN ENDPOINT WHOSE VERTEX IS READ NEXT (@in.@rid.name): A RID HERE WOULD BE LOADED OUTSIDE THE GRAPH
+        nextEndpointAsVertex = true;
+        result = suffix.executeIdentityAsVertex(result, context);
+      } else {
+        nextEndpointAsVertex = suffix.namesEdgeEndpoint() && answerIsReadAfterThis(answerIsRead);
+        result = nextEndpointAsVertex ? suffix.executeEndpointAsVertex(result, context) : suffix.execute(result, context);
+      }
     }
     else if (arrayRange != null)
       result = arrayRange.execute(currentRecord, result, context);
     else if (condition != null) {
       result = filterByCondition(result, context);
-      if (endpointAsVertex && (next == null || !next.readsVertex())) {
+      if (endpointAsVertex && !answerIsReadAfterThis(answerIsRead)) {
         nextEndpointAsVertex = false;
         replaceVerticesWithRIDs(result);
       }
@@ -121,27 +131,31 @@ public class Modifier extends SimpleNode {
       result = nestedProjection.apply(null, result, context);
 
     if (next != null)
-      result = next.execute(currentRecord, result, context, nextEndpointAsVertex);
+      result = next.execute(currentRecord, result, context, nextEndpointAsVertex, answerIsRead);
 
     return result;
   }
 
   public Object execute(final Result currentRecord, final Object result, final CommandContext context) {
-    return execute(currentRecord, result, context, false);
+    return execute(currentRecord, result, context, false, false);
   }
 
-  /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex()}. */
+  /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex(boolean)}. */
   @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
-  Object execute(final Result currentRecord, final BaseIdentifier head, final Object value, final CommandContext context) {
-    final Object target = value instanceof Identifiable && head != null && readsVertex() ? head.endpointVertex(currentRecord, value) : value;
-    return execute(currentRecord, target, context, target != value);
+  Object execute(final Result currentRecord, final BaseIdentifier head, final Object value, final CommandContext context,
+      final boolean answerIsRead) {
+    final Object target =
+        value instanceof Identifiable && head != null && readsVertex(answerIsRead) ? head.endpointVertex(currentRecord, value) : value;
+    return execute(currentRecord, target, context, target != value, answerIsRead);
   }
 
   /**
    * @param endpointAsVertex whether {@code result} holds edge endpoints handed over as vertices instead of RIDs, which a filter that
    *                         ends the read of them has to give back as the RIDs they are
+   * @param answerIsRead     whether the caller reads the records the chain answers: see {@link #readsVertex(boolean)}
    */
-  private Object execute(final Result currentRecord, Object result, final CommandContext context, final boolean endpointAsVertex) {
+  private Object execute(final Result currentRecord, Object result, final CommandContext context, final boolean endpointAsVertex,
+      final boolean answerIsRead) {
     // A POSITION AND A FILTER PICK SOME OF THE ENDPOINTS, EVERY OTHER LINK ANSWERS SOMETHING ELSE
     boolean nextEndpointAsVertex = endpointAsVertex && (arrayRange != null || arraySingleValues != null || condition != null);
     if (methodCall != null)
@@ -151,14 +165,20 @@ public class Modifier extends SimpleNode {
         result = ((CorrelatedSubQueryCache.ParentView) result).getVariableMember(suffix.identifier.getStringValue(), next.suffix, context);
         return next.next != null ? next.next.execute(currentRecord, result, context) : result;
       }
-      nextEndpointAsVertex = next != null && suffix.namesEdgeEndpoint() && next.readsVertex();
-      result = nextEndpointAsVertex ? suffix.executeEndpointAsVertex(result, context) : suffix.execute(result, context);
+      if (endpointAsVertex && suffix.readsIdentity() && answerIsReadAfterThis(answerIsRead)) {
+        // THE IDENTITY OF AN ENDPOINT WHOSE VERTEX IS READ NEXT (@in.@rid.name): A RID HERE WOULD BE LOADED OUTSIDE THE GRAPH
+        nextEndpointAsVertex = true;
+        result = suffix.executeIdentityAsVertex(result, context);
+      } else {
+        nextEndpointAsVertex = suffix.namesEdgeEndpoint() && answerIsReadAfterThis(answerIsRead);
+        result = nextEndpointAsVertex ? suffix.executeEndpointAsVertex(result, context) : suffix.execute(result, context);
+      }
     }
     else if (arrayRange != null)
       result = arrayRange.execute(currentRecord, result, context);
     else if (condition != null) {
       result = filterByCondition(result, context);
-      if (endpointAsVertex && (next == null || !next.readsVertex())) {
+      if (endpointAsVertex && !answerIsReadAfterThis(answerIsRead)) {
         nextEndpointAsVertex = false;
         replaceVerticesWithRIDs(result);
       }
@@ -171,9 +191,16 @@ public class Modifier extends SimpleNode {
       result = nestedProjection.apply(null, result, context);
 
     if (next != null)
-      result = next.execute(currentRecord, result, context, nextEndpointAsVertex);
+      result = next.execute(currentRecord, result, context, nextEndpointAsVertex, answerIsRead);
 
     return result;
+  }
+
+  /** The chain applied to {@code value}, which an ORDER BY read off {@code row} under {@code name}. */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
+  Object execute(final Result row, final String name, final Object value, final CommandContext context) {
+    final Object target = readsVertex(false) ? SuffixIdentifier.endpointVertex(row, name, value) : value;
+    return execute(row, target, context, target != value, false);
   }
 
   /**
@@ -181,15 +208,23 @@ public class Modifier extends SimpleNode {
    * or a nested projection, directly or after a position picked it from the collection. The endpoint of an edge is then handed over as
    * the vertex looked up through the graph (issue #15036, {@link SuffixIdentifier#endpointVertex}), and as its RID, with no lookup, in
    * every other case: {@code @in.@rid}, {@code @in.asString()}, {@code outE().in[0]}.
+   *
+   * @param answerIsRead whether the caller reads the records the chain answers, as a nested projection the parser took out of it does
+   *                     ({@code outE().in:{name}})
    */
-  boolean readsVertex() {
+  boolean readsVertex(final boolean answerIsRead) {
     if (methodCall != null)
       return methodCall.isGraphFunction();
     if (suffix != null)
-      return suffix.readsRecord();
+      return suffix.readsRecord() || suffix.readsIdentity() && answerIsReadAfterThis(answerIsRead);
     if (arrayRange != null || arraySingleValues != null)
-      return next != null && next.readsVertex();
+      return answerIsReadAfterThis(answerIsRead);
     return condition != null || nestedProjection != null;
+  }
+
+  /** Whether what this link answers is read as a vertex, by the rest of the chain or, at the end of it, by the caller. */
+  private boolean answerIsReadAfterThis(final boolean answerIsRead) {
+    return next != null ? next.readsVertex(answerIsRead) : answerIsRead;
   }
 
   /**
