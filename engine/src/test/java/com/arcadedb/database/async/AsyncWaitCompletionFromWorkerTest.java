@@ -19,6 +19,7 @@
 package com.arcadedb.database.async;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.exception.NeedRetryException;
 import org.junit.jupiter.api.Test;
 
@@ -73,6 +74,58 @@ class AsyncWaitCompletionFromWorkerTest extends TestHelper {
     database.async().waitCompletion();
 
     assertThat(refusal.get()).isInstanceOf(NeedRetryException.class);
+  }
+
+  @Test
+  void anUnboundedWaitFromAnAsyncTransactionIsRefused() {
+    database.getSchema().createDocumentType("T");
+
+    final AtomicReference<Throwable> refusal = new AtomicReference<>();
+    final AtomicReference<Boolean> returned = new AtomicReference<>();
+
+    // the no-timeout overload inside a transaction block: before the refusal it parked the worker for good, so the bounded
+    // wait below is what turns that into a failure instead of a hang
+    database.async().transaction(() -> {
+      database.newDocument("T").set("x", 1).save();
+      try {
+        database.async().waitCompletion();
+        returned.set(Boolean.TRUE);
+      } catch (final NeedRetryException e) {
+        refusal.set(e);
+      }
+    });
+
+    assertThat(database.async().waitCompletion(30_000)).isTrue();
+    assertThat(returned.get()).isNull();
+    assertThat(refusal.get()).isInstanceOf(NeedRetryException.class).hasMessageContaining("own worker threads");
+    assertThat(database.countType("T", true)).isEqualTo(1);
+  }
+
+  @Test
+  void aWorkerOfAnotherDatabaseCanStillWait() {
+    database.getSchema().createDocumentType("T");
+
+    final Database other = createDatabase(getDatabasePath() + "-other");
+    try {
+      other.getSchema().createDocumentType("O");
+      other.async().createRecord(other.newDocument("O").set("x", 1), null);
+
+      // a worker of THIS database waiting for the executor of ANOTHER one: not its own queue, so not refused
+      final AtomicReference<Object> outcome = new AtomicReference<>();
+      database.async().createRecord(database.newDocument("T").set("x", 1), record -> {
+        try {
+          outcome.set(other.async().waitCompletion(30_000));
+        } catch (final Throwable e) {
+          outcome.set(e);
+        }
+      });
+
+      assertThat(database.async().waitCompletion(60_000)).isTrue();
+      assertThat(outcome.get()).isEqualTo(Boolean.TRUE);
+      assertThat(other.countType("O", true)).isEqualTo(1);
+    } finally {
+      other.drop();
+    }
   }
 
   @Test

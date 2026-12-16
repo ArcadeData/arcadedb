@@ -26,6 +26,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.timeseries.TimeSeriesRowSource;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
@@ -54,16 +55,22 @@ public interface DatabaseAsyncExecutor {
    * <p>
    * It cannot be called from one of the executor's own worker threads (a task, a record callback, the callbacks of
    * {@link #onOk(OkCallback)} and {@link #onError(ErrorCallback)}): the wait would be for a queue that only the calling
-   * thread drains, so it is refused with a {@link com.arcadedb.exception.NeedRetryException}.
+   * thread drains, so it is refused with a {@link NeedRetryException}.
+   *
+   * @throws NeedRetryException when called from one of the executor's own worker threads
    */
   void waitCompletion();
 
   /**
-   * Waits for the completion of all the pending tasks, as {@link #waitCompletion()} does.
+   * Waits for the completion of all the pending tasks, as {@link #waitCompletion()} does, and is refused from one of the
+   * executor's own worker threads the same way: with a timeout the wait would always last the whole timeout and answer
+   * {@code false}.
    *
    * @param timeout timeout in milliseconds
    *
    * @return true if returns before the timeout expires or any interruptions, otherwise false
+   *
+   * @throws NeedRetryException when called from one of the executor's own worker threads
    */
   boolean waitCompletion(long timeout);
 
