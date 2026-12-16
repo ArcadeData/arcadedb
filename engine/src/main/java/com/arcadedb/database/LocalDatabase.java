@@ -119,6 +119,7 @@ import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.PropertyMask;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.security.SecurityManager;
@@ -2181,7 +2182,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       throw new RecordNotFoundException("Record " + document.getIdentity() + " not found", document.getIdentity());
   }
 
-  /** A new record may not carry a property the user may not set. */
+  /**
+   * A new record may not carry a property the user may not set, nor one the user could not read on it: as on an update, a write of a
+   * hidden property is refused whatever its value, so a collision with a unique index over it cannot answer a guess. The read rules
+   * are evaluated on the new record's own values.
+   */
   private void enforcePropertyRulesOnCreate(final MutableDocument record, final String bucketName) {
     final SecurityDatabaseUser user = userOfWritePolicy();
     if (user == null)
@@ -2199,10 +2204,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       fileId = bucketIds.getFirst();
     }
     final TypeAccessPolicy policy = user.getAccessPolicy(fileId);
-    if (policy == null || !policy.hasPropertyUpdateRules())
+    if (policy == null)
+      return;
+    final PropertyMask mask = policy.hasPropertyReadRules() ? policy.maskOf(record) : null;
+    if (mask == null && !policy.hasPropertyUpdateRules())
       return;
     for (final String name : record.propertiesAsMapForStorage().keySet())
-      if (!policy.canUpdateProperty(name))
+      if (mask != null && mask.hides(name) || !policy.canUpdateProperty(name))
         throw new SecurityException(
             "User '" + user.getName() + "' is not allowed to set property '" + record.getTypeName() + "." + name + "'");
   }

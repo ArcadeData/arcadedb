@@ -289,6 +289,55 @@ class FineGrainedPropertyAccessTest {
   }
 
   @Test
+  void aNewRecordMayNotCarryAHiddenPropertySoAUniqueKeyAnswersNoGuess() {
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Person", "ssn");
+    PolicyTestUser.forDatabase(database).type("Person", ALL, DENY_SSN).bind();
+
+    // n1 holds ssn '1': the colliding guess and a free one are refused alike, before the unique index is consulted
+    for (final String guess : new String[] { "1", "nope" }) {
+      assertThatThrownBy(() -> database.transaction(
+          () -> database.command("sql", "INSERT INTO Person SET name = 'n3', ssn = '" + guess + "'").close()))
+          .as(guess).isInstanceOf(SecurityException.class).hasMessageContaining("ssn");
+      assertThatThrownBy(() -> database.transaction(
+          () -> database.newDocument("Person").set("name", "n3").set("ssn", guess).save()))
+          .as(guess).isInstanceOf(SecurityException.class).hasMessageContaining("ssn");
+    }
+    database.transaction(() -> database.newDocument("Person").set("name", "n3").save());
+
+    PolicyTestUser.unbind(database);
+    assertThat(rows("SELECT FROM Person WHERE name = 'n3'")).hasSize(1);
+    assertThat((Object) rows("SELECT FROM Person WHERE name = 'n3'").getFirst().getProperty("ssn")).isNull();
+  }
+
+  @Test
+  void aNewRecordIsJudgedByTheReadRulesItsOwnValuesMatch() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL,
+        "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"address\"],"
+            + "\"where\":{\"property\":\"public\",\"operator\":\"=\",\"value\":false}}").bind();
+
+    database.transaction(() -> database.newDocument("Person").set("name", "open").set("public", true).set("address", "a").save());
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.newDocument("Person").set("name", "closed").set("public", false).set("address", "a").save()))
+        .isInstanceOf(SecurityException.class).hasMessageContaining("address");
+    // an unknown condition hides, as on a read
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("Person").set("name", "unknown").set("address", "a").save()))
+        .isInstanceOf(SecurityException.class);
+
+    PolicyTestUser.unbind(database);
+    assertThat(rows("SELECT FROM Person WHERE name IN ['open', 'closed', 'unknown']")).hasSize(1);
+  }
+
+  @Test
+  void aNewRecordUnderAWhitelistMayCarryOnlyTheGrantedProperties() {
+    PolicyTestUser.forDatabase(database).type("Person", ALL,
+        "{\"effect\":\"grant\",\"action\":\"readProperty\",\"properties\":[\"name\"]}").bind();
+
+    database.transaction(() -> database.newDocument("Person").set("name", "n3").save());
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("Person").set("name", "n4").set("address", "a").save()))
+        .isInstanceOf(SecurityException.class).hasMessageContaining("address");
+  }
+
+  @Test
   void aValidationErrorAndSizeDoNotRevealTheHiddenValues() {
     database.getSchema().getType("Person").getProperty("copy").setMax("3");
     database.transaction(() -> database.command("sql", "UPDATE Person SET ssn = 'TOPSECRET-1234' WHERE name = 'n1'").close());

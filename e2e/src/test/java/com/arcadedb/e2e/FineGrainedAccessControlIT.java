@@ -203,24 +203,14 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
     assertRefused(acl.command(DATABASE, "sql", "UPDATE Person REMOVE ssn WHERE name = 'alice'", AUTH));
     assertThat(acl.rootPersonProperty(DATABASE, "alice", "ssn")).isEqualTo("111");
 
-    // deny updateProperty covers the creation of a record too, and a refused insert leaves nothing behind
+    // creating a record is refused the same way: a property under deny updateProperty, or one the member could not read on the
+    // new record, whatever its value (a colliding ssn and a free one alike). A refused insert leaves nothing behind
     assertRefused(acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zed', secret = false, level = 'PUBLIC'", AUTH));
+    for (final String ssn : new String[] { "111", "000" })
+      assertRefused(acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zed', secret = false, ssn = '" + ssn + "'", AUTH));
+    // salary is hidden where level = INTERNAL, and on a record without level the condition is unknown, which hides
+    assertRefused(acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zed', secret = false, salary = 1", AUTH));
     assertThat(acl.rootCount(DATABASE, "SELECT count(*) AS c FROM Person WHERE name = 'zed'")).isZero();
-  }
-
-  @Test
-  void httpInsertMayWriteAPropertyTheMemberThenCannotRead() {
-    // as in Neo4j, a read rule does not refuse a write of a new record: there is no stored value a refusal could reveal. Only
-    // deny updateProperty does. The value is masked from the moment it is stored
-    try {
-      acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zed', secret = false, ssn = '000'", AUTH).result();
-      final JSONArray zed = userSql("SELECT FROM Person WHERE name = 'zed'");
-      assertThat(zed.length()).isEqualTo(1);
-      assertThat(zed.getJSONObject(0).has("ssn")).isFalse();
-      assertThat(acl.rootPersonProperty(DATABASE, "zed", "ssn")).isEqualTo("000");
-    } finally {
-      acl.rootCommand(DATABASE, "sql", "DELETE FROM Person WHERE name = 'zed'");
-    }
   }
 
   @Test
@@ -260,13 +250,10 @@ class FineGrainedAccessControlIT extends ArcadeContainerTemplate {
   @Test
   void httpCreatedRecordsFollowTheSameRules() {
     try {
-      // level is under deny updateProperty, so the member's records have none: the salary rule cannot be evaluated on them and
-      // hides salary, as an unknown condition of a deny does
-      acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zoe', secret = false, salary = 10", AUTH).result();
+      acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'zoe', secret = false, nickname = 'z'", AUTH).result();
       final JSONArray people = userSql("SELECT FROM Person ORDER BY name");
       assertThat(names(people)).containsExactly("alice", "bob", "zoe");
-      assertThat(people.getJSONObject(2).has("salary")).isFalse();
-      assertThat(acl.rootPersonProperty(DATABASE, "zoe", "salary")).isEqualTo(10);
+      assertThat(people.getJSONObject(2).getString("nickname")).isEqualTo("z");
 
       // a record the member writes with secret = true is hidden from the member as soon as it is committed
       acl.command(DATABASE, "sql", "INSERT INTO Person SET name = 'yan', secret = true", AUTH).result();
