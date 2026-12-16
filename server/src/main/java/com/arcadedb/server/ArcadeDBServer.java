@@ -2209,15 +2209,23 @@ public class ArcadeDBServer {
   }
 
   /**
-   * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and one more refusal (issue #14612).
+   * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and two more refusals (issues #14612
+   * and #14596).
    * <p>
    * A {@code ?} is refused here and not in the shared check. The HTTP server decodes the path of a request before it matches the
    * {@code /{database}} template, and the template ends its parameter at the first {@code ?} of the decoded path, so no request can
    * name such a database, whatever its encoding: it is not found, or, worse, the request runs on the database named by what precedes
    * the {@code ?}. The shared check is also the gate of every open, backup and drop, which a database that was created with such a
    * name before this refusal still needs, so only the commands that create a database ask this one.
+   * <p>
+   * A {@linkplain #isReservedDatabaseName reserved} name is refused here for the same reason. The server does not register, list
+   * or open a database whose name starts with {@value #RESERVED_DATABASE_PREFIX} or is {@value #FILESYSTEM_RECOVERY_DIRECTORY},
+   * so creating one answered success and left files that no request could reach: missing from {@code list databases}, not found
+   * by every query, and already existing for the next create of the name. The shared check cannot refuse it, because the server
+   * gives such names to its own directories (the temporary directory of a restore) and validates them through it, and because a
+   * database that was created with such a name before this refusal is still dropped through it.
    *
-   * @throws IllegalArgumentException if the name is refused by {@link #checkDatabaseNameIsValid} or holds a {@code ?}
+   * @throws IllegalArgumentException if the name is refused by {@link #checkDatabaseNameIsValid}, holds a {@code ?} or is reserved
    */
   public void checkNewDatabaseNameIsValid(final String databaseName) {
     checkDatabaseNameIsValid(databaseName);
@@ -2225,6 +2233,10 @@ public class ArcadeDBServer {
     if (databaseName.indexOf('?') > -1)
       throw new IllegalArgumentException("Database name '" + databaseName
           + "' contains a '?', which no HTTP request can address: the path of a request ends at it");
+
+    if (isReservedDatabaseName(databaseName))
+      throw new IllegalArgumentException("Database name '" + databaseName + "' is reserved: the server does not serve a database "
+          + "whose name starts with '" + RESERVED_DATABASE_PREFIX + "' or is '" + FILESYSTEM_RECOVERY_DIRECTORY + "'");
   }
 
   /**
