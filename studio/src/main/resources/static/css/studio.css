@@ -4271,6 +4271,33 @@ body.col-resizing * {
   padding-right: 14px;
 }
 
+/* Issue #15370: the prose of the Support page (the status card, the Issues view and their popups) keeps a readable line
+   length on a wide window. 70ch of the "0" glyph lands at about 75-80 characters of running text. Only the text blocks
+   are capped: the cards, tables, forms and the AI Assistant chat keep the full width. The popups are moved to the body
+   when first shown, so they are matched by their own class rather than as descendants of the tab. */
+#supportSection p,
+#supportSection div.support-hint,
+#supportViewIssues p,
+#supportViewIssues div.support-hint,
+.support-modal p,
+.support-modal div.support-hint {
+  max-width: 70ch;
+}
+
+/* A capped block that is centered (the empty states, the loading lines) stays centered */
+#supportSection .text-center p,
+#supportSection .support-empty div.support-hint,
+#supportSection div.support-hint.text-center,
+#supportViewIssues .text-center p,
+#supportViewIssues .support-empty div.support-hint,
+#supportViewIssues div.support-hint.text-center,
+.support-modal .text-center p,
+.support-modal .support-empty div.support-hint,
+.support-modal div.support-hint.text-center {
+  margin-left: auto;
+  margin-right: auto;
+}
+
 /* The two tabs under the status card of the Support page: the AI Assistant and the Issues */
 .support-tabs-bar {
   position: relative;
