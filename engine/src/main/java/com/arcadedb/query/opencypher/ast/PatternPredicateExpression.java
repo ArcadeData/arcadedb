@@ -42,7 +42,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Represents a pattern predicate expression in a WHERE clause.
@@ -68,6 +67,8 @@ public class PatternPredicateExpression implements BooleanExpression {
   // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issues #13124, #13534)
   private final String[] namedNodeVariables;
   private final String[] namedRelationshipVariables;
+  // The EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first use (issue #14169)
+  private volatile ExistsExpression existsSubquery;
 
   public PatternPredicateExpression(final PathPattern pathPattern, final boolean isNegated) {
     this(pathPattern, isNegated, null);
@@ -157,6 +158,15 @@ public class PatternPredicateExpression implements BooleanExpression {
         return true;
     for (final String variable : namedRelationshipVariables)
       if (result.getProperty(variable) == null && result.hasProperty(variable))
+        return true;
+    return false;
+  }
+
+  private boolean bindsARelationshipVariable(final Result result) {
+    if (result == null)
+      return false;
+    for (final String variable : namedRelationshipVariables)
+      if (result.hasProperty(variable))
         return true;
     return false;
   }
@@ -380,7 +390,7 @@ public class PatternPredicateExpression implements BooleanExpression {
     // A relationship with no property map and no inline WHERE is decided by the edge segment alone: the neighbour RID sits
     // beside the edge RID, so no edge record is loaded to compare its endpoint (issue #9203)
     final boolean segmentOnly = relPattern == null
-        || (!relPattern.hasProperties() && relPattern.getPropertiesParameterName() == null && !relPattern.hasWhereExpression());
+        || (!relPattern.hasProperties() && !relPattern.hasWhereExpression());
     long walked = 0;
     WorkGuard guard = null;
 
@@ -596,16 +606,8 @@ public class PatternPredicateExpression implements BooleanExpression {
     if (relPattern == null || !relPattern.hasProperties())
       return true;
 
-    Map<String, Object> properties = relPattern.getProperties();
-    final String paramName = relPattern.getPropertiesParameterName();
-    if ((properties == null || properties.isEmpty()) && paramName != null && context != null && context.getInputParameters() != null) {
-      // Properties supplied as a bare parameter, e.g. -[:R $props]->
-      final Object paramValue = context.getInputParameters().get(paramName);
-      if (paramValue instanceof Map)
-        properties = (Map<String, Object>) paramValue;
-    }
-
-    return InlineProperties.matches(edge, properties, row, context);
+    // A bare parameter map, -[:R $props]->, never reaches here: the parser refuses it in a pattern expression (issue #15548)
+    return InlineProperties.matches(edge, relPattern.getProperties(), row, context);
   }
 
   /**
@@ -631,13 +633,26 @@ public class PatternPredicateExpression implements BooleanExpression {
    * matching the semantics used by {@link ExistsExpression}.
    */
   private boolean evaluateAsSubquery(final Result result, final CommandContext context) {
-    if (patternText == null || patternText.isEmpty())
-      return false;
+    if (!bindsARelationshipVariable(result)) {
+      if (patternText == null || patternText.isEmpty())
+        return false;
+      final ExistsExpression exists = new ExistsExpression("MATCH " + patternText + " RETURN 1 LIMIT 1", getText());
+      return Boolean.TRUE.equals(exists.evaluate(result, context));
+    }
 
-    final String matchQuery = "MATCH " + patternText + " RETURN 1 LIMIT 1";
-    final ExistsExpression exists = new ExistsExpression(matchQuery, getText());
-    final Object value = exists.evaluate(result, context);
-    return Boolean.TRUE.equals(value);
+    // A pattern that names a relationship variable of the row runs from the pattern itself, with the row as the seed row, as an
+    // EXISTS { } body is. The text query above pins every outer variable it names with a node pattern, so a bound relationship
+    // variable refused itself with VariableTypeConflict (issue #14169)
+    ExistsExpression exists = existsSubquery;
+    if (exists == null) {
+      final MatchClause match = new MatchClause(new ArrayList<>(List.of(pathPattern)), false);
+      final List<ClauseEntry> clauses = new ArrayList<>(List.of(new ClauseEntry(ClauseEntry.ClauseType.MATCH, match, 0)));
+      final String text = "MATCH " + (patternText != null && !patternText.isEmpty() ? patternText : pathPattern.toString());
+      final CypherStatement body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,
+          null, null, null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false);
+      existsSubquery = exists = new ExistsExpression(text + " RETURN true", getText(), body);
+    }
+    return Boolean.TRUE.equals(exists.evaluate(result, context));
   }
 
   @Override

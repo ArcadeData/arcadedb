@@ -651,35 +651,21 @@ class ResyncRecoveryTest {
 
     // Regression for #8464: a snapshot resync also covers a database closed on the node
     /**
-     * The same through the default configuration's route to the legacy refresh: auto-acquire on, the leader's full
-     * listing failing once. The not-installed set then reaches the state machine, which quarantines the closed copy at
-     * its own applied position and records the refreshed one at the snapshot index.
+     * The not-installed set of the legacy refresh reaches the state machine, which quarantines the closed copy at its own
+     * applied position and records the refreshed one at the snapshot index. Auto-acquire off is the only route to the
+     * legacy refresh: a failed listing with it on fails the install instead (issue #15526).
      */
     @Test
-    void theDegradedAutoAcquireRefreshQuarantinesAClosedDatabaseTheLeaderCannotServe() throws Exception {
+    void theLegacyRefreshQuarantinesAClosedDatabaseTheLeaderCannotServe() throws Exception {
+      server.getConfiguration().setValue(GlobalConfiguration.HA_AUTO_ACQUIRE_DATABASES, false);
       createLocalDatabase(OTHER_DB);
       leaderServes(OTHER_DB);
       leaderFails(DB_NAME);
       closeLocally(DB_NAME);
       sm.writePersistedAppliedIndex(FLOOR, DB_NAME);
 
-      final DatabaseReconciler reconciler = new DatabaseReconciler() {
-        @Override
-        LeaderDatabaseQuery.BootstrapState fetchBootstrapState(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
-            final String clusterToken) throws IOException {
-          throw new IOException("listing timed out");
-        }
-
-        @Override
-        LeaderDatabaseQuery.BootstrapState fetchSnapshotMarker(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
-            final String clusterToken) {
-          return new LeaderDatabaseQuery.BootstrapState(List.of(), MARKER);
-        }
-      };
-      reconciler.setServer(server);
-
-      final DatabaseReconciler.ReconcileFromLeaderResult result = reconciler.reconcileDatabasesFromLeader("leader", leaderAddress,
-          null, null, -1L);
+      final DatabaseReconciler.ReconcileFromLeaderResult result = markerOnlyReconciler().reconcileDatabasesFromLeader("leader",
+          leaderAddress, null, null, -1L);
       assertThat(result.notInstalled()).containsExactly(DB_NAME);
       assertThat(liveCount(OTHER_DB)).isEqualTo(SNAPSHOT_COUNT);
 
@@ -746,7 +732,7 @@ class ResyncRecoveryTest {
 
       final DatabaseReconciler reconciler = new DatabaseReconciler() {
         @Override
-        LeaderDatabaseQuery.BootstrapState fetchBootstrapState(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
+        LeaderDatabaseQuery.BootstrapState fetchLeaderDatabases(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
             final String clusterToken) {
           return new LeaderDatabaseQuery.BootstrapState(List.of(), TermIndex.valueOf(3L, 40L));
         }
