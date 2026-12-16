@@ -18,6 +18,7 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
@@ -101,9 +102,175 @@ class Issue14686LightUniqueEdgeBatchTest extends TestHelper {
     assertThat(outDegree("Unique")).isEqualTo(2);
   }
 
+  /** Several edges of one source in a flush take the one-walk path: the duplicate is neither the first nor the last of them. */
+  @Test
+  void batchRefusesADuplicateAmongSeveralEdgesOfOneSource() {
+    final RID[] v = newVertices(3);
+    database.transaction(() -> a.asVertex().newEdge("Unique", b.asVertex()));
+
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        batch.newEdge(a, "Unique", v[0]);
+        batch.newEdge(a, "Unique", b);
+        batch.newEdge(a, "Unique", v[1]);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+
+    // the refused flush wrote none of its edges, the valid ones included
+    assertThat(outDegree("Unique")).isEqualTo(1);
+    assertThat(inDegree(v[0], "Unique")).isZero();
+    assertThat(inDegree(v[1], "Unique")).isZero();
+  }
+
+  /** The head an earlier flush wrote, with several edges and several flushes in front of the duplicate. */
+  @Test
+  void batchRefusesADuplicateOfAnEarlierFlushAmongSeveralEdges() {
+    final RID[] v = newVertices(4);
+
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        batch.newEdge(a, "Unique", v[0]);
+        batch.newEdge(a, "Unique", v[1]);
+        batch.flush();
+        batch.newEdge(a, "Unique", v[2]);
+        batch.flush();
+        batch.newEdge(a, "Unique", v[3]);
+        batch.newEdge(a, "Unique", v[1]);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+
+    assertThat(outDegree("Unique")).isEqualTo(3);
+  }
+
+  /** Same, through the parallel connect, which hands its heads to the deferred heads at the end of the flush. */
+  @Test
+  void batchRefusesADuplicateOfAnEarlierParallelFlush() {
+    final RID[] v = newVertices(2);
+
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).withParallelFlush(true).build()) {
+        batch.newEdge(a, "Unique", v[0]);
+        batch.newEdge(b, "Unique", v[0]);
+        batch.flush();
+        batch.newEdge(b, "Unique", v[1]);
+        batch.newEdge(a, "Unique", v[0]);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+
+    assertThat(outDegree("Unique")).isEqualTo(1);
+  }
+
+  /**
+   * The hint vouches for the source as it was when the batch got its first edge: an earlier flush of the batch can still
+   * have written the edge, so the hint does not skip the head that flush left.
+   */
+  @Test
+  void theNoOutEdgesHintDoesNotHideAnEarlierFlush() {
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        batch.newEdgeWithHints(a, "Unique", b, GraphBatch.SOURCE_HAS_NO_OUT_EDGES);
+        batch.flush();
+        batch.newEdgeWithHints(a, "Unique", b, GraphBatch.SOURCE_HAS_NO_OUT_EDGES);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+
+    assertThat(outDegree("Unique")).isEqualTo(1);
+  }
+
+  /** A vertex the batch created has no stored list, so only the edges of the batch itself are compared. */
+  @Test
+  void batchRefusesADuplicateOnAVertexItCreated() {
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        final RID created = batch.createVertices("V", 1)[0];
+        batch.newEdge(created, "Unique", b);
+        batch.newEdge(created, "Unique", a);
+        batch.flush();
+        batch.newEdge(created, "Unique", a);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The same far end through another type, lightweight or not UNIQUE, is not a duplicate. */
+  @Test
+  void anEdgeOfAnotherTypeToTheSameDestinationIsNoDuplicate() {
+    final RID[] v = newVertices(3);
+    database.transaction(() -> {
+      a.asVertex().newEdge("Plain", b.asVertex());
+      a.asVertex().newEdge("Unique", v[0].asVertex());
+    });
+
+    // one Unique edge of the source in the flush: the single probe
+    try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+      batch.newEdge(a, "Unique", b);
+      batch.newEdge(a, "Plain", v[0]);
+      batch.newEdge(a, "Plain", v[1]);
+      batch.flush();
+    }
+    // two: the one walk, over a list where v[1] is reached by a Plain edge
+    try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+      batch.newEdge(a, "Unique", v[1]);
+      batch.newEdge(a, "Unique", v[2]);
+      batch.flush();
+    }
+
+    assertThat(outDegree("Unique")).isEqualTo(4);
+    assertThat(outDegree("Plain")).isEqualTo(3);
+  }
+
+  /** A promoted source keeps its list in stripes: the probe narrowed to the stripe of the destination still finds the edge. */
+  @Test
+  void batchRefusesAnEdgeAStripedSourceAlreadyHolds() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 8);
+    final RID[] v = newVertices(40);
+    database.transaction(() -> {
+      for (final RID rid : v)
+        a.asVertex().newEdge("Plain", rid.asVertex());
+      a.asVertex().newEdge("Unique", b.asVertex());
+    });
+    assertThat(database.lookupByRID(((VertexInternal) a.asVertex()).getOutEdgesHeadChunk(), true))
+        .isInstanceOf(StripeDirectory.class);
+
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        batch.newEdge(a, "Unique", v[0]);
+        batch.newEdge(a, "Unique", b);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+    assertThat(outDegree("Unique")).isEqualTo(1);
+
+    try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+      batch.newEdge(a, "Unique", v[0]);
+      batch.newEdge(a, "Unique", v[1]);
+      batch.flush();
+    }
+    assertThat(outDegree("Unique")).isEqualTo(3);
+  }
+
+  private RID[] newVertices(final int count) {
+    final RID[] rids = new RID[count];
+    database.transaction(() -> {
+      for (int i = 0; i < count; i++)
+        rids[i] = database.newVertex("V").save().getIdentity();
+    });
+    return rids;
+  }
+
   private long outDegree(final String edgeType) {
     final long[] n = new long[1];
     database.transaction(() -> n[0] = a.asVertex().countEdges(Vertex.DIRECTION.OUT, edgeType));
+    return n[0];
+  }
+
+  private long inDegree(final RID vertex, final String edgeType) {
+    final long[] n = new long[1];
+    database.transaction(() -> n[0] = vertex.asVertex().countEdges(Vertex.DIRECTION.IN, edgeType));
     return n[0];
   }
 }

@@ -276,7 +276,11 @@ public class GraphBatch implements AutoCloseable {
   private boolean[]  edgeIsBidirectional; // the edge type's declaration: only a bidirectional type gets its incoming side
   private byte[]     edgeEndpointHints;   // what the caller vouched for about the endpoints, see newEdgeWithHints (#9575)
   private long       duplicateLightEdges;
-  private boolean    uniqueLightEdges;    // a LIGHTWEIGHT UNIQUE type was buffered: see checkStoredUniqueLightEdges (#14686)
+  // The first bucket and the name of each LIGHTWEIGHT UNIQUE type this batch buffered, empty for most batches: only their edges
+  // are checked against the stored lists, see checkStoredUniqueLightEdges (#14686)
+  private int[]       uniqueLightTypeBuckets = new int[0];
+  private String[]    uniqueLightTypeNames   = new String[0];
+  private LongHashSet uniqueLightDestinations; // reused across the sources of a flush, created on first use
   private Object[][] edgeProperties;      // null for light edges
   private int        edgeCount;
 
@@ -853,7 +857,12 @@ public class GraphBatch implements AutoCloseable {
     final boolean typeIsLightweight = lightweightTypeCache.computeIfAbsent(edgeTypeName, name -> {
       final EdgeType type = edgeType(name);
       // Once per type: only a batch that holds a LIGHTWEIGHT UNIQUE type checks the stored lists (#14686)
-      uniqueLightEdges |= type.isLightweight() && type.isUnique();
+      if (type.isLightweight() && type.isUnique()) {
+        uniqueLightTypeBuckets = Arrays.copyOf(uniqueLightTypeBuckets, uniqueLightTypeBuckets.length + 1);
+        uniqueLightTypeBuckets[uniqueLightTypeBuckets.length - 1] = type.getFirstBucketId();
+        uniqueLightTypeNames = Arrays.copyOf(uniqueLightTypeNames, uniqueLightTypeNames.length + 1);
+        uniqueLightTypeNames[uniqueLightTypeNames.length - 1] = type.getName();
+      }
       return type.isLightweight();
     });
 
@@ -3479,42 +3488,121 @@ public class GraphBatch implements AutoCloseable {
       }
     }
 
-    if (uniqueLightEdges)
+    if (uniqueLightTypeBuckets.length > 0)
       checkStoredUniqueLightEdges(maxBucket);
   }
 
   /**
    * Refuses a lightweight edge of a UNIQUE type that its source vertex already holds, stored before this batch or by an
-   * earlier flush of it (#14686): {@link #findDuplicateLightEdges} sees this flush only. It is the O(degree) walk of the
-   * outgoing list of the source that the single-edge path does ({@link GraphEngine#checkLightEdgeUniqueness}), so only the
-   * edges of a LIGHTWEIGHT UNIQUE type pay it. It runs before PHASE 3 writes the lists, so a refusal leaves nothing behind.
+   * earlier flush of it (#14686): {@link #findDuplicateLightEdges} sees this flush only. It is the walk of the outgoing list
+   * of the source that the single-edge path does ({@link GraphEngine#checkLightEdgeUniqueness}), so only the edges of a
+   * LIGHTWEIGHT UNIQUE type pay it, and it is paid once per source and flush: the sort above makes the edges of one source
+   * adjacent. It runs before PHASE 3 writes the lists, so a refusal leaves nothing behind.
    */
   private void checkStoredUniqueLightEdges(final int maxBucket) {
-    final GraphEngine graphEngine = database.getGraphEngine();
-    for (int b = 0; b <= maxBucket; b++)
-      for (int i = bucketOffsets[b]; i < bucketOffsets[b + 1]; i++) {
-        final int curr = sortIndex[i];
-        // the caller vouched that the source has no outgoing edge, so there is nothing to compare with
-        if (!edgeIsLightweight[curr] || (edgeEndpointHints[curr] & SOURCE_HAS_NO_OUT_EDGES) != 0)
-          continue;
-
-        final EdgeType edgeType = (EdgeType) database.getSchema().getTypeByBucketId(edgeTypeBucketIds[curr]);
-        if (!edgeType.isUnique())
-          continue;
-
-        // a source that is not a vertex is refused by PHASE 3, as for any other type
-        if (!(database.lookupByRID(new RID(edgeSrcBucketIds[curr], edgeSrcPositions[curr]), true) instanceof VertexInternal source))
-          continue;
-
-        final RID destination = new RID(edgeDstBucketIds[curr], edgeDstPositions[curr]);
-        // An earlier flush that started or extended the list keeps its head here: the vertex record gets it at close()
-        final RID deferredHead = deferredHeads.getOut(packVertexKey(edgeSrcBucketIds[curr], edgeSrcPositions[curr]));
-        if (deferredHead == null)
-          graphEngine.checkLightEdgeUniqueness(source, edgeType, destination);
-        else if (new EdgeLinkedList(source, Vertex.DIRECTION.OUT, (EdgeSegment) database.lookupByRID(deferredHead, true))
-            .containsLightEdge(edgeTypeBucketIds[curr], destination))
-          throw duplicatedLightEdge(edgeType, curr);
+    for (int b = 0; b <= maxBucket; b++) {
+      final int end = bucketOffsets[b + 1];
+      int from = bucketOffsets[b];
+      while (from < end) {
+        final long position = edgeSrcPositions[sortIndex[from]];
+        int to = from + 1;
+        while (to < end && edgeSrcPositions[sortIndex[to]] == position)
+          ++to;
+        checkStoredUniqueLightEdgesOfSource(b, position, from, to);
+        from = to;
       }
+    }
+  }
+
+  /**
+   * {@link #checkStoredUniqueLightEdges} for the edges {@code sortIndex[from, to)}, which all leave the vertex
+   * {@code #bucketId:position}.
+   */
+  private void checkStoredUniqueLightEdgesOfSource(final int bucketId, final long position, final int from, final int to) {
+    int candidates = 0;
+    boolean hasNoOutEdges = false;
+    for (int i = from; i < to; i++) {
+      final int edge = sortIndex[i];
+      if (isUniqueLightEdge(edge))
+        ++candidates;
+      hasNoOutEdges |= (edgeEndpointHints[edge] & SOURCE_HAS_NO_OUT_EDGES) != 0;
+    }
+    if (candidates == 0)
+      return;
+
+    // The head the list has, resolved in the order PHASE 3 resolves it (getOrCreateOutSegmentDeferred): first the head an
+    // earlier flush of this batch wrote, which the vertex record gets only at close(), and only then the hint and a vertex
+    // this batch created, which say that nothing was stored before the batch
+    final long vertexKey = packVertexKey(bucketId, position);
+    final RID deferredHead = deferredHeads.getOut(vertexKey);
+    if (deferredHead == null && (hasNoOutEdges || knownNewVertexKeys.contains(vertexKey)))
+      return;
+
+    // a source that is not a vertex is refused by PHASE 3, as for any other type
+    if (!(database.lookupByRID(new RID(bucketId, position), true) instanceof VertexInternal source))
+      return;
+
+    final EdgeLinkedList outEdges = deferredHead != null ?
+        new EdgeLinkedList(source, Vertex.DIRECTION.OUT, (EdgeSegment) database.lookupByRID(deferredHead, true)) :
+        database.getGraphEngine().getEdgeHeadChunk(source, Vertex.DIRECTION.OUT);
+    if (outEdges == null)
+      return;
+
+    // One edge, or a promoted source whose stripes narrow the probe to the destination: the probe the single-edge path makes
+    if (candidates == 1 || outEdges instanceof StripedEdgeList) {
+      for (int i = from; i < to; i++) {
+        final int edge = sortIndex[i];
+        if (isUniqueLightEdge(edge) && outEdges.containsLightEdge(edgeTypeBucketIds[edge],
+            new RID(edgeDstBucketIds[edge], edgeDstPositions[edge])))
+          throw duplicatedLightEdge(edge);
+      }
+      return;
+    }
+
+    // Several edges: one walk of the list for all of them, O(degree + k) instead of O(degree * k)
+    if (uniqueLightDestinations == null)
+      uniqueLightDestinations = new LongHashSet();
+    else
+      uniqueLightDestinations.clear();
+    for (int i = from; i < to; i++) {
+      final int edge = sortIndex[i];
+      if (isUniqueLightEdge(edge))
+        uniqueLightDestinations.add(packVertexKey(edgeDstBucketIds[edge], edgeDstPositions[edge]));
+    }
+
+    final EdgeEntryRIDIterator entries = outEdges.entryRidIterator(uniqueLightTypeNames);
+    while (entries.hasNext()) {
+      final RID destination = entries.next();
+      if (!uniqueLightDestinations.contains(packVertexKey(destination.getBucketId(), destination.getPosition())))
+        continue;
+
+      // a regular edge of the type has a record, so it is not the lightweight edge buffered (EdgeSegment.containsLightEdge)
+      final RID stored = entries.getEdgeRID();
+      if (stored.getPosition() >= 0)
+        continue;
+
+      // the packed key is a filter: the triple decides
+      for (int i = from; i < to; i++) {
+        final int edge = sortIndex[i];
+        if (edgeTypeBucketIds[edge] == stored.getBucketId() && edgeDstBucketIds[edge] == destination.getBucketId()
+            && edgeDstPositions[edge] == destination.getPosition() && isUniqueLightEdge(edge))
+          throw duplicatedLightEdge(edge);
+      }
+    }
+  }
+
+  private boolean isUniqueLightEdge(final int edge) {
+    if (!edgeIsLightweight[edge])
+      return false;
+    final int typeBucketId = edgeTypeBucketIds[edge];
+    for (final int uniqueBucketId : uniqueLightTypeBuckets)
+      if (uniqueBucketId == typeBucketId)
+        return true;
+    return false;
+  }
+
+  private DuplicatedKeyException duplicatedLightEdge(final int edge) {
+    return duplicatedLightEdge((EdgeType) database.getSchema().getTypeByBucketId(edgeTypeBucketIds[edge]), edge);
   }
 
   private DuplicatedKeyException duplicatedLightEdge(final EdgeType edgeType, final int edge) {
