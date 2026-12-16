@@ -203,16 +203,16 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
 
   /**
    * Tells the task's own callback about the failure. A callback that throws must not replace the failure: the caller rethrows
-   * it for the worker loop to report to the executor-wide onError, so the callback's own exception is kept as suppressed.
+   * it for the worker loop to report to the executor-wide onError. The callback's own exception is logged, as the record tasks
+   * and DatabaseAsyncCommand do, and never attached to the failure: that may be an instance the application reuses.
    */
   private void reportToTask(final Throwable failure) {
     if (onErrorCallback == null)
       return;
     try {
       onErrorCallback.call(failure);
-    } catch (final Throwable callbackFailure) {
-      if (callbackFailure != failure)
-        failure.addSuppressed(callbackFailure);
+    } catch (final Throwable callbackError) {
+      LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
     }
   }
 
