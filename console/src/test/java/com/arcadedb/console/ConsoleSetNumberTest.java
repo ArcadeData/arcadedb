@@ -56,8 +56,12 @@ class ConsoleSetNumberTest {
   }
 
   @AfterEach
-  void drop() {
-    console.close();
+  void drop() throws IOException {
+    try {
+      assertThat(console.parse("close; drop database console", false)).isTrue();
+    } finally {
+      console.close();
+    }
     TestServerHelper.checkActiveDatabases();
     GlobalConfiguration.resetAll();
   }
