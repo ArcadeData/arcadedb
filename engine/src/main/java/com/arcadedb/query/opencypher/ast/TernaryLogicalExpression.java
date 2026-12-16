@@ -41,11 +41,14 @@ public class TernaryLogicalExpression implements Expression {
   private final Expression left;
   private final Expression right; // null for NOT
 
-  /** Whether an operand runs a subquery or pattern match per row; see {@link ExpressionCost}. Fixed at construction. */
-  private final boolean leftCostly;
-  private final boolean rightCostly;
+  /** How much subquery or pattern traversal an operand runs per row; see {@link ExpressionCost}. Fixed at construction. */
+  private final int leftCost;
+  private final int rightCost;
 
-  /** The operands in evaluation order: AND and OR are commutative, nulls included, so the cheap one goes first (#9579). */
+  /**
+   * The operands in evaluation order: AND and OR are commutative, nulls included, so the cheap one goes first (#9579,
+   * #13191). Operands of the same rank keep the order written.
+   */
   private final Expression first;
   private final Expression second;
 
@@ -53,9 +56,9 @@ public class TernaryLogicalExpression implements Expression {
     this.operator = operator;
     this.left = left;
     this.right = right;
-    this.leftCostly = ExpressionCost.isCostly(left);
-    this.rightCostly = ExpressionCost.isCostly(right);
-    final boolean swap = leftCostly && !rightCostly;
+    this.leftCost = ExpressionCost.of(left);
+    this.rightCost = ExpressionCost.of(right);
+    final boolean swap = leftCost > rightCost;
     this.first = swap ? right : left;
     this.second = swap ? left : right;
   }
@@ -64,9 +67,9 @@ public class TernaryLogicalExpression implements Expression {
     this(operator, operand, null);
   }
 
-  /** True when an operand runs a subquery or pattern match per row, so an enclosing AND/OR knows to put it last. */
-  boolean isCostly() {
-    return leftCostly || rightCostly;
+  /** What this node can run at most, the two operands added up, so an enclosing AND/OR knows where to put it. */
+  int cost() {
+    return ExpressionCost.add(leftCost, rightCost);
   }
 
   @Override

@@ -58,9 +58,9 @@ public class TextSorensenDiceSimilarity extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str1 = asString(args[0]);
-    final String str2 = asString(args[1]);
-    final String languageTag = args.length > 2 ? asString(args[2]) : "en";
+    final String str1 = requireString(args[0]);
+    final String str2 = requireString(args[1]);
+    final String languageTag = args.length > 2 ? requireString(args[2]) : "en";
 
     if (str1 == null || str2 == null || languageTag == null)
       return null;

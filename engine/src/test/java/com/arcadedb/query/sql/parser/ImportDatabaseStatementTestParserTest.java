@@ -18,6 +18,10 @@
  */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -86,6 +90,52 @@ class ImportDatabaseStatementTestParserTest extends AbstractParserTest {
 
     assertThat(copy.settings).isEmpty();
     assertThat(copy.url).isEqualTo(original.url);
+  }
+
+  /**
+   * Regression test for issue #14240: a setting written as a JSON literal evaluates to a {@code Map} or a {@code List}, and the
+   * importer was handed its {@code toString()} ({@code {F=[{@type=My Type/1}]}}), which is not JSON. The value must reach the
+   * importer as the JSON that was written, whatever its keys and values hold.
+   */
+  @Test
+  void aMapSettingValueReachesTheImporterAsJson() {
+    final String value = importerValue("IMPORT DATABASE file:///foo.json WITH mapping = {\"F\": [{\"@cat\": \"v\", \"@type\": \"My Type/1\"}]}",
+        "mapping");
+
+    final JSONObject mapping = new JSONObject(value);
+    final JSONObject first = mapping.getJSONArray("F").getJSONObject(0);
+    assertThat(first.getString("@cat")).isEqualTo("v");
+    assertThat(first.getString("@type")).isEqualTo("My Type/1");
+  }
+
+  @Test
+  void aListSettingValueReachesTheImporterAsJson() {
+    final String value = importerValue("IMPORT DATABASE file:///foo.json WITH mapping = [\"a b\", \"c/d, e\", {\"k\": \"v=1\"}]", "mapping");
+
+    final JSONArray list = new JSONArray(value);
+    assertThat(list.length()).isEqualTo(3);
+    assertThat(list.getString(0)).isEqualTo("a b");
+    assertThat(list.getString(1)).isEqualTo("c/d, e");
+    assertThat(list.getJSONObject(2).getString("k")).isEqualTo("v=1");
+  }
+
+  @Test
+  void aScalarSettingValueKeepsItsText() {
+    final String statement = "IMPORT DATABASE file:///foo.json WITH commitEvery = 10000, forceDatabaseCreate = true, typeIdProperty = \"Id\"";
+
+    assertThat(importerValue(statement, "commitEvery")).isEqualTo("10000");
+    assertThat(importerValue(statement, "forceDatabaseCreate")).isEqualTo("true");
+    assertThat(importerValue(statement, "typeIdProperty")).isEqualTo("Id");
+  }
+
+  /** The text {@code executeSimple} hands the importer for the setting {@code name} of {@code sql}. */
+  private String importerValue(final String sql, final String name) {
+    final ImportDatabaseStatement statement = (ImportDatabaseStatement) checkRightSyntax(sql);
+    for (final Map.Entry<Expression, Expression> entry : statement.settings.entrySet())
+      if (name.equals(entry.getKey().toString()))
+        return ImportDatabaseStatement.settingValueToString(entry.getValue().execute((Identifiable) null, new BasicCommandContext()),
+            entry.getValue());
+    throw new AssertionError("The statement has no setting '" + name + "'");
   }
 
   /**
