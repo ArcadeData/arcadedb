@@ -22,7 +22,6 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.*;
 import com.arcadedb.schema.EdgeType;
@@ -200,31 +199,23 @@ public class TraverseExecutionPlanner {
   private void handleIndexAsTarget(final SelectExecutionPlan result, final IndexIdentifier indexIdentifier,
                                    final CommandContext context) {
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
+    final RangeIndex index = SelectExecutionPlanner.indexTarget(indexName, context);
 
     switch (indexIdentifier.getType()) {
       case INDEX:
-        if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration without a condition");
-        }
+        if (!index.supportsOrderedIterations())
+          throw new CommandSemanticException("Index " + indexName + " does not allow iteration without a condition");
         result.chain(new FetchFromIndexStep(index, null, null, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
         break;
       case VALUES:
       case VALUESASC:
-        if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-        }
+        SelectExecutionPlanner.checkIteratesOnValues(index, indexName);
         result.chain(new FetchFromIndexValuesStep(index, true, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
         break;
       case VALUESDESC:
-        if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-        }
+        SelectExecutionPlanner.checkIteratesOnValues(index, indexName);
         result.chain(new FetchFromIndexValuesStep(index, false, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
         break;

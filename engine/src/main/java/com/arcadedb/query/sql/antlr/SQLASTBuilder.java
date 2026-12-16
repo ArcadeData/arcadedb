@@ -4970,10 +4970,12 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
   /**
    * The index name of an {@code indexvalues:}, {@code indexvaluesasc:} or {@code indexvaluesdesc:} token, which the lexer reads as
-   * one token with its prefix: the name is what follows the colon, so the index is looked up by its own name.
+   * one token with its prefix: the name is what follows the colon, so the index is looked up by its own name. A back-tick quoted
+   * name is read as a quoted identifier is anywhere else, which is how an index named {@code Type[property]} is written.
    */
   private static Identifier indexValuesName(final String tokenText) {
-    return new Identifier(tokenText.substring(tokenText.indexOf(':') + 1));
+    final String name = tokenText.substring(tokenText.indexOf(':') + 1);
+    return name.charAt(0) == '`' ? Identifier.quoted(name) : new Identifier(name);
   }
 
   /**

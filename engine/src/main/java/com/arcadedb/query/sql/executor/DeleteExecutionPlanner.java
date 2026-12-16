@@ -19,9 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BooleanExpression;
@@ -164,10 +162,7 @@ public class DeleteExecutionPlanner {
       return false;
     }
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
+    final RangeIndex index = SelectExecutionPlanner.indexTarget(indexName, context);
     final List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
 
     switch (indexIdentifier.getType()) {
@@ -206,11 +201,11 @@ public class DeleteExecutionPlanner {
     case VALUES:
     case VALUESASC:
     case VALUESDESC:
-      // the order a delete visits the entries in changes nothing: every target removes every record the index points to
-      if (!index.supportsOrderedIterations())
-        throw new CommandSemanticException("Index " + indexName + " does not allow iteration on values");
-      result.chain(new FetchFromIndexValuesStep(index, true, context));
-      result.chain(new GetValueFromIndexEntryStep(context, null));
+      // The records are deleted, not the index entries: the statement goes on as a delete of the records of a SELECT from the
+      // same target, whose source plan walks the index and applies the WHERE. Nothing is chained here: a fetch of the index in
+      // front of that plan would open a cursor nobody reads, since the SubQueryStep answers from its own plan (issue #15030).
+      // The index is checked now, so an index that cannot be walked is refused the same way by every statement
+      SelectExecutionPlanner.checkIteratesOnValues(index, indexName);
       break;
     }
     return false;
