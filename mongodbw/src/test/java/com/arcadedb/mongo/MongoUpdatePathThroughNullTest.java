@@ -30,6 +30,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
@@ -92,7 +94,7 @@ class MongoUpdatePathThroughNullTest extends BaseMongoServerTest {
 
     final Document stored = collection.find(new Document("_id", 1)).first();
     assertThat(stored.get("m", Document.class).get("x")).isEqualTo(1);
-    final java.util.List<?> arr = stored.get("arr", java.util.List.class);
+    final List<?> arr = stored.get("arr", List.class);
     assertThat(arr).hasSize(3);
     assertThat(((Document) arr.get(2)).get("x")).isEqualTo(2);
     assertThat(stored).containsEntry("t", null);
