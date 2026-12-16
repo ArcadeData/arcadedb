@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
@@ -471,6 +472,31 @@ class CypherTemporalClockTest extends TestHelper {
       database.begin();
       final Object first = row("RETURN datetime() AS v").getProperty("v");
       database.rollback();
+      waitForTheClockToMove();
+      final Result second = row("RETURN datetime() AS v, datetime.transaction() AS tx");
+      assertThat(second.<Object>getProperty("tx")).isEqualTo(first);
+      assertThat(second.<Object>getProperty("v")).isNotEqualTo(first);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * A transaction an after-commit callback of the nested transaction opens and ends does not take the nested transaction's statements
+   * away from the outer one.
+   */
+  @Test
+  void anAfterCommitCallbackTransactionDoesNotResetTheStatementsOfTheNestedOne() throws InterruptedException {
+    database.begin();
+    try {
+      database.begin();
+      final Object first = row("RETURN datetime() AS v").getProperty("v");
+      ((DatabaseInternal) database).getTransaction().addAfterCommitCallback(() -> {
+        database.begin();
+        database.commit();
+      });
+      database.commit();
       waitForTheClockToMove();
       final Result second = row("RETURN datetime() AS v, datetime.transaction() AS tx");
       assertThat(second.<Object>getProperty("tx")).isEqualTo(first);

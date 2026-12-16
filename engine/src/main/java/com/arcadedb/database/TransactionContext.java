@@ -1275,10 +1275,12 @@ public class TransactionContext implements Transaction {
 
   /**
    * Takes the statements a transaction nested in this one ran, when it ends: they were statements of this transaction too, so a
-   * statement run after it is not the first one (issue #15389).
+   * statement run after it is not the first one (issue #15389). They are moved, not copied: the nested context can be begun again
+   * by its own after-commit callbacks, and the sum over the open transactions stays what it was.
    */
   void inheritStatementsBegun(final TransactionContext nested) {
     statementsBegun += nested.statementsBegun;
+    nested.statementsBegun = 0;
   }
 
   /** The savepoint of the statement running in this transaction, or null. */

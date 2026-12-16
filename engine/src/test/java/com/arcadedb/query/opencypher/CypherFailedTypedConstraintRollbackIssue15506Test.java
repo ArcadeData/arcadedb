@@ -104,6 +104,11 @@ class CypherFailedTypedConstraintRollbackIssue15506Test extends TestHelper {
     database.command("opencypher", "CREATE CONSTRAINT cZonedTyped FOR (n:PCZoned) REQUIRE n.p IS TYPED ZONED DATETIME").close();
     assertThat(database.getSchema().getType("PCZoned").getProperty("p").getType().name()).isEqualTo("ZONED_DATETIME");
 
+    // digit-only text is no datetime text for the declared type either: it stays text, and is refused
+    database.transaction(() -> database.command("opencypher", "CREATE (n:PCZonedYear {p: '2024'})").close());
+    assertThatThrownBy(() -> database.command("opencypher", "CREATE CONSTRAINT cZonedYear FOR (n:PCZonedYear) REQUIRE n.p IS TYPED ZONED DATETIME")
+        .close()).satisfies(e -> assertThat(ErrorCategory.classifiedCause(e)).isInstanceOf(ValidationException.class));
+
     database.transaction(() -> database.command("opencypher", "CREATE (n:PCDurationBad {p: 'not a duration'})").close());
     assertThatThrownBy(() -> database.command("opencypher", "CREATE CONSTRAINT cDurationBad FOR (n:PCDurationBad) REQUIRE n.p IS TYPED DURATION")
         .close()).satisfies(e -> assertThat(ErrorCategory.classifiedCause(e)).isInstanceOf(ValidationException.class));

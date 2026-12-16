@@ -154,6 +154,16 @@ class CypherWhereBeforeFanoutIssue15390Test extends TestHelper {
     assertThat(rows).hasSize(SOURCES * FANOUT);
   }
 
+  /**
+   * The same conjunct written on a single MATCH was already evaluated once per source node, before the expansion: the input filter
+   * gives the MATCH after a WITH the plan the single MATCH has.
+   */
+  @Test
+  void aSingleMatchEvaluatesTheConjunctOnItsSourceOncePerNode() {
+    final List<Object> rows = probed(SOURCES, "MATCH (w:W)-[:L]->(c:C) WHERE " + PROBE + "(w.ok) RETURN w.n AS n, c.m AS m");
+    assertThat(rows).hasSize(SOURCES / 2 * FANOUT);
+  }
+
   /** The wall clock read at each call is not a value of the input row: a conjunct reading it stays after the pattern. */
   @Test
   void aConjunctReadingTheWallClockIsStillEvaluatedPerRow() {

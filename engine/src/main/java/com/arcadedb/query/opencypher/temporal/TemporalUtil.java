@@ -25,6 +25,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.FileUtils;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -588,7 +589,8 @@ public final class TemporalUtil {
       if (!declaredType.isConvertedFromStoredString())
         return text;
       // a declared ZONED_DATETIME reads Cypher datetime text first, a region or a week date included (Type.convert with the property)
-      if (declaredType == Type.ZONED_DATETIME)
+      // digit-only text is not read as Cypher datetime text there: Type.convert reads it as an epoch number, or not at all
+      if (declaredType == Type.ZONED_DATETIME && !FileUtils.isLong(text))
         try {
           return CypherDateTime.parse(text);
         } catch (final InvalidTemporalTextException e) {
