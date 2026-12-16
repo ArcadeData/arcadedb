@@ -70,47 +70,177 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
   public void load(final SourceSchema sourceSchema, final AnalyzedEntity.EntityType entityType, final Parser parser, final DatabaseInternal database,
       final ImporterContext context, final ImporterSettings settings) throws ImportException {
 
-    // Read all lines from the GraphSON file
-    final List<String> lines = new ArrayList<>();
+    // THE SOURCE IS READ LINE BY LINE, NEVER AS A WHOLE, AND NO FURTHER THAN -parsingLimitEntries LINES WITH CONTENT: THE CAP
+    // EVERY OTHER ROW FORMAT HONOURS, WHICH THIS ONE ACCEPTED AND IGNORED (ISSUE #14830)
+    final long limit = settings.parsingLimitEntries;
+
     try (final InputStream is = parser.getInputStream();
         final BufferedReader reader = new BufferedReader(new InputStreamReader(is))) {
 
-      String line;
-      while ((line = reader.readLine()) != null) {
-        if (!line.isBlank()) {
-          lines.add(line);
-        }
+      final String firstLine = nextLine(reader);
+      if (firstLine == null)
+        return; // Empty file
+
+      // Check if the file uses RID-format IDs by examining the first line
+      final JSONObject firstVertex = new JSONObject(firstLine);
+      final Object firstId = firstVertex.opt("id");
+      final boolean usesNonRidIds = firstId != null && !isRidFormat(firstId);
+
+      if (usesNonRidIds) {
+        // Use custom import that handles non-RID IDs: each line becomes a vertex as it is read
+        importWithIdMapping(firstLine, reader, limit, database, context);
+        return;
       }
-    } catch (final IOException e) {
-      throw new ImportException("Error reading GraphSON file", e);
-    }
 
-    if (lines.isEmpty()) {
-      return; // Empty file
-    }
-
-    // Check if the file uses RID-format IDs by examining the first line
-    final JSONObject firstVertex = new JSONObject(lines.getFirst());
-    final Object firstId = firstVertex.opt("id");
-    final boolean usesNonRidIds = firstId != null && !isRidFormat(firstId);
-
-    if (usesNonRidIds) {
-      // Use custom import that handles non-RID IDs
-      importWithIdMapping(lines, database, context);
-    } else {
       // Standard TinkerPop import for RID-format IDs, or a first line with no id at all. Inside a caller-owned
       // transaction the reader must not commit it (issue #9783): see AbstractTinkerPopImporterFormat.
       // TinkerPop's GraphSONReader adds each edge bare and then sets its properties one by one, so on this path an edge type
-      // with partitioned bucket selection or a MANDATORY property refuses the edge: unlike createEdges() below (issue #15443)
-      completeIncomingEdges(lines);
-      final String content = String.join("\n", lines);
-      try (final InputStream is = new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8))) {
-        // The types the export writes (issue #10202), so a Byte, a BigDecimal or a date is read back as one
-        readGraph(is, database, context,
-            graph -> graph.io(IoCore.graphson()).reader().mapper(ArcadeGraphSONValuesModule.mapper(graph)).create(), "GraphSON");
-      } catch (final IOException e) {
-        throw new ImportException("Error on importing GraphSON", e);
+      // with partitioned bucket selection or a MANDATORY property refuses the edge: unlike createEdges() below (issue #15443).
+      // THE LINES ARE KEPT, BECAUSE AN EDGE LISTED IN AN outE ONLY IS COMPLETED ON THE LINE OF ITS TARGET, WHICH CAN BE ANY LINE
+      final List<String> lines = new ArrayList<>();
+      boolean cutShort = false;
+      for (String line = firstLine; line != null; line = nextLine(reader)) {
+        if (limit > 0 && lines.size() >= limit) {
+          cutShort = true;
+          break;
+        }
+        lines.add(line);
       }
+
+      // THE LINES THAT WERE READ NAME VERTICES THAT WERE NOT: THE READER REFUSES AN EDGE WHOSE SOURCE IT NEVER SAW
+      final long droppedEdges = cutShort ? dropEdgesOfMissingVertices(lines) : 0;
+
+      completeIncomingEdges(lines);
+
+      // The types the export writes (issue #10202), so a Byte, a BigDecimal or a date is read back as one
+      readGraph(new LinesInputStream(lines), database, context,
+          graph -> graph.io(IoCore.graphson()).reader().mapper(ArcadeGraphSONValuesModule.mapper(graph)).create(), "GraphSON");
+
+      // REPORTED ONCE THE READER IS THROUGH, AS THE OTHER BRANCH REPORTS ITS DROPPED EDGES ONLY FOR A PASS THAT COMMITTED (#12047)
+      context.skippedEdges.addAndGet(droppedEdges);
+
+    } catch (final IOException e) {
+      throw new ImportException("Error reading GraphSON file", e);
+    }
+  }
+
+  /** The next line with content, or {@code null} at the end of the source. A blank line is no vertex and counts for nothing. */
+  private static String nextLine(final BufferedReader reader) throws IOException {
+    String line;
+    while ((line = reader.readLine()) != null)
+      if (!line.isBlank())
+        return line;
+    return null;
+  }
+
+  /**
+   * Removes from the lines of a source that was cut short by {@code -parsingLimitEntries} every edge with an end on a vertex
+   * that was not read, and returns how many edges that is (issue #14830).
+   * <p>
+   * TinkerPop's GraphSON reader creates an edge from the {@code inE} entry of its target and looks its source up among the
+   * vertices it read: an entry naming a source past the limit made it fail the whole import ("Could not find outV"). An
+   * {@code outE} entry to a target past the limit creates nothing, it is only counted, so the report says how many edges the
+   * cut left out, as the branch for a source with its own ids reports them. Only the lines that lose an entry are rewritten.
+   */
+  static long dropEdgesOfMissingVertices(final List<String> lines) {
+    final Set<String> vertices = new HashSet<>();
+    for (final String line : lines)
+      vertices.add(String.valueOf(new JSONObject(line).opt("id")));
+
+    long dropped = 0;
+    for (int n = 0; n < lines.size(); n++) {
+      final String line = lines.get(n);
+      final boolean hasIncoming = line.contains("\"inE\"");
+      if (!hasIncoming && !line.contains("\"outE\""))
+        continue;
+
+      final JSONObject vertex = new JSONObject(line);
+
+      // AN OUTGOING EDGE TO A VERTEX THAT WAS NOT READ: ITS inE ENTRY WAS NOT READ EITHER, SO IT IS COUNTED HERE ONLY
+      final JSONObject outEdges = vertex.getJSONObject("outE", null);
+      if (outEdges != null)
+        for (final String label : outEdges.keySet()) {
+          final JSONArray entries = outEdges.getJSONArray(label, null);
+          if (entries != null)
+            for (int i = 0; i < entries.length(); i++) {
+              final Object target = entries.getJSONObject(i).opt("inV");
+              if (target != null && !vertices.contains(String.valueOf(target)))
+                ++dropped;
+            }
+        }
+
+      final JSONObject inEdges = hasIncoming ? vertex.getJSONObject("inE", null) : null;
+      if (inEdges == null)
+        continue;
+
+      boolean changed = false;
+      // A COPY OF THE LABELS: ONE LEFT WITH NO ENTRY IS REMOVED WHILE THEY ARE WALKED
+      for (final String label : new ArrayList<>(inEdges.keySet())) {
+        final JSONArray entries = inEdges.getJSONArray(label, null);
+        if (entries == null)
+          continue;
+        for (int i = entries.length() - 1; i >= 0; i--) {
+          final Object source = entries.getJSONObject(i).opt("outV");
+          if (source != null && !vertices.contains(String.valueOf(source))) {
+            entries.remove(i);
+            changed = true;
+            ++dropped;
+          }
+        }
+        if (entries.isEmpty())
+          inEdges.remove(label);
+      }
+      if (changed) {
+        if (inEdges.isEmpty())
+          vertex.remove("inE");
+        lines.set(n, vertex.toString());
+      }
+    }
+    return dropped;
+  }
+
+  /**
+   * The lines of the source as the stream TinkerPop's reader takes, one line encoded at a time (issue #14830).
+   * <p>
+   * The lines used to be joined into one string and that string encoded into one array, two more copies of the whole source
+   * next to the list itself. Each line is released as soon as it has been handed over, so what the reader builds from a line
+   * replaces it instead of adding to it.
+   */
+  private static final class LinesInputStream extends InputStream {
+    private final List<String> lines;
+    private       int          next     = 0;
+    private       byte[]       current  = null;
+    private       int          position = 0;
+
+    private LinesInputStream(final List<String> lines) {
+      this.lines = lines;
+    }
+
+    private boolean fill() {
+      while (current == null || position >= current.length) {
+        if (next >= lines.size())
+          return false;
+        current = (lines.set(next++, null) + "\n").getBytes(StandardCharsets.UTF_8);
+        position = 0;
+      }
+      return true;
+    }
+
+    @Override
+    public int read() {
+      return fill() ? current[position++] & 0xFF : -1;
+    }
+
+    @Override
+    public int read(final byte[] buffer, final int offset, final int length) {
+      if (length == 0)
+        return 0;
+      if (!fill())
+        return -1;
+      final int copied = Math.min(length, current.length - position);
+      System.arraycopy(current, position, buffer, offset, copied);
+      position += copied;
+      return copied;
     }
   }
 
@@ -204,8 +334,12 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    * 1. Reads vertices and stores original IDs as properties
    * 2. Builds a mapping from original IDs to new ArcadeDB RIDs
    * 3. Creates edges using the ID mapping
+   * <p>
+   * The source is read one line at a time, {@code firstLine} first and the rest from {@code reader}: only the id mapping and
+   * the edges waiting for their second pass are kept, never the lines (issue #14830).
    */
-  private void importWithIdMapping(final List<String> lines, final DatabaseInternal database, final ImporterContext context) {
+  private void importWithIdMapping(final String firstLine, final BufferedReader reader, final long limit,
+      final DatabaseInternal database, final ImporterContext context) {
     final Map<Object, RID> idMapping = new HashMap<>();
     final List<EdgeData> pendingEdges = new ArrayList<>();
 
@@ -215,7 +349,8 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     final boolean ownsTransaction = context.importOwnsTransaction(database);
 
     // First pass: create vertices and collect edge data
-    inTransaction(database, ownsTransaction, context, () -> createVertices(lines, database, idMapping, pendingEdges, context));
+    inTransaction(database, ownsTransaction, context,
+        () -> createVertices(firstLine, reader, limit, database, idMapping, pendingEdges, context));
 
     // Second pass: create edges using the ID mapping
     if (!pendingEdges.isEmpty())
@@ -284,10 +419,15 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     }
   }
 
-  /** The vertex pass: one vertex per line, with its outgoing edges collected into {@code pendingEdges}. */
-  private void createVertices(final List<String> lines, final DatabaseInternal database, final Map<Object, RID> idMapping,
-      final List<EdgeData> pendingEdges, final ImporterContext context) {
-    for (final String line : lines) {
+  /**
+   * The vertex pass: one vertex per line, with its outgoing edges collected into {@code pendingEdges}. It stops at the end of
+   * the source or once {@code limit} lines have been read, when there is a limit.
+   */
+  private void createVertices(final String firstLine, final BufferedReader reader, final long limit,
+      final DatabaseInternal database, final Map<Object, RID> idMapping, final List<EdgeData> pendingEdges,
+      final ImporterContext context) {
+    long read = 0;
+    for (String line = firstLine; line != null; line = readNextLine(reader)) {
       final JSONObject vertexJson = new JSONObject(line);
       final Object originalId = vertexJson.get("id");
       final String label = vertexJson.getString("label", "vertex");
@@ -342,6 +482,21 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
           }
         }
       }
+
+      // SAME CAP AND SAME '>=' AS THE OTHER ROW FORMATS (ISSUE #7482): EXACTLY -parsingLimitEntries LINES, NOT ONE MORE, AND THE
+      // SOURCE IS NOT READ PAST THE LINE THAT REACHES IT. COUNTED HERE AND NOT ON context.parsed, WHICH IS IMPORT-WIDE AND CAN
+      // ALREADY CARRY WHAT ANOTHER SOURCE OF THE SAME IMPORT PARSED
+      if (limit > 0 && ++read >= limit)
+        break;
+    }
+  }
+
+  /** {@link #nextLine} for the vertex pass, which runs as a {@code Runnable} inside its transaction. */
+  private static String readNextLine(final BufferedReader reader) {
+    try {
+      return nextLine(reader);
+    } catch (final IOException e) {
+      throw new ImportException("Error reading GraphSON file", e);
     }
   }
 
