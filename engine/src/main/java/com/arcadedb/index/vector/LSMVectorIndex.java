@@ -14798,7 +14798,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * no stored vector, and the nearest are answered the way the walk answers its candidates. Without {@code reranker} they are
    * the nearest {@code k} on the PQ scale; with it the nearest {@code rerankK} are scored again by it and the nearest {@code k}
    * of those are kept, so the scan reads no more stored vectors than the walk re-ranks. Identical vectors have identical codes,
-   * so rows that tie with the query on the PQ scale are all offered, which a walk does not guarantee (issue #14272).
+   * so rows that tie with the query on the PQ scale are offered ahead of every farther row, which a walk does not guarantee
+   * (issue #14272).
    *
    * @param reranker the exact scorer of a re-ranked search, or null for the PQ scores alone
    */

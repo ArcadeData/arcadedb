@@ -19,8 +19,12 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.utility.Pair;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -70,6 +74,63 @@ class ExactCopiesOfTheQueryOnEveryPathTest extends TestHelper {
           assertThat(missing).as("%s rerank=%d k=%d search %d: exact copies missing", similarity, rerank, k, search).isEmpty();
           assertThat(got).hasSize(k);
         }
+    }
+  }
+
+  /**
+   * The PQ scan of a small graph with an allow-list too wide for the pre-filter plan: the answer is the allowed copies, then the
+   * nearest other allowed rows, and no row outside the list.
+   */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 10 })
+  void theProductScanKeepsToTheAllowList(final int rerank) {
+    final String type = populate("EUCLIDEAN", "PRODUCT", 21);
+    final LSMVectorIndex index = indexOf(type);
+    final Set<RID> allowed = new HashSet<>();
+    final Set<Integer> allowedCopies = new HashSet<>();
+    try (final ResultSet rs = database.query("sql", "select @rid as rid, k from " + type + " where g = 0")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        allowed.add(row.getProperty("rid"));
+        if (copies.contains(row.<Number>getProperty("k").intValue()))
+          allowedCopies.add(row.<Number>getProperty("k").intValue());
+      }
+    }
+    assertThat(allowedCopies).hasSize(COPIES / 2);
+
+    for (int search = 0; search < 3; search++) {
+      final List<Pair<RID, Float>> answer = index.findNeighbors(query, COPIES, -1, rerank, allowed, WorkGuard.forCommandDeadline(null));
+      assertThat(answer).hasSize(COPIES);
+      final Set<Integer> got = new HashSet<>();
+      for (final Pair<RID, Float> row : answer) {
+        assertThat(allowed).as("search %d: a row outside the allow-list", search).contains(row.getFirst());
+        got.add(row.getFirst().asDocument().getInteger("k"));
+      }
+      assertThat(got).as("search %d: allowed copies", search).containsAll(allowedCopies);
+    }
+  }
+
+  /** The PQ scan of a small graph inside a transaction leaves out the copies the transaction deleted and keeps the others. */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 10 })
+  void theProductScanLeavesOutTheRowsTheTransactionDeleted(final int rerank) {
+    final String type = populate("EUCLIDEAN", "PRODUCT", 22);
+    // The codes the PQ path needs
+    neighbors(type, COPIES, "{rerank: " + rerank + "}");
+
+    final List<Integer> deleted = new ArrayList<>(copies).subList(0, 10);
+    database.begin();
+    try {
+      for (final int k : deleted)
+        database.command("sql", "delete from " + type + " where k = ?", k);
+      final Set<Integer> got = new HashSet<>();
+      for (final Result row : neighbors(type, COPIES - deleted.size(), "{rerank: " + rerank + "}"))
+        got.add(row.<Number>getProperty("k").intValue());
+      final Set<Integer> expected = new HashSet<>(copies);
+      deleted.forEach(expected::remove);
+      assertThat(got).isEqualTo(expected);
+    } finally {
+      database.rollback();
     }
   }
 
@@ -136,6 +197,10 @@ class ExactCopiesOfTheQueryOnEveryPathTest extends TestHelper {
       }
     });
     return type;
+  }
+
+  private LSMVectorIndex indexOf(final String type) {
+    return (LSMVectorIndex) ((TypeIndex) database.getSchema().getType(type).getPolymorphicIndexByProperties("v")).getIndexesOnBuckets()[0];
   }
 
   private List<Result> neighbors(final String type, final int k, final String options) {
