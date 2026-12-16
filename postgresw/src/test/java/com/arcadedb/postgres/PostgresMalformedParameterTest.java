@@ -121,13 +121,6 @@ class PostgresMalformedParameterTest {
     assertThat(PostgresType.deserialize(1009, BINARY_FORMAT, texts.array())).isEqualTo(List.of("abc"));
   }
 
-  /** A one-dimensional binary array of one zeroed element of {@code elementWidth} bytes. */
-  private static byte[] binaryArray(final int elementOid, final int elementWidth) {
-    final ByteBuffer array = ByteBuffer.allocate(20 + 4 + elementWidth);
-    array.putInt(1).putInt(0).putInt(elementOid).putInt(1).putInt(1).putInt(elementWidth).put(new byte[elementWidth]);
-    return array.array();
-  }
-
   @Test
   void aTextValueThatIsNotALiteralOfItsTypeIsInvalidTextRepresentation() {
     assertMalformedText(16, "x");        // bool
@@ -161,6 +154,13 @@ class PostgresMalformedParameterTest {
     final Throwable refused = catchThrowable(() -> PostgresType.deserialize(oid, TEXT_FORMAT, text.getBytes(StandardCharsets.UTF_8)));
     assertThat(refused).as("oid %d given '%s'", oid, text).isNotNull();
     assertThat(PostgresNetworkExecutor.sqlStateFor(refused)).as("oid %d given '%s'", oid, text).isEqualTo("22P02");
+  }
+
+  /** A one-dimensional binary array of one zeroed element of {@code elementWidth} bytes. */
+  private static byte[] binaryArray(final int elementOid, final int elementWidth) {
+    final ByteBuffer array = ByteBuffer.allocate(20 + 4 + elementWidth);
+    array.putInt(1).putInt(0).putInt(elementOid).putInt(1).putInt(1).putInt(elementWidth).put(new byte[elementWidth]);
+    return array.array();
   }
 
   private static String sqlStateOfText(final int oid, final String text) {

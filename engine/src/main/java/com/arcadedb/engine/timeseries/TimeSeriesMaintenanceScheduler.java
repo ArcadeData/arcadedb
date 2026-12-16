@@ -21,6 +21,7 @@ package com.arcadedb.engine.timeseries;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalTimeSeriesType;
 
@@ -73,6 +74,7 @@ public class TimeSeriesMaintenanceScheduler {
    * Schedules automatic compaction, retention, and downsampling for a TimeSeries type.
    * Compaction is always scheduled to prevent unbounded mutable-bucket growth.
    * Retention and downsampling steps are only executed when policies are configured.
+   * Nothing is scheduled for a database open {@code READ_ONLY}.
    */
   public void schedule(final Database database, final LocalTimeSeriesType tsType) {
     final String typeName = tsType.getName();
@@ -84,6 +86,10 @@ public class TimeSeriesMaintenanceScheduler {
     final ScheduledFuture<?> existing = tasks.remove(typeName);
     if (existing != null)
       existing.cancel(false);
+
+    // Compaction, retention and downsampling all write: a READ_ONLY database gets none of them (issue #15516)
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+      return;
 
     tasks.put(typeName, executor.scheduleAtFixedRate(() -> {
       final Database db = dbRef.get();

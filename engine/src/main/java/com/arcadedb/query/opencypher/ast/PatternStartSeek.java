@@ -28,10 +28,12 @@ import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -39,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 /**
  * The candidates of the start node of a pattern whose start no outer variable binds - the uncorrelated start of a pattern
@@ -122,11 +125,17 @@ final class PatternStartSeek {
     final List<TypeIndex> indexes = TypeIndex.filterReadyForQueries(type.getAllIndexes(true));
     TypeIndex bestIndex = null;
     List<Object[]> bestKeys = null;
+    final long[] labelCount = { -1L };
     for (final Map.Entry<String, List<Source>> entry : pinned.entrySet()) {
       final TypeIndex index = singlePropertyIndex(indexes, entry.getKey());
       if (index == null)
         continue;
-      final List<Object> values = evaluate(entry.getValue(), row, context);
+      final Type[] keyTypes = index.getKeyTypes();
+      final List<Object> values = evaluate(entry.getValue(), row, context, keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null, () -> {
+        if (labelCount[0] < 0L)
+          labelCount[0] = context.getDatabase().countType(label, true);
+        return labelCount[0];
+      });
       if (values == null)
         continue;
       final List<Object[]> keys = DistinctKeySeek.keysOf(values, index.getKeyTypes());
@@ -165,26 +174,64 @@ final class PatternStartSeek {
 
   /**
    * The values the sources pin the property to for this row, null elements included (they equal nothing and are dropped
-   * later), or null when one of them cannot be evaluated here: the scan then evaluates the predicate itself, error included.
+   * later), or null when the label is scanned instead: a source that cannot be evaluated here (the scan then evaluates the
+   * predicate itself, error included), or a list the statement computes ({@code p.id IN range(0, $max)}) among sources that pin
+   * more values than the label holds vertices, when the filter of the scan answers every list among them in constant time per
+   * vertex ({@link InExpression#isAnsweredInConstantTime}) where the seek would build and look up one key per item (issue #13966,
+   * as {@code NodeIndexSeek} since #11890). The filter evaluates every source of the property for each vertex
+   * ({@code p.id IN range(0, $max) OR p.id IN $ids}), so one list it would walk or build for every vertex keeps the seek, and a
+   * list the caller passed alone is already in memory, and seeks as it always did.
+   *
+   * @param keyType    the type the index keys the property with, null when unknown
+   * @param labelCount the vertices of the label, asked only for such a list
    */
-  private static List<Object> evaluate(final List<Source> sources, final Result row, final CommandContext context) {
-    final List<Object> values = new ArrayList<>(sources.size());
+  private static List<Object> evaluate(final List<Source> sources, final Result row, final CommandContext context,
+      final Type keyType, final LongSupplier labelCount) {
+    final Object[] evaluated = new Object[sources.size()];
+    boolean computedList = false;
+    long pinnedValues = 0L;
     try {
-      for (final Source source : sources) {
+      for (int i = 0; i < evaluated.length; i++) {
+        final Source source = sources.get(i);
         final Object value = source.inline() ?
             InlineProperties.resolve(source.declared(), row, context) :
             OpenCypherQueryEngine.getExpressionEvaluator().evaluate((Expression) source.declared(), row, context);
-        if (!source.list())
+        evaluated[i] = value;
+        if (source.list() && value instanceof Collection<?> collection) {
+          pinnedValues += collection.size();
+          computedList |= source.declared() instanceof Expression expression && RowIndependentValues.isComputedList(expression);
+        } else
+          pinnedValues++;
+      }
+
+      if (computedList && pinnedValues > labelCount.getAsLong() && everyListAnsweredInConstantTime(sources, evaluated, keyType))
+        return null;
+
+      final List<Object> values = new ArrayList<>(sources.size());
+      for (int i = 0; i < evaluated.length; i++) {
+        final Object value = evaluated[i];
+        if (!sources.get(i).list())
           values.add(value);
         else if (value != null)
           // x IN null is null: no element. A value that is no list is refused by the predicate, so the scan answers it
           for (final Object element : InExpression.listOperand(value))
             values.add(element);
       }
+      return values;
     } catch (final Exception e) {
       return null;
     }
-    return values;
+  }
+
+  /** Whether the filter of a scan answers each list source of a property in constant time per vertex, see {@link #evaluate}. */
+  private static boolean everyListAnsweredInConstantTime(final List<Source> sources, final Object[] evaluated, final Type keyType) {
+    for (int i = 0; i < evaluated.length; i++) {
+      final Source source = sources.get(i);
+      if (source.list() && evaluated[i] != null && !(source.declared() instanceof Expression expression
+          && InExpression.isAnsweredInConstantTime(expression, evaluated[i], keyType)))
+        return false;
+    }
+    return true;
   }
 
   private static TypeIndex singlePropertyIndex(final List<TypeIndex> indexes, final String propertyName) {
