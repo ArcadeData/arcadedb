@@ -81,6 +81,7 @@ public class Modifier extends SimpleNode {
   }
 
   /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex()}. */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
   Object execute(final Identifiable currentRecord, final BaseIdentifier head, final Object value, final CommandContext context) {
     final Object target = value instanceof Identifiable && head != null && readsVertex() ? head.endpointVertex(currentRecord, value) : value;
     return execute(currentRecord, target, context, target != value);
@@ -130,6 +131,7 @@ public class Modifier extends SimpleNode {
   }
 
   /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex()}. */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
   Object execute(final Result currentRecord, final BaseIdentifier head, final Object value, final CommandContext context) {
     final Object target = value instanceof Identifiable && head != null && readsVertex() ? head.endpointVertex(currentRecord, value) : value;
     return execute(currentRecord, target, context, target != value);
