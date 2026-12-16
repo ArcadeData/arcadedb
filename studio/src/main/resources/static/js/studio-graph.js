@@ -103,7 +103,7 @@ function importGraph(format) {
       $("#importStatus").html("<span class='studio-text-danger'>The maximum file size is 10MB.</span>");
       return;
     } else {
-      $("#importStatus").html("<span style='color:green;'> The file has been uploaded successfully.</span>");
+      $("#importStatus").html("<span class='studio-text-success'> The file has been uploaded successfully.</span>");
     }
 
     reader.onload = function () {
@@ -292,7 +292,7 @@ function importSettings() {
       $("#importStatus").html("<span class='studio-text-danger'>The maximum file size is 1MB.</span>");
       return;
     } else {
-      $("#importStatus").html("<span style='color:green;'> The file has been uploaded successfully.</span>");
+      $("#importStatus").html("<span class='studio-text-success'> The file has been uploaded successfully.</span>");
     }
 
     reader.onload = function () {

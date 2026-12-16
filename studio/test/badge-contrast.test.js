@@ -139,7 +139,7 @@ test("every API method pill keeps white text at 4.5:1", () => {
   }
 });
 
-test("the danger, warning and info text tokens pass 4.5:1 on every background of both themes", () => {
+test("the danger, warning, info and success text tokens pass 4.5:1 on every background of both themes", () => {
   const light = cssRule(css, ":root");
   const dark = cssRule(css, '[data-theme="dark"]');
   for (const [theme, body] of [["light", light], ["dark", dark]]) {
@@ -148,13 +148,18 @@ test("the danger, warning and info text tokens pass 4.5:1 on every background of
       assert.ok(value, theme + " theme does not define " + v);
       return value === "white" ? WHITE : value;
     };
-    for (const token of ["--text-danger", "--text-warning", "--text-info"])
+    for (const token of ["--text-danger", "--text-warning", "--text-info", "--text-success"])
       for (const bg of ["--bg-page", "--bg-card", "--bg-sidebar", "--bg-active-tab"])
         assertAA(resolve(token), resolve(bg), theme + " " + token + " on " + bg);
+    // The success color also marks the editable setting values in the settings tables, whose rows highlight on hover.
+    assertAA(resolve("--text-success"), resolve("--table-hover"), theme + " --text-success on --table-hover");
   }
   assert.equal(cssDeclaration(cssRule(css, ".studio-text-danger"), "color"), "var(--text-danger)");
   assert.equal(cssDeclaration(cssRule(css, ".studio-text-warning"), "color"), "var(--text-warning)");
   assert.equal(cssDeclaration(cssRule(css, ".studio-text-info"), "color"), "var(--text-info)");
+  // The setting links are anchors: the rule must outrank the generic "a, a:visited" link color.
+  assert.equal(cssDeclaration(cssRule(css, ".studio-text-success,\na.studio-text-success,\na.studio-text-success:visited"), "color"),
+    "var(--text-success)");
 });
 
 test("the Server tab event counts use the themed tokens, not inline red, orange or blue", () => {
@@ -166,8 +171,11 @@ test("the Server tab event counts use the themed tokens, not inline red, orange 
   }
 });
 
-test("cluster and graph import messages do not print text in plain orange, crimson or red", () => {
+test("cluster, graph import and settings text does not use plain orange, crimson, red or green", () => {
+  const serverJs = read("js/studio-server.js");
   assert.doesNotMatch(clusterJs, /color\s*:\s*(orange|crimson|red)\b/);
   assert.doesNotMatch(clusterJs, /lagColor/);
-  assert.doesNotMatch(graphJs, /importStatus"\)\.html\("<span style='color:\s*red/);
+  assert.doesNotMatch(graphJs, /importStatus"\)\.html\("<span style='color:\s*(red|green)/);
+  for (const [name, source] of [["studio-database.js", databaseJs], ["studio-server.js", serverJs]])
+    assert.doesNotMatch(source, /style='color:\s*green;'/, name + " still prints a setting value in plain green");
 });

@@ -33,6 +33,7 @@
   --text-danger: #b91c1c;
   --text-warning: #b45309;
   --text-info: #0b5ed7;
+  --text-success: #166534;
 
   --border-main: #e0e0e0;
   --border-light: #eee;
@@ -85,6 +86,7 @@
   --text-danger: #f87171;
   --text-warning: #fbbf24;
   --text-info: #60a5fa;
+  --text-success: #4ade80;
 
   --border-main: #2d3748;
   --border-light: #374151;
@@ -121,7 +123,8 @@ body {
   font-weight: 400;
 }
 
-/* Error and warning text that keeps 4.5:1 on the page and card background in both themes (issue #15369) */
+/* Status text that keeps 4.5:1 on the page, card, sidebar and hover backgrounds in both themes (issue #15369). The
+   anchor selectors outrank the generic "a, a:visited" link color further down. */
 .studio-text-danger {
   color: var(--text-danger);
 }
@@ -132,6 +135,12 @@ body {
 
 .studio-text-info {
   color: var(--text-info);
+}
+
+.studio-text-success,
+a.studio-text-success,
+a.studio-text-success:visited {
+  color: var(--text-success);
 }
 
 /* Global font overrides to ensure Poppins everywhere */

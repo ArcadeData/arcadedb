@@ -4265,7 +4265,7 @@ function displayDatabaseSettings() {
             title: "Value",
             width: "20%",
             render: function (data, type, row) {
-              return "<a href='#'" + studioAction("updateDatabaseSetting", [String(row[0]), String(row[1])]) + " style='color: green;'><b>" + escapeHtml(data) + "</b></a>";
+              return "<a href='#'" + studioAction("updateDatabaseSetting", [String(row[0]), String(row[1])]) + " class='studio-text-success'><b>" + escapeHtml(data) + "</b></a>";
             },
           },
           { title: "Description", width: "33%", render: renderEscaped },
