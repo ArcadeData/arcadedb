@@ -61,8 +61,7 @@ public class RTrimFunction implements StatelessFunction {
       final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
       if (source == null || trimChar == null)
         return null;
-      if (trimChar.isEmpty())
-        return source.stripTrailing();
+      // an empty set removes nothing: the source comes back unchanged, as Neo4j answers (issue #13949)
       return stripTrailing(source, trimChar);
     }
     throw FunctionArity.mismatch(getName(), FunctionArity.describe(1, 2), args == null ? 0 : args.length);
