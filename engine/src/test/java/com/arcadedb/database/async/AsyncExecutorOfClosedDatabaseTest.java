@@ -103,6 +103,11 @@ class AsyncExecutorOfClosedDatabaseTest {
     }
   }
 
+  /**
+   * Keeps the {@code isZero()} checks above from passing vacuously: the prefix {@link #workersOf} matches is the name the
+   * workers really carry ({@code DatabaseAsyncExecutorImpl.AsyncThread}), since it counts them here. The count after the close
+   * needs no polling: the close of the executor joins every worker before it returns.
+   */
   @Test
   void asyncOfAnOpenDatabaseStillStartsItsWorkers() {
     final String name = "async-open-" + UUID.randomUUID();
@@ -128,7 +133,9 @@ class AsyncExecutorOfClosedDatabaseTest {
   }
 
   private static long workersOf(final String databaseName) {
-    return Thread.getAllStackTraces().keySet().stream().filter(t -> t.getName().startsWith("AsyncExecutor-" + databaseName + "-"))
-        .filter(Thread::isAlive).count();
+    final String prefix = "AsyncExecutor-" + databaseName + "-";
+    return Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> t.isAlive() && t.getName().startsWith(prefix))
+        .count();
   }
 }
