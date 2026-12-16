@@ -178,6 +178,9 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
               vertexBucketId = rid.getBucketId();
             }
             if (seen.add(rid)) {
+              // A PROJECTED @rid CAN NAME A RECORD THAT NEVER EXISTED: REFUSED NOW, AS ONLY A RECORD GONE SINCE IS SKIPPED LATER
+              if (!row.isElement())
+                context.getDatabase().lookupByRID(rid, true);
               heapLimit.charge(ADDRESS_BYTES + RidHashSet.BYTES_PER_ENTRY);
               add(rid);
               holdVariables(row);

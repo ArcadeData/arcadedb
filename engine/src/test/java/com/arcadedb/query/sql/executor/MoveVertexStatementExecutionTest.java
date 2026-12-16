@@ -26,6 +26,7 @@ import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.LightEdge;
@@ -1548,5 +1549,19 @@ class MoveVertexStatementExecutionTest extends TestHelper {
       assertThat(moves.deleted).as("refused before the first move").isEmpty();
     }
     assertRing("MoveEdgeAhead", 3);
+  }
+
+  /** A projected {@code @rid} that names no stored record fails the statement before the first move, it is not skipped. */
+  @Test
+  void aProjectedRidOfAMissingRecordIsRefused() {
+    createRing("MoveMissing", 3);
+    final int bucketId = database.getSchema().getType("MoveMissing").getBuckets(false).getFirst().getFileId();
+
+    final Moves moves = movesOf(() -> assertThatThrownBy(
+        () -> run("MOVE VERTEX (SELECT ? AS `@rid`) TO TYPE:MoveMissing", database.newRID(bucketId, 1_000))).isInstanceOf(
+        RecordNotFoundException.class));
+
+    assertThat(moves.deleted).isEmpty();
+    assertRing("MoveMissing", 3);
   }
 }
