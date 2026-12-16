@@ -105,12 +105,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
       // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
       // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
       // takes a transaction that never ran for one that committed. A callback that fails must not replace the Error
-      if (onErrorCallback != null)
-        try {
-          onErrorCallback.call(e);
-        } catch (final Throwable callbackError) {
-          LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
-        }
+      reportToTask(e);
       throw e;
     }
 
@@ -182,10 +177,10 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         if (database.getTransaction().isActive())
           database.rollback();
 
-        async.onError(e);
+        // NOT reported to the executor-wide onError() here: the exception is rethrown below and the worker loop reports it
+        // there (AsyncThread#runTask), so calling it here too told that callback about the one failure twice
 
-        if (onErrorCallback != null)
-          onErrorCallback.call(e);
+        reportToTask(e);
 
         throw e;
       }
@@ -194,9 +189,23 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
     if (lastException != null) {
       if (database.isTransactionActive())
         database.rollback();
-      if (onErrorCallback != null)
-        onErrorCallback.call(lastException);
+      reportToTask(lastException);
       throw lastException;
+    }
+  }
+
+  /**
+   * Tells the task's own callback about the failure. A callback that throws must not replace the failure: the caller rethrows
+   * it for the worker loop to report to the executor-wide onError. The callback's own exception is logged, as the record tasks
+   * and DatabaseAsyncCommand do, and never attached to the failure: that may be an instance the application reuses.
+   */
+  private void reportToTask(final Throwable failure) {
+    if (onErrorCallback == null)
+      return;
+    try {
+      onErrorCallback.call(failure);
+    } catch (final Throwable callbackError) {
+      LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
     }
   }
 
