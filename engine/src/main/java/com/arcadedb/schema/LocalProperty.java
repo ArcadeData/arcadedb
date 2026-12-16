@@ -129,7 +129,8 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // by an earlier release is loaded without validation, so re-setting one to the same invalid text is the one case
     // where new == old and the caller still has to be told it is invalid.
     final Expression compiled = compileDefaultValue(convertedValue, database);
-    requireLiteralDefaultWithin(compiled, min, max, getRegexp());
+    final DefaultValue candidate = new DefaultValue(convertedValue, compiled);
+    requireDefaultWithin(candidate, min, max, usableRegexp());
 
     if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
       // The property's own default and the owner type's default-property cache are two views of one fact, and the
@@ -152,14 +153,27 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
           ownerType.checkNoLightweightEdgeTypeBelow(this, "default-valued");
 
+        // and again under the write lock, against the bounds and the pattern as they are now: a concurrent ALTER PROPERTY of
+        // one of them checked itself against the default this one replaces (#9976, #14482)
+        requireDefaultWithin(candidate, min, max, usableRegexp());
+
         // One publication, so no reader can see the new value with the old (or no) compiled expression.
-        this.defaultValue = new DefaultValue(convertedValue, compiled);
+        this.defaultValue = candidate;
         ownerType.setPropertyHasDefault(name, convertedValue != DEFAULT_NOT_SET);
         return null;
       });
     }
     forgetUnrestoredAttribute("default");
     return this;
+  }
+
+  /**
+   * The REGEXP a default can be checked against: none when the stored schema carries a pattern that does not compile, which
+   * every write of the property reports already.
+   */
+  private String usableRegexp() {
+    final Regexp current = regexp;
+    return current != null && current.compiled() != null ? current.source() : null;
   }
 
   @Override
@@ -382,10 +396,14 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.max, max);
     if (changed) {
       checkBound(max, "Maximum");
-      requireLiteralDefaultWithin(defaultValue.expression(), min, max, getRegexp());
+      // only the bound being set is asked: clearing it asks nothing, and a MIN an older release let disagree with the default
+      // does not stand in the way of changing the MAX (#14482)
+      requireDefaultWithin(defaultValue, null, max, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(max, "Maximum");
+        requireDefaultWithin(defaultValue, null, max, null);
         this.max = max;
       });
     }
@@ -399,10 +417,13 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.min, min);
     if (changed) {
       checkBound(min, "Minimum");
-      requireLiteralDefaultWithin(defaultValue.expression(), min, max, getRegexp());
+      // only the bound being set is asked, as in setMax
+      requireDefaultWithin(defaultValue, min, null, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(min, "Minimum");
+        requireDefaultWithin(defaultValue, min, null, null);
         this.min = min;
       });
     }
@@ -454,12 +475,17 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       final Database database = owner.getSchema().getEmbedded().getDatabase();
       final Class<?> heldWhenChecked = type.getJavaImplementation(database);
       checkRegexp(regexp);
-      requireLiteralDefaultWithin(defaultValue.expression(), min, max, regexp);
       final Regexp compiled = Regexp.of(regexp);
+      // only the pattern being set is asked, as in setMax, and only one that compiles: an invalid one is refused above, or
+      // warned about when it comes from the stored schema
+      final String usable = compiled != null && compiled.compiled() != null ? regexp : null;
+      requireDefaultWithin(defaultValue, null, null, usable);
       publish(() -> {
         // a concurrent ALTER DATABASE may have changed that class meanwhile, and only takes effect under this lock (#9976)
         if (type.getJavaImplementation(database) != heldWhenChecked)
           checkRegexp(regexp);
+        // and so may the default the pattern is checked against
+        requireDefaultWithin(defaultValue, null, null, usable);
         this.regexp = compiled;
       });
     }
