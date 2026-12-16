@@ -20,6 +20,8 @@
 package com.arcadedb.remote;
 
 import com.arcadedb.database.TransactionExplicitLock;
+import com.arcadedb.exception.TransactionException;
+import com.arcadedb.query.sql.parser.Identifier;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -50,22 +52,44 @@ public class RemoteTransactionExplicitLock implements TransactionExplicitLock {
     return this;
   }
 
+  /**
+   * Locks the named types or buckets in the open transaction, as the embedded {@code acquireLock()} does: a call with no transaction
+   * open is refused ("Transaction not begun"), where the statement it sent used to auto-commit and release its lock before it
+   * answered, so the caller believed it held a lock it did not. The names go into the statement as quoted identifiers, so a name that
+   * is no bare SQL word (a space, a hyphen, a keyword) reaches the server as the name the caller passed. The server's {@code LOCK}
+   * statement takes either types or buckets, so a request naming both is refused up front instead of sending a statement that does
+   * not parse. The names collected are cleared whatever the outcome: this object lives as long as the connection, and a name left
+   * behind by a refused call would be locked by the next transaction that asks for another.
+   */
   @Override
   public void lock() {
-    final StringBuilder command = new StringBuilder();
-    command.append("LOCK");
-    if (!lockedTypeNames.isEmpty()) {
-      command.append(" TYPE ");
-      command.append(String.join(", ", lockedTypeNames));
-    }
-    if (!lockedBucketNames.isEmpty()) {
-      command.append(" BUCKET ");
-      command.append(String.join(", ", lockedBucketNames));
+    final String command;
+    try {
+      if (!database.isTransactionActive())
+        throw new TransactionException("Transaction not begun");
+
+      if (lockedTypeNames.isEmpty() && lockedBucketNames.isEmpty())
+        return;
+
+      if (!lockedTypeNames.isEmpty() && !lockedBucketNames.isEmpty())
+        throw new UnsupportedOperationException(
+            "The server's LOCK statement locks either types or buckets, so a remote lock cannot name both: lock the types, or the buckets");
+
+      final boolean types = lockedBucketNames.isEmpty();
+      final StringBuilder buffer = new StringBuilder(types ? "LOCK TYPE " : "LOCK BUCKET ");
+      boolean first = true;
+      for (final String name : types ? lockedTypeNames : lockedBucketNames) {
+        if (!first)
+          buffer.append(", ");
+        first = false;
+        buffer.append(Identifier.quote(name));
+      }
+      command = buffer.toString();
+    } finally {
+      lockedBucketNames.clear();
+      lockedTypeNames.clear();
     }
 
-    lockedBucketNames.clear();
-    lockedTypeNames.clear();
-
-    database.command("sql", command.toString());
+    database.command("sql", command);
   }
 }

@@ -604,6 +604,22 @@ class OpenCypherLoadCSVTest {
   }
 
   @Test
+  void loadCSVRemoteCloudHostEndpointAddressBlockedByDefault() {
+    // The cloud host endpoint 168.63.129.16 is public address space, so it is listed in the default block-list by
+    // itself. No server needed: the check runs on the resolved IP before any socket is opened.
+    assertThatThrownBy(() -> runLoadCSV("http://168.63.129.16/machine?comp=goalstate"))
+        .isInstanceOf(SecurityException.class)
+        .hasMessageContaining("non-public or restricted address");
+  }
+
+  @Test
+  void loadCSVRemoteSiteLocalIPv6AddressBlockedByDefault() {
+    assertThatThrownBy(() -> runLoadCSV("http://[fec0::1]/data.csv"))
+        .isInstanceOf(SecurityException.class)
+        .hasMessageContaining("non-public or restricted address");
+  }
+
+  @Test
   void loadCSVRemoteUrlsDisabled() throws Exception {
     final HttpServer server = startServer("127.0.0.1", "text/csv", "secret\nleaked\n");
     try {

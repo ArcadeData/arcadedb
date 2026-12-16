@@ -201,6 +201,18 @@ public class GremlinServerPlugin implements ServerPlugin {
   }
 
   /**
+   * A database was registered: the one the traversal source {@code g} resolves to may now be another, and the manager lets go of
+   * the {@code g} it handed to the executor's bindings, so the next request is given the one of the database it resolves to.
+   */
+  @Override
+  public void onDatabaseRegistered(final String databaseName) {
+    final GremlinServer server = gremlinServer;
+    if (server != null && server.getServerGremlinExecutor() != null
+        && server.getServerGremlinExecutor().getGraphManager() instanceof ArcadeGraphManager arcadeGraphManager)
+      arcadeGraphManager.onDatabaseRegistered(databaseName);
+  }
+
+  /**
    * A database left the registry - closed for idleness (issue #11068), by {@code close database}, dropped: the graph manager lets
    * go of its graph and traversal sources, so the next script opens the database again instead of running on the closed instance.
    */
