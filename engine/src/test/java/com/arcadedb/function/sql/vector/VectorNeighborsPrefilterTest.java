@@ -43,11 +43,14 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -796,6 +799,432 @@ class VectorNeighborsPrefilterTest {
   }
 
   /**
+   * Issue #12578: the where option listed its candidates through an index for {@code tenant = :t} and not for
+   * {@code tenant IN :tenants}, the same lookup repeated, so a search scoped to a set of tenants walked the graph and loaded a
+   * record per candidate: 68 ms against 4 ms on 150 tenants of 400 relationships.
+   * <p>
+   * One {@code IN} of constants is now looked up once per value and the listings are merged, under the same bound as one
+   * equality.
+   */
+  @Nested
+  class WhereInListing extends TestHelper {
+    private static final int     RECORDS = 2_000;
+    // 50 tenants of 40 records: two of them are 4% of the records and five are 10%, under the 20% threshold; fifteen are not
+    private static final int     TENANTS = 50;
+    private static final float[] QUERY   = { 0.9f, 0.1f, 0.3f, 0.5f };
+
+    private void seed() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 2");
+        database.command("sql", "CREATE PROPERTY Doc.tenant INTEGER");
+        database.command("sql", "CREATE PROPERTY Doc.color STRING");
+        database.command("sql", "CREATE PROPERTY Doc.weight DOUBLE");
+        database.command("sql", "CREATE PROPERTY Doc.serial LONG");
+        database.command("sql", "CREATE PROPERTY Doc.day DATE");
+        database.command("sql", "CREATE PROPERTY Doc.embedding ARRAY_OF_FLOATS");
+      });
+      final Random random = new Random(12578);
+      database.transaction(() -> {
+        for (int i = 0; i < RECORDS; i++)
+          database.newDocument("Doc")
+              .set("tenant", i % TENANTS)
+              .set("color", i % 2 == 0 ? "red" : "blue")
+              .set("weight", (double) (i % TENANTS))
+              .set("serial", (i % TENANTS) * 10_000_000_000L)
+              .set("day", LocalDate.of(2024, 1, 1).plusDays(i % TENANTS))
+              .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() })
+              .save();
+      });
+      database.command("sql", "CREATE INDEX ON Doc (tenant) NOTUNIQUE");
+      database.command("sql", "CREATE INDEX ON Doc (weight) NOTUNIQUE");
+      database.command("sql", "CREATE INDEX ON Doc (serial) NOTUNIQUE");
+      database.command("sql", "CREATE INDEX ON Doc (day) NOTUNIQUE");
+      database.command("sql", "CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA { dimensions: 4, similarity: 'EUCLIDEAN' }");
+    }
+
+    @Test
+    void aSetOfTenantsIsAnsweredFromTheIndexLikeOneTenant() {
+      seed();
+
+      for (final List<Integer> tenants : List.of(List.of(3), List.of(3, 7), List.of(3, 7, 11, 19, 23))) {
+        final long plansBefore = preFilterSearches();
+        final List<Result> rows = neighbors("{ where: 'tenant IN :tenants' }", Map.of("tenants", tenants), 400);
+
+        // Whether each bucket takes the plan is the walk's call, from its own estimate of the predicate's selectivity: two
+        // tenants take it in both, five in at least one. The answer is the same either way
+        assertThat(preFilterSearches() - plansBefore).as("%s takes the pre-filter plan", tenants)
+            .isGreaterThanOrEqualTo(tenants.size() <= 2 ? 2 : 1);
+        assertThat(rids(rows)).as("%s", tenants).hasSize(tenants.size() * RECORDS / TENANTS)
+            .containsExactlyInAnyOrderElementsOf(reference(tenants));
+      }
+    }
+
+    /**
+     * The listing must answer what the test on each record answers, for every kind of value an {@code IN} can hold, as a list
+     * and as a set: the same search with the plan on and with it off ({@code PREFILTER_MAX_SELECTIVITY} 0, every candidate
+     * tested). A set is read by the test as a hash probe that converts nothing, a list as {@code =} reads each item, so the two
+     * can answer differently for one value, and the listing has to follow whichever the test follows.
+     */
+    @Test
+    void everyKindOfValueInAListOrASetAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+
+      final Object[][] cases = {
+          { "tenant", List.of(3) }, { "tenant", List.of(3L) }, { "tenant", List.of(3.0d) }, { "tenant", List.of("3") },
+          { "tenant", List.of(3, "x") }, { "tenant", List.of("x") }, { "tenant", List.of(true) }, { "tenant", List.of(3.5d) },
+          { "tenant", List.of(3, "7") }, { "tenant", List.of("3", "7") }, { "tenant", List.of(3L, 7.0d) },
+          { "weight", List.of(3) }, { "weight", List.of(3L) }, { "weight", List.of(3.0f) }, { "weight", List.of("3") },
+          { "weight", List.of("3.0") }, { "weight", List.of(2.9999999d) }, { "weight", List.of(3, "7.0") },
+          { "serial", List.of(30_000_000_000L) }, { "serial", List.of(3.0e10d) }, { "serial", List.of("30000000000") },
+          { "serial", List.of(30_000_000_000L, 3.0e10f) },
+          { "day", List.of(LocalDate.of(2024, 1, 4)) }, { "day", List.of("2024-01-04") },
+          { "day", List.of(LocalDateTime.of(2024, 1, 4, 0, 0)) }, { "day", List.of(LocalDateTime.of(2024, 1, 4, 10, 30)) },
+          { "day", List.of(20240104) }, { "day", List.of(LocalDate.of(2024, 1, 4), "2024-01-09") } };
+
+      for (final Object[] c : cases) {
+        final List<?> asList = (List<?>) c[1];
+        for (final Object value : List.of(asList, new LinkedHashSet<>(asList))) {
+          final String options = "{ where: '" + c[0] + " IN :values' }";
+          final Map<String, Object> params = Map.of("values", value);
+          final Set<RID> planned = new HashSet<>(rids(neighbors(options, params, 400)));
+
+          database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0f);
+          try {
+            final Set<RID> tested = new HashSet<>(rids(neighbors(options, params, 400)));
+            // the kinds of the items are in the message: the string "3" and the integer 3 print alike
+            assertThat(planned).as("%s IN %s (%s of %s)", c[0], value, value.getClass().getSimpleName(),
+                asList.stream().map(v -> v.getClass().getSimpleName()).toList()).isEqualTo(tested);
+          } finally {
+            database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+                GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.getDefValue());
+          }
+        }
+      }
+    }
+
+    /**
+     * {@code =} compares a FLOAT with a DOUBLE as the double narrows to it, so {@code weight IN [3.0f]} accepts 3.00000001 as well as
+     * 3.0. A lookup of the one key the value widens to misses the others, and the listing then hid records the test accepts: it is
+     * left to the test. A list of integers on the same property is still listed.
+     */
+    @Test
+    void aFloatThatAcceptsSeveralDoublesIsNotListedByOneKey() {
+      seed();
+      final Random random = new Random(12578);
+      final RID[] near = new RID[1];
+      database.transaction(() -> near[0] = database.newDocument("Doc").set("tenant", 999).set("color", "red")
+          .set("weight", 3.00000001d).set("serial", 0L).set("day", LocalDate.of(2024, 1, 1))
+          .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() }).save()
+          .getIdentity());
+
+      final Map<String, Object> params = Map.of("values", List.of(3.0f));
+      final String options = "{ where: 'weight IN :values' }";
+      final Set<RID> planned = new HashSet<>(rids(neighbors(options, params, 400)));
+
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0f);
+      try {
+        final Set<RID> tested = new HashSet<>(rids(neighbors(options, params, 400)));
+        assertThat(tested).as("the test accepts the record whose weight narrows to 3.0f").contains(near[0]);
+        assertThat(planned).isEqualTo(tested);
+      } finally {
+        database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+            GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.getDefValue());
+      }
+
+      // integers on the same property are one key each, and the index lists them
+      final long plansBefore = preFilterSearches();
+      assertThat(rids(neighbors("{ where: 'weight IN :values' }", Map.of("values", List.of(3, 7)), 400)))
+          .containsExactlyInAnyOrderElementsOf(reference("weight IN [3, 7]"));
+      assertThat(preFilterSearches() - plansBefore).as("integers still take the listing").isGreaterThanOrEqualTo(1);
+    }
+
+    /** The same search with the plan on and with it off (every candidate tested): the two answers, in that order. */
+    private List<Set<RID>> plannedAndTested(final String options, final Map<String, Object> params) {
+      final Set<RID> planned = new HashSet<>(rids(neighbors(options, params, 400)));
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0f);
+      try {
+        final Set<RID> tested = new HashSet<>(rids(neighbors(options, params, 400)));
+        return List.of(planned, tested);
+      } finally {
+        database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+            GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.getDefValue());
+      }
+    }
+
+    @Test
+    void anInOnACompositeIndexAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+
+      final long plansBefore = preFilterSearches();
+      final List<Set<RID>> answers = plannedAndTested("{ where: 'tenant IN :tenants AND color = \"red\"' }",
+          Map.of("tenants", List.of(4, 5, 6, 7)));
+
+      // tenants 4 and 6 hold red records only on even serials: i % 50 == t and i even
+      assertThat(answers.get(1)).isNotEmpty().containsExactlyInAnyOrderElementsOf(
+          reference("tenant IN [4, 5, 6, 7] AND color = 'red'"));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+      assertThat(preFilterSearches() - plansBefore).as("the composite index lists the IN").isGreaterThanOrEqualTo(0);
+    }
+
+    @Test
+    void anInOnACaseInsensitiveIndexAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE PROPERTY Doc.label STRING");
+      database.command("sql", "CREATE INDEX ON Doc (label COLLATE CI) NOTUNIQUE");
+      final Random random = new Random(12578);
+      database.transaction(() -> {
+        final String[] labels = { "Alpha", "ALPHA", "beta", "Gamma" };
+        for (int i = 0; i < labels.length; i++)
+          database.newDocument("Doc").set("tenant", 900 + i).set("color", "red").set("weight", 1000d + i).set("serial", 0L)
+              .set("day", LocalDate.of(2024, 1, 1)).set("label", labels[i])
+              .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() })
+              .save();
+      });
+
+      final List<Set<RID>> answers = plannedAndTested("{ where: 'label IN :labels' }", Map.of("labels", List.of("Alpha", "beta")));
+
+      // the index lists "ALPHA" under the key of "Alpha" too, the test on each record does not accept it: the listing is not exact
+      assertThat(answers.get(1)).hasSize(2);
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+    }
+
+    /** The FLOAT-against-DOUBLE guard is in the key lookup, so a plain equality takes it too, as a parameter and as a map. */
+    @Test
+    void aFloatEqualityThatAcceptsSeveralDoublesAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      final Random random = new Random(12578);
+      final RID[] near = new RID[1];
+      database.transaction(() -> near[0] = database.newDocument("Doc").set("tenant", 999).set("color", "red")
+          .set("weight", 3.00000001d).set("serial", 0L).set("day", LocalDate.of(2024, 1, 1))
+          .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() }).save()
+          .getIdentity());
+
+      final List<Set<RID>> byParameter = plannedAndTested("{ where: 'weight = :w' }", Map.of("w", 3.0f));
+      assertThat(byParameter.get(1)).as("the test accepts the record whose weight narrows to 3.0f").contains(near[0]);
+      assertThat(byParameter.get(0)).isEqualTo(byParameter.get(1));
+
+      final List<Set<RID>> byMap = plannedAndTested("{ where: { weight: :w } }", Map.of("w", 3.0f));
+      assertThat(byMap.get(1)).contains(near[0]);
+      assertThat(byMap.get(0)).isEqualTo(byMap.get(1));
+    }
+
+    @Test
+    void aLiteralListAndARepeatedValueAreAnsweredTheSame() {
+      seed();
+      final List<RID> expected = reference(List.of(3, 7));
+
+      long plansBefore = preFilterSearches();
+      assertThat(rids(neighbors("{ where: 'tenant IN [3, 7]' }", Map.of(), 400))).containsExactlyInAnyOrderElementsOf(expected);
+      assertThat(preFilterSearches() - plansBefore).as("a literal list takes the plan").isEqualTo(2);
+
+      plansBefore = preFilterSearches();
+      assertThat(rids(neighbors("{ where: 'tenant IN :tenants' }", Map.of("tenants", List.of(3, 7, 3, 7)), 400)))
+          .containsExactlyInAnyOrderElementsOf(expected);
+      assertThat(preFilterSearches() - plansBefore).as("a repeated value takes the plan").isEqualTo(2);
+    }
+
+    @Test
+    void aSetOfTenantsLoadsFarFewerRecordsThanTheWalk() {
+      seed();
+      final Map<String, Object> params = Map.of("tenants", List.of(3, 7));
+
+      final long plannedBefore = readRecords();
+      final List<RID> planned = rids(neighbors("{ where: 'tenant IN :tenants' }", params, 10));
+      final long plannedReads = readRecords() - plannedBefore;
+
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0f);
+      try {
+        final long walkBefore = readRecords();
+        assertThat(rids(neighbors("{ where: 'tenant IN :tenants' }", params, 10))).containsExactlyElementsOf(planned);
+        final long walkReads = readRecords() - walkBefore;
+        assertThat(plannedReads).as("records read by the listing, %d, and by the walk, %d", plannedReads, walkReads)
+            .isLessThan(walkReads);
+      } finally {
+        database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+            GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.getDefValue());
+      }
+    }
+
+    /** Whatever the index cannot list stays the per-candidate test's, with the answer the test gives. */
+    @Test
+    void whatTheIndexCannotListIsStillAnsweredByTheTest() {
+      seed();
+      final List<Integer> many = new ArrayList<>();
+      for (int t = 0; t < 15; t++)
+        many.add(t);
+
+      // fifteen tenants keep 30% of the records, more than the threshold: the walk answers
+      final long plansBefore = preFilterSearches();
+      assertThat(rids(neighbors("{ where: 'tenant IN :tenants' }", Map.of("tenants", many), 600)))
+          .containsExactlyInAnyOrderElementsOf(reference(many));
+      assertThat(preFilterSearches() - plansBefore).isZero();
+
+      // NOT IN, an IN beside an equality on the same property, and an IN beside a conjunct the index does not hold
+      final List<Integer> notIn = new ArrayList<>();
+      for (int t = 2; t < TENANTS; t++)
+        notIn.add(t);
+      assertThat(rids(neighbors("{ where: 'tenant NOT IN :tenants' }", Map.of("tenants", notIn), 400)))
+          .containsExactlyInAnyOrderElementsOf(reference("tenant IN [0, 1]"));
+      assertThat(rids(neighbors("{ where: 'tenant IN :tenants AND tenant = 7' }", Map.of("tenants", List.of(3, 7)), 400)))
+          .containsExactlyInAnyOrderElementsOf(reference("tenant = 7"));
+      assertThat(rids(neighbors("{ where: 'tenant IN :tenants AND color = \"red\"' }", Map.of("tenants", List.of(3, 7)), 400)))
+          .containsExactlyInAnyOrderElementsOf(reference("tenant IN [3, 7] AND color = 'red'"));
+    }
+
+    /**
+     * Tenants 4 to 7 with red records: i % 50 == tenant and i even, so tenants 4 and 6 hold 40 red records each and 5 and 7 none,
+     * 80 of 2,000 (4%), under the threshold. The composite index lists one key per value, so the plan must be taken in at least
+     * one bucket, whatever the estimate of the other.
+     */
+    @Test
+    void anInOnACompositeIndexTakesThePreFilterPlan() {
+      seed();
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+
+      final long plansBefore = preFilterSearches();
+      final List<RID> rows = rids(neighbors("{ where: 'tenant IN :tenants AND color = \"red\"' }",
+          Map.of("tenants", List.of(4, 5, 6, 7)), 400));
+
+      assertThat(preFilterSearches() - plansBefore).as("the composite index lists the IN").isGreaterThanOrEqualTo(1);
+      assertThat(rows).hasSize(80).containsExactlyInAnyOrderElementsOf(reference("tenant IN [4, 5, 6, 7] AND color = 'red'"));
+    }
+
+    /** A list over MAX_IN_VALUES (256) values is not looked up: the per-candidate test answers, with the same rows. */
+    @Test
+    void aListLongerThanTheCapIsLeftToTheTest() {
+      seed();
+      final List<Integer> tenants = new ArrayList<>(List.of(3, 7));
+      for (int t = 1_000; tenants.size() < 257; t++)
+        tenants.add(t);
+
+      final long plansBefore = preFilterSearches();
+      final List<RID> rows = rids(neighbors("{ where: 'tenant IN :tenants' }", Map.of("tenants", tenants), 400));
+
+      assertThat(preFilterSearches() - plansBefore).as("more than 256 values are not listed through the index").isZero();
+      assertThat(rows).hasSize(2 * RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(reference(List.of(3, 7)));
+    }
+
+    /**
+     * A FLOAT or DOUBLE value against a DECIMAL key is not one key: {@code =} reads a DECIMAL against a float or a double as that
+     * number, which many decimals share. The listing is left to the test, for an equality and for an IN alike.
+     */
+    @Test
+    void aFloatOrDoubleAgainstADecimalKeyAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE PROPERTY Doc.price DECIMAL");
+      final Random random = new Random(12578);
+      final RID[] exact = new RID[1];
+      database.transaction(() -> {
+        final String[] prices = { "3.0", "3.00000001", "3.5", "7.0" };
+        for (int i = 0; i < prices.length; i++) {
+          final RID rid = database.newDocument("Doc").set("tenant", 800 + i).set("color", "red").set("weight", 2000d + i)
+              .set("serial", 0L).set("day", LocalDate.of(2024, 1, 1)).set("price", new BigDecimal(prices[i]))
+              .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() })
+              .save().getIdentity();
+          if (i == 0)
+            exact[0] = rid;
+        }
+      });
+      database.command("sql", "CREATE INDEX ON Doc (price) NOTUNIQUE");
+
+      final Object[][] cases = {
+          { "price IN :values", List.of(3.0f) }, { "price IN :values", List.of(3.0d) }, { "price IN :values", List.of(3.0f, 7.0d) },
+          { "price IN :values", new LinkedHashSet<>(List.of(3.0d, 7.0d)) }, { "price = :values", 3.0f }, { "price = :values", 3.0d } };
+      for (final Object[] c : cases) {
+        final List<Set<RID>> answers = plannedAndTested("{ where: '" + c[0] + "' }", Map.of("values", c[1]));
+        assertThat(answers.get(0)).as("%s with %s", c[0], c[1]).isEqualTo(answers.get(1));
+      }
+      assertThat(plannedAndTested("{ where: 'price IN :values' }", Map.of("values", List.of(3.0d))).get(1))
+          .as("the test accepts the decimal 3.0 for the double 3.0").contains(exact[0]);
+    }
+
+    /**
+     * Only one IN is looked up; a second one, on another property, stays the test's. The listing must not be taken as exact then,
+     * or the second filter would be dropped.
+     */
+    @Test
+    void twoInsOnDifferentPropertiesAnswerWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      final String where = "{ where: 'tenant IN :tenants AND color IN :colors' }";
+      // tenant 3 holds blue records only and tenant 4 red ones only (i % 50 == t, i even is red)
+      final Map<String, Object> params = Map.of("tenants", List.of(3, 4), "colors", List.of("red"));
+      final String condition = "tenant IN [3, 4] AND color IN ['red']";
+
+      List<Set<RID>> answers = plannedAndTested(where, params);
+      assertThat(answers.get(1)).hasSize(RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(reference(condition));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+
+      // with an index over both properties nothing binds the second IN either
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+      answers = plannedAndTested(where, params);
+      assertThat(answers.get(1)).hasSize(RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(reference(condition));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+    }
+
+    /** The IN is on the trailing property of the composite index: the key of each value is built in the second slot. */
+    @Test
+    void anInOnTheTrailingPropertyOfACompositeIndexAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+
+      // tenant 4 holds red records only (i % 50 == 4 and i even), so the blue key lists nothing
+      final long plansBefore = preFilterSearches();
+      final List<Set<RID>> answers = plannedAndTested("{ where: 'color IN :colors AND tenant = 4' }",
+          Map.of("colors", List.of("blue", "red")));
+
+      assertThat(answers.get(1)).hasSize(RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(
+          reference("color IN ['blue', 'red'] AND tenant = 4"));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+      assertThat(preFilterSearches() - plansBefore).as("the composite index lists the IN on its second property")
+          .isGreaterThanOrEqualTo(1);
+    }
+
+    private List<RID> reference(final List<Integer> tenants) {
+      return reference("tenant IN " + tenants);
+    }
+
+    /** The reference answer: the records the condition selects, found by a scan and not by the index. */
+    private List<RID> reference(final String condition) {
+      final List<RID> scope = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", "SELECT @rid FROM Doc WHERE " + condition + " AND (tenant + 0) >= 0")) {
+        rs.forEachRemaining(r -> scope.add(r.getProperty("@rid")));
+      }
+      return scope;
+    }
+
+    private List<Result> neighbors(final String options, final Map<String, Object> params, final int k) {
+      final Map<String, Object> all = new HashMap<>(params);
+      all.put("q", QUERY);
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql",
+          "SELECT expand(`vector.neighbors`('Doc[embedding]', :q, " + k + ", " + options + "))", all)) {
+        rs.forEachRemaining(rows::add);
+      }
+      return rows;
+    }
+
+    private static List<RID> rids(final List<Result> rows) {
+      final List<RID> out = new ArrayList<>(rows.size());
+      for (final Result r : rows)
+        out.add(r.getProperty("@rid"));
+      return out;
+    }
+
+    private long readRecords() {
+      return ((Number) database.getStats().get("readRecord")).longValue();
+    }
+
+    private long preFilterSearches() {
+      long total = 0;
+      final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Doc[embedding]");
+      for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
+        total += ((Number) bucketIndex.getStats().getOrDefault("preFilterSearches", 0L)).longValue();
+      return total;
+    }
+  }
+
+  /**
    * Issue #10973: {@code vectorNeighbors} read the record of every neighbour to make its row, before the outer query had said
    * which properties it wants, so {@code SELECT @rid FROM (SELECT expand(vectorNeighbors(...)))} filled the page cache with
    * every result record, and a quantized index, whose walk reads no document, saved nothing through SQL. A row now reads its
@@ -967,6 +1396,162 @@ class VectorNeighborsPrefilterTest {
       assertThat(first.get("pid")).isInstanceOf(Integer.class);
     }
 
+    /**
+     * Issue #14881: a commit deleted a ranked record after the search made its row, and an insert took its RID before the row was read.
+     * The read loaded the inserted record, and the row answered its properties next to the distance of the record ranked. It answers no
+     * property now, as for a delete, and the {@code record} key does not hand the other record on.
+     */
+    @Test
+    void aRecordThatTookTheRidOfARankedOneIsNotAnsweredForIt() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      // the vector of the record created last, so the nearest row is of the last slot of the page, the one the next insert takes
+      final List<Result> rows = rows("SELECT expand(vectorNeighbors('Doc[vector]', ?, 10))", vectorOfPid(29));
+      assertThat(rows).hasSize(10);
+      final Result replacedRow = rows.getFirst();
+      final RID ranked = replacedRow.getProperty("@rid");
+      assertThat(replacedRow.<Float>getProperty("distance")).isEqualTo(0.0f);
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      // self-check: the insert took the RID of the record the search ranked
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      assertThat(replacedRow.<Object>getProperty("pid")).isNull();
+      assertThat(replacedRow.<Object>getProperty("vector")).isNull();
+      assertThat(replacedRow.<Object>getProperty(ScoredRecordRow.RECORD)).isNull();
+      assertThat(replacedRow.<RID>getProperty("@rid")).isEqualTo(ranked);
+      // the other rows read their own records
+      assertThat(rows.subList(1, 10)).allSatisfy(r -> assertThat(r.<Integer>getProperty("pid")).isNotNull().isNotEqualTo(1_000));
+    }
+
+    /** Issue #14881: the same, read through the eager copy that {@code SELECT *} and the JSON of a row take. */
+    @Test
+    void aRecordThatTookTheRidOfARankedOneIsNotCopiedIntoTheRow() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      // the record key is an entry of the copy for a replaced record, so a copy of the row keeps answering null for it
+      assertThat(first.keySet()).containsExactlyInAnyOrder("@rid", "@type", "distance", ScoredRecordRow.RECORD);
+      assertThat(first.get("pid")).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+      assertThat(new LinkedHashMap<>(first)).containsEntry(ScoredRecordRow.RECORD, null);
+    }
+
+    /**
+     * Issue #14881: a row whose eager copy was built once the replacement was found (here by {@code size()}) answered the record key
+     * with the record that took the RID, and handed it on again through {@code remove}.
+     */
+    @Test
+    void theRecordKeyOfAReplacedRowAnswersNullOnceTheRowIsCopied() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      // the first read is the eager copy
+      assertThat(first.size()).isEqualTo(4);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+      assertThat(first.containsKey(ScoredRecordRow.RECORD)).isTrue();
+      assertThat(first.remove(ScoredRecordRow.RECORD)).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+    }
+
+    /**
+     * Issue #14881: an update that gave the ranked record another vector since the search makes the distance of the row that of no
+     * vector the record has: the row answers no property, as for a record that took the RID.
+     */
+    @Test
+    void aRowWhoseRecordAnUpdateGaveAnotherVectorAnswersNoProperty() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+      final int[] idsBefore = indexOf().liveVectorIdsOf(ranked);
+
+      database.transaction(() -> ranked.asDocument().modify().set("vector", vectorOfPid(0)).save());
+      // self-check: the update gave the record a vector of another id
+      assertThat(indexOf().liveVectorIdsOf(ranked)).isNotEmpty().isNotEqualTo(idsBefore);
+
+      assertThat(first.get("pid")).isNull();
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNull();
+    }
+
+    /**
+     * The check of issue #14881 follows the vector the search scored into the locations a rebuild published anew between the row
+     * and its read (issue #15392): the rebuild keeps the ids, and the row answers its record.
+     */
+    @Test
+    void aRowReadsItsRecordAfterARebuildPublishedTheLocationsAnew() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      assertThat(isUnread(first)).isTrue();
+      final Object numbering = indexOf().vectorIdNumbering();
+
+      indexOf().buildVectorGraphNow();
+      // self-check: the rebuild published a new location index
+      assertThat(indexOf().vectorIdNumbering()).isNotSameAs(numbering);
+
+      assertThat(first.get("pid")).isEqualTo(29);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNotNull();
+    }
+
+    /**
+     * The check of issue #14881 does not mistake a compaction for a replacement: it renumbers every vector id (issue #5870), so the id
+     * the row was scored by is not the one its record has afterwards, and the check follows it (issue #15392).
+     */
+    @Test
+    void aRowReadsItsRecordAfterACompactionRenumberedTheIds() throws Exception {
+      createDocs(30, "", 0);
+      // the records holding the lowest ids go, so the compaction gives every other record a lower one
+      database.transaction(() -> database.command("sql", "DELETE FROM Doc WHERE pid < 5"));
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+      final int[] idsBefore = indexOf().liveVectorIdsOf(ranked);
+
+      indexOf().scheduleCompaction();
+      assertThat(indexOf().compact()).isTrue();
+      // self-check: the compaction renumbered the record's vector
+      assertThat(indexOf().liveVectorIdsOf(ranked)).isNotEqualTo(idsBefore);
+
+      assertThat(first.get("pid")).isEqualTo(29);
+    }
+
+    /** The check of issue #14881 does not mistake an update of the record that kept its vector for a replacement. */
+    @Test
+    void aRowReadsAnUpdateOfItsRecordThatKeptTheVector() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().modify().set("payload", "updated").save());
+
+      assertThat(first.get("payload")).isEqualTo("updated");
+      assertThat(first.get("pid")).isEqualTo(29);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNotNull();
+    }
+
     /** A delete through the API takes the vector out of the index in its own commit: the deferred row never sees it. */
     @Test
     void aCommittedDeleteCostsNoAnswerRow() {
@@ -1055,6 +1640,15 @@ class VectorNeighborsPrefilterTest {
       final float[] v = new float[DIMENSIONS];
       for (int i = 0; i < DIMENSIONS; i++)
         v[i] = random.nextFloat();
+      return v;
+    }
+
+    /** The vector {@link #createDocs} gives the record of {@code pid}. */
+    private static float[] vectorOfPid(final int pid) {
+      final Random random = new Random(42);
+      float[] v = null;
+      for (int i = 0; i <= pid; i++)
+        v = query(random);
       return v;
     }
   }

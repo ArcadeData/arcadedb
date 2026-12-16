@@ -18,17 +18,23 @@
  */
 package com.arcadedb.query.opencypher.procedures;
 
+import com.arcadedb.query.opencypher.procedures.coll.CollElements;
+import com.arcadedb.query.opencypher.procedures.coll.CollSplit;
+import com.arcadedb.query.opencypher.procedures.coll.CollZipToRows;
 import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewCreate;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewDrop;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewList;
 import com.arcadedb.query.opencypher.procedures.db.DbAnalyticalViewRebuild;
+import com.arcadedb.query.opencypher.procedures.db.DbAwaitIndexes;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexFulltextQueryNodes;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexFulltextQueryRelationships;
 import com.arcadedb.query.opencypher.procedures.db.DbIndexVectorQueryNodes;
+import com.arcadedb.query.opencypher.procedures.db.DbIndexVectorQueryRelationships;
 import com.arcadedb.query.opencypher.procedures.db.DbLabels;
 import com.arcadedb.query.opencypher.procedures.db.DbMigrateLegacyTemporals;
+import com.arcadedb.query.opencypher.procedures.db.DbPing;
 import com.arcadedb.query.opencypher.procedures.db.DbPropertyKeys;
 import com.arcadedb.query.opencypher.procedures.db.DbRelationshipTypes;
 import com.arcadedb.query.opencypher.procedures.db.DbSchemaVisualization;
@@ -104,6 +110,14 @@ import com.arcadedb.query.opencypher.procedures.algo.AlgoWCC;
 import com.arcadedb.query.opencypher.procedures.create.CreateVNodeProcedure;
 import com.arcadedb.query.opencypher.procedures.create.CreateVRelationshipProcedure;
 import com.arcadedb.query.opencypher.procedures.control.DoWhen;
+import com.arcadedb.query.opencypher.procedures.cypher.CypherDoIt;
+import com.arcadedb.query.opencypher.procedures.cypher.CypherRun;
+import com.arcadedb.query.opencypher.procedures.cypher.CypherRunWrite;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsClientConfig;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsComponents;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
+import com.arcadedb.query.opencypher.procedures.periodic.PeriodicCommit;
+import com.arcadedb.query.opencypher.procedures.periodic.PeriodicIterate;
 import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
 import com.arcadedb.query.opencypher.procedures.meta.MetaGraph;
@@ -113,6 +127,12 @@ import com.arcadedb.query.opencypher.procedures.meta.MetaSchema;
 import com.arcadedb.query.opencypher.procedures.meta.MetaStats;
 import com.arcadedb.query.opencypher.procedures.path.PathExpand;
 import com.arcadedb.query.opencypher.procedures.path.PathExpandConfig;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsToHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsToHopCount;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsAtHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsAtHopCount;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsByHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsByHopCount;
 import com.arcadedb.query.opencypher.procedures.path.PathSpanningTree;
 import com.arcadedb.query.opencypher.procedures.path.PathSubgraphAll;
 import com.arcadedb.query.opencypher.procedures.path.PathSubgraphNodes;
@@ -406,16 +426,31 @@ public final class CypherProcedureRegistry {
     register(new PathSubgraphNodes());
     register(new PathSubgraphAll());
     register(new PathSpanningTree());
+    register(new NeighborsToHop());
+    register(new NeighborsToHopCount());
+    register(new NeighborsAtHop());
+    register(new NeighborsAtHopCount());
+    register(new NeighborsByHop());
+    register(new NeighborsByHopCount());
   }
 
   private static void registerDbProcedures() {
+    register(new DbAwaitIndexes());
+    register(new CollZipToRows());
+    register(new CollSplit());
+    register(new CollElements());
     register(new DbIndexVectorQueryNodes());
+    register(new DbIndexVectorQueryRelationships());
     register(new DbIndexFulltextQueryNodes());
     register(new DbIndexFulltextQueryRelationships());
     register(new DbLabels());
     register(new DbMigrateLegacyTemporals());
     register(new DbRelationshipTypes());
     register(new DbPropertyKeys());
+    register(new DbPing());
+    register(new DbmsComponents());
+    register(new DbmsInfo());
+    register(new DbmsClientConfig());
     register(new DbSchemaVisualization("db.schema"));
     register(new DbSchemaVisualization("db.schema.visualization"));
     register(new DbAnalyticalViewCreate());
@@ -434,6 +469,11 @@ public final class CypherProcedureRegistry {
 
   private static void registerControlProcedures() {
     register(new DoWhen());
+    register(new CypherRun());
+    register(new CypherDoIt());
+    register(new CypherRunWrite());
+    register(new PeriodicIterate());
+    register(new PeriodicCommit());
   }
 
   private static void registerRefactorProcedures() {

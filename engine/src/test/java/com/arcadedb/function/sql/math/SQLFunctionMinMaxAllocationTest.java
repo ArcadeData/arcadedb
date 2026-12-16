@@ -74,23 +74,22 @@ class SQLFunctionMinMaxAllocationTest {
   }
 
   @Test
-  void minStillStripsTheTrailingZerosOfAPairOfDecimals() {
-    // A PAIR OF DECIMALS IS NOT AN IDENTITY FOR THE CAST: castComparableNumber() STRIPS THE TRAILING ZEROS OF BOTH, AND AN
-    // EQUALITY-BASED CALLER DEPENDS ON IT. THE FOLD THEREFORE KEEPS CASTING A PAIR OF DECIMALS
+  void minKeepsTheScaleOfAPairOfDecimals() {
+    // A PAIR OF DECIMALS IS ONE CLASS: THE FOLD ORDERS IT WITHOUT THE CAST, WHICH WOULD STRIP THE TRAILING ZEROS (#14932)
     final SQLFunctionMin f = new SQLFunctionMin();
     f.config(new Object[] { "v" });
     f.aggregate(null, new Object[] { new BigDecimal("1.50") }, null);
     f.aggregate(null, new Object[] { new BigDecimal("1.75") }, null);
-    assertThat(f.getResult()).isEqualTo(new BigDecimal("1.5"));
+    assertThat(f.getResult().toString()).isEqualTo("1.50");
   }
 
   @Test
-  void maxStillStripsTheTrailingZerosOfAPairOfDecimals() {
+  void maxKeepsTheScaleOfAPairOfDecimals() {
     final SQLFunctionMax f = new SQLFunctionMax();
     f.config(new Object[] { "v" });
     f.aggregate(null, new Object[] { new BigDecimal("1.50") }, null);
     f.aggregate(null, new Object[] { new BigDecimal("1.250") }, null);
-    assertThat(f.getResult()).isEqualTo(new BigDecimal("1.5"));
+    assertThat(f.getResult().toString()).isEqualTo("1.50");
   }
 
   @Test

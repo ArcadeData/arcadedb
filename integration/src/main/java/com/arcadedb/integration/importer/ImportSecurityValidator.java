@@ -20,17 +20,17 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.security.LocalSourceAccess;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
 
-import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.UnknownHostException;
-import java.nio.file.Path;
 
 /**
  * Validates the source URL/path of an {@code IMPORT DATABASE} command to mitigate Server-Side Request Forgery (SSRF,
@@ -42,8 +42,9 @@ import java.nio.file.Path;
  *   HTTP(S) URLs that resolve to loopback, link-local, private (site-local), wildcard or multicast addresses are
  *   rejected. This blocks access to cloud metadata endpoints (e.g. 169.254.169.254) and internal services.</li>
  *   <li><b>Local file read</b>: when {@link GlobalConfiguration#SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS} is set,
- *   {@code file://} and plain-path imports are restricted to the listed directories. {@code classpath://} resources are
- *   always allowed because they are bundled with the server, not attacker controlled.</li>
+ *   {@code file://} and plain-path imports are restricted to the listed directories. When it is empty they are available to
+ *   the server administrator only (see {@link LocalSourceAccess}). {@code classpath://} resources are always allowed because
+ *   they are bundled with the server.</li>
  * </ul>
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
@@ -154,14 +155,26 @@ public class ImportSecurityValidator {
   }
 
   /**
-   * Validates a local file import URL/path against the configured allow-list. {@code classpath://} resources are
-   * always allowed. When the allow-list is empty (default) no restriction is applied.
+   * Validates a local file import URL/path against the process-wide allow-list, for a caller with no user bound (the command
+   * line, an embedded application). {@code classpath://} resources are always allowed. See {@link LocalSourceAccess} for the rule.
    */
   public static void validateLocalURL(final String url) throws IOException {
-    final String allowed = GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS.getValueAsString();
-    if (allowed == null || allowed.isBlank())
-      // NO RESTRICTION CONFIGURED: BACKWARD COMPATIBLE BEHAVIOUR
-      return;
+    validateLocalURL(url, null, null);
+  }
+
+  /**
+   * Validates a local file import URL/path for {@code user}. {@code classpath://} resources are always allowed. A path has to
+   * resolve inside one of the directories of the allow-list when there is one, and with none it is available to the server
+   * administrator only (see {@link LocalSourceAccess}).
+   *
+   * @param allowedPaths the allow-list as the caller resolved it from the configuration it runs with, or null to read
+   *                     {@link GlobalConfiguration#SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS}
+   * @param user         the user the import runs as, or null when none is bound
+   */
+  public static void validateLocalURL(final String url, final String allowedPaths, final SecurityDatabaseUser user)
+      throws IOException {
+    final String allowed =
+        allowedPaths != null ? allowedPaths : GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS.getValueAsString();
 
     final int sep = url.lastIndexOf(RESOURCE_SEPARATOR);
     String filePath = sep > -1 ? url.substring(0, sep) : url;
@@ -173,21 +186,7 @@ public class ImportSecurityValidator {
     if (filePath.startsWith(FILE_PREFIX))
       filePath = filePath.substring(FILE_PREFIX.length());
 
-    // CANONICALIZE TO RESOLVE SYMLINKS AND '..' TRAVERSAL
-    final Path target = new File(filePath).getCanonicalFile().toPath();
-
-    for (final String dir : allowed.split(",")) {
-      final String trimmed = dir.trim();
-      if (trimmed.isEmpty())
-        continue;
-
-      final Path base = new File(trimmed).getCanonicalFile().toPath();
-      if (target.startsWith(base))
-        return;
-    }
-
-    throw new SecurityException("IMPORT DATABASE: access to local path '" + filePath
-        + "' is not allowed. Permitted directories: " + allowed);
+    LocalSourceAccess.check("IMPORT DATABASE", filePath, allowed, user);
   }
 
   /**
