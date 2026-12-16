@@ -26,6 +26,7 @@ import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -95,6 +96,29 @@ class Issue13414EmbeddedItemIndexKeyTest extends TestHelper {
     });
     assertCheckDatabaseIsClean();
     assertThat(index().countEntries()).isEqualTo(1);
+  }
+
+  @Test
+  void textOfARecordIsTheSameForTheMutableAndTheStoredDocument() {
+    database.command("sql", "CREATE DOCUMENT TYPE T");
+    database.transaction(() -> {
+      final MutableDocument saved = database.newDocument("T").set("name", "a").save();
+      final Document stored = database.lookupByRID(saved.getIdentity(), true).asDocument();
+      assertThat(Type.convert(database, saved, String.class)).isEqualTo(saved.getIdentity().toString());
+      assertThat(Type.convert(database, stored, String.class)).isEqualTo(saved.getIdentity().toString());
+
+      final MutableDocument owner = database.newDocument("L");
+      final MutableEmbeddedDocument item = owner.newEmbeddedDocument("Emb", "e");
+      item.set("x", 0);
+      item.set("tags", List.of("a", "b"));
+      assertThat(Type.convert(database, item, String.class)).isEqualTo("@Emb[x=0,tags=[a, b]]");
+      assertThat(Type.convert(database, List.of(item, saved), String.class))
+          .isEqualTo("[@Emb[x=0,tags=[a, b]], " + saved.getIdentity() + "]");
+
+      owner.save();
+      final Document storedOwner = database.lookupByRID(owner.getIdentity(), true).asDocument();
+      assertThat(Type.convert(database, storedOwner.get("e"), String.class)).isEqualTo("@Emb[x=0,tags=[a, b]]");
+    });
   }
 
   @Test
