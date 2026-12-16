@@ -283,74 +283,12 @@ public class JSONObject implements Map<String, Object> {
     if (number instanceof Integer || number instanceof Short || number instanceof Byte)
       return number.intValue();
 
-    // truncated as a long first: a fraction that truncates to a bound (2147483647.5) is still an int
-    final long value = toLong(number);
-    if (value != (int) value)
-      throw new NumberFormatException("The number is outside the int range");
-    return (int) value;
-  }
-
-  /**
-   * The long a number stands for, with the same rule as {@link #toInt(Number)}: a number outside the long range is refused, where
-   * {@code Number.longValue()} keeps the low 64 bits of a parsed number ({@code 18446744073709551617} would be read as {@code 1})
-   * and pins a double to the nearest bound. A fraction is truncated toward zero.
-   * <p>
-   * The token of a parsed number is read once. Gson's {@code LazilyParsedNumber} would parse it again on every call, and a
-   * fraction costs it two failed parses before it reaches a {@code BigDecimal}.
-   *
-   * @throws NumberFormatException when the number is NaN or outside the long range
-   */
-  static long toLong(final Number number) {
-    if (number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte)
-      return number.longValue();
-
-    if (number instanceof LazilyParsedNumber) {
-      // THE COMMON CASE: A PLAIN INTEGER TOKEN. parseLong() REFUSES THE ONE THAT DOES NOT FIT
-      final String token = number.toString();
-      if (isIntegerToken(token))
-        return Long.parseLong(token);
-    }
-
-    // refuses NaN, the infinities and a magnitude far beyond the range without expanding it (1e999999999 is a few bytes of text)
+    // The bounds are open and one past the range: a fraction that truncates to a bound (2147483647.5) is still an int, as it was
+    // before the range check. A double holds every whole number around the range exactly, so nothing outside it gets through
     final double magnitude = number.doubleValue();
-    if (!(magnitude >= -0x1p63 && magnitude <= 0x1p63))
-      throw new NumberFormatException("The number is outside the long range");
-
-    if (number instanceof Double || number instanceof Float) {
-      // a double holds 2^63 exactly, so the comparison is exact
-      if (magnitude == 0x1p63)
-        throw new NumberFormatException("The number is outside the long range");
-      return (long) magnitude;
-    }
-
-    // next to the bounds a double is too coarse to decide (9223372036854775807.5 rounds to 2^63): the digits do
-    final BigInteger integral;
-    if (number instanceof final BigInteger big)
-      integral = big;
-    else {
-      final BigDecimal decimal = number instanceof final BigDecimal big ? big : new BigDecimal(number.toString());
-      if (decimal.signum() == 0 || decimal.precision() - decimal.scale() <= 0)
-        // ONLY A FRACTION: toBigInteger() WOULD DIVIDE BY A POWER OF TEN AS LONG AS THE EXPONENT SAYS (1e-999999999)
-        return 0L;
-      integral = decimal.toBigInteger();
-    }
-    if (integral.bitLength() > 63)
-      throw new NumberFormatException("The number is outside the long range");
-    return integral.longValue();
-  }
-
-  /** Whether {@code Long.parseLong()} reads the token, its range aside: an optional sign and digits, as a string value may spell them. */
-  private static boolean isIntegerToken(final String token) {
-    final int length = token.length();
-    int i = length > 0 && (token.charAt(0) == '-' || token.charAt(0) == '+') ? 1 : 0;
-    if (i == length)
-      return false;
-    for (; i < length; i++) {
-      final char c = token.charAt(i);
-      if ((c < '0' || c > '9') && !Character.isDigit(c))
-        return false;
-    }
-    return true;
+    if (!(magnitude > Integer.MIN_VALUE - 1.0 && magnitude < Integer.MAX_VALUE + 1.0))
+      throw new NumberFormatException("The number is outside the int range");
+    return number.intValue();
   }
 
   /**
@@ -365,12 +303,12 @@ public class JSONObject implements Map<String, Object> {
   /**
    * Returns the long value of the property with the given name.
    *
-   * @throws JSONException if the property is not found, is null, is not a number, or is a number outside the {@code long} range.
+   * @throws JSONException if the property is not found or is null.
    */
   public long getLong(final String name) {
     final JsonElement value = getNotNullElement(name);
     try {
-      return toLong(value.getAsNumber());
+      return value.getAsNumber().longValue();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(name, "long", value, e);
     }

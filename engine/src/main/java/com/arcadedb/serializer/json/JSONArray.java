@@ -252,8 +252,10 @@ public class JSONArray implements Iterable<Object> {
   public int getInt(final int i) {
     final JsonElement value = getNotNullElement(i);
     try {
-      // A NUMBER outside the int range is refused rather than read as its low 32 bits, as JSONObject.getInt() does
-      return value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber() ? JSONObject.toInt(value.getAsNumber()) : value.getAsInt();
+      // A number outside the int range is refused rather than read as its low 32 bits, as JSONObject.getInt() does
+      if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber())
+        return JSONObject.toInt(value.getAsNumber());
+      return value.getAsInt();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(i, "int", value, e);
     }
@@ -267,8 +269,7 @@ public class JSONArray implements Iterable<Object> {
   public long getLong(final int i) {
     final JsonElement value = getNotNullElement(i);
     try {
-      // as getInt(): a NUMBER outside the long range is refused rather than read as its low 64 bits
-      return value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber() ? JSONObject.toLong(value.getAsNumber()) : value.getAsLong();
+      return value.getAsLong();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(i, "long", value, e);
     }
