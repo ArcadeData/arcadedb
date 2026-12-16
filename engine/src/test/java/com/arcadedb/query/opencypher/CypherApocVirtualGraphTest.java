@@ -561,6 +561,12 @@ class CypherApocVirtualGraphTest {
       try (final ResultSet rs = database.query("sql", "SELECT v.p AS p FROM H")) {
         assertThat(((Number) rs.next().getProperty("p")).intValue()).isEqualTo(7);
       }
+
+      // the same link written by openCypher: the node created by the first CREATE is a stored record, not a virtual one
+      database.transaction(() -> database.command("opencypher", "CREATE (a:T {p: 8}) CREATE (b:H {name: 'c', v: a})").close());
+      try (final ResultSet rs = database.query("sql", "SELECT v.p AS p FROM H WHERE name = 'c'")) {
+        assertThat(((Number) rs.next().getProperty("p")).intValue()).isEqualTo(8);
+      }
     }
   }
 }
