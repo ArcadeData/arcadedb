@@ -138,7 +138,7 @@ Behavior to preserve:
 
 Done when: `TransactionIndexContext` does not import `LSMVectorIndex`, and the vector transaction tests pass.
 
-### 1.3 Columnar manager and fence reads without a cast (after PR #15533)
+### 1.3 Columnar manager and fence reads without a cast
 
 19 call sites cast to `LocalDatabase` only to call `getColumnarIndexManager()`. Declare it on `DatabaseInternal`;
 `ServerDatabase` and `RaftReplicatedDatabase` delegate. Sites that handle a missing manager today keep doing so.
@@ -195,7 +195,7 @@ The parent carries `parent-issue`; the others are its sub-issues. All carry `eng
 | 0.2 | #15586 | Census: engine packages must not gain new layering violations | enhancement | 27.1.1 | |
 | 1.1 | #15587 | WAL apply: components react to applied pages instead of type checks in TransactionManager | enhancement, storage | 27.2.1 | |
 | 1.2 | #15588 | Commit replay: batch replay on IndexInternal instead of LSMVectorIndex checks | enhancement, vector | 27.2.1 | |
-| 1.3 | #15589 | Read the columnar index manager and the fence state without casting to LocalDatabase | enhancement, facets | 27.2.1 | PR #15533 |
+| 1.3 | #15589 | Read the columnar index manager and the fence state without casting to LocalDatabase | enhancement, facets | 27.2.1 | |
 | 2.1 | #15590 | Time-series: idle shard threads should end | enhancement, timeseries, concurrency | 27.2.1 | |
 | 2.2 | #15591 | Vector: one shared scheduler for inactivity rebuilds | enhancement, vector, concurrency | 27.2.1 | #13737, #13954, #14413, PR #15132 |
 | 3 | #15592 | Split LSMVectorIndex (design first) | enhancement, vector | none | 1.1, 1.2, 2.2 and the vector work |
