@@ -1090,6 +1090,14 @@ public class Console {
         flushOutput();
     }
 
+    /**
+     * The number of characters the statement splitter has gone through so far, so a test can tell how much text {@code load} made
+     * it parse, which the clock cannot say reliably.
+     */
+    long parsedCharacters() {
+        return parser.getExaminedCharacters();
+    }
+
     private void executeLoad(final String fileName) throws IOException {
         checkIsEmpty("File name", fileName);
 
@@ -1125,6 +1133,10 @@ public class Console {
         // RATHER THAN RELATIVE TO A BUFFER THAT RESTARTS AFTER EVERY EXECUTED STATEMENT (ISSUE #6439)
         int fileLineNumber = 0;
         int pendingStartLine = 1;
+        // TELLS WHEN pending CAN END A STATEMENT, EXAMINING EVERY CHARACTER ONCE. PARSING THE WHOLE OF pending AGAIN AT EVERY LINE
+        // COST THE SQUARE OF THE LENGTH OF A STATEMENT THAT SPANS MANY LINES: 16,000 LINES TOOK ABOUT A MINUTE (ISSUE #14443).
+        // ONE PER CALL, SO THE load OF A SCRIPT RUN FROM THIS SCRIPT HAS ITS OWN
+        final TerminalParser.StatementEndScanner statementEnd = parser.newStatementEndScanner();
 
         try (final BufferedReader bufferedReader = new BufferedReader(new FileReader(file, DatabaseFactory.getDefaultCharset()))) {
             while (bufferedReader.ready()) {
@@ -1140,6 +1152,13 @@ public class Console {
 
                 pending.append(line).append('\n');
 
+                // THE SCANNER SAYS NO EXACTLY WHEN THE PARSE BELOW WOULD FIND AN OPEN COMMENT, AN UNCLOSED BRACE OR AN UNTERMINATED
+                // LAST STATEMENT, I.E. WHEN THE NEXT LINE IS NEEDED ANYWAY: pending IS PARSED ONCE, WHEN IT CAN END A STATEMENT, SO
+                // A STATEMENT STILL RUNS AS SOON AS ITS LAST LINE IS READ AND pending IS STILL EMPTIED AT THE END OF EVERY STATEMENT
+                if (!statementEnd.mayEndStatement(pending)) {
+                    byteReadFromFile += line.length() + 1;
+                    continue;
+                }
                 final ParsedLine parsedLine = parser.parse(pending.toString(), 0);
                 if (parser.isBlockCommentOpen() || parser.getUnbalancedBraceOffset() >= 0) {
                     // THE COMMENT OR THE JSON OBJECT CONTINUES ON THE NEXT LINE
@@ -1172,6 +1191,7 @@ public class Console {
                 }
 
                 pending.setLength(0);
+                statementEnd.reset();
                 execute(parsedLine, true, pendingStartLine - 1);
 
                 ++executedLines;
