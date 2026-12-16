@@ -6861,19 +6861,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * gives: on this backend a resident location IS a live vector, and {@code size()} is O(1) where the popcount
    * walks every allocated chunk.
    * <p>
-   * Summed as a {@code long} and saturated rather than added as two {@code int}s. Only an index of more than two
-   * billion vectors could overflow, which is not reachable today, but the direction the overflow takes is what
-   * makes the guard worth its two lines: a wrapped sum reads as negative, a negative scope reads as "too small to
-   * bother queueing", and the build that skipped the permit would be the largest one this class can produce -
-   * exactly the case the permit exists for.
+   * Saturated to {@code Integer.MAX_VALUE} and floored at zero: a negative scope would read as "too small to bother
+   * queueing", and the build that skipped the permit would be the largest one this class can produce - exactly the
+   * case the permit exists for.
    */
   private int rebuildScopeSize() {
-    // The larger of the two, not their sum: a vector that is still in the delta buffer is persisted and located already (the buffer
-    // is a view of the located vectors no graph has absorbed yet), so after an ingest with no graph the sum counted every vector
-    // twice and the heap gate refused, or cut the cache of, a build that fits
-    // The delta buffer is read FIRST: a batch locates a vector before it queues it (putBatchUnderLock), and the located set only grows, so
-    // whatever the buffer held when it was read is located by the time the located count is read. Read the other way round, a batch
-    // that landed between the two reads was in the buffer and not in the count, and the larger of the two undercounted it
+    // The larger of the two, not their sum: every entry of the delta buffer names a vector that is located already (put() and
+    // putBatchUnderLock() locate it before they queue it, under the write lock), so after an ingest with no graph the sum counted
+    // each vector twice and the heap gate refused, or cut the cache of, a build that fits (issue #14514).
+    // The buffer is read FIRST: what it held then is located by the time the located count is read, so a batch landing between
+    // the two reads is counted. A delete in that window only lowers the count, as it lowers what the build walks.
     final long delta = Math.max(deltaVectors.size(), 0);
     final long scope = Math.max(Math.max(vectorIndex().size(), 0), delta);
     return (int) Math.min(scope, Integer.MAX_VALUE);
