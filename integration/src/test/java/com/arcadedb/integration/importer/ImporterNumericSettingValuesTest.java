@@ -61,6 +61,39 @@ class ImporterNumericSettingValuesTest {
     assertThatThrownBy(() -> parse("commitEvery", "99999999999")).hasMessageContaining("Invalid value '99999999999' for -commitEvery");
   }
 
+  /**
+   * The expected counts are long, and the OrientDB importer sizes its RID map with them: cast to int, 99999999999 wrapped to
+   * 1215752191 and 3000000000 to a negative size. The map is sized with a bounded count instead.
+   */
+  @Test
+  void anExpectedCountBeyondAnIntDoesNotWrapWhereItSizesTheRidMap() {
+    final long expected = parse("expectedVertices", "99999999999").expectedVertices;
+
+    assertThat(OrientDBImporter.expectedIndexEntries(expected)).isEqualTo(OrientDBImporter.MAX_EXPECTED_INDEX_ENTRIES);
+    assertThat(OrientDBImporter.expectedIndexEntries(parse("expectedEdges", "3000000000").expectedEdges)).isEqualTo(
+        OrientDBImporter.MAX_EXPECTED_INDEX_ENTRIES);
+    // TEN BYTES FOR EACH EXPECTED VERTEX AND EACH EXPECTED EDGE, IN ONE BUFFER WHOSE SIZE IS AN int
+    assertThat(OrientDBImporter.MAX_EXPECTED_INDEX_ENTRIES * 10L * 2).isLessThanOrEqualTo(Integer.MAX_VALUE);
+    assertThat(OrientDBImporter.expectedIndexEntries(1_000)).isEqualTo(1_000);
+    assertThat(OrientDBImporter.expectedIndexEntries(0)).isZero();
+  }
+
+  /** -1 is the CSV parser's own "no limit" for the length of a value, which the analysis and the load both hand it as written. */
+  @Test
+  void maxPropertySizeKeepsAcceptingTheNoLimitValue() {
+    assertThat(parse("maxPropertySize", "-1").getIntValue("maxPropertySize", 0)).isEqualTo(-1);
+    assertThatThrownBy(() -> parse("maxPropertySize", "-2")).hasMessageContaining("Invalid value '-2' for -maxPropertySize");
+  }
+
+  @Test
+  void theVectorIndexSettingsAreCheckedToo() {
+    for (final String name : new String[] { "m", "beamWidth" }) {
+      assertThatThrownBy(() -> parse(name, "abc")).hasMessage("Invalid value 'abc' for -" + name + ": it must be a whole number");
+      assertThatThrownBy(() -> parse(name, "-1")).hasMessageContaining("Invalid value '-1' for -" + name);
+      assertThat(parse(name, " 16 ").getIntValue(name, 0)).isEqualTo(16);
+    }
+  }
+
   @Test
   void validValuesAreStillTaken() {
     final ImporterSettings settings = parse("commitEvery", "100");
