@@ -116,6 +116,20 @@ class CypherPointFieldNamesCaseIssue15385Test extends TestHelper {
     }
   }
 
+  /**
+   * The ceiling of the heuristic: a plain map with the shape of a point (a non-null crs and numeric coordinates) cannot be told from
+   * one, and answers its point fields in any letter case. A map without the shape keeps case-sensitive keys.
+   */
+  @Test
+  void aPlainMapShapedLikeAPointAnswersItsPointFieldsInAnyLetterCase() {
+    assertThat(value("{x: 1, y: 2, crs: 'cartesian'}.X")).isEqualTo(1L);
+    assertThat(value("{x: 1, y: 2, crs: 'cartesian'}['Y']")).isEqualTo(2L);
+    // a key that names no point field keeps its case, shape or not
+    assertThat(value("{x: 1, y: 2, crs: 'cartesian', name: 'a'}.NAME")).isNull();
+    // no crs, no point shape
+    assertThat(value("{x: 1, y: 2, crs: null}.X")).isNull();
+  }
+
   @Test
   void anExactKeyWithANullValueIsNotReplacedByTheLowerCaseKey() {
     assertThat(value("{x: 1, y: 2, crs: 'cartesian', X: null}.X")).isNull();
