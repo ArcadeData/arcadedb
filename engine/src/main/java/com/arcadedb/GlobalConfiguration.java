@@ -1009,6 +1009,26 @@ public enum GlobalConfiguration {
   OPENCYPHER_PLAN_CACHE("arcadedb.opencypher.planCache", SCOPE.DATABASE,
       "Maximum number of OpenCypher execution plans to keep in cache (frequency-based eviction)", Integer.class, 300),
 
+  OPENCYPHER_PERIODIC_JOB_THREADS("arcadedb.opencypher.periodic.jobThreads", SCOPE.JVM,
+      """
+      Threads of the JVM-wide pool that runs the background jobs of apoc.periodic.submit, repeat and countdown, so a long \
+      statement of a job never occupies a query or an async worker. Read once, at the pool's lazy initialization. \
+      0 = available cores (min 2). Default is 2""",
+      Integer.class, 2),
+
+  OPENCYPHER_PERIODIC_MAX_JOBS("arcadedb.opencypher.periodic.maxJobs", SCOPE.JVM,
+      """
+      Maximum number of background jobs (apoc.periodic.submit, repeat and countdown) a database holds at a time, finished \
+      ones included until they are cancelled or a new job needs the room. A call that would go past it is refused. \
+      Default is 100""",
+      Integer.class, 100),
+
+  OPENCYPHER_PERIODIC_MIN_RATE_SECONDS("arcadedb.opencypher.periodic.minRateSeconds", SCOPE.JVM,
+      """
+      Smallest rate, in seconds, of apoc.periodic.repeat and smallest delay of apoc.periodic.countdown. A statement given \
+      a shorter one is refused, so a query cannot flood the server with background runs. Default is 1""",
+      Integer.class, 1),
+
   OPENCYPHER_BULK_CREATE_BATCH_SIZE("arcadedb.opencypher.bulkCreateBatchSize", SCOPE.DATABASE,
       """
       Batch size for bulk CREATE operations. When a CREATE follows an UNWIND producing multiple rows, records are accumulated and created in batches to reduce transaction overhead. \
