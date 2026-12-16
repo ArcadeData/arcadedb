@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
@@ -92,7 +93,7 @@ public class ChainedPropertyAccessExpression implements PropertyReadExpression {
 
     // Handle Map types
     if (baseValue instanceof Map) {
-      return ((Map<?, ?>) baseValue).get(propertyName);
+      return CypherPointFunction.readField((Map<?, ?>) baseValue, propertyName);
     }
 
     // Handle Result types

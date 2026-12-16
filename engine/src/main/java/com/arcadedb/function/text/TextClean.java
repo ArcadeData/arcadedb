@@ -21,6 +21,7 @@ package com.arcadedb.function.text;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.text.Normalizer;
+import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
@@ -61,6 +62,6 @@ public class TextClean extends AbstractTextFunction {
     final String spelled = text.replace("Ä", "Ae").replace("Ü", "Ue").replace("Ö", "Oe").replace("ä", "ae").replace("ü", "ue")
         .replace("ö", "oe").replace("ß", "ss");
     final String decomposed = Normalizer.normalize(spelled, Normalizer.Form.NFD);
-    return NOT_ALPHANUMERIC.matcher(MARKS.matcher(decomposed).replaceAll("")).replaceAll("").toLowerCase();
+    return NOT_ALPHANUMERIC.matcher(MARKS.matcher(decomposed).replaceAll("")).replaceAll("").toLowerCase(Locale.ROOT);
   }
 }

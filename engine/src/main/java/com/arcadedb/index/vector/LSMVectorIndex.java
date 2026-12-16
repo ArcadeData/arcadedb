@@ -7113,8 +7113,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * How many vectors a from-scratch build would walk right now: the live persisted set plus whatever is still
-   * only in the delta buffer.
+   * How many vectors a from-scratch build would walk right now: the live persisted set, or the delta buffer when that is larger
+   * (the buffer holds vectors that are located already, so it is never added to the live set).
    * <p>
    * Deliberately not {@link #inactivityRebuildScopeSize()}, which answers 0 whenever nothing is persisted next to
    * the index so that a first build is never gated by the "is a rebuild worth it" policy. The question here is
@@ -7125,14 +7125,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * gives: on this backend a resident location IS a live vector, and {@code size()} is O(1) where the popcount
    * walks every allocated chunk.
    * <p>
-   * Summed as a {@code long} and saturated rather than added as two {@code int}s. Only an index of more than two
-   * billion vectors could overflow, which is not reachable today, but the direction the overflow takes is what
-   * makes the guard worth its two lines: a wrapped sum reads as negative, a negative scope reads as "too small to
-   * bother queueing", and the build that skipped the permit would be the largest one this class can produce -
-   * exactly the case the permit exists for.
+   * Saturated to {@code Integer.MAX_VALUE} and floored at zero: a negative scope would read as "too small to bother
+   * queueing", and the build that skipped the permit would be the largest one this class can produce - exactly the
+   * case the permit exists for.
    */
   private int rebuildScopeSize() {
-    final long scope = (long) Math.max(vectorIndex().size(), 0) + Math.max(deltaVectors.size(), 0);
+    // The larger of the two, not their sum: every entry of the delta buffer names a vector that is located already (put() and
+    // putBatchUnderLock() locate it before they queue it, under the write lock), so after an ingest with no graph the sum counted
+    // each vector twice and the heap gate refused, or cut the cache of, a build that fits (issue #14514).
+    // The buffer is read FIRST: what it held then is located by the time the located count is read, so a batch landing between
+    // the two reads is counted. A delete in that window only lowers the count, as it lowers what the build walks.
+    final long delta = Math.max(deltaVectors.size(), 0);
+    final long scope = Math.max(Math.max(vectorIndex().size(), 0), delta);
     return (int) Math.min(scope, Integer.MAX_VALUE);
   }
 
@@ -8050,10 +8054,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         quantized[i] = 0;
       }
     } else {
-      final float range = max - min;
+      // In double, as vector.quantizeInt8 computes it (issue #13597): max - min of two finite floats can overflow a float
+      // (-3e38 .. 3e38), which stored every component as the code of the minimum
+      final double range = (double) max - min;
       for (int i = 0; i < vector.length; i++) {
-        final float normalized = (vector[i] - min) / range; // [0, 1]
-        final int scaled = Math.round(normalized * 255.0f); // [0, 255]
+        final double normalized = ((double) vector[i] - min) / range; // [0, 1]
+        final int scaled = (int) Math.round(normalized * 255.0); // [0, 255]
         final byte shifted = (byte) (scaled - 128); // [-128, 127]
         quantized[i] = shifted;
       }

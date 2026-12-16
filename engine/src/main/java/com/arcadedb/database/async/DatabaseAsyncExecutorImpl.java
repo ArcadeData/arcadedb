@@ -1482,6 +1482,17 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
   @Override
   public boolean waitCompletion(long timeout) {
+    // REFUSED, not attempted, when the caller is one of this executor's own workers (a task, a record callback, the
+    // executor-wide onOk/onError): the marker below is queued on every worker, this one included, and the only consumer of a
+    // worker's queue is that worker. Without a bound the call parked this worker for good - a worker lost for the life of the
+    // process, and a database whose close had to give up on it - and with one it always waited the whole timeout and answered
+    // false. LocalDatabase.waitForAsyncCompletion() and quiesceWorkers() refuse for the same reason.
+    if (isCurrentThreadOneOfMyWorkers())
+      throw new NeedRetryException(
+          "Cannot wait for the asynchronous executor of database '" + database.getName()
+              + "' from one of its own worker threads (a task, a callback, onOk or onError): the wait would never end. "
+              + "Wait from outside the asynchronous executor");
+
     if (timeout <= 0)
       timeout = Long.MAX_VALUE;
     final long beginTime = System.currentTimeMillis();
@@ -2100,9 +2111,15 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       // type had been scanned.
       final AtomicReference<Throwable> firstError = new AtomicReference<>();
 
+      // ONE SCAN, ONE STOP (#14456): a callback that returns false ends the scan of the type, not only the scan of the
+      // bucket it was reading. Each bucket is scanned by the worker that owns it, all of them at the same time, so without
+      // this every other bucket went on delivering records to a callback that had already asked to stop. Shared by every
+      // bucket task like firstError, so a task queued after the stop returns before it loads a page.
+      final AtomicBoolean stopped = new AtomicBoolean();
+
       for (final Bucket b : buckets) {
         final int slot = getSlot(b.getFileId());
-        scheduleTask(slot, new DatabaseAsyncScanBucket(semaphore, callback, errorRecordCallback, b, firstError), true,
+        scheduleTask(slot, new DatabaseAsyncScanBucket(semaphore, callback, errorRecordCallback, b, firstError, stopped), true,
             backPressurePercentage);
       }
 

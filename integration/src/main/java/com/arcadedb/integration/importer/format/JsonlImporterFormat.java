@@ -41,6 +41,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract.NULL_STRATEGY;
 import com.arcadedb.integration.exporter.format.JsonlExporterFormat;
@@ -184,6 +185,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    */
   private JSONObject importedSchema;
 
+  /** The property defaults of the schema line, set after the records by {@link #restoreDeferredDefaults} (issue #14642). */
+  private final List<DeferredDefault> deferredDefaults = new ArrayList<>();
+
+  private record DeferredDefault(String type, String property, Object value) {
+  }
+
   @Override
   public void load(SourceSchema sourceSchema,
       EntityType entityType,
@@ -233,6 +240,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       discardStagedRecord();
       timeSeriesSamplesSinceCommit = 0;
       importedSchema = null;
+      deferredDefaults.clear();
 
       // A transaction already active although the import owns it is the importer's own ambient one, not the caller's: adopted
       // as the loop's, as it always was, rather than nested under (a TIMESERIES type's creation nests transactions of its own,
@@ -339,6 +347,10 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // Every RID mapping is known by now, so this is the only point where they can be reliably fixed up.
       reconcileUnresolvedLinks(database, context, skipOnRowError, ownsTransaction, txOpen, ownTx);
 
+      // After every record, as the members below: a default is a rule for the records written from now on, not a value of the
+      // records the export holds (issue #14642)
+      restoreDeferredDefaults(database, context);
+
       // LAST, after every record has landed and every forward link has been reconciled - see the field comment on
       // importedSchema for why these five members cannot be restored alongside the types (issue #7886).
       restoreSchemaMembers(database, context);
@@ -353,9 +365,11 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // what keeps a partial import from masquerading as a successful one, and a transaction that is not the loop's own - the
       // caller's - is left alone
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+      restoreDeferredDefaultsAfterFailure(database, context, e);
       throw e;
     } catch (final ClassNotFoundException e) {
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+      restoreDeferredDefaultsAfterFailure(database, context, e);
       throw new RuntimeException(e);
     }
     context.lastLapOn = System.currentTimeMillis();
@@ -366,19 +380,39 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     return exportedBuckets >= 0 ? builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)) : builder;
   }
 
+  /** Whether loadSchema() creates a type of this exported kind: a case added to its creation switch is added here too. */
+  private static boolean isTypeKind(final String typeType) {
+    return switch (typeType) {
+      case "v", "e", "d", "t" -> true;
+      default -> false;
+    };
+  }
+
   private void loadSchema(DatabaseInternal database,
       ImporterContext context,
       ImporterSettings settings,
       JSONObject importedSchema) {
 
     logger.logLine(2, "Loading schema... ");
-    var databaseSchema = database.getSchema();
-    var importedSettings = importedSchema.getJSONObject("settings");
+    final var databaseSchema = database.getSchema();
+    final var importedSettings = importedSchema.getJSONObject("settings");
+    final var types = importedSchema.getJSONObject("types");
+
+    // Everything that can refuse the schema line without changing anything is checked before its first change (issue #14644): a
+    // schema change is not part of the transaction the refusal rolls back, so the settings and the types made before a refusal
+    // stayed behind. A type the database already has is refused with the error its creation gives
+    final ZoneId zoneId = ZoneId.of(importedSettings.getString("zoneId"));
+    for (final String typeName : types.keySet()) {
+      if (databaseSchema.existsType(typeName))
+        throw new TypeAlreadyExistsException(typeName);
+      final String typeType = types.getJSONObject(typeName).getString("type");
+      if (!isTypeKind(typeType))
+        throw new IllegalStateException("Unexpected value: " + typeType);
+    }
+
     databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
     databaseSchema.setDateTimeFormat(importedSettings.getString("dateTimeFormat"));
-    databaseSchema.setZoneId(ZoneId.of(importedSettings.getString("zoneId")));
-
-    var types = importedSchema.getJSONObject("types");
+    databaseSchema.setZoneId(zoneId);
 
     //create types
     types.keySet()
@@ -404,6 +438,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
             // A TIMESERIES type is exported as "t" and had no case here at all, so the switch's default threw and
             // the whole import aborted at the schema line - not a partial restore, no restore (issue #7032).
             case "t" -> createTimeSeriesType(databaseSchema, typeName, type);
+            // Not reached: the check before the first change refused it (see isTypeKind, which lists the same cases)
             default -> throw new IllegalStateException("Unexpected value: " + typeType);
           };
 
@@ -469,7 +504,15 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                           + "property under it", typeName, propertyName, propertyName);
                   return;
                 }
+                // A DEFAULT is set after the records (issue #14642): set now, each record save applies it to a record the export holds
+                // without the property, and a sysdate() default stores the time of the import. A MANDATORY property keeps it now: a
+                // record without the property is not valid, and the default lets the import take it as it did before
+                final boolean deferDefault = property.has("default") && !property.getBoolean("mandatory", false);
+                final Object deferredDefault = deferDefault ? property.remove("default") : null;
                 docType.createProperty(propertyName, property);
+                // Collected once the property exists, so the list names only properties this import created
+                if (deferDefault)
+                  deferredDefaults.add(new DeferredDefault(typeName, propertyName, deferredDefault));
               });
 
         });
@@ -616,6 +659,42 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     // final report: the types this import created, not every type of the target database (issue #11197)
     for (final String typeName : types.keySet())
       logger.logLine(2, " - Created type %s: %s", typeName, databaseSchema.getType(typeName).toJSON());
+  }
+
+  /**
+   * A refused default is a warning, as a refused schema member is in {@link #restoreSchemaMembers}: every record is in by now, and the
+   * property keeps the rest of its definition.
+   */
+  private void restoreDeferredDefaults(final DatabaseInternal database, final ImporterContext context) {
+    final Schema schema = database.getSchema();
+    for (final DeferredDefault deferred : deferredDefaults)
+      try {
+        if (schema.existsType(deferred.type()) && schema.getType(deferred.type()).existsProperty(deferred.property()))
+          schema.getType(deferred.type()).getProperty(deferred.property()).setDefaultValue(deferred.value());
+      } catch (final RuntimeException e) {
+        context.warnings.incrementAndGet();
+        LogManager.instance().log(this, Level.WARNING, "Cannot restore the default %s of property '%s.%s': %s", e, deferred.value(),
+            deferred.type(), deferred.property(), e.getMessage());
+      }
+    deferredDefaults.clear();
+  }
+
+  /**
+   * An import that fails keeps the records of its earlier periodic commits and the properties it created: those properties get
+   * their DEFAULT back as well, or the schema would silently differ from the export's (issue #14642). Best effort: a failure
+   * here is attached to the one that stopped the import, which stays the one reported.
+   */
+  private void restoreDeferredDefaultsAfterFailure(final DatabaseInternal database, final ImporterContext context,
+      final Exception cause) {
+    if (deferredDefaults.isEmpty())
+      return;
+    try {
+      restoreDeferredDefaults(database, context);
+    } catch (final RuntimeException e) {
+      cause.addSuppressed(e);
+    } finally {
+      deferredDefaults.clear();
+    }
   }
 
   /**

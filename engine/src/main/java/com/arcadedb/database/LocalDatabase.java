@@ -1027,6 +1027,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
       final TransactionContext committing = current.getLastTransaction();
+      // before the commit runs its after-commit callbacks, which can begin and end this context again (issue #15389)
+      current.handStatementsToOuterTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
         final Binary result = committing.commit();
@@ -1042,16 +1044,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
         if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
           current.popIfNotLastTransaction();
-        // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). WRITTEN WITH THE INTERRUPT FLAG
-        // CLEARED AND HANDED BACK AFTER: A COMMIT CANCELLED IN ITS 2ND PHASE CARRIES THE FLAG OUT (#10416), AND A CHANNEL WRITTEN
-        // BY A THREAD WITH THE FLAG SET IS CLOSED UNDER THE WRITE
-        final boolean interrupted = Thread.interrupted();
-        try {
-          schema.saveConfigurationAtTransactionEnd();
-        } finally {
-          if (interrupted)
-            Thread.currentThread().interrupt();
-        }
+        // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). A COMMIT CANCELLED IN ITS 2ND PHASE
+        // CARRIES THE INTERRUPT FLAG OUT (#10416): THE SAVE CLEARS IT FOR ITSELF AND HANDS IT BACK (#13431)
+        schema.saveConfigurationAtTransactionEnd();
       }
 
       return null;
@@ -4856,6 +4851,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   private boolean closeSteps(final boolean drop, final boolean keepRegistration) {
+    try {
+      executeCallbacks(CALLBACK_EVENT.DB_CLOSING);
+    } catch (final Throwable e) {
+      LogManager.instance().log(this, Level.WARNING, "Error on executing the closing callbacks of database '%s'", e, name);
+    }
+
     // Graceful async drain FIRST, with the caller's interrupt flag INTACT so an interrupted caller bails
     // this wait fast; the warning distinguishes an interrupt from a real timeout.
     if (async != null) {
@@ -5392,6 +5393,20 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
   }
 
+  /**
+   * Removes the staging files ({@code <name>.<random>.tmp}) of the writes of {@code schema.json}, {@code schema.prev.json} and
+   * {@code configuration.json} that a process death or a power loss interrupted before their rename (#14337). Nothing else ever
+   * deletes them, so they piled up, one per interrupted write. Safe only here: the open holds the exclusive lock on
+   * {@code database.lck}, and no writer of these files of this instance exists before the open completes.
+   */
+  private void deleteInterruptedAtomicWrites() {
+    final int deleted = FileUtils.deleteAtomicWriteLeftovers(new File(databasePath), LocalSchema.SCHEMA_FILE_NAME,
+        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME);
+    if (deleted > 0)
+      LogManager.instance().log(this, Level.INFO, "Deleted %d temporary file(s) of interrupted writes from database '%s'", null,
+          deleted, name);
+  }
+
   /** Removes any {@code .pshadow} scratch file left behind by a snapshot window that a crash interrupted (#6075). */
   private void deleteOrphanSnapshotShadows() {
     final File[] orphans = new File(databasePath).listFiles(
@@ -5435,6 +5450,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // ORPHAN. ONLY A READ_WRITE OPEN DELETES IT: THAT IS THE ONE THAT NOW HOLDS THE EXCLUSIVE LOCK ON database.lck
         if (mode == ComponentFile.MODE.READ_WRITE)
           deleteOrphanCompactionTemporaries();
+
+        // #14337: THE STAGING FILES OF schema.json, schema.prev.json AND configuration.json WRITES A KILL INTERRUPTED. HERE, ONCE
+        // PER OPEN, AND NOT IN THE SCHEMA LOAD: A LOAD ALSO RUNS ON A LIVE DATABASE (HA FULL RELOAD), WHERE A WRITE CAN BE IN FLIGHT
+        if (mode == ComponentFile.MODE.READ_WRITE)
+          deleteInterruptedAtomicWrites();
 
         if (fileManager.getFiles().isEmpty())
           schema.create(mode);
