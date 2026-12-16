@@ -8942,11 +8942,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Refuses a query vector COSINE cannot score: the all-zero one (the similarity is undefined) and, under the same rule
-   * {@link #isUnscorable(float[])} applies to the indexed vectors, one whose squared norm the float cosine cannot hold
-   * (issue #11635).
+   * Refuses a query vector the similarity cannot score. Under COSINE: the all-zero one (the similarity is undefined) and, under
+   * the same rule {@link #isUnscorable(float[])} applies to the indexed vectors, one whose squared norm the float cosine cannot
+   * hold (issue #11635). Under DOT_PRODUCT: one whose squared norm overflows a float, which scored -Infinity or NaN against
+   * the indexed vectors (issue #15131). A zero query stays accepted under DOT_PRODUCT: it scores every vector the same, finitely.
    */
-  private void checkCosineQueryVector(final float[] queryVector) {
+  private void checkQueryVector(final float[] queryVector) {
     if (metadata.similarityFunction == VectorSimilarityFunction.DOT_PRODUCT && !VectorUtils.hasDotProductScorableNorm(queryVector))
       throw new IllegalArgumentException("Query vector magnitude is outside the range DOT_PRODUCT can score: its squared norm "
           + "must not exceed the largest float");
@@ -8969,7 +8970,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
   boolean isUnscorable(final float[] vector) {
     return switch (metadata.similarityFunction) {
       case COSINE -> !VectorUtils.hasCosineScorableNorm(vector);
-      case DOT_PRODUCT -> VectorUtils.isZeroVector(vector) || !VectorUtils.hasDotProductScorableNorm(vector);
+      case DOT_PRODUCT -> !VectorUtils.isDotProductScorable(vector);
       case EUCLIDEAN -> false;
     };
   }
@@ -8977,7 +8978,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
   boolean isUnscorable(final VectorFloat<?> vector) {
     return switch (metadata.similarityFunction) {
       case COSINE -> !VectorUtils.hasCosineScorableNorm(vector);
-      case DOT_PRODUCT -> VectorUtils.isZeroVector(vector) || !VectorUtils.hasDotProductScorableNorm(vector);
+      case DOT_PRODUCT -> !VectorUtils.isDotProductScorable(vector);
       case EUCLIDEAN -> false;
     };
   }
@@ -10766,7 +10767,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           throw new IllegalArgumentException("Query vector components must be finite numbers: got " + component);
 
       // Check if query vector is all zeros (would cause NaN with cosine similarity)
-      checkCosineQueryVector(queryVector);
+      checkQueryVector(queryVector);
 
       // Issue #6531 follow-up: k == 0 is a valid "no results wanted" request, but letting it reach
       // GraphSearcher.search() with topK == 0 throws a NullPointerException deep inside JVector's
@@ -11408,7 +11409,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         throw new IllegalArgumentException(
             "Query vector dimension " + queryVector.length + " does not match index dimension " + metadata.dimensions);
 
-      checkCosineQueryVector(queryVector);
+      checkQueryVector(queryVector);
 
       // What this search can answer from memory, before it loads or builds anything (issue #13296)
       final ImmutableGraphIndex fromMemory = graphAnsweringFromMemory();
@@ -12236,7 +12237,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             "Query vector dimension " + queryVector.length + " does not match index dimension " + metadata.dimensions);
 
       // Check if query vector is all zeros (would cause NaN with cosine similarity)
-      checkCosineQueryVector(queryVector);
+      checkQueryVector(queryVector);
 
       // Issue #6531 follow-up: see findNeighborsFromVector's matching short-circuit - k == 0 must not
       // reach GraphSearcher.search() with topK == 0, which NPEs inside JVector's reranking.
