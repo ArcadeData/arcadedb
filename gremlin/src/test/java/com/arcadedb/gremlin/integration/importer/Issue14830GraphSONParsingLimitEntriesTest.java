@@ -112,6 +112,29 @@ class Issue14830GraphSONParsingLimitEntriesTest {
     }
   }
 
+  /** JSON can spell a member name with an escape: the edges across the cut are found in the parsed line, not in its text. */
+  @Test
+  void anEscapedMemberNameIsStillAnEdgeList() throws Exception {
+    final String databasePath = "target/databases/test-import-14830-rids-escaped";
+    final File source = sourceFile("14830-rids-escaped", """
+        {"id":"#1:0","label":"Person","in\\u0045":{"knows":[{"id":"#9:1","outV":"#1:2"}]},"out\\u0045":{"knows":[{"id":"#9:0","inV":"#1:1"}]}}
+        {"id":"#1:1","label":"Person","inE":{"knows":[{"id":"#9:0","outV":"#1:0"}]}}
+        {"id":"#1:2","label":"Person","outE":{"knows":[{"id":"#9:1","inV":"#1:0"}]}}
+        """);
+
+    final Database db = freshDatabase(databasePath);
+    try {
+      final Map<String, Object> report = load(db, source, 1);
+
+      assertThat(db.countType("Person", true)).isEqualTo(1);
+      assertThat(edges(db)).isZero();
+      // ONE OUTGOING TO #1:1 AND ONE INCOMING FROM #1:2, BOTH PAST THE LIMIT
+      assertThat(report.get("skippedEdges")).isEqualTo(2L);
+    } finally {
+      cleanUp(db, databasePath, source);
+    }
+  }
+
   @Test
   void blankLinesDoNotCountTowardsTheLimit() throws Exception {
     final String databasePath = "target/databases/test-import-14830-blank";

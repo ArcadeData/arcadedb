@@ -149,12 +149,9 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
 
     long dropped = 0;
     for (int n = 0; n < lines.size(); n++) {
-      final String line = lines.get(n);
-      final boolean hasIncoming = line.contains("\"inE\"");
-      if (!hasIncoming && !line.contains("\"outE\""))
-        continue;
-
-      final JSONObject vertex = new JSONObject(line);
+      // THE KEYS ARE LOOKED UP IN THE PARSED LINE, NOT IN ITS TEXT: JSON CAN SPELL A NAME WITH A UNICODE ESCAPE, AND AN inE
+      // ENTRY THAT IS MISSED HERE FAILS THE WHOLE IMPORT
+      final JSONObject vertex = new JSONObject(lines.get(n));
 
       // AN OUTGOING EDGE TO A VERTEX THAT WAS NOT READ: ITS inE ENTRY WAS NOT READ EITHER, SO IT IS COUNTED HERE ONLY
       final JSONObject outEdges = vertex.getJSONObject("outE", null);
@@ -169,7 +166,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
             }
         }
 
-      final JSONObject inEdges = hasIncoming ? vertex.getJSONObject("inE", null) : null;
+      final JSONObject inEdges = vertex.getJSONObject("inE", null);
       if (inEdges == null)
         continue;
 
