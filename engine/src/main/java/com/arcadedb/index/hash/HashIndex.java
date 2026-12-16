@@ -243,7 +243,7 @@ public class HashIndex implements IndexInternal {
           pendingEntries = values.size();
           for (final TransactionIndexContext.IndexKey value : values.values()) {
             if (value != null) {
-              if (unique && PendingIndexRemovals.removesWholeKey(value))
+              if (unique && PendingIndexRemovals.emptiesUniqueKey(value))
                 // ON A UNIQUE INDEX NOTHING SURVIVES A WHOLE-KEY REMOVAL: ANSWER BEFORE ALLOCATING THE FILTER
                 return EMPTY_CURSOR;
 
