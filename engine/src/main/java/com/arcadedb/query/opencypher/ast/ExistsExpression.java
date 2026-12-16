@@ -70,7 +70,8 @@ public class ExistsExpression implements Expression {
       return found > 0;
 
     if (CorrelatedSubqueryRunner.canRun(parsedSubquery)) {
-      try (final ResultSet resultSet = CorrelatedSubqueryRunner.run(parsedSubquery, result, context)) {
+      // One row decides the answer: the body is asked for one, not for a batch (issue #15425)
+      try (final ResultSet resultSet = CorrelatedSubqueryRunner.run(parsedSubquery, result, context, 1)) {
         return resultSet.hasNext();
       }
     }
