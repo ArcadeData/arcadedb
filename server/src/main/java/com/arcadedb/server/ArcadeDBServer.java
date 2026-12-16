@@ -1956,7 +1956,12 @@ public class ArcadeDBServer {
    * {@link #getDatabaseForClient} refuses it, so a client that picks a database from this listing must not be offered it.
    * <p>
    * Lock-free and without a look at the disk on each call, like {@link #isDatabaseOfServer}: the part not open is answered from
-   * the listing of the database directory kept in memory. Sorted by name, so a listing reads the same on every call and every start.
+   * the listing of the database directory kept in memory.
+   * <p>
+   * Sorted by name in natural {@link String} order (upper case before lower case), so a listing reads the same on every call and
+   * every start instead of in the order of a hash table, which changes when another database is created or dropped (issue #15066).
+   * The order is also what picks a default when a client names no database: the Gremlin {@code g} alias with no {@code graph}
+   * database and the Bolt fallback with no {@code arcadedb.bolt.defaultDatabase} take the first name of this set.
    */
   public Set<String> getAvailableDatabaseNames() {
     final DatabaseDirectoryNames names = databaseDirectoryNames;
