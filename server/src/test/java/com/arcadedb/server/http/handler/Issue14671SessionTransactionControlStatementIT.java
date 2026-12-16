@@ -21,7 +21,9 @@ package com.arcadedb.server.http.handler;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionManager;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -75,6 +77,41 @@ class Issue14671SessionTransactionControlStatementIT extends BaseGraphServerTest
 
     assertThat(post("/api/v1/commit/" + getDatabaseName(), "", session).statusCode()).isEqualTo(204);
     assertThat(keys(type)).containsExactly("after");
+  }
+
+  /**
+   * {@code SESSION CLOSE} unregisters the session and rolls its transaction back: no new transaction is begun on it, since
+   * nothing would ever end one.
+   */
+  @Test
+  void aSessionTheCommandClosedGetsNoNewTransaction() throws Exception {
+    final String type = "S14671";
+    final String sessionId = beginWith(type);
+    final HttpSessionManager manager = getServer(0).getHttpServer().getSessionManager();
+    final HttpSession session = manager.getSessionById(null, sessionId);
+    assertThat(session).isNotNull();
+
+    assertThat(command("sql", "INSERT INTO " + type + " SET k = 'before'", sessionId).statusCode()).isEqualTo(200);
+    assertThat(command("opencypher", "SESSION CLOSE", sessionId).statusCode()).isEqualTo(200);
+
+    assertThat(manager.isSessionRegistered(sessionId)).isFalse();
+    assertThat(session.transaction.isActive()).isFalse();
+    assertThat(keys(type)).isEmpty();
+  }
+
+  /** The transaction a COMMIT or ROLLBACK statement made the session go on in is the client's, as the one before it. */
+  @ParameterizedTest
+  @CsvSource({ "sql,COMMIT", "sql,ROLLBACK", "opencypher,COMMIT", "opencypher,ROLLBACK" })
+  void theNewTransactionIsClientManaged(final String language, final String statement) throws Exception {
+    final String sessionId = beginWith("M14671" + language + statement);
+    final HttpSession session = getServer(0).getHttpServer().getSessionManager().getSessionById(null, sessionId);
+    assertThat(session).isNotNull();
+
+    assertThat(command(language, statement, sessionId).statusCode()).isEqualTo(200);
+    assertThat(session.transaction.isActive()).isTrue();
+    assertThat(session.transaction.isClientManaged()).isTrue();
+
+    assertThat(post("/api/v1/rollback/" + getDatabaseName(), "", sessionId).statusCode()).isEqualTo(204);
   }
 
   private String beginWith(final String type) throws Exception {
