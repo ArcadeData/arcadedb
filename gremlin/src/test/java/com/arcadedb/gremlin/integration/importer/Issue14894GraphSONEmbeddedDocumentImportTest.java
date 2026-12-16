@@ -100,6 +100,18 @@ class Issue14894GraphSONEmbeddedDocumentImportTest {
   }
 
   @Test
+  void spacedStringIdsIntoDatabaseWithoutTheTypes() throws Exception {
+    // THE SAME FILE WITH A SPACE AFTER EVERY SEPARATOR, AS A PRODUCER THAT PRETTY-PRINTS ITS LINES WRITES IT: "@type", "Emb"
+    final String spaced = STRING_IDS.replace(",", ", ").replace("\":", "\": ");
+    assertThat(spaced).contains("\"@type\", \"Emb\"");
+    Files.writeString(HAND_WRITTEN.toPath(), spaced, StandardCharsets.UTF_8);
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.command("sql", "IMPORT DATABASE file://" + HAND_WRITTEN.getAbsolutePath());
+      assertPlainMaps(target);
+    }
+  }
+
+  @Test
   void stringIdsIntoDatabaseWithTheOuterTypeOnly() throws Exception {
     Files.writeString(HAND_WRITTEN.toPath(), STRING_IDS, StandardCharsets.UTF_8);
     try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {

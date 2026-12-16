@@ -211,8 +211,8 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
   static void plainMapsForMissingDocumentTypes(final List<String> lines, final DatabaseInternal database) {
     for (int n = 0; n < lines.size(); n++) {
       final String line = lines.get(n);
-      // A TYPED MAP WRITES ITS "@type" KEY FOLLOWED BY A COMMA; AN UNTYPED FILE HAS NO "@value" WRAPPERS AT ALL
-      if (!line.contains("\"@type\",") && (line.contains("\"@value\"") || !line.contains("\"@type\"")))
+      // A TYPED MAP WRITES ITS "@type" KEY AS A LIST ITEM, FOLLOWED BY A COMMA; AN UNTYPED FILE HAS NO "@value" WRAPPERS AT ALL
+      if (!hasTypeKeyAsListItem(line) && (line.contains("\"@value\"") || !line.contains("\"@type\"")))
         continue;
       final JSONObject element = new JSONObject(line);
       boolean changed = plainPropertyValues(element.getJSONObject("properties", null), true, database);
@@ -230,6 +230,23 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
       if (changed)
         lines.set(n, element.toString());
     }
+  }
+
+  /**
+   * Whether {@code line} holds the text {@code "@type"} followed by a comma, whitespace allowed in between: the key of a typed
+   * {@code g:Map}, whose {@code @value} is the flat list of its keys and values. The {@code "@type"} key of a typed value wrapper
+   * is followed by a colon instead, so the lines with no typed map are skipped without being parsed, whoever wrote the file.
+   */
+  static boolean hasTypeKeyAsListItem(final String line) {
+    final int length = line.length();
+    for (int i = line.indexOf("\"@type\""); i > -1; i = line.indexOf("\"@type\"", i + 1)) {
+      int next = i + 7;
+      while (next < length && Character.isWhitespace(line.charAt(next)))
+        ++next;
+      if (next < length && line.charAt(next) == ',')
+        return true;
+    }
+    return false;
   }
 
   /** A vertex property is a list of {@code {id, value}} entries, an edge property is the value itself. */
