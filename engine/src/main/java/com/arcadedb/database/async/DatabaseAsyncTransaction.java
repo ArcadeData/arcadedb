@@ -105,12 +105,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
       // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
       // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
       // takes a transaction that never ran for one that committed. A callback that fails must not replace the Error
-      if (onErrorCallback != null)
-        try {
-          onErrorCallback.call(e);
-        } catch (final Throwable callbackError) {
-          LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
-        }
+      reportToTask(e);
       throw e;
     }
 
