@@ -37,8 +37,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Studio shows is the count of CRITICAL entries, such as the one a failed automatic backup reports.
  */
 class GetServerEventsSummaryIT extends BaseGraphServerTest {
-  private final HttpClient client = HttpClient.newHttpClient();
-
   @Test
   void everyEventTypeIsCountedUnderItsOwnCounter() throws Exception {
     final JSONObject before = summary();
@@ -64,8 +62,10 @@ class GetServerEventsSummaryIT extends BaseGraphServerTest {
         .setHeader("Authorization",
             "Basic " + Base64.getEncoder().encodeToString(("root:" + BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS).getBytes()))
         .build();
-    final HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-    assertThat(response.statusCode()).isEqualTo(200);
-    return new JSONObject(response.body()).getJSONObject("metrics").getJSONObject("events");
+    try (final HttpClient client = HttpClient.newHttpClient()) {
+      final HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+      assertThat(response.statusCode()).isEqualTo(200);
+      return new JSONObject(response.body()).getJSONObject("metrics").getJSONObject("events");
+    }
   }
 }
