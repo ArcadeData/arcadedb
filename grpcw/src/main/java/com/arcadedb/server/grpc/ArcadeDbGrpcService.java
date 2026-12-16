@@ -6287,15 +6287,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return dbgDec("fromGrpcValue", v, out, null);
       }
 
-      case EMBEDDED_VALUE: {
-        var out = new LinkedHashMap<String, Object>();
-        // Issue #14733: the type as the "@type" entry, see GrpcTypeConverter.fromGrpcValue()
-        final String type = v.getEmbeddedValue().getType();
-        if (!type.isEmpty())
-          out.put(Property.TYPE_PROPERTY, type);
-        v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
-        return dbgDec("fromGrpcValue", v, out, null);
-      }
+      case EMBEDDED_VALUE:
+        // Issue #14733: decoded by GrpcTypeConverter, the one place that carries the type as the "@type" entry. This arm was a
+        // copy of that one and both dropped the type: a second copy is how the next change reaches one route and not the other
+        return dbgDec("fromGrpcValue", v, GrpcTypeConverter.fromGrpcValue(v), null);
 
       case KIND_NOT_SET:
         return dbgDec("fromGrpcValue", v, null, null);

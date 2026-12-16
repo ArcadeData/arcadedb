@@ -182,11 +182,15 @@ class GrpcTypeConverter {
     case EMBEDDED_VALUE: {
       final var out = new LinkedHashMap<String, Object>();
       // Issue #14733: the type travels as the "@type" entry an HTTP client sends, from which the engine builds the embedded
-      // document and checks it against the property's ofType. Without it the map was stored as a plain map, or as the ofType
+      // document and checks it against the property's ofType. Without it the map was stored as a plain map, or as the ofType.
+      // Reserved first, so it leads the map as it does in the JSON of HTTP, and set again after the fields: the type the message
+      // declares wins over a field that happens to be named "@type", as it does on a CreateRecord of a declared EMBEDDED property
       final String type = v.getEmbeddedValue().getType();
       if (!type.isEmpty())
         out.put(Property.TYPE_PROPERTY, type);
       v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
+      if (!type.isEmpty())
+        out.put(Property.TYPE_PROPERTY, type);
       return out;
     }
     case KIND_NOT_SET:
