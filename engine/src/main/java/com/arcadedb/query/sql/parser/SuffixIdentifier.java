@@ -73,6 +73,9 @@ public class SuffixIdentifier extends SimpleNode {
   /** See {@link #RECORD_ATTRIBUTE_NEEDS_RECORD}. */
   public static final Object IN_EVERY_READ = new Object();
 
+  // DERIVED FROM THE NAME ON FIRST USE, SINCE EVERY ROW ASKS; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean edgeEndpoint;
+
   public SuffixIdentifier() {
   }
 
@@ -169,7 +172,12 @@ public class SuffixIdentifier extends SimpleNode {
 
   /** Whether this suffix can read an endpoint of an edge: {@code @out} / {@code @in}, or the plain {@code out} / {@code in}. */
   boolean namesEdgeEndpoint() {
-    return recordAttribute != null ? isEndpoint(recordAttribute.name) : identifier != null && isEndpoint(identifier.getStringValue());
+    Boolean names = edgeEndpoint;
+    if (names == null) {
+      names = recordAttribute != null ? isEndpoint(recordAttribute.name) : identifier != null && isEndpoint(identifier.getStringValue());
+      edgeEndpoint = names;
+    }
+    return names;
   }
 
   /** Whether {@code name} is {@code @out} / {@code @in} in any case, as the attributes are matched, or a plain endpoint name. */
@@ -191,11 +199,16 @@ public class SuffixIdentifier extends SimpleNode {
         recordAttribute.name));
   }
 
+  /** {@link #execute(Object, CommandContext)} for a suffix that answers the endpoints of edges and is followed by a read of them. */
+  Object executeAsVertex(final Object currentValue, final CommandContext context) {
+    return readsIdentity() ? executeIdentityAsVertex(currentValue, context) : executeEndpointAsVertex(currentValue, context);
+  }
+
   /**
    * {@link #execute(Object, CommandContext)} for a suffix that {@link #readsIdentity()}, applied to the endpoints of edges handed over
    * as vertices and followed by a read of them ({@code @in.@rid.name}): a vertex stays the vertex instead of going back to its RID.
    */
-  Object executeIdentityAsVertex(final Object currentValue, final CommandContext context) {
+  private Object executeIdentityAsVertex(final Object currentValue, final CommandContext context) {
     if (currentValue instanceof Vertex)
       return currentValue;
     if (!(currentValue instanceof List<?> items))
@@ -212,7 +225,7 @@ public class SuffixIdentifier extends SimpleNode {
    * the endpoint of an edge, or of each edge of a collection ({@code outE().in.name}), is answered as the vertex of
    * {@link #endpointVertex}, not as its RID. Same order of the cases as there.
    */
-  Object executeEndpointAsVertex(final Object currentValue, final CommandContext context) {
+  private Object executeEndpointAsVertex(final Object currentValue, final CommandContext context) {
     if (currentValue instanceof Result || currentValue instanceof Identifiable) {
       // A RID IS LOADED ONCE, NOT BY THE READ OF THE ENDPOINT AND AGAIN TO ASK THE EDGE FOR THE VERTEX
       final Object row = currentValue instanceof RID rid ? rid.getRecord() : currentValue;
@@ -229,12 +242,7 @@ public class SuffixIdentifier extends SimpleNode {
     final List<Object> result = new ArrayList<>();
     while (iterator.hasNext())
       result.add(unwrapResultIfNeeded(executeEndpointAsVertex(iterator.next(), context), context));
-    if (currentValue instanceof ResultSet set)
-      try {
-        set.reset();
-      } catch (final Exception ignore) {
-        // AS execute(Iterator) DOES: A RESULT SET THAT CANNOT BE READ AGAIN IS LEFT AS IT IS
-      }
+    resetIfResultSet(currentValue);
     return result;
   }
 
@@ -466,13 +474,19 @@ public class SuffixIdentifier extends SimpleNode {
     while (iterator.hasNext())
       result.add(unwrapResultIfNeeded(execute(iterator.next(), context), context));
 
-    if (iterator instanceof ResultSet set) {
+    resetIfResultSet(iterator);
+    return result;
+  }
+
+  /** Makes a result set that was read readable again. One that cannot be read again is left as it is. */
+  private static void resetIfResultSet(final Object value) {
+    if (value instanceof ResultSet set) {
       try {
         set.reset();
       } catch (final Exception ignore) {
+        // NOT EVERY RESULT SET CAN BE READ AGAIN
       }
     }
-    return result;
   }
 
   /**

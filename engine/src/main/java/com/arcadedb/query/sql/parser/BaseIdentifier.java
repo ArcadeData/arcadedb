@@ -71,7 +71,12 @@ public class BaseIdentifier extends SimpleNode {
 
   /** {@code value}, which this identifier read off {@code row}, or its vertex: see {@link SuffixIdentifier#endpointVertex}. */
   Object endpointVertex(final Object row, final Object value) {
-    return suffix != null && suffix.namesEdgeEndpoint() ? SuffixIdentifier.endpointVertex(row, suffix.getMemberName(), value) : value;
+    return namesEdgeEndpoint() ? SuffixIdentifier.endpointVertex(row, suffix.getMemberName(), value) : value;
+  }
+
+  /** Whether this identifier can read an endpoint of an edge: see {@link SuffixIdentifier#namesEdgeEndpoint()}. */
+  boolean namesEdgeEndpoint() {
+    return suffix != null && suffix.namesEdgeEndpoint();
   }
 
   public boolean isIndexedFunctionCall(final CommandContext context) {

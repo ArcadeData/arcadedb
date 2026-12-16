@@ -43,11 +43,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -71,6 +72,7 @@ class SqlEdgeEndpointWalkTest {
    * answers the RID without a lookup.
    */
   @Nested
+  @Timeout(120) // A HANG DETECTOR FOR THE JOIN OF THE CONCURRENT WRITER
   class EdgeEndpointDeletedConcurrently extends TestHelper {
 
     @Test
@@ -135,6 +137,7 @@ class SqlEdgeEndpointWalkTest {
    * edge, as one that read it before the delete of a whole vertex does, with no race to win.
    */
   @Nested
+  @Timeout(120) // A HANG DETECTOR FOR THE JOIN OF THE CONCURRENT WRITER
   class StatementsReadingAnEndpointDeletedConcurrently extends TestHelper {
     private RID a;
     private RID b;
@@ -262,6 +265,39 @@ class SqlEdgeEndpointWalkTest {
       for (final String sql : new String[] { "SELECT @in[name = 'x'] AS v FROM E", "SELECT outE().in[name = 'x'] AS v FROM A" })
         assertThat((List<?>) value(sql)).as(sql).singleElement().isInstanceOf(RID.class).isEqualTo(b);
       assertThat((List<?>) value("SELECT @in.in()[id = 1] AS v FROM E")).singleElement().isInstanceOf(Vertex.class);
+    }
+
+    @Test
+    void anEndpointThatIsThereIsReadUnderEveryIsolationLevel() {
+      for (final Database.TRANSACTION_ISOLATION_LEVEL isolation : Database.TRANSACTION_ISOLATION_LEVEL.values()) {
+        database.begin(isolation);
+        try {
+          for (final String read : new String[] { "@in.name", "in.name", "@IN.name", "@in.@rid.name" })
+            assertThat(value("SELECT " + read + " AS v FROM E")).as(read + " " + isolation).isEqualTo("x");
+          assertThat(rows("SELECT FROM E WHERE @in.name = 'x'")).hasSize(1);
+        } finally {
+          database.rollback();
+        }
+      }
+    }
+
+    /** A link of a document is no endpoint, whatever its name: it is read by its RID, and its target going away is a record not found. */
+    @Test
+    void aLinkOfADocumentIsReadAsBefore() throws Exception {
+      database.command("sql", "CREATE DOCUMENT TYPE D");
+      database.transaction(() -> database.command("sql", "INSERT INTO D SET link = " + b + ", in = " + b));
+      assertThat(value("SELECT link.name AS v FROM D")).isEqualTo("x");
+      assertThat(value("SELECT in.name AS v FROM D")).isEqualTo("x");
+      assertThat(value("SELECT link.@rid.name AS v FROM D")).isEqualTo("x");
+
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(b);
+        for (final String sql : new String[] { "SELECT link.name AS v FROM D", "SELECT in.name AS v FROM D" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(RecordNotFoundException.class);
+      } finally {
+        database.rollback();
+      }
     }
 
     /** A filter that ends the sort key answers RIDs there too: they sort by position, where vertices would sort as text (10 before 2). */
