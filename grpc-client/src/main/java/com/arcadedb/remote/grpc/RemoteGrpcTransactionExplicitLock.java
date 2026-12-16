@@ -22,53 +22,30 @@ package com.arcadedb.remote.grpc;
 import com.arcadedb.database.TransactionExplicitLock;
 import com.arcadedb.remote.RemoteTransactionExplicitLock;
 
-import java.util.HashSet;
-import java.util.Set;
-
 /**
  * Explicit lock on a transaction to lock buckets and types in pessimistic way.
  * This avoids the retry mechanism of default implicit locking.
+ * <p>
+ * The names it collects and the statement it sends are those of {@link RemoteTransactionExplicitLock}: this class used to carry a
+ * copy of both, which kept sending unquoted names, and locks outside a transaction, after the HTTP client stopped (issue #14223).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class RemoteGrpcTransactionExplicitLock extends RemoteTransactionExplicitLock implements TransactionExplicitLock {
-  private final RemoteGrpcDatabase database;
-  private final Set<String>        lockedTypeNames   = new HashSet<>();
-  private final Set<String>        lockedBucketNames = new HashSet<>();
 
   public RemoteGrpcTransactionExplicitLock(final RemoteGrpcDatabase database) {
     super(database);
-    this.database = database;
   }
 
   @Override
   public RemoteGrpcTransactionExplicitLock bucket(final String bucketName) {
-    lockedBucketNames.add(bucketName);
+    super.bucket(bucketName);
     return this;
   }
 
   @Override
   public RemoteGrpcTransactionExplicitLock type(final String typeName) {
-    lockedTypeNames.add(typeName);
+    super.type(typeName);
     return this;
-  }
-
-  @Override
-  public void lock() {
-    final StringBuilder command = new StringBuilder();
-    command.append("LOCK");
-    if (!lockedTypeNames.isEmpty()) {
-      command.append(" TYPE ");
-      command.append(String.join(", ", lockedTypeNames));
-    }
-    if (!lockedBucketNames.isEmpty()) {
-      command.append(" BUCKET ");
-      command.append(String.join(", ", lockedBucketNames));
-    }
-
-    lockedBucketNames.clear();
-    lockedTypeNames.clear();
-
-    database.command("sql", command.toString());
   }
 }

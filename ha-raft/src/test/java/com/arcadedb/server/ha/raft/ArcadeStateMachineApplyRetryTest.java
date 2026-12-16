@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import org.apache.ratis.protocol.RaftPeerId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -258,6 +259,67 @@ class ArcadeStateMachineApplyRetryTest {
     assertThat(sm.divergedSwallowedErrorCount()).isEqualTo(100);
     // The 101st swallowed error exceeds the budget and must propagate unchanged.
     assertThatThrownBy(() -> sm.applyWithRetry(101L, "stuck-db", () -> { throw npe; })).isSameAs(npe);
+  }
+
+  @Test
+  void errorsWhileNoLeaderIsKnownAreNotChargedToTheSwallowBudget() {
+    // A restarted node replays the log it retained, up to the commit index it persisted, before the first heartbeat of the leader
+    // names the leader. A database whose copy is missing fails once per replayed entry, and the targeted resync of the first
+    // failure is refused ("the leader is unknown"): the budget must not count the length of that replay, or it halts the node on
+    // every restart before the election of the leader could re-drive the resync.
+    final ArcadeStateMachine sm = new ArcadeStateMachine();
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    sm.setRaftHAServer(raft);
+    sm.markStateDiverged("missing-db");
+    final NullPointerException npe = new NullPointerException("Database 'missing-db' does not exist");
+    for (int i = 1; i <= 3 * ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS; i++) {
+      final long index = i;
+      assertThatThrownBy(() -> sm.applyWithRetry(index, "missing-db", () -> { throw npe; }))
+          .as("entry #%d replayed before any leader is known must wrap as recoverable", i)
+          .isInstanceOf(ReplicationException.class);
+    }
+    assertThat(sm.divergedSwallowedErrorCount()).isZero();
+
+    // Once a leader is known the budget of a node that cannot resync applies as before
+    raft.leaderId(RaftPeerId.valueOf("peer-2"));
+    for (int i = 1; i <= ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS; i++)
+      assertThatThrownBy(() -> sm.applyWithRetry(1000L, "missing-db", () -> { throw npe; }))
+          .as("swallow #%d must wrap as recoverable", i)
+          .isInstanceOf(ReplicationException.class);
+    assertThatThrownBy(() -> sm.applyWithRetry(1001L, "missing-db", () -> { throw npe; })).isSameAs(npe);
+  }
+
+  @Test
+  void errorsWhileAResyncIsDownloadingAreNotChargedToTheSwallowBudget() {
+    // Issue #14270, the other half: the leader becomes known while the replay still has more than the budget to go, or new
+    // entries for the quarantined database keep arriving under write load, while the resync the leader's election re-drove
+    // is still downloading. Those errors are the wait for that resync, not a node that cannot resync: charging them halted
+    // the node seconds before the resync would have lifted the quarantine.
+    final ArcadeStateMachine sm = new ArcadeStateMachine();
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.leaderId(RaftPeerId.valueOf("peer-2"));
+    sm.setRaftHAServer(raft);
+    sm.markStateDiverged("missing-db");
+    final NullPointerException npe = new NullPointerException("Database 'missing-db' does not exist");
+    sm.snapshotDownloadInProgress.set(true);
+    try {
+      for (int i = 1; i <= 3 * ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS; i++) {
+        final long index = i;
+        assertThatThrownBy(() -> sm.applyWithRetry(index, "missing-db", () -> { throw npe; }))
+            .as("entry #%d failing while the resync downloads must wrap as recoverable", i)
+            .isInstanceOf(ReplicationException.class);
+      }
+      assertThat(sm.divergedSwallowedErrorCount()).isZero();
+    } finally {
+      sm.snapshotDownloadInProgress.set(false);
+    }
+
+    // No resync running and the leader known: a node that cannot resync still spends the budget and halts
+    for (int i = 1; i <= ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS; i++)
+      assertThatThrownBy(() -> sm.applyWithRetry(1000L, "missing-db", () -> { throw npe; }))
+          .as("swallow #%d must wrap as recoverable", i)
+          .isInstanceOf(ReplicationException.class);
+    assertThatThrownBy(() -> sm.applyWithRetry(1001L, "missing-db", () -> { throw npe; })).isSameAs(npe);
   }
 
   @Test
