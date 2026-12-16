@@ -31,6 +31,7 @@ import com.arcadedb.integration.importer.format.RDFImporterFormat;
 import com.arcadedb.integration.importer.format.Word2VecImporterFormat;
 import com.arcadedb.integration.importer.format.XMLImporterFormat;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.SafeHttpFetcher;
 
@@ -71,6 +72,10 @@ public class SourceDiscovery {
    * the enum for (PR #7755 review).
    */
   private              ContextConfiguration configuration;
+  /** The directories local sources may be read from, as the caller resolved them, or null to read the process-wide setting. */
+  private              String  allowedLocalPaths;
+  /** The user the import runs as, or null when none is bound (a CLI or embedded caller). */
+  private              SecurityDatabaseUser user;
   private              long    limitBytes         = 10000000;
   private              long    limitEntries       = 0;
 
@@ -129,10 +134,20 @@ public class SourceDiscovery {
       // redirects unvalidated); getSourceFromURL now validates inside the connection open itself, on every hop.
       source = getSourceFromURL(url);
     } else {
-      ImportSecurityValidator.validateLocalURL(url);
+      ImportSecurityValidator.validateLocalURL(url, allowedLocalPaths, user);
       source = getSourceFromFile(url);
     }
     return source;
+  }
+
+  /**
+   * Hands this discovery what decides which local files it may open: the directories the caller resolved from the configuration
+   * it runs with (null reads the process-wide setting) and the user the import runs as (null when none is bound).
+   */
+  public SourceDiscovery setLocalAccess(final String allowedLocalPaths, final SecurityDatabaseUser user) {
+    this.allowedLocalPaths = allowedLocalPaths;
+    this.user = user;
+    return this;
   }
 
   /**
@@ -372,6 +387,10 @@ public class SourceDiscovery {
           throw htmlPageRefusal();
         return knownFormat;
       }
+      // A FILE TYPE THE USER NAMED IS NOT A GUESS: AN UNKNOWN ONE (fileType = csvx) WAS LOGGED AND REPLACED BY THE SNIFFING, SO THE
+      // IMPORT RAN AS THE USER DID NOT ASK AND ANSWERED OK. ONLY A TYPE TAKEN FROM THE NAME OF THE SOURCE FALLS BACK TO THE SNIFFING
+      if (!fileTypeFromExtension)
+        throw new ImportException("File type '" + knownFileType + "' is not supported. Supported file types: " + String.join(", ", SUPPORTED_FILE_TYPES));
       LogManager.instance()
           .log(this, Level.WARNING, "File type '%s' is not supported. Trying to understand file type...", knownFileType);
     }
@@ -386,8 +405,11 @@ public class SourceDiscovery {
     return analyzeText(parser, settings, logger, userDelimiter, sourceUrl);
   }
 
+  /** The file types {@link #formatOfFileType} knows, in the order of its cases. ImporterSettingValuesTest checks each resolves. */
+  static final List<String> SUPPORTED_FILE_TYPES = List.of("csv", "json", "jsonl", "xml", "graphml", "graphson");
+
   /** The importer of a file type the user named or the extension gave, or null for one that is not supported. */
-  private static FormatImporter formatOfFileType(final String fileType, final String userDelimiter) {
+  static FormatImporter formatOfFileType(final String fileType, final String userDelimiter) {
     return switch (fileType.toLowerCase(Locale.ENGLISH)) {
       case "csv" -> new CSVImporterFormat(userDelimiter);
       case "json" -> new JSONImporterFormat();

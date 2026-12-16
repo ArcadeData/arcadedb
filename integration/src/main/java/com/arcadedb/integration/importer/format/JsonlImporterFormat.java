@@ -71,6 +71,7 @@ import com.arcadedb.schema.TypeColumnarIndexBuilder;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
@@ -457,6 +458,15 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                   LogManager.instance().log(this, Level.WARNING,
                       "Skipped property '%s.%s' from the export: it is not a declared column of the TIMESERIES type "
                           + "and no write could ever populate it", typeName, propertyName);
+                  return;
+                }
+                if (MutableDocument.isReservedName(propertyName) && !(docType instanceof EdgeType && (
+                    Property.IN_PROPERTY.equals(propertyName) || Property.OUT_PROPERTY.equals(propertyName)))) {
+                  // Declared by a release before issue #14467 under a record metadata name, which CREATE PROPERTY now refuses.
+                  // No record can hold a value under it, so skipping it loses nothing and keeps the restore from failing.
+                  LogManager.instance().log(this, Level.WARNING,
+                      "Skipped property '%s.%s' from the export: '%s' is a name of the record metadata and no record can hold a "
+                          + "property under it", typeName, propertyName, propertyName);
                   return;
                 }
                 docType.createProperty(propertyName, property);
@@ -1105,6 +1115,10 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     var sourceVertex = (Vertex) database.lookupByRID(newOut, false);
 
     final boolean lightweight = database.getSchema().getType(edgeType) instanceof EdgeType type && type.isLightweight();
+    // Parsed before the edge is created, as loadDocument() parses its RID before save(). A file written without it maps nothing, and
+    // so does a lightweight edge (see the staging below)
+    final String exportedRid = lightweight ? null : edge.getString("r", null);
+    final RID oldRid = exportedRid != null ? new RID(exportedRid) : null;
     final List<PendingLink> unresolvedLinks = new ArrayList<>(0);
     final boolean endpointWaitsForALink =
         !pendingLinkReconciliation.isEmpty() && (pendingLinkReconciliation.containsKey(newOut) || pendingLinkReconciliation.containsKey(newIn));
@@ -1113,10 +1127,14 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     if (imported == null)
       throw RecordVetoedException.ofCreateEdge(edgeType, sourceVertex, newIn);
 
-    // An edge created while one of its vertices waited for a link had the check of its own links suspended too: it is validated again
-    // by the reconciliation even when every one of its links resolved (an empty list), or a resolved link to the wrong type is stored
-    if (!lightweight && (!unresolvedLinks.isEmpty() || endpointWaitsForALink && properties.length() > 0))
-      stageRecord(null, imported.getIdentity(), unresolvedLinks);
+    // A record-backed edge maps its source RID like a vertex or a document does, so a link to the edge resolves (issue #14641). A
+    // lightweight edge is not mapped: it has no record, its RID (#<bucket>:-1) is the same for all its siblings, and the engine stores
+    // no link to one. An edge created while one of its vertices waited for a link had the check of its own links suspended too: it is
+    // validated again by the reconciliation even when every one of its links resolved (an empty list), or a resolved link to the wrong
+    // type is stored
+    if (!lightweight)
+      stageRecord(oldRid, imported.getIdentity(),
+          !unresolvedLinks.isEmpty() || endpointWaitsForALink && properties.length() > 0 ? unresolvedLinks : null);
 
     context.createdEdges.incrementAndGet();
   }
@@ -1211,7 +1229,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     final Map<String, Object> json2map = json2map(database, properties, hints);
     restoreNumberFidelity(imported.getType(), properties, json2map);
     final List<PendingLink> unresolved = remapLinkProperties(imported.getType(), json2map, hints);
-    imported.fromMap(json2map);
+    // AN '@'-PREFIXED NAME THAT IS NOT RESERVED (`@special`) IS AN ORDINARY PROPERTY, WHICH fromMap() ALONE WOULD DROP (issue #14170)
+    ValueTypeHints.loadExportedProperties(imported, json2map);
     return unresolved;
   }
 
@@ -1737,7 +1756,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         } else if (type != null) {
           final MutableEmbeddedDocument embeddedDocument = ((DatabaseInternal) database).newEmbeddedDocument(null,
               embeddedTypeName);
-          embeddedDocument.fromJSON(((JSONObject) value).getJSONObject("p"));
+          // A FILE WITHOUT A TYPE TREE: THE EMBEDDED PROPERTIES KEEP AN '@'-PREFIXED NAME THAT IS NOT RESERVED (issue #14170)
+          ValueTypeHints.loadExportedProperties(embeddedDocument,
+              new JsonSerializer(database).json2map(((JSONObject) value).getJSONObject("p")));
           value = embeddedDocument;
         }
       } else {
