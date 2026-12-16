@@ -1304,7 +1304,7 @@ public class MathExpression extends SimpleNode {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {
         if (this.childExpressions.size() > 1) {
-          throw new CommandExecutionException("Cannot calculate expand() with other expressions");
+          throw new CommandSemanticException("Cannot calculate expand() with other expressions");
         }
         return true;
       }
@@ -1451,7 +1451,7 @@ public class MathExpression extends SimpleNode {
 
   public void applyRemove(final ResultInternal result, final CommandContext context) {
     if (childExpressions.size() != 1)
-      throw new CommandExecutionException("cannot apply REMOVE " + this);
+      throw new CommandSemanticException("cannot apply REMOVE " + this);
 
     childExpressions.getFirst().applyRemove(result, context);
   }
