@@ -22,10 +22,12 @@ import com.arcadedb.database.Database;
 import com.arcadedb.index.Index;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.logging.Level;
@@ -47,6 +49,7 @@ class HttpAsyncCommandIT extends BaseGraphServerTest {
   private static final String VIEW_NAME              = "DocView";
   private static final String DDL_TYPE_NAME          = "AsyncDDLDoc";
   private static final int    DDL_RECORDS            = 100;
+  private static final String INSERT_TYPE_NAME       = "AsyncInsertDoc";
 
   @Override
   protected String getDatabaseName() {
@@ -476,15 +479,46 @@ class HttpAsyncCommandIT extends BaseGraphServerTest {
     });
   }
 
+  /*
+   * Issue #14681: an INSERT sent with awaitResponse=false is answered 202 and runs on an async worker, whose writes used to be
+   * committed only when its batch filled (10240 operations), when somebody waited for completion or when the database closed.
+   * A client that sends one command has no way to do either, so the write stayed uncommitted and invisible to every other
+   * request, and was lost with a server that stopped without a clean close. The DDL commands above never saw it: they run off
+   * the workers, in a transaction of their own.
+   */
+
+  // Regression: #14681 an async INSERT must be committed without anybody waiting for the batch to fill
+  @Test
+  void insertWithAwaitResponseFalseBecomesVisibleWithoutWaitingForTheBatch() throws Exception {
+    testEachServer(serverIndex -> {
+      final Database database = getServer(serverIndex).getDatabaseForOperator(getDatabaseName());
+      final String typeName = INSERT_TYPE_NAME + serverIndex;
+      database.getSchema().createDocumentType(typeName);
+
+      assertThat(postAwaitResponseFalse(serverIndex, "sql", "INSERT INTO " + typeName + " SET x = 1")).isEqualTo(202);
+
+      // NO waitCompletion() and no close: the only thing that can make the record visible to another reader is the worker
+      Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(100)).untilAsserted(() -> {
+        try (final var rs = database.query("sql", "SELECT FROM " + typeName)) {
+          assertThat(rs.stream().count()).as("the record of an INSERT accepted with 202 must be committed").isEqualTo(1L);
+        }
+      });
+    });
+  }
+
   /** Sends the command with {@code awaitResponse=false} and returns the HTTP status. */
   private int postAwaitResponseFalse(final int serverIndex, final String command) throws Exception {
+    return postAwaitResponseFalse(serverIndex, "sqlscript", command);
+  }
+
+  private int postAwaitResponseFalse(final int serverIndex, final String language, final String command) throws Exception {
     final HttpURLConnection connection = (HttpURLConnection) new URL(
         "http://localhost:" + getServerHttpPort(serverIndex) + "/api/v1/command/" + getDatabaseName()).openConnection();
     connection.setRequestMethod("POST");
     connection.setRequestProperty("Authorization", "Basic " + Base64.getEncoder()
         .encodeToString(("root:" + BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
     formatPayload(connection,
-        new JSONObject().put("language", "sqlscript").put("command", command).put("awaitResponse", false));
+        new JSONObject().put("language", language).put("command", command).put("awaitResponse", false));
     connection.connect();
     try {
       return connection.getResponseCode();

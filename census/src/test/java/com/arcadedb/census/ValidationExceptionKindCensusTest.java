@@ -53,6 +53,9 @@ class ValidationExceptionKindCensusTest {
           "a MIN, MAX or REGEXP of a TIMESERIES column that stored samples break: TimeSeriesColumnConstraints answers its reason as "
               + "one sentence whichever of them broke, as at SaveElementStep#refuseViolation (issue #12436). A missing MANDATORY or "
               + "NOTNULL there passes its kind"),
+      Map.entry("schema/trigger/ScriptTriggerExecutor#failure",
+          "a JavaScript trigger refusing the write by throwing: the script's own rule, not a declared constraint on a value "
+              + "(issue #14980)"),
       Map.entry("engine/timeseries/TimeSeriesStorableRows#refused",
           "the refusal of a TIMESERIES batch: one message for every row and column constraint the batch broke"),
       Map.entry("query/sql/executor/SaveElementStep#refuseViolation",
@@ -72,7 +75,7 @@ class ValidationExceptionKindCensusTest {
     final Map<String, Set<String>> withKind = constructions(classes, true);
     // the scan still reaches the authority: the property validator, which raises every declared constraint through one helper
     assertThat(withKind).as("the census no longer reaches the constructions of " + AUTHORITY + " that pass a kind")
-        .containsKey("database/DocumentValidator#throwValidationException");
+        .containsKey("database/DocumentValidator#validationException");
     // and the one that keeps the refusal it was raised from as the cause (issue #12037): a stored value refused by a declaration
     assertThat(withKind).as("the census no longer reaches the constructions of " + AUTHORITY + " that pass a kind and a cause")
         .containsKey("database/ExistingRecordsCheck#requireValues");

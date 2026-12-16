@@ -68,7 +68,7 @@ public class IfStep extends AbstractExecutionStep {
       subCtx1.setParent(context);
       final ScriptExecutionPlan positivePlan = new ScriptExecutionPlan(subCtx1);
       for (final Statement stm : positiveStatements) {
-        positivePlan.chain(stm.createExecutionPlan(subCtx1));
+        positivePlan.chain(stm);
       }
       setPositivePlan(positivePlan);
     }
@@ -81,7 +81,7 @@ public class IfStep extends AbstractExecutionStep {
         subCtx2.setParent(context);
         final ScriptExecutionPlan negativePlan = new ScriptExecutionPlan(subCtx2);
         for (final Statement stm : negativeStatements) {
-          negativePlan.chain(stm.createExecutionPlan(subCtx2));
+          negativePlan.chain(stm);
         }
         setNegativePlan(negativePlan);
       }
