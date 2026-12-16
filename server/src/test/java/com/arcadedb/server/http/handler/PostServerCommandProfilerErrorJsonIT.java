@@ -59,11 +59,14 @@ class PostServerCommandProfilerErrorJsonIT extends BaseGraphServerTest {
   }
 
   private HttpResponse<String> postCommand(final String command) throws Exception {
-    return HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(getServerHttpUrl("/api/v1/server")))
+    final HttpRequest request = HttpRequest.newBuilder(URI.create(getServerHttpUrl("/api/v1/server")))
         .header("Authorization",
             "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
         .header("Content-Type", "application/json")
-        .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("command", command).toString())).build(),
-        HttpResponse.BodyHandlers.ofString());
+        .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("command", command).toString())).build();
+    // The client owns a selector thread: closed here, so the test leaves none behind in the shared test JVM.
+    try (final HttpClient client = HttpClient.newHttpClient()) {
+      return client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
   }
 }
