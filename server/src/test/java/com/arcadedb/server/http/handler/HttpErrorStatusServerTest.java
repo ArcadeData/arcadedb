@@ -572,7 +572,8 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       for (final String statement : List.of("CREATE INDEX ON " + U + " (x) NOTUNIQUE", "CREATE INDEX ON " + U + " (x) UNIQUE",
           "CREATE INDEX ON " + U + " (x) NOTUNIQUE METADATA {\"buildMode\": \"SORTED\"}")) {
         assertRefused("sql", statement, ValidationException.Kind.TYPE, "Cannot index record " + rid);
-        assertRefused("sql", statement, ValidationException.Kind.TYPE, "For input string: \"abc\"");
+        // the value is named too, whatever the wording of the JDK around it
+        assertRefused("sql", statement, ValidationException.Kind.TYPE, "abc");
       }
 
       // nothing of the refused indexes is left

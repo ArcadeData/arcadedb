@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.ValidationException;
 import org.junit.jupiter.api.Test;
 
@@ -91,6 +92,45 @@ class StoredDataRefusalTest extends TestHelper {
     assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE T SET k = 2")))
         .isInstanceOf(ValidationException.class)
         .hasMessageContaining("Cannot modify the partition key");
+  }
+
+  // Regression: #15035 an index build over a stored value the declared key type cannot read is a refusal naming the record
+  @Test
+  void anIndexOverAStoredValueTheDeclaredTypeCannotReadIsAValidationRefusalNamingTheRecord() {
+    database.command("sql", "CREATE DOCUMENT TYPE T");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO T SET x = 1");
+      database.command("sql", "INSERT INTO T SET x = 'abc'");
+    });
+    // the schema API declares the property without holding the stored records to it, which CREATE PROPERTY does
+    database.getSchema().getType("T").createProperty("x", Type.INTEGER);
+    final RID rid = database.query("sql", "SELECT FROM T WHERE x = 'abc'").next().getIdentity().get();
+
+    // the record-at-a-time build, a UNIQUE one, and the sorted build
+    for (final String statement : new String[] { "CREATE INDEX ON T (x) NOTUNIQUE", "CREATE INDEX ON T (x) UNIQUE",
+        "CREATE INDEX ON T (x) NOTUNIQUE METADATA {\"buildMode\": \"SORTED\"}" }) {
+      assertThatThrownBy(() -> database.command("sql", statement)).as(statement)
+          .isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot index record " + rid)
+          .hasMessageContaining("abc")
+          .hasCauseInstanceOf(IllegalArgumentException.class)
+          .satisfies(e -> assertThat(((ValidationException) e).getKind()).isEqualTo(ValidationException.Kind.TYPE));
+      // nothing of the refused index is left
+      assertThat(database.getSchema().getType("T").getAllIndexes(false)).as(statement).isEmpty();
+    }
+
+    // the schema API is refused the same way
+    assertThatThrownBy(() -> database.getSchema().buildTypeIndex("T", new String[] { "x" }).withType(Schema.INDEX_TYPE.LSM_TREE)
+        .withUnique(false).create())
+        .isInstanceOf(ValidationException.class)
+        .hasMessageContaining("Cannot index record " + rid);
+    assertThat(database.getSchema().getType("T").getAllIndexes(false)).isEmpty();
+
+    // once the record the message names is fixed, the build goes through and the index answers
+    database.transaction(() -> database.command("sql", "UPDATE T SET x = 2 WHERE x = 'abc'"));
+    database.command("sql", "CREATE INDEX ON T (x) NOTUNIQUE");
+    assertThat(database.getSchema().getType("T").getAllIndexes(false)).hasSize(1);
+    assertThat(database.query("sql", "SELECT FROM T WHERE x = 2").stream().count()).isEqualTo(1);
   }
 
   private void createPartitionedType() {
