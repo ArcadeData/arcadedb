@@ -20,10 +20,12 @@ package com.arcadedb.server.grpc;
 
 import io.grpc.CallOptions;
 import io.grpc.ClientCall;
+import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Server;
+import io.grpc.ServerCall;
 import io.grpc.ServerInterceptors;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
@@ -45,6 +47,8 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -153,5 +157,126 @@ class GrpcMetricsCancelledCallTest {
     final Counter errors = registry.find(GrpcMetricsInterceptor.ERRORS_METER).tag("method", METHOD).tag("status", "CANCELLED").counter();
     assertThat(errors).as("the cancelled call is an error").isNotNull();
     assertThat(errors.count()).isEqualTo(1.0);
+  }
+
+  /**
+   * {@code onCancel()} carries no status: the reason is in the call's context, which the server cancels before it runs the listener.
+   * A deadline that passed is a {@code DEADLINE_EXCEEDED}, not a client that gave up.
+   */
+  @Test
+  @Timeout(60)
+  void aCallWhoseDeadlinePassedIsRecordedAsDeadlineExceeded() {
+    final ServerCall.Listener<byte[]> listener = intercept(new ServerCall[1]);
+
+    final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    try {
+      final Context.CancellableContext expired = Context.current().withDeadlineAfter(-1, TimeUnit.SECONDS, scheduler);
+      assertThat(expired.isCancelled()).isTrue();
+      expired.run(listener::onCancel);
+    } finally {
+      scheduler.shutdownNow();
+    }
+
+    assertThat(durations("DEADLINE_EXCEEDED")).isEqualTo(1L);
+    assertThat(durations("CANCELLED")).isZero();
+    assertThat(errors("DEADLINE_EXCEEDED")).isEqualTo(1.0);
+    assertThat(errors("CANCELLED")).isZero();
+  }
+
+  /** A connection that dropped cancels the context with its I/O error: still a cancelled call, not an UNKNOWN one. */
+  @Test
+  void aCallCancelledWithAnyOtherCauseIsRecordedAsCancelled() {
+    final ServerCall.Listener<byte[]> listener = intercept(new ServerCall[1]);
+
+    final Context.CancellableContext dropped = Context.current().withCancellation();
+    dropped.cancel(new IOException("connection reset"));
+    dropped.run(listener::onCancel);
+
+    assertThat(durations("CANCELLED")).isEqualTo(1L);
+    assertThat(errors("CANCELLED")).isEqualTo(1.0);
+    assertThat(registry.find(GrpcMetricsInterceptor.DURATION_METER).timers()).hasSize(1);
+  }
+
+  /** The transport can fail after the application closed the call: the late cancel must not record the call a second time. */
+  @Test
+  void aCancelAfterTheCallWasClosedIsNotRecordedTwice() {
+    final ServerCall<byte[], byte[]>[] wrapped = new ServerCall[1];
+    final ServerCall.Listener<byte[]> listener = intercept(wrapped);
+
+    wrapped[0].close(Status.OK, new Metadata());
+    listener.onCancel();
+
+    assertThat(durations("OK")).isEqualTo(1L);
+    assertThat(registry.find(GrpcMetricsInterceptor.DURATION_METER).timers()).hasSize(1);
+    assertThat(registry.find(GrpcMetricsInterceptor.ERRORS_METER).counters()).isEmpty();
+  }
+
+  /** A handler that closes the call once it learns of the cancel must not record it a second time either. */
+  @Test
+  void aCloseAfterTheCancelIsNotRecordedTwice() {
+    final ServerCall<byte[], byte[]>[] wrapped = new ServerCall[1];
+    final ServerCall.Listener<byte[]> listener = intercept(wrapped);
+
+    listener.onCancel();
+    wrapped[0].close(Status.INTERNAL, new Metadata());
+
+    assertThat(durations("CANCELLED")).isEqualTo(1L);
+    assertThat(errors("CANCELLED")).isEqualTo(1.0);
+    assertThat(registry.find(GrpcMetricsInterceptor.DURATION_METER).timers()).hasSize(1);
+    assertThat(registry.find(GrpcMetricsInterceptor.ERRORS_METER).counters()).hasSize(1);
+  }
+
+  /** Starts a call through the interceptor: the listener it returns, and in {@code wrapped[0]} the call it hands the handler. */
+  private ServerCall.Listener<byte[]> intercept(final ServerCall<byte[], byte[]>[] wrapped) {
+    return new GrpcMetricsInterceptor(registry).interceptCall(new HeldCall(method), new Metadata(), (call, headers) -> {
+      wrapped[0] = call;
+      return new ServerCall.Listener<>() {
+      };
+    });
+  }
+
+  private long durations(final String status) {
+    final Timer timer = registry.find(GrpcMetricsInterceptor.DURATION_METER).tag("method", METHOD).tag("status", status).timer();
+    return timer == null ? 0L : timer.count();
+  }
+
+  private double errors(final String status) {
+    final Counter counter = registry.find(GrpcMetricsInterceptor.ERRORS_METER).tag("method", METHOD).tag("status", status).counter();
+    return counter == null ? 0.0 : counter.count();
+  }
+
+  /** A call that records nothing: what the interceptor wraps when no transport is involved. */
+  private static final class HeldCall extends ServerCall<byte[], byte[]> {
+    private final MethodDescriptor<byte[], byte[]> method;
+
+    private HeldCall(final MethodDescriptor<byte[], byte[]> method) {
+      this.method = method;
+    }
+
+    @Override
+    public void request(final int numMessages) {
+    }
+
+    @Override
+    public void sendHeaders(final Metadata headers) {
+    }
+
+    @Override
+    public void sendMessage(final byte[] message) {
+    }
+
+    @Override
+    public void close(final Status status, final Metadata trailers) {
+    }
+
+    @Override
+    public boolean isCancelled() {
+      return false;
+    }
+
+    @Override
+    public MethodDescriptor<byte[], byte[]> getMethodDescriptor() {
+      return method;
+    }
   }
 }

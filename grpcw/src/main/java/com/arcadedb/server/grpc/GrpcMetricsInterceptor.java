@@ -21,6 +21,8 @@ package com.arcadedb.server.grpc;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.Message;
+import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.ForwardingServerCall;
 import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
@@ -123,12 +125,23 @@ class GrpcMetricsInterceptor implements ServerInterceptor {
       public void onCancel() {
         try {
           if (finished.compareAndSet(false, true))
-            record(sample, methodName, Status.CANCELLED, false);
+            record(sample, methodName, cancellationStatus(), false);
         } finally {
           super.onCancel();
         }
       }
     };
+  }
+
+  /**
+   * The status a call the transport ended is recorded with: {@code DEADLINE_EXCEEDED} when its deadline passed, {@code CANCELLED}
+   * for everything else (the client gave up, the connection dropped). {@code onCancel()} carries no status, but gRPC runs it inside
+   * the call's {@link Context}, which the server cancels with the reason. Only these two codes are told apart, so a dropped
+   * connection is not tagged with whatever its I/O error maps to.
+   */
+  private static Status cancellationStatus() {
+    final Status status = Contexts.statusFromCancelled(Context.current());
+    return status != null && status.getCode() == Status.Code.DEADLINE_EXCEEDED ? Status.DEADLINE_EXCEEDED : Status.CANCELLED;
   }
 
   private void record(final Timer.Sample sample, final String methodName, final Status status, final boolean inBandFailure) {
