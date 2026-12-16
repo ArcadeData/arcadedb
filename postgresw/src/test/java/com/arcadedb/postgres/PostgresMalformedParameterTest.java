@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.List;
 
@@ -119,6 +120,33 @@ class PostgresMalformedParameterTest {
     final ByteBuffer texts = ByteBuffer.allocate(20 + 4 + 3);
     texts.putInt(1).putInt(0).putInt(25).putInt(1).putInt(1).putInt(3).put("abc".getBytes(StandardCharsets.UTF_8));
     assertThat(PostgresType.deserialize(1009, BINARY_FORMAT, texts.array())).isEqualTo(List.of("abc"));
+  }
+
+  @Test
+  void aBinaryTimeOutOfTheDayIsInvalidBinaryRepresentation() {
+    // time (oid 1083): int64 microseconds since midnight. One microsecond before it, the first of the next day, and a count whose
+    // nanoseconds overflow a long (some of those wrap to a time of day, which was read as the value)
+    assertThat(PostgresType.deserialize(1083, BINARY_FORMAT, ByteBuffer.allocate(8).putLong(86_399_999_999L).array()))
+        .isEqualTo(LocalTime.of(23, 59, 59, 999_999_000));
+    for (final long microseconds : new long[] { -1L, 86_400_000_000L, Long.MAX_VALUE, Long.MAX_VALUE / 1_000L + 1 }) {
+      final Throwable refused = catchThrowable(
+          () -> PostgresType.deserialize(1083, BINARY_FORMAT, ByteBuffer.allocate(8).putLong(microseconds).array()));
+      assertThat(refused).as("time of %d microseconds", microseconds).isNotNull();
+      assertThat(PostgresNetworkExecutor.sqlStateFor(refused)).as("time of %d microseconds", microseconds).isEqualTo("22P03");
+    }
+
+    // timetz (oid 1266): the same time, then an int32 zone offset in seconds, which java.time holds up to 18 hours
+    final Throwable offset = catchThrowable(
+        () -> PostgresType.deserialize(1266, BINARY_FORMAT, ByteBuffer.allocate(12).putLong(0L).putInt(100_000).array()));
+    assertThat(offset).isNotNull();
+    assertThat(PostgresNetworkExecutor.sqlStateFor(offset)).isEqualTo("22P03");
+
+    // time[] (oid 1183) {-1 microsecond}: the element is read by the same decoder
+    final ByteBuffer array = ByteBuffer.allocate(20 + 4 + 8);
+    array.putInt(1).putInt(0).putInt(1083).putInt(1).putInt(1).putInt(8).putLong(-1L);
+    final Throwable element = catchThrowable(() -> PostgresType.deserialize(1183, BINARY_FORMAT, array.array()));
+    assertThat(element).isNotNull();
+    assertThat(PostgresNetworkExecutor.sqlStateFor(element)).isEqualTo("22P03");
   }
 
   @Test

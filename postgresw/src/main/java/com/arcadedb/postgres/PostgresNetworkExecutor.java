@@ -5255,7 +5255,10 @@ public class PostgresNetworkExecutor extends Thread {
     return ArcadeDBServer.CONCEALED_ERROR_MESSAGE;
   }
 
-  private void writeError(final ERROR_SEVERITY severity, final String errorMessage, final String errorCode) {
+  private void writeError(final ERROR_SEVERITY severity, final String message, final String errorCode) {
+    // Every field of an ErrorResponse ends at its first NUL, and a NUL where a field should start ends the response: a message
+    // that echoes one the client sent (a parameter value, a statement) would cut the severity and the SQLSTATE off (issue #14424)
+    final String errorMessage = message.indexOf('\0') < 0 ? message : message.replace("\0", "\\0");
     try {
       final String sev = severity.toString();
 

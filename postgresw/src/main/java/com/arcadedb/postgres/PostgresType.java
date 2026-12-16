@@ -49,6 +49,7 @@ import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -1938,9 +1939,10 @@ public enum PostgresType {
     } catch (final UnsupportedTypeException | MalformedValueException e) {
       throw e;
     } catch (final PostgresProtocolException | BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
-        | ArithmeticException | JSONException e) {
+        | ArithmeticException | DateTimeException | JSONException e) {
       // Only what a decoder raises on the bytes it was given: its own refusal, a buffer or a text that ends early, a literal
-      // that is not one. What the engine classifies keeps its own code (a number out of range, a date that is not one), and
+      // that is not one, a binary time or zone offset out of range (java.time refuses those with a DateTimeException the engine
+      // does not classify). What the engine classifies keeps its own code (a number out of range, a date that is not one), and
       // any other failure (a NullPointerException, a ClassCastException) is a fault of the decoder itself, which stays XX000
       if (ErrorCategory.of(e) != ErrorCategory.SERVER)
         throw e;
@@ -2071,9 +2073,9 @@ public enum PostgresType {
       // timestamptz is the same count of an instant, with no zone on the wire: read at UTC (issue #11960)
       case TIMESTAMPTZ -> fromPostgresEpochMicros(buffer.getLong()).atZone(ZoneOffset.UTC);
       // time: int64 microseconds since midnight; timetz adds an int32 zone offset in seconds WEST of UTC (the sign PostgreSQL stores)
-      case TIME -> LocalTime.ofNanoOfDay(buffer.getLong() * 1_000L);
+      case TIME -> timeOfDayMicros(buffer.getLong());
       case TIMETZ -> {
-        final LocalTime time = LocalTime.ofNanoOfDay(buffer.getLong() * 1_000L);
+        final LocalTime time = timeOfDayMicros(buffer.getLong());
         yield OffsetTime.of(time, ZoneOffset.ofTotalSeconds(-buffer.getInt()));
       }
       // interval: int64 microseconds, int32 days, int32 months
@@ -2110,6 +2112,16 @@ public enum PostgresType {
       // int2vectorsend writes the array format of int2[], and the text format reads it as its "1 2 3" text: read the same way
       case INT2VECTOR -> deserializeBinaryArray(buffer).stream().map(String::valueOf).collect(Collectors.joining(" "));
     };
+  }
+
+  /**
+   * A PostgreSQL binary time, microseconds since midnight. The range is checked on the microseconds: the count of nanoseconds a
+   * LocalTime is built from overflows a long for a large one, and some of those wrap to a time of day that would be read as the value.
+   */
+  private static LocalTime timeOfDayMicros(final long microseconds) {
+    if (microseconds < 0 || microseconds >= 86_400_000_000L)
+      throw MalformedValueException.binary("incorrect binary data format: time out of range: " + microseconds + " microseconds");
+    return LocalTime.ofNanoOfDay(microseconds * 1_000L);
   }
 
   /** A PostgreSQL binary timestamp, microseconds since 2000-01-01T00:00:00 UTC, as the UTC wall time it names. */

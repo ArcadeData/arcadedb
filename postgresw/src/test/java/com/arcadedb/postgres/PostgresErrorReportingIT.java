@@ -210,6 +210,28 @@ class PostgresErrorReportingIT extends PostgresWireProtocolTestBase {
     assertThat(error.get('M')).isNotEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
   }
 
+  // Regression: #14424
+  /**
+   * A refused value is echoed in the message, and a value can hold a NUL. Every field of an ErrorResponse ends at its first NUL
+   * and the response ends at a NUL where a field should start, so the echo cut the severity and the SQLSTATE off: the client
+   * was left with an error of no code.
+   */
+  @Test
+  @DisplayName("[#14424] a NUL in a refused parameter value does not cut the SQLSTATE off the ErrorResponse")
+  void aNulInARefusedValueDoesNotEndTheErrorResponse() throws Exception {
+    final Map<Character, String> error = withMode("production", (out, in) -> {
+      sendParseWithTypes(out, "", "SELECT ? AS u", 2950);
+      sendBind(out, "", "", "1\0\0");
+      sendExecute(out, "");
+      sendSync(out);
+      return failureOf(readUntilReadyForQuery(in));
+    });
+
+    assertThat(error.get('C')).isEqualTo("22P02");
+    assertThat(error.get('S')).isEqualTo("ERROR");
+    assertThat(error.get('M')).contains("uuid").contains("1\\0\\0");
+  }
+
   private static final String ROW_TYPE = "comp13978";
 
   // Regression: #13978
