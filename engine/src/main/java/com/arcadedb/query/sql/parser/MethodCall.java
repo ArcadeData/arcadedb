@@ -32,6 +32,10 @@ import com.arcadedb.query.sql.executor.SQLFunction;
 import com.arcadedb.query.sql.executor.SQLFunctionFiltered;
 import com.arcadedb.query.sql.executor.SQLMethod;
 import com.arcadedb.query.sql.method.DefaultSQLMethodFactory;
+import com.arcadedb.query.sql.method.collection.SQLMethodField;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsRecord;
+import com.arcadedb.query.sql.method.misc.SQLMethodExclude;
+import com.arcadedb.query.sql.method.misc.SQLMethodInclude;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.utility.FileUtils;
@@ -57,10 +61,21 @@ public class MethodCall extends SimpleNode {
   /** The steps from a vertex to its edges, whose parameters are edge types. */
   private static final Set<String> VERTEX_TO_EDGE_METHODS = Set.of("oute", "ine", "bothe");
 
+  /**
+   * The methods that, applied to a record by its RID, load the record and read it, and answer the same for the RID and for the record
+   * itself: an edge endpoint they are applied to is handed over as its vertex (issue #15596, see {@link Modifier#readsVertex}). A
+   * method that answers something of the RID ({@code asString()}, {@code type()}, {@code asRID()}), or that reads a record and
+   * answers something else when none is there ({@code size()}), is not one.
+   */
+  private static final Set<String> RECORD_READING_METHODS = Set.of(SQLMethodField.NAME, SQLMethodInclude.NAME, SQLMethodExclude.NAME,
+      SQLMethodAsRecord.NAME);
+
   public Identifier       methodName;
   public List<Expression> params = new ArrayList<Expression>();
 
   private Boolean calculatedIsGraph = null;
+  // DERIVED FROM THE NAME ON FIRST USE; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT
+  private transient Boolean calculatedReadsRecord;
   private String  lowerCaseName     = null;
 
   public MethodCall() {
@@ -314,6 +329,16 @@ public class MethodCall extends SimpleNode {
       calculatedIsGraph = false;
 
     return calculatedIsGraph;
+  }
+
+  /** Whether the call loads and reads the record it is applied to: see {@link #RECORD_READING_METHODS}. */
+  boolean readsRecord() {
+    Boolean reads = calculatedReadsRecord;
+    if (reads == null) {
+      reads = RECORD_READING_METHODS.contains(methodName.getStringValue().toLowerCase(Locale.ENGLISH));
+      calculatedReadsRecord = reads;
+    }
+    return reads;
   }
 
   /**

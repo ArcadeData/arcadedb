@@ -233,6 +233,108 @@ class SqlEdgeEndpointWalkTest {
       }
     }
 
+    /**
+     * Regression for #15596: a method that reads the record it is applied to ({@code field()}, {@code include()}, {@code exclude()},
+     * {@code asRecord()}) and a function that answers the endpoint to a member read ({@code coalesce(@in).name}) read the vertex the
+     * endpoint names, as the member read of #15036 does: a concurrent DELETE VERTEX is the retryable conflict, not a record not found.
+     */
+    @Test
+    void aMethodOrAFunctionReadingTheVertexIsARetryableConflict() throws Exception {
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(b);
+        for (final String sql : new String[] { //
+            "SELECT @in.field('name') AS v FROM E", //
+            "SELECT in.field('name') AS v FROM E", //
+            "SELECT @in.include('name') AS v FROM E", //
+            "SELECT in.exclude('name') AS v FROM E", //
+            "SELECT @in.asRecord().name AS v FROM E", //
+            "SELECT @in.field('name').toUpperCase() AS v FROM E", //
+            "SELECT outE().in.include('name') AS v FROM A", //
+            "SELECT outE()[0].in.field('name') AS v FROM A", //
+            "SELECT coalesce(@in).name AS v FROM E", //
+            "SELECT coalesce(in).name AS v FROM E", //
+            "SELECT if(true, @in, null).name AS v FROM E", //
+            "SELECT coalesce(@in).field('name') AS v FROM E", //
+            "SELECT coalesce(@in):{name} AS v FROM E", //
+            "SELECT FROM E WHERE @in.field('name') = 'x'", //
+            "SELECT FROM E WHERE coalesce(@in).name = 'x'", //
+            "SELECT FROM E ORDER BY in.field('name')", //
+            "SELECT FROM E ORDER BY coalesce(@in).name" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(ConcurrentModificationException.class);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    @Test
+    void aMethodOrAFunctionReadingTheOutVertexIsARetryableConflictToo() throws Exception {
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(a);
+        for (final String sql : new String[] { //
+            "SELECT @out.field('id') AS v FROM E", //
+            "SELECT out.include('id') AS v FROM E", //
+            "SELECT coalesce(@out).id AS v FROM E", //
+            "SELECT if(true, out, null).id AS v FROM E" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(ConcurrentModificationException.class);
+        assertThat(value("SELECT coalesce(@in).name AS v FROM E")).isEqualTo("x");
+        assertThat(value("SELECT @in.field('name') AS v FROM E")).isEqualTo("x");
+      } finally {
+        database.rollback();
+      }
+    }
+
+    /** #15596: what reads only the RID, or nothing of the record, keeps answering it with no lookup. */
+    @Test
+    void aMethodOrAFunctionNotReadingTheVertexStillAnswersTheRid() throws Exception {
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(b);
+        assertThat(value("SELECT @in.asString() AS v FROM E")).isEqualTo(b.toString());
+        assertThat(value("SELECT in.asRID() AS v FROM E")).isEqualTo(b);
+        assertThat(value("SELECT @in.type() AS v FROM E")).isEqualTo("LINK");
+        assertThat(value("SELECT coalesce(@in) AS v FROM E")).isInstanceOf(RID.class).isEqualTo(b);
+        assertThat(value("SELECT coalesce(@in).@rid AS v FROM E")).isInstanceOf(RID.class).isEqualTo(b);
+        assertThat(value("SELECT coalesce(@in).asString() AS v FROM E")).isEqualTo(b.toString());
+        assertThat(value("SELECT outE().in.size() AS v FROM A")).isEqualTo(1);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    @Test
+    void aMethodOrAFunctionOverAnEndpointThatIsThereAnswersAsBefore() {
+      assertThat(value("SELECT @in.field('name') AS v FROM E")).isEqualTo("x");
+      assertThat(value("SELECT in.field('name') AS v FROM E")).isEqualTo("x");
+      assertThat((Map<?, ?>) value("SELECT @in.include('name') AS v FROM E")).isEqualTo(Map.of("name", "x"));
+      assertThat(value("SELECT coalesce(@in).name AS v FROM E")).isEqualTo("x");
+      assertThat(value("SELECT if(true, @in, null).name AS v FROM E")).isEqualTo("x");
+      assertThat(value("SELECT coalesce(@out).id AS v FROM E")).isEqualTo(1);
+      assertThat(value("SELECT @in.asString() AS v FROM E")).isEqualTo(b.toString());
+      assertThat(value("SELECT coalesce(@in) AS v FROM E")).isInstanceOf(RID.class).isEqualTo(b);
+      assertThat(rows("SELECT FROM E WHERE coalesce(@in).name = 'x'")).hasSize(1);
+      assertThat(rows("SELECT FROM E WHERE @in.field('name') = 'y'")).isEmpty();
+    }
+
+    /** #15596: a function answering a link of a document, which is no endpoint, reads it by its RID, as before. */
+    @Test
+    void aFunctionOverALinkOfADocumentIsReadAsBefore() throws Exception {
+      database.command("sql", "CREATE DOCUMENT TYPE D");
+      database.transaction(() -> database.command("sql", "INSERT INTO D SET link = " + b));
+      assertThat(value("SELECT coalesce(link).name AS v FROM D")).isEqualTo("x");
+      assertThat(value("SELECT link.field('name') AS v FROM D")).isEqualTo("x");
+
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(b);
+        for (final String sql : new String[] { "SELECT coalesce(link).name AS v FROM D", "SELECT link.field('name') AS v FROM D" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(RecordNotFoundException.class);
+      } finally {
+        database.rollback();
+      }
+    }
+
     /** No commit since the transaction began: the endpoint was missing already, and no retry brings it back. */
     @Test
     void anEndpointThatWasAlreadyMissingIsStillNotFound() throws Exception {

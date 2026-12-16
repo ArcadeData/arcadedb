@@ -72,7 +72,19 @@ public class BaseIdentifier extends SimpleNode {
 
   /** {@code value}, which this identifier read off {@code row}, or its vertex: see {@link SuffixIdentifier#endpointVertex}. */
   Object endpointVertex(final Object row, final Object value) {
-    return namesEdgeEndpoint() ? SuffixIdentifier.endpointVertex(row, suffix.getMemberName(), value) : value;
+    if (namesEdgeEndpoint())
+      return SuffixIdentifier.endpointVertex(row, suffix.getMemberName(), value);
+    // A FUNCTION CAN HAND AN ENDPOINT OF THE ROW OVER AS IT IS: coalesce(@in).name (ISSUE #15596)
+    return isFunctionCall() ? SuffixIdentifier.endpointVertex(row, value) : value;
+  }
+
+  /** Whether what this identifier answers can be an endpoint of the edge it is read off: see {@link #endpointVertex(Object, Object)}. */
+  boolean mayAnswerEdgeEndpoint() {
+    return namesEdgeEndpoint() || isFunctionCall();
+  }
+
+  private boolean isFunctionCall() {
+    return levelZero != null && levelZero.functionCall != null;
   }
 
   /** Whether this identifier can read an endpoint of an edge: see {@link SuffixIdentifier#namesEdgeEndpoint()}. */
