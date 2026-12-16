@@ -45,16 +45,23 @@ import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.exporter.otlp.trace.OtlpGrpcSpanExporter;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.SpanLimits;
 import io.opentelemetry.sdk.trace.SpanProcessor;
+import io.opentelemetry.sdk.trace.data.DelegatingSpanData;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.data.StatusData;
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
 import io.opentelemetry.sdk.trace.samplers.Sampler;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
@@ -68,6 +75,15 @@ import java.util.logging.Level;
 public class TracingPlugin implements ServerPlugin {
   // OpenTelemetry's invalid/no-span trace id (all zeros): treated as "no active trace".
   private static final String           INVALID_TRACE_ID = "00000000000000000000000000000000";
+  /**
+   * Longest string attribute value, and status description, of an exported span, in chars: the same bound the query profiler keeps
+   * of a statement text. The SDK default is no limit, and the spans of a few seconds travel in one OTLP request that a collector
+   * refuses as a whole above its receive limit (4 MiB by default), so one multi-megabyte {@code db.statement} used to drop every
+   * span exported with it (issue #15081).
+   */
+  static final int                      MAX_ATTRIBUTE_LENGTH = 4096;
+  private static final SpanLimits       SPAN_LIMITS          = SpanLimits.builder().setMaxAttributeValueLength(MAX_ATTRIBUTE_LENGTH)
+      .build();
   private boolean                       enabled;
   private String                        endpoint;
   private double                        samplingRate;
@@ -106,8 +122,8 @@ public class TracingPlugin implements ServerPlugin {
       final SpanExporter exporter = OtlpGrpcSpanExporter.builder().setEndpoint(endpoint).build();
       final Map<String, String> resourceAttributes = OtelResourceAttributes.resolve(configuration);
       serviceName = resourceAttributes.get(OtelResourceAttributes.SERVICE_NAME);
-      attach(server.getObservationRegistry(), BatchSpanProcessor.builder(exporter).build(), samplingRate,
-          resource(resourceAttributes), excludedPaths(configuration), spanLimits(configuration));
+      attach(server.getObservationRegistry(), BatchSpanProcessor.builder(new BoundedStatusSpanExporter(exporter)).build(), samplingRate,
+          resource(resourceAttributes), excludedPaths(configuration));
     } catch (final Exception e) {
       enabled = false;
       serviceName = null;
@@ -157,10 +173,10 @@ public class TracingPlugin implements ServerPlugin {
    * path is in {@code excludedPaths} are declined by the tracing handler, so they get no span (issue #7295).
    */
   private void attach(final ObservationRegistry registry, final SpanProcessor processor, final double samplingRate,
-      final Resource resource, final String[] excludedPaths, final SpanLimits spanLimits) {
+      final Resource resource, final String[] excludedPaths) {
     tracerProvider = SdkTracerProvider.builder()
         .setResource(resource)
-        .setSpanLimits(spanLimits)
+        .setSpanLimits(SPAN_LIMITS)
         .addSpanProcessor(processor)
         .setSampler(Sampler.parentBased(samplingRate >= 1.0 ?
             Sampler.alwaysOn() :
@@ -215,18 +231,21 @@ public class TracingPlugin implements ServerPlugin {
    */
   void attachForTest(final ObservationRegistry registry, final SpanExporter exporter, final ContextConfiguration configuration,
       final Map<String, String> environment) {
-    attach(registry, SimpleSpanProcessor.create(exporter), 1.0, resource(OtelResourceAttributes.resolve(configuration, environment)),
-        excludedPaths(configuration), spanLimits(configuration));
+    attach(registry, SimpleSpanProcessor.create(new BoundedStatusSpanExporter(exporter)), 1.0,
+        resource(OtelResourceAttributes.resolve(configuration, environment)), excludedPaths(configuration));
   }
 
   /**
-   * The limits of an exported span: string attributes are cut to {@link GlobalConfiguration#SERVER_METRICS_TRACING_MAX_ATTRIBUTE_LENGTH}
-   * characters, 0 or less meaning no limit. The SDK default is no limit, which let one multi-megabyte {@code db.statement} push the
-   * request carrying its batch over the collector's receive limit, and every span of the batch was lost with it.
+   * Cuts {@code text} to {@link #MAX_ATTRIBUTE_LENGTH} chars, never ending on the first half of a surrogate pair. A text within
+   * the limit is returned as it is.
    */
-  static SpanLimits spanLimits(final ContextConfiguration configuration) {
-    final int maxLength = configuration.getValueAsInteger(GlobalConfiguration.SERVER_METRICS_TRACING_MAX_ATTRIBUTE_LENGTH);
-    return SpanLimits.builder().setMaxAttributeValueLength(maxLength > 0 ? maxLength : Integer.MAX_VALUE).build();
+  static String limitLength(final String text) {
+    if (text == null || text.length() <= MAX_ATTRIBUTE_LENGTH)
+      return text;
+    int end = MAX_ATTRIBUTE_LENGTH;
+    if (Character.isHighSurrogate(text.charAt(end - 1)))
+      end--;
+    return text.substring(0, end);
   }
 
   /**
@@ -259,6 +278,70 @@ public class TracingPlugin implements ServerPlugin {
    */
   static String withoutTrailingSlash(final String path) {
     return path.length() > 1 && path.charAt(path.length() - 1) == '/' ? path.substring(0, path.length() - 1) : path;
+  }
+
+  /**
+   * Bounds the status description of the exported spans to {@link #MAX_ATTRIBUTE_LENGTH} chars. The tracing bridge sets the
+   * message of the exception of a failed span as its status description, and {@link SpanLimits} reaches only the attributes, so a
+   * multi-megabyte message (one that quotes the statement, for instance) could still push the request over the collector's limit.
+   * A batch with no long description is passed on as it is, with no copy.
+   */
+  static final class BoundedStatusSpanExporter implements SpanExporter {
+    private final SpanExporter delegate;
+
+    BoundedStatusSpanExporter(final SpanExporter delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public CompletableResultCode export(final Collection<SpanData> spans) {
+      boolean anyTooLong = false;
+      for (final SpanData span : spans)
+        if (isTooLong(span.getStatus())) {
+          anyTooLong = true;
+          break;
+        }
+      if (!anyTooLong)
+        return delegate.export(spans);
+
+      final List<SpanData> bounded = new ArrayList<>(spans.size());
+      for (final SpanData span : spans) {
+        final StatusData status = span.getStatus();
+        bounded.add(isTooLong(status) ?
+            new BoundedStatusSpanData(span, StatusData.create(status.getStatusCode(), limitLength(status.getDescription()))) :
+            span);
+      }
+      return delegate.export(bounded);
+    }
+
+    private static boolean isTooLong(final StatusData status) {
+      final String description = status.getDescription();
+      return description != null && description.length() > MAX_ATTRIBUTE_LENGTH;
+    }
+
+    @Override
+    public CompletableResultCode flush() {
+      return delegate.flush();
+    }
+
+    @Override
+    public CompletableResultCode shutdown() {
+      return delegate.shutdown();
+    }
+  }
+
+  private static final class BoundedStatusSpanData extends DelegatingSpanData {
+    private final StatusData status;
+
+    private BoundedStatusSpanData(final SpanData delegate, final StatusData status) {
+      super(delegate);
+      this.status = status;
+    }
+
+    @Override
+    public StatusData getStatus() {
+      return status;
+    }
   }
 
   /**
