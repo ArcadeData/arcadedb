@@ -1463,6 +1463,24 @@ public class CypherExecutionPlan {
   }
 
   /** Says that the optimizer failed on this statement, if it did. The message of the exception is in the server log only. */
+  /**
+   * The optimizer failures of the branches of a UNION, each under its path ("Branch 1.2: " for the second leaf of a braced UNION
+   * that is the first branch), since PROFILE does not describe the branches the way EXPLAIN does.
+   */
+  private void appendBranchOptimizerFailures(final StringBuilder output, final String parentPath) {
+    if (!isUnion())
+      return;
+    for (int i = 0; i < unionSubqueryPlans.size(); i++) {
+      final CypherExecutionPlan branch = unionSubqueryPlans.get(i);
+      final String path = parentPath + (i + 1);
+      if (branch.optimizerFailure != null) {
+        output.append("Branch ").append(path).append(": ");
+        branch.appendOptimizerFailure(output);
+      }
+      branch.appendBranchOptimizerFailures(output, path + ".");
+    }
+  }
+
   private void appendOptimizerFailure(final StringBuilder output) {
     if (optimizerFailure != null)
       output.append("Optimizer failed: ").append(optimizerFailure.getClass().getSimpleName()).append(", see the log\n");
@@ -1751,9 +1769,7 @@ public class CypherExecutionPlan {
     profileOutput.append(String.format(Locale.ROOT, "Execution Time: %.3f ms\n", elapsedNanos / 1_000_000.0));
     profileOutput.append(String.format(Locale.ROOT, "Rows Returned: %d\n", rowCount));
     appendOptimizerFailure(profileOutput);
-    if (isUnion())
-      for (final CypherExecutionPlan branch : unionSubqueryPlans)
-        branch.appendOptimizerFailure(profileOutput);
+    appendBranchOptimizerFailures(profileOutput, "");
     final String subqueryChains = SubqueryPlans.describe(context);
     if (subqueryChains != null)
       profileOutput.append(subqueryChains);

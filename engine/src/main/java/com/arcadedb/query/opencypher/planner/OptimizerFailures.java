@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -64,11 +65,20 @@ public final class OptimizerFailures {
     LAST_WARN_MS.set(0L);
   }
 
-  /** The query without the prefix the plan cache key of a conditional branch starts with, cut to a length a log line can carry. */
+  /**
+   * The query without the prefix the plan cache key of a conditional branch starts with, on one line, cut to a length a log line
+   * can carry. A NUL inside a string literal is legal, so only a leading prefix is removed and any other NUL is escaped, like the
+   * line breaks that would otherwise start what reads as another log record.
+   */
   private static String printable(final String queryText) {
     if (queryText == null)
       return "(query text not available)";
-    final String query = queryText.substring(queryText.lastIndexOf('\u0000') + 1);
+    String query = queryText;
+    if (query.startsWith(OpenCypherQueryEngine.WHEN_BRANCH_KEY_PREFIX))
+      query = query.substring(query.indexOf('\u0000', OpenCypherQueryEngine.WHEN_BRANCH_KEY_PREFIX.length()) + 1);
+    else if (query.startsWith(OpenCypherQueryEngine.ELSE_BRANCH_KEY_PREFIX))
+      query = query.substring(OpenCypherQueryEngine.ELSE_BRANCH_KEY_PREFIX.length());
+    query = query.replace("\u0000", "\\u0000").replace("\r", "\\r").replace("\n", "\\n");
     return query.length() > MAX_QUERY_LENGTH ? query.substring(0, MAX_QUERY_LENGTH) + "..." : query;
   }
 }

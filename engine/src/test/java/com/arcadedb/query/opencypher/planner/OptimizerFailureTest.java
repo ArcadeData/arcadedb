@@ -39,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
@@ -131,6 +132,26 @@ class OptimizerFailureTest extends TestHelper {
   }
 
   @Test
+  void anElsePlanCachePrefixIsRemoved() {
+    OptimizerFailures.record(new IllegalStateException("boom"), "\u0000ELSE\u0000RETURN 1");
+    assertThat(warnings.getFirst()).endsWith("Query: RETURN 1");
+  }
+
+  /** A NUL is legal inside a string literal: the query keeps it, escaped, instead of being cut at it. */
+  @Test
+  void aNulInsideAStringLiteralIsEscaped() {
+    OptimizerFailures.record(new IllegalStateException("boom"), "\u0000WHEN#1\u0000MATCH (p) RETURN 'a\u0000b' AS s");
+    assertThat(warnings.getFirst()).endsWith("Query: MATCH (p) RETURN 'a\\u0000b' AS s").doesNotContain("\u0000");
+  }
+
+  /** The query is caller text: its line breaks must not start what reads as another log record. */
+  @Test
+  void lineBreaksStayInsideTheLogLine() {
+    OptimizerFailures.record(new IllegalStateException("boom"), "MATCH (p)\nRETURN p\r\nLIMIT 1");
+    assertThat(warnings.getFirst()).endsWith("Query: MATCH (p)\\nRETURN p\\r\\nLIMIT 1").doesNotContain("\n").doesNotContain("\r");
+  }
+
+  @Test
   void aLongQueryIsCut() {
     OptimizerFailures.record(new IllegalStateException("boom"), "RETURN '" + "x".repeat(10_000) + "'");
     assertThat(warnings.getFirst()).contains("RETURN 'xxx").hasSizeLessThan(1_000);
@@ -164,7 +185,16 @@ class OptimizerFailureTest extends TestHelper {
     assertThat(explained).containsOnlyOnce(FAILURE_LINE);
     assertThat(explained.indexOf(FAILURE_LINE)).isGreaterThan(explained.indexOf("Branch 2:"));
 
-    assertThat(profile(secondBranchFailingPlan(query))).containsOnlyOnce(FAILURE_LINE);
+    assertThat(profile(secondBranchFailingPlan(query))).containsOnlyOnce(FAILURE_LINE).contains("Branch 2: " + FAILURE_LINE);
+  }
+
+  /** A braced UNION is a branch of its own: the failure of one of its leaves is reported once, under its path. */
+  @Test
+  void explainAndProfileNameAFailingLeafOfANestedUnion() {
+    final String query = "{ MATCH (p:Person {name: 'Alice'}) RETURN p.name AS n UNION ALL MATCH (p:Person {name: 'Bob'}) RETURN p.name AS n }"
+        + " UNION ALL MATCH (p:Person {name: 'Carol'}) RETURN p.name AS n";
+    assertThat(explain(nestedLeafFailingPlan(query))).containsOnlyOnce(FAILURE_LINE);
+    assertThat(profile(nestedLeafFailingPlan(query))).containsOnlyOnce(FAILURE_LINE).contains("Branch 1.1: " + FAILURE_LINE);
   }
 
   @Test
@@ -246,6 +276,35 @@ class OptimizerFailureTest extends TestHelper {
             super.branchPlanner(branch);
       }
     }.createExecutionPlan(database.getConfiguration());
+  }
+
+  /** The plan of a UNION whose optimizer throws on the first leaf of a nested UNION only. */
+  private CypherExecutionPlan nestedLeafFailingPlan(final String query) {
+    return new NestedLeafFailingPlanner((DatabaseInternal) database, parse(query), query, 0, new AtomicBoolean())
+        .createExecutionPlan(database.getConfiguration());
+  }
+
+  private static class NestedLeafFailingPlanner extends CypherExecutionPlanner {
+    private final DatabaseInternal database;
+    private final String           query;
+    private final int              depth;
+    private final AtomicBoolean    failed;
+
+    private NestedLeafFailingPlanner(final DatabaseInternal database, final CypherStatement statement, final String query,
+        final int depth, final AtomicBoolean failed) {
+      super(database, statement, Map.of(), evaluator(), query);
+      this.database = database;
+      this.query = query;
+      this.depth = depth;
+      this.failed = failed;
+    }
+
+    @Override
+    protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
+      if (depth == 1 && !failed.getAndSet(true))
+        return new FailingPlanner(database, branch, Map.of(), query);
+      return new NestedLeafFailingPlanner(database, branch, query, depth + 1, failed);
+    }
   }
 
   private CypherExecutionPlan failingPlan(final String query, final Map<String, Object> parameters) {
