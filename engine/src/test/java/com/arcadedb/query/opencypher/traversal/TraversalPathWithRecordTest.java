@@ -134,6 +134,62 @@ class TraversalPathWithRecordTest extends TestHelper {
     assertThat(live.getVertices().get(2)).isSameAs(c);
   }
 
+  /** Issue #14500: every member is lined up in one call, where {@link TraversalPath#withRecord} is one member at a time. */
+  @Test
+  void withRecordsReplacesNodesAndRelationshipsInOneCall() {
+    final TraversalPath path = path();
+    final MutableVertex writtenB = b.modify().set("n", "B");
+    final MutableEdge writtenBc = bc.modify().set("w", 1);
+
+    final TraversalPath live = path.withRecords(record -> {
+      if (record.getIdentity().equals(b.getIdentity()))
+        return writtenB;
+      return record.getIdentity().equals(bc.getIdentity()) ? writtenBc : record;
+    });
+
+    assertThat(live).isNotSameAs(path);
+    assertThat(live.getVertices().get(0)).isSameAs(a);
+    assertThat(live.getVertices().get(1)).isSameAs(writtenB);
+    assertThat(live.getVertices().get(2)).isSameAs(c);
+    assertThat(live.getEdges().get(0)).isSameAs(ab);
+    assertThat(live.getEdges().get(1)).isSameAs(writtenBc);
+    // the path it came from is not touched
+    assertThat(path.getVertices()).containsExactly(a, b, c);
+    assertThat(path.getEdges()).containsExactly(ab, bc);
+  }
+
+  @Test
+  void withRecordsReplacesANodeVisitedTwiceAtEveryPosition() {
+    final TraversalPath path = path();
+    path.addStep(bc, b);
+    final MutableVertex written = b.modify().set("n", "B");
+
+    final TraversalPath live = path.withRecords(record -> record.getIdentity().equals(b.getIdentity()) ? written : record);
+
+    assertThat(live.getVertices().get(1)).isSameAs(written);
+    assertThat(live.getVertices().get(3)).isSameAs(written);
+    assertThat(live.getVertices().get(0)).isSameAs(a);
+    assertThat(live.getVertices().get(2)).isSameAs(c);
+    assertThat(live.getEdges()).containsExactly(ab, bc, bc);
+  }
+
+  @Test
+  void withRecordsReturnsThePathItselfWhenNoMemberIsReplaced() {
+    final TraversalPath path = path();
+
+    assertThat(path.withRecords(record -> record)).isSameAs(path);
+    // a member answered as itself, by identity, is no replacement either
+    assertThat(path.withRecords(record -> record.getIdentity().equals(a.getIdentity()) ? a : record)).isSameAs(path);
+  }
+
+  @Test
+  void withRecordsLeavesAMemberAloneWhenTheAnswerIsAnotherKindOfRecord() {
+    final TraversalPath path = path();
+
+    // a relationship answered where a node is held, and the other way round, is not a copy of the member
+    assertThat(path.withRecords(record -> record instanceof Vertex ? ab : b)).isSameAs(path);
+  }
+
   @Test
   void aZeroLengthPathHoldsOneNode() {
     path();
@@ -141,5 +197,6 @@ class TraversalPathWithRecordTest extends TestHelper {
     final MutableVertex written = a.modify().set("n", "A");
 
     assertThat(single.withRecord(a.getIdentity(), written).getStartVertex()).isSameAs(written);
+    assertThat(single.withRecords(record -> written).getStartVertex()).isSameAs(written);
   }
 }

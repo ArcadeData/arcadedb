@@ -201,18 +201,32 @@ public abstract class PaginatedComponent extends Component {
   }
 
   public void rename(final String newComponentName) throws IOException {
+    moveComponentFile(database, file, componentName, newComponentName);
+    componentName = newComponentName;
+  }
+
+  /**
+   * Moves a component file under another component name, as {@link #rename} does. To be called on its own only for a file no
+   * component is built on yet: one a replica created from an entry of a schema change still being delivered.
+   */
+  public static void moveComponentFile(final DatabaseInternal database, final PaginatedComponentFile file,
+      final String componentName, final String newComponentName) throws IOException {
     // #4928: the bounded wait can give up on a wedged flush. Renaming with pages still in flight would let
     // the flush thread write to the file under its old identity: abort loudly instead, the rename can be
     // retried once the flush recovers.
     if (!PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database))
       throw new IOException("Cannot rename component '" + componentName
           + "': pages are still pending flush after the no-progress timeout (see arcadedb.flushAllPagesTimeout)");
+    final String formerFileName = file.getFileName();
     // The argument is the new component name, not a type name and not a file name: the file layer recomposes the
     // '.fileId.pageSize.vVersion.ext' tail itself, so nothing here has to locate where the name ends.
     file.renameComponent(newComponentName);
 
     database.getFileManager().renameFile(componentName, newComponentName);
-    componentName = newComponentName;
+
+    // Saved with the schema that names the file anew (issue #14585)
+    if (!formerFileName.equals(file.getFileName()))
+      database.getSchema().getEmbedded().addFormerFileName(file.getFileId(), formerFileName);
   }
 
   public PaginatedComponentFile getComponentFile() {
