@@ -32,6 +32,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.NumberUtils;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
@@ -114,7 +115,7 @@ public enum PostgresType {
   // path (lossy for a BigDecimal outside float64's range/precision) and as VARCHAR by the value path (forces a
   // client to treat the column as text) - neither was right, and the two disagreeing meant a column's OID also
   // depended on whether the result set was empty. NUMERIC is the honest answer PostgreSQL already has for this.
-  NUMERIC(1700, "numeric", 0, 1231, BigDecimal.class, -1, BigDecimal::new),
+  NUMERIC(1700, "numeric", 0, 1231, BigDecimal.class, -1, NumberUtils::parseBoundedDecimal),
   // Adding array types with PostgreSQL array type codes
   ARRAY_INT(1007, "_int4", 23, 0, Collection.class, -1, value -> parseArrayFromString(value, Integer::parseInt)),
   // 1002 is "char"[], the array of the single-byte CHAR (OID 18) this enum pairs it with. It used to be
@@ -128,7 +129,7 @@ public enum PostgresType {
   ARRAY_JSON(199, "_json", 114, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   ARRAY_BOOLEAN(1000, "_bool", 16, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseBooleanText)),
   // numeric[]: the one array type that holds every integer, long, float, double and BigDecimal exactly (issue #9008)
-  ARRAY_NUMERIC(1231, "_numeric", 1700, 0, Collection.class, -1, value -> parseArrayFromString(value, BigDecimal::new)),
+  ARRAY_NUMERIC(1231, "_numeric", 1700, 0, Collection.class, -1, value -> parseArrayFromString(value, NumberUtils::parseBoundedDecimal)),
   // The array types of the scalars above that had none (issue #10592): each scalar's typarray named one of these OIDs, and a client
   // resolving it - pgjdbc's createArrayOf("varchar", ...) binds a parameter of type 1015 - found no type behind it. This protocol
   // never announces them for a column, it reads them as parameters and lists them in pg_type.
@@ -1860,14 +1861,32 @@ public enum PostgresType {
    * PostgreSQL answers {@code 0A000} feature_not_supported, not a server fault ({@code XX000} internal_error, what it was answered
    * with before). The message names only the OID the client sent: every built-in type pg_type lists here is one of this enum's
    * constants, which this method decodes, so a built-in type refused here has no pg_type row to take a name from. The row type of a
-   * relation (issue #10873) is the exception: pg_type names it, but this method has no database to resolve it from, so its name is
-   * left out (issue #13978). Text the protocol layer wrote, with no stored value in it, so production mode does not conceal it.
+   * relation (issue #10873) is the exception: pg_type names it, but this method has no database to resolve it from, so the Bind
+   * that has one names it through {@link #withRowType} (issue #13978). Text the protocol layer wrote, with no stored value in it -
+   * at most the name of a relation the session's user may read, which pg_type would answer that user with anyway - so production
+   * mode does not conceal it.
    */
   public static final class UnsupportedTypeException extends PostgresProtocolException {
     public static final String SQLSTATE = "0A000";
 
+    private final long code;
+
     UnsupportedTypeException(final long code) {
       super("Parameter type with OID " + code + " is not supported");
+      this.code = code;
+    }
+
+    private UnsupportedTypeException(final long code, final String rowTypeName) {
+      super("Parameter type with OID " + code + " (row type " + rowTypeName + ") is not supported");
+      this.code = code;
+    }
+
+    /**
+     * The same refusal naming the relation row type the OID is, as {@code format_type} prints it (issue #13978), or this one
+     * when {@code rowTypeName} is null: an OID that is no row type the session may see.
+     */
+    public UnsupportedTypeException withRowType(final String rowTypeName) {
+      return rowTypeName == null ? this : new UnsupportedTypeException(code, rowTypeName);
     }
   }
 
