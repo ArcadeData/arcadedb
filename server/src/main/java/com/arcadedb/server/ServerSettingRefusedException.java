@@ -19,8 +19,9 @@
 package com.arcadedb.server;
 
 /**
- * A plugin refused a change of a declared server setting (see {@link ServerPlugin#checkServerSettingChange}). The message is
- * the plugin's own wording, meant for the operator who asked for the change. It is an {@link IllegalArgumentException} so
+ * The server or one of its plugins refused a change of a declared server setting (see
+ * {@link ArcadeDBServer#checkServerSettingChange} and {@link ServerPlugin#checkServerSettingChange}). The message is the
+ * refuser's own wording, meant for the operator who asked for the change. It is an {@link IllegalArgumentException} so
  * every surface that already answers a rejected argument keeps doing so, and a type of its own so a surface that words its
  * refusals separately from the engine's (the MCP tool) can tell it from an {@link IllegalArgumentException} the store raised.
  *

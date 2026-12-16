@@ -39,9 +39,7 @@ class ServerSettingBodyLimitIT extends BaseGraphServerTest {
   private static final String KEY = GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE.getKey();
 
   /** The smallest positive limit the server accepts: room for the command that sets a limit back. */
-  private static final long SMALLEST_LIMIT = 1024L;
-
-  private final HttpClient client = HttpClient.newHttpClient();
+  private static final long SMALLEST_LIMIT = ArcadeDBServer.MIN_HTTP_BODY_CONTENT_MAX_SIZE;
 
   @Test
   void aLimitTooSmallToTakeTheCommandThatSetsItBackIsRefusedAndNotStored() throws Exception {
@@ -56,6 +54,17 @@ class ServerSettingBodyLimitIT extends BaseGraphServerTest {
           .as("the server still takes administrative commands").isEqualTo(200);
     } finally {
       // Written straight into the configuration: with the defect the HTTP API is the thing that no longer answers
+      getServer(0).getConfiguration().setValue(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE, before);
+    }
+  }
+
+  @Test
+  void theLimitJustBelowTheSmallestAcceptedOneIsRefused() throws Exception {
+    final long before = limit();
+    try {
+      assertThat(executeServerCommand("set server setting " + KEY + " " + (SMALLEST_LIMIT - 1)).statusCode()).isEqualTo(400);
+      assertThat(limit()).as("a refused value is not stored").isEqualTo(before);
+    } finally {
       getServer(0).getConfiguration().setValue(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE, before);
     }
   }
@@ -100,6 +109,8 @@ class ServerSettingBodyLimitIT extends BaseGraphServerTest {
         .setHeader("Authorization",
             "Basic " + Base64.getEncoder().encodeToString(("root:" + BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS).getBytes()))
         .build();
-    return client.send(request, HttpResponse.BodyHandlers.ofString());
+    try (final HttpClient client = HttpClient.newHttpClient()) {
+      return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
   }
 }
