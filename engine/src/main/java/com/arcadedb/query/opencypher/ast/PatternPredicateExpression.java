@@ -35,7 +35,6 @@ import com.arcadedb.query.opencypher.traversal.VariableLengthPathTraverser;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
-import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Schema;
 
@@ -659,9 +658,8 @@ public class PatternPredicateExpression implements BooleanExpression {
       existsBody = body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,
           null, null, null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false);
     }
-    try (final ResultSet resultSet = CorrelatedSubqueryRunner.run(body, result, context)) {
-      return resultSet.hasNext();
-    }
+    // One row is asked for, as the LIMIT 1 of the text query did: the walk stops at the first match
+    return CorrelatedSubqueryRunner.hasRows(body, result, context);
   }
 
   /**

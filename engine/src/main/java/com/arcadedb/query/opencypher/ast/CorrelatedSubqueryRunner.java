@@ -101,6 +101,17 @@ public final class CorrelatedSubqueryRunner {
   }
 
   /**
+   * Whether {@code body} produces a row against {@code outerRow}. The body is asked for one row at a time, so its steps stop
+   * at the first match instead of filling a batch: over a pattern with many matches that is the difference between one path
+   * walked and a hundred, or every candidate when few of them match (issue #13967).
+   */
+  public static boolean hasRows(final CypherStatement body, final Result outerRow, final CommandContext context) {
+    try (final ResultSet resultSet = planFor(body, context).executeWithSeedRow(seedRow(outerRow), context, 1)) {
+      return resultSet.hasNext();
+    }
+  }
+
+  /**
    * How many rows {@code body} produces against {@code outerRow}, which is all {@code COUNT { }} wants.
    * <p>
    * Asking for the number rather than for the rows is what lets a body whose row count is its match count be
