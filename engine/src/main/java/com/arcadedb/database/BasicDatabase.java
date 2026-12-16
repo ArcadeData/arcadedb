@@ -141,7 +141,7 @@ public interface BasicDatabase extends AutoCloseable {
    * @param joinCurrentTx if active joins the current transaction, otherwise always create a new one
    * @param attempts      maximum number of executions of the block in total, the first one included: 3 means the first run and at most two retries
    *                      when NeedRetryException is thrown. A value below 1 runs the block once
-   * @param ok           callback invoked if the transaction completes the commit
+   * @param ok            callback invoked if the transaction completes the commit
    * @param error         callback invoked, after the rollback, once for each attempt that fails to complete the commit (also for an attempt that is retried)
    *
    * @return true if a new transaction has been created or false if an existent transaction has been joined
