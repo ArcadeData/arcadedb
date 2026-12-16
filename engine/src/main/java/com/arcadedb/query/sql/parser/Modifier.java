@@ -112,7 +112,7 @@ public class Modifier extends SimpleNode {
     else if (condition != null) {
       result = filterByCondition(result, context);
       if (endpointAsVertex && !answersEndpointAsVertex)
-        replaceVerticesWithRIDs(result);
+        result = toRIDs(result);
     }
     else if (arraySingleValues != null)
       result = arraySingleValues.execute(currentRecord, result, context);
@@ -163,7 +163,7 @@ public class Modifier extends SimpleNode {
     else if (condition != null) {
       result = filterByCondition(result, context);
       if (endpointAsVertex && !answersEndpointAsVertex)
-        replaceVerticesWithRIDs(result);
+        result = toRIDs(result);
     }
     else if (arraySingleValues != null)
       result = arraySingleValues.execute(currentRecord, result, context);
@@ -233,10 +233,14 @@ public class Modifier extends SimpleNode {
         && next.methodCall == null && next.suffix != null && next.suffix.isMemberAccess();
   }
 
-  /** Gives the endpoints a filter kept ({@link #filterByCondition}: a list of its own, or null) back as the RIDs they are. */
-  private static void replaceVerticesWithRIDs(final Object filtered) {
-    if (filtered instanceof List<?> items)
-      ((List<Object>) items).replaceAll(item -> item instanceof Vertex vertex ? vertex.getIdentity() : item);
+  /** The endpoints a filter kept, which it was handed as vertices, as the RIDs they are. */
+  private static Object toRIDs(final Object filtered) {
+    if (!(filtered instanceof List<?> items))
+      return filtered;
+    final List<Object> result = new ArrayList<>(items.size());
+    for (final Object item : items)
+      result.add(item instanceof Vertex vertex ? vertex.getIdentity() : item);
+    return result;
   }
 
   private Object filterByCondition(Object iResult, final CommandContext context) {
