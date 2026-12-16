@@ -21,6 +21,8 @@ package com.arcadedb.database.async;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ConcurrentModificationException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -33,14 +35,31 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class AsyncTransactionRetriesRangeTest extends TestHelper {
 
-  @Test
-  void blockRunsOnceForANegativeNumberOfRetries() {
-    assertRunsOnceAndCommits(-1);
+  @ParameterizedTest
+  @ValueSource(ints = { -1, Integer.MIN_VALUE, Integer.MAX_VALUE })
+  void blockRunsOnceAndCommits(final int retries) {
+    assertRunsOnceAndCommits(retries);
   }
 
   @Test
-  void blockRunsOnceForIntegerMaxValueRetries() {
-    assertRunsOnceAndCommits(Integer.MAX_VALUE);
+  void integerMaxValueRetriesKeepsRetryingAConflict() {
+    database.getSchema().createDocumentType("T");
+
+    final AtomicInteger runs = new AtomicInteger();
+    final AtomicInteger ok = new AtomicInteger();
+    final AtomicInteger errors = new AtomicInteger();
+
+    database.async().transaction(() -> {
+      if (runs.incrementAndGet() < 3)
+        throw new ConcurrentModificationException("conflicting");
+      database.newDocument("T").set("x", 1).save();
+    }, Integer.MAX_VALUE, ok::incrementAndGet, e -> errors.incrementAndGet());
+    database.async().waitCompletion();
+
+    assertThat(runs.get()).isEqualTo(3);
+    assertThat(ok.get()).isEqualTo(1);
+    assertThat(errors.get()).isZero();
+    assertThat(database.countType("T", true)).isEqualTo(1);
   }
 
   @Test
