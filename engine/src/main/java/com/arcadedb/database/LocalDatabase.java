@@ -1798,7 +1798,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (bucketName == null && security != null && record instanceof Document doc)
       SecurityHelper.checkAccessOnType(this, doc.getType(), SecurityDatabaseUser.ACCESS.CREATE_RECORD);
     if (record instanceof MutableDocument created)
-      enforcePropertyRulesOnCreate(created, bucketName);
+      SecurityHelper.requireCreatable(this, created, bucketName);
 
     setDefaultValues(record);
 
@@ -2183,45 +2183,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
-   * A new record may not carry a property the user may not set, nor one the user could not read on it: as on an update, a write of a
-   * hidden property is refused whatever its value, so a collision with a unique index over it cannot answer a guess. The read rules
-   * are evaluated on the new record's own values.
-   */
-  private void enforcePropertyRulesOnCreate(final MutableDocument record, final String bucketName) {
-    final SecurityDatabaseUser user = userOfWritePolicy();
-    if (user == null)
-      return;
-    final int fileId;
-    if (bucketName != null) {
-      final Bucket target = schema.getBucketByNameIfExists(bucketName);
-      if (target == null)
-        return;
-      fileId = target.getFileId();
-    } else {
-      final List<Integer> bucketIds = record.getType().getBucketIds(false);
-      if (bucketIds.isEmpty())
-        return;
-      fileId = bucketIds.getFirst();
-    }
-    final TypeAccessPolicy policy = user.getAccessPolicy(fileId);
-    if (policy == null)
-      return;
-    final PropertyMask mask = policy.hasPropertyReadRules() ? policy.maskOf(record) : null;
-    if (mask == null && !policy.hasPropertyUpdateRules())
-      return;
-    for (final String name : record.propertiesAsMapForStorage().keySet())
-      if (mask != null && mask.hides(name) || !policy.canUpdateProperty(name))
-        throw new SecurityException(
-            "User '" + user.getName() + "' is not allowed to set property '" + record.getTypeName() + "." + name + "'");
-  }
-
-  /**
    * The rules of an update: a record the user may not read is not found; a property the user may not read can be neither changed nor
    * taken away (the mutable copy {@code modify()} handed out holds its stored value, hidden by a mask, and is saved with it); a
    * property the user may not update cannot change. Evaluated against the record as its slot holds it, on the whole content of the
    * record, whatever its mask hides.
    */
-  private void enforcePropertyRulesOnUpdate(final MutableDocument record) {
+  void enforcePropertyRulesOnUpdate(final MutableDocument record) {
     final SecurityDatabaseUser user = userOfWritePolicy();
     if (user == null)
       return;
@@ -2256,10 +2223,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
   }
 
+  /**
+   * Whether a stored value and the one a write holds are the same: the comparison of the engine's READONLY check, which compares the
+   * content of arrays (a vector, BINARY), lists, maps and embedded documents, on top of the numeric comparison of the binary
+   * serialization. Two independently decoded {@code float[]} of one vector are two objects, and are not a change.
+   */
   private static boolean sameValue(final Object a, final Object b) {
     if (a == null || b == null)
       return a == b;
-    return BinaryComparator.equals(a, b);
+    return DocumentValidator.sameReadonlyValue(a, b) || BinaryComparator.equals(a, b);
   }
 
   @Override

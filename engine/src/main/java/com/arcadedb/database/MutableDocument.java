@@ -283,8 +283,23 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * @see LocalProperty
    */
   public void validate() throws ValidationException {
-    // THE CONSTRAINTS ARE CHECKED ON THE WHOLE CONTENT, NOT ON WHAT THE MASK LEAVES OF IT
-    DocumentValidator.validate(unmasked());
+    if (hiddenSet == 0) {
+      DocumentValidator.validate(this);
+      return;
+    }
+    // THE CONSTRAINTS ARE CHECKED ON THE WHOLE CONTENT, NOT ON WHAT THE MASK LEAVES OF IT: the mask is lifted from this very instance
+    // for the check, and not replaced by a copy, because the validator reads what only this instance holds - whether it is dirty, the
+    // buffer it was read with (READONLY compares with it) and the deferral scope opened for it. The messages still keep the hidden
+    // values out, see hidesFromValidationMessage
+    final char mask = hiddenSet;
+    hiddenSet = 0;
+    printMask = mask;
+    try {
+      DocumentValidator.validate(this);
+    } finally {
+      hiddenSet = mask;
+      printMask = 0;
+    }
   }
 
   @Override

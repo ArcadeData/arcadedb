@@ -493,17 +493,26 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       final JSONObject defaultGroupTypes, final JSONObject defaultType) {
     final TypeResolution resolution = resolveTypeAccessAndPolicy(typeName, configuredGroups, defaultGroupTypes, defaultType);
     final TypeAccessPolicy policy = resolution.policy();
-    if (!timeSeries || policy == null || !(policy.hasRecordReadRules() || policy.hasPropertyReadRules()))
+    if (!timeSeries || policy == null)
+      return resolution.access();
+    final boolean readRules = policy.hasRecordReadRules() || policy.hasPropertyReadRules();
+    final boolean writeRules = policy.hasPropertyUpdateRules();
+    if (!readRules && !writeRules)
       return resolution.access();
 
     // A TimeSeries type owns no bucket, so there is no file the record and property rules could be attached to and they would be
-    // silently ignored: the type is not readable at all rather than readable without them
+    // silently ignored: the type is not readable at all rather than readable without a read rule, and no sample is appended rather
+    // than appended without a property write rule
     if (warnedTimeSeriesEntries.add(typeName))
       LogManager.instance().log(this, Level.WARNING,
-          "The TimeSeries type '%s' carries a record or property read rule for user '%s' on database '%s', which a TimeSeries "
-              + "type cannot enforce: it is not readable by this user", typeName, userName, databaseName);
+          "The TimeSeries type '%s' carries a %s rule for user '%s' on database '%s', which a TimeSeries type cannot enforce: it is "
+              + "not %s by this user", typeName, readRules ? "record or property read" : "property write", userName, databaseName,
+          readRules ? "readable" : "writable");
     final boolean[] access = resolution.access().clone();
-    access[SecurityDatabaseUser.ACCESS.READ_RECORD.ordinal()] = false;
+    if (readRules)
+      access[SecurityDatabaseUser.ACCESS.READ_RECORD.ordinal()] = false;
+    if (writeRules)
+      access[SecurityDatabaseUser.ACCESS.CREATE_RECORD.ordinal()] = false;
     return access;
   }
 

@@ -21,8 +21,10 @@ package com.arcadedb.graph;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.olap.NodeIdMapping;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.Arrays;
 import java.util.List;
@@ -64,6 +66,8 @@ import java.util.function.LongConsumer;
  */
 final class AdjacencyListBuilder implements EdgeListScanner.EntryVisitor {
   private final DatabaseInternal database;
+  // whether the user holds a record or property read rule: the edge records are then asked of it, entry by entry
+  private final boolean          readRules;
   private final EdgeListScanner  scanner;
   // THE FAR END OF AN ENTRY TO ITS ROW: THE CALLER'S MAP, UNBOXED ONCE
   private final NodeIdMapping    targets;
@@ -172,6 +176,7 @@ final class AdjacencyListBuilder implements EdgeListScanner.EntryVisitor {
   private AdjacencyListBuilder(final DatabaseInternal database, final NodeIdMapping targets, final int[] rowOfTarget,
       final Rows rows, final IntConsumer checkpoint) {
     this.database = database;
+    this.readRules = SecurityHelper.hasFineGrainedReadRules(database);
     this.scanner = new EdgeListScanner(database);
     this.targets = targets;
     this.rowOfTarget = rowOfTarget;
@@ -325,6 +330,10 @@ final class AdjacencyListBuilder implements EdgeListScanner.EntryVisitor {
       database.checkPermissionsOnFile(edgeBucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
       lastReadableEdgeBucketId = edgeBucketId;
     }
+    // A RELATIONSHIP THE USER MAY NOT READ DOES NOT CONNECT: the entry names the edge without reading it, as the traversals' raw
+    // walks do, so a record rule on the edge is asked here, once per entry. A lightweight edge has no record of its own
+    if (readRules && edgePosition >= 0 && !isEdgeReadable(edgeBucketId, edgePosition))
+      return;
     final boolean unidirectionalEdge = unidirectional != null && unidirectional.matches(edgeBucketId);
     if (skipUnidirectional && unidirectionalEdge)
       return;
@@ -337,6 +346,16 @@ final class AdjacencyListBuilder implements EdgeListScanner.EntryVisitor {
       add(row, targetRow);
     if (transposeUnidirectional && unidirectionalEdge)
       add(targetRow, row);
+  }
+
+  /** Whether the edge record is one the user's read rules let them read: a hidden one is not found, as by any other read. */
+  private boolean isEdgeReadable(final int edgeBucketId, final long edgePosition) {
+    try {
+      database.lookupByRID(new RID(edgeBucketId, edgePosition), true);
+      return true;
+    } catch (final RecordNotFoundException e) {
+      return false;
+    }
   }
 
   private void add(final int rowIndex, final int neighbour) {

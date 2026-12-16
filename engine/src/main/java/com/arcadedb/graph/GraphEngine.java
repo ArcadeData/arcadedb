@@ -2097,13 +2097,7 @@ public class GraphEngine {
     final RID newOut = direction == Vertex.DIRECTION.OUT ? newVertexRID : edge.getOut();
     final RID newIn = direction == Vertex.DIRECTION.IN ? newVertexRID : edge.getIn();
 
-    cleanUpBeforePhysicalDelete(edge);
-    deleteEdge(edge);
-
     final EdgeType edgeType = (EdgeType) database.getSchema().getType(typeName);
-    final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
-    final Identifiable toVertex = database.lookupByRID(newIn, false);
-
     final MutableEdge newEdge = new MutableEdge(database, edgeType, newOut, newIn);
     if (!properties.isEmpty())
       // Every property, an `@special` one included, which set(Map) would skip as metadata. Only a reserved name is
@@ -2112,6 +2106,22 @@ public class GraphEngine {
       for (final Map.Entry<String, Object> entry : properties.entrySet())
         if (!MutableDocument.isReservedName(entry.getKey()))
           newEdge.set(entry.getKey(), entry.getValue());
+
+    // EVERYTHING THE USER'S RULES COULD REFUSE IS ASKED BEFORE THE ORIGINAL IS TOUCHED: a caller that handles the refusal inside its own
+    // transaction and goes on must still have the edge, with its adjacency and its index entries. The destination is read as the user
+    // reads (a vertex a read rule hides is not found), and the replacement is judged as a record the user creates
+    if (SecurityHelper.hasFineGrainedReadRules(database)) {
+      database.lookupByRID(newOut, true);
+      database.lookupByRID(newIn, true);
+    }
+    SecurityHelper.checkAccessOnType(database, edgeType, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    SecurityHelper.requireCreatable(database, newEdge, null);
+
+    cleanUpBeforePhysicalDelete(edge);
+    deleteEdge(edge);
+
+    final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
+    final Identifiable toVertex = database.lookupByRID(newIn, false);
     newEdge.save();
 
     connectOutgoingEdge(fromVertex, toVertex, newEdge);

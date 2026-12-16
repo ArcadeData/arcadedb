@@ -26,6 +26,7 @@ import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -271,6 +272,57 @@ public final class SecurityHelper {
    */
   public static String planCacheKey(final Database database, final String statement) {
     return hasFineGrainedReadRules(database) ? statement + FINE_GRAINED_PLAN_KEY : statement;
+  }
+
+  /**
+   * The user whose fine-grained write rules apply to a write on {@code database}, or {@code null} when none does: an unsecured
+   * database, no bound user, or the engine working on the stored graph for an operation the user may make
+   * ({@link #suspendReadPolicy}).
+   */
+  public static SecurityDatabaseUser writePolicyUser(final Database database) {
+    if (database instanceof DatabaseInternal internal && internal.getSecurity() == null)
+      return null;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    return context == null || context.isReadPolicyBypassed() ? null : context.getCurrentUser();
+  }
+
+  /**
+   * A new record may not carry a property the user may not set, nor one the user could not read on it: as on an update, a write of a
+   * hidden property is refused whatever its value, so a collision with a unique index over it cannot answer a guess. The read rules
+   * are evaluated on the new record's own values.
+   * <p>
+   * Asked by the save, and by every route that probes the stored data on behalf of the new record before it saves (the duplicate-key
+   * probe of an {@code INSERT ... ON DUPLICATE KEY SKIP}), so that none of them answers before the write is authorized.
+   *
+   * @param bucketName the bucket the record is saved into, {@code null} for the one the type chooses
+   * @throws SecurityException when the record carries a property the user may not set
+   */
+  public static void requireCreatable(final Database database, final MutableDocument record, final String bucketName) {
+    final SecurityDatabaseUser user = writePolicyUser(database);
+    if (user == null)
+      return;
+    final int fileId;
+    if (bucketName != null) {
+      final Bucket target = database.getSchema().getBucketByNameIfExists(bucketName);
+      if (target == null)
+        return;
+      fileId = target.getFileId();
+    } else {
+      final List<Integer> bucketIds = record.getType().getBucketIds(false);
+      if (bucketIds.isEmpty())
+        return;
+      fileId = bucketIds.getFirst();
+    }
+    final TypeAccessPolicy policy = user.getAccessPolicy(fileId);
+    if (policy == null)
+      return;
+    final PropertyMask mask = policy.hasPropertyReadRules() ? policy.maskOf(record) : null;
+    if (mask == null && !policy.hasPropertyUpdateRules())
+      return;
+    for (final String name : record.propertiesAsMapForStorage().keySet())
+      if (mask != null && mask.hides(name) || !policy.canUpdateProperty(name))
+        throw new SecurityException(
+            "User '" + user.getName() + "' is not allowed to set property '" + record.getTypeName() + "." + name + "'");
   }
 
   /**

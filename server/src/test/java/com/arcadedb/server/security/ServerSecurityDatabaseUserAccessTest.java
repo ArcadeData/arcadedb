@@ -352,6 +352,28 @@ class ServerSecurityDatabaseUserAccessTest extends TestHelper {
   }
 
   @Test
+  void aTimeSeriesTypeWithAPropertyWriteRuleCannotBeAppendedTo() {
+    database.command("sql", "CREATE TIMESERIES TYPE Gauge TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+    final JSONObject groups = new JSONObject("{\"g\":{\"types\":{\"Gauge\":{\"access\":[\"readRecord\",\"createRecord\"],"
+        + "\"privileges\":[{\"effect\":\"deny\",\"action\":\"updateProperty\",\"properties\":[\"host\"]}]},"
+        + "\"Quiet\":{\"access\":[\"readRecord\",\"createRecord\"],\"privileges\":[]}}}}");
+    database.command("sql", "CREATE TIMESERIES TYPE Quiet TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+    final ServerSecurityDatabaseUser[] user = new ServerSecurityDatabaseUser[1];
+    // a sample is a record created on a type that owns no bucket, which the property rule cannot be attached to: refused rather than
+    // appended without the rule, and said once per configuration
+    final List<String> lines = logged("cannot enforce", () -> {
+      user[0] = user("u", false, groups, "g");
+      user[0].requestAccessOnType("Gauge", ACCESS.CREATE_RECORD);
+      user[0].requestAccessOnType("Gauge", ACCESS.CREATE_RECORD);
+    });
+    assertThat(lines).hasSize(1);
+    assertThat(user[0].requestAccessOnType("Gauge", ACCESS.CREATE_RECORD)).isFalse();
+    // it stays readable, and a time series type with no rule is appended to as before
+    assertThat(user[0].requestAccessOnType("Gauge", ACCESS.READ_RECORD)).isTrue();
+    assertThat(user[0].requestAccessOnType("Quiet", ACCESS.CREATE_RECORD)).isTrue();
+  }
+
+  @Test
   void aTimeSeriesTypeWithoutAReadRuleKeepsItsReadBit() {
     database.command("sql", "CREATE TIMESERIES TYPE Sensor TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
     final ServerSecurityDatabaseUser user = user("u", false, new JSONObject("{\"g\":{\"types\":{"

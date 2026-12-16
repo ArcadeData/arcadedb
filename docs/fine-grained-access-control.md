@@ -58,7 +58,21 @@ names one property and compares it with a literal, with the comparison rules of 
   whether a guess was right; `UPDATE ... CONTENT` may not name a hidden property and leaves the stored ones as they are.
 * A new record may not carry a property its creator could not read on it (the read rules are evaluated on the new record's own
   values, an unknown condition hiding as on a read), nor one under `deny updateProperty`: `INSERT`, `CREATE` and the Java API refuse
-  it with `SecurityException` whatever the value, so a collision with a unique index over the property cannot answer a guess.
+  it with `SecurityException` whatever the value, so a collision with a unique index over the property cannot answer a guess. The
+  rule is asked before anything else is done with the record: before the duplicate probe of `ON DUPLICATE KEY SKIP`, before
+  schema defaults are applied and before the before-create listeners and triggers run, so it judges the values the caller
+  supplied (a default or a trigger fills in a property the caller did not name, and that is not refused).
+* What is assigned to a record after its `save()` and before the commit is judged by the same rules when the transaction
+  commits: a refused property is as refused when the assignment comes after the save, and the transaction is rolled back with
+  `SecurityException`.
+* Moving an edge to another vertex (`SET @in` / `@out` on the edge) replaces the edge record. Everything the user's rules could
+  refuse (a destination vertex the user cannot read, a property of the edge the user may not set on a new record) is asked
+  before the original edge is touched, so a refused move leaves the edge, its adjacency and its index entries as they were.
+* A graph algorithm (`algo.wcc`, `algo.bridges`, ...) builds its adjacency for the user: an edge the user's rules hide does not
+  connect anything, as it does not connect what a traversal walks.
+* A TimeSeries type owns no bucket to attach record or property rules to. A user whose entry for it carries a record or property
+  read rule cannot read it (so the rule is never silently ignored), and one whose entry carries a `deny updateProperty` cannot
+  append samples to it; both are logged once per configuration.
 * A record hidden by a rule raises exactly the exception a missing record does (same class and message on every protocol),
   `existsRecord` answers false for it, and validation messages and `@this.size()` do not reveal its hidden values (`size()` of a
   masked record is the count of the properties the user can read).
@@ -81,6 +95,8 @@ names one property and compares it with a literal, with the comparison rules of 
   a hidden value either.
 * A unique index answers a write that collides with a record the user cannot read with `DuplicatedKeyException`, which names that
   record: an `INSERT`, `MERGE`, `UPSERT` or `ON DUPLICATE KEY SKIP` therefore tells the user the key exists (Neo4j behaves the same).
+  This holds for a key made of properties the user may write: a key that includes a property the user may not read or update is
+  refused before the index is consulted, so it answers nothing about the hidden value.
 * A rule whose condition reads a property the user may update can be lifted by the user (`deny readProperty [ssn] where vip = true`
   lets the user set `vip = false`): pair it with `deny updateProperty` on the condition property.
 * Materialized views and graph analytical views are built without a user and hold what their sources hold: grant the view type
@@ -104,4 +120,5 @@ names one property and compares it with a literal, with the comparison rules of 
 * Cost: `count(*)`, `countType` and `countBucket` read every record of the type for these users (O(n) instead of a stored
   counter), and every edge they read loads both endpoints to evaluate the endpoint rule. Users without rules pay nothing.
 * A record carries its mask as an interned id. The ids are bounded by the combinations of the configured rules; past 65,534
-  distinct masks the overflow id hides every property (fail closed, never a wrap-around).
+  distinct masks the overflow id hides every property (fail closed, never a wrap-around), the masks beyond the bound are not
+  retained, and the first overflow is logged. `HiddenProperties.maskCount()` and `overflowCount()` report the figures.
