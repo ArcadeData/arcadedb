@@ -540,15 +540,26 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public boolean compact() throws IOException, InterruptedException {
-    checkIsValid();
-    final DatabaseInternal database = getDatabase();
+    // Every exit before the status moves to COMPACTION_IN_PROGRESS hands the reservation scheduleCompaction() took back, as
+    // LSMVectorIndex.compact() does: left COMPACTION_SCHEDULED, the index would never compact again (scheduleCompaction() only
+    // moves AVAILABLE) and refuse every DROP INDEX until the database is reopened (issue #14504)
+    final DatabaseInternal database;
+    try {
+      checkIsValid();
+      database = getDatabase();
 
-    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
-      throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
+      if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+        throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
 
-    if (database.getPageManager().isPageFlushingSuspended(database))
-      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
-      return false;
+      if (database.getPageManager().isPageFlushingSuspended(database)) {
+        // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
+        releaseCompactionReservation();
+        return false;
+      }
+    } catch (final RuntimeException e) {
+      releaseCompactionReservation();
+      throw e;
+    }
 
     if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
       // COMPACTION NOT SCHEDULED
@@ -570,6 +581,13 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     } finally {
       status.set(INDEX_STATUS.AVAILABLE);
     }
+  }
+
+  /**
+   * Gives back a COMPACTION_SCHEDULED reservation whose compaction is not going to run. Any other status is left as it is.
+   */
+  private void releaseCompactionReservation() {
+    status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE);
   }
 
   @Override

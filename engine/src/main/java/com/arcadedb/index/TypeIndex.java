@@ -608,17 +608,17 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   public boolean compact() throws IOException, InterruptedException {
     checkIsValid();
     boolean result = false;
-    final List<IndexInternal> subIndexes = List.copyOf(indexesOnBuckets);
+    final IndexInternal[] subIndexes = getIndexesOnBuckets();
     int next = 0;
     try {
-      while (next < subIndexes.size())
-        if (subIndexes.get(next++).compact())
+      for (; next < subIndexes.length; ++next)
+        if (subIndexes[next].compact())
           result = true;
     } finally {
-      // A sub-index whose compaction fails gives its own reservation back. The ones after it were reserved by
-      // scheduleCompaction() and are never reached: hand them back too, or each stays COMPACTION_SCHEDULED for good and
-      // refuses every later compaction, rebuild and drop
-      releaseCompactionReservations(subIndexes.subList(next, subIndexes.size()));
+      // When a sub-index throws, the ones after it were reserved by scheduleCompaction() and are never reached: hand them back,
+      // or each stays COMPACTION_SCHEDULED for good and refuses every later compaction and drop (issue #14504). The one that
+      // threw is included: a compaction that started has already moved it on, which the release leaves alone
+      releaseCompactionReservations(subIndexes, next, subIndexes.length);
     }
     return result;
   }
@@ -635,29 +635,30 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   @Override
   public boolean scheduleCompaction() {
     checkIsValid();
-    final List<IndexInternal> reserved = new ArrayList<>(indexesOnBuckets.size());
-    for (final IndexInternal index : indexesOnBuckets) {
-      if (!index.scheduleCompaction()) {
-        // One sub-index is busy (a rebuild, or a compaction of its own): the compaction of this type index does not run, so
-        // nothing is going to release the sub-indexes reserved before it. Left COMPACTION_SCHEDULED they would never
-        // compact again (scheduleCompaction() only moves AVAILABLE to COMPACTION_SCHEDULED) and every DROP INDEX and
-        // REBUILD INDEX of them would be refused with a NeedRetryException until the database is reopened
-        releaseCompactionReservations(reserved);
-        return false;
-      }
-      reserved.add(index);
+    final IndexInternal[] subIndexes = getIndexesOnBuckets();
+    int reserved = 0;
+    try {
+      while (reserved < subIndexes.length && subIndexes[reserved].scheduleCompaction())
+        ++reserved;
+    } finally {
+      if (reserved < subIndexes.length)
+        // One sub-index is busy (a rebuild, or a compaction of its own) or failed: the compaction of this type index does not
+        // run, so nothing is going to release the sub-indexes reserved before it. Left COMPACTION_SCHEDULED they would never
+        // compact again (scheduleCompaction() only moves AVAILABLE to COMPACTION_SCHEDULED) and every DROP INDEX of them would
+        // be refused with a NeedRetryException until the database is reopened (issue #14504)
+        releaseCompactionReservations(subIndexes, 0, reserved);
     }
-
-    return true;
+    return reserved == subIndexes.length;
   }
 
   /**
-   * Gives back the COMPACTION_SCHEDULED reservation of sub-indexes whose compaction is not going to run. A sub-index that
-   * already moved on (compaction in progress, finished, or unavailable) is left as it is.
+   * Gives back the COMPACTION_SCHEDULED reservation of the sub-indexes in [from, to) whose compaction is not going to run. A
+   * sub-index that already moved on (compaction in progress, finished, or unavailable) is left as it is.
    */
-  private static void releaseCompactionReservations(final List<IndexInternal> subIndexes) {
-    for (final IndexInternal index : subIndexes)
-      index.setStatus(new INDEX_STATUS[] { INDEX_STATUS.COMPACTION_SCHEDULED }, INDEX_STATUS.AVAILABLE);
+  private static void releaseCompactionReservations(final IndexInternal[] subIndexes, final int from, final int to) {
+    final INDEX_STATUS[] reserved = { INDEX_STATUS.COMPACTION_SCHEDULED };
+    for (int i = from; i < to; ++i)
+      subIndexes[i].setStatus(reserved, INDEX_STATUS.AVAILABLE);
   }
 
   @Override
