@@ -84,9 +84,7 @@ public class Modifier extends SimpleNode {
   @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
   Object execute(final Identifiable currentRecord, final BaseIdentifier head, final Object value, final CommandContext context,
       final boolean answerIsRead) {
-    final Object target = value instanceof Identifiable && head != null && head.namesEdgeEndpoint() && readsVertex(answerIsRead) ?
-        head.endpointVertex(currentRecord, value) :
-        value;
+    final Object target = endpointTarget(currentRecord, head, value, answerIsRead);
     return execute(currentRecord, target, context, target != value, answerIsRead);
   }
 
@@ -109,11 +107,8 @@ public class Modifier extends SimpleNode {
     }
     else if (arrayRange != null)
       result = arrayRange.execute(currentRecord, result, context);
-    else if (condition != null) {
-      result = filterByCondition(result, context);
-      if (endpointAsVertex && !answersEndpointAsVertex)
-        result = toRIDs(result);
-    }
+    else if (condition != null)
+      result = filterEndpoints(result, context, endpointAsVertex && !answersEndpointAsVertex);
     else if (arraySingleValues != null)
       result = arraySingleValues.execute(currentRecord, result, context);
     else if (rightBinaryCondition != null)
@@ -135,9 +130,7 @@ public class Modifier extends SimpleNode {
   @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
   Object execute(final Result currentRecord, final BaseIdentifier head, final Object value, final CommandContext context,
       final boolean answerIsRead) {
-    final Object target = value instanceof Identifiable && head != null && head.namesEdgeEndpoint() && readsVertex(answerIsRead) ?
-        head.endpointVertex(currentRecord, value) :
-        value;
+    final Object target = endpointTarget(currentRecord, head, value, answerIsRead);
     return execute(currentRecord, target, context, target != value, answerIsRead);
   }
 
@@ -160,11 +153,8 @@ public class Modifier extends SimpleNode {
     }
     else if (arrayRange != null)
       result = arrayRange.execute(currentRecord, result, context);
-    else if (condition != null) {
-      result = filterByCondition(result, context);
-      if (endpointAsVertex && !answersEndpointAsVertex)
-        result = toRIDs(result);
-    }
+    else if (condition != null)
+      result = filterEndpoints(result, context, endpointAsVertex && !answersEndpointAsVertex);
     else if (arraySingleValues != null)
       result = arraySingleValues.execute(currentRecord, result, context);
     else if (rightBinaryCondition != null)
@@ -176,6 +166,13 @@ public class Modifier extends SimpleNode {
       result = next.execute(currentRecord, result, context, answersEndpointAsVertex, answerIsRead);
 
     return result;
+  }
+
+  /** {@code value}, which {@code head} read off {@code row}, or the vertex of the endpoint it is when this chain reads it. */
+  private Object endpointTarget(final Object row, final BaseIdentifier head, final Object value, final boolean answerIsRead) {
+    return value instanceof Identifiable && head != null && head.namesEdgeEndpoint() && readsVertex(answerIsRead) ?
+        head.endpointVertex(row, value) :
+        value;
   }
 
   /** The chain applied to {@code value}, which an ORDER BY read off {@code row} under {@code name}. */
@@ -231,6 +228,12 @@ public class Modifier extends SimpleNode {
   private boolean readsMemberOfOuterVariable(final Object target) {
     return target instanceof CorrelatedSubQueryCache.ParentView && suffix.identifier != null && !suffix.star && next != null
         && next.methodCall == null && next.suffix != null && next.suffix.isMemberAccess();
+  }
+
+  /** The items the condition keeps; {@code asRIDs} when they are endpoints handed over as vertices that nothing reads further. */
+  private Object filterEndpoints(final Object value, final CommandContext context, final boolean asRIDs) {
+    final Object filtered = filterByCondition(value, context);
+    return asRIDs ? toRIDs(filtered) : filtered;
   }
 
   /** The endpoints a filter kept, which it was handed as vertices, as the RIDs they are. */

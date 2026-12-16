@@ -132,16 +132,19 @@ public class ProjectionItem extends SimpleNode {
    * through the graph and not as its RID (issue #15036, see {@link SuffixIdentifier#endpointVertex}).
    */
   private Object executeExpression(final Identifiable currentRecord, final CommandContext context) {
-    return nestedProjection != null && expression.mathExpression instanceof BaseExpression base && base.identifier != null ?
-        base.execute(currentRecord, context, true) :
-        expression.execute(currentRecord, context);
+    final BaseExpression base = nestedlyProjectedIdentifier();
+    return base != null ? base.execute(currentRecord, context, true) : expression.execute(currentRecord, context);
   }
 
   /** As {@link #executeExpression(Identifiable, CommandContext)}, off a row. */
   private Object executeExpression(final Result currentRecord, final CommandContext context) {
-    return nestedProjection != null && expression.mathExpression instanceof BaseExpression base && base.identifier != null ?
-        base.execute(currentRecord, context, true) :
-        expression.execute(currentRecord, context);
+    final BaseExpression base = nestedlyProjectedIdentifier();
+    return base != null ? base.execute(currentRecord, context, true) : expression.execute(currentRecord, context);
+  }
+
+  /** The expression when a nested projection reads what an identifier of it answers, null otherwise. */
+  private BaseExpression nestedlyProjectedIdentifier() {
+    return nestedProjection != null && expression.mathExpression instanceof BaseExpression base && base.identifier != null ? base : null;
   }
 
   public Object convert(Object value) {

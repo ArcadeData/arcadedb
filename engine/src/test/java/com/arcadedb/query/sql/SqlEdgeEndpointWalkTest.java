@@ -267,6 +267,25 @@ class SqlEdgeEndpointWalkTest {
       assertThat((List<?>) value("SELECT @in.in()[id = 1] AS v FROM E")).singleElement().isInstanceOf(Vertex.class);
     }
 
+    /** {@code @in} / {@code @out} are matched in any case; the bare {@code in} / {@code out} are property names, which are not. */
+    @Test
+    void anEndpointNameIsReadInTheCaseItIsMatchedIn() throws Exception {
+      for (final String read : new String[] { "@In.name", "@iN.name" })
+        assertThat(value("SELECT " + read + " AS v FROM E")).as(read).isEqualTo("x");
+      assertThat(value("SELECT @Out.id AS v FROM E")).isEqualTo(1);
+      for (final String read : new String[] { "IN.name", "In.name", "OUT.id", "Out.id" })
+        assertThat(value("SELECT " + read + " AS v FROM E")).as(read).isNull();
+
+      database.begin();
+      try {
+        deleteRecordInAnotherTransaction(b);
+        for (final String sql : new String[] { "SELECT @In.name AS v FROM E", "SELECT @iN.name AS v FROM E" })
+          assertThatThrownBy(() -> rows(sql)).as(sql).isInstanceOf(ConcurrentModificationException.class);
+      } finally {
+        database.rollback();
+      }
+    }
+
     @Test
     void anEndpointThatIsThereIsReadUnderEveryIsolationLevel() {
       for (final Database.TRANSACTION_ISOLATION_LEVEL isolation : Database.TRANSACTION_ISOLATION_LEVEL.values()) {
