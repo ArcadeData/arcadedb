@@ -1491,4 +1491,62 @@ class MoveVertexStatementExecutionTest extends TestHelper {
     assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(baseline);
     assertRing("MoveHeap", 3_000);
   }
+
+  /** The SET reads the variables a LET of the source bound for the vertex being moved, not the ones of the last vertex of the source. */
+  @Test
+  void aSetReadsTheLetVariablesOfItsOwnVertex() {
+    createRing("MoveLet", 5);
+    run("CREATE VERTEX TYPE MoveLetTarget");
+    // NULL FOR THE VERTEX 2: IT MUST NOT READ THE VALUE OF ANOTHER ONE
+    database.transaction(() -> run("UPDATE MoveLet SET label = 'l' + name WHERE name <> 2"));
+
+    for (final String source : new String[] { //
+        "SELECT FROM MoveLet LET $x = label", //
+        "SELECT FROM MoveLet LET $x = label ORDER BY name DESC", //
+        "SELECT FROM (SELECT FROM MoveLet LET $x = label)", //
+        "SELECT @rid FROM MoveLet LET $x = label" }) {
+      database.begin();
+      try {
+        assertThat(run("MOVE VERTEX (" + source + ") TO TYPE:MoveLetTarget SET copied = $x, twice = $x")).as(source).isEqualTo(5);
+        try (final ResultSet rs = database.query("sql", "SELECT FROM MoveLetTarget")) {
+          while (rs.hasNext()) {
+            final Result moved = rs.next();
+            assertThat(moved.<String>getProperty("copied")).as(source).isEqualTo(moved.getProperty("label"));
+          }
+        }
+      } finally {
+        database.rollback();
+      }
+    }
+    run("MOVE VERTEX (SELECT FROM MoveLet LET $n = (SELECT name FROM MoveLet WHERE name = $parent.$current.name)) "
+        + "TO TYPE:MoveLetTarget SET copied = $n[0].name");
+    try (final ResultSet rs = database.query("sql", "SELECT FROM MoveLetTarget")) {
+      int rows = 0;
+      for (; rs.hasNext(); ++rows) {
+        final Result moved = rs.next();
+        assertThat(moved.<Integer>getProperty("copied")).isEqualTo(moved.<Integer>getProperty("name"));
+      }
+      assertThat(rows).isEqualTo(5);
+    }
+  }
+
+  /** An edge of a vertex ahead of it in the source is gone once that vertex is moved: it is refused all the same, not skipped. */
+  @Test
+  void anEdgeOfAVertexAheadOfItInTheSourceIsRefused() {
+    createRing("MoveEdgeAhead", 3);
+    final Vertex vertex;
+    try (final ResultSet rs = database.query("sql", "SELECT FROM MoveEdgeAhead WHERE name = 0")) {
+      vertex = rs.next().getVertex().orElseThrow();
+    }
+    final RID edge = vertex.getEdges(Vertex.DIRECTION.OUT).iterator().next().getIdentity();
+
+    for (final String source : new String[] { "SELECT FROM [" + vertex.getIdentity() + "," + edge + "]",
+        "SELECT @rid FROM [" + vertex.getIdentity() + "," + edge + "]" }) {
+      final Moves moves = movesOf(
+          () -> assertThatThrownBy(() -> run("MOVE VERTEX (" + source + ") TO TYPE:MoveEdgeAhead")).as(source)
+              .isInstanceOf(TypeMismatchException.class).hasMessageContaining("edge " + edge));
+      assertThat(moves.deleted).as("refused before the first move").isEmpty();
+    }
+    assertRing("MoveEdgeAhead", 3);
+  }
 }

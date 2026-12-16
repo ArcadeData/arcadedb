@@ -24,9 +24,14 @@ import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.RidHashSet;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.NoSuchElementException;
 
 /**
@@ -40,7 +45,9 @@ import java.util.NoSuchElementException;
  * <p>
  * It differs from {@link MaterializeRecordsStep}, the barrier of UPDATE and DELETE, in two ways the statement needs: the order of the
  * source is kept, because a CONTENT array gives its items to the vertices in that order, and a row that names no record is refused
- * instead of skipped (issues #10336 and #14810). It holds the addresses only, in arrays of primitives.
+ * instead of skipped (issues #10336 and #14810), like a record that is not a vertex: skipped, an edge of the source would be gone once
+ * the vertex before it is moved. It holds the addresses only, in arrays of primitives, plus the value each record gave the variables of
+ * a per-record LET of the source, which the SET of the statement can read.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -48,6 +55,14 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
   private static final int INITIAL_CAPACITY = 16;
   /** One address held: its bucket and its position, in arrays that grow by doubling. */
   private static final int ADDRESS_BYTES    = 2 * (Integer.BYTES + Long.BYTES);
+
+  /** A variable the source binds for each record, and the context it binds it in. */
+  private record RowVariable(String name, CommandContext context) {
+  }
+
+  // THE VARIABLES OF THE SOURCE, AND THEIR VALUES FOR EACH ADDRESS ONE AFTER THE OTHER: EMPTY WITHOUT A PER-RECORD LET
+  private final List<RowVariable> variables = new ArrayList<>();
+  private final List<Object>      values    = new ArrayList<>();
 
   private int[]              bucketIds = new int[INITIAL_CAPACITY];
   private long[]             positions = new long[INITIAL_CAPACITY];
@@ -57,8 +72,26 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
   // CHARGED TO THE HEAP BUDGET ALL QUERIES SHARE, BUT NOT CAPPED IN NUMBER: THE BARRIER IS WHAT MAKES THE MOVE CORRECT
   private OperationHeapLimit heapLimit;
 
-  public MaterializeRecordsInOrderStep(final CommandContext context) {
+  /**
+   * @param source the plan of the source, the one the previous step runs
+   */
+  public MaterializeRecordsInOrderStep(final ExecutionPlan source, final CommandContext context) {
     super(context);
+    collectVariables(source.getSteps());
+  }
+
+  private void collectVariables(final List<ExecutionStep> steps) {
+    for (final ExecutionStep step : steps) {
+      if (step instanceof final LetExpressionStep let)
+        variables.add(new RowVariable(let.getVariableName(), let.getContext()));
+      else if (step instanceof final LetQueryStep let)
+        variables.add(new RowVariable(let.getVariableName(), let.getContext()));
+      else if (step instanceof final ExecutionStepInternal internal && !(step instanceof GlobalLetQueryStep)) {
+        collectVariables(step.getSubSteps());
+        for (final ExecutionPlan subPlan : internal.getSubExecutionPlans())
+          collectVariables(subPlan.getSteps());
+      }
+    }
   }
 
   @Override
@@ -72,13 +105,14 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
     final Database database = context.getDatabase();
     return new ResultSet() {
       private int    served;
+      private int    nextIndex;
       private Result nextResult;
 
       @Override
       public boolean hasNext() {
         while (nextResult == null && served < nRecords && next < size) {
           final RID rid = database.newRID(bucketIds[next], positions[next]);
-          ++next;
+          nextIndex = next++;
           try {
             nextResult = new ResultInternal(database.lookupByRID(rid, true));
             ++served;
@@ -95,14 +129,33 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
           throw new NoSuchElementException();
         final Result result = nextResult;
         nextResult = null;
+        restoreVariables(nextIndex);
         return result;
       }
     };
   }
 
+  /** Binds the variables as the source had them at the record, each in the context it was bound in. */
+  private void restoreVariables(final int index) {
+    for (int i = 0; i < variables.size(); i++)
+      variables.get(i).context.setVariable(variables.get(i).name, values.get(index * variables.size() + i));
+  }
+
+  private void holdVariables(final Result row) {
+    for (final RowVariable variable : variables) {
+      final Object value = row.getMetadataKeys().contains(variable.name) ?
+          row.getMetadata(variable.name) :
+          variable.context.getVariable(variable.name);
+      heapLimit.chargeElement(value, HeapEstimator.REFERENCE_BYTES);
+      values.add(value);
+    }
+  }
+
   private void drain(final CommandContext context, final ExecutionStepInternal prevStep) {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final RidHashSet seen = new RidHashSet();
+    final Schema schema = context.getDatabase().getSchema();
+    int vertexBucketId = -1;
     heapLimit = OperationHeapLimit.of(context, "record addresses", "MATERIALIZE RECORD ADDRESSES");
     try {
       int rows = 0;
@@ -116,9 +169,18 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
             final RID rid = addressOf(row);
+            // THE ROWS OF A SOURCE COME FROM FEW BUCKETS, ONE AFTER THE OTHER: THE TYPE IS LOOKED UP WHEN THE BUCKET CHANGES
+            if (rid.getBucketId() != vertexBucketId) {
+              final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
+              if (type != null && !(type instanceof VertexType))
+                throw new TypeMismatchException(MoveVertexReplacementStep.notAVertexMessage(
+                    row.isElement() ? row : new ResultInternal(context.getDatabase().lookupByRID(rid, true))));
+              vertexBucketId = rid.getBucketId();
+            }
             if (seen.add(rid)) {
               heapLimit.charge(ADDRESS_BYTES + RidHashSet.BYTES_PER_ENTRY);
               add(rid);
+              holdVariables(row);
             }
           } finally {
             if (context.isProfiling())
@@ -164,6 +226,7 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
     // A PULL AFTER THE CLOSE SERVES NOTHING: IT MUST NOT DRAIN THE CLOSED SOURCE
     drained = true;
     next = size;
+    values.clear();
     super.close();
   }
 
@@ -174,10 +237,5 @@ public class MaterializeRecordsInOrderStep extends AbstractExecutionStep {
     if (context.isProfiling())
       result.append(" (").append(getCostFormatted()).append(")");
     return result.toString();
-  }
-
-  @Override
-  public ExecutionStep copy(final CommandContext context) {
-    return new MaterializeRecordsInOrderStep(context);
   }
 }
