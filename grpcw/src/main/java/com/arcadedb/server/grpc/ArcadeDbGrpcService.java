@@ -804,6 +804,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * the transaction's thread once the levels above the client's are gone ({@link #endLevelsAboveClientTransaction}).
    */
   private void continueInClientTransaction(final TransactionContext txCtx) {
+    // The engine's transaction, fully qualified as everywhere in this file: the short name is this service's own class
     final com.arcadedb.database.TransactionContext engineTx = txCtx.engineTransaction;
     if (engineTx == null || txCtx.db.isTransactionActive())
       return;
@@ -816,9 +817,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // LocalDatabase.begin() reuses the inactive transaction object, so the commit counter of #8134 is the same one
       txCtx.engineTransaction = database.getTransactionIfExists();
     } catch (final Exception e) {
-      // The statement did what it was asked, and a COMMIT is durable: it is answered as done. The client transaction cannot go
-      // on in a transaction, so its next statement is refused rather than run in one of its own that nothing ends, as an HTTP
-      // session is (issue #9006)
+      // The statement that just ran did what it was asked, and a COMMIT is durable: THIS call is answered as done, not as
+      // failed. The client transaction cannot go on in a transaction, so it is flagged failed: every LATER statement of it is
+      // refused (requireTransactionNotFailed) rather than run in a transaction of its own that nothing ends, its commit
+      // answers committed=false and its rollback ends it. An HTTP session does the same (issue #9006)
       LogManager.instance().log(this, Level.WARNING, "Transaction %s could not start a new transaction after a statement ended it",
           e, txCtx.txId);
       txCtx.failed = true;
