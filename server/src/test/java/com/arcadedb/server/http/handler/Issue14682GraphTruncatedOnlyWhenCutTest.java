@@ -53,6 +53,37 @@ class Issue14682GraphTruncatedOnlyWhenCutTest extends BaseGraphServerTest {
       database.newVertex("N14682").set("i", 3).save();
       a.newEdge("L14682", b).save();
     });
+    database.command("sql", "CREATE EDGE TYPE LW14682 LIGHTWEIGHT");
+    database.transaction(() -> database.command("sql",
+        "CREATE EDGE LW14682 FROM (SELECT FROM N14682 WHERE i = 1) TO (SELECT FROM N14682 WHERE i = 2)"));
+  }
+
+  @Test
+  void anElementMetAgainInTheSameRowIsNotACut() throws Exception {
+    // The regular and the lightweight edge: the second one is not found by its RID, the #bucket:-1 marker of its type (#14915)
+    for (final String edgeType : new String[] { "L14682", "LW14682" }) {
+      final String match = "MATCH (a:N14682)-[r:" + edgeType + "]->(b:N14682) ";
+      for (final String projection : new String[] { "RETURN a, r, b", "RETURN r, a, b, r AS again", "RETURN a, b, collect(r) AS rs",
+          "RETURN a, r, b, 1 AS x" })
+        for (final String serializer : new String[] { "graph", "studio" }) {
+          final String description = serializer + ": " + match + projection;
+          final JSONObject response = query(match + projection, serializer, 3);
+          final JSONObject result = response.getJSONObject("result");
+          assertThat(result.getJSONArray("vertices").length()).as(description).isEqualTo(2);
+          assertThat(result.getJSONArray("edges").length()).as(description).isEqualTo(1);
+          assertThat(response.getBoolean("truncated")).as(description).isFalse();
+        }
+    }
+  }
+
+  @Test
+  void anEdgeOfACollectionLeftOutIsStillReported() throws Exception {
+    // One row holds both edges: the first one and its two vertices fill a limit of 3, the second one is left out
+    for (final String serializer : new String[] { "graph", "studio" }) {
+      final JSONObject response = query("MATCH (:N14682)-[r]->(:N14682) RETURN collect(r) AS rs", serializer, 3);
+      assertThat(response.getJSONObject("result").getJSONArray("edges").length()).as(serializer).isEqualTo(1);
+      assertThat(response.getBoolean("truncated")).as(serializer).isTrue();
+    }
   }
 
   @Test
