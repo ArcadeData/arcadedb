@@ -1042,16 +1042,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
         if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
           current.popIfNotLastTransaction();
-        // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). WRITTEN WITH THE INTERRUPT FLAG
-        // CLEARED AND HANDED BACK AFTER: A COMMIT CANCELLED IN ITS 2ND PHASE CARRIES THE FLAG OUT (#10416), AND A CHANNEL WRITTEN
-        // BY A THREAD WITH THE FLAG SET IS CLOSED UNDER THE WRITE
-        final boolean interrupted = Thread.interrupted();
-        try {
-          schema.saveConfigurationAtTransactionEnd();
-        } finally {
-          if (interrupted)
-            Thread.currentThread().interrupt();
-        }
+        // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). A COMMIT CANCELLED IN ITS 2ND PHASE
+        // CARRIES THE INTERRUPT FLAG OUT (#10416): THE SAVE CLEARS IT FOR ITSELF AND HANDS IT BACK (#13431)
+        schema.saveConfigurationAtTransactionEnd();
       }
 
       return null;

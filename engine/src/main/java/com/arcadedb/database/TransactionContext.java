@@ -1782,8 +1782,26 @@ public class TransactionContext implements Transaction {
     }
   }
 
+  /**
+   * Rolls this transaction back with the interrupt flag of the thread CLEARED, and handed back afterwards (#13431), as a 2nd phase is
+   * concluded ({@link #concludePhase2}, #10521). The rollback reads files (the dictionary and every modified record are reloaded) and
+   * runs the after-completion callbacks, which commit work of their own, and an NIO channel that a thread with the flag set uses is
+   * closed under it ({@code ClosedByInterruptException}), for every thread of the database. A thread rolls back with the flag set
+   * whenever what it rolls back was cancelled: a session request that failed because it was interrupted (#12805), a terminated
+   * statement.
+   */
   @Override
   public void rollback() {
+    final boolean interrupted = Thread.interrupted();
+    try {
+      rollbackInternal();
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  private void rollbackInternal() {
     if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance()
           .log(this, Level.FINE, "Rollback transaction newPages=%s modifiedPages=%s (threadId=%d)", newPages, modifiedPages,
@@ -1865,18 +1883,10 @@ public class TransactionContext implements Transaction {
     reset();
 
     if (completion != null) {
-      if (completionOwner == Thread.currentThread()) {
-        // With the interrupt flag cleared, and handed back afterwards, as a 2nd phase is concluded (#10521): the work owed commits
-        // a transaction of its own, and a channel written by a thread with the flag set is closed under the write, for every
-        // thread of the database. A session request that failed because it was interrupted rolls back with the flag up (#12805)
-        final boolean interrupted = Thread.interrupted();
-        try {
-          fireOrDefer(null, false, completion);
-        } finally {
-          if (interrupted)
-            Thread.currentThread().interrupt();
-        }
-      } else
+      if (completionOwner == Thread.currentThread())
+        // With the interrupt flag cleared by rollback() (#12805, #13431): the work owed commits a transaction of its own
+        fireOrDefer(null, false, completion);
+      else
         LogManager.instance().log(this, Level.INFO,
             "Dropping %d after-completion callback(s) of a transaction rolled back by another thread than the one that carries it: "
                 + "the continuous aggregates they would have refreshed catch up at their next refresh",
@@ -2183,7 +2193,17 @@ public class TransactionContext implements Transaction {
     }
     if (callbacks == null && completion == null)
       return;
-    final Runnable owed = () -> fireCommitCallbacks(callbacks, commitPointWasReached, completion);
+    // Run by the driver once it has left its locks, on a thread whose flag nothing cleared (#13431): with the flag cleared and handed
+    // back, as where the transaction concludes (concludePhase2, rollback()), since the work owed commits a transaction of its own
+    final Runnable owed = () -> {
+      final boolean interrupted = Thread.interrupted();
+      try {
+        fireCommitCallbacks(callbacks, commitPointWasReached, completion);
+      } finally {
+        if (interrupted)
+          Thread.currentThread().interrupt();
+      }
+    };
     final Runnable earlier = deferredCallbacks;
     if (earlier == null)
       deferredCallbacks = owed;
