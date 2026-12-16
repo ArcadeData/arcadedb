@@ -20,6 +20,7 @@
 /* ParserGeneratorCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_CLASS_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
@@ -115,8 +116,7 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
         // archive written here out of reach of 'list backups', 'delete backup', 'restore backup' and retention
         // pruning whenever config/backup.json named a different directory - the #7392 symptom on this entry
         // point. With no server bound (embedded, or a RemoteDatabase) the global setting still decides.
-        String backupDirectory = BackupDirectoryResolver.resolveFor(context.getDatabase(),
-            context.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_BACKUP_DIRECTORY));
+        String backupDirectory = BackupDirectoryResolver.resolveFor(context.getDatabase(), configuredBackupDirectory(context));
         LogManager.instance().log(this, Level.INFO,
             String.format("Backing up database '%s' to directory '%s'", context.getDatabase().getName(), backupDirectory));
         // EITHER SEPARATOR CONVENTION (ISSUE #7588)
@@ -223,6 +223,23 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
         OperationProgressRegistry.instance().unregister(progress);
       }
     }
+  }
+
+  /**
+   * The {@code arcadedb.server.backupDirectory} setting. Its default is {@code ${arcadedb.server.rootPath}/backups}, and an embedded
+   * process has no server to set the root path: the placeholder expanded to nothing and the default to {@code /backups}, so
+   * the first {@code BACKUP DATABASE} of an application with no root path configured tried to write into the root of the file
+   * system. The documented default of the root path is the current directory, which is also what the console and the server
+   * give it when they start, so it is used here without changing the configuration the database carries.
+   */
+  private static String configuredBackupDirectory(final CommandContext context) {
+    final ContextConfiguration configuration = context.getConfiguration();
+    if (configuration.getValueAsString(GlobalConfiguration.SERVER_ROOT_PATH) != null)
+      return configuration.getValueAsString(GlobalConfiguration.SERVER_BACKUP_DIRECTORY);
+
+    final ContextConfiguration withRootPath = new ContextConfiguration(configuration);
+    withRootPath.setValue(GlobalConfiguration.SERVER_ROOT_PATH, ".");
+    return withRootPath.getValueAsString(GlobalConfiguration.SERVER_BACKUP_DIRECTORY);
   }
 
   /**
