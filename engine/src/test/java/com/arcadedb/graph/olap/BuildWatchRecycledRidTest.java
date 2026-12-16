@@ -83,6 +83,40 @@ class BuildWatchRecycledRidTest extends TestHelper {
     assertThat(1 + overlay.getDeltaEdgeCount()).isEqualTo(liveEdges()).isEqualTo(1);
   }
 
+  /**
+   * The id recycled for an edge between the same two vertices: (id, target) cannot tell the two edges apart, so the deletion is
+   * answered "the scan saw it" and removes the base copy, and the addition is answered "not read" and lands in the overlay. The pair
+   * still nets out to the one live edge.
+   */
+  @Test
+  void anIdRecycledForAnEdgeToTheSameTargetStillCountsOnce() {
+    final RID older = newEdge(b);
+    final BuildWatch watch = new BuildWatch(1_000);
+    watch.watchSource(a);
+
+    deleteEdge(older);
+    final RID newer = newEdge(b);
+    assertThat(newer).as("the engine recycles the id of the deleted edge").isEqualTo(older);
+
+    final CSRBuilder builder = new CSRBuilder(database);
+    builder.setScanObserver(watch);
+    final CSRBuilder.CSRResult result = builder.build(new String[] { "P" }, new String[] { "K" });
+    watch.close();
+    watch.bindTo(result.getCsrPerType());
+
+    final int source = result.getMapping().getGlobalId(a);
+    assertThat(result.getCsrPerType().get("K").forwardEdgeCount(source, result.getMapping().getGlobalId(b))).as("the scan read the newer edge")
+        .isEqualTo(1);
+
+    DeltaOverlay overlay = new DeltaOverlay(result.getMapping().size());
+    for (final TxDelta delta : List.of(deleted(older, b), added(newer, b))) {
+      watch.account(delta);
+      overlay = overlay.merge(delta, result.getMapping(), result.getCsrPerType(), watch);
+    }
+
+    assertThat(1 + overlay.getDeltaEdgeCount()).isEqualTo(liveEdges()).isEqualTo(1);
+  }
+
   private RID newEdge(final RID target) {
     final RID[] rid = new RID[1];
     database.transaction(() -> {
