@@ -41,7 +41,9 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
       throw new DatabaseOperationException("Cannot modify a detached embedded record");
 
     modifier.getOwner().modify();
-    final EmbeddedDocument mostRecent = modifier.getEmbeddedDocument();
+    final EmbeddedDocument mostRecent = modifier.getEmbeddedDocument(this);
+    if (mostRecent == null)
+      throw new DatabaseOperationException("Cannot modify an embedded record that its owner no longer holds");
 
     if (mostRecent == this) {
       // CURRENT RECORD IS THE MOST RECENT IN TX, CREATE A MUTABLE DOC, REPLACE ITSELF IN THE OWNER DOCUMENT AND RETURN IT
@@ -49,7 +51,7 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
       final Binary content = requireBuffer("modify");
       content.rewind();
       final MutableEmbeddedDocument newRecord = new MutableEmbeddedDocument(database, type, content.copyOfContent(), modifier);
-      modifier.setEmbeddedDocument(newRecord);
+      modifier.setEmbeddedDocument(this, newRecord);
       return newRecord;
     } else if (mostRecent instanceof MutableEmbeddedDocument document) {
       // A MUTABLE VERSION IS ALREADY ATTACHED TO THE OWNER, USE THIS
@@ -74,6 +76,9 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
     if (me == o)
       return true;
     if (!(o instanceof Document))
+      return false;
+    // A NEW RECORD IS EQUAL TO ITSELF ONLY (ISSUE #14363): COMPARING IT BY CONTENT WOULD MAKE THE EQUALITY ONE-WAY
+    if (o instanceof BaseRecord record && record.isAwaitingIdentity())
       return false;
     final Document that = (Document) o;
 

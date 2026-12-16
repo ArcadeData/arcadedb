@@ -128,6 +128,21 @@ const BODY_LIMIT = 1500;
 const MAX_GROUPS_PER_RUN = 5;
 const MAX_MEMBERS_PER_GROUP = 10;
 
+// classify-issue.yml runs every ten minutes and works the issues that arrived since, instead of one
+// run per opened issue: a burst of reports (an automated scanner files dozens) would otherwise queue
+// one runner job per report behind everything else in the repository.
+//
+// CLASSIFY_LOOKBACK_HOURS bounds which open issues without a triage level are still worked, so that an
+// issue the classifier could not place is not retried for ever. MAX_ISSUES_PER_CLASSIFY_RUN is the
+// most one run classifies, oldest first: the rest wait for the next run, nothing is skipped. The
+// sponsor check is cheap and idempotent, so it has no cap of that kind, only a ceiling; it looks at
+// what arrived since the last successful run (or SPONSOR_FALLBACK_HOURS ago when there is none).
+const CLASSIFY_WORKFLOW_FILE = "classify-issue.yml";
+const CLASSIFY_LOOKBACK_HOURS = 24;
+const MAX_ISSUES_PER_CLASSIFY_RUN = 30;
+const SPONSOR_FALLBACK_HOURS = 2;
+const MAX_SPONSOR_ISSUES_PER_RUN = 100;
+
 // Written by issue-collect-related.js, read by the model step and by issue-merge-related.js.
 // The name is repeated in merge-related-issues.yml, where it pins the model's one allowed Read.
 const PAYLOAD_FILE = "related-candidates.json";
@@ -167,4 +182,9 @@ module.exports = {
   MAX_GROUPS_PER_RUN,
   MAX_MEMBERS_PER_GROUP,
   PAYLOAD_FILE,
+  CLASSIFY_WORKFLOW_FILE,
+  CLASSIFY_LOOKBACK_HOURS,
+  MAX_ISSUES_PER_CLASSIFY_RUN,
+  SPONSOR_FALLBACK_HOURS,
+  MAX_SPONSOR_ISSUES_PER_RUN,
 };

@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.ConcurrentModificationException;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -29,6 +30,7 @@ import java.util.Iterator;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * {@link GraphEngine#getEdgesConnectedTo} reads the pair off the shorter edge list (issue #11699), but a far end whose
@@ -129,6 +131,48 @@ class BoundPairUnreadableFarListTest extends TestHelper {
       // A LIST PART OF WHICH CANNOT BE READ IS NOT A SHORT ONE, AS A HEAD THAT CANNOT BE READ IS NOT (ISSUE #11715)
       assertThat(engine.hasMoreEdgeEntriesThan((VertexInternal) ends[1].asVertex(), Vertex.DIRECTION.IN, FAR_DEGREE * 2))
           .isTrue();
+    });
+  }
+
+  /**
+   * The walk of a striped list for one neighbour reads only that neighbour's stripe of each generation (issue #14851), and
+   * a stripe head it cannot load is a retryable conflict rather than a stripe skipped: the edges to the neighbour sit in that
+   * stripe, so skipping it answered "no edge", and a MERGE deciding on that would create a duplicate. The iterating probe now
+   * agrees with {@link GraphEngine#isVertexConnectedTo}, which has always refused the same head. A self loop is read off the
+   * hub itself, so the walk is the striped one.
+   */
+  @Test
+  void anUnreadableStripeOfTheWalkedListIsARetryableConflict() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 64);
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    final RID[] hub = new RID[1];
+    database.transaction(() -> {
+      final MutableVertex vertex = database.newVertex("N").save();
+      for (int i = 0; i < FILLERS; i++)
+        vertex.newEdge("T", database.newVertex("N").save());
+      vertex.newEdge("T", vertex);
+      hub[0] = vertex.getIdentity();
+    });
+
+    final RID[] stripeHead = new RID[1];
+    database.transaction(() -> {
+      final RID head = ((VertexInternal) hub[0].asVertex()).getOutEdgesHeadChunk();
+      assertThat(database.lookupByRID(head, true)).as("the hub must be a promoted super-node").isInstanceOf(StripeDirectory.class);
+      final StripeDirectory directory = (StripeDirectory) database.lookupByRID(head, true);
+      final int generation = directory.getGenerationCount() - 1;
+      stripeHead[0] = directory.getHead(generation, StripeDirectory.stripeOf(hub[0], directory.getStripes(generation)));
+      assertThat(stripeHead[0]).isNotNull();
+    });
+    database.transaction(() -> TestHelper.deleteRecordAtLowLevel(database, stripeHead[0]));
+
+    database.transaction(() -> {
+      final GraphEngine engine = ((DatabaseInternal) database).getGraphEngine();
+      final VertexInternal vertex = (VertexInternal) hub[0].asVertex();
+      assertThatThrownBy(() -> drain(engine.getEdgesConnectedTo(vertex, Vertex.DIRECTION.OUT, vertex, "T")))
+          .isInstanceOf(ConcurrentModificationException.class);
+      assertThatThrownBy(() -> engine.isVertexConnectedTo(vertex, vertex, Vertex.DIRECTION.OUT, "T"))
+          .isInstanceOf(ConcurrentModificationException.class);
     });
   }
 
