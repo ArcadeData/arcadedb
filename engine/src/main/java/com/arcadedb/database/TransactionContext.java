@@ -2016,7 +2016,12 @@ public class TransactionContext implements Transaction {
     indexChanges.armEarlyUniqueCheck();
   }
 
-  /** Whether {@link #armEarlyUniqueCheck()} was called since this transaction began. Released by {@link #reset()}. */
+  /** Takes {@link #armEarlyUniqueCheck()} back: see {@link TransactionIndexContext#disarmEarlyUniqueCheck()}. */
+  public void disarmEarlyUniqueCheck() {
+    indexChanges.disarmEarlyUniqueCheck();
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} is in force. Released by {@link #reset()} and by {@link #disarmEarlyUniqueCheck()}. */
   public boolean isEarlyUniqueCheckArmed() {
     return indexChanges.isEarlyUniqueCheckArmed();
   }

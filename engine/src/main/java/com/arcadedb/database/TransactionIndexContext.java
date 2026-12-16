@@ -423,7 +423,16 @@ public class TransactionIndexContext {
     earlyUniqueCheck = true;
   }
 
-  /** Whether {@link #armEarlyUniqueCheck()} was called since the transaction began. */
+  /**
+   * Takes {@link #armEarlyUniqueCheck()} back, for a caller that armed the check for one statement of a transaction that is not its
+   * own (the dry run of a gRPC insert inside a client transaction, issue #14734): the statements after it are answered as the
+   * owner of the transaction asked.
+   */
+  public void disarmEarlyUniqueCheck() {
+    earlyUniqueCheck = false;
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} is in force: called since the transaction began, and not taken back. */
   public boolean isEarlyUniqueCheckArmed() {
     return earlyUniqueCheck;
   }

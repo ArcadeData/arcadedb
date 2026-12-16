@@ -34,8 +34,8 @@ import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
@@ -64,8 +64,6 @@ import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
-import com.arcadedb.index.IndexCursor;
-import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
@@ -5827,60 +5825,65 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   /**
-   * Issue #14734: a dry run inside a client transaction applies the rows of the call as one statement of that transaction and takes
-   * the statement back to its savepoint afterwards, so what the client wrote before stays and nothing of the dry run does. When the
-   * statement cannot be taken back exactly (it outgrew {@code arcadedb.txStatementSavepointMaxEntries}) the client transaction is
-   * refused its commit, as for any statement that fails that way: the rows of a dry run are never committed.
+   * Issue #14734: a dry run inside a client transaction applies the rows of one call (one chunk of a stream) as one statement of
+   * that transaction and takes the statement back to its savepoint afterwards, so what the client wrote before stays and nothing
+   * of the dry run does. A key repeated in two chunks of a stream is therefore not seen, as it is not across the batches of a dry
+   * run outside a client transaction (see {@code InsertContext.dryRunRowApplied}).
+   * <p>
+   * The early unique check is armed for the statement only: a key a committed record holds is refused by the row that writes it,
+   * as a key taken by an earlier row is, where the real load is refused it by the client's commit. The transaction is the
+   * client's, so the check is put back as the client had it.
+   * <p>
+   * A transaction that gives no savepoint cannot take the rows back, so none is applied and the summary says why.
+   * <p>
+   * When the statement cannot be taken back exactly (it outgrew {@code arcadedb.txStatementSavepointMaxEntries}) the client
+   * transaction is refused its commit, as for any statement that fails that way: the rows of a dry run are never committed. The
+   * summary then says so, with an error of the transaction (row index -1).
    */
   private Counts dryRunInClientTransaction(final InsertContext ctx, final Iterator<GrpcRecord> it, final Counts c) {
     final com.arcadedb.database.TransactionContext tx = ((DatabaseInternal) ctx.db).getTransaction();
     final long writesBefore = tx.getCompletedRecordWrites();
+    final boolean rollbackOnlyBefore = tx.getRollbackOnlyReason() != null;
+    final boolean earlyUniqueCheckBefore = tx.isEarlyUniqueCheckArmed();
+    // Counted by the transaction even when it answers no savepoint, so it is always paired with endStatement()
     final StatementSavepoint savepoint = tx.beginStatement();
-    if (savepoint == null)
-      throw new IllegalArgumentException("validate_only cannot run in this client transaction: it keeps no statement savepoint to "
-          + "take the rows back to (arcadedb.txStatementSavepointMaxEntries is 0)");
     try {
+      if (savepoint == null) {
+        // Answered in the summary and not as a failure of the call, which would end the client's transaction (issue #11961)
+        c.err(-1, "CONTRACT_VIOLATION", "validate_only cannot run in this client transaction: it gives no statement savepoint to "
+            + "take the rows back to (the transaction is not begun, or arcadedb.txStatementSavepointMaxEntries is 0). No row was "
+            + "applied", "");
+        return c;
+      }
+      tx.armEarlyUniqueCheck();
       return insertRowsTagged(ctx, it, c);
     } finally {
-      tx.statementFailed(savepoint, writesBefore, DRY_RUN_ROLLBACK);
-      tx.endStatement(savepoint);
+      try {
+        if (savepoint != null)
+          tx.statementFailed(savepoint, writesBefore, DRY_RUN_ROLLBACK);
+      } finally {
+        tx.endStatement(savepoint);
+        if (!earlyUniqueCheckBefore)
+          tx.disarmEarlyUniqueCheck();
+      }
+      if (!rollbackOnlyBefore && tx.getRollbackOnlyReason() != null)
+        c.addError(InsertError.newBuilder().setRowIndex(-1).setCode("TRANSACTION_ROLLBACK_ONLY").setField("").setMessage(
+            "The rows of validate_only could not be taken back from the client transaction, which can only be rolled back now: "
+                + tx.getRollbackOnlyReason()).build());
     }
   }
-
-  /** What a dry run's statement "failed" with: it is taken back whatever became of its rows. */
-  private static final IllegalStateException DRY_RUN_ROLLBACK = new IllegalStateException("validate_only rolls its rows back");
 
   /**
-   * Issue #14734: a unique index refuses a key held by a stored record only when the transaction commits, which a dry run never
-   * does. The keys of the record the dry run saved are looked up here instead, the lookup seeing what the transaction wrote so far.
+   * What the statement of a dry run "failed" with: it is taken back whatever became of its rows. One instance for every call, so
+   * it carries no stack trace and takes no suppressed exception: nothing a call leaves on it reaches another.
    */
-  private static void checkUniqueKeysOfDryRun(final InsertContext ctx, final Document record) {
-    if (!ctx.opts.getValidateOnly())
-      return;
-    for (final TypeIndex index : record.getType().getAllIndexes(true)) {
-      if (!index.isUnique())
-        continue;
-      final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
-      if (properties == null)
-        continue;
-      final Object[] key = new Object[properties.size()];
-      boolean exact = true;
-      for (int i = 0; i < key.length && exact; i++) {
-        key[i] = record.get(properties.get(i));
-        // a null key is not unique, and a collection is indexed by item or by key: its entries are checked at commit
-        exact = key[i] != null && !(key[i] instanceof Collection) && !(key[i] instanceof Map);
-      }
-      if (!exact)
-        continue;
-      try (final IndexCursor holders = index.get(key, 2)) {
-        while (holders.hasNext()) {
-          final RID holder = holders.next().getIdentity();
-          if (!holder.equals(record.getIdentity()))
-            throw new DuplicatedKeyException(index.getName(), Arrays.toString(key), holder);
-        }
-      }
+  private static final class DryRunRollback extends RuntimeException {
+    private DryRunRollback() {
+      super("validate_only rolls its rows back", null, false, false);
     }
   }
+
+  private static final DryRunRollback DRY_RUN_ROLLBACK = new DryRunRollback();
 
   /**
    * The values of the key columns of a row as the columns STORE them, which is what a key lookup has to compare. The insert applies the
@@ -6089,6 +6092,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final long insertedBefore = c.inserted;
       final long updatedBefore = c.updated;
       try {
+        if (ctx.opts.getValidateOnly())
+          ctx.requireDryRunTransaction();
+
         final ConflictMode mode = ctx.opts.getConflictMode();
 
         // An upsert or ignore matches by key, and a null key matches nothing: inserting the row would write a keyless record
@@ -6108,9 +6114,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           } else {
             final MutableVertex v = ctx.db.newVertex(ctx.opts.getTargetClass());
             applyGrpcRecord(v, r);
-            final boolean saved = v.saveReportingVeto();
-            checkUniqueKeysOfDryRun(ctx, v);
-            c.inserted(saved);
+            c.inserted(v.saveReportingVeto());
           }
         } else if (isEdge) {
           // Edges must honor conflict_mode / key_columns like documents and vertices. newEdge()
@@ -6146,11 +6150,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
                 // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
                 // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
-                final Edge edge = ((DatabaseInternal) ctx.db).getGraphEngine()
-                    .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r));
-                final boolean created = edge != null;
-                if (created)
-                  checkUniqueKeysOfDryRun(ctx, edge);
+                final boolean created = ((DatabaseInternal) ctx.db).getGraphEngine()
+                    .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null;
                 if (ownTransaction)
                   ctx.db.commit();
                 // Counted after the row's own commit: a unique index refuses a duplicate there, and a row counted before it was
@@ -6170,9 +6171,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           } else {
             final MutableDocument d = ctx.db.newDocument(ctx.opts.getTargetClass());
             applyGrpcRecord(d, r);
-            final boolean saved = d.saveReportingVeto();
-            checkUniqueKeysOfDryRun(ctx, d);
-            c.inserted(saved);
+            c.inserted(d.saveReportingVeto());
           }
         }
 
@@ -6210,7 +6209,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // Issue #14734: the row was applied to find out whether the load would refuse it, and is rolled back: nothing is written
         c.inserted = insertedBefore;
         c.updated = updatedBefore;
-      } else if (ctx.ownsTransaction) {
+        ctx.dryRunRowApplied(serverBatchSize(ctx));
+        continue;
+      }
+      if (ctx.ownsTransaction) {
         final long written = c.inserted - insertedBefore + c.updated - updatedBefore;
         ctx.openInserted += c.inserted - insertedBefore;
         ctx.openUpdated += c.updated - updatedBefore;
@@ -6874,8 +6876,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final TransactionMode mode = opts.getTransactionMode();
       this.ownsTransaction = !opts.getValidateOnly() && (mode == TransactionMode.PER_STREAM || mode == TransactionMode.PER_BATCH
           || mode == TransactionMode.PER_REQUEST || mode == TransactionMode.PER_ROW);
-      // Issue #14734: a dry run applies its rows in a transaction of its own as well, which flushCommit() always rolls back
-      if (ownsTransaction || opts.getValidateOnly())
+      // Issue #14734: a dry run applies its rows in a transaction of its own as well, which is always rolled back
+      if (opts.getValidateOnly())
+        beginDryRunTransaction();
+      else if (ownsTransaction)
         db.begin();
 
       // Issue #4806: if anything after db.begin() throws, the caller never receives this context (it is
@@ -7015,10 +7019,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return; // external transaction owns commit/rollback
 
       if (opts.getValidateOnly()) {
-        if (end) {
-          db.rollback();
-          tx = null;
-        }
+        // Issue #14734: what the dry run applied is never committed
+        if (end)
+          abortTransaction();
         return;
       }
       switch (opts.getTransactionMode()) {
@@ -7060,11 +7063,61 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      */
     void restartTransaction() {
       forgetOpenRows();
-      if (!ownsTransaction && (externalTransaction || !opts.getValidateOnly()))
+      if (externalTransaction)
+        return;
+      if (opts.getValidateOnly()) {
+        abortTransaction();
+        beginDryRunTransaction();
+        captureTransaction();
+        return;
+      }
+      if (!ownsTransaction)
         return;
       abortTransaction();
       db.begin();
       captureTransaction();
+    }
+
+    /**
+     * Issue #14734: begins the transaction a dry run applies its rows in. A unique index refuses a key held by a stored record
+     * when the transaction commits, which this one never does, so it is asked to refuse it at the write, where a key taken by an
+     * earlier row of the dry run is refused.
+     */
+    private void beginDryRunTransaction() {
+      db.begin();
+      ((DatabaseInternal) db).getTransaction().armEarlyUniqueCheck();
+    }
+
+    /**
+     * Issue #14734: a row of a dry run is only ever applied inside the transaction that is rolled back. The server's databases
+     * begin a transaction of their own for a write made outside one, and commit it: a row applied after its transaction was lost
+     * would be stored. The dry run's own transaction is begun again; a client transaction that ended is the client's, and the row
+     * is refused.
+     */
+    void requireDryRunTransaction() {
+      if (db.isTransactionActive())
+        return;
+      if (externalTransaction)
+        throw new IllegalStateException("validate_only: the client transaction is no longer active, the row was not applied");
+      restartTransaction();
+    }
+
+    /**
+     * Issue #14734: a row of a dry run was applied. A load that commits as it goes ({@code PER_BATCH}, {@code PER_ROW},
+     * {@code NONE}) holds no more than a batch of rows in memory, and neither does its dry run: every {@code batchSize} rows what
+     * was applied is rolled back and the dry run goes on in a new transaction. The price is that a key repeated further apart
+     * than that is not reported, where the real load refuses it. {@code PER_STREAM} and {@code PER_REQUEST} hold the whole load
+     * in one transaction, and so does their dry run. Inside a client transaction the rows of a call are one statement, taken
+     * back when the call ends.
+     */
+    void dryRunRowApplied(final int batchSize) {
+      if (externalTransaction)
+        return;
+      final TransactionMode mode = opts.getTransactionMode();
+      if (mode == TransactionMode.PER_STREAM || mode == TransactionMode.PER_REQUEST)
+        return;
+      if (++inBatch >= batchSize)
+        restartTransaction();
     }
 
     /**
