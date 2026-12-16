@@ -194,7 +194,8 @@ public class ArithmeticExpression implements Expression {
       final Object temporalResult = evaluateTemporalArithmetic(leftValue, rightValue, operator);
       if (temporalResult != null)
         return temporalResult;
-      throw new IllegalArgumentException(
+      // A value of the wrong type: Neo4j's TypeError, as the concatenation refusal above (issue #13857)
+      throw new TypeMismatchException(
           "Arithmetic operations require numeric operands, got: " + leftValue.getClass().getSimpleName() + " and " + rightValue.getClass().getSimpleName());
     }
 

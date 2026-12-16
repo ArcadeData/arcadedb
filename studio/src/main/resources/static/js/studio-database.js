@@ -4258,17 +4258,17 @@ function displayDatabaseSettings() {
         ordering: false,
         autoWidth: false,
         columns: [
-          { title: "Key", width: "25%" },
+          { title: "Key", width: "25%", render: renderEscaped },
           {
             title: "Value",
             width: "20%",
             render: function (data, type, row) {
-              return "<a href='#'" + studioAction("updateDatabaseSetting", [String(row[0]), String(row[1])]) + " style='color: green;'><b>" + data + "</b></a>";
+              return "<a href='#'" + studioAction("updateDatabaseSetting", [String(row[0]), String(row[1])]) + " style='color: green;'><b>" + escapeHtml(data) + "</b></a>";
             },
           },
-          { title: "Description", width: "33%" },
-          { title: "Default", width: "15%" },
-          { title: "Overridden", width: "7%" },
+          { title: "Description", width: "33%", render: renderEscaped },
+          { title: "Default", width: "15%", render: renderEscaped },
+          { title: "Overridden", width: "7%", render: renderEscaped },
         ],
         data: tableRecords,
       });
