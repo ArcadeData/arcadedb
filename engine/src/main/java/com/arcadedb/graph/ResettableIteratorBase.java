@@ -77,7 +77,8 @@ public abstract class ResettableIteratorBase<T> implements ResettableIterator<T>
     this.initialContainer = current;
     this.currentContainer = walkable(current);
     this.walkMark = ((DatabaseInternal) current.getDatabase()).graphWalkMark();
-    this.readRules = enforceReadRules && SecurityHelper.hasFineGrainedReadRules(current.getDatabase());
+    // only a record rule hides an entry of the walk: a property mask leaves every vertex and edge reachable
+    this.readRules = enforceReadRules && SecurityHelper.hasFineGrainedRecordRules(current.getDatabase());
   }
 
   /**

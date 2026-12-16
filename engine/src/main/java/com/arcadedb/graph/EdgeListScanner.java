@@ -402,13 +402,13 @@ public final class EdgeListScanner {
     final DocumentType type = database.getSchema().getTypeByBucketId(vertexBucketId);
     // a vertex read in place is not a record a read rule applies to
     return type != null && (!(type instanceof LocalDocumentType localType) || localType.hasBeforeReadListeners()
-        || localType.hasAfterReadListeners() || SecurityHelper.hasFineGrainedReadRules(database));
+        || localType.hasAfterReadListeners() || SecurityHelper.hasFineGrainedRecordRules(database));
   }
 
   private boolean hasReadListeners() {
     final RecordEvents events = database.getEvents();
     return !(events instanceof RecordEventsRegistry registry) || registry.hasBeforeReadListeners()
-        || registry.hasAfterReadListeners() || SecurityHelper.hasFineGrainedReadRules(database);
+        || registry.hasAfterReadListeners() || SecurityHelper.hasFineGrainedRecordRules(database);
   }
 
   /** Receives the entries of a list, one call per entry, newest first like every walk of the list. */

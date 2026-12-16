@@ -32,6 +32,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.MaterializedViewSources;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -239,6 +240,21 @@ public final class SecurityHelper {
   }
 
   /**
+   * Whether the user bound to {@code database}'s context holds a record read rule, that is whether some record can be hidden from
+   * it. A property mask alone does not: {@link #hasFineGrainedReadRules} is the question for a caller that also serves property
+   * values, this one for a caller that only has to know which records exist (adjacency pointers, index entries).
+   */
+  public static boolean hasFineGrainedRecordRules(final Database database) {
+    if (database instanceof DatabaseInternal internal && internal.getSecurity() == null)
+      return false;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (context == null || context.isReadPolicyBypassed())
+      return false;
+    final SecurityDatabaseUser user = context.getCurrentUser();
+    return user != null && user.hasRecordReadRules();
+  }
+
+  /**
    * Refuses an explicit build or rebuild of an index (CREATE INDEX, REBUILD INDEX, statistics recomputation, CHECK DATABASE FIX) for
    * a user with any record or property read rule. An index is shared by every user, and the build scans the records through the
    * caller's read rules: a record the rule hides would be missing from it for everyone, and a unique index would no longer see the
@@ -251,6 +267,18 @@ public final class SecurityHelper {
   public static void requireUnfilteredIndexBuild(final Database database) {
     if (hasFineGrainedReadRules(database))
       throw new SecurityException("Cannot build or rebuild a shared index with fine-grained read rules");
+  }
+
+  /**
+   * Whether a record of the bucket can be hidden from {@code user} by a record read rule: its type carries one, or it is an edge,
+   * which is hidden when an endpoint is. A record that cannot be hidden needs no read to tell it is readable: a property mask alone,
+   * or a rule on another type, hides no record of this one.
+   */
+  public static boolean mayBeHiddenByRecordRule(final DatabaseInternal database, final SecurityDatabaseUser user, final int bucketId) {
+    final TypeAccessPolicy policy = user.getAccessPolicy(bucketId);
+    if (policy != null && policy.hasRecordReadRules())
+      return true;
+    return database.getSchema().getTypeByBucketId(bucketId) instanceof EdgeType;
   }
 
   /** Filters RID-only candidates after the caller has checked access to the index and its buckets. */

@@ -31,4 +31,12 @@ public class ArcadeDBException extends RuntimeException {
   public ArcadeDBException(final Throwable cause) {
     super(cause);
   }
+
+  /**
+   * An exception that is control flow for the engine's own walks and never reaches a caller as a failure: it carries no stack trace,
+   * which is most of what throwing it costs (filling it in was a quarter of the CPU of a scan over hidden records).
+   */
+  protected ArcadeDBException(final String message, final boolean writableStackTrace) {
+    super(message, null, false, writableStackTrace);
+  }
 }

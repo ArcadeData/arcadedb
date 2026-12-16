@@ -374,6 +374,35 @@ class ServerSecurityDatabaseUserAccessTest extends TestHelper {
   }
 
   @Test
+  void aRecordRuleIsToldFromAPropertyMaskAndTheAnswerFollowsAGroupChange() {
+    final String mask = "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"ssn\"]}";
+    final JSONObject masked = new JSONObject("{\"g\":{\"types\":{\"Post\":{\"access\":" + FULL + ",\"privileges\":[" + mask + "]}}}}");
+    final JSONObject ruled = new JSONObject("{\"g\":{\"types\":{\"Post\":{\"access\":" + FULL + ",\"privileges\":[" + DENY_SECRET + "]}}}}");
+    final JSONObject plain = new JSONObject("{\"g\":{\"types\":{\"Post\":{\"access\":" + FULL + "}}}}");
+
+    final ServerSecurityDatabaseUser user = user("u", false, masked, "g");
+    // a mask hides no record: the user holds read policies, and no record rule
+    assertThat(user.hasRecordReadPolicies()).isTrue();
+    assertThat(user.hasRecordReadRules()).isFalse();
+
+    user.refresh((DatabaseInternal) database, ruled);
+    assertThat(user.hasRecordReadPolicies()).isTrue();
+    assertThat(user.hasRecordReadRules()).isTrue();
+
+    user.refresh((DatabaseInternal) database, masked);
+    assertThat(user.hasRecordReadRules()).isFalse();
+
+    user.refresh((DatabaseInternal) database, plain);
+    assertThat(user.hasRecordReadPolicies()).isFalse();
+    assertThat(user.hasRecordReadRules()).isFalse();
+
+    // a rule on any one type is enough, and a user denied everything holds none
+    assertThat(user("u", false, new JSONObject("{\"g\":{\"types\":{\"Post\":{\"access\":" + FULL + "},\"Plain\":{\"access\":" + FULL
+        + ",\"privileges\":[" + DENY_SECRET + "]}}}}"), "g").hasRecordReadRules()).isTrue();
+    assertThat(user("u", true, ruled, "g").hasRecordReadRules()).isFalse();
+  }
+
+  @Test
   void everyKindOfRuleOnATimeSeriesTypeClearsExactlyTheBitItCannotEnforce() {
     final String recordRule = DENY_SECRET;
     final String propertyRead = "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"host\"]}";

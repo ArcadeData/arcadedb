@@ -83,6 +83,11 @@ public final class MCPScopedDatabaseUser implements SecurityDatabaseUser {
   }
 
   @Override
+  public boolean hasRecordReadRules() {
+    return delegate.hasRecordReadRules();
+  }
+
+  @Override
   public boolean isServerAdministrator() {
     return delegate.isServerAdministrator();
   }

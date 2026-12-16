@@ -44,7 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * What the fine-grained rules cost, per workload, against the same database with no rule: five configurations (no security, a user
- * with the ordinary type grants, record rules, property masks, both) over eight workloads. Prints a table; asserts only that each
+ * with the ordinary type grants, record rules, property masks, both) over ten workloads. Prints a table; asserts only that each
  * configuration answers the same number of rows as its rules say, never a time (a stall of the JVM would make a bound a coin flip).
  * Run with {@code -Dgroups=benchmark}. The figures are the median of several rounds of a warmed loop, in microseconds per operation.
  */
@@ -82,7 +82,7 @@ class FineGrainedOverheadBenchmark {
     try {
       load();
       final String[] workloads = { "rid lookup", "full scan", "indexed lookup", "masked update", "traversal", "insert", "count(*)",
-          "sql select all" };
+          "sql select all", "edge scan", "algo.wcc" };
       final double[][] micros = new double[workloads.length][Config.values().length];
       final int[] visible = new int[Config.values().length];
 
@@ -253,6 +253,26 @@ class FineGrainedOverheadBenchmark {
       ops = 5;
       op = i -> {
         try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM Person")) {
+          rs.next();
+        }
+      };
+    }
+    case "edge scan" -> {
+      ops = 1;
+      op = i -> {
+        database.begin();
+        try {
+          for (final Iterator<Record> it = database.iterateType("Knows", true); it.hasNext(); it.next())
+            ;
+        } finally {
+          database.rollback();
+        }
+      };
+    }
+    case "algo.wcc" -> {
+      ops = 1;
+      op = i -> {
+        try (final ResultSet rs = database.query("opencypher", "CALL algo.wcc() YIELD node, componentId RETURN count(node) AS c")) {
           rs.next();
         }
       };

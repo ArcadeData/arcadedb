@@ -213,6 +213,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     // THE ROWS ARE INDEX ENTRIES (KEY AND RID): FOR A USER WITH A READ RULE THE ONES OF A RECORD HE MAY NOT READ ARE LEFT OUT
     final boolean readRules = SecurityHelper.hasFineGrainedReadRules(context.getDatabase());
+    final SecurityDatabaseUser user = readRules ? SecurityHelper.currentUser(context.getDatabase()) : null;
 
     return new ResultSet() {
       int localCount = 0;
@@ -234,6 +235,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       }
 
       private boolean readable(final Identifiable entry) {
+        // a record no record rule can hide is readable: the read that follows is the one that loads it, not this one
+        if (!SecurityHelper.mayBeHiddenByRecordRule((DatabaseInternal) context.getDatabase(), user, entry.getIdentity().getBucketId()))
+          return true;
         try {
           context.getDatabase().lookupByRID(entry.getIdentity(), true);
           return true;

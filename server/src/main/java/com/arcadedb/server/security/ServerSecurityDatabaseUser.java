@@ -215,6 +215,33 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     return !denyAll && accessForCurrentSchema().hasRecordReadPolicies();
   }
 
+  /** The answer of {@link #hasRecordReadRules()} for one snapshot: found once per snapshot, in one volatile field so the two never disagree. */
+  private record RecordRules(AccessSnapshot snapshot, boolean any) {
+  }
+
+  private volatile RecordRules recordRules;
+
+  @Override
+  public boolean hasRecordReadRules() {
+    if (denyAll)
+      return false;
+    final AccessSnapshot snapshot = accessForCurrentSchema();
+    if (!snapshot.hasRecordReadPolicies())
+      return false;
+    RecordRules known = recordRules;
+    if (known == null || known.snapshot() != snapshot) {
+      boolean any = false;
+      for (final TypeAccessPolicy policy : snapshot.policyByFile())
+        if (policy != null && policy.hasRecordReadRules()) {
+          any = true;
+          break;
+        }
+      known = new RecordRules(snapshot, any);
+      recordRules = known;
+    }
+    return known.any();
+  }
+
   /**
    * The current permission state, rebuilt first when the schema's types changed since it was built. The common case is
    * one volatile read of the schema's serial and a comparison: no lock, no allocation. After a change, a principal pays

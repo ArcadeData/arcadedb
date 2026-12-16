@@ -124,6 +124,14 @@ public final class PolicyTestUser implements SecurityDatabaseUser {
   }
 
   @Override
+  public boolean hasRecordReadRules() {
+    for (final TypeAccessPolicy policy : policies.values())
+      if (policy.hasRecordReadRules())
+        return true;
+    return false;
+  }
+
+  @Override
   public String getName() {
     return "policyUser";
   }

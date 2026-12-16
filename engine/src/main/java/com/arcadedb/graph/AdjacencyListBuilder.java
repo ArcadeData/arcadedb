@@ -180,7 +180,7 @@ final class AdjacencyListBuilder implements EdgeListScanner.EntryVisitor {
   private AdjacencyListBuilder(final DatabaseInternal database, final NodeIdMapping targets, final int[] rowOfTarget,
       final Rows rows, final IntConsumer checkpoint) {
     this.database = database;
-    this.ruledUser = SecurityHelper.hasFineGrainedReadRules(database) ? SecurityHelper.currentUser(database) : null;
+    this.ruledUser = SecurityHelper.hasFineGrainedRecordRules(database) ? SecurityHelper.currentUser(database) : null;
     this.scanner = new EdgeListScanner(database);
     this.targets = targets;
     this.rowOfTarget = rowOfTarget;

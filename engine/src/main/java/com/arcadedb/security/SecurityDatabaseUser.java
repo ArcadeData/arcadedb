@@ -108,6 +108,16 @@ public interface SecurityDatabaseUser {
     return false;
   }
 
+  /**
+   * True when any file of the database carries a policy with a record read rule, that is when some record can be hidden from this
+   * user. A property read rule alone hides no record, so a caller that only has to know which records exist (the pointers of an
+   * adjacency list, the entries of an index) may stay on its fast path for such a user. Defaults to
+   * {@link #hasRecordReadPolicies()}, the conservative answer for an implementation that does not tell the two apart.
+   */
+  default boolean hasRecordReadRules() {
+    return hasRecordReadPolicies();
+  }
+
   String getName();
 
   long getResultSetLimit();

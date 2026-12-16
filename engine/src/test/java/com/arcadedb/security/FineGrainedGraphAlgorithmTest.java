@@ -191,6 +191,21 @@ class FineGrainedGraphAlgorithmTest {
   }
 
   @Test
+  void aPropertyMaskAloneChangesNoAlgorithmAnswer() {
+    PolicyTestUser.unbind(database);
+    final Map<String, Integer> everything = componentSizes();
+    final String degree = "CALL algo.degree(null, 'BOTH') YIELD node, degree RETURN node.name AS name, degree AS d";
+    final Map<String, Object> degrees = byName(degree, "d");
+
+    PolicyTestUser.forDatabase(database).type("Node", ALL, "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"secret\"]}")
+        .type("K", ALL, "{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"hid\"]}").bind();
+
+    // a mask hides no vertex and no edge: the algorithms run on the whole graph, the hidden-looking K edges included
+    assertThat(componentSizes()).isEqualTo(everything);
+    assertThat(byName(degree, "d")).isEqualTo(degrees);
+  }
+
+  @Test
   void anUnrestrictedUserStillSeesEveryEdge() {
     PolicyTestUser.unbind(database);
     final Map<String, Integer> sizes = componentSizes();

@@ -4876,7 +4876,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         return null;
     }
 
-    if (document instanceof final Edge edge) {
+    if (document instanceof final Edge edge && endpointsMayBeHidden(user, edge)) {
       try {
         lookupByRID(edge.getOut(), true);
         lookupByRID(edge.getIn(), true);
@@ -4893,6 +4893,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         immutableOriginal.setHiddenSet(maskId);
     }
     return result;
+  }
+
+  /**
+   * Whether reading the endpoints of an edge can tell the edge is hidden: an endpoint type carries a record read rule, or the user may
+   * not read it at all (which the read refuses, as it always did). With a property mask alone, or a rule on other types, no endpoint
+   * can be hidden and the two reads (a third of the cost of scanning the edges) are not made.
+   */
+  private static boolean endpointsMayBeHidden(final SecurityDatabaseUser user, final Edge edge) {
+    final int outBucket = edge.getOut().getBucketId();
+    final int inBucket = edge.getIn().getBucketId();
+    final TypeAccessPolicy outPolicy = user.getAccessPolicy(outBucket);
+    final TypeAccessPolicy inPolicy = user.getAccessPolicy(inBucket);
+    return outPolicy != null && outPolicy.hasRecordReadRules() || inPolicy != null && inPolicy.hasRecordReadRules()
+        || !user.requestAccessOnFile(outBucket, SecurityDatabaseUser.ACCESS.READ_RECORD)
+        || !user.requestAccessOnFile(inBucket, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   private Record dispatchAfterRead(Record record, final LocalDocumentType typeEvents) {

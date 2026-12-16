@@ -30,10 +30,11 @@ public class RecordNotFoundException extends ArcadeDBException {
     this.hiddenByReadRule = false;
   }
 
-  private RecordNotFoundException(final String s, final RID rid, final boolean hiddenByReadRule) {
-    super(s);
+  private RecordNotFoundException(final RID rid, final String s) {
+    // a record a read rule hides is skipped by every walk of the graph and of an index: no stack trace is worth filling in for it
+    super(s, false);
     this.rid = rid;
-    this.hiddenByReadRule = hiddenByReadRule;
+    this.hiddenByReadRule = true;
   }
 
   /**
@@ -42,7 +43,7 @@ public class RecordNotFoundException extends ArcadeDBException {
    * engine's own walks read the flag, to skip such a record instead of treating it as a dangling entry or a concurrent delete.
    */
   public static RecordNotFoundException hiddenByReadRule(final RID rid) {
-    return new RecordNotFoundException("Record " + rid + " not found", rid, true);
+    return new RecordNotFoundException(rid, "Record " + rid + " not found");
   }
 
   /** Whether a read rule, rather than absence, made this record unreadable: for engine-internal walks only, never serialize it. */
