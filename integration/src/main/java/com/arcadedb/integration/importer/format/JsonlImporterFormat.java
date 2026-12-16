@@ -364,9 +364,11 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // what keeps a partial import from masquerading as a successful one, and a transaction that is not the loop's own - the
       // caller's - is left alone
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+      restoreDeferredDefaultsAfterFailure(database, context, e);
       throw e;
     } catch (final ClassNotFoundException e) {
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+      restoreDeferredDefaultsAfterFailure(database, context, e);
       throw new RuntimeException(e);
     }
     context.lastLapOn = System.currentTimeMillis();
@@ -483,9 +485,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                 // A DEFAULT is set after the records (issue #14642): set now, each record save applies it to a record the export holds
                 // without the property, and a sysdate() default stores the time of the import. A MANDATORY property keeps it now: a
                 // record without the property is not valid, and the default lets the import take it as it did before
-                if (property.has("default") && !property.getBoolean("mandatory", false))
-                  deferredDefaults.add(new DeferredDefault(typeName, propertyName, property.remove("default")));
+                final boolean deferDefault = property.has("default") && !property.getBoolean("mandatory", false);
+                final Object deferredDefault = deferDefault ? property.remove("default") : null;
                 docType.createProperty(propertyName, property);
+                // Collected once the property exists, so the list names only properties this import created
+                if (deferDefault)
+                  deferredDefaults.add(new DeferredDefault(typeName, propertyName, deferredDefault));
               });
 
         });
@@ -650,6 +655,24 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
             deferred.type(), deferred.property(), e.getMessage());
       }
     deferredDefaults.clear();
+  }
+
+  /**
+   * An import that fails keeps the records of its earlier periodic commits and the properties it created: those properties get
+   * their DEFAULT back as well, or the schema would silently differ from the export's (issue #14642). Best effort: a failure
+   * here is attached to the one that stopped the import, which stays the one reported.
+   */
+  private void restoreDeferredDefaultsAfterFailure(final DatabaseInternal database, final ImporterContext context,
+      final Exception cause) {
+    if (deferredDefaults.isEmpty())
+      return;
+    try {
+      restoreDeferredDefaults(database, context);
+    } catch (final RuntimeException e) {
+      cause.addSuppressed(e);
+    } finally {
+      deferredDefaults.clear();
+    }
   }
 
   /**
