@@ -19,9 +19,18 @@
 package com.arcadedb.schema.trigger;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -87,5 +96,194 @@ class ScriptTriggerRecordPropertiesTest extends TestHelper {
     assertThat((String) scalar("SELECT c FROM Audit", "c")).startsWith("#");
     assertThat(scalar("SELECT d FROM Audit", "d")).isEqualTo("User");
     assertThat(scalar("SELECT e FROM Audit", "e")).isEqualTo("undefined");
+  }
+
+  /** Creates a trigger whose JavaScript body is written with double quotes only. */
+  private void trigger(final String name, final String event, final String type, final String script) {
+    database.command("sql", "CREATE TRIGGER " + name + " " + event + " ON TYPE " + type + " EXECUTE JAVASCRIPT '" + script + "'").close();
+  }
+
+  /**
+   * What a script assigns is stored as Java values. A script object or array kept as the view GraalVM gives of it would stay bound to
+   * the context of the trigger: the record is serialized at the commit, outside that context, and after it may have been closed.
+   */
+  @Test
+  void anAssignedObjectOrArrayIsStoredAsACopyThatHoldsNothingOfTheScript() {
+    trigger("shape", "BEFORE CREATE", "User",
+        "record.tags = [\"a\", \"b\"]; record.meta = {x: 1, ratio: 1.5, on: true, none: null, at: new Date(86400000), inner: {y: [1, [2, 3]]}};");
+
+    database.begin();
+    final MutableDocument user = database.newDocument("User").set("name", "a");
+    user.save();
+    final Object tags = user.get("tags");
+    final Object meta = user.get("meta");
+    // the trigger and its context are gone before the record is written
+    database.command("sql", "DROP TRIGGER shape").close();
+    database.commit();
+
+    assertThat(tags).isInstanceOf(ArrayList.class).isEqualTo(List.of("a", "b"));
+    assertThat(meta).isInstanceOf(LinkedHashMap.class);
+
+    final Document stored = database.query("sql", "SELECT FROM User").next().toElement();
+    assertThat(stored.getList("tags")).isEqualTo(List.of("a", "b"));
+    final Map<String, Object> storedMeta = stored.getMap("meta");
+    assertThat(storedMeta.get("x")).isEqualTo(1);
+    assertThat(storedMeta.get("ratio")).isEqualTo(1.5D);
+    assertThat(storedMeta.get("on")).isEqualTo(true);
+    assertThat(storedMeta).containsKey("none");
+    assertThat(storedMeta.get("none")).isNull();
+    assertThat(storedMeta.get("at")).isNotNull().isNotInstanceOf(Map.class);
+    assertThat(((Map<?, ?>) storedMeta.get("inner")).get("y")).isEqualTo(List.of(1, List.of(2, 3)));
+  }
+
+  @Test
+  void aValueThatCannotBeStoredIsRefusedWithTheNameOfTheProperty() {
+    trigger("fn", "BEFORE CREATE", "User", "if (record.name == \"fn\") record.callback = function () { return 1; };"
+        + " if (record.name == \"loop\") { var o = {}; o.self = o; record.loop = o; }");
+
+    assertThat(catchThrowable(() -> insert("INSERT INTO User SET name = 'fn'"))).hasMessageContaining("callback")
+        .hasMessageContaining("a function cannot be stored");
+    assertThat(catchThrowable(() -> insert("INSERT INTO User SET name = 'loop'"))).hasMessageContaining("loop")
+        .hasMessageContaining("holds itself");
+    insert("INSERT INTO User SET name = 'fine'");
+    assertThat(database.countType("User", false)).isEqualTo(1);
+  }
+
+  @Test
+  void deleteRemovesTheProperty() {
+    trigger("strip", "BEFORE CREATE", "User", "delete record.secret; delete record.neverThere;");
+
+    insert("INSERT INTO User SET name = 'a', secret = 's'");
+
+    final Document stored = database.query("sql", "SELECT FROM User").next().toElement();
+    assertThat(stored.has("secret")).isFalse();
+    assertThat(stored.getString("name")).isEqualTo("a");
+  }
+
+  @Test
+  void aBeforeUpdateTriggerReadsTheOldRecordAndAssignsTheNewOne() {
+    trigger("track", "BEFORE UPDATE", "User",
+        "if (oldRecord.name != record.name) { record.previous = $oldRecord.name; $record.renames = ($record.renames || 0) + 1; }");
+
+    insert("INSERT INTO User SET name = 'a'");
+    insert("UPDATE User SET name = 'b'");
+    insert("UPDATE User SET name = 'c'");
+    insert("UPDATE User SET age = 3");
+
+    assertThat(scalar("SELECT previous FROM User", "previous")).isEqualTo("b");
+    assertThat(scalar("SELECT renames FROM User", "renames")).isEqualTo(2);
+    assertThat(scalar("SELECT name FROM User", "name")).isEqualTo("c");
+  }
+
+  /** The assignment was dropped in silence when the record was the Java object: a write that changes nothing has to say so. */
+  @Test
+  void anAssignmentOnTheOldRecordIsRefused() {
+    trigger("rewrite", "BEFORE UPDATE", "User", "oldRecord.name = \"x\";");
+    insert("INSERT INTO User SET name = 'a'");
+
+    final Throwable refused = catchThrowable(() -> insert("UPDATE User SET name = 'b'"));
+
+    assertThat(refused).hasMessageContaining("Cannot assign property 'name'").hasMessageContaining("read only");
+    assertThat(scalar("SELECT name FROM User", "name")).isEqualTo("a");
+  }
+
+  /** The identity and the type are read as members and are not properties: the record refuses to store one, as it does for set(). */
+  @Test
+  void anAttributeCannotBeAssigned() {
+    trigger("meta", "BEFORE CREATE", "User", "record[\"@rid\"] = \"#1:1\";");
+
+    final Throwable refused = catchThrowable(() -> insert("INSERT INTO User SET name = 'a'"));
+
+    assertThat(refused).hasMessageContaining("@rid").hasMessageContaining("it is record metadata, not a property");
+    assertThat(database.countType("User", false)).isZero();
+  }
+
+  /** An AFTER trigger is handed the record that was written: what it assigns is neither refused nor stored, as with set(). */
+  @Test
+  void anAssignmentInAnAfterTriggerDoesNotFailTheWrite() {
+    trigger("late", "AFTER CREATE", "User", "record.late = 1;");
+    trigger("lateUpdate", "AFTER UPDATE", "User", "record.lateUpdate = 1;");
+
+    insert("INSERT INTO User SET name = 'a'");
+    insert("UPDATE User SET name = 'b'");
+
+    final Document stored = database.query("sql", "SELECT FROM User").next().toElement();
+    assertThat(stored.getString("name")).isEqualTo("b");
+  }
+
+  /** A script hands the record to Java code as before: the method receives the record, never the object the script reads it through. */
+  @Test
+  void theRecordPassedToAJavaMethodIsTheRecord() {
+    database.command("sql", "CREATE VERTEX TYPE Person").close();
+    database.command("sql", "CREATE EDGE TYPE Knows").close();
+    trigger("link", "AFTER CREATE", "Person",
+        // an argument of a statement, a value typed Object, a parameter typed with an interface of the record
+        "database.command(\"sql\", \"INSERT INTO Audit SET k = ?, ref = ?\", \"arg\", record);"
+            + " database.newDocument(\"Audit\").set(\"k\", \"set\").set(\"ref\", record).save();"
+            + " record.asVertex().newEdge(\"Knows\", record);"
+            + " database.command(\"sql\", \"INSERT INTO Audit SET k = ?, same = ?\", \"eq\", record.equals(record) && record.getIdentity().equals($record[\"@rid\"]));");
+
+    insert("CREATE VERTEX Person SET name = 'p'");
+
+    final RID person = database.query("sql", "SELECT FROM Person").next().getIdentity().get();
+    assertThat(((Identifiable) scalar("SELECT ref FROM Audit WHERE k = 'arg'", "ref")).getIdentity()).isEqualTo(person);
+    assertThat(((Identifiable) scalar("SELECT ref FROM Audit WHERE k = 'set'", "ref")).getIdentity()).isEqualTo(person);
+    assertThat(scalar("SELECT same FROM Audit WHERE k = 'eq'", "same")).isEqualTo(true);
+    assertThat(scalar("SELECT out(\"Knows\").size() AS n FROM Person", "n")).isEqualTo(1);
+  }
+
+  /**
+   * A property is read before a method of the record API of the same name, the way an own property of a script object hides a method
+   * of its prototype: nothing else can be read with the syntax of the documentation. The methods no property is named after stay.
+   */
+  @Test
+  void aPropertyNamedAsAMethodOfTheRecordIsTheProperty() {
+    trigger("shadow", "AFTER CREATE", "User",
+        "database.command(\"sql\", \"INSERT INTO Audit SET a = ?, b = ?, c = ?, d = ?\", record.size, typeof record.has, record.get(\"name\"), typeof record.toJSON)");
+
+    insert("INSERT INTO User SET name = 'n', size = 7, has = 'yes'");
+
+    assertThat(scalar("SELECT a FROM Audit", "a")).isEqualTo(7);
+    assertThat(scalar("SELECT b FROM Audit", "b")).isEqualTo("string");
+    assertThat(scalar("SELECT c FROM Audit", "c")).isEqualTo("n");
+    assertThat(scalar("SELECT d FROM Audit", "d")).isEqualTo("function");
+  }
+
+  /** The properties are what a script enumerates; the attributes and the methods answer by name without being listed. */
+  @Test
+  void thePropertiesAreTheMembersAScriptEnumerates() {
+    trigger("list", "AFTER CREATE", "User",
+        "var seen = []; for (var k in record) seen.push(k + \"=\" + record[k]);"
+            + " database.command(\"sql\", \"INSERT INTO Audit SET keys = ?, seen = ?, rid = ?, method = ?, unknown = ?, attribute = ?\", "
+            + "Object.keys(record).sort().join(\",\"), seen.sort().join(\",\"), \"@rid\" in record, \"get\" in record, \"nope\" in record, "
+            + "String(record[\"@nope\"]))");
+
+    insert("INSERT INTO User SET name = 'n', age = 3");
+
+    assertThat(scalar("SELECT keys FROM Audit", "keys")).isEqualTo("age,name");
+    assertThat(scalar("SELECT seen FROM Audit", "seen")).isEqualTo("age=3,name=n");
+    assertThat(scalar("SELECT rid FROM Audit", "rid")).isEqualTo(true);
+    assertThat(scalar("SELECT method FROM Audit", "method")).isEqualTo(true);
+    assertThat(scalar("SELECT unknown FROM Audit", "unknown")).isEqualTo(false);
+    assertThat(scalar("SELECT attribute FROM Audit", "attribute")).isEqualTo("undefined");
+  }
+
+  /** What a property holds reads the way the record does, one level down. */
+  @Test
+  void anEmbeddedDocumentAndAMapReadByMember() {
+    database.command("sql", "CREATE DOCUMENT TYPE Address").close();
+    trigger("deep", "AFTER CREATE", "User",
+        "database.command(\"sql\", \"INSERT INTO Audit SET city = ?, type = ?, viaGet = ?, x = ?, first = ?\", "
+            + "record.address.city, record.address[\"@type\"], record.address.get(\"city\"), record.meta.x, record.tags[0]);"
+            + " database.newDocument(\"Audit\").set(\"k\", \"copy\").set(\"address\", record.address).save();");
+
+    insert("INSERT INTO User SET name = 'n', address = {\"@type\": \"Address\", \"city\": \"Rome\"}, meta = {\"x\": 5}, tags = ['t']");
+
+    assertThat(scalar("SELECT city FROM Audit WHERE city IS NOT NULL", "city")).isEqualTo("Rome");
+    assertThat(scalar("SELECT type FROM Audit WHERE city IS NOT NULL", "type")).isEqualTo("Address");
+    assertThat(scalar("SELECT viaGet FROM Audit WHERE city IS NOT NULL", "viaGet")).isEqualTo("Rome");
+    assertThat(scalar("SELECT x FROM Audit WHERE city IS NOT NULL", "x")).isEqualTo(5);
+    assertThat(scalar("SELECT first FROM Audit WHERE city IS NOT NULL", "first")).isEqualTo("t");
+    assertThat(scalar("SELECT address.city AS city FROM Audit WHERE k = 'copy'", "city")).isEqualTo("Rome");
   }
 }
