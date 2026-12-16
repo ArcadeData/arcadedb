@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
@@ -51,8 +52,10 @@ public class DeleteExecutionPlanner {
   private final boolean     unsafe;
   private final boolean     deleteVertex;
   private final DmlSourcePlanKey sourcePlanKey;
+  private final boolean     answerCappedAtProfiledQuota;
 
   public DeleteExecutionPlanner(final DeleteStatement stm) {
+    this.answerCappedAtProfiledQuota = stm.isAnswerCappedAtProfiledQuota();
     this.sourcePlanKey = stm.getSourcePlanKey();
     this.fromClause = stm.getFromClause() == null ? null : stm.getFromClause().copy();
     this.whereClause = stm.getWhereClause() == null ? null : stm.getWhereClause().copy();
@@ -66,6 +69,9 @@ public class DeleteExecutionPlanner {
 
   public DeleteExecutionPlan createExecutionPlan(final CommandContext context) {
     final DeleteExecutionPlan result = new DeleteExecutionPlan(context, 0);
+    // A statement of a script: the quota of the user caps the rows it answers, not the records it deletes (issue #12888)
+    if (answerCappedAtProfiledQuota)
+      result.capAnswerAtQuota(context);
 
     if (deleteVertex)
       checkVertexTarget(context);
@@ -79,13 +85,13 @@ public class DeleteExecutionPlanner {
 
     if (handleIndexAsTarget(result, fromClause.getItem().getIndex(), whereClause, context)) {
       if (limit != null)
-        throw new CommandExecutionException("Cannot apply a LIMIT on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a LIMIT on a delete from index");
 
       if (unsafe)
-        throw new CommandExecutionException("Cannot apply a UNSAFE on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a UNSAFE on a delete from index");
 
       if (returnBefore)
-        throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
 
       handleReturn(result, context, this.returnBefore);
     } else {
@@ -132,17 +138,17 @@ public class DeleteExecutionPlanner {
    */
   private void handleTimeSeriesTarget(final DeleteExecutionPlan result, final LocalTimeSeriesType tsType, final CommandContext context) {
     if (limit != null)
-      throw new CommandExecutionException("Cannot apply a LIMIT to a DELETE on the TIMESERIES type '" + tsType.getName()
+      throw new InvalidArgumentException("Cannot apply a LIMIT to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': it removes every sample the time range and the tags name");
     if (batch != null)
-      throw new CommandExecutionException("Cannot apply a BATCH to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
+      throw new InvalidArgumentException("Cannot apply a BATCH to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
     if (returnBefore)
-      throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
+      throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': a sample is not a record");
 
     final SelectExecutionPlanner.TimeSeriesDeleteScope scope = SelectExecutionPlanner.timeSeriesDeleteScope(tsType, whereClause, context);
     if (scope == null)
-      throw new CommandExecutionException("Cannot DELETE from the TIMESERIES type '" + tsType.getName() + "' with this WHERE: it removes "
+      throw new InvalidArgumentException("Cannot DELETE from the TIMESERIES type '" + tsType.getName() + "' with this WHERE: it removes "
           + "the samples in a time range of the timestamp column '" + tsType.getTimestampColumn() + "' with the given values of the TAG "
           + "columns, joined by AND (for example WHERE " + tsType.getTimestampColumn() + " < '2024-01-01' AND <tag> = 'x'). A "
           + "predicate on a FIELD column, an OR, or any other expression is not supported: a sample is never updated, and the "
@@ -265,6 +271,10 @@ public class DeleteExecutionPlanner {
       final FromClause fromClause,
       final WhereClause whereClause) {
     result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, null, sourcePlanKey, context), context, context));
+    // #14870: a $parent sub-query of the WHERE reads the target: the records are chosen before the first one is deleted, or it
+    // sees the deletes of the statement itself
+    if (UpdateExecutionPlanner.holdsCorrelatedSubQuery(whereClause))
+      result.chain(new MaterializeRecordsStep(context, limit != null ? limit.getPlanningValue(context) : 0));
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {

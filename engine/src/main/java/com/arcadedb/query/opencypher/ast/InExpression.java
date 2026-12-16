@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
@@ -117,8 +118,13 @@ public class InExpression implements BooleanExpression {
    */
   private final boolean constantPerExecution;
 
-  /** Whether the right side is one value whose type is only known at run time, see {@link #listOperand(Object, boolean)}. */
-  private final boolean rightSideTypedAtRunTime;
+  /**
+   * Whether the right side is one value whose type is only known at run time, see {@link #listOperand(Object, boolean)}. Set when
+   * the node is built from the expression alone, and widened once by {@link #markRightSideTypedAtRunTime} when the statement is
+   * parsed, from what its variables are bound to, before any execution can read it. Volatile for the rule every node of a parallel
+   * scan holds (final or volatile, issue #11926).
+   */
+  private volatile boolean rightSideTypedAtRunTime;
 
   /**
    * The list the last row was asked about, and its lookup once built; see {@link #lookupFor}. One immutable holder in a
@@ -200,7 +206,8 @@ public class InExpression implements BooleanExpression {
             return known;
         }
       }
-      valuesToCheck = listOperand(listValue, rightSideTypedAtRunTime);
+      // A list is its own elements whatever the right side is: the flag, a volatile, is read only for a value that is none
+      valuesToCheck = listValue instanceof Collection<?> collection ? collection : listOperand(listValue, rightSideTypedAtRunTime);
     } else {
       // Multiple expressions (parsed list literal items)
       final List<Object> evaluated = new ArrayList<>(list.size());
@@ -286,7 +293,7 @@ public class InExpression implements BooleanExpression {
       // applies (issue #8098).
       return MultiValue.getMultiValueAsList(listValue);
     throw new IllegalArgumentException(
-        "InvalidArgumentType: IN requires a list on the right side, got " + listValue.getClass().getSimpleName());
+        "InvalidArgumentType: IN requires a list on the right side, got " + CypherFunctionHelper.cypherTypeName(listValue));
   }
 
   /**
@@ -309,11 +316,113 @@ public class InExpression implements BooleanExpression {
   }
 
   /**
+   * Whether a value that is neither a collection nor a sequence array, read for the list operand of a list comprehension, a list
+   * predicate ({@code any/all/none/single}) or {@code reduce()}, is a one-element list rather than refused: the rule of
+   * {@link #listOperand(Object, boolean)}, so that {@code [x IN n.p | x]} and {@code x IN n.p} read a stored scalar alike (issues
+   * #13563, #13851). Neo4j cannot type {@code n.p} before it runs, where a literal or a parameter, whose type it knows, is refused.
+   * A BINARY value stays one opaque value that is no list (issue #8098).
+   *
+   * @param listExpression the expression the value was read from
+   * @param listValue      the value, not {@code null}
+   */
+  public static boolean isReadAsOneElementList(final Expression listExpression, final Object listValue) {
+    return isTypedAtRunTime(listExpression) && !(listValue instanceof byte[]);
+  }
+
+  /**
    * Whether the right side of an {@code IN} reads a value out of a record, a map or a list ({@code n.p}, {@code n['p']},
    * {@code m.k}, {@code a.b.c}, {@code $m.k}, {@code $ids[0]}), whose type is only known at run time.
    */
   public static boolean isTypedAtRunTime(final Expression rightSide) {
-    return rightSide instanceof PropertyReadExpression;
+    return isTypedAtRunTime(rightSide, Set.of(), Set.of());
+  }
+
+  /**
+   * Whether the right side is a value whose type Neo4j does not know before the run, given the variables bound to one: a read out of
+   * a record, a map or a list, one of those variables, or {@code coalesce}, {@code head}, {@code last}, a CASE or a {@code +} over
+   * such a value (issue #14912). An allow-list: anything else (a literal, a parameter, a variable bound to either, a function whose
+   * result has one type such as {@code toInteger}) keeps the refusal of a value that is no list, as Neo4j refuses it.
+   *
+   * @param values the variables in scope bound to a value whose type is only known at run time
+   * @param lists  the variables in scope bound to a list of such values (see {@link #holdsTypedAtRunTime})
+   */
+  public static boolean isTypedAtRunTime(final Expression rightSide, final Set<String> values, final Set<String> lists) {
+    return switch (rightSide) {
+      case PropertyReadExpression ignored -> true;
+      case VariableExpression variable -> values.contains(variable.getVariableName());
+      case FunctionCallExpression call -> switch (call.getFunctionName()) {
+        case "coalesce" -> anyTypedAtRunTime(call.getArguments(), values, lists);
+        case "head", "last" -> call.getArguments().size() == 1 && holdsTypedAtRunTime(call.getArguments().getFirst(), values, lists);
+        default -> false;
+      };
+      // A CASE answers the value of one of its branches, so it is typed at run time as soon as one of them is
+      case CaseExpression caseExpression ->
+          isTypedAtRunTime(caseExpression.getElseExpression(), values, lists) || anyBranchTypedAtRunTime(caseExpression, values, lists);
+      // + of a value typed at run time may be a list concatenation as well as a sum
+      case ArithmeticExpression arithmetic -> arithmetic.getOperator() == ArithmeticExpression.Operator.ADD && (
+          isTypedAtRunTime(arithmetic.getLeft(), values, lists) || isTypedAtRunTime(arithmetic.getRight(), values, lists));
+      case null, default -> false;
+    };
+  }
+
+  /**
+   * Whether {@code expression} is a list whose elements are typed at run time: a list literal holding such a value, or a list next to
+   * other elements ({@code [5, [5]]}, whose elements Neo4j types as ANY), {@code collect()} of such a value, or a variable bound to one
+   * of these. What {@code head()}, {@code last()} and {@code UNWIND} take out of it is typed at run time. A stored list ({@code n.l})
+   * is not one: Neo4j types its elements as the scalars a property can hold, and refuses {@code 5 IN head(n.l)}.
+   */
+  public static boolean holdsTypedAtRunTime(final Expression expression, final Set<String> values, final Set<String> lists) {
+    return switch (expression) {
+      case ListExpression list -> anyElementTypedAtRunTime(list.getElements(), values, lists);
+      case FunctionCallExpression call when "collect".equals(call.getFunctionName()) -> anyTypedAtRunTime(call.getArguments(), values, lists);
+      case VariableExpression variable -> lists.contains(variable.getVariableName());
+      case null, default -> false;
+    };
+  }
+
+  /**
+   * Widens the right side to typed at run time when it is so given the variables bound to such a value; called once per node when
+   * the statement is parsed (issue #14912).
+   */
+  public void markRightSideTypedAtRunTime(final Set<String> values, final Set<String> lists) {
+    if (!rightSideTypedAtRunTime && list.size() == 1 && isTypedAtRunTime(list.getFirst(), values, lists))
+      rightSideTypedAtRunTime = true;
+  }
+
+  /**
+   * A copy of this node over rewritten operands, keeping what {@link #markRightSideTypedAtRunTime} learned of the right side: the
+   * rewriters run after the statement was parsed, and a rewritten right side holds the same value.
+   */
+  public InExpression withOperands(final Expression expression, final List<Expression> list) {
+    final InExpression copy = new InExpression(expression, list);
+    if (rightSideTypedAtRunTime && list.size() == 1)
+      copy.rightSideTypedAtRunTime = true;
+    return copy;
+  }
+
+  // Plain loops, no stream: the check without variables is asked on every row by a slice and by a comprehension
+  private static boolean anyTypedAtRunTime(final List<Expression> expressions, final Set<String> values, final Set<String> lists) {
+    for (int i = 0; i < expressions.size(); i++)
+      if (isTypedAtRunTime(expressions.get(i), values, lists))
+        return true;
+    return false;
+  }
+
+  private static boolean anyElementTypedAtRunTime(final List<Expression> elements, final Set<String> values,
+      final Set<String> lists) {
+    for (int i = 0; i < elements.size(); i++)
+      if (elements.get(i) instanceof ListExpression || isTypedAtRunTime(elements.get(i), values, lists))
+        return true;
+    return false;
+  }
+
+  private static boolean anyBranchTypedAtRunTime(final CaseExpression caseExpression, final Set<String> values,
+      final Set<String> lists) {
+    final List<CaseAlternative> alternatives = caseExpression.getAlternatives();
+    for (int i = 0; i < alternatives.size(); i++)
+      if (isTypedAtRunTime(alternatives.get(i).getThenExpression(), values, lists))
+        return true;
+    return false;
   }
 
   /**
@@ -574,6 +683,59 @@ public class InExpression implements BooleanExpression {
         return (long) asDouble;
     }
     return null;
+  }
+
+  /**
+   * Whether {@code x IN rightSide} is answered in constant time per record by the filter of a scan that reads a property indexed
+   * with {@code keyType}: a range from its bounds, any other list from the hash {@link ListLookup} builds of it once the filter has
+   * met it twice. A scan that trades a long computed list for a seek asks this first, as the filter otherwise pays the walk of the
+   * list for every record it reads (issue #13966). That takes:
+   * <ul>
+   * <li>a right side the filter does not build again for every record: a pure one it evaluates once per execution
+   * ({@link #isConstantList}), or a variable or a parameter, whose list is the same object on every record. A comprehension that reads the row
+   * ({@code [x IN range(0, 9) | x + n.offset]}) is built anew for every record;</li>
+   * <li>a range for any property but a {@code DOUBLE}, {@code FLOAT} or {@code DECIMAL} one, whose values from {@code 2^53} up
+   * {@link #rangeMembership} leaves to the walk;</li>
+   * <li>a list of texts only for a {@code STRING} property, or of booleans and numbers {@link #hashKey} keys only for an integral
+   * or boolean one. A list holding a null, a NaN, a fraction, a temporal, a list or a map, mixing texts with other values, or of
+   * another kind than the values of the property (a text meeting a number is compared as the declared property stores it), is
+   * walked for every record instead, at a cost of its length.</li>
+   * </ul>
+   * Walks the list once and allocates nothing for a collection.
+   *
+   * @param rightSide the whole right side of the IN
+   * @param listValue its value, a list
+   * @param keyType   the type of the property the index keys, null when unknown: only a range is answered then
+   */
+  public static boolean isAnsweredInConstantTime(final Expression rightSide, final Object listValue, final Type keyType) {
+    if (listValue instanceof LongRangeList)
+      // A fractional property can hold a number from 2^53 up, which rangeMembership leaves to the walk of the range
+      return keyType != Type.DOUBLE && keyType != Type.FLOAT && keyType != Type.DECIMAL;
+    if (keyType == null || !(rightSide instanceof VariableExpression) && !(rightSide instanceof ParameterExpression) && !isConstantList(
+        rightSide))
+      return false;
+    boolean hasText = false;
+    boolean hasNonText = false;
+    for (final Object element : listOperand(listValue)) {
+      if (element instanceof String text) {
+        if (ListLookup.hasIsolatedSurrogate(text))
+          return false;
+        hasText = true;
+      } else if (hashKey(element) == null)
+        return false;
+      else
+        hasNonText = true;
+      if (hasText && hasNonText)
+        return false;
+    }
+    if (hasText)
+      return keyType == Type.STRING;
+    if (hasNonText)
+      return switch (keyType) {
+        case LONG, INTEGER, SHORT, BYTE, BOOLEAN -> true;
+        default -> false;
+      };
+    return true;
   }
 
   /**

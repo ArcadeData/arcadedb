@@ -22,7 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.LocalDatabase;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.olap.GraphAlgorithms;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnDefinition;
@@ -605,8 +605,8 @@ public final class FacetExecutor {
    * @param projection the projection of one bucket of the type; no collector of this plan reads it, those of plan 5 do
    * @param matchCount the records the facet counts in the type, to size the counter
    *
-   * @throws CommandExecutionException for a range or histogram over a column it cannot bucket (a string column, a bound that is not a
-   *                                   value of the column)
+   * @throws CommandSQLParsingException for a range or histogram over a column it cannot bucket (a string column, a bound that is not a
+   *                                    value of the column)
    */
   public static FacetCollector collectorFor(final FacetSpec spec, final DocumentType type, final ColumnarProjection projection,
       final long matchCount) {
