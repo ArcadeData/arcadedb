@@ -22,6 +22,7 @@ import com.arcadedb.log.LogManager;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryCollection;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.geom.util.AffineTransformation;
@@ -29,6 +30,7 @@ import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
 import org.locationtech.jts.io.WKTWriter;
 import org.locationtech.jts.operation.distance.DistanceOp;
+import org.locationtech.jts.operation.union.UnaryUnionOp;
 import org.locationtech.spatial4j.context.SpatialContext;
 import org.locationtech.spatial4j.context.SpatialContextFactory;
 import org.locationtech.spatial4j.context.jts.DatelineRule;
@@ -43,6 +45,7 @@ import org.locationtech.spatial4j.shape.SpatialRelation;
 import org.locationtech.spatial4j.shape.jts.JtsGeometry;
 import org.locationtech.spatial4j.shape.jts.JtsShapeFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -185,15 +188,13 @@ public class GeoUtils {
 
     try {
       final GeometryFactory factory = geometry.getFactory();
-      Geometry result = null;
-      for (int shift = -360; shift <= 360; shift += 360) {
+      final List<Geometry> parts = new ArrayList<>(3);
+      for (int shift = -360; shift <= 360; shift += 360)
         // the part that lands inside [-180, 180] once moved by 'shift'
-        final Geometry part = geometry.intersection(factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)));
-        if (part.isEmpty())
-          continue;
-        final Geometry moved = AffineTransformation.translationInstance(shift, 0).transform(part);
-        result = result == null ? moved : result.union(moved);
-      }
+        addPartInStrip(geometry, factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)),
+            AffineTransformation.translationInstance(shift, 0), factory, parts);
+      // the union of a list takes geometries of every dimension, Geometry.union refuses a collection
+      final Geometry result = parts.isEmpty() ? null : UnaryUnionOp.union(parts);
       return result == null ? null : SPATIAL_CONTEXT.getShapeFactory().makeShapeFromGeometry(result);
     } catch (final RuntimeException e) {
       // an invalid shape (a self-intersecting polygon) fails in the overlay: not a geometry, like any other unreadable one
@@ -201,6 +202,39 @@ public class GeoUtils {
           e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * Adds to {@code parts} what lies of {@code geometry} inside {@code strip}, moved by {@code move}. A GEOMETRYCOLLECTION is cut
+   * member by member, so each member is held to its own dimension: a polygon of a collection that touches the cut from beyond
+   * leaves no line at the antimeridian, as it leaves none in a MULTIPOLYGON.
+   */
+  private static void addPartInStrip(final Geometry geometry, final Geometry strip, final AffineTransformation move,
+      final GeometryFactory factory, final List<Geometry> parts) {
+    if (geometry.getClass() == GeometryCollection.class) {
+      for (int i = 0; i < geometry.getNumGeometries(); i++)
+        addPartInStrip(geometry.getGeometryN(i), strip, move, factory, parts);
+      return;
+    }
+    final Geometry part = sameDimension(geometry.intersection(strip), geometry.getDimension(), factory);
+    if (!part.isEmpty())
+      parts.add(move.transform(part));
+  }
+
+  /**
+   * What is left of a shape cut at the antimeridian that is still the kind of shape it was: a polygon that lies beyond the cut and
+   * touches it leaves a line (or a point) on it, which is its edge seen from the other side, not a part of the shape.
+   */
+  private static Geometry sameDimension(final Geometry part, final int dimension, final GeometryFactory factory) {
+    if (part.getDimension() == dimension && part.getClass() != GeometryCollection.class)
+      return part;
+    final List<Geometry> kept = new ArrayList<>();
+    for (int i = 0; i < part.getNumGeometries(); i++) {
+      final Geometry member = part.getGeometryN(i);
+      if (member.getDimension() == dimension)
+        kept.add(member);
+    }
+    return factory.buildGeometry(kept);
   }
 
   /**
@@ -310,8 +344,11 @@ public class GeoUtils {
   public static double haversineRadians(final double lon1, final double lat1, final double lon2, final double lat2) {
     final double deltaLat = Math.toRadians(lat2 - lat1);
     final double deltaLon = Math.toRadians(lon2 - lon1);
-    final double h = Math.pow(Math.sin(deltaLat / 2), 2)
-        + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.pow(Math.sin(deltaLon / 2), 2);
+    // h is a squared sine, so it belongs to [0, 1], but the sum rounds a few ULPs outside: above 1 near the antipodes, and below 0
+    // for a latitude past a pole (a raw map reaches here without the check point() makes). sqrt(h) or sqrt(1 - h) is NaN
+    // there (issue #12972). Math.min and Math.max keep a NaN coordinate NaN, which is what an empty geometry answers (#12277)
+    final double h = Math.max(0.0, Math.min(1.0, Math.pow(Math.sin(deltaLat / 2), 2)
+        + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.pow(Math.sin(deltaLon / 2), 2)));
     return 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
   }
 
