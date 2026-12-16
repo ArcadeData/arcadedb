@@ -71,6 +71,9 @@ public class ListPredicateExpression implements Expression {
       // A byte[] (BINARY) is deliberately excluded: it is one opaque value everywhere in openCypher, the same
       // rule UNWIND already applies, not a sequence to explode one byte at a time (issue #8098).
       iterable = arrayToList(listValue);
+    else if (InExpression.isReadAsOneElementList(listExpression, listValue))
+      // A scalar stored in n.p is a one-element list, as for x IN n.p (issues #13563, #13851)
+      iterable = List.of(listValue);
     else
       throw new IllegalArgumentException("List predicate requires an iterable, got: " + listValue.getClass().getSimpleName());
 

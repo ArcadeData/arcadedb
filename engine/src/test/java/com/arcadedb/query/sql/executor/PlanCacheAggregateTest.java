@@ -239,6 +239,30 @@ class PlanCacheAggregateTest extends TestHelper {
     assertThat(cache.getPutCount()).isEqualTo(puts);
   }
 
+  /** The row of several aggregates is assembled by one step, copied for every execution of the cached plan (issue #12284). */
+  @Test
+  void minMaxAndCountTogetherAreCachedAndSeeTheRowsWrittenSinceTheyWerePlanned() {
+    final String together = "SELECT min(grp) AS lo, max(grp) AS hi, count(*) AS c FROM Item";
+    assertThat(explain(together, Map.of())).contains("MIN FROM INDEX Item[grp], MAX FROM INDEX Item[grp], COUNT FROM TYPE Item");
+
+    for (int round = 0; round < 3; round++) {
+      final Result row = row(together, Map.of());
+      assertThat(row.<Number>getProperty("lo").intValue()).isEqualTo(round == 0 ? 0 : -round);
+      assertThat(row.<Number>getProperty("hi").intValue()).isEqualTo(round == 0 ? 9 : 100 + round - 1);
+      assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(RECORDS + 2L * round);
+      final int offset = round;
+      database.transaction(() -> {
+        database.newDocument("Item").set("grp", 100 + offset).set("seq", -1).set("tag", "t0").save();
+        database.newDocument("Item").set("grp", -1 - offset).set("seq", -1).set("tag", "t0").save();
+      });
+    }
+    final ExecutionPlanCache cache = cache();
+    assertThat(cache.contains(together)).isTrue();
+    final long puts = cache.getPutCount();
+    row(together, Map.of());
+    assertThat(cache.getPutCount()).isEqualTo(puts);
+  }
+
   @Test
   void anAggregateOverConstantsInAWhereIsNotFoldedAtPlanTime() {
     // the marker that lets a plan holding count() or sum() be cached does not make the aggregate a constant: folding it would
