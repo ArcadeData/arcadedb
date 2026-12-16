@@ -40,9 +40,9 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // Quantize vector [0.1, 0.5, 0.9]
     final SQLFunctionVectorQuantizeInt8.QuantizationResult result =
-        (SQLFunctionVectorQuantizeInt8.QuantizationResult) function.execute(null, null, null,
+        SQLFunctionVectorQuantizeInt8.QuantizationResult.of(function.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.5f, 0.9f } },
-            context);
+            context));
 
     assertThat(result).isNotNull();
     assertThat(result.min()).isEqualTo(0.1f);
@@ -58,9 +58,9 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // All same values
     final SQLFunctionVectorQuantizeInt8.QuantizationResult result =
-        (SQLFunctionVectorQuantizeInt8.QuantizationResult) function.execute(null, null, null,
+        SQLFunctionVectorQuantizeInt8.QuantizationResult.of(function.execute(null, null, null,
             new Object[] { new float[] { 0.5f, 0.5f, 0.5f } },
-            context);
+            context));
 
     assertThat(result).isNotNull();
     assertThat(result.min()).isEqualTo(0.5f);
@@ -84,9 +84,9 @@ class SQLFunctionPhase5Test extends TestHelper {
     context.setDatabase(database);
 
     final SQLFunctionVectorQuantizeInt8.QuantizationResult result =
-        (SQLFunctionVectorQuantizeInt8.QuantizationResult) function.execute(null, null, null,
+        SQLFunctionVectorQuantizeInt8.QuantizationResult.of(function.execute(null, null, null,
             new Object[] { original },
-            context);
+            context));
 
     // Original: 1000 floats * 4 bytes = 4000 bytes
     // Quantized: 1000 bytes + 2 floats metadata = ~1008 bytes
@@ -101,9 +101,9 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // Quantize vector [0.1, 0.5, 0.9]
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult result =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) function.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(function.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.5f, 0.9f } },
-            context);
+            context));
 
     assertThat(result).isNotNull();
     assertThat(result.median()).isEqualTo(0.5f);
@@ -122,9 +122,9 @@ class SQLFunctionPhase5Test extends TestHelper {
     // Median = 0.5
     // Bits: [0.1 < 0.5 ? 0] [0.5 >= 0.5 ? 1] [0.9 >= 0.5 ? 1] = 011 (bits 0,1,2)
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult result =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) function.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(function.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.5f, 0.9f } },
-            context);
+            context));
 
     assertThat(result).isNotNull();
     // Packed bits should be 110 (bits 1 and 2 set, bit 0 not set)
@@ -144,9 +144,9 @@ class SQLFunctionPhase5Test extends TestHelper {
     context.setDatabase(database);
 
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult result =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) function.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(function.execute(null, null, null,
             new Object[] { original },
-            context);
+            context));
 
     // Original: 1000 floats * 4 bytes = 4000 bytes
     // Binary quantized: 1000 bits / 8 = 125 bytes + metadata
@@ -163,9 +163,9 @@ class SQLFunctionPhase5Test extends TestHelper {
     // Quantize original vector
     final float[] original = new float[] { 0.1f, 0.5f, 0.9f };
     final SQLFunctionVectorQuantizeInt8.QuantizationResult quantized =
-        (SQLFunctionVectorQuantizeInt8.QuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeInt8.QuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { original },
-            context);
+            context));
 
     // Dequantize back
     final float[] recovered = (float[]) dequantize.execute(null, null, null,
@@ -209,14 +209,14 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // Quantize two vectors
     final SQLFunctionVectorQuantizeInt8.QuantizationResult q1 =
-        (SQLFunctionVectorQuantizeInt8.QuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeInt8.QuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.5f, 0.9f } },
-            context);
+            context));
 
     final SQLFunctionVectorQuantizeInt8.QuantizationResult q2 =
-        (SQLFunctionVectorQuantizeInt8.QuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeInt8.QuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.2f, 0.4f, 0.8f } },
-            context);
+            context));
 
     // Compute approximate distance
     final float distance = (float) function.execute(null, null, null,
@@ -236,14 +236,14 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // Quantize two vectors
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult q1 =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.5f, 0.9f } },
-            context);
+            context));
 
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult q2 =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.2f, 0.4f, 0.8f } },
-            context);
+            context));
 
     // Compute binary distance
     final float distance = (float) function.execute(null, null, null,
@@ -263,14 +263,14 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // Quantize same vector twice
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult q1 =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.5f, 0.9f } },
-            context);
+            context));
 
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult q2 =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.5f, 0.9f } },
-            context);
+            context));
 
     // Distance between identical vectors should be 0
     final float distance = (float) function.execute(null, null, null,
@@ -288,14 +288,14 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // Create two vectors with controlled bit patterns
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult q1 =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.1f, 0.2f, 0.3f, 0.4f } },
-            context);
+            context));
 
     final SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult q2 =
-        (SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeBinary.BinaryQuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { new float[] { 0.6f, 0.7f, 0.8f, 0.9f } },
-            context);
+            context));
 
     // Hamming distance between vectors with different medians
     // Most bits should differ since q1 has values below 0.5 median and q2 has values above
@@ -405,9 +405,9 @@ class SQLFunctionPhase5Test extends TestHelper {
 
     // Quantize
     final SQLFunctionVectorQuantizeInt8.QuantizationResult q =
-        (SQLFunctionVectorQuantizeInt8.QuantizationResult) quantize.execute(null, null, null,
+        SQLFunctionVectorQuantizeInt8.QuantizationResult.of(quantize.execute(null, null, null,
             new Object[] { original },
-            context);
+            context));
 
     // Dequantize
     final float[] recovered = (float[]) dequantize.execute(null, null, null,

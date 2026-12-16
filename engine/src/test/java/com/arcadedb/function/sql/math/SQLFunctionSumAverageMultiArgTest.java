@@ -19,6 +19,7 @@
 package com.arcadedb.function.sql.math;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -64,7 +65,7 @@ class SQLFunctionSumAverageMultiArgTest {
   void sumRejectsNonNumericSingleArg() {
     final SQLFunctionSum f = new SQLFunctionSum();
     assertThatThrownBy(() -> f.execute(null, null, null, new Object[] { "not-a-number" }, null))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 
@@ -72,7 +73,7 @@ class SQLFunctionSumAverageMultiArgTest {
   void sumRejectsNonNumericElementInsideAList() {
     final SQLFunctionSum f = new SQLFunctionSum();
     assertThatThrownBy(() -> f.execute(null, null, null, new Object[] { List.of(1, "not-a-number", 2) }, null))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 
@@ -80,7 +81,7 @@ class SQLFunctionSumAverageMultiArgTest {
   void sumRejectsNonNumericMultiArg() {
     final SQLFunctionSum f = new SQLFunctionSum();
     assertThatThrownBy(() -> f.execute(null, null, null, new Object[] { 1, "not-a-number", 2 }, null))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 

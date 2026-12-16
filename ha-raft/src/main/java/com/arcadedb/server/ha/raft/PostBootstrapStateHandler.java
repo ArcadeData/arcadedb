@@ -60,6 +60,9 @@ import java.util.logging.Level;
  * followers reinstall from the leader-shipped full snapshot; subsequent transactions are
  * replicated entry-by-entry by Ratis AppendEntries.
  * <p>
+ * A request carrying {@code "namesOnly": true} (issue #15526) is answered with the {@code name} of each database alone
+ * and the snapshot marker, and {@code "markerOnly": true} (issue #8374) with the marker alone: neither hashes anything.
+ * <p>
  * {@code snapshotTerm}/{@code snapshotIndex} (issue #8360) are this peer's own latest Raft snapshot marker -
  * {@link ArcadeStateMachine#getLatestSnapshotTermIndex()} - and are omitted (absent index -1) when this peer has
  * not taken one yet. A leader-driven install ({@code LeaderSnapshotInstall#installSnapshotFromLeader}) reads them from
@@ -81,6 +84,15 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
    * A snapshot install that needs nothing but the marker would otherwise hash every database on the leader.
    */
   static final String MARKER_ONLY = "markerOnly";
+
+  /**
+   * Request flag (issue #15526): answer with the NAMES of this peer's databases and its snapshot marker, skipping the
+   * per-database fingerprints. What the auto-acquire reconcile and the presence matrix need: which databases the peer
+   * holds, never what they hash to. The fingerprinting answer grows with the data the peer holds (185 s cold for 1,805
+   * databases), so a reconcile that asked for it timed out where this answer does not. Each entry carries {@code name}
+   * alone; a peer that predates the flag ignores it and answers in full, which every caller still reads.
+   */
+  static final String NAMES_ONLY = "namesOnly";
 
   private final RaftHAPlugin plugin;
 
@@ -129,6 +141,14 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
 
     final ArcadeDBServer server = httpServer.getServer();
 
+    if (payload != null && payload.getBoolean(NAMES_ONLY, false)) {
+      final JSONObject response = new JSONObject();
+      response.put("databases", localDatabaseNames(server));
+      response.put("peerId", raftHAServer.getLocalPeerId().toString());
+      putSnapshotMarker(response, raftHAServer.getStateMachine());
+      return new ExecutionResponse(200, response.toString());
+    }
+
     // Issue #8605: a leader about to reopen a closed copy a resync could not verify asks about this node's copy of that
     // one database. Answered from the registry, the directory and the persisted applied index alone: nothing is opened
     // or hashed, a closed copy included.
@@ -172,6 +192,20 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
     putSnapshotMarker(response, raftHAServer.getStateMachine());
 
     return new ExecutionResponse(200, response.toString());
+  }
+
+  /**
+   * The name of every operator-visible database this node holds, as the {@code databases} array of a
+   * {@link #NAMES_ONLY} answer (issue #15526): the registered ones, the same set {@link #localDatabaseStates} walks and
+   * the only ones this node's snapshot endpoint serves. Nothing is opened or hashed, so the answer costs the same
+   * whatever the databases hold.
+   */
+  static JSONArray localDatabaseNames(final ArcadeDBServer server) {
+    final JSONArray dbs = new JSONArray();
+    for (final String dbName : server.getDatabaseNames())
+      if (!ArcadeDBServer.isReservedDatabaseName(dbName))
+        dbs.put(new JSONObject().put("name", dbName));
+    return dbs;
   }
 
   /**
@@ -229,9 +263,10 @@ public class PostBootstrapStateHandler extends AbstractServerHttpHandler {
   /**
    * Applies what a first-formation bootstrap pass says about itself in the probe's body (issue #8368) - see
    * {@link BootstrapElection#announcePassBody} and {@link BootstrapElection#concludePassBody} for the two shapes.
-   * Every other caller of this route sends {@code {}} (the presence matrix, the database reconciler's full listing,
-   * the divergence re-check) or {@code {"markerOnly": true}} (the #8374 snapshot-marker read, answered before this
-   * method runs), and so does a leader that predates this change: none of them holds anything, which leaves a
+   * Every other caller of this route sends {@code {}} (the divergence re-check), {@code {"markerOnly": true}} (the #8374
+   * snapshot-marker read) or {@code {"namesOnly": true}} (the database reconciler and the presence matrix, issue
+   * #15526), the last two answered before this method runs, and so does a leader that predates this change: none of
+   * them holds anything, which leaves a
    * mixed-version cluster exactly as ungated as before rather than wedged.
    * <p>
    * Safe to reach from outside a pass only as far as root can already reach: the route is root-only, the announce

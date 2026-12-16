@@ -93,7 +93,7 @@ public class DbIndexVectorQueryRelationships implements CypherProcedure {
     }
 
     return DbIndexVectorQueryNodes.search(indexName, args[1], args[2], args.length > 3 ? args[3] : null, null, context,
-        DISPLAY_NAME + "()").stream().map(DbIndexVectorQueryRelationships::asRelationshipRow);
+        DISPLAY_NAME + "()", false).stream().map(DbIndexVectorQueryRelationships::asRelationshipRow);
   }
 
   /**
