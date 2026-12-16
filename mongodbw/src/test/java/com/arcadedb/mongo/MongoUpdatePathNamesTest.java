@@ -19,6 +19,7 @@
 package com.arcadedb.mongo;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
 import com.mongodb.MongoCredential;
@@ -29,6 +30,8 @@ import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -126,12 +129,49 @@ class MongoUpdatePathNamesTest extends BaseMongoServerTest {
     collection.updateOne(new Document("tag", "byte"), Document.parse("{$set: {_id: 6, a: 2}}"));
     assertThat(collection.find(new Document("tag", "short")).first().get("a")).isEqualTo(2);
     assertThat(collection.find(new Document("tag", "byte")).first().get("a")).isEqualTo(2);
+    // the _id is set to the value it has: the stored one is left as it is, not rewritten as the int32 the client sent
+    assertThat(storedId("short")).isEqualTo((short) 5);
+    assertThat(storedId("byte")).isEqualTo((byte) 6);
 
     // a change of the BSON type is still refused
     final MongoWriteException refused = catchThrowableOfType(MongoWriteException.class,
         () -> collection.updateOne(new Document("tag", "short"), Document.parse("{$set: {_id: {$numberLong: '5'}}}")));
     assertThat(refused).isNotNull();
     assertThat(refused.getError().getCode()).isEqualTo(66);
+  }
+
+  @Test
+  void anIdStoredAsADecimalMayBeSetToTheBsonValueItIsReadAs() {
+    // 40 digits: beyond a Decimal128, the translator answers it as a double
+    final BigDecimal wide = new BigDecimal("1234567890123456789012345678901234567891");
+    final BigDecimal decimal = new BigDecimal("7.25");
+    getServerDatabase(0, getDatabaseName()).transaction(() -> {
+      getServerDatabase(0, getDatabaseName()).newDocument("doc").set("_id", wide).set("tag", "wide").save();
+      getServerDatabase(0, getDatabaseName()).newDocument("doc").set("_id", decimal).set("tag", "decimal").save();
+    });
+
+    for (final String tag : new String[] { "wide", "decimal" }) {
+      // a client that sends the _id back sends what it read
+      final Object read = collection.find(new Document("tag", tag)).first().get("_id");
+      collection.updateOne(new Document("tag", tag), new Document("$set", new Document("_id", read).append("a", 2)));
+      assertThat(collection.find(new Document("tag", tag)).first().get("a")).as(tag).isEqualTo(2);
+    }
+    assertThat(collection.find(new Document("tag", "wide")).first().get("_id")).isInstanceOf(Double.class);
+    // the stored _id keeps every digit: it is not rewritten as the double the client sent
+    assertThat(storedId("wide")).isEqualTo(wide);
+    assertThat(storedId("decimal")).isEqualTo(decimal);
+
+    // a change of the BSON type is still refused
+    final MongoWriteException refused = catchThrowableOfType(MongoWriteException.class,
+        () -> collection.updateOne(new Document("tag", "decimal"), Document.parse("{$set: {_id: 7.25}}")));
+    assertThat(refused).isNotNull();
+    assertThat(refused.getError().getCode()).isEqualTo(66);
+  }
+
+  private Object storedId(final String tag) {
+    try (final ResultSet rows = getServerDatabase(0, getDatabaseName()).query("sql", "select from doc where tag = ?", tag)) {
+      return rows.next().getProperty("_id");
+    }
   }
 
   @Test

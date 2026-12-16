@@ -1701,28 +1701,36 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   /**
    * An operator may set the {@code _id} to the value it already has, of the type it already has (1 is not 1L, nor 1.0: mongod compares
    * the BSON types of the two), but never change or remove it (error 66). A replacement is another rule, see {@link #replaceContent}.
+   * <p>
+   * The BSON type of the stored number is the one the translator answers it with, asked to the translator itself: a Short or a Byte is
+   * an int32, a Float a double, a DECIMAL a Decimal128 or, beyond its 34 digits, a double. A client that sends back the {@code _id} it
+   * read is therefore never refused.
+   *
+   * @return whether the update sets the {@code _id} the record has: the caller keeps the stored value, which the operand equals but
+   * may be narrower than (the int32 of a Short, the double of a wide DECIMAL)
    */
-  private static void checkIdUntouched(final MutableDocument record, final Document u) {
+  private static boolean checkIdUntouched(final MutableDocument record, final Document u) {
     final Object stored = record.get("_id");
+    boolean set = false;
     for (final Map.Entry<String, Object> op : u.entrySet()) {
       if (!(op.getValue() instanceof Document fields) || !fields.containsKey("_id"))
         continue;
       // the operand of another operator is refused as it is, not converted: a value that cannot be converted would answer BadValue first
       if (!"$set".equals(op.getKey()))
         throw immutableId();
-      final Object value = idValue(fields.get("_id"));
-      if (stored != null && !(sameId(stored, value) && (!(stored instanceof Number) || bsonNumberClass(stored) == bsonNumberClass(value))))
+      if (stored == null)
+        continue;
+      final Object given = fields.get("_id");
+      if (!sameId(stored, idValue(given)) || stored instanceof Number
+          && MongoDBToSqlTranslator.convertIdToMongoDB(stored).getClass() != given.getClass())
         throw immutableId();
+      set = true;
     }
+    return set;
   }
 
   private static MongoServerError immutableId() {
     return new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
-  }
-
-  /** The class of the BSON number a stored one is read back as: a Short or a Byte is an int32 and a Float a double, see the translator. */
-  private static Class<?> bsonNumberClass(final Object number) {
-    return number instanceof Short || number instanceof Byte ? Integer.class : number instanceof Float ? Double.class : number.getClass();
   }
 
   private UpdateCount executeUpdateOnRecords(final String collectionName, final MongoFilter filter, final Document u, final boolean multi) {
@@ -1772,11 +1780,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         MongoKeys.setKeys(record, MongoDBToSqlTranslator.convertDocumentToMongoDB(record), unique);
         changed = !sameValue(before, record.propertiesAsMap());
       } else {
-        checkIdUntouched(record, u);
+        final Object storedId = checkIdUntouched(record, u) ? record.get("_id") : null;
         final Object[] before = new Object[touched.length];
         for (int i = 0; i < touched.length; i++)
           before[i] = record.getIfPresent(touched[i], ABSENT);
         applyOperatorsToDocument(record, u);
+        // an _id set to the value it has is not rewritten in the form the client sent it
+        if (storedId != null)
+          record.set("_id", storedId);
         boolean anyChanged = false;
         for (int i = 0; i < touched.length && !anyChanged; i++)
           anyChanged = !sameValue(before[i], record.getIfPresent(touched[i], ABSENT));

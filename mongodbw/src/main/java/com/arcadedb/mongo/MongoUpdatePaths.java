@@ -34,6 +34,12 @@ final class MongoUpdatePaths {
   /** The most fields a path may name: the nesting limit of the documents mongod stores. */
   static final int MAX_DEPTH = 100;
 
+  /** EmptyFieldName, what mongod answers an update path with a field of no name. */
+  static final int EMPTY_FIELD_NAME = 56;
+
+  /** DollarPrefixedFieldName, what mongod answers an update path whose first field starts with a dollar sign. */
+  static final int DOLLAR_PREFIXED_FIELD_NAME = 52;
+
   private MongoUpdatePaths() {
   }
 
@@ -47,12 +53,6 @@ final class MongoUpdatePaths {
         throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(),
             "An update path can name at most " + MAX_DEPTH + " nested fields");
   }
-
-  /** EmptyFieldName, what mongod answers an update path with a field of no name. */
-  static final int EMPTY_FIELD_NAME = 56;
-
-  /** DollarPrefixedFieldName, what mongod answers an update path whose first field starts with a dollar sign. */
-  static final int DOLLAR_PREFIXED_FIELD_NAME = 52;
 
   /**
    * Refuses, as mongod does, a path with an empty field ({@code ''}, {@code 'a..b'}, {@code '.a'}, {@code 'a.'}), which this plugin
