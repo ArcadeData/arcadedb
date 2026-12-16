@@ -57,4 +57,10 @@ class ImporterCommandLineArgumentsTest {
     assertThatThrownBy(() -> new ImporterSettings().parseParameters(new String[] { "documents", "x" })).hasMessage(
         "Arguments must begin with '-', found 'documents'");
   }
+
+  @Test
+  void anEmptyArgumentIsRefusedNotACrash() {
+    assertThatThrownBy(() -> new ImporterSettings().parseParameters(new String[] { "" })).isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Arguments must begin with '-', found ''");
+  }
 }
