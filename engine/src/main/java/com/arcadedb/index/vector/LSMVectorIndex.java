@@ -12893,6 +12893,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return overlay == null ? null : overlay.supersededRIDs();
   }
 
+  @Override
+  public boolean isReplayedAsBatch() {
+    return true;
+  }
+
   /**
    * Commit replay of one transaction's entries for this index: tombstones the vectors of {@code removedRids}, then adds the
    * winners of the batch, in ONE section under the write lock, so that the removal of a record's old vector and the add of its new
@@ -12908,6 +12913,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @param keysList    the key arrays of the vectors to add, as for {@link #putBatch}
    * @param ridsList    the RIDs of the vectors to add
    */
+  @Override
   public void replayRemovalsAndBatch(final List<RID> removedRids, final List<Object[]> keysList, final List<RID> ridsList) {
     if (removedRids.isEmpty()) {
       putBatch(keysList, ridsList);
