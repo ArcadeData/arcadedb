@@ -2292,7 +2292,8 @@ public class ArcadeDBServer {
    * too (issue #15083). They were never removed, and a server that creates and drops databases listed every one it ever had in
    * each scrape. Not part of {@link #removeDatabase(String)}, which also deregisters a database that is still there: one the
    * snapshot installer reopens under the same name a moment later, one a test or an operator takes out of the registry. Removing
-   * the series there would reset the histograms of a live database. The callers are the drops: {@link #dropLocalDatabase}, and
+   * the series there would reset the histograms of a live database. The callers are the drops: {@link #dropLocalDatabase},
+   * {@link #dropUnreadableDatabase}, and
    * the apply of a replicated drop.
    */
   public void removeDroppedDatabase(final String databaseName) {
@@ -3044,7 +3045,8 @@ public class ArcadeDBServer {
       checkNoOtherProcessHoldsDatabase(databaseName, directory);
       FileUtils.deleteRecursively(directory);
       checkDatabaseDirectoryIsGone(databaseName, directory.toPath());
-      removeDatabase(databaseName);
+      // As a dropped database: the requests that failed on it were tagged with its name, and those series go with it (issue #15083)
+      removeDroppedDatabase(databaseName);
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.SEVERE,
           "Drop of unreadable database '%s' failed: its files may be partly deleted", e, databaseName);
