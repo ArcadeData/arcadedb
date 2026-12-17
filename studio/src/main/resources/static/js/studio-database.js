@@ -2106,9 +2106,15 @@ function initSidebarPanels() {
   sidebarPanelsLoaded = { overview: true };
   activeSidebarPanel = "overview";
 
-  // Restore collapsed state from localStorage
-  if (globalStorageLoad("querySidebarCollapsed", false))
-    toggleSidebarCollapsed(false);
+  // Restore collapsed state from localStorage. localStorage returns strings, so "false" must not count as collapsed.
+  // With no saved choice, start collapsed on a narrow screen so the result pane gets the width (issue #15364).
+  var savedCollapsed = globalStorageLoad("querySidebarCollapsed", null);
+  var narrowScreen = window.matchMedia && window.matchMedia("(max-width: 768px)").matches;
+  if (savedCollapsed == null) {
+    if (narrowScreen)
+      $("#querySidebar").addClass("collapsed"); // the default only: not saved, so a wide window later still opens it
+  } else if (savedCollapsed == "true")
+    toggleSidebarCollapsed(true);
 }
 
 function switchSidebarPanel(panelName) {

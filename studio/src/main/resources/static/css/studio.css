@@ -629,6 +629,35 @@ div.dt-search {
   border-right: none;
 }
 
+/* On a narrow screen the type/history panel floats over the work area instead of sitting beside it. Side by side it
+   leaves the result pane 11 px at 360 px wide (issue #15364). Collapsing it (the icon column toggles it) hides it. */
+@media (max-width: 768px) {
+  #queryLayout {
+    position: relative;
+  }
+
+  #querySidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 45px;
+    z-index: 20;
+    width: min(210px, calc(100% - 45px));
+    min-width: 0;
+    box-shadow: 4px 0 8px var(--shadow-dropdown);
+  }
+
+  #querySidebar.collapsed {
+    box-shadow: none;
+  }
+
+  /* The element carries its padding inline, hence !important. */
+  #queryWorkArea {
+    padding-left: 6px !important;
+    padding-right: 6px !important;
+  }
+}
+
 .sidebar-header {
   position: sticky;
   top: 0;
