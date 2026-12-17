@@ -1,0 +1,310 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.mongo;
+
+import de.bwaldvogel.mongo.bson.Document;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * The array literals of an aggregation pipeline made into expressions the bundled library evaluates (issue #15556). The library
+ * answers a list it meets in an expression as it is: only the list that is the direct value of a {@code $project} field has its
+ * elements evaluated. Anywhere else ({@code $addFields}, an embedded document of {@code $project}, the argument of an operator, the
+ * {@code _id} of a {@code $group}, an {@code $expr}) {@code ['$t']} was answered as the text {@code ['$t']} instead of the value of
+ * {@code t}.
+ * <p>
+ * A literal that holds anything to evaluate becomes a {@code $map} over one document per element:
+ * {@code [e1, e2]} is {@code {$map: {input: [{v: e1}, {v: e2}], as: E, in: {$ifNull: ['$$E.v', null]}}}}. The library evaluates each
+ * element of the input once, in the scope of the literal (the variables of an enclosing {@code $map} or {@code $reduce} included), and
+ * the element is read back through the path of a document, so a string of the data that reads as a path is never evaluated a second
+ * time. A missing element is a null, as mongod answers it.
+ * <p>
+ * What is left as it is: a list of constants (it evaluates to itself), the list that is the direct value of a {@code $project} field and
+ * the {@code input} list of {@code $map}, {@code $filter} and {@code $reduce} (the library evaluates their elements itself: a missing
+ * one is made a null there, which mongod answers too), the operand of {@code $literal}, the queries of a {@code $match} (only the
+ * operand of its {@code $expr} is an expression), and the stages that hold no expression. The pipeline of the request is not modified:
+ * the stages that change are copies, the others are the same instances.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
+ */
+final class MongoArrayLiterals {
+  /** The variable of the {@code $map} a literal becomes: it is only read by its {@code in}, which no expression of a client reaches. */
+  private static final String      ELEMENT               = "arcadedbArrayElement";
+  private static final String      ELEMENT_VALUE         = "$$" + ELEMENT + ".v";
+  /** The operators whose {@code input} list the library evaluates element by element itself. */
+  private static final Set<String> ARRAY_INPUT_OPERATORS = Set.of("$map", "$filter", "$reduce");
+
+  private MongoArrayLiterals() {
+  }
+
+  /**
+   * The pipeline with its array literals evaluated: the same list when none is to change.
+   */
+  static List<Document> evaluated(final List<Document> pipeline) {
+    List<Document> result = null;
+    for (int i = 0; i < pipeline.size(); i++) {
+      final Document stage = pipeline.get(i);
+      final Document converted = stage(stage);
+      if (converted != stage && result == null)
+        result = new ArrayList<>(pipeline.subList(0, i));
+      if (result != null)
+        result.add(converted);
+    }
+    return result != null ? result : pipeline;
+  }
+
+  private static Document stage(final Document stage) {
+    // a stage of more than one name is refused by the library as it is
+    if (stage.size() != 1)
+      return stage;
+    final Map.Entry<String, Object> entry = stage.entrySet().iterator().next();
+    final Object value = entry.getValue();
+    final Object converted = switch (entry.getKey()) {
+      // a field of $project that is a list is evaluated element by element by the library already
+      case "$project" -> value instanceof Document fields ? fields(fields, true) : value;
+      case "$addFields", "$group" -> value instanceof Document fields ? fields(fields, false) : value;
+      case "$replaceRoot" -> value instanceof Document options ? field(options, "newRoot") : value;
+      case "$sortByCount", "$redact" -> operand(value);
+      case "$bucket" -> value instanceof Document options ? field(field(options, "groupBy"), "output") : value;
+      case "$match" -> value instanceof Document query ? query(query) : value;
+      case "$facet" -> value instanceof Document branches ? branches(branches) : value;
+      case "$lookup", "$unionWith" -> value instanceof Document options ? lookup(options) : value;
+      default -> value;
+    };
+    return converted == value ? stage : new Document(entry.getKey(), converted);
+  }
+
+  /**
+   * The value of an expression with its array literals evaluated: the same instance when it holds none.
+   */
+  static Object expression(final Object value) {
+    if (value instanceof List<?> list)
+      return isConstant(list) ? list : arrayOf(list);
+    if (value instanceof Document document) {
+      if (document.size() == 1) {
+        final Map.Entry<String, Object> entry = document.entrySet().iterator().next();
+        final String name = entry.getKey();
+        if (name.startsWith("$")) {
+          // an operator: the operand of $literal is a value, never an expression
+          if ("$literal".equals(name))
+            return document;
+          final Object arguments = entry.getValue();
+          final Object converted = ARRAY_INPUT_OPERATORS.contains(name) && arguments instanceof Document named ?
+              withInput(named) :
+              operand(arguments);
+          return converted == arguments ? document : new Document(name, converted);
+        }
+      }
+      // an expression object (or the named arguments of an operator): each field is an expression
+      return fields(document, false);
+    }
+    return value;
+  }
+
+  /**
+   * The operand of an operator or of a stage: a list there is the list of its arguments, each an expression, and not an array literal.
+   */
+  private static Object operand(final Object value) {
+    if (!(value instanceof List<?> arguments))
+      return expression(value);
+    List<Object> result = null;
+    for (int i = 0; i < arguments.size(); i++) {
+      final Object argument = arguments.get(i);
+      final Object converted = expression(argument);
+      if (converted != argument && result == null)
+        result = new ArrayList<>(arguments.subList(0, i));
+      if (result != null)
+        result.add(converted);
+    }
+    return result != null ? result : arguments;
+  }
+
+  /**
+   * @param listIsOperand whether a field that is a list is a list the library evaluates itself (the direct value of a {@code $project}
+   *                      field), rather than an array literal
+   */
+  private static Document fields(final Document fields, final boolean listIsOperand) {
+    Document result = null;
+    for (final Map.Entry<String, Object> entry : fields.entrySet()) {
+      final Object value = entry.getValue();
+      final Object converted = listIsOperand ? operand(value) : expression(value);
+      if (converted != value && result == null)
+        result = copyBefore(fields, entry.getKey());
+      if (result != null)
+        result.put(entry.getKey(), converted);
+    }
+    return result != null ? result : fields;
+  }
+
+  /** The options of a stage with the expression of one of them evaluated. */
+  private static Document field(final Document options, final String name) {
+    if (!options.containsKey(name))
+      return options;
+    final Object value = options.get(name);
+    final Object converted = "output".equals(name) && value instanceof Document output ? fields(output, false) : operand(value);
+    if (converted == value)
+      return options;
+    final Document result = new Document(options);
+    result.put(name, converted);
+    return result;
+  }
+
+  /**
+   * The named arguments of {@code $map}, {@code $filter} and {@code $reduce}: the library evaluates each element of an {@code input}
+   * list itself, once, so the list stays a list and a missing element is made a null, as the {@code $$this} of mongod reads it.
+   */
+  private static Document withInput(final Document arguments) {
+    Document result = null;
+    for (final Map.Entry<String, Object> entry : arguments.entrySet()) {
+      final Object value = entry.getValue();
+      final Object converted = "input".equals(entry.getKey()) && value instanceof List<?> list ? elementsOrNull(list) : expression(value);
+      if (converted != value && result == null)
+        result = copyBefore(arguments, entry.getKey());
+      if (result != null)
+        result.put(entry.getKey(), converted);
+    }
+    return result != null ? result : arguments;
+  }
+
+  private static List<?> elementsOrNull(final List<?> list) {
+    if (isConstant(list))
+      return list;
+    final List<Object> result = new ArrayList<>(list.size());
+    for (final Object element : list)
+      result.add(isConstant(element) ? element : orNull(expression(element)));
+    return result;
+  }
+
+  /** The array literal as a {@code $map} the library evaluates: see the class description. */
+  private static Document arrayOf(final List<?> literal) {
+    final List<Object> input = new ArrayList<>(literal.size());
+    for (final Object element : literal)
+      input.add(new Document("v", expression(element)));
+    return new Document("$map", new Document("input", input).append("as", ELEMENT).append("in", orNull(ELEMENT_VALUE)));
+  }
+
+  private static Document orNull(final Object expression) {
+    return new Document("$ifNull", Arrays.asList(expression, null));
+  }
+
+  /**
+   * A {@code $match} query: only the operand of an {@code $expr} is an expression, at the top of the query or in a branch of its
+   * logical operators. Every other part is a query, read as a query.
+   */
+  private static Document query(final Document query) {
+    Document result = null;
+    for (final Map.Entry<String, Object> entry : query.entrySet()) {
+      final String name = entry.getKey();
+      final Object value = entry.getValue();
+      final Object converted = switch (name) {
+        case "$expr" -> operand(value);
+        case "$and", "$or", "$nor" -> value instanceof List<?> branches ? queries(branches) : value;
+        default -> value;
+      };
+      if (converted != value && result == null)
+        result = copyBefore(query, name);
+      if (result != null)
+        result.put(name, converted);
+    }
+    return result != null ? result : query;
+  }
+
+  private static List<?> queries(final List<?> branches) {
+    List<Object> result = null;
+    for (int i = 0; i < branches.size(); i++) {
+      final Object branch = branches.get(i);
+      final Object converted = branch instanceof Document query ? query(query) : branch;
+      if (converted != branch && result == null)
+        result = new ArrayList<>(branches.subList(0, i));
+      if (result != null)
+        result.add(converted);
+    }
+    return result != null ? result : branches;
+  }
+
+  private static Document branches(final Document branches) {
+    Document result = null;
+    for (final Map.Entry<String, Object> entry : branches.entrySet()) {
+      final Object value = entry.getValue();
+      final Object converted = subPipeline(value);
+      if (converted != value && result == null)
+        result = copyBefore(branches, entry.getKey());
+      if (result != null)
+        result.put(entry.getKey(), converted);
+    }
+    return result != null ? result : branches;
+  }
+
+  /** A {@code $lookup} or {@code $unionWith}: the variables of its {@code let} are expressions, its {@code pipeline} a pipeline. */
+  private static Document lookup(final Document options) {
+    final Object let = options.get("let");
+    final Object pipeline = options.get("pipeline");
+    final Object convertedLet = let instanceof Document variables ? fields(variables, false) : let;
+    final Object convertedPipeline = subPipeline(pipeline);
+    if (convertedLet == let && convertedPipeline == pipeline)
+      return options;
+    final Document result = new Document(options);
+    if (convertedLet != let)
+      result.put("let", convertedLet);
+    if (convertedPipeline != pipeline)
+      result.put("pipeline", convertedPipeline);
+    return result;
+  }
+
+  /** A sub-pipeline: anything else than a list of stages is left for the library to refuse. */
+  private static Object subPipeline(final Object value) {
+    if (!(value instanceof List<?> stages))
+      return value;
+    for (final Object stage : stages)
+      if (!(stage instanceof Document))
+        return value;
+    @SuppressWarnings("unchecked")
+    final List<Document> pipeline = (List<Document>) stages;
+    return evaluated(pipeline);
+  }
+
+  /** Whether a value evaluates to itself: no path, variable, operator or expression object in it. */
+  private static boolean isConstant(final Object value) {
+    if (value instanceof String text)
+      return !text.startsWith("$");
+    if (value instanceof Document)
+      return false;
+    if (value instanceof List<?> list) {
+      for (final Object element : list)
+        if (!isConstant(element))
+          return false;
+    }
+    return true;
+  }
+
+  /** A copy of the fields of {@code document} that come before {@code name}, the first one that changes. */
+  private static Document copyBefore(final Document document, final String name) {
+    final Document copy = new Document();
+    for (final Map.Entry<String, Object> entry : document.entrySet()) {
+      if (entry.getKey().equals(name))
+        break;
+      copy.put(entry.getKey(), entry.getValue());
+    }
+    return copy;
+  }
+}
