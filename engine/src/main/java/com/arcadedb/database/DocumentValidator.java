@@ -339,15 +339,17 @@ public class DocumentValidator {
     long regexDeadline = 0;
     boolean regexDeadlineComputed = false;
     boolean deferred = false;
+    // the length of a varchar(n) and the scale of a numeric(p,s) that the property declares, for every language that writes; every
+    // declaration's modifier is applied before any check, because a later declaration of the same property (on another supertype)
+    // can change the value that an earlier one would have checked, and the checks below must read the value that is stored
+    for (final Property entry : document.getType().getPolymorphicProperties())
+      if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+        TypeModifier.apply(document, entry);
     for (Property entry : document.getType().getPolymorphicProperties()) {
       if (!regexDeadlineComputed && entry.getRegexp() != null) {
         regexDeadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(document.getDatabase()));
         regexDeadlineComputed = true;
       }
-      // the length of a varchar(n) and the scale of a numeric(p,s) that the property declares, for every language that writes;
-      // applied first so that the checks below read the value that is stored
-      if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
-        TypeModifier.apply(document, entry);
       deferred |= validateFieldInternal(document, entry, regexDeadline);
     }
 

@@ -139,6 +139,26 @@ class TypeModifierTest extends TestHelper {
   }
 
   @Test
+  void aLaterDeclarationOfTheSamePropertyIsAppliedBeforeTheEarlierOneIsChecked() {
+    final VertexType first = database.getSchema().createVertexType("first");
+    final Property firstName = first.createProperty("name", Type.STRING);
+    firstName.setCustomValue(TypeModifier.CUSTOM_KEY, "4");
+    firstName.setMin("3");
+    final VertexType second = database.getSchema().createVertexType("second");
+    second.createProperty("name", Type.STRING).setCustomValue(TypeModifier.CUSTOM_KEY, "2");
+    database.getSchema().createVertexType("both").addSuperType("first").addSuperType("second");
+
+    // "ab  " passes MIN 3 of the first declaration as it is, and the second one cuts it to "ab", which is what would be stored
+    assertThatThrownBy(() -> database.transaction(() -> database.newVertex("both").set("name", "ab  ").save()))
+        .satisfies(error -> {
+          final ValidationException refused = CauseChain.find(error, ValidationException.class);
+          assertThat(refused).isNotNull();
+          assertThat(refused.getKind()).isEqualTo(ValidationException.Kind.MIN);
+        });
+    assertThat(database.countType("both", false)).isZero();
+  }
+
+  @Test
   void theDeclarationReadsBack() {
     assertThat(TypeModifier.length(3).declaration()).isEqualTo("3");
     assertThat(TypeModifier.numeric(5, 2).declaration()).isEqualTo("5,2");
