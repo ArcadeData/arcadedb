@@ -4310,12 +4310,6 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
-   * The committed content of the multi-page record whose head chunk sits at {@code headSlot} of {@code headPageId},
-   * assembled from the committed pages only and validated against one commit ({@link #assembleFromNewestCommitted}).
-   * A record no attempt could assemble whole is in motion or broken: it is not reported as missing, which a caller
-   * deciding on its absence would act on, but as a retryable conflict.
-   */
-  /**
    * How many times a read of a multi-page record walks its chain again after the first walk: {@code arcadedb.txRetries}, read as the
    * retries after the first run, so a negative value is no retry and the chain is always walked once. Bounded by the raw value, the
    * read loops ran zero times for a negative one: a read through the transaction failed with "Failed to load multi-page record" and
@@ -4325,6 +4319,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return Math.max(0, database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
   }
 
+  /**
+   * The committed content of the multi-page record whose head chunk sits at {@code headSlot} of {@code headPageId},
+   * assembled from the committed pages only and validated against one commit ({@link #assembleFromNewestCommitted}).
+   * A record no attempt could assemble whole is in motion or broken: it is not reported as missing, which a caller
+   * deciding on its absence would act on, but as a retryable conflict.
+   */
   private Binary committedMultiPageRecord(final RID rid, final PageId headPageId, final int headSlot, final long headMarker)
           throws IOException {
     return committedMultiPageRecord(rid, headPageId, headSlot, headMarker, null);
