@@ -53,8 +53,11 @@ import java.util.Set;
  * @author lvca (l.garulli@arcadedata.com)
  */
 final class MongoArrayLiterals {
-  /** The variable of the {@code $map} a literal becomes: it is only read by its {@code in}, which no expression of a client reaches. */
-  private static final String      ELEMENT               = "arcadedbArrayElement";
+  /**
+   * The variable of the {@code $map} a literal becomes: it is only read by its {@code in}, which no expression of a client reaches. A
+   * {@code -} is no character of a variable name mongod accepts, so no pipeline a client could run on mongod binds it around a literal.
+   */
+  private static final String      ELEMENT               = "arcadedb-element";
   private static final String      ELEMENT_VALUE         = "$$" + ELEMENT + ".v";
   /** The operators whose {@code input} list the library evaluates element by element itself. */
   private static final Set<String> ARRAY_INPUT_OPERATORS = Set.of("$map", "$filter", "$reduce");
@@ -131,7 +134,9 @@ final class MongoArrayLiterals {
           final Object arguments = entry.getValue();
           final Object converted = ARRAY_INPUT_OPERATORS.contains(name) && arguments instanceof Document named ?
               withInput(named) :
-              operand(arguments);
+              "$sum".equals(name) && arguments instanceof List<?> list && list.size() == 1 && list.getFirst() instanceof List<?> values ?
+                  sumOfOneList(list, values) :
+                  operand(arguments);
           return converted == arguments ? document : new Document(name, converted);
         }
       }
@@ -139,6 +144,19 @@ final class MongoArrayLiterals {
       return fields(document, false);
     }
     return value;
+  }
+
+  /**
+   * {@code {$sum: [[e1, e2]]}}: the library evaluates the elements of that one list itself, as the arguments of the {@code $sum}, so the
+   * list stays a list (a literal would have its elements evaluated a second time) and only the literals it holds are rewritten.
+   */
+  private static List<?> sumOfOneList(final List<?> arguments, final List<?> values) {
+    final Object converted = operand(values);
+    if (converted == values)
+      return arguments;
+    final List<Object> result = new ArrayList<>(1);
+    result.add(converted);
+    return result;
   }
 
   /**
@@ -262,7 +280,8 @@ final class MongoArrayLiterals {
       final String name = entry.getKey();
       final Object value = entry.getValue();
       final Object converted = switch (name) {
-        case "$expr" -> operand(value);
+        // the operand of $expr is one expression: a list there is an array literal
+        case "$expr" -> expression(value);
         case "$and", "$or", "$nor" -> value instanceof List<?> branches ? queries(branches) : value;
         default -> value;
       };

@@ -83,6 +83,20 @@ class MongoArrayLiteralsTest {
     assertThat(MongoArrayLiterals.evaluated(List.of(new Document("$match", query)))).containsExactly(new Document("$match",
         new Document("$or",
             List.of(new Document("a", List.of("$t")), new Document("$expr", new Document("$in", List.of(3, literal("$t"))))))));
+    // the operand of $expr is one expression: a list there is an array literal
+    assertThat(MongoArrayLiterals.evaluated(List.of(new Document("$match", new Document("$expr", List.of("$t")))))).containsExactly(
+        new Document("$match", new Document("$expr", literal("$t"))));
+  }
+
+  @Test
+  void theOneListOfASumStaysAList() {
+    // the library evaluates the elements of {$sum: [[...]]} itself: a literal there would evaluate them twice
+    final List<Document> pipeline = List.of(new Document("$project", new Document("n", new Document("$sum", List.of(List.of("$a", "$b"))))));
+
+    assertThat(MongoArrayLiterals.evaluated(pipeline)).isSameAs(pipeline);
+    assertThat(MongoArrayLiterals.evaluated(
+        List.of(new Document("$project", new Document("n", new Document("$sum", List.of(List.of("$a", List.of("$b"))))))))).containsExactly(
+        new Document("$project", new Document("n", new Document("$sum", List.of(List.of("$a", literal("$b")))))));
   }
 
   @Test
@@ -128,8 +142,8 @@ class MongoArrayLiteralsTest {
 
   /** The {@code $map} a one-element literal becomes. */
   private static Document literal(final Object element) {
-    return new Document("$map", new Document("input", List.of(new Document("v", element))).append("as", "arcadedbArrayElement")
-        .append("in", orNull("$$arcadedbArrayElement.v")));
+    return new Document("$map", new Document("input", List.of(new Document("v", element))).append("as", "arcadedb-element")
+        .append("in", orNull("$$arcadedb-element.v")));
   }
 
   private static Document orNull(final Object expression) {

@@ -167,8 +167,16 @@ class Issue15556MongoArrayLiteralTest extends BaseMongoServerTest {
     // a string of the document that reads as a path is the value of the element, not the path it names
     collection.insertOne(Document.parse("{_id: 4, t: 9, s: '$t'}"));
 
-    assertThat(run("{$match: {_id: 4}}", "{$addFields: {w: ['$s'], c: {$concatArrays: [['$s']]}}}", "{$project: {_id: 0, w: 1, c: 1}}"))
-        .containsExactly(Document.parse("{w: ['$t'], c: ['$t']}"));
+    assertThat(run("{$match: {_id: 4}}", "{$addFields: {w: ['$s'], c: {$concatArrays: [['$s']]}, n: {$sum: [['$s', '$t']]}}}",
+        "{$project: {_id: 0, w: 1, c: 1, n: 1}}")).containsExactly(Document.parse("{w: ['$t'], c: ['$t'], n: 9}"));
+  }
+
+  @Test
+  void theVariableOfAMapOfTheClientIsNotTheOneOfALiteral() {
+    assertThat(run("{$match: {_id: 1}}", "{$project: {_id: 0, m: {$map: {input: [1], as: 'arcadedbArrayElement', in: ['$t', '$$arcadedbArrayElement']}}}}"))
+        .containsExactly(Document.parse("{m: [[3, 1]]}"));
+    assertThat(run("{$project: {_id: 0, n: {$sum: [['$t', 1]]}}}")).containsExactly(Document.parse("{n: 4}"), Document.parse("{n: 1}"),
+        Document.parse("{n: 1}"));
   }
 
   @Test
