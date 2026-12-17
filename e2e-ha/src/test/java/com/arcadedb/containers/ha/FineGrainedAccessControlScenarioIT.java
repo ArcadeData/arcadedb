@@ -23,6 +23,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.test.support.ContainersTestTemplate;
 import com.arcadedb.test.support.ServerWrapper;
 import org.awaitility.Awaitility;
+import org.testcontainers.containers.GenericContainer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -82,6 +83,108 @@ class FineGrainedAccessControlScenarioIT extends ContainersTestTemplate {
     final ServerWrapper leader = servers.get(leaderIndex);
     final ServerWrapper follower = servers.get((leaderIndex + 1) % servers.size());
 
+    seed(servers, leader, follower);
+
+    for (final ServerWrapper server : servers)
+      assertMemberSees(server, List.of("alice", "bob"));
+
+    logger.info("A write of a hidden property sent to a follower");
+    final Response refused = send(follower, "POST", "/api/v1/command/" + DB, USER_AUTH,
+        new JSONObject().put("language", "sql").put("command", "UPDATE Person SET ssn = '0' WHERE name = 'alice'").toString());
+    assertThat(refused.status()).as(refused.body()).isEqualTo(403);
+    for (final ServerWrapper server : servers)
+      assertThat(rootValue(server, "SELECT ssn AS v FROM Person WHERE name = 'alice'")).as(server.toString()).isEqualTo("111");
+
+    logger.info("Narrowing the group on the leader");
+    final JSONArray narrowed = analystPrivileges().put(new JSONObject().put("effect", "deny").put("action", "readRecord")
+        .put("where", new JSONObject().put("property", "level").put("operator", "=").put("value", "INTERNAL")));
+    assertThat(send(leader, "POST", "/api/v1/server/groups", ROOT_AUTH, group(narrowed).toString()).status()).isEqualTo(200);
+    Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(2, TimeUnit.SECONDS).until(() -> {
+      for (final ServerWrapper server : servers)
+        if (storedPrivilegeCount(server) != narrowed.length())
+          return false;
+      return true;
+    });
+    for (final ServerWrapper server : servers)
+      assertThat(memberNames(server)).as("member's view on %s after the edit", server).containsExactly("alice");
+  }
+
+  @Test
+  @Timeout(value = 10, unit = TimeUnit.MINUTES)
+  @DisplayName("Three-node Raft HA: a group edit acknowledged before the leader dies survives the failover; an edit with a peer down is refused, then accepted")
+  void aGroupEditSurvivesALeaderFailover() throws Exception {
+    final GenericContainer<?>[] containers = {
+        createArcadeContainer("arcadedb-0", SERVER_LIST, "majority", network),
+        createArcadeContainer("arcadedb-1", SERVER_LIST, "majority", network),
+        createArcadeContainer("arcadedb-2", SERVER_LIST, "majority", network) };
+    final List<ServerWrapper> servers = startCluster();
+
+    final int leaderIndex = waitForRaftLeader(servers, 60);
+    assertThat(leaderIndex).as("Raft leader index").isGreaterThanOrEqualTo(0);
+    waitForAllNodesKnowLeader(servers, 60);
+    final ServerWrapper leader = servers.get(leaderIndex);
+    seed(servers, leader, servers.get((leaderIndex + 1) % servers.size()));
+    for (final ServerWrapper server : servers)
+      assertThat(memberNames(server)).as("member's view on %s before the edit", server).containsExactly("alice", "bob");
+
+    logger.info("Narrowing the group on the leader, then killing the leader as soon as the edit is acknowledged");
+    final JSONArray narrowed = analystPrivileges().put(new JSONObject().put("effect", "deny").put("action", "readRecord")
+        .put("where", new JSONObject().put("property", "level").put("operator", "=").put("value", "INTERNAL")));
+    assertThat(send(leader, "POST", "/api/v1/server/groups", ROOT_AUTH, group(narrowed).toString()).status()).isEqualTo(200);
+    containers[leaderIndex].stop();
+
+    final List<ServerWrapper> survivors = new ArrayList<>(servers);
+    survivors.remove(leaderIndex);
+    waitForRaftLeader(survivors, 60);
+    logger.info("Awaiting the acknowledged edit on the survivors");
+    Awaitility.await().atMost(90, TimeUnit.SECONDS).pollInterval(2, TimeUnit.SECONDS).until(() -> {
+      for (final ServerWrapper server : survivors)
+        if (storedPrivilegeCount(server) != narrowed.length())
+          return false;
+      return true;
+    });
+    for (final ServerWrapper survivor : survivors)
+      assertThat(memberNames(survivor)).as("member's view on %s after the failover", survivor).containsExactly("alice");
+
+    logger.info("A group edit while the old leader is down is refused as a whole, and changes nothing anywhere");
+    final ServerWrapper entry = survivors.get(0);
+    final Response refused = send(entry, "POST", "/api/v1/server/groups", ROOT_AUTH, group(analystPrivileges()).toString());
+    assertThat(refused.status()).as(refused.body()).isEqualTo(409);
+    assertThat(refused.body()).contains("ClusterCapabilityNotReadyException").contains("Nothing was submitted");
+    for (final ServerWrapper survivor : survivors) {
+      assertThat(storedPrivilegeCount(survivor)).as("stored group on %s after the refused edit", survivor).isEqualTo(narrowed.length());
+      assertThat(memberNames(survivor)).as("member's view on %s after the refused edit", survivor).containsExactly("alice");
+    }
+
+    logger.info("Restarting the old leader: it must take the acknowledged edit from the cluster, not keep what it had stored");
+    containers[leaderIndex].start();
+    waitForContainerHealthy(containers[leaderIndex], 90);
+    final ServerWrapper restarted = new ServerWrapper(containers[leaderIndex]);
+    Awaitility.await().atMost(180, TimeUnit.SECONDS).pollInterval(3, TimeUnit.SECONDS).until(
+        () -> storedPrivilegeCount(restarted) == narrowed.length() && memberNames(restarted).size() == 1);
+    assertMemberSees(restarted, List.of("alice"));
+
+    logger.info("With every peer back, the edit that was refused is accepted and enforced on all three nodes");
+    Awaitility.await().atMost(120, TimeUnit.SECONDS).pollInterval(3, TimeUnit.SECONDS).until(() -> {
+      final Response relaxed = send(entry, "POST", "/api/v1/server/groups", ROOT_AUTH, group(analystPrivileges()).toString());
+      if (relaxed.status() != 200)
+        logger.info("Group edit through {} answered {}: {}", entry, relaxed.status(), relaxed.body());
+      return relaxed.status() == 200;
+    });
+    final List<ServerWrapper> everyone = new ArrayList<>(survivors);
+    everyone.add(restarted);
+    Awaitility.await().atMost(90, TimeUnit.SECONDS).pollInterval(2, TimeUnit.SECONDS).until(() -> {
+      for (final ServerWrapper server : everyone)
+        if (storedPrivilegeCount(server) != analystPrivileges().length() || memberNames(server).size() != 2)
+          return false;
+      return true;
+    });
+    for (final ServerWrapper server : everyone)
+      assertMemberSees(server, List.of("alice", "bob"));
+  }
+
+  /** The database and data on the leader, the group stored through a follower, the member, awaited on every node. */
+  private void seed(final List<ServerWrapper> servers, final ServerWrapper leader, final ServerWrapper follower) {
     logger.info("Creating the database and the data on the leader");
     assertThat(send(leader, "POST", "/api/v1/server", ROOT_AUTH, new JSONObject().put("command", "create database " + DB).toString())
         .status()).isEqualTo(200);
@@ -113,29 +216,6 @@ class FineGrainedAccessControlScenarioIT extends ContainersTestTemplate {
           return false;
       return true;
     });
-
-    for (final ServerWrapper server : servers)
-      assertMemberSees(server, List.of("alice", "bob"));
-
-    logger.info("A write of a hidden property sent to a follower");
-    final Response refused = send(follower, "POST", "/api/v1/command/" + DB, USER_AUTH,
-        new JSONObject().put("language", "sql").put("command", "UPDATE Person SET ssn = '0' WHERE name = 'alice'").toString());
-    assertThat(refused.status()).as(refused.body()).isEqualTo(403);
-    for (final ServerWrapper server : servers)
-      assertThat(rootValue(server, "SELECT ssn AS v FROM Person WHERE name = 'alice'")).as(server.toString()).isEqualTo("111");
-
-    logger.info("Narrowing the group on the leader");
-    final JSONArray narrowed = analystPrivileges().put(new JSONObject().put("effect", "deny").put("action", "readRecord")
-        .put("where", new JSONObject().put("property", "level").put("operator", "=").put("value", "INTERNAL")));
-    assertThat(send(leader, "POST", "/api/v1/server/groups", ROOT_AUTH, group(narrowed).toString()).status()).isEqualTo(200);
-    Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(2, TimeUnit.SECONDS).until(() -> {
-      for (final ServerWrapper server : servers)
-        if (storedPrivilegeCount(server) != narrowed.length())
-          return false;
-      return true;
-    });
-    for (final ServerWrapper server : servers)
-      assertThat(memberNames(server)).as("member's view on %s after the edit", server).containsExactly("alice");
   }
 
   private void assertMemberSees(final ServerWrapper server, final List<String> expected) {
