@@ -94,6 +94,11 @@ public class OrientDBImporter {
    */
   private static final String                     FIELD_TYPES_ATTRIBUTE           = "@fieldTypes";
   private static final int                        CONCURRENT_MAX_RETRY            = 3;
+  /**
+   * The most entries the RID map is sized for. The expected counts are a sizing hint (the map grows past it), and the map allocates
+   * ten bytes for each expected vertex and each expected edge in one int-sized buffer: the two together must stay below 2^31.
+   */
+  static final int                                MAX_EXPECTED_INDEX_ENTRIES      = Integer.MAX_VALUE / 20;
   private final        File                       file;
   private final        Map<String, OrientDBClass> classes                         = new LinkedHashMap<>();
   private final        Map<String, Long>          totalRecordByType               = new HashMap<>();
@@ -236,6 +241,14 @@ public class OrientDBImporter {
     return new GZIPInputStream(new FileInputStream(file));
   }
 
+  /**
+   * An expected count as the size the RID map takes. A plain {@code (int)} cast wrapped a count past 2^31 into a wrong, possibly
+   * negative, size (issue #15123).
+   */
+  static int expectedIndexEntries(final long expected) {
+    return (int) Math.min(expected, MAX_EXPECTED_INDEX_ENTRIES);
+  }
+
   public Database run() throws IOException, ClassNotFoundException {
     try {
       return runImport();
@@ -300,8 +313,8 @@ public class OrientDBImporter {
       }
     }
 
-    this.compressedRecordsRidMap = new CompressedRID2RIDIndex(database, (int) settings.expectedVertices,
-        (int) settings.expectedEdges);
+    this.compressedRecordsRidMap = new CompressedRID2RIDIndex(database, expectedIndexEntries(settings.expectedVertices),
+        expectedIndexEntries(settings.expectedEdges));
 
     phase = Phase.CREATE_SCHEMA;
     totalAttributesParsed = 0L;

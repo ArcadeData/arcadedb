@@ -53,6 +53,8 @@ final class PlanEntries {
       entry.put("baseMedian", base.median());
       entry.put("baseSpread", round(Rule.spread(base.median(), base.values())));
     }
+    if (v.baselineRuns() > 0)
+      entry.put("baseRuns", v.baselineRuns());
     putOrRemove(entry, "unit", worse.unit());
     putOrRemove(entry, "better", worse.better());
     if (added)
@@ -125,19 +127,13 @@ final class PlanEntries {
 
   /**
    * The baseline recorded in the entry, rebuilt as a point: a status point when it has no median. The marker keeps the baseline's spread,
-   * not its repetitions, so the point gets two values whose spread is the recorded one ({@link Rule#band} reads nothing else of them).
+   * not its repetitions, so the point gets values of that spread.
    */
   static Point recordedBaseline(final JSONObject entry, final String trigger) {
     final boolean metric = entry.has("baseMedian");
     final double median = metric ? entry.getDouble("baseMedian") : Double.NaN;
     final double spread = metric ? entry.getDouble("baseSpread", 0) : 0;
-    final double[] values;
-    if (!metric)
-      values = new double[0];
-    else if (spread > 0)
-      values = new double[] { median, median + spread * Math.abs(median) };
-    else
-      values = new double[] { median };
+    final double[] values = metric ? Point.valuesOfSpread(median, spread) : new double[0];
     return new Point(trigger, entry.getString("baseRef", ""), null, null, Instant.EPOCH, Instant.EPOCH, entry.getString("baseRunId", null),
         entry.getString("baseBench", null), entry.getString("baseStatus", ""), median, values, entry.getString("unit", null),
         entry.getString("better", null));

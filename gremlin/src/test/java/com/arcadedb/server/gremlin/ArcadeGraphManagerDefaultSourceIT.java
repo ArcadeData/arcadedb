@@ -182,6 +182,46 @@ class ArcadeGraphManagerDefaultSourceIT extends BaseGraphServerTest {
     }
   }
 
+  /**
+   * Issue #15377: when the database {@code g} resolves to is itself named {@code g}, the lookup of the default source is no alias
+   * mapping, and it used to leave the executor's bindings as they were. After {@code g} had moved to another database and back, the
+   * binding taken out when that database was dropped was never put back, so a lambda request could no longer find its source.
+   */
+  @Test
+  void defaultSourceOverADatabaseNamedGIsPublishedAgainAfterMovingAndComingBack() throws Exception {
+    ArcadeGraphManager.setServer(getServer(0));
+    final ArcadeGraphManager manager = new ArcadeGraphManager(new Settings());
+    final GremlinExecutor executor = GremlinExecutor.build().create();
+    try {
+      final Bindings executorBindings = executor.getScriptEngineManager().getBindings();
+      final Bytecode lambda = EmptyGraph.instance().traversal().V().hasLabel("Item").map(Lambda.function("it.get().label()")).asAdmin()
+          .getBytecode();
+
+      createDatabaseWithItems("g", 3);
+      manager.bindScriptEnginesLive(executor, Set.of("gremlin-lang"));
+      assertThat(databaseNameOf(manager.getTraversalSource("g"))).isEqualTo("g");
+      assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("g");
+
+      // 'g' NOW RESOLVES TO 'graph'
+      createDatabaseWithItems("graph", 1);
+      manager.onDatabaseRegistered("graph");
+      assertThat(databaseNameOf(manager.getTraversalSource("g"))).isEqualTo("graph");
+      assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("graph");
+
+      // AND BACK TO THE DATABASE NAMED 'g', WHOSE SOURCE IS STILL CACHED
+      ((DatabaseInternal) getServer(0).getDatabaseForOperator("graph")).getEmbedded().drop();
+      getServer(0).removeDatabase("graph");
+      manager.onDatabaseUnregistered("graph");
+      assertThat(executorBindings.get("g")).isNull();
+
+      assertThat(databaseNameOf(manager.getTraversalSource("g"))).isEqualTo("g");
+      assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).as("published again by the lookup").isEqualTo("g");
+      assertThat(executor.eval(lambda, new SimpleBindings(), "gremlin-groovy", "g").toList()).hasSize(3);
+    } finally {
+      executor.close();
+    }
+  }
+
   @Test
   void runningRequestIsRegisteredOnTheDatabaseTheDefaultSourceResolvesTo() {
     ArcadeGraphManager.setServer(getServer(0));

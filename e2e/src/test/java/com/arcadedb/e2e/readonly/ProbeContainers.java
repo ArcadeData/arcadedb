@@ -35,12 +35,17 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
+import static org.assertj.core.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Runs {@link ReadOnlyProbe} in one-shot containers of the image under test, on named Docker volumes. */
 final class ProbeContainers {
   record Result(int exitCode, String log) {
   }
+
+  /** Exit code of the mount scripts: this host cannot mount such a medium. */
+  static final int MOUNT_UNSUPPORTED = 42;
 
   private static final String       EXIT    = "PROBE-EXIT ";
   private static final List<String> VOLUMES = new CopyOnWriteArrayList<>();
@@ -58,6 +63,20 @@ final class ProbeContainers {
     private static final String NAME = new ImageFromDockerfile().withFileFromClasspath("disc.sh", "readonly/disc.sh")
         .withDockerfileFromBuilder(builder -> builder.from(ProbeImage.NAME).user("root")
             .run("apk add --no-cache xorriso udftools").copy("disc.sh", "/disc.sh").build()).get();
+  }
+
+  /** Built on first use only, like {@link DiscImage}. */
+  private static final class SmbImage {
+    private static final String NAME = new ImageFromDockerfile().withFileFromClasspath("smb.sh", "readonly/smb.sh")
+        .withDockerfileFromBuilder(builder -> builder.from(ProbeImage.NAME).user("root")
+            .run("apk add --no-cache samba cifs-utils netcat-openbsd").copy("smb.sh", "/smb.sh").build()).get();
+  }
+
+  /** Built on first use only, like {@link DiscImage}. qemu-nbd comes with the qemu-img package. */
+  private static final class VhdxImage {
+    private static final String NAME = new ImageFromDockerfile().withFileFromClasspath("vhdx.sh", "readonly/vhdx.sh")
+        .withDockerfileFromBuilder(builder -> builder.from(ProbeImage.NAME).user("root")
+            .run("apk add --no-cache qemu-img util-linux kmod ntfs-3g ntfs-3g-progs").copy("vhdx.sh", "/vhdx.sh").build()).get();
   }
 
   private ProbeContainers() {
@@ -117,6 +136,32 @@ final class ProbeContainers {
       cmd.withUser("root").getHostConfig().withPrivileged(true)
           .withBinds(new Bind(volume, new Volume("/data"), AccessMode.ro));
     });
+  }
+
+  /** Publishes the volume as an SMB share on loopback, mounts it with the CIFS client and runs the checks on it. Privileged. */
+  static Result runOnSmb(final String volume, final String variant) {
+    return start(SmbImage.NAME, "sh /smb.sh \"$@\"", List.of(variant), cmd -> {
+      cmd.withUser("root").getHostConfig().withPrivileged(true)
+          .withBinds(new Bind(volume, new Volume("/data"), AccessMode.ro));
+    });
+  }
+
+  /** Formats a VHDX image as NTFS, fills it, attaches it read-only through the nbd driver, mounts it and runs the checks. Privileged. */
+  static Result runOnVhdx(final String volume) {
+    return start(VhdxImage.NAME, "sh /vhdx.sh", List.of(), cmd -> {
+      cmd.withUser("root").getHostConfig().withPrivileged(true)
+          .withBinds(new Bind(volume, new Volume("/data"), AccessMode.ro));
+    });
+  }
+
+  /** The result, or a skipped test when the host cannot mount the medium (a failure in CI, where it must be able to). */
+  static Result skipOrFailIfUnsupported(final Result result, final String medium) {
+    if (result.exitCode() == MOUNT_UNSUPPORTED) {
+      if (System.getenv("CI") != null)
+        fail("this CI host cannot mount the %s medium:\n%s", medium, result.log());
+      assumeTrue(false, "this host cannot mount the " + medium + " medium");
+    }
+    return result;
   }
 
   private static Result start(final String image, final String script, final List<String> args,

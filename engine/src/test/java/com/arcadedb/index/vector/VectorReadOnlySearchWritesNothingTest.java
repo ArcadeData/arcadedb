@@ -225,7 +225,16 @@ class VectorReadOnlySearchWritesNothingTest {
 
   @Test
   void legacyPQFileIsReadInPlaceAndNotMigrated() throws IOException {
-    final Path path = tempDir.resolve("legacypq");
+    assertLegacyPQFileIsReadInPlace(tempDir.resolve("legacypq"));
+  }
+
+  // THE LEGACY NAME IS THE FILE NAME UP TO ITS FIRST DOT: A DOT IN A DIRECTORY OF THE PATH DOES NOT COUNT (issue #15616)
+  @Test
+  void legacyPQFileIsFoundUnderADirectoryWithADotInItsName() throws IOException {
+    assertLegacyPQFileIsReadInPlace(tempDir.resolve("case.2026").resolve("legacypq"));
+  }
+
+  private void assertLegacyPQFileIsReadInPlace(final Path path) throws IOException {
     try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
       try (final Database db = factory.create()) {
         populate(db, "\"similarity\": \"EUCLIDEAN\", \"quantization\": \"PRODUCT\", \"pqClusters\": 16");

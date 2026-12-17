@@ -22,11 +22,14 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.log.LogManager;
 
 import java.io.IOException;
+import java.util.logging.Level;
 
 /**
  * PaginatedComponent for LSM-based vector index storage.
@@ -91,6 +94,20 @@ public class LSMVectorIndexMutable extends PaginatedComponent {
    */
   public void setMainIndex(final LSMVectorIndex mainIndex) {
     this.mainIndex = mainIndex;
+  }
+
+  /** The index, which decodes the pages of this file and of its compacted one together. Asked for each page applied, hence the warning. */
+  @Override
+  public PageApplyListener getPageApplyListener() {
+    if (mainIndex == null)
+      LogManager.instance().log(this, Level.WARNING, "LSMVectorIndexMutable has null mainIndex for fileId=%d", null, fileId);
+    return mainIndex;
+  }
+
+  /** The searches of the index must know that vectors are being added or removed (issue #13369). */
+  @Override
+  public boolean announcesPageApply() {
+    return mainIndex != null;
   }
 
   /**

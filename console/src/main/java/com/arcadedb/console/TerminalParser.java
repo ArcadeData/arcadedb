@@ -65,6 +65,7 @@ public class TerminalParser extends DefaultParser {
   private boolean backTickEscapedByBackslash = true;
   private boolean blockCommentOpen           = false;
   private int     unbalancedBraceOffset      = -1;
+  private long    examinedCharacters         = 0L;
 
   public TerminalParser() {
     // THE BACK-TICK QUOTES AN IDENTIFIER IN SQL AND IN CYPHER, AND WHAT IS INSIDE IT IS NAME, NOT SYNTAX: A ';', A QUOTE CHARACTER, A
@@ -100,6 +101,14 @@ public class TerminalParser extends DefaultParser {
   }
 
   /**
+   * How many characters {@link #parse(String, int, ParseContext)} was given in all, so that a caller (and its test) can tell how much
+   * text it made the parser go through, which the clock cannot say reliably.
+   */
+  long getExaminedCharacters() {
+    return examinedCharacters;
+  }
+
+  /**
    * Sets the language in use, to pick the right line comment marker. Called by the console on `set language = <name>`.
    */
   public void setLanguage(final String language) {
@@ -125,13 +134,13 @@ public class TerminalParser extends DefaultParser {
    * the engine grammar, so that two dashes glued to an operand (`1--2`) remain arithmetic. The end of the text is accepted as a
    * terminator too: dropping such a comment is always safer than forwarding it to the parser.
    */
-  private boolean isLineCommentStart(final String line, final int pos) {
+  private boolean isLineCommentStart(final CharSequence line, final int pos) {
     if (line.charAt(pos) != lineComment.charAt(0) || pos + 1 >= line.length() || line.charAt(pos + 1) != lineComment.charAt(1))
       return false;
     return !lineCommentNeedsBlank || pos + 2 >= line.length() || Character.isWhitespace(line.charAt(pos + 2));
   }
 
-  private static boolean isBlockCommentStart(final String line, final int pos) {
+  private static boolean isBlockCommentStart(final CharSequence line, final int pos) {
     return line.charAt(pos) == '/' && pos + 1 < line.length() && line.charAt(pos + 1) == '*';
   }
 
@@ -182,11 +191,14 @@ public class TerminalParser extends DefaultParser {
     return end == text.length() || !Character.isJavaIdentifierPart(text.charAt(end));
   }
 
+  // A CHANGE TO HOW QUOTES, COMMENTS, BRACES OR DELIMITERS ARE TOLD APART HERE MUST BE MADE IN StatementEndScanner TOO: load ASKS IT
+  // WHEN TO PARSE (ISSUE #14443), AND TerminalParserTest CHECKS THAT THE TWO AGREE
   @Override
   public ParsedLine parse(final String line, final int cursor, final ParseContext context) {
     if (line == null)
       return null;
 
+    examinedCharacters += line.length();
     final List<String> words = new LinkedList();
     final StringBuilder current = new StringBuilder();
     int wordCursor = -1;
@@ -333,5 +345,96 @@ public class TerminalParser extends DefaultParser {
 
     final String openingQuote = quoteStart >= 0 ? line.substring(quoteStart, quoteStart + 1) : null;
     return new DefaultParser.ArgumentList(line, words, wordIndex, wordCursor, cursor, openingQuote, rawWordCursor, rawWordLength);
+  }
+
+  /**
+   * Returns a new scanner that tells, at the cost of the text appended since its previous call only, whether a text that grows
+   * line by line can end with a complete statement. See {@link StatementEndScanner}.
+   */
+  public StatementEndScanner newStatementEndScanner() {
+    return new StatementEndScanner();
+  }
+
+  /**
+   * Follows the quotes, the comments, the braces and the delimiters of a text that grows by whole lines, each ended by a line
+   * terminator, exactly as {@link #parse(String, int, ParseContext)} would on the whole text, but keeping its state between calls
+   * so that every character is examined once. {@code load} reads a script line by line and must know when the lines read so far
+   * end a statement: parsing the whole buffer again at every line costs the square of the length of a statement that spans
+   * many lines (16,000 lines took about a minute, issue #14443).
+   * <p>
+   * {@link #mayEndStatement(CharSequence)} returns false only when {@code parse()} of the same text would report an open block
+   * comment, an unclosed brace or a last word that is not blank, i.e. exactly when the caller would read one more line anyway.
+   * The closing brace of a SQL script block can split a word in {@code parse()} with no delimiter, but only when non-blank
+   * content follows it, which keeps the last word non-blank in both, so the scanner does not need to track it. Uses the
+   * language settings of the parser in force when it scans, as {@code parse()} does.
+   */
+  public final class StatementEndScanner {
+    private int     offset;
+    private int     braceDepth;
+    private char    quote;
+    private boolean insideLineComment;
+    private boolean insideBlockComment;
+    private boolean content;
+
+    private StatementEndScanner() {
+    }
+
+    /**
+     * Starts again from an empty text, to call when the caller empties the text it scans.
+     */
+    public void reset() {
+      offset = 0;
+      braceDepth = 0;
+      quote = 0;
+      insideLineComment = false;
+      insideBlockComment = false;
+      content = false;
+    }
+
+    /**
+     * Scans the part of the text appended since the previous call (or the {@link #reset()}) and returns true if the text may end
+     * with a complete statement: it is not inside a block comment or a brace pair, and nothing but blanks and comments follows the
+     * last delimiter. Only then can {@code parse()} of the same text find a complete statement at its end.
+     */
+    public boolean mayEndStatement(final CharSequence text) {
+      final int length = text.length();
+      for (int i = offset; i < length; ++i) {
+        final char c = text.charAt(i);
+        if (insideLineComment) {
+          if (c == '\n' || c == '\r')
+            insideLineComment = false;
+        } else if (insideBlockComment) {
+          if (c == '*' && i + 1 < length && text.charAt(i + 1) == '/') {
+            insideBlockComment = false;
+            ++i;
+          }
+        } else if (quote != 0) {
+          if (c == quote && ((c == '`' && !backTickEscapedByBackslash) || !isEscaped(text, i)))
+            quote = 0;
+        } else if (isLineCommentStart(text, i)) {
+          insideLineComment = true;
+          ++i;
+        } else if (isBlockCommentStart(text, i)) {
+          insideBlockComment = true;
+          ++i;
+        } else if (isQuoteChar(text, i)) {
+          // THE QUOTE CHARACTER IS PART OF THE WORD, SO A STRING LEFT OPEN KEEPS THE LAST WORD NON-BLANK
+          quote = c;
+          content = true;
+        } else if (braceDepth == 0 && isDelimiter(text, i))
+          content = false;
+        else {
+          if (c == '{')
+            ++braceDepth;
+          else if (c == '}' && braceDepth > 0)
+            // AS IN parse(): AN UNBALANCED CLOSING BRACE NEVER TAKES THE DEPTH BELOW ZERO (ISSUE #6392)
+            --braceDepth;
+          if (!Character.isWhitespace(c))
+            content = true;
+        }
+      }
+      offset = length;
+      return !insideBlockComment && braceDepth == 0 && !content;
+    }
   }
 }

@@ -19,7 +19,8 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
@@ -48,7 +49,7 @@ public class AlterGraphAnalyticalViewStatement extends DDLStatement {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     if (updateModeStr == null && compactionThreshold < 0)
-      throw new CommandExecutionException("ALTER GRAPH ANALYTICAL VIEW requires at least one parameter (UPDATE MODE or COMPACTION THRESHOLD)");
+      throw new CommandSemanticException("ALTER GRAPH ANALYTICAL VIEW requires at least one parameter (UPDATE MODE or COMPACTION THRESHOLD)");
 
     final String viewName = name.getStringValue();
 
@@ -71,7 +72,7 @@ public class AlterGraphAnalyticalViewStatement extends DDLStatement {
       try {
         newMode = GraphAnalyticalView.UpdateMode.valueOf(updateModeStr.toUpperCase(Locale.ROOT));
       } catch (final IllegalArgumentException e) {
-        throw new CommandExecutionException(
+        throw new InvalidArgumentException(
             "Unknown update mode: '" + updateModeStr + "'. Valid values: OFF, SYNCHRONOUS, ASYNCHRONOUS");
       }
       if (liveView != null)

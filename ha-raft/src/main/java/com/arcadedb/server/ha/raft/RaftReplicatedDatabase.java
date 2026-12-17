@@ -89,6 +89,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.QuorumNotReachedException;
@@ -830,6 +831,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // schema session can wait for it before asking for the exclusive lock (issue #12098). A commit that passes this check
     // just before a compaction opens its session is ordered by the lock the compaction keeps on the files it creates until
     // its entry is accepted (issue #12236, keepLockedUntilCompactionIsPublished).
+    // The statements a nested transaction ran move to the one it is nested in before its after-commit callbacks run, as in
+    // LocalDatabase.commit(): a callback can begin this context again and end it, and pop it, itself (issue #15389)
+    final DatabaseContext.DatabaseContextTL statementsContext = DatabaseContext.INSTANCE.getContextIfExists(proxied.getDatabasePath());
+    if (statementsContext != null)
+      statementsContext.handStatementsToOuterTransaction();
+
     final boolean gated = leader && !Boolean.TRUE.equals(isSchemaCommitThread.get());
     if (gated)
       commitCountedAtTheRecordingSessionGate(leader);
@@ -2419,6 +2426,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   @Override
   public TransactionManager getTransactionManager() {
     return proxied.getTransactionManager();
+  }
+
+  @Override
+  public ColumnarIndexManager getColumnarIndexManager() {
+    return proxied.getColumnarIndexManager();
   }
 
   @Override

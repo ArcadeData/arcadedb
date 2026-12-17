@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
@@ -167,6 +168,23 @@ final class MatchStepBuilder {
     // The WHERE conjuncts a node step of this clause already decides on every row it passes on: a later node step does not take
     // them again, and the clause's filter applies only the rest (issue #11102). By identity: the conjuncts are the parsed nodes.
     final Set<BooleanExpression> pushedConjuncts = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    // The WHERE conjuncts that read only what the clauses before this one bound answer the same on every row the patterns produce from
+    // one input row: they filter the input rows, once each, before the patterns fan out, where the clause's filter evaluated them once
+    // per row produced (issues #15390, #15417)
+    if (!isOptional && stepBeforeMatch != null && matchClause.hasWhereClause()) {
+      final List<BooleanExpression> inputConjuncts = FilterPushdown.extractInputConjuncts(matchClause, boundVariables,
+          statement.isReadOnly());
+      if (!inputConjuncts.isEmpty()) {
+        BooleanExpression condition = null;
+        for (final BooleanExpression conjunct : inputConjuncts)
+          condition = condition == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, condition, conjunct);
+        final FilterPropertiesStep inputFilter = new FilterPropertiesStep(new WhereClause(condition), context);
+        inputFilter.setPrevious(currentStep);
+        currentStep = inputFilter;
+        pushedConjuncts.addAll(inputConjuncts);
+      }
+    }
 
     // Reorder independent (disconnected) comma-separated pattern parts so the expensive edge-bearing
     // component drives the Cartesian product as the outer loop regardless of the written order
@@ -405,8 +423,9 @@ final class MatchStepBuilder {
         // being no different from MATCH (q) MATCH (c:Comment)-[:COMMENTED_ON]->(q) (issue #14403); a source an earlier pattern
         // bound too is a check between two bound nodes, which stays a walk from the source. So does a hop whose relationship or
         // target reads a variable the walk back binds after it checks them (reversedHopReadsOnlyWhatTheRowHolds).
+        // A variable-length hop is walked back the same way when the walk back reaches the same paths (issue #15418)
         if (!reversed && !sourceAlreadyBound && pathPattern.getRelationshipCount() == 1
-            && !pathPattern.getRelationship(0).isVariableLength()) {
+            && (!pathPattern.getRelationship(0).isVariableLength() || isWalkableBackwards(pathPattern, boundVariables, matchVariables))) {
           final NodePattern targetNode = pathPattern.getLastNode();
           final String targetVar = targetNode.getVariable();
           if (rowHoldsLastNode(pathPatterns, patternIndex, targetVar, stepBeforeMatch, whereClause, boundVariables, matchVariables)
@@ -819,8 +838,9 @@ final class MatchStepBuilder {
     if (rel instanceof QuantifiedPathPattern || rel.isVariableLength() || rel.hasWhereExpression()
         || rel.getPropertiesParameterName() != null)
       return null;
+    // An undirected hop binds each edge in both orders of its endpoints, a self-loop once, as its expansion does (issue #15225)
     final Direction dir = rel.getDirection();
-    if (dir != Direction.OUT && dir != Direction.IN)
+    if (dir != Direction.OUT && dir != Direction.IN && dir != Direction.BOTH)
       return null;
 
     final String edgeVar = rel.getVariable();
@@ -1296,6 +1316,34 @@ final class MatchStepBuilder {
     if (relationshipVar != null && !relationshipVar.isEmpty())
       held.add(relationshipVar);
     return predicateReadsOnly(relationship.getWhereExpression(), held);
+  }
+
+  /**
+   * Whether a single variable-length hop from an unbound node to the node the row holds can be walked back from that node (issue
+   * #15418): the expansion then starts from the bound node with the direction reversed and hands the path and its relationship
+   * list back in the written order ({@link ExpandPathStep}'s {@code reverseResultPath}), where the written walk scans every vertex
+   * the first node allows and expands each of them, for every row. The set of paths between two nodes is the same read from either
+   * end, so the rows are too.
+   * <p>
+   * Not for a quantified group, nor over a relationship of no type or of a unidirectional type, whose incoming side no vertex stores,
+   * so the walk back would miss what the written walk follows. The written first node becomes the target of the expansion, which
+   * checks its labels and property map only: one carrying what only a node step checks (an inline WHERE, dynamic labels, a
+   * parameter map), or a map that reads a variable the expansion binds, keeps the written walk.
+   */
+  private boolean isWalkableBackwards(final PathPattern pathPattern, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    if (relationship instanceof QuantifiedPathPattern || !relationship.hasTypes()
+        || plan.isAnyEdgeTypeUnidirectional(relationship.getTypes()))
+      return false;
+    final NodePattern first = pathPattern.getFirstNode();
+    if (first.hasWhereExpression() || first.hasDynamicLabels() || first.getPropertiesParameterName() != null)
+      return false;
+    if (!first.hasProperties())
+      return true;
+    final Set<String> held = new HashSet<>(boundVariables);
+    held.addAll(matchVariables);
+    return readsOnlyEarlierClauses(first.getProperties(), held);
   }
 
   /** Whether a predicate reads no variable but the ones given. */
