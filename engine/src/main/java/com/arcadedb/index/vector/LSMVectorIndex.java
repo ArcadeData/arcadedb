@@ -1751,10 +1751,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // Use the component file path as canonical. If legacy PQ exists at a shorter base name, migrate it once.
     final LSMVectorIndexPQFile pq = new LSMVectorIndexPQFile(primaryBasePath);
 
-    // Derive a legacy base path by stripping the first extension (e.g., drop .4.262144.v0.lsmvecidx)
+    // Derive a legacy base path by stripping the first extension (e.g., drop .4.262144.v0.lsmvecidx) of the FILE NAME: a dot in a
+    // directory of the path is not an extension (#15616)
     String legacyBasePath = null;
-    final int dot = primaryBasePath.indexOf('.');
-    if (dot > 0) {
+    final int fileNameStart = Math.max(primaryBasePath.lastIndexOf('/'), primaryBasePath.lastIndexOf(File.separatorChar)) + 1;
+    final int dot = primaryBasePath.indexOf('.', fileNameStart);
+    if (dot > fileNameStart) {
       legacyBasePath = primaryBasePath.substring(0, dot);
     }
 
