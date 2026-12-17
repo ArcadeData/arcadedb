@@ -135,8 +135,6 @@ import java.util.PrimitiveIterator;
 import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.WeakHashMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -145,6 +143,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -742,9 +741,20 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private final AtomicLong deltaScanWorkSinceRebuild = new AtomicLong();
 
   // Inactivity rebuild timer (issue #3737): when mutations exist but haven't reached the threshold,
-  // a timer triggers an async rebuild after a period of inactivity.
-  private volatile TimerTask inactivityRebuildTask;
-  private volatile Timer     inactivityTimer;
+  // a task of the JVM-wide VectorInactivityScheduler triggers a rebuild after a period of inactivity (issue #15591).
+  private volatile InactivityTask inactivityRebuildTask;
+
+  /** Whether the build of a small graph started by {@link #startInactivityBuild()} is running. One at a time for an index. */
+  private final AtomicBoolean inactivityBuildRunning = new AtomicBoolean();
+
+  /**
+   * A window ended while {@link #inactivityBuildRunning} was set: the build looks at what is pending as soon as it ends. Written inside
+   * the instance monitor.
+   */
+  private volatile boolean inactivityWindowEndedDuringBuild;
+
+  /** Test-only hook, null by default: runs on the thread of an inactivity build, right before it builds. */
+  private volatile Runnable beforeInactivityBuildForTest;
 
   /**
    * {@link System#nanoTime()} of the most recent mutation, which is what the inactivity window is measured
@@ -780,8 +790,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private volatile DerivationMiss          derivationMiss;
   // A schema reload has published another instance in place of this one (issue #8310): it may still serve a query
   // that resolved it before the swap, but it starts no maintenance of its own any more. Separate from `valid`, which
-  // an in-flight query must keep reading as true. Volatile for runInactivityRebuild(), the one reader outside the
-  // instance monitor.
+  // an in-flight query must keep reading as true. Volatile for runInactivityRebuild() and runInactivityBuild(), which
+  // read it outside the instance monitor.
   private volatile boolean                 superseded;
 
   // Page tracking for inserts (avoids getTotalPages() issue with transaction-local pages)
@@ -2407,8 +2417,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // DECIDED here and PERFORMED after this lock is released (issue #7814), the same shape the prefix branch
       // below already has. The build now queues for the JVM-wide REBUILD_SEMAPHORE, and this lock must not be
       // held across that wait: every other acquisition of that permit in this class takes it BEFORE
-      // graphBuildLock - startAsyncGraphRebuild()'s daemon thread does, and so does the inactivity timer's
-      // synchronous arm - and the timer dispatches an async rebuild for an index this session has never loaded
+      // graphBuildLock - startAsyncGraphRebuild()'s daemon thread does, and so does startInactivityBuild()
+      // for a small graph - and the timer dispatches an async rebuild for an index this session has never loaded
       // (issue #6798), which is precisely the state this method is in. Waiting for a permit while holding the
       // lock its holder is blocked on is a deadlock, broken only by the permit timeout ten minutes later.
       if (prefixReuseCandidate == null && isDatabaseReadOnly())
@@ -14999,9 +15009,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   @Override
   public void releaseBackgroundResources() {
-    // Invalidate first so a concurrent timer thread that wins the monitor after
-    // cancelInactivityRebuildTimer() nulls inactivityTimer cannot bypass the isValid()
-    // guard and resurrect a fresh Timer.
+    // Invalidate first so a task already running on the inactivity scheduler, which wins the monitor after
+    // cancelInactivityRebuildTimer() cleared the armed one, cannot bypass the isValid() guard and arm another.
     valid = false;
     cancelInactivityRebuildTimer();
 
@@ -17690,28 +17699,32 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (delayMs <= 0)
       return; // Disabled
 
-    final TimerTask task = new TimerTask() {
-      @Override
-      public void run() {
-        try {
-          runInactivityRebuild(this);
-        } catch (final Throwable e) {
-          // Throwable, not just Exception|AssertionError: an OutOfMemoryError from a rebuild that no longer fits
-          // (issue #6503) is an Error too. AssertionError already mattered here because JVector validates with
-          // `assert`, so a build over an index whose vectors can no longer be read (a closing database, say)
-          // throws one straight through - either way, letting it escape kills this index's own TimerThread, and
-          // every inactivity rebuild after it silently stops firing until the database is reopened.
-          LogManager.instance().log(this, Level.WARNING,
-              "Error during inactivity rebuild for index %s: %s", indexName, e.getMessage());
-        }
-      }
-    };
-
+    final InactivityTask task = new InactivityTask();
+    task.future = VectorInactivityScheduler.schedule(task, delayMs);
     inactivityRebuildTask = task;
+  }
 
-    if (inactivityTimer == null)
-      inactivityTimer = new Timer("VectorIndex-InactivityTimer-" + indexName, true);
-    inactivityTimer.schedule(task, delayMs);
+  /**
+   * One wait for the inactivity window, on the shared scheduler. An object of its own, and not only the future the scheduler returns,
+   * because the task has to recognise itself when it stands down.
+   */
+  private final class InactivityTask implements Runnable {
+    /** Assigned and read inside the instance monitor. */
+    private ScheduledFuture<?> future;
+
+    @Override
+    public void run() {
+      try {
+        runInactivityRebuild(this);
+      } catch (final Throwable e) {
+        logInactivityRebuildError(e);
+      }
+    }
+  }
+
+  private void logInactivityRebuildError(final Throwable e) {
+    LogManager.instance().log(this, Level.WARNING,
+        "Error during inactivity rebuild for index %s: %s", indexName, e.getMessage());
   }
 
   /**
@@ -17721,17 +17734,17 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    *
    * @param task the task that is standing down
    */
-  private synchronized void disarmInactivityRebuild(final TimerTask task) {
+  private synchronized void disarmInactivityRebuild(final InactivityTask task) {
     if (inactivityRebuildTask == task)
       inactivityRebuildTask = null;
   }
 
   /**
-   * The inactivity rebuild task's body, running on the shared timer thread.
+   * The inactivity rebuild task's body, running on a thread of the scheduler shared with every other index: it decides, and builds nothing.
    *
    * @param self the task that fired, so it can stand down before deciding whether to arm a successor
    */
-  private void runInactivityRebuild(final TimerTask self) {
+  private void runInactivityRebuild(final InactivityTask self) {
     final int timeoutMs = getInactivityRebuildTimeoutMs();
 
     // Spent from here on, whatever this call decides: every arm below goes through armInactivityRebuild(), which
@@ -17761,6 +17774,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       return;
     }
 
+    // The build this index started at an earlier window is still running, so what is pending now is for the next one
+    if (leaveToRunningInactivityBuild(timeoutMs))
+      return;
+
     // Only rebuild if there are enough pending mutations to justify a full O(N) rebuild (issue #6496). Staying
     // disarmed on a "no" is deliberate: nothing about the answer changes until the next mutation, and that
     // mutation arms this again.
@@ -17778,46 +17795,133 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (inactivityRebuildScopeSize() >= ASYNC_REBUILD_MIN_GRAPH_SIZE) {
       // Large graph: async rebuild (semaphore acquired inside the async thread).
       // Asked through inactivityRebuildScopeSize() so a large graph this session has never loaded takes
-      // this arm rather than the synchronous one below (issue #6798) - the timer thread is shared with
-      // every other index's inactivity task, and a full O(N) build on it stalls all of them.
+      // this arm rather than the small one below (issue #6798), which does not ask admitOnlineRebuild()
+      // whether the build fits the heap.
       startAsyncGraphRebuild();
-    } else {
-      // Small graph: synchronous rebuild on the timer thread.
-      // Use tryAcquire to avoid blocking the timer thread indefinitely.
-      // If another rebuild holds the permit, re-arm the timer so this index
-      // retries at the next interval rather than staying stuck with pending mutations.
-      if (REBUILD_SEMAPHORE.tryAcquire()) {
-        try {
-          // Asked again right before the build, not only at the top: a retirement landing in between would
-          // otherwise still pay for one full build on the retired instance (issue #8310). What is left after this
-          // read is the same case as a build already running when the retirement arrives - bounded and finished.
-          if (!superseded)
-            buildGraphFromScratch();
-        } finally {
+    } else if (!startInactivityBuild()) {
+      // If another rebuild holds the permit, re-arm the timer so this index retries at the next interval rather
+      // than staying stuck with pending mutations.
+      LogManager.instance().log(this, Level.FINE,
+          "Skipping inactivity rebuild for index %s: another rebuild is already in progress, will retry in %d ms",
+          indexName, timeoutMs);
+      armInactivityRebuild(timeoutMs);
+    }
+  }
+
+  /**
+   * Leaves a window that ended during the build of this index to that build, which looks at what is pending as soon as it ends. One step
+   * with {@link #endInactivityBuild()}: a build that ended between the check and the mark would miss the mark, and what is pending would
+   * wait for another window.
+   *
+   * @return false when no build is running, so the caller decides by itself
+   */
+  private synchronized boolean leaveToRunningInactivityBuild(final int timeoutMs) {
+    if (!inactivityBuildRunning.get())
+      return false;
+    inactivityWindowEndedDuringBuild = true;
+    armInactivityRebuild(timeoutMs);
+    return true;
+  }
+
+  /** The other half of {@link #leaveToRunningInactivityBuild}. */
+  private synchronized void endInactivityBuild() {
+    inactivityBuildRunning.set(false);
+    if (inactivityWindowEndedDuringBuild) {
+      inactivityWindowEndedDuringBuild = false;
+      cancelInactivityRebuildTimer();
+      armInactivityRebuild(1);
+    }
+  }
+
+  /**
+   * Starts the build of a small graph on a thread of its own, if a rebuild permit is free: never waits for one, because the caller is a
+   * thread of the shared scheduler. The permit is taken before the thread is started, so there are never more of these threads than
+   * permits, however many indexes go quiet at once.
+   *
+   * @return false when nothing was started: no permit is free, the previous build of this index is still running, or the JVM has no
+   * thread to give
+   */
+  private boolean startInactivityBuild() {
+    // A second build of the same index would only queue behind the first on graphBuildLock, holding a permit meanwhile
+    if (!inactivityBuildRunning.compareAndSet(false, true))
+      return false;
+
+    boolean acquired = false;
+    boolean started = false;
+    try {
+      acquired = REBUILD_SEMAPHORE.tryAcquire();
+      if (acquired) {
+        final Thread builder = new Thread(this::runInactivityBuild, "VectorIndex-InactivityRebuild-" + indexName);
+        builder.setDaemon(true);
+        builder.start();
+        started = true;
+      }
+    } catch (final Throwable e) {
+      logInactivityRebuildError(e);
+    } finally {
+      // Also when the thread could not be started: a permit that is not given back stops every rebuild of the JVM
+      if (!started) {
+        inactivityBuildRunning.set(false);
+        if (acquired)
           REBUILD_SEMAPHORE.release();
-        }
-      } else {
-        LogManager.instance().log(this, Level.FINE,
-            "Skipping inactivity rebuild for index %s: another rebuild is already in progress, will retry in %d ms",
-            indexName, timeoutMs);
-        armInactivityRebuild(timeoutMs);
       }
     }
+    return started;
+  }
+
+  /** The body of the thread {@link #startInactivityBuild()} starts, which holds the permit and gives it back here. */
+  private void runInactivityBuild() {
+    try {
+      final Runnable beforeBuild = beforeInactivityBuildForTest;
+      if (beforeBuild != null)
+        beforeBuild.run();
+
+      // Asked again right before the build, not only when the task fired: a retirement landing in between would
+      // otherwise still pay for one full build on the retired instance (issue #8310). What is left after this
+      // read is the same case as a build already running when the retirement arrives - bounded and finished. The
+      // same for a close or a drop, whose files are about to go away.
+      if (!superseded && isValid())
+        buildGraphFromScratch();
+    } catch (final Throwable e) {
+      // Throwable, not just Exception|AssertionError: an OutOfMemoryError from a rebuild that no longer fits (issue #6503)
+      // is an Error too, and JVector validates with `assert`, so a build over an index whose vectors can no longer be
+      // read (a closing database, say) throws an AssertionError
+      logInactivityRebuildError(e);
+    } finally {
+      // The permit first: the check that the end of the build may ask for needs one
+      REBUILD_SEMAPHORE.release();
+      endInactivityBuild();
+    }
+  }
+
+  /** Test-only: whether a window ended during the build that is running. */
+  boolean inactivityWindowEndedDuringBuildForTest() {
+    return inactivityWindowEndedDuringBuild;
+  }
+
+  /** Test-only: the task that is armed, to tell it from the one that replaces it. */
+  Object armedInactivityTaskForTest() {
+    return inactivityRebuildTask;
+  }
+
+  void setBeforeInactivityBuildForTest(final Runnable hook) {
+    beforeInactivityBuildForTest = hook;
+  }
+
+  /** Whether an inactivity rebuild is waiting for its window. For tests: there is no other sign of it from outside. */
+  public boolean isInactivityRebuildArmed() {
+    return inactivityRebuildTask != null;
   }
 
   /**
    * Cancel the inactivity rebuild timer if one is scheduled.
    */
   private synchronized void cancelInactivityRebuildTimer() {
-    final TimerTask task = inactivityRebuildTask;
+    final InactivityTask task = inactivityRebuildTask;
     if (task != null) {
-      task.cancel();
+      // Not interrupted: a task already running stands down by itself, on the checks it makes
+      task.future.cancel(false);
       inactivityRebuildTask = null;
-    }
-    final Timer timer = inactivityTimer;
-    if (timer != null) {
-      timer.cancel();
-      inactivityTimer = null;
     }
   }
 
