@@ -1544,6 +1544,27 @@ body.col-resizing * {
   min-width: 240px;
 }
 
+/* On a narrow screen the endpoint list and its detail do not fit side by side (the 360 px list alone fills the tab):
+   stack them, so both stay reachable. */
+@media (max-width: 768px) {
+  .docs-panel:has(.docs-sidebar-api) {
+    flex-direction: column;
+  }
+
+  .docs-sidebar-api {
+    width: 100%;
+    min-width: 0;
+    height: 45%;
+    border-right: none;
+    border-bottom: 1px solid var(--border-main);
+  }
+
+  .api-detail-container {
+    height: auto;
+    min-height: 0;
+  }
+}
+
 .docs-sidebar-header {
   display: flex;
   align-items: center;
@@ -2982,6 +3003,18 @@ body.col-resizing * {
 
 .record-editor-overlay.open {
   right: 0;
+}
+
+/* The editor is as wide as the screen at most, so its left side is not cut off on a phone. */
+@media (max-width: 768px) {
+  .record-editor-overlay {
+    width: min(400px, 100vw);
+    right: -105vw;
+  }
+
+  .record-editor-overlay.open {
+    right: 0;
+  }
 }
 
 .record-editor-close {

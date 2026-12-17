@@ -2111,8 +2111,8 @@ function initSidebarPanels() {
   var savedCollapsed = globalStorageLoad("querySidebarCollapsed", null);
   var narrowScreen = window.matchMedia && window.matchMedia("(max-width: 768px)").matches;
   if (savedCollapsed == null) {
-    if (narrowScreen)
-      $("#querySidebar").addClass("collapsed"); // the default only: not saved, so a wide window later still opens it
+    // the default only, set in both cases: not saved, and a wide login after a narrow one (no reload) opens it again
+    $("#querySidebar").toggleClass("collapsed", !!narrowScreen);
   } else if (savedCollapsed == "true")
     toggleSidebarCollapsed(true);
 }
