@@ -91,12 +91,57 @@ class PlannerTest {
     return point("release", tag, day, median, "x");
   }
 
+  /**
+   * The lines as given, but the second nightly run of a metric line is preceded by a run of another commit with the same numbers: the gate
+   * reports a nightly metric only when two runs in a row are worse, and these tests are about what follows a reported one.
+   */
   @SuppressWarnings("unchecked")
   private static Map<LineKey, List<Point>> data(final Object... kv) {
     final Map<LineKey, List<Point>> m = new TreeMap<>();
     for (int i = 0; i < kv.length; i += 2)
-      m.put((LineKey) kv[i], new ArrayList<>((List<Point>) kv[i + 1]));
+      m.put((LineKey) kv[i], confirmed((List<Point>) kv[i + 1]));
     return m;
+  }
+
+  private static List<Point> confirmed(final List<Point> points) {
+    final List<Point> all = new ArrayList<>(points);
+    if (points.size() > 1 && "nightly".equals(points.get(1).trigger()) && points.get(1).valid() && !Double.isNaN(points.get(1).median())) {
+      final Point p = points.get(1);
+      all.add(1, new Point(p.trigger(), "first-" + p.ref(), p.commit(), p.tag(), p.t().minusSeconds(3600), p.runAt().minusSeconds(3600),
+          "first-" + p.runId(), p.benchCommit(), p.status(), p.median(), p.values(), p.unit(), p.better()));
+    }
+    return all;
+  }
+
+  @Test
+  void anAcceptedRegressionThatStaysIsNotReportedAgain() {
+    final List<Point> points = new ArrayList<>(List.of(n(A, 1, 100), n(B, 2, 150)));
+    final Marker accepted = markerOf(action(plan(data(TIME, points)), "create"));
+
+    // the baseline of a later run would still hold runs from before the accepted one
+    for (int day = 3; day < 12; day++) {
+      points.add(n("later" + day, day, 150));
+      assertThat(ops(plan(data(TIME, points), new TrackedIssue(7, false, true, accepted)))).as("day " + day).isEmpty();
+    }
+  }
+
+  @Test
+  void theBodySaysTheBaselineIsAMedian() {
+    final Map<LineKey, List<Point>> lines = data(TIME, List.of(n(A, 1, 100)));
+    lines.get(TIME).addAll(List.of(n(B, 2, 102), n(C, 3, 150), n(D, 4, 150)));
+
+    final JSONObject create = action(plan(lines), "create");
+
+    assertThat(create.getString("body")).contains("101 ms").contains("median of 2 runs").contains("than in the nightly runs up to");
+    final Marker marker = markerOf(create);
+    // a line of an issue opened before the baseline was a median
+    final Marker mixed = markerOf(create);
+    mixed.putLine(TIME2.id(), new JSONObject(mixed.line(TIME.id()).toString()));
+    mixed.line(TIME2.id()).remove("baseRuns");
+    assertThat(IssueText.body(mixed, NO_BENCH)).contains("than in the previous nightly run of");
+    assertThat(marker.getBaseRef()).isEqualTo(B);
+    assertThat(marker.line(TIME.id()).getInt("baseRuns")).isEqualTo(2);
+    assertThat(Marker.parse(marker.render()).render()).isEqualTo(marker.render());
   }
 
   private static List<String> ops(final JSONObject plan) {
@@ -345,29 +390,33 @@ class PlannerTest {
 
     points.add(n(C, 3, 150));
     points.add(n(D, 4, 200));
+    points.add(n(E, 5, 200));
     final JSONObject plan = plan(data(TIME, points), new TrackedIssue(7, false, true, accepted));
 
     assertThat(ops(plan)).containsExactly("create");
-    assertThat(action(plan, "create").getString("key")).isEqualTo("nightly:" + D + ":M");
+    assertThat(action(plan, "create").getString("key")).isEqualTo("nightly:" + E + ":M");
     assertThat(markerOf(action(plan, "create")).line(TIME.id()).getString("baseRef")).isEqualTo(C);
   }
 
   @Test
   void rerunAfterABotCloseIsEmpty() {
-    final List<Point> points = new ArrayList<>(List.of(n(A, 1, 100), n(B, 2, 150)));
+    final List<Point> points = new ArrayList<>(
+        List.of(n("a1", 1, 100), n("a2", 1, 100), n("a3", 1, 100), n(A, 1, 100), n("b1", 2, 150), n(B, 2, 150)));
     Marker marker = markerOf(action(plan(data(TIME, points)), "create"));
-    points.add(n(C, 3, 95));
+    // an issue opened against a single slow run, as the gate did before its baseline was a median
+    marker.line(TIME.id()).put("baseMedian", 130);
+    points.add(n(C, 3, 130));
     marker = markerOf(action(plan(data(TIME, points), open(7, marker)), "update"));
     assertThat(marker.line(TIME.id()).getInt("streak")).isEqualTo(1);
-    points.add(n(D, 4, 108));
+    points.add(n(D, 4, 130));
     final JSONObject closing = plan(data(TIME, points), open(7, marker));
     assertThat(ops(closing)).containsExactly("close");
     final Marker closed = closedMarkerOf(closing);
 
-    // D is +13.7% on C, but it was already reported (as recovered) in the issue the bot closed
+    // C and D are +30% on the median of the runs before them, but D was already reported (as recovered) in the issue the bot closed
     assertThat(ops(plan(data(TIME, points), new TrackedIssue(7, false, false, closed)))).isEmpty();
 
-    points.add(n(E, 5, 125));
+    points.add(n(E, 5, 130));
     final JSONObject next = plan(data(TIME, points), new TrackedIssue(7, false, false, closed));
     assertThat(ops(next)).containsExactly("create");
     assertThat(action(next, "create").getString("key")).isEqualTo("nightly:" + E + ":M");
@@ -464,6 +513,7 @@ class PlannerTest {
     final JSONObject first = plan(data(TIME, time, TIME2, time2));
 
     time.add(n(C, 3, 150));
+    time2.add(n("first-" + C, 3, 150));
     time2.add(n(C, 3, 150));
     final JSONObject second = plan(data(TIME, time, TIME2, time2), open(7, markerOf(action(first, "create"))));
     assertThat(ops(second)).containsExactly("create", "comment", "update");
@@ -543,7 +593,7 @@ class PlannerTest {
       final String variant = i % 2 == 0 ? "jvm" : "native";
       final LineKey key = new LineKey("perf-01", variant, "L", "workload-" + (i % 10), "case-number-" + i, "latency_p95_ms");
       final double base = 100.123456 + i * 0.987654;
-      lines.put(key, new ArrayList<>(List.of(real(a, 1, variant, base), real(b, 2, variant, base * 1.5 + i * 0.001234))));
+      lines.put(key, confirmed(List.of(real(a, 1, variant, base), real(b, 2, variant, base * 1.5 + i * 0.001234))));
     }
 
     final JSONObject create = action(plan(lines), "create");
@@ -574,7 +624,7 @@ class PlannerTest {
       final String variant = i % 2 == 0 ? "jvm" : "native";
       final LineKey key = new LineKey("perf-01", variant, "L", "workload-" + (i % 10), "case-number-" + i, "latency_p95_ms");
       final double base = 100.123456 + i * 0.987654;
-      lines.put(key, new ArrayList<>(List.of(real(a, 1, variant, base), real(b, 2, variant, base * 1.5 + i * 0.001234))));
+      lines.put(key, confirmed(List.of(real(a, 1, variant, base), real(b, 2, variant, base * 1.5 + i * 0.001234))));
     }
 
     final JSONObject plan = plan(lines);

@@ -69,7 +69,7 @@ final class WritePatternChecks {
       throw new DeletedEntityException(
           "DeletedEntityAccess: Failed to create the relationship: node `" + variable + "` was deleted in this transaction");
     throw new TypeMismatchException(
-        "Invalid input '" + CypherFunctionHelper.cypherTypeName(bound) + "' for " + variable + ". Expected to be NODE");
+        "Invalid input '" + CypherFunctionHelper.cypherTypeNameForError(bound) + "' for " + variable + ". Expected to be NODE");
   }
 
   /** Refuses a relationship variable an earlier clause bound to null, which a pattern cannot connect either. */

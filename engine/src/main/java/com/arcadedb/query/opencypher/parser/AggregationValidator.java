@@ -81,7 +81,8 @@ final class AggregationValidator {
                 throw new CommandParsingException(
                     "InvalidAggregation: Procedure call cannot take an aggregating function as argument, please add a 'WITH' to your statement");
           checkAggregationInWhere(callClause.getYieldWhere());
-        }
+        } else if (isEvaluatedPerRow(entry.getType()))
+          CypherExpressionWalker.walk(entry, NO_AGGREGATION_IN_WRITE);
       }
     }
     if (statement.getWhereClause() != null)
@@ -246,6 +247,38 @@ final class AggregationValidator {
         checkNestedAggregation(caseExpr.getElseExpression(), insideAggregation);
     }
   }
+
+  /**
+   * Whether a clause evaluates its expressions once per incoming row, with no group to fold: the write clauses (CREATE, MERGE and its
+   * ON CREATE / ON MATCH SET, SET, DELETE, FOREACH) and the URL of a LOAD CSV. An aggregate there was evaluated alone and answered its
+   * per-row step (null for collect(), 1 for count(*)), which the write stored (issue #15023). Neo4j refuses each of them.
+   */
+  private static boolean isEvaluatedPerRow(final ClauseEntry.ClauseType type) {
+    return switch (type) {
+      case CREATE, MERGE, SET, DELETE, FOREACH, LOAD_CSV -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * Refuses an aggregate in a clause {@link #isEvaluatedPerRow evaluated per row}. The body of a COUNT / COLLECT / EXISTS subquery is its
+   * own statement, validated on its own.
+   */
+  private static final CypherExpressionWalker.Visitor NO_AGGREGATION_IN_WRITE = new CypherExpressionWalker.Visitor() {
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof FunctionCallExpression func && func.isAggregation())
+        throw new CommandParsingException(
+            "InvalidAggregation: Invalid use of aggregating function " + func.getFunctionName()
+                + "(...) in this context: a CREATE, MERGE, SET, DELETE, FOREACH or LOAD CSV expression is evaluated once per row, "
+                + "project the aggregate in a WITH before it");
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      return null;
+    }
+  };
 
   private static final Set<String> NON_DETERMINISTIC_FUNCTIONS = Set.of("rand", "randomuuid");
 

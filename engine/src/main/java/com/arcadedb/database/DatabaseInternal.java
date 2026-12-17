@@ -35,6 +35,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
@@ -64,6 +65,12 @@ import java.util.logging.Level;
 public interface DatabaseInternal extends Database {
   enum CALLBACK_EVENT {
     TX_AFTER_WAL_WRITE, DB_NOT_CLOSED, DB_AFTER_OPEN,
+    /**
+     * Fired on the thread that closes (or drops) the database, as the first step of the close, before anything is torn down. For what
+     * runs in the background on behalf of the database and has to stop with it (the jobs of {@code apoc.periodic.submit}). A callback
+     * that throws is logged and does not stop the close.
+     */
+    DB_CLOSING,
     /**
      * Fired on the thread that ran a schema mutation, as the LAST step of the outermost
      * {@code LocalSchema.recordFileChanges} frame, still under the database write lock: the change is applied, its
@@ -131,6 +138,22 @@ public interface DatabaseInternal extends Database {
       if (tx.isActive())
         return tx;
     return null;
+  }
+
+  /**
+   * The statements begun in the transactions open on this thread, nested ones included (see
+   * {@link TransactionContext#getStatementsBegun()}): a statement run in a transaction nested in another is a statement of the
+   * outermost one too, which is the one the openCypher transaction clock belongs to (issue #15389). 0 without a transaction.
+   */
+  default int statementsBegunInTransaction() {
+    final DatabaseContext.DatabaseContextTL current = DatabaseContext.INSTANCE.getContextIfExists(getDatabasePath());
+    if (current == null)
+      return 0;
+    int begun = 0;
+    for (final TransactionContext tx : current.transactions)
+      if (tx.isActive())
+        begun += tx.getStatementsBegun();
+    return begun;
   }
 
   default TransactionContext getTransaction() {
@@ -279,6 +302,9 @@ public interface DatabaseInternal extends Database {
   GraphEngine getGraphEngine();
 
   TransactionManager getTransactionManager();
+
+  /** The owner of the columnar projections of this database, one per embedded database whatever wrapper is asked. */
+  ColumnarIndexManager getColumnarIndexManager();
 
   void createRecord(MutableDocument record);
 

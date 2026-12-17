@@ -135,8 +135,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * {@code "\0ELSE\0<query>"}. The NUL inside the key is refused by the lexer outside a string literal, so no query text
    * that plans can be equal to a key.
    */
-  private static final String WHEN_BRANCH_KEY_PREFIX = "\u0000WHEN#";
-  private static final String ELSE_BRANCH_KEY_PREFIX = "\u0000ELSE\u0000";
+  public static final String WHEN_BRANCH_KEY_PREFIX = "\u0000WHEN#";
+  public static final String ELSE_BRANCH_KEY_PREFIX = "\u0000ELSE\u0000";
 
   /** The plan text of an EXPLAIN of a statement that is run directly, around the kind of the command (issue #13927). */
   private static final String EXPLAIN_COMMAND_HEADER       = "OpenCypher Query Plan\n=====================\n";
@@ -878,7 +878,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // planning and skip caching a plan already built against stale schema/index state (issue #6671).
         final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
         final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-            EXPRESSION_EVALUATOR);
+            EXPRESSION_EVALUATOR, queryString);
         try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
           plan = planner.createExecutionPlan(configuration);
 
@@ -892,7 +892,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     } else {
       // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
       final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-          EXPRESSION_EVALUATOR);
+          EXPRESSION_EVALUATOR, queryString);
       plan = planner.createExecutionPlan(configuration);
     }
     return plan;
@@ -1346,6 +1346,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
               + ", and a vector's dimension is enforced through them. Change or remove them with ALTER PROPERTY first");
       }
 
+    // A stored value the type constraint does not hold refuses it, as in Neo4j. Checked before anything is created, like the
+    // name and the declared type: the undo of a declaration the statement had already made could be refused itself (the schema
+    // keeps a property an index uses declared), which left the refused constraint's type converting every later write (#15506)
+    if (isTyped && schema.existsType(typeName))
+      requireStoredValuesConform(schema.getType(typeName), propertyNames, ddl.getTypedName(), explicitPropertyType);
+
     autoCreateDDLType(schema, ddl, typeName);
 
     // An existence constraint over a node that lacks the property is refused, as Neo4j does (#9112): the node would stay
@@ -1499,9 +1505,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     case TYPED:
-      // Property type already set above; for IF NOT EXISTS, silently succeed if property already has the correct type
-      if (typedChanged)
-        requireStoredValuesConform(schema, typeName, propertyNames, ddl.getTypedName(), declared, previous, ownedBounds);
+      // Property type already set above, once the stored values were found to hold it; for IF NOT EXISTS, silently succeed if
+      // the property already has the correct type
       changed = typedChanged;
       if (typedChanged)
         stats.incConstraintsAdded();
@@ -1616,56 +1621,50 @@ public class OpenCypherQueryEngine implements QueryEngine {
   }
 
   /**
-   * Refuses a property type constraint that a stored record already violates, as Neo4j does, and puts back the declarations the
-   * statement made. The declaration check of the retype accepts any value the new type can convert ({@code 86400} for a
+   * Refuses a property type constraint that a stored record already violates, as Neo4j does, before the statement changes the
+   * schema (issue #15506). The declaration check of the retype accepts any value the new type can convert ({@code 86400} for a
    * DURATION, {@code '12'} for an INTEGER), but nothing rewrites the stored value: the record would keep a value its own
-   * constraint answers false for ({@code n.d IS :: DURATION}). So every stored value is read as Cypher reads it and asked
-   * {@code IS :: type}, in one scan of the type.
+   * constraint answers false for ({@code n.d IS :: DURATION}). So every stored value is read as Cypher will read it once the
+   * constraint is in place and asked {@code IS :: type}, in one scan of the type. Nothing is scanned when the constraint changes
+   * nothing: every property already declared as it asks (and, for a vector, already bounded), as an IF NOT EXISTS re-run is.
    */
-  private void requireStoredValuesConform(final Schema schema, final String typeName, final String[] propertyNames,
-      final CypherTypeName cypherType, final List<String> declared, final JSONObject previous, final List<String> ownedBounds) {
-    final Iterator<Record> records = database.iterateType(typeName, true);
+  private void requireStoredValuesConform(final DocumentType type, final String[] propertyNames, final CypherTypeName cypherType,
+      final DeclaredType target) {
+    // the declaration each property will have on the constrained type: the one asked for, or the one already there that holds it
+    final Type[] declaredAfter = new Type[propertyNames.length];
+    // the declaration the records of the type resolve now, which the new one shadows or replaces
+    final Property[] resolvedNow = new Property[propertyNames.length];
+    boolean changes = false;
+    for (int i = 0; i < propertyNames.length; i++) {
+      final Property existing = type.getPropertyIfExists(propertyNames[i]);
+      final boolean satisfied = existing != null && target.isSatisfiedBy(existing);
+      if (!satisfied || (target.isVector() && existing.getMin() == null && existing.getMax() == null))
+        changes = true;
+      declaredAfter[i] = satisfied ? existing.getType() : target.type();
+      resolvedNow[i] = type.getPolymorphicPropertyIfExists(propertyNames[i]);
+    }
+    if (!changes)
+      return;
+
+    final Iterator<Record> records = database.iterateType(type.getName(), true);
     while (records.hasNext()) {
       if (!(records.next() instanceof Document document))
         continue;
-      for (final String propertyName : propertyNames) {
-        final Object value = TemporalUtil.convertFromStorage(document, propertyName);
+      final DocumentType recordType = document.getType();
+      for (int i = 0; i < propertyNames.length; i++) {
+        final String propertyName = propertyNames[i];
+        // a record of a sub type that declares the property itself keeps reading it through that declaration
+        final Property own = recordType != null ? recordType.getPolymorphicPropertyIfExists(propertyName) : null;
+        final Type declared = own == null || own == resolvedNow[i] ? declaredAfter[i] : own.getType();
+        final Object value = TemporalUtil.convertFromStorage(document, propertyName, declared);
         if (value == null || IsTypedExpression.conforms(value, cypherType))
           continue;
 
-        // the refusal is what the caller has to see: an undo step that fails is attached to it, never thrown in its place. A stored
-        // record that violates the constraint is refused as CREATE PROPERTY and ALTER PROPERTY refuse one, with the kind of the
-        // constraint it violates (#12436, #12809)
-        final ValidationException refusal = new ValidationException(ValidationException.Kind.TYPE,
-            "Cannot require " + typeName + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
+        // A stored record that violates the constraint is refused as CREATE PROPERTY and ALTER PROPERTY refuse one, with the kind
+        // of the constraint it violates (#12436, #12809)
+        throw new ValidationException(ValidationException.Kind.TYPE,
+            "Cannot require " + type.getName() + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
                 + " holds " + describeStoredValue(value));
-        final DocumentType type = schema.getType(typeName);
-        for (final String bounded : ownedBounds)
-          try {
-            final Property property = type.getPropertyIfExists(bounded);
-            if (property != null) {
-              property.setMin(null);
-              property.setMax(null);
-            }
-          } catch (final RuntimeException e) {
-            refusal.addSuppressed(e);
-          }
-        for (final String undeclared : declared)
-          try {
-            if (type.existsProperty(undeclared))
-              type.dropProperty(undeclared);
-          } catch (final RuntimeException e) {
-            refusal.addSuppressed(e);
-          }
-        for (final String retyped : previous.keySet())
-          try {
-            final JSONObject old = previous.getJSONObject(retyped);
-            retypeProperty(schema, typeName, type.getProperty(retyped),
-                new DeclaredType(Type.valueOf(old.getString("type")), old.getString("of", null), true));
-          } catch (final RuntimeException e) {
-            refusal.addSuppressed(e);
-          }
-        throw refusal;
       }
     }
   }

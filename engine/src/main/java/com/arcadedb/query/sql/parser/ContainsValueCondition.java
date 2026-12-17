@@ -111,7 +111,7 @@ public class ContainsValueCondition extends BooleanExpression {
    */
   private static boolean containsValue(final Map<?, ?> map, final Object rightValue, final Database database) {
     for (final Object value : map.values()) {
-      if (value == null ? rightValue == null : QueryOperatorEquals.equals(database, value, rightValue, null))
+      if (value == null ? rightValue == null : QueryOperatorEquals.equalsAgainstConstant(database, value, rightValue, null))
         return true;
     }
     return false;

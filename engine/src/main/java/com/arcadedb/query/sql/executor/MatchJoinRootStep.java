@@ -44,7 +44,8 @@ import java.util.function.Function;
  * <p>
  * Cost: a nested-loop join, O(candidates x upstream rows). A node with no {@code type:}, {@code bucket:}, {@code rid:} or selective
  * {@code where:} has every vertex of the database as its candidates, so the {@code + JOIN} line of a plan is what to look at first when
- * such a MATCH is slow.
+ * such a MATCH is slow. When the hop from the node leads into a node the rows already bound and its walk cannot depend on the row, the
+ * planner chains a {@link MatchHashJoinStep} instead, which walks the hop once per candidate (issue #15159).
  */
 public class MatchJoinRootStep extends AbstractExecutionStep {
   private final PatternNode                                     node;

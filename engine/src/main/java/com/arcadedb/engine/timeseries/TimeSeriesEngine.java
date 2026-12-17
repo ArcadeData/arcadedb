@@ -18,6 +18,7 @@
  */
 package com.arcadedb.engine.timeseries;
 
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.simd.TimeSeriesVectorOpsProvider;
 import com.arcadedb.exception.DatabaseOperationException;
@@ -40,8 +41,8 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -65,6 +66,8 @@ public class TimeSeriesEngine implements AutoCloseable {
   private static final long FLAT_WINDOW_PER_CEILING = 2L;
   // HOW MANY TIMES A DELETE ASKS FOR THE REPLICATION SESSION BEFORE GIVING UP: THE BACKOFF OF 20 TO 500 MS PER ATTEMPT WAITS A FEW SECONDS AT MOST
   private static final int  DELETE_SESSION_ATTEMPTS = 12;
+  // HOW LONG A SHARD THREAD WAITS FOR WORK BEFORE IT ENDS: A TYPE NOBODY USES HOLDS NO THREADS (ISSUE #15590)
+  private static final long SHARD_THREAD_IDLE_SECONDS = 60L;
 
   private final DatabaseInternal       database;
   // The name the type is published under: a rename moves the files first and changes this once it is published (issue #10749)
@@ -75,7 +78,7 @@ public class TimeSeriesEngine implements AutoCloseable {
   private final long                   compactionBucketIntervalMs;
   // Value-column kinds, resolved once so the boxed append path does not rebuild them per call.
   private final byte[]                 columnKinds;
-  private final ExecutorService        shardExecutor;
+  private final ThreadPoolExecutor     shardExecutor;
   private final AtomicLong             appendCounter = new AtomicLong();
   // Shared by every shard of this type, or null when no column is dictionary-encoded (issue #5519).
   private       TimeSeriesTagDictionary tagDictionary;
@@ -123,11 +126,20 @@ public class TimeSeriesEngine implements AutoCloseable {
     this.compactionBucketIntervalMs = compactionBucketIntervalMs;
     this.shards = new TimeSeriesShard[shardCount];
     final AtomicInteger threadCounter = new AtomicInteger(0);
-    this.shardExecutor = Executors.newFixedThreadPool(shardCount, r -> {
-      final Thread t = new Thread(r, "ArcadeDB-TS-Shard-" + typeName + "-" + threadCounter.getAndIncrement());
+    this.shardExecutor = new ThreadPoolExecutor(shardCount, shardCount, SHARD_THREAD_IDLE_SECONDS, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<>(), r -> {
+      final Thread t = new Thread(() -> {
+        try {
+          r.run();
+        } finally {
+          // The thread ends, for idleness or with the pool: its contexts would stay until the next dead-thread sweep
+          DatabaseContext.INSTANCE.releaseCurrentThreadContextsIfIdle();
+        }
+      }, "ArcadeDB-TS-Shard-" + typeName + "-" + threadCounter.getAndIncrement());
       t.setDaemon(true);
       return t;
     });
+    this.shardExecutor.allowCoreThreadTimeOut(true);
 
     try {
       // One dictionary per type, resolved before the shards so every shard shares the same id space.
@@ -1907,6 +1919,11 @@ public class TimeSeriesEngine implements AutoCloseable {
         LogManager.instance().log(this, Level.WARNING, "Error closing a sealed store of superseded TimeSeries engine '%s': %s", e,
             typeName, e.getMessage());
       }
+  }
+
+  /** Test hook: how long an idle shard thread lives, applied to the threads already running too. */
+  void setShardThreadIdleTimeout(final long timeout, final TimeUnit unit) {
+    shardExecutor.setKeepAliveTime(timeout, unit);
   }
 
   private void shutdownShardExecutor() {

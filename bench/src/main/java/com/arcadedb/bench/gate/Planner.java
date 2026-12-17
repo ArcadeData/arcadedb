@@ -64,7 +64,7 @@ public final class Planner {
   }
 
   public static JSONObject plan(final Map<LineKey, List<Point>> lines, final List<TrackedIssue> issues, final BenchChanges bench) {
-    final List<Verdict> verdicts = Judge.judge(lines);
+    final List<Verdict> verdicts = Judge.judge(sinceAccepted(lines, issues));
     final Map<String, LineKey> keysById = new HashMap<>();
     for (final LineKey key : lines.keySet())
       keysById.put(key.id(), key);
@@ -77,7 +77,6 @@ public final class Planner {
     final Map<Integer, String> rendered = new HashMap<>();
     final Map<String, Integer> openByLine = new HashMap<>();
     final Map<String, Integer> openByRun = new HashMap<>();
-    final Map<String, Set<String>> accepted = new HashMap<>();
     final Map<String, Set<String>> reportedByBot = new HashMap<>();
     for (final TrackedIssue issue : sorted) {
       final Marker marker = issue.marker();
@@ -92,10 +91,7 @@ public final class Planner {
         openByRun.putIfAbsent(runKey(copy.getTrigger(), copy.getRef(), copy.getScale()), issue.number());
         for (final String id : copy.lineIds())
           openByLine.putIfAbsent(lineKey(copy.getTrigger(), id), issue.number());
-      } else if (issue.closedByMaintainer())
-        for (final String id : marker.lineIds())
-          accepted.computeIfAbsent(lineKey(marker.getTrigger(), id), k -> new HashSet<>()).add(marker.line(id).getString("baseRef", ""));
-      else
+      } else if (!issue.closedByMaintainer())
         // closed by the bot after recovering: the run it last followed is reported, even if that run is worse than the one before it
         for (final String id : marker.lineIds())
           reportedByBot.computeIfAbsent(lineKey(marker.getTrigger(), id), k -> new HashSet<>()).add(marker.line(id).getString("lastRun", ""));
@@ -132,9 +128,6 @@ public final class Planner {
         continue;
       final String tracked = lineKey(v.trigger(), v.key().id());
       if (openByLine.containsKey(tracked))
-        continue;
-      final Set<String> acceptedBases = accepted.get(tracked);
-      if (acceptedBases != null && acceptedBases.contains(v.baseline().ref()))
         continue;
       final Set<String> botRuns = reportedByBot.get(tracked);
       if (botRuns != null && botRuns.contains(v.newest().ref()))
@@ -198,6 +191,19 @@ public final class Planner {
     }
     flagOversized(actions);
     return new JSONObject().put("label", LABEL).put("actions", actions);
+  }
+
+  /**
+   * The lines as the judge has to see them: a line of an issue a maintainer closed starts at the run the issue reported, as closing it
+   * accepted the level of that run. That run then has no baseline, so it is not reported again, and the later ones are judged against it.
+   */
+  static Map<LineKey, List<Point>> sinceAccepted(final Map<LineKey, List<Point>> lines, final List<TrackedIssue> issues) {
+    final Map<LineKey, List<Point>> judged = new TreeMap<>(lines);
+    for (final TrackedIssue issue : issues)
+      if (!issue.open() && issue.closedByMaintainer())
+        judged.replaceAll((key, points) -> issue.marker().line(key.id()) == null ? points :
+            Judge.since(points, issue.marker().getTrigger(), issue.marker().getRef()));
+    return judged;
   }
 
   /**

@@ -24,7 +24,6 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
-import com.arcadedb.engine.timeseries.TimeSeriesBucket;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
@@ -33,10 +32,6 @@ import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
-import com.arcadedb.index.sparsevector.SparsePostingLog;
-import com.arcadedb.index.vector.LSMVectorIndex;
-import com.arcadedb.index.vector.LSMVectorIndexCompacted;
-import com.arcadedb.index.vector.LSMVectorIndexMutable;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.Schema;
@@ -2151,7 +2146,7 @@ public class TransactionManager {
     final List<FullTextIndexMetadata> applying = FullTextCorpusDeltas.replicatedApplyStarted(database.getSchema(), corpusDeltas);
     // The marks taken above and below are ended by the outer finally whatever throws in between (the vector pass, the wait of
     // beginPublication): one left open would count an apply in flight for the life of the process
-    LSMVectorIndex[] vectorIndexes = null;
+    PageApplyListener[] announced = null;
     try {
       // Spec 6.2: the pages the apply reached are marked for the columnar projections once it is done, whether it returns or throws
       // (a version gap, a failed write): by then they are written, synchronously and outside the flush pipeline, so a pass draining
@@ -2164,7 +2159,7 @@ public class TransactionManager {
       // The pages of the entry reach the read cache one by one and a vector index learns of its page as that page is applied, so a
       // search can find a vector whose record page the entry has not written yet, or whose record page it wrote before the page that
       // removes the vector: marked from before the first page is written to after the last one is published (issue #13369)
-      vectorIndexes = markVectorIndexesApplying(tx);
+      announced = announceApply(tx);
       pageManager.beginPublication();
       try {
         // Task 15b of #10662: counted from before the first page is written until the mark landed (the decrement is in the finally
@@ -2184,59 +2179,57 @@ public class TransactionManager {
         }
       }
     } finally {
-      if (vectorIndexes != null)
-        for (final LSMVectorIndex index : vectorIndexes)
-          index.replicatedApplyConcluded();
+      if (announced != null)
+        for (final PageApplyListener listener : announced)
+          listener.replicatedApplyConcluded();
       FullTextCorpusDeltas.replicatedApplyFinished(applying);
     }
   }
 
   /**
-   * Marks the vector indexes whose pages {@code tx} carries as applying an entry ({@link LSMVectorIndex#replicatedApplyStarted()}),
-   * before the entry writes its first page: a search of such an index reads the record of every row it answers, as it does while a
-   * commit replays into the index on the node that originated it, and a vector whose record the entry has not published (or already
-   * removed) is then no row of the answer instead of a row without properties. Pages of the compacted file are left out: a compaction
-   * adds and removes no vector. The caller ends the marks with {@link LSMVectorIndex#replicatedApplyConcluded()}, after the last page
-   * of the entry is published.
+   * Tells the listeners of the components whose pages {@code tx} carries that an entry is about to be applied
+   * ({@link PageApplyListener#replicatedApplyStarted()}), before the entry writes its first page, for the components that
+   * {@link Component#announcesPageApply() announce} it. A search of a vector index then reads the record of every row it answers, as it
+   * does while a commit replays into the index on the node that originated it, and a vector whose record the entry has not published (or
+   * already removed) is no row of the answer instead of a row without properties (issue #13369). The caller ends the announcement with
+   * {@link PageApplyListener#replicatedApplyConcluded()}, after the last page of the entry is published.
    *
-   * @return the indexes marked, or null when the entry carries no page of a vector index (the steady state of every other workload,
-   * which allocates nothing)
+   * @return the listeners told, or null when there is none (the steady state of most workloads, which allocates nothing)
    */
-  private LSMVectorIndex[] markVectorIndexesApplying(final WALFile.WALTransaction tx) {
+  private PageApplyListener[] announceApply(final WALFile.WALTransaction tx) {
     if (Thread.currentThread().equals(ownWALReplayThread))
       // the replay of this database's own WAL runs inside the open, before any search can
       return null;
-    LSMVectorIndex[] marked = null;
+    PageApplyListener[] announced = null;
     int count = 0;
     for (final WALFile.WALPage page : tx.pages) {
-      if (!(database.getSchema().getFileByIdIfExists(page.fileId) instanceof LSMVectorIndexMutable vectorMutable))
+      final Component component = database.getSchema().getFileByIdIfExists(page.fileId);
+      if (component == null || !component.announcesPageApply())
         continue;
-      final LSMVectorIndex index = vectorMutable.getMainIndex();
-      if (index == null)
+      final PageApplyListener listener = component.getPageApplyListener();
+      if (listener == null)
         continue;
-      if (marked == null)
-        marked = new LSMVectorIndex[tx.pages.length];
+      if (announced == null)
+        announced = new PageApplyListener[tx.pages.length];
       boolean known = false;
       for (int i = 0; i < count && !known; i++)
-        known = marked[i] == index;
+        known = announced[i] == listener;
       if (!known)
-        marked[count++] = index;
+        announced[count++] = listener;
     }
-    if (marked == null)
+    if (announced == null)
       return null;
-    if (count < marked.length)
-      marked = Arrays.copyOf(marked, count);
-    // Marked only once every index is collected: a lookup that throws part-way leaves no mark the caller cannot see to end
-    for (final LSMVectorIndex index : marked)
-      index.replicatedApplyStarted();
-    return marked;
+    if (count < announced.length)
+      announced = Arrays.copyOf(announced, count);
+    // Told only once every listener is collected: a lookup that throws part-way leaves no start the caller cannot see to end
+    for (final PageApplyListener listener : announced)
+      listener.replicatedApplyStarted();
+    return announced;
   }
 
   /** The columnar manager of the database when a mark can reach a projection or a watched file, null otherwise. */
   private ColumnarIndexManager columnarMarkTarget() {
-    if (!(database instanceof LocalDatabase local))
-      return null;
-    final ColumnarIndexManager columnar = local.getColumnarIndexManager();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
     return columnar != null && columnar.hasMarkTargets() ? columnar : null;
   }
 
@@ -2280,11 +2273,10 @@ public class TransactionManager {
     // fold, every page of the entry would already be at or beyond its target version, so nothing could advance.
     boolean versionAdvanced = false;
     boolean involveDictionary = false;
-    List<SparsePostingLog> appliedPostingLogs = null;
-    // The pages of each dense vector index the entry wrote: decoded once the whole entry is applied, as the postings are, so a
-    // search does not answer a vector before the page of its record is there (issue #13323), and in page order, not in the order
-    // of the entry, so a live entry is never applied after the tombstone that supersedes it (issue #13216)
-    Map<LSMVectorIndex, List<MutablePage>> appliedVectorPages = null;
+    // The listeners of the pages the entry wrote, in the order they are told: once the whole entry is applied, so a commit's postings
+    // reach the memtables together (issue #11257) and a search does not answer a vector before the page of its record is there (issue
+    // #13323)
+    List<AppliedListener> appliedListeners = null;
 
     final int dictionaryId =
         database.getSchema().getDictionary() != null ? database.getSchema().getDictionary().file.getFileId() : -1;
@@ -2520,36 +2512,12 @@ public class TransactionManager {
         if (component != null) {
           component.updatePageCount(modifiedPage.pageId.getPageNumber() + 1);
 
-          // For LSMVectorIndex, incrementally update VectorLocationIndex during replication
-          // to keep in-memory metadata synchronized with replicated pages.
-          if (component instanceof SparsePostingLog postingLog) {
-            // Decoded once the whole entry is applied, so a commit's postings reach the memtables together (issue #11257)
-            if (appliedPostingLogs == null)
-              appliedPostingLogs = new ArrayList<>(2);
-            if (!appliedPostingLogs.contains(postingLog))
-              appliedPostingLogs.add(postingLog);
-          } else if (component instanceof TimeSeriesBucket timeSeriesBucket) {
-            // A replay can rewrite a page at its SAME version (the torn-write repair above), so a tag summary cached
-            // for that version may describe bytes the page no longer holds (issue #8574). A strictly newer version
-            // needs nothing: the summary is keyed on the version it was built from.
-            if (txPage.currentPageVersion == page.getVersion())
-              timeSeriesBucket.invalidatePageTagSummary(modifiedPage.pageId.getPageNumber());
-          } else if (component instanceof LSMVectorIndexMutable) {
-            final LSMVectorIndexMutable vectorMutable =
-                (LSMVectorIndexMutable) component;
-            final LSMVectorIndex mainIndex = vectorMutable.getMainIndex();
-            if (mainIndex != null) {
-              appliedVectorPages = addAppliedVectorPage(appliedVectorPages, mainIndex, modifiedPage);
-            } else {
-              LogManager.instance().log(this, Level.WARNING,
-                  "LSMVectorIndexMutable has null mainIndex for fileId=%d", null, txPage.fileId);
-            }
-          } else if (component instanceof LSMVectorIndexCompacted) {
-            final LSMVectorIndex mainIndex =
-                (LSMVectorIndex) ((LSMVectorIndexCompacted) component).getMainComponent();
-            if (mainIndex != null) {
-              appliedVectorPages = addAppliedVectorPage(appliedVectorPages, mainIndex, modifiedPage);
-            }
+          final PageApplyListener listener = component.getPageApplyListener();
+          if (listener != null) {
+            listener.pageApplied(modifiedPage, txPage.currentPageVersion == page.getVersion());
+            if (appliedListeners == null)
+              appliedListeners = new ArrayList<>(2);
+            addAppliedPage(appliedListeners, listener, modifiedPage);
           }
         }
 
@@ -2605,13 +2573,9 @@ public class TransactionManager {
         FullTextCorpusDeltas.applyReplicated(database.getSchema(), corpusDeltas);
     }
 
-    if (appliedPostingLogs != null)
-      for (final SparsePostingLog postingLog : appliedPostingLogs)
-        postingLog.onPagesApplied();
-
-    if (appliedVectorPages != null)
-      for (final Map.Entry<LSMVectorIndex, List<MutablePage>> applied : appliedVectorPages.entrySet())
-        applied.getKey().applyReplicatedPageUpdates(applied.getValue(), !recovery);
+    if (appliedListeners != null)
+      for (final AppliedListener applied : appliedListeners)
+        applied.listener.entryApplied(applied.pages, recovery);
 
     if (involveDictionary) {
       try {
@@ -2627,13 +2591,29 @@ public class TransactionManager {
     return (changed ? APPLIED_PAGES : 0) | (versionAdvanced ? APPLIED_NEW_CONTENT : 0);
   }
 
-  /** Records a page of a dense vector index an entry applied, decoded into the index once the whole entry is applied. */
-  private static Map<LSMVectorIndex, List<MutablePage>> addAppliedVectorPage(Map<LSMVectorIndex, List<MutablePage>> appliedVectorPages,
-      final LSMVectorIndex index, final MutablePage page) {
-    if (appliedVectorPages == null)
-      appliedVectorPages = new LinkedHashMap<>(2);
-    appliedVectorPages.computeIfAbsent(index, k -> new ArrayList<>(2)).add(page);
-    return appliedVectorPages;
+  /** A listener of the pages one entry wrote, with those pages when it needs them. */
+  private record AppliedListener(PageApplyListener listener, List<MutablePage> pages) {
+  }
+
+  /** Records a page an entry applied under its listener, adding the listener at its {@link PageApplyListener#applyOrder() rank}. */
+  private static void addAppliedPage(final List<AppliedListener> appliedListeners, final PageApplyListener listener,
+      final MutablePage page) {
+    AppliedListener applied = null;
+    // From the last one: the pages of a file mostly follow each other
+    for (int i = appliedListeners.size() - 1; i >= 0 && applied == null; i--)
+      if (appliedListeners.get(i).listener == listener)
+        applied = appliedListeners.get(i);
+
+    if (applied == null) {
+      applied = new AppliedListener(listener, listener.needsAppliedPages() ? new ArrayList<>(2) : List.of());
+      int position = appliedListeners.size();
+      while (position > 0 && appliedListeners.get(position - 1).listener.applyOrder() > listener.applyOrder())
+        --position;
+      appliedListeners.add(position, applied);
+    }
+
+    if (listener.needsAppliedPages())
+      applied.pages.add(page);
   }
 
   public void kill() {
@@ -3276,9 +3256,7 @@ public class TransactionManager {
 
   /** The columnar recovery set of the database persisted (or nothing to persist): false when it could not be written. */
   private boolean persistColumnarRecoverySet() {
-    if (!(database instanceof LocalDatabase local))
-      return true;
-    final ColumnarIndexManager columnar = local.getColumnarIndexManager();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
     return columnar == null || columnar.persistRecoverySet();
   }
 
