@@ -1,7 +1,7 @@
 # Engine architecture improvements: phased design
 
 Date: 2026-12-15
-Status: approved 2026-12-16, tracked by #15594
+Status: approved 2026-12-16, tracked by #15594; amended 2026-12-17: every phase in 27.1.1, the vector delta work parked
 Scope: `engine` module, plus delegating methods in `server` and `ha-raft` and one test in `census`
 
 Line numbers refer to `main` at `2c36c055c0` and will drift. Use the class and method names.
@@ -34,7 +34,6 @@ The purpose was proposed during the design conversation and not contradicted; it
 
 - A refactoring PR that also changes behavior, so that a regression cannot be attributed.
 - New abstractions sitting beside the old type checks instead of replacing them.
-- Vector work (#13737, #13954, #14413, PR #15132) delayed or rebased because of this plan.
 
 ## Approaches considered
 
@@ -45,6 +44,9 @@ The purpose was proposed during the design conversation and not contradicted; it
 | 3. Pilot on one index type, then repeat | Tests the interfaces early; old and new dispatch coexist for longer |
 
 The maintainer chose approach 1, and chose to split `LSMVectorIndex` only **after** the vector work in flight lands.
+
+On 2026-12-17 the maintainer moved every phase to 27.1.1 and parked the vector delta segments (#13954, #14413, PR #14312): a soak
+showed 12% to 13.5% fewer operations with no clear heap gain. They no longer block the split, which starts from today's code.
 
 ## Rules for every issue
 
@@ -89,7 +91,7 @@ no longer exists. The census asserts that the scan still reaches each of the fou
 
 Done when: the test passes on `main`, and a probe class with a forbidden dependency makes it fail.
 
-## Phase 1: Boundaries (1.2 and 1.3 in 27.1.1, 1.1 in 27.2.1)
+## Phase 1: Boundaries (27.1.1)
 
 1.1 and 1.2 do not wait for the vector work, but they touch `LSMVectorIndex`. Their edits there are limited to exposing existing
 methods through the new interfaces: no method is moved, renamed or reformatted. If a vector PR is ready at the same time, it
@@ -149,7 +151,7 @@ wrappers already delegate. They call it directly; no new method is needed. Casts
 
 Done when: no call site casts only for these two reads, and a test reaches the manager through each of the two wrappers.
 
-## Phase 2: Threads (2.1 in 27.1.1, 2.2 in 27.2.1)
+## Phase 2: Threads (27.1.1)
 
 ### 2.1 Time-series shard threads
 
@@ -160,7 +162,7 @@ locks while they wait for shard tasks, so sharing adds a deadlock risk, and clos
 
 Done when: a test shows that an idle type ends up with no shard threads and serves the next query correctly.
 
-### 2.2 Vector inactivity timers (after the vector work)
+### 2.2 Vector inactivity timers
 
 Today each vector index that arms an inactivity rebuild creates its own `Timer` thread.
 
@@ -172,7 +174,7 @@ Done when: many indexes with armed timers use only the scheduler's threads, and 
 
 ## Phase 3: Split `LSMVectorIndex` (placeholder)
 
-Starts when #13737, #13954, #14413 and PR #15132 are closed or merged, and 1.1, 1.2 and 2.2 are merged. It gets its own design.
+Starts when 1.1, 1.2 and 2.2 are merged. It gets its own design.
 
 Expected order, one PR each: rebuild scheduling, graph building, quantization, delta buffer, search. The locks stay in the
 main class until the end.
@@ -193,13 +195,13 @@ The parent carries `parent-issue`; the others are its sub-issues. All carry `eng
 | P | #15594 | Engine architecture: boundaries, threads and large classes | parent-issue, enhancement | none | |
 | 0.1 | #15585 | openCypher: an optimizer failure is swallowed and EXPLAIN reports it as an unsupported pattern | bug, opencypher, observability | 27.1.1 | |
 | 0.2 | #15586 | Census: engine packages must not gain new layering violations | enhancement | 27.1.1 | |
-| 1.1 | #15587 | WAL apply: components react to applied pages instead of type checks in TransactionManager | enhancement, storage | 27.2.1 | |
+| 1.1 | #15587 | WAL apply: components react to applied pages instead of type checks in TransactionManager | enhancement, storage | 27.1.1 | |
 | 1.2 | #15588 | Commit replay: batch replay on IndexInternal instead of LSMVectorIndex checks | enhancement, vector | 27.1.1 | |
 | 1.3 | #15589 | Read the columnar index manager and the fence state without casting to LocalDatabase | enhancement, facets | 27.1.1 | |
 | 2.1 | #15590 | Time-series: idle shard threads should end | enhancement, timeseries, concurrency | 27.1.1 | |
-| 2.2 | #15591 | Vector: one shared scheduler for inactivity rebuilds | enhancement, vector, concurrency | 27.2.1 | #13737, #13954, #14413, PR #15132 |
-| 3 | #15592 | Split LSMVectorIndex (design first) | enhancement, vector | none | 1.1, 1.2, 2.2 and the vector work |
-| 4 | #15593 | Converge the two openCypher execution paths (design first) | enhancement, opencypher | none | 0.1 released |
+| 2.2 | #15591 | Vector: one shared scheduler for inactivity rebuilds | enhancement, vector, concurrency | 27.1.1 | |
+| 3 | #15592 | Split LSMVectorIndex (design first) | enhancement, vector | 27.1.1 | 1.1, 1.2, 2.2 |
+| 4 | #15593 | Converge the two openCypher execution paths (design first) | enhancement, opencypher | 27.1.1 | 0.1 released |
 
 Each issue body is its section above plus the rules for every issue. Severity labels are left to the maintainer.
 

@@ -41,6 +41,7 @@ import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PaginatedComponent;
@@ -171,7 +172,7 @@ import java.util.stream.IntStream;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class LSMVectorIndex implements Index, IndexInternal {
+public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   public static final  String            FILE_EXT        = "lsmvecidx";
   public static final  int               CURRENT_VERSION = 0;
   public static final  int               DEF_PAGE_SIZE   = 262_144;
@@ -12759,6 +12760,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * call must be paired with one {@link #replicatedApplyConcluded()} in a finally: a mark left open keeps
    * {@link #hasReplicatedApplyInFlight()} true for the life of the process.
    */
+  @Override
   public void replicatedApplyStarted() {
     replicatedAppliesInFlight.incrementAndGet();
   }
@@ -12767,6 +12769,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Ends the mark of {@link #replicatedApplyStarted()}, once the last page of the entry is published or the apply failed. Called from
    * the finally that pairs it with the start.
    */
+  @Override
   public void replicatedApplyConcluded() {
     replicatedAppliesInFlight.decrementAndGet();
   }
@@ -16231,6 +16234,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   public void applyReplicatedPageUpdate(final MutablePage page) {
     applyReplicatedPageUpdate(page, true);
+  }
+
+  @Override
+  public boolean needsAppliedPages() {
+    return true;
+  }
+
+  /** After the posting logs of the sparse indexes. */
+  @Override
+  public int applyOrder() {
+    return 1;
+  }
+
+  @Override
+  public void entryApplied(final List<MutablePage> pages, final boolean recovery) {
+    applyReplicatedPageUpdates(pages, !recovery);
   }
 
   /**
