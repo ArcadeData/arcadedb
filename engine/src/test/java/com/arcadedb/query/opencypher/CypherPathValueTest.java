@@ -23,7 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Path values and path functions: nodes(), relationships(), length(), path combination, path procedures and path direction after WITH.
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or the comment above it carries.
  */
 class CypherPathValueTest {
   /**
@@ -454,20 +454,20 @@ class CypherPathValueTest {
     void pathFunctionsRefuseANonPath() {
       for (final String function : new String[] { "nodes", "relationships", "length" })
         assertThatThrownBy(() -> single("RETURN " + function + "({a: 1}) AS x"))
-            .isInstanceOf(CommandSemanticException.class)
+            .isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("PATH");
 
       // a list is not a path either, even a one-element list of a node, which used to read as a zero-length path
       assertThatThrownBy(() -> single("MATCH (n:City {name: 'A'}) RETURN length([n]) AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("PATH");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("PATH");
       assertThatThrownBy(() -> single("MATCH (n:City {name: 'A'}) RETURN nodes([n]) AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("PATH");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("PATH");
       assertThatThrownBy(() -> single("MATCH p = (:City {name: 'A'})-[:ROAD]->() RETURN apoc.path.slice(p, 'one') AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("INTEGER");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("INTEGER");
 
       // a {_type: 'path'} map whose counts do not make a path is not one
       assertThatThrownBy(() -> single("MATCH (n:City {name: 'A'}) RETURN nodes({_type: 'path', nodes: [n, n], relationships: []}) AS x"))
-          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("PATH");
+          .isInstanceOf(TypeMismatchException.class).hasMessageContaining("PATH");
 
       // length() of a string keeps answering its length, as it always has
       assertThat(single("RETURN length('abc') AS l").<Long>getProperty("l")).isEqualTo(3L);
@@ -743,7 +743,7 @@ class CypherPathValueTest {
     @Test
     void aNonPathArgumentIsStillRefused() {
       assertThatThrownBy(() -> single("RETURN path.elements(1) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("PATH");
     }
 
@@ -866,6 +866,109 @@ class CypherPathValueTest {
       assertThat((List<Object>) row.<List<Object>>getProperty("pathNodeIds")).containsExactly(129, 128);
       assertThat((List<Object>) row.<List<Object>>getProperty("pathRelationshipIds")).containsExactly(420);
       assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  // Regression: #14182
+  /**
+   * {@code CREATE p = (a:A {num: 1})} binds the path variable to the one-node path, as a pattern with a relationship does and as
+   * Neo4j does, instead of leaving it null.
+   */
+  @Nested
+  class SingleNodeCreatePath extends TestHelper {
+    @Test
+    void singleNodePathIsBound() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "CREATE p = (a:A {num: 1}) RETURN p, length(p) AS len, nodes(p) AS ns, a")) {
+          final Result row = rs.next();
+          final Object p = row.getProperty("p");
+          assertThat(p).isInstanceOf(TraversalPath.class);
+          final TraversalPath path = (TraversalPath) p;
+          assertThat(path.length()).isEqualTo(0);
+          final Vertex a = row.getProperty("a");
+          assertThat(path.getStartVertex().getIdentity()).isEqualTo(a.getIdentity());
+          assertThat(row.<Number>getProperty("len").longValue()).isEqualTo(0L);
+          final List<?> nodes = row.getProperty("ns");
+          assertThat(nodes).hasSize(1);
+          assertThat(((Vertex) nodes.getFirst()).getIdentity()).isEqualTo(a.getIdentity());
+          assertThat(rs.hasNext()).isFalse();
+        }
+      });
+    }
+
+    @Test
+    void singleNodePathIsBoundThroughWith() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "CREATE p = (a:A {num: 2}) WITH p RETURN size(nodes(p)) AS n")) {
+          assertThat(rs.next().<Number>getProperty("n").longValue()).isEqualTo(1L);
+        }
+      });
+    }
+
+    @Test
+    void singleNodePathIsBoundPerUnwoundRow() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "UNWIND [1, 2, 3] AS i CREATE p = (:A {num: i}) RETURN length(p) AS len, nodes(p)[0].num AS num ORDER BY num")) {
+          for (int i = 1; i <= 3; i++) {
+            final Result row = rs.next();
+            assertThat(row.<Number>getProperty("len").longValue()).isEqualTo(0L);
+            assertThat(row.<Number>getProperty("num").intValue()).isEqualTo(i);
+          }
+          assertThat(rs.hasNext()).isFalse();
+        }
+      });
+    }
+
+    @Test
+    void pathWithRelationshipIsStillBound() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "CREATE p = (a:A {num: 3})-[:R]->(b:A {num: 4}) RETURN length(p) AS len")) {
+          assertThat(rs.next().<Number>getProperty("len").longValue()).isEqualTo(1L);
+        }
+      });
+    }
+  }
+
+  /** What a SET writes is visible through a path bound before it. */
+  @Nested
+  class WritesSeenThroughPath extends TestHelper {
+    // Regression: #10890
+    @Test
+    void foreachSetIsVisibleThroughExistingPathBinding() {
+      command("CREATE (:Item {id: 1, value: 10})");
+
+      final List<Result> rows = command(
+          "MATCH p = (n:Item {id: 1}) FOREACH (item IN nodes(p) | SET item.value = 20) RETURN [item IN nodes(p) | item.value] AS values");
+      assertThat(rows).hasSize(1);
+      assertThat((List<Object>) rows.getFirst().getProperty("values")).containsExactly(20L);
+
+      final List<Result> after = command("MATCH (n:Item {id: 1}) RETURN n.value AS value");
+      assertThat(((Number) after.getFirst().getProperty("value")).intValue()).isEqualTo(20);
+    }
+
+    // Regression: #10890
+    @Test
+    void setIsVisibleThroughExistingPathBindingAndRelationships() {
+      command("CREATE (:Item {id: 1, value: 10})-[:REL {w: 1}]->(:Item {id: 2, value: 10})");
+
+      final List<Result> rows = command(
+          "MATCH p = (a:Item {id: 1})-[r:REL]->(b:Item) SET a.value = 30, b.value = 40, r.w = 5 "
+              + "RETURN [x IN nodes(p) | x.value] AS values, [x IN relationships(p) | x.w] AS ws");
+      assertThat(rows).hasSize(1);
+      assertThat((List<Object>) rows.getFirst().getProperty("values")).containsExactly(30L, 40L);
+      assertThat((List<Object>) rows.getFirst().getProperty("ws")).containsExactly(5L);
+    }
+
+    private List<Result> command(final String query) {
+      final List<Result> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(rs.next());
+        }
+      });
+      return rows;
     }
   }
 }

@@ -3721,7 +3721,7 @@ function showTypeDetail(typeName) {
   });
 
   let catLabel = row.type == "vertex" ? "Vertex" : (row.type == "edge" ? "Edge" : (row.type == "t" ? "TimeSeries" : "Document"));
-  let catColor = row.type == "vertex" ? "#3b82f6" : (row.type == "edge" ? "#f97316" : (row.type == "t" ? "#ec4899" : "#22c55e"));
+  let catColor = row.type == "vertex" ? "#1d4ed8" : (row.type == "edge" ? "#c2410c" : (row.type == "t" ? "#be185d" : "#15803d"));
 
   let html = "";
   html += "<div class='d-flex align-items-center gap-3 mb-3'>";
@@ -3929,12 +3929,14 @@ function showTypeDetail(typeName) {
   $("#dbTypeDetail").html(html);
 }
 
+// The badges (and the graph nodes that reuse these colors) carry white text, so every entry must keep at least the
+// WCAG AA 4.5:1 contrast against #fff (issue #15369). test/badge-contrast.test.js checks each one.
 var sidebarBadgeColors = {
-  vertex:   ["#3b82f6", "#0ea5e9", "#6366f1", "#8b5cf6", "#06b6d4", "#2563eb", "#4f46e5", "#0284c7"],
-  edge:     ["#f97316", "#f59e0b", "#ef4444", "#e11d48", "#ea580c", "#d97706", "#dc2626", "#be123c"],
-  document: ["#22c55e", "#10b981", "#14b8a6", "#059669", "#16a34a", "#0d9488", "#15803d", "#047857"],
-  materializedView: ["#a855f7", "#9333ea", "#7c3aed", "#8b5cf6", "#a78bfa", "#7c3aed", "#6d28d9", "#c084fc"],
-  timeseries: ["#ec4899", "#db2777", "#be185d", "#f472b6", "#e879a8", "#d946ef", "#c026d3", "#a21caf"]
+  vertex:   ["#1d4ed8", "#0369a1", "#4f46e5", "#7c3aed", "#0e7490", "#1e40af", "#4338ca", "#075985"],
+  edge:     ["#c2410c", "#b45309", "#dc2626", "#be123c", "#9a3412", "#92400e", "#b91c1c", "#9f1239"],
+  document: ["#15803d", "#047857", "#0f766e", "#065f46", "#166534", "#115e59", "#14532d", "#064e3b"],
+  materializedView: ["#9333ea", "#7e22ce", "#7c3aed", "#6d28d9", "#a21caf", "#5b21b6", "#6b21a8", "#86198f"],
+  timeseries: ["#be185d", "#9d174d", "#a21caf", "#86198f", "#831843", "#c026d3", "#701a75", "#be123c"]
 };
 
 function populateQuerySidebar() {
@@ -4263,7 +4265,7 @@ function displayDatabaseSettings() {
             title: "Value",
             width: "20%",
             render: function (data, type, row) {
-              return "<a href='#'" + studioAction("updateDatabaseSetting", [String(row[0]), String(row[1])]) + " style='color: green;'><b>" + escapeHtml(data) + "</b></a>";
+              return "<a href='#'" + studioAction("updateDatabaseSetting", [String(row[0]), String(row[1])]) + " class='studio-text-success'><b>" + escapeHtml(data) + "</b></a>";
             },
           },
           { title: "Description", width: "33%", render: renderEscaped },
