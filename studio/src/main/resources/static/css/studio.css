@@ -260,15 +260,20 @@ a:visited {
 
 /* Graph toolbar: spaced, evenly sized buttons in three groups (view | selection | import/export) */
 #tab-graph .navbar-nav {
-  flex-direction: row;
-  align-items: center;
   gap: 6px;
 }
 #tab-graph .navbar-nav > .nav-item {
   margin: 0;
 }
-#tab-graph .navbar-nav > .nav-item.toolbar-group-start {
-  margin-left: 10px;
+/* Below lg the navbar collapses and Bootstrap stacks the menu in a column: leave that alone. */
+@media (min-width: 992px) {
+  #tab-graph .navbar-nav {
+    flex-direction: row;
+    align-items: center;
+  }
+  #tab-graph .navbar-nav > .nav-item.toolbar-group-start {
+    margin-left: 10px;
+  }
 }
 #tab-graph .navbar-nav .nav-item > .btn-secondary {
   display: inline-flex;
