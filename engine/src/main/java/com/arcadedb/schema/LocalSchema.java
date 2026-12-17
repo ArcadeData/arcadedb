@@ -1113,7 +1113,7 @@ public class LocalSchema implements Schema {
 
     // The same for the indexes, and for the same reason: nothing reaches them through the schema any more, and
     // LocalDatabase releases only what the schema still lists on close and drop, so without this nobody ever would
-    // (issue #8310). An LSMVectorIndex keeps an inactivity rebuild timer - a thread of its own - that any write arms,
+    // (issue #8310). An LSMVectorIndex keeps an inactivity rebuild timer that any write arms,
     // and the retired instance used to wake up when it expired and run a full graph build: against the live
     // database, holding the JVM-wide rebuild permit and persisting a graph file its successor owns too, or against
     // a database closed in between. Retired, never closed or released: the files are shared with the instance that
