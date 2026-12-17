@@ -89,7 +89,7 @@ no longer exists. The census asserts that the scan still reaches each of the fou
 
 Done when: the test passes on `main`, and a probe class with a forbidden dependency makes it fail.
 
-## Phase 1: Boundaries (27.2.1)
+## Phase 1: Boundaries (1.2 and 1.3 in 27.1.1, 1.1 in 27.2.1)
 
 1.1 and 1.2 do not wait for the vector work, but they touch `LSMVectorIndex`. Their edits there are limited to exposing existing
 methods through the new interfaces: no method is moved, renamed or reformatted. If a vector PR is ready at the same time, it
@@ -149,7 +149,7 @@ wrappers already delegate. They call it directly; no new method is needed. Casts
 
 Done when: no call site casts only for these two reads, and a test reaches the manager through each of the two wrappers.
 
-## Phase 2: Threads (27.2.1)
+## Phase 2: Threads (2.1 in 27.1.1, 2.2 in 27.2.1)
 
 ### 2.1 Time-series shard threads
 
@@ -194,9 +194,9 @@ The parent carries `parent-issue`; the others are its sub-issues. All carry `eng
 | 0.1 | #15585 | openCypher: an optimizer failure is swallowed and EXPLAIN reports it as an unsupported pattern | bug, opencypher, observability | 27.1.1 | |
 | 0.2 | #15586 | Census: engine packages must not gain new layering violations | enhancement | 27.1.1 | |
 | 1.1 | #15587 | WAL apply: components react to applied pages instead of type checks in TransactionManager | enhancement, storage | 27.2.1 | |
-| 1.2 | #15588 | Commit replay: batch replay on IndexInternal instead of LSMVectorIndex checks | enhancement, vector | 27.2.1 | |
-| 1.3 | #15589 | Read the columnar index manager and the fence state without casting to LocalDatabase | enhancement, facets | 27.2.1 | |
-| 2.1 | #15590 | Time-series: idle shard threads should end | enhancement, timeseries, concurrency | 27.2.1 | |
+| 1.2 | #15588 | Commit replay: batch replay on IndexInternal instead of LSMVectorIndex checks | enhancement, vector | 27.1.1 | |
+| 1.3 | #15589 | Read the columnar index manager and the fence state without casting to LocalDatabase | enhancement, facets | 27.1.1 | |
+| 2.1 | #15590 | Time-series: idle shard threads should end | enhancement, timeseries, concurrency | 27.1.1 | |
 | 2.2 | #15591 | Vector: one shared scheduler for inactivity rebuilds | enhancement, vector, concurrency | 27.2.1 | #13737, #13954, #14413, PR #15132 |
 | 3 | #15592 | Split LSMVectorIndex (design first) | enhancement, vector | none | 1.1, 1.2, 2.2 and the vector work |
 | 4 | #15593 | Converge the two openCypher execution paths (design first) | enhancement, opencypher | none | 0.1 released |
