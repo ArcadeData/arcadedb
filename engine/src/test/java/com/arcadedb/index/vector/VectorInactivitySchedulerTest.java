@@ -70,10 +70,16 @@ class VectorInactivitySchedulerTest extends TestHelper {
     LSMVectorIndex.acquireAllRebuildPermitsForTest();
     try {
       write("Doc", 50);
-      Thread.sleep(WINDOW_MS * 4L);
+      // From here on the window is over for every task that fires, so the next one to fire asks for a permit
+      Thread.sleep(WINDOW_MS * 2L);
+      Awaitility.await("armed").atMost(SETTLE).until(index::isInactivityRebuildArmed);
+      final Object asking = index.armedInactivityTaskForTest();
+      Awaitility.await("it found no permit and armed another").atMost(SETTLE).until(() -> {
+        final Object armed = index.armedInactivityTaskForTest();
+        return armed != null && armed != asking;
+      });
 
       assertThat(index.getStats().get("mutationsSinceRebuild")).as("no permit, no build").isEqualTo(50L);
-      Awaitility.await("armed for another window").atMost(SETTLE).until(index::isInactivityRebuildArmed);
     } finally {
       LSMVectorIndex.releaseAllRebuildPermitsForTest();
     }
@@ -159,7 +165,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
         write("Doc", 50);
         assertThat(building.await(2, TimeUnit.MINUTES)).as("the build started").isTrue();
         write("Doc", 1);
-        Thread.sleep(WINDOW_MS * 4L);
+        Awaitility.await("the late window ends").atMost(SETTLE).until(index::inactivityWindowEndedDuringBuildForTest);
 
         assertThat(builds.get()).as("one build at a time").isEqualTo(1);
         Awaitility.await("the late write is still waiting").atMost(SETTLE).until(index::isInactivityRebuildArmed);

@@ -747,8 +747,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   /** Whether the build of a small graph started by {@link #startInactivityBuild()} is running. One at a time for an index. */
   private final AtomicBoolean inactivityBuildRunning = new AtomicBoolean();
 
-  /** A window ended while {@link #inactivityBuildRunning} was set: the build looks at what is pending as soon as it ends. */
-  private final AtomicBoolean inactivityWindowEndedDuringBuild = new AtomicBoolean();
+  /**
+   * A window ended while {@link #inactivityBuildRunning} was set: the build looks at what is pending as soon as it ends. Written inside
+   * the instance monitor.
+   */
+  private volatile boolean inactivityWindowEndedDuringBuild;
 
   /** Test-only hook, null by default: runs on the thread of an inactivity build, right before it builds. */
   private volatile Runnable beforeInactivityBuildForTest;
@@ -17769,13 +17772,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       return;
     }
 
-    // The build this index started at an earlier window is still running, so what is pending now is for the next one. The
-    // build asks again when it ends; armed as well, in case it ended between the two lines below.
-    if (inactivityBuildRunning.get()) {
-      inactivityWindowEndedDuringBuild.set(true);
-      armInactivityRebuild(timeoutMs);
+    // The build this index started at an earlier window is still running, so what is pending now is for the next one
+    if (leaveToRunningInactivityBuild(timeoutMs))
       return;
-    }
 
     // Only rebuild if there are enough pending mutations to justify a full O(N) rebuild (issue #6496). Staying
     // disarmed on a "no" is deliberate: nothing about the answer changes until the next mutation, and that
@@ -17804,6 +17803,31 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           "Skipping inactivity rebuild for index %s: another rebuild is already in progress, will retry in %d ms",
           indexName, timeoutMs);
       armInactivityRebuild(timeoutMs);
+    }
+  }
+
+  /**
+   * Leaves a window that ended during the build of this index to that build, which looks at what is pending as soon as it ends. One step
+   * with {@link #endInactivityBuild()}: a build that ended between the check and the mark would miss the mark, and what is pending would
+   * wait for another window.
+   *
+   * @return false when no build is running, so the caller decides by itself
+   */
+  private synchronized boolean leaveToRunningInactivityBuild(final int timeoutMs) {
+    if (!inactivityBuildRunning.get())
+      return false;
+    inactivityWindowEndedDuringBuild = true;
+    armInactivityRebuild(timeoutMs);
+    return true;
+  }
+
+  /** The other half of {@link #leaveToRunningInactivityBuild}. */
+  private synchronized void endInactivityBuild() {
+    inactivityBuildRunning.set(false);
+    if (inactivityWindowEndedDuringBuild) {
+      inactivityWindowEndedDuringBuild = false;
+      cancelInactivityRebuildTimer();
+      armInactivityRebuild(1);
     }
   }
 
@@ -17862,20 +17886,20 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // read (a closing database, say) throws an AssertionError
       logInactivityRebuildError(e);
     } finally {
-      inactivityBuildRunning.set(false);
+      // The permit first: the check that the end of the build may ask for needs one
       REBUILD_SEMAPHORE.release();
+      endInactivityBuild();
     }
-
-    if (inactivityWindowEndedDuringBuild.getAndSet(false))
-      synchronized (this) {
-        cancelInactivityRebuildTimer();
-        armInactivityRebuild(1);
-      }
   }
 
   /** Test-only: whether a window ended during the build that is running. */
   boolean inactivityWindowEndedDuringBuildForTest() {
-    return inactivityWindowEndedDuringBuild.get();
+    return inactivityWindowEndedDuringBuild;
+  }
+
+  /** Test-only: the task that is armed, to tell it from the one that replaces it. */
+  Object armedInactivityTaskForTest() {
+    return inactivityRebuildTask;
   }
 
   void setBeforeInactivityBuildForTest(final Runnable hook) {
