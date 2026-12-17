@@ -54,6 +54,7 @@ import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
@@ -288,6 +289,11 @@ class SQLMethodTransformTest {
 
       @Override
       public TransactionManager getTransactionManager() {
+        return null;
+      }
+
+      @Override
+      public ColumnarIndexManager getColumnarIndexManager() {
         return null;
       }
 

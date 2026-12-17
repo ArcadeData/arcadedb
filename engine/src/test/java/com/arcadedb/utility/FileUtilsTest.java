@@ -872,6 +872,40 @@ class FileUtilsTest {
   }
 
   /**
+   * Issue #14337: the sweep matches the staging name {@code atomicWriteFile} really creates (the JDK's own
+   * {@code createTempFile} naming, not a hand-written imitation of it), for the named targets only, and leaves the targets
+   * themselves and every other file in place.
+   */
+  @Test
+  void deleteAtomicWriteLeftoversDeletesOnlyTheStagingFilesOfTheNamedTargets(@TempDir final Path dir) throws IOException {
+    final Path target = Files.writeString(dir.resolve("schema.json"), "{}");
+    final Path other = Files.writeString(dir.resolve("other.json"), "{}");
+    final Path staged = Files.createTempFile(dir, "schema.json.", ".tmp");
+    final Path stagedOfOther = Files.createTempFile(dir, "other.json.", ".tmp");
+    final Path unrelated = Files.writeString(dir.resolve("schema.json.backup.tmp"), "x");
+
+    assertThat(FileUtils.isAtomicWriteLeftoverOf(staged.getFileName().toString(), "schema.json")).isTrue();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json.tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json..tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("xschema.json.1.tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json.1.2.tmp", "schema.json")).isFalse();
+
+    assertThat(FileUtils.deleteAtomicWriteLeftovers(dir.toFile(), "schema.json")).isEqualTo(1);
+
+    assertThat(staged).doesNotExist();
+    assertThat(target).exists();
+    assertThat(other).exists();
+    assertThat(stagedOfOther).exists();
+    assertThat(unrelated).exists();
+  }
+
+  @Test
+  void deleteAtomicWriteLeftoversOfAMissingDirectoryDeletesNothing(@TempDir final Path dir) {
+    assertThat(FileUtils.deleteAtomicWriteLeftovers(dir.resolve("missing").toFile(), "schema.json")).isZero();
+  }
+
+  /**
    * Issue #9640: the positional {@link FileChannel#write(ByteBuffer, long)} is no more obliged to write everything
    * than the relative one is. {@link FileUtils#writeFully(FileChannel, ByteBuffer, long)} has to keep writing, at the
    * position the previous call stopped at, until the buffer is drained.

@@ -45,7 +45,7 @@ class GraphBatchFailedClosePassTest extends TestHelper {
     });
   }
 
-  /** A close() that fails before the head pointers are written leaves its edges unlinked, as it always did: not what is checked here. */
+  /** A failed close() leaves half-edges for CHECK DATABASE FIX to relink (Issue13164GraphBatchFailedCloseTest): not what is checked here. */
   @Override
   protected boolean isCheckingDatabaseIntegrity() {
     return false;
@@ -94,7 +94,7 @@ class GraphBatchFailedClosePassTest extends TestHelper {
     final RID[] vertices = loadTwoEdges(batch);
 
     // The edges are written and the head pointers of their source vertices are deferred to close(): a source that is gone by
-    // then makes the pointer pass fail on its first vertex
+    // then is skipped, the other vertices are written, and the pass fails naming it (issue #13164)
     batch.flush();
     database.transaction(() -> database.deleteRecord(vertices[0].asVertex(true)));
 

@@ -1768,6 +1768,20 @@ public class GraphBatch implements AutoCloseable {
     return null;
   }
 
+  /**
+   * Ends the batch: flushes the buffered edges, connects the deferred incoming side of every edge written, writes the head
+   * pointers of the vertices' edge lists and gives up the single-batch slot of the database.
+   * <p>
+   * Each of the three steps runs even when an earlier one failed (issue #13164), so what the batch did commit stays reachable:
+   * a failure of the incoming connect pass leaves at most half-edges, reachable from their source and missing from their
+   * target's incoming list, which {@code CHECK DATABASE FIX} relinks. A vertex that is gone by the time its head pointers are
+   * written (deleted after its edges were flushed, or a RID that never was a vertex) is skipped, and the head pointers of the
+   * other vertices are written. The first failure is thrown once every step ran and the database settings relaxed for the load
+   * are back, with the later ones attached as suppressed. An {@link Error} stops it at once.
+   *
+   * @throws IllegalStateException when called inside a transaction the caller opened with work still pending: nothing was
+   *                               written or released, the batch stays open
+   */
   @Override
   public void close() {
     // Refused BEFORE anything is released or discarded (#9242): the work still buffered, including the deferred incoming
@@ -1784,7 +1798,9 @@ public class GraphBatch implements AutoCloseable {
     // The guard release sits in the outermost finally on purpose: every other exit of this method throws,
     // and a guard left behind locks the database out of batching until the process restarts (issue #5666).
     try {
-      RuntimeException flushFailure = null;
+      // The first failure of the steps below, thrown once all of them ran and the settings are back; later ones are attached to
+      // it as suppressed
+      RuntimeException failure = null;
 
       try {
         // Flush any remaining outgoing edges. Capture rather than rethrow so we can still drain the
@@ -1799,7 +1815,7 @@ public class GraphBatch implements AutoCloseable {
         try {
           flush();
         } catch (final RuntimeException e) {
-          flushFailure = e;
+          failure = e;
         }
 
         // Connect all deferred incoming edges in one sorted pass. On a large load this is minutes of work and it
@@ -1807,17 +1823,36 @@ public class GraphBatch implements AutoCloseable {
         // and the integrity checker trips (see #4113 above). That is why a rejected batch can take a while to answer
         // (86 seconds of the timeline on issue #5470); connectDeferredIncomingEdges logs the pass and its duration
         // itself, so the wait is already accounted for.
+        //
+        // A failure of this pass (an endpoint that is not a vertex, a vertex deleted meanwhile, a failed commit) does not skip
+        // the head pointers below (issue #13164): the edges already flushed are linked to their source vertices only once
+        // those are written, so skipping them left every edge of the batch, the valid ones included, reachable from no vertex.
+        // Written anyway, an edge whose incoming side did not get connected is a half-edge, reachable from its source, which
+        // CHECK DATABASE FIX relinks. The same policy as abandon() (issue #13163)
         if (bidirectional && inEdgeCount > 0)
-          connectDeferredIncomingEdges();
+          try {
+            connectDeferredIncomingEdges();
+          } catch (final RuntimeException e) {
+            // The transaction a failed step began is the batch's own: rolled back before the next step begins its own
+            rollbackOpenTransaction(e);
+            failure = firstFailure(failure, e);
+          }
 
         // Batch-update all vertex head chunk pointers in one pass
         if (!deferredHeads.isEmpty())
-          batchUpdateVertexHeadChunks();
-      } catch (final RuntimeException | Error e) {
+          try {
+            batchUpdateVertexHeadChunks();
+          } catch (final RuntimeException e) {
+            rollbackOpenTransaction(e);
+            failure = firstFailure(failure, e);
+          }
+      } catch (final Error e) {
         // Whatever transaction a failed step above left open is the batch's own: close() refuses a caller's transaction
         // while anything is pending, and with nothing pending none of the steps above runs. Each step rolls back what
-        // it opened itself, this covers what they did not catch (an Error)
+        // it opened itself, this covers what they did not catch (an Error), which stops close() at once
         rollbackOpenTransaction(e);
+        if (failure != null)
+          e.addSuppressed(failure);
         throw e;
       } finally {
         // Restore database settings, even on an exceptional exit (issue #5378)
@@ -1831,11 +1866,20 @@ public class GraphBatch implements AutoCloseable {
           null, totalVerticesCreated, totalEdgesCreated, totalFlushes,
           totalFlushes > 0 ? (totalFlushTimeNs / totalFlushes) / 1_000_000.0 : 0.0);
 
-      if (flushFailure != null)
-        throw flushFailure;
+      if (failure != null)
+        throw failure;
     } finally {
       releaseBatchGuard();
     }
+  }
+
+  /** The failure close() throws: the first one, with a later one attached to it as suppressed. */
+  private static RuntimeException firstFailure(final RuntimeException first, final RuntimeException later) {
+    if (first == null)
+      return later;
+    if (first != later)
+      first.addSuppressed(later);
+    return first;
   }
 
   /**
@@ -1899,8 +1943,8 @@ public class GraphBatch implements AutoCloseable {
   /**
    * The part of {@link #abandon()} that writes (issue #13163): drops the buffered edges, then runs the two steps
    * {@link #close()} ends a batch with, {@link #connectDeferredIncomingEdges()} and {@link #batchUpdateVertexHeadChunks()}.
-   * The error policy is what differs from close(), which stops at the first failure and rethrows it: here each step is
-   * tried on its own, so a failure of the first still writes the head pointers of the outgoing side, and a failure is
+   * Each step is tried on its own, as in close() (issue #13164), so a failure of the first still writes the head pointers of
+   * the outgoing side. What differs from close(), which rethrows the first failure once every step ran, is that a failure is
    * logged, because the caller is already handling the one the batch ended on. Never throws a RuntimeException.
    */
   private void dropBufferedAndFinishFlushedEdges() {
@@ -2142,25 +2186,47 @@ public class GraphBatch implements AutoCloseable {
     Arrays.parallelSort(sortedKeys);
 
     // Asked for every bucket before the first vertex is written, so a refusal leaves no vertex updated. The keys are sorted, and
-    // the bucket is their high part: the vertices of one bucket are consecutive
+    // the bucket is their high part: the vertices of one bucket are consecutive. A bucket that does not exist holds no vertex to
+    // write: its vertices are skipped below, as the other vertices that are gone (issue #13164)
     int askedBucket = -1;
     for (final long vertexKey : sortedKeys) {
       final int bucketId = (int) (vertexKey >>> 40);
       if (bucketId != askedBucket) {
         askedBucket = bucketId;
-        database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+        if (database.getSchema().getBucketByIdIfExists(bucketId) != null)
+          database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
       }
     }
 
     beginTx();
     int updated = 0;
+    // A vertex that is gone (deleted after its edges were flushed, or a RID that never was a vertex: newEdge() takes its endpoints
+    // on trust) has no edge list to point at. It is skipped, so it does not cost every other vertex of the batch its head
+    // pointers, and reported once the others are written (issue #13164)
+    int skipped = 0;
+    RID firstSkipped = null;
 
     try {
       for (final long vertexKey : sortedKeys) {
         final int bucketId = (int) (vertexKey >>> 40);
         final long position = vertexKey & 0xFFFFFFFFFFL;
+        final RID vertexRID = new RID(bucketId, position);
 
-        MutableVertex vertex = ((Vertex) database.lookupByRID(new RID(bucketId, position), true)).modify();
+        final Record record;
+        try {
+          record = database.lookupByRID(vertexRID, true);
+        } catch (final RecordNotFoundException e) {
+          if (skipped++ == 0)
+            firstSkipped = vertexRID;
+          continue;
+        }
+        if (!(record instanceof Vertex)) {
+          if (skipped++ == 0)
+            firstSkipped = vertexRID;
+          continue;
+        }
+
+        final MutableVertex vertex = ((Vertex) record).modify();
 
         final RID outHead = deferredHeads.getOut(vertexKey);
         if (outHead != null)
@@ -2186,12 +2252,22 @@ public class GraphBatch implements AutoCloseable {
       rollbackOpenTransaction(e);
       throw e;
     }
+    // The skipped vertices are dropped too: there is nothing left to write for them, so a later close() does not fail on them again
     deferredHeads.clear();
     knownNewVertexKeys.clear();
 
     final double ms = (System.nanoTime() - startNs) / 1_000_000.0;
     LogManager.instance().log(this, Level.INFO,
         "Batch vertex update: %d vertices in %.1f ms", null, updated, ms);
+
+    if (skipped > 0) {
+      LogManager.instance().log(this, Level.WARNING,
+          "GraphBatch: %d vertices whose edges the batch wrote were not found when their head pointers were written (first: %s), their edges are reachable from no vertex on their side (CHECK DATABASE FIX repairs them)",
+          null, skipped, firstSkipped);
+      throw new RecordNotFoundException("GraphBatch: " + skipped + " vertices whose edges the batch wrote were not found when"
+          + " their head pointers were written (first: " + firstSkipped + "), the head pointers of the other " + updated
+          + " vertices were written", firstSkipped);
+    }
   }
 
   // ---------------------------------------------------------------------------
