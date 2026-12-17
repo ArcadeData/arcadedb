@@ -344,10 +344,11 @@ public class DocumentValidator {
         regexDeadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(document.getDatabase()));
         regexDeadlineComputed = true;
       }
-      deferred |= validateFieldInternal(document, entry, regexDeadline);
-      // the length of a varchar(n) and the scale of a numeric(p,s) that the property declares, for every language that writes
+      // the length of a varchar(n) and the scale of a numeric(p,s) that the property declares, for every language that writes;
+      // applied first so that the checks below read the value that is stored
       if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
         TypeModifier.apply(document, entry);
+      deferred |= validateFieldInternal(document, entry, regexDeadline);
     }
 
     // The document satisfies every existence constraint it has: if it was provisional - created moments ago by this

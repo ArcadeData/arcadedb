@@ -117,6 +117,28 @@ class TypeModifierTest extends TestHelper {
   }
 
   @Test
+  void aNumberStoredBeforeTheDeclarationIsLimitedToo() {
+    final TypeModifier small = TypeModifier.numeric(3, 2);
+    assertThatThrownBy(() -> small.assign(12345)).isInstanceOf(ValueOutOfRangeException.class);
+    assertThat(small.assign(2)).isEqualTo(new BigDecimal("2.00"));
+    assertThat(small.assign(1.005d)).isEqualTo(new BigDecimal("1.01"));
+    assertThat(small.assign(Double.NaN)).isEqualTo(Double.NaN);
+  }
+
+  @Test
+  void theChecksReadTheValueThatIsStored() {
+    final VertexType type = database.getSchema().createVertexType("rated");
+    final Property price = type.createProperty("price", Type.DECIMAL);
+    price.setCustomValue(TypeModifier.CUSTOM_KEY, "5,2");
+    price.setMax("1.235");
+    // 1.235 passes the maximum as it is, and rounds to 1.24 above it
+    assertThatThrownBy(() -> database.transaction(() -> database.newVertex("rated").set("price", new BigDecimal("1.235")).save()))
+        .isInstanceOf(ValidationException.class);
+    database.transaction(() -> database.newVertex("rated").set("price", new BigDecimal("1.234")).save());
+    assertThat(database.countType("rated", false)).isEqualTo(1);
+  }
+
+  @Test
   void theDeclarationReadsBack() {
     assertThat(TypeModifier.length(3).declaration()).isEqualTo("3");
     assertThat(TypeModifier.numeric(5, 2).declaration()).isEqualTo("5,2");

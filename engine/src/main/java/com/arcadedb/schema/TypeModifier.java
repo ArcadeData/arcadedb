@@ -89,8 +89,8 @@ public record TypeModifier(int size, Integer scale) {
 
   /**
    * The value that a column with this modifier holds when {@code value} is assigned to it. A number is rounded to the scale, half
-   * away from zero. A string that is too long is cut when all the characters over the limit are spaces. A value of another class,
-   * and {@code null}, are returned as they are.
+   * away from zero. A string that is too long is cut when all the characters over the limit are spaces. A number of another class is
+   * taken as a decimal. A value of any other class, and {@code null}, are returned as they are.
    *
    * @throws ValueOutOfRangeException for a number with more than {@code p - s} digits before the point once rounded
    * @throws ValidationException      {@link ValidationException.Kind#MAX_LENGTH} for a string that is too long; the messages are
@@ -99,7 +99,14 @@ public record TypeModifier(int size, Integer scale) {
   public Object assign(final Object value) {
     if (scale == null)
       return value instanceof String text ? cut(text) : value;
-    return value instanceof BigDecimal number ? round(number) : value;
+    if (value instanceof BigDecimal number)
+      return round(number);
+    // a number stored before the property became DECIMAL is held as another class: it is limited like one that is assigned now
+    if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte)
+      return round(BigDecimal.valueOf(((Number) value).longValue()));
+    if ((value instanceof Double || value instanceof Float) && Double.isFinite(((Number) value).doubleValue()))
+      return round(new BigDecimal(value.toString()));
+    return value;
   }
 
   private String cut(final String text) {
