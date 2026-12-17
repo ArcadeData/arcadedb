@@ -76,6 +76,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   private   String              undecodableContent;
   // THE ID (see HiddenProperties) OF THE SET OF PROPERTIES A READ PRIVILEGE HIDES FROM THE USER THIS RECORD WAS MODIFIED FOR, 0 WHEN NONE
   private   char                hiddenSet;
+  private   boolean             writtenWithRulesLifted;
+
   /** The mask of the record an {@link #unmasked()} copy stands for: used by {@link #toString()} only, so a message never prints it. */
   private   char                printMask;
 
@@ -792,6 +794,19 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    */
   void setHiddenSet(final char hiddenSet) {
     this.hiddenSet = hiddenSet;
+  }
+
+  /**
+   * Whether the engine wrote this record, as it sits in the transaction's cache, with the read rules of the bound user lifted (see
+   * {@code SecurityHelper.suspendReadPolicy}): a rewrite of something the user may not be allowed to read, which the read path must
+   * judge when it serves the record back, where the rules judge a record the user wrote itself when it was written.
+   */
+  boolean isWrittenWithRulesLifted() {
+    return writtenWithRulesLifted;
+  }
+
+  void setWrittenWithRulesLifted(final boolean writtenWithRulesLifted) {
+    this.writtenWithRulesLifted = writtenWithRulesLifted;
   }
 
   public boolean hasHiddenProperties() {

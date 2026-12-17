@@ -109,7 +109,13 @@ names one property and compares it with a literal, with the comparison rules of 
 * A record the open transaction itself created or loaded is served from the transaction's cache without the record rule being
   evaluated again; it already passed the rule when it was loaded, or was written by this user. A record the user modified keeps
   its property mask while it is cached, so a later read, a `RETURN AFTER` or a second `UPDATE` in the same transaction does not see
-  a hidden value either.
+  a hidden value either. A record the user writes so that a rule now hides it (it sets `secret = true` on a record the rule hides
+  when `secret = true`) stays readable to the writer until the transaction ends, and is hidden once it commits. A record the
+  engine rewrote on the user's behalf with the rules lifted (the neighbours a delete cascade disconnects) is the opposite case:
+  it is judged when it is served back from the cache, by a lookup, a scan or an iterator, so it is as hidden as it was.
+* `database.async()` (parallel `scanType`, the async browse iterator) and the `com.arcadedb.query.select` parallel iterator run on
+  worker threads that carry no bound user, so they read without the rules. They are embedded Java APIs and no command, wire
+  protocol or HTTP endpoint reaches them.
 * A unique index answers a write that collides with a record the user cannot read with `DuplicatedKeyException`, which names that
   record: an `INSERT`, `MERGE`, `UPSERT` or `ON DUPLICATE KEY SKIP` therefore tells the user the key exists (Neo4j behaves the same).
   This holds for a key made of properties the user may write: a key that includes a property the user may not read or update is
@@ -125,6 +131,10 @@ names one property and compares it with a literal, with the comparison rules of 
 * The permissions of an API token are one synthetic group, so a token's `permissions.types.<T>.privileges` take the same format and
   are validated when the token is created.
 * There are no `GRANT`/`DENY` statements: the group document is the administration surface.
+* On a Raft cluster a group edit is replicated as one document. While a peer is unreachable (a node that is down, or one that has not
+  advertised the `security-groups-entry` capability during a rolling upgrade) the edit is refused with `409`
+  `ClusterCapabilityNotReadyException` and nothing is submitted, so no node changes; reissue it once the peer is back. An edit that
+  was acknowledged before the leader failed is kept by the new leader and by the restarted node.
 * A user with any record or property read rule cannot build or rebuild an index: `CREATE INDEX`, `REBUILD INDEX` (named, `*`,
   `statsOnly`), `CHECK DATABASE FIX` and the Java index builders refuse with `SecurityException` before anything changes. An index
   is shared by every user and its build reads the records through the caller's rules, so it would miss what they hide. Run index

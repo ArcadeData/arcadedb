@@ -1500,8 +1500,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (tx == null)
         throw new TransactionException("Transaction not started on current thread");
       Record record = tx.getRecordFromCache(rid);
-      if (record != null)
-        return record;
+      if (record != null) {
+        final Record readable = judgeCachedRecord(record);
+        if (readable == null)
+          throw RecordNotFoundException.hiddenByReadRule(rid);
+        return readable;
+      }
 
       final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
 
@@ -1846,6 +1850,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       final TransactionContext transaction = getTransaction();
       transaction.updateRecordInCache(record);
+      noteWriterOfCachedRecord(record);
       transaction.updateBucketRecordDelta(bucket.getFileId(), +1);
 
       // A brand-new edge chunk cannot be edge-append rebased: the committed version of its page does not contain
@@ -2427,6 +2432,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       updateRecordNoLock(record, discardRecordAfter);
       countCompletedUpdate(getTransaction(), record, structural);
     }
+    // the record is in the transaction's cache now: remembered, as the write is made by the user or by the engine with the rules lifted
+    noteWriterOfCachedRecord(record);
 
     // Counted HERE rather than before the branch (#7149): the statistic reports records this database actually
     // updated, and the two ways out above that are not an update - a listener vetoing the write, and a write to a
@@ -4839,6 +4846,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
   }
 
+  @Override
+  public Record judgeCachedRecord(final Record cached) {
+    if (security == null || !(cached instanceof final MutableDocument document) || !document.isWrittenWithRulesLifted())
+      return cached;
+    return applyReadPolicy(cached, cached);
+  }
+
+  /** Remembers whether {@code record}, just put in the transaction's cache, was written with the read rules lifted. */
+  private void noteWriterOfCachedRecord(final Record record) {
+    if (security == null || !(record instanceof final MutableDocument document))
+      return;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    document.setWrittenWithRulesLifted(context != null && context.isReadPolicyBypassed());
+  }
+
   /**
    * Applies the fine-grained read privileges of the bound user to a record about to be handed out: {@code null} when the record is
    * hidden (it does not exist for this user: lookups, scans, iterators and walks all skip or refuse it), otherwise the record with
@@ -4870,6 +4892,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // A RELOAD READS AGAIN A RECORD THAT ALREADY CARRIES A MASK: THE CONDITIONS MUST SEE THE STORED VALUES, NOT WHAT THE LAST MASK LEFT
       if (result instanceof final ImmutableDocument immutable)
         immutable.setHiddenSet((char) 0);
+      else if (result instanceof final MutableDocument mutable)
+        mutable.setHiddenSet((char) 0);
       if (original != result && original instanceof final ImmutableDocument immutableOriginal)
         immutableOriginal.setHiddenSet((char) 0);
       if (!policy.canRead(document))
@@ -4889,6 +4913,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final char maskId = policy.maskIdOf(document);
       if (result instanceof final ImmutableDocument immutable)
         immutable.setHiddenSet(maskId);
+      else if (result instanceof final MutableDocument mutable)
+        mutable.setHiddenSet(maskId);
       if (original != result && original instanceof final ImmutableDocument immutableOriginal)
         immutableOriginal.setHiddenSet(maskId);
     }

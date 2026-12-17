@@ -304,7 +304,9 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       // FROM THE PAGE, THE SAME WAY lookupByRID() DOES
       final Record inTransaction = database.getTransaction().getRecordFromCache(rid);
       if (inTransaction != null) {
-        nextBatch[writeIndex++] = inTransaction;
+        final Record readable = database.judgeCachedRecord(inTransaction);
+        if (readable != null)
+          nextBatch[writeIndex++] = readable;
         return;
       }
 

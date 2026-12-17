@@ -431,6 +431,15 @@ public interface DatabaseInternal extends Database {
   Record invokeAfterReadEvents(Record record);
 
   /**
+   * A record the transaction's cache holds, as the bound user may read it: null when the user's read rules hide it, the record
+   * (masked as a stored one is) otherwise. Only a record the engine wrote with the read rules lifted is judged here, as a record
+   * the user wrote itself was when it was written, so the answer for everything else is the record untouched.
+   */
+  default Record judgeCachedRecord(final Record cached) {
+    return cached;
+  }
+
+  /**
    * Adds records read without going through {@link #lookupByRID(RID, boolean)}, which counts its own, to the
    * {@code readRecord} statistic: a bucket scan builds its records straight from the page and reports them here, once per
    * batch (issue #8312).
