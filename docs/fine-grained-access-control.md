@@ -111,8 +111,10 @@ names one property and compares it with a literal, with the comparison rules of 
   its property mask while it is cached, so a later read, a `RETURN AFTER` or a second `UPDATE` in the same transaction does not see
   a hidden value either. A record the user writes so that a rule now hides it (it sets `secret = true` on a record the rule hides
   when `secret = true`) stays readable to the writer until the transaction ends, and is hidden once it commits. A record the
-  engine rewrote on the user's behalf with the rules lifted (the neighbours a delete cascade disconnects) is the opposite case:
-  it is judged when it is served back from the cache, by a lookup, a scan or an iterator, so it is as hidden as it was.
+  engine itself writes with the rules lifted (`SecurityHelper.suspendReadPolicy`) is the opposite case: it is judged when it is
+  served back from the cache, by a lookup, a scan or an iterator, so it is as hidden as it was. No engine operation does this to a
+  whole record today (a delete cascade rewrites edge lists, not the neighbour's record); the judgment is there so one that starts to
+  cannot leak.
 * `database.async()` (parallel `scanType`, the async browse iterator) and the `com.arcadedb.query.select` parallel iterator run on
   worker threads that carry no bound user, so they read without the rules. They are embedded Java APIs and no command, wire
   protocol or HTTP endpoint reaches them.
