@@ -97,24 +97,25 @@ class NegativeTxRetriesSettingTest extends TestHelper {
       throw new ConcurrentModificationException("always conflicting");
     };
     try {
-      for (int i = 0; i < 2; i++)
-        database.async().command("sql", "INSERT INTO " + TYPE + " SET seq = :seq", new AsyncResultsetCallback() {
-          @Override
-          public void onComplete(final ResultSet rs) {
-          }
+      // ONE COMMAND, SO ONE BATCH WHATEVER FLUSHES IT (THE IDLE FLUSH OR waitCompletion()): TWO COULD BE SPLIT INTO TWO BATCHES BY A
+      // STALL LONGER THAN THE IDLE FLUSH DELAY, EACH WITH ITS OWN ATTEMPT
+      database.async().command("sql", "INSERT INTO " + TYPE + " SET seq = :seq", new AsyncResultsetCallback() {
+        @Override
+        public void onComplete(final ResultSet rs) {
+        }
 
-          @Override
-          public void onError(final Exception e) {
-            errors.incrementAndGet();
-          }
-        }, Map.of("seq", i));
+        @Override
+        public void onError(final Exception e) {
+          errors.incrementAndGet();
+        }
+      }, Map.of("seq", 0));
       database.async().waitCompletion();
     } finally {
       DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = null;
     }
 
     assertThat(attempts.get()).as("no retry, but the one run").isEqualTo(1);
-    assertThat(errors.get()).as("every buffered command hears of the abandoned batch").isEqualTo(2);
+    assertThat(errors.get()).as("the buffered command hears of the abandoned batch").isEqualTo(1);
     assertThat(database.countType(TYPE, true)).isZero();
   }
 
