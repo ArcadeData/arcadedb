@@ -142,7 +142,37 @@ class ExportEdgeEndpointsInTheFileTest {
     }
   }
 
-  /** No vertex line is written when the filter selects the edge alone: the edge is exported as it was, there is no endpoint to check. */
+  /**
+   * A named vertex that writes no line (here its type is excluded) still makes the export one with vertices: the edge to it is left
+   * out. Deciding "edges alone" from the vertex lines written would have exported it, and the file would not import.
+   */
+  @Test
+  void anEdgeToANamedVertexThatWritesNoLineIsLeftOut() {
+    source = new DatabaseFactory(SOURCE).create();
+    source.getSchema().createVertexType("A");
+    source.getSchema().createVertexType("B");
+    source.getSchema().createEdgeType("E");
+    source.transaction(() -> {
+      final MutableVertex v1 = source.newVertex("A").set("n", 1).save();
+      final MutableVertex b1 = source.newVertex("B").set("n", 2).save();
+      final Edge e = v1.newEdge("E", b1);
+      a2 = b1.getIdentity().toString();
+      edge = e.getIdentity().toString();
+    });
+
+    final Result report = source.command("sql",
+        "EXPORT DATABASE file://" + EXPORT_FILE + " WITH overwrite = true, excludeTypes = 'B', includeRecords = '" + a2 + "," + edge
+            + "'").next();
+
+    assertThat(report.<Object>getProperty("vertices")).isNull();
+    assertThat(report.<Object>getProperty("edges")).isNull();
+    assertThat(report.<Long>getProperty("skippedEdges")).isEqualTo(1L);
+  }
+
+  /**
+   * includeRecords that names no vertex asks for the edges alone, as an export of the edge types alone does: the edge is exported as
+   * it was, its vertices are not asked for. The file is then for a reader other than IMPORT DATABASE, which needs the vertices.
+   */
   @Test
   void anEdgeSelectedAloneIsExported() {
     createGraph();
