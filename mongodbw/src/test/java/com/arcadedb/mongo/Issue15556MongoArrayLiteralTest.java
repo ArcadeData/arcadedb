@@ -21,6 +21,7 @@ package com.arcadedb.mongo;
 import com.arcadedb.GlobalConfiguration;
 import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
+import com.mongodb.MongoCommandException;
 import com.mongodb.MongoCredential;
 import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoCollection;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 /**
  * An array literal of an aggregation expression is evaluated element by element wherever it stands (issue #15556): the bundled library
@@ -173,6 +175,17 @@ class Issue15556MongoArrayLiteralTest extends BaseMongoServerTest {
   void aLiteralAndAConstantArrayAreLeftAsTheyAre() {
     assertThat(run("{$match: {_id: 1}}", "{$addFields: {l: {$literal: ['$t']}, c: [1, 'x', [2]]}}", "{$project: {_id: 0, l: 1, c: 1}}"))
         .containsExactly(Document.parse("{l: ['$t'], c: [1, 'x', [2]]}"));
+  }
+
+  @Test
+  void anOperatorTheLibraryHasNotIsRefusedAsBefore() {
+    // the branches of a $switch are no array literal: the expression reaches the library as the client wrote it, which refuses it
+    final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class,
+        () -> run("{$project: {_id: 0, w: {$switch: {branches: [{case: true, then: ['$t']}], default: []}}}}"));
+
+    assertThat(refused).isNotNull();
+    assertThat(refused.getErrorCode()).isEqualTo(168);
+    assertThat(refused.getErrorMessage()).contains("$switch");
   }
 
   private List<Document> run(final String... stages) {

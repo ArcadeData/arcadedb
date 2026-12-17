@@ -18,10 +18,12 @@
  */
 package com.arcadedb.mongo;
 
+import de.bwaldvogel.mongo.backend.aggregation.Expression;
 import de.bwaldvogel.mongo.bson.Document;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,9 +43,12 @@ import java.util.Set;
  * <p>
  * What is left as it is: a list of constants (it evaluates to itself), the list that is the direct value of a {@code $project} field and
  * the {@code input} list of {@code $map}, {@code $filter} and {@code $reduce} (the library evaluates their elements itself: a missing
- * one is made a null there, which mongod answers too), the operand of {@code $literal}, the queries of a {@code $match} (only the
- * operand of its {@code $expr} is an expression), and the stages that hold no expression. The pipeline of the request is not modified:
- * the stages that change are copies, the others are the same instances.
+ * one is made a null there, which mongod answers too), the operand of {@code $literal}, the arguments of an operator the library does
+ * not have ({@code $switch}, {@code $let}, {@code $zip}...: it refuses the expression as it is, and a list there may be no array literal,
+ * as the {@code branches} of a {@code $switch}), the queries of a {@code $match} (only the operand of its {@code $expr} is an
+ * expression), and the stages that hold no expression. The pipeline of the request is not modified: the stages that change are copies,
+ * the others are the same instances. A stage, list or document that does not change is the same instance (hence the comparisons by
+ * reference): a pipeline with no literal to evaluate costs a walk and no allocation.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -53,8 +58,21 @@ final class MongoArrayLiterals {
   private static final String      ELEMENT_VALUE         = "$$" + ELEMENT + ".v";
   /** The operators whose {@code input} list the library evaluates element by element itself. */
   private static final Set<String> ARRAY_INPUT_OPERATORS = Set.of("$map", "$filter", "$reduce");
+  /**
+   * The operators of the library's expressions. A document argument of one of them is either the named arguments of {@code $map},
+   * {@code $filter}, {@code $reduce}, {@code $cond}, {@code $convert} and {@code $dateToString}, whose values the library evaluates
+   * each as an expression, or an expression object the library evaluates field by field: either way each value is an expression.
+   */
+  private static final Set<String> LIBRARY_OPERATORS     = libraryOperators();
 
   private MongoArrayLiterals() {
+  }
+
+  private static Set<String> libraryOperators() {
+    final Set<String> names = new HashSet<>();
+    for (final Expression operator : Expression.values())
+      names.add(operator.name());
+    return Set.copyOf(names);
   }
 
   /**
@@ -82,7 +100,8 @@ final class MongoArrayLiterals {
     final Object converted = switch (entry.getKey()) {
       // a field of $project that is a list is evaluated element by element by the library already
       case "$project" -> value instanceof Document fields ? fields(fields, true) : value;
-      case "$addFields", "$group" -> value instanceof Document fields ? fields(fields, false) : value;
+      case "$addFields" -> value instanceof Document fields ? fields(fields, false) : value;
+      case "$group" -> value instanceof Document fields ? accumulators(fields) : value;
       case "$replaceRoot" -> value instanceof Document options ? field(options, "newRoot") : value;
       case "$sortByCount", "$redact" -> operand(value);
       case "$bucket" -> value instanceof Document options ? field(field(options, "groupBy"), "output") : value;
@@ -105,8 +124,9 @@ final class MongoArrayLiterals {
         final Map.Entry<String, Object> entry = document.entrySet().iterator().next();
         final String name = entry.getKey();
         if (name.startsWith("$")) {
-          // an operator: the operand of $literal is a value, never an expression
-          if ("$literal".equals(name))
+          // an operator: the operand of $literal is a value, never an expression. An operator the library does not have ($switch,
+          // $let, $zip...) is refused by it as it is: what its arguments mean (a list of branches, named variables) is not known here
+          if ("$literal".equals(name) || !LIBRARY_OPERATORS.contains(name))
             return document;
           final Object arguments = entry.getValue();
           final Object converted = ARRAY_INPUT_OPERATORS.contains(name) && arguments instanceof Document named ?
@@ -161,12 +181,37 @@ final class MongoArrayLiterals {
     if (!options.containsKey(name))
       return options;
     final Object value = options.get(name);
-    final Object converted = "output".equals(name) && value instanceof Document output ? fields(output, false) : operand(value);
+    final Object converted = "output".equals(name) && value instanceof Document output ? accumulators(output) : operand(value);
     if (converted == value)
       return options;
     final Document result = new Document(options);
     result.put(name, converted);
     return result;
+  }
+
+  /**
+   * The fields of a {@code $group} or of the {@code output} of a {@code $bucket}: the {@code _id} is an expression, every other field an
+   * accumulator ({@code {$push: operand}}), whose operand is an expression.
+   */
+  private static Document accumulators(final Document fields) {
+    Document result = null;
+    for (final Map.Entry<String, Object> entry : fields.entrySet()) {
+      final Object value = entry.getValue();
+      final Object converted;
+      if ("_id".equals(entry.getKey()))
+        converted = expression(value);
+      else if (value instanceof Document accumulator && accumulator.size() == 1) {
+        final Map.Entry<String, Object> operator = accumulator.entrySet().iterator().next();
+        final Object operand = operand(operator.getValue());
+        converted = operand == operator.getValue() ? accumulator : new Document(operator.getKey(), operand);
+      } else
+        converted = value;
+      if (converted != value && result == null)
+        result = copyBefore(fields, entry.getKey());
+      if (result != null)
+        result.put(entry.getKey(), converted);
+    }
+    return result != null ? result : fields;
   }
 
   /**
