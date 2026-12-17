@@ -168,9 +168,12 @@ public class Modifier extends SimpleNode {
     return result;
   }
 
-  /** {@code value}, which {@code head} read off {@code row}, or the vertex of the endpoint it is when this chain reads it. */
+  /**
+   * {@code value}, which {@code head} read off {@code row}, or the vertex of the endpoint it is when this chain reads it: the head names
+   * the endpoint ({@code @in.name}) or is a function that answered it ({@code coalesce(@in).name}, issue #15596).
+   */
   private Object endpointTarget(final Object row, final BaseIdentifier head, final Object value, final boolean answerIsRead) {
-    return value instanceof Identifiable && head != null && head.namesEdgeEndpoint() && readsVertex(answerIsRead) ?
+    return value instanceof Identifiable && head != null && head.mayAnswerEdgeEndpoint() && readsVertex(answerIsRead) ?
         head.endpointVertex(row, value) :
         value;
   }
@@ -184,16 +187,17 @@ public class Modifier extends SimpleNode {
 
   /**
    * Whether the chain, applied to a vertex or to a collection of vertices, reads the vertex: a property, a step of the graph, a filter
-   * or a nested projection, directly or after a position picked it from the collection. The endpoint of an edge is then handed over as
-   * the vertex looked up through the graph (issue #15036, {@link SuffixIdentifier#endpointVertex}), and as its RID, with no lookup, in
-   * every other case: {@code @in.@rid}, {@code @in.asString()}, {@code outE().in[0]}.
+   * or a nested projection, directly or after a position picked it from the collection, or a method that reads the record it is applied
+   * to ({@code field()}, {@code include()}, see {@link MethodCall#readsRecord()}, issue #15596). The endpoint of an edge is then handed
+   * over as the vertex looked up through the graph (issue #15036, {@link SuffixIdentifier#endpointVertex}), and as its RID, with no
+   * lookup, in every other case: {@code @in.@rid}, {@code @in.asString()}, {@code outE().in[0]}.
    *
    * @param answerIsRead whether the caller reads the records the chain answers, as a nested projection the parser took out of it does
    *                     ({@code outE().in:{name}})
    */
   boolean readsVertex(final boolean answerIsRead) {
     if (methodCall != null)
-      return methodCall.isGraphFunction();
+      return methodCall.isGraphFunction() || methodCall.readsRecord();
     if (suffix != null)
       return suffix.readsRecord() || suffix.readsIdentity() && answerIsReadAfterThis(answerIsRead);
     if (arrayRange != null || arraySingleValues != null)

@@ -256,17 +256,37 @@ public class SuffixIdentifier extends SimpleNode {
   static Object endpointVertex(final Object row, final String name, final Object value) {
     if (!(value instanceof RID rid) || !isEndpoint(name))
       return value;
-    final Edge edge;
-    if (row instanceof Result result)
-      edge = result.isEdge() ? result.getEdge().orElse(null) : null;
-    else
-      edge = row instanceof Identifiable identifiable && identifiable.getRecord() instanceof Edge e ? e : null;
+    final Edge edge = edgeOf(row);
     if (edge == null)
       return value;
     // THE RID MUST BE THE ENDPOINT ITSELF, NOT A PROPERTY OF THAT NAME THAT SHADOWS IT AND LINKS ELSEWHERE
     if (IN_PROPERTY.equalsIgnoreCase(name) || "in".equals(name))
       return rid.equals(edge.getIn()) ? edge.getInVertex() : value;
     return rid.equals(edge.getOut()) ? edge.getOutVertex() : value;
+  }
+
+  /**
+   * {@code value}, which a function evaluated on {@code row} answered, or the vertex it names when the row is an edge and the value is
+   * one of its endpoints: {@code coalesce(@in).name}, {@code if(true, out, null).id} read the vertex as {@code @in.name} does
+   * (issue #15596, see {@link #endpointVertex(Object, String, Object)}). A RID that is no endpoint of the row, or read off a row that
+   * is no edge, is answered as it is.
+   */
+  static Object endpointVertex(final Object row, final Object value) {
+    if (!(value instanceof RID rid))
+      return value;
+    final Edge edge = edgeOf(row);
+    if (edge == null)
+      return value;
+    if (rid.equals(edge.getIn()))
+      return edge.getInVertex();
+    return rid.equals(edge.getOut()) ? edge.getOutVertex() : value;
+  }
+
+  /** The edge {@code row} is, or null. */
+  private static Edge edgeOf(final Object row) {
+    if (row instanceof Result result)
+      return result.isEdge() ? result.getEdge().orElse(null) : null;
+    return row instanceof Identifiable identifiable && identifiable.getRecord() instanceof Edge e ? e : null;
   }
 
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
