@@ -20,6 +20,7 @@ package com.arcadedb.server.monitor;
 
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
 
@@ -185,6 +186,22 @@ public final class TimeSeriesReadMetrics {
       METER_SETS.clear();
   }
 
+  /**
+   * Removes the meters of a dropped database, from the cache and from the registries: twelve for each of its TimeSeries types on
+   * each surface that read it, which nothing else removes (issue #15083). Reached through
+   * {@link DroppedDatabaseMetrics#remove(String)}, which says when: a drop, never a deregistration.
+   */
+  static void removeDatabase(final String database) {
+    if (DroppedDatabaseMetrics.isReservedDbTag(database))
+      return;
+    METER_SETS.values().removeIf(meters -> {
+      if (!database.equals(meters.database))
+        return false;
+      meters.deregister();
+      return true;
+    });
+  }
+
   /** Whether reads are being counted. Package-private for the guard test. */
   static boolean isEnabled() {
     return enabled;
@@ -245,6 +262,8 @@ public final class TimeSeriesReadMetrics {
    * path whose whole point is that it is cheap when the push-downs work.
    */
   private static final class MeterSet {
+    // The db half of the tuple, as tagged: what a drop finds the set by. Not read back from the key, which a name could split.
+    final String  database;
     final Counter skippedBlocks;
     final Counter vanishedBlocks;
     final Counter fastPathBlocks;
@@ -259,6 +278,7 @@ public final class TimeSeriesReadMetrics {
     final Timer   accumulateTime;
 
     MeterSet(final String database, final String type, final String surface) {
+      this.database = database;
       skippedBlocks = blockCounter(database, type, surface, "skipped",
           "Sealed blocks discarded on their declared range, tag values or statistics, without being read");
       vanishedBlocks = blockCounter(database, type, surface, "vanished",
@@ -288,6 +308,14 @@ public final class TimeSeriesReadMetrics {
       decompressTsTime = phaseTimer(database, type, surface, "decompress-timestamps");
       decompressValTime = phaseTimer(database, type, surface, "decompress-values");
       accumulateTime = phaseTimer(database, type, surface, "accumulate");
+    }
+
+    /** Takes every meter of the set out of the registries. */
+    void deregister() {
+      final Meter[] meters = { skippedBlocks, vanishedBlocks, fastPathBlocks, slowPathBlocks, scannedPages, skippedPages,
+          materializedRows, overflowBuckets, ioTime, decompressTsTime, decompressValTime, accumulateTime };
+      for (final Meter meter : meters)
+        Metrics.globalRegistry.remove(meter);
     }
 
     private static Counter blockCounter(final String database, final String type, final String surface,

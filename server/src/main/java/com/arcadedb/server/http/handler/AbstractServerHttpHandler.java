@@ -57,6 +57,7 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -1935,12 +1936,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
-   * Removes the {@code arcadedb.http.requests} timers of a database that no longer exists, from the cache and from the registries:
-   * nothing else removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the
-   * JVM. A database created again under the name registers its timers again.
+   * Removes the {@code arcadedb.http.requests} timers of a dropped database, from the cache and from the registries: nothing else
+   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. A
+   * database created again under the name registers its timers again.
+   * <p>
+   * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
+   * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
+   * {@link #UNKNOWN_DB_TAG}: {@link #databaseTag} asks whether the database is there right before the timer is resolved. What is
+   * left is a request that asked a moment before the drop and resolves its timer a moment after: one series, until the name is
+   * dropped again.
    */
   public static void removeDatabaseTimers(final String database) {
-    if (OVERFLOW_DB_TAG.equals(database) || UNKNOWN_DB_TAG.equals(database) || "none".equals(database))
+    if (DroppedDatabaseMetrics.isReservedDbTag(database))
       return;
     HTTP_REQUEST_TIMERS.values().removeIf(timer -> {
       if (!database.equals(timer.getId().getTag("db")))

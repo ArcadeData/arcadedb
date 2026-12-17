@@ -178,6 +178,44 @@ class TimeSeriesReadMetricsTest {
   }
 
   /**
+   * Issue #15083: the meters of a dropped database - twelve for each of its types on each surface - leave the cache, the
+   * global registry and the registry attached to it, which is the one a scrape reads. Nothing removed them, so a server that
+   * creates and drops databases listed every one it ever had. Another database keeps its own, and the dropped name starts
+   * from zero when a database is created under it again.
+   */
+  @Test
+  void aDroppedDatabaseTakesItsMetersWithIt() {
+    final AggregationMetrics metrics = new AggregationMetrics();
+    metrics.addSkippedBlock();
+    TimeSeriesReadMetrics.publish(metrics, "dropped15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    TimeSeriesReadMetrics.publish(metrics, "dropped15083", "Readings", TimeSeriesReadMetrics.SURFACE_GRAFANA);
+    TimeSeriesReadMetrics.publish(metrics, "dropped15083", "Other", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    TimeSeriesReadMetrics.publish(metrics, "kept15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    assertThat(Search.in(registry).tag("db", "dropped15083").meters()).hasSize(3 * 12);
+    assertThat(TimeSeriesReadMetrics.cachedMeterSetCount()).isEqualTo(4);
+
+    DroppedDatabaseMetrics.remove("dropped15083");
+
+    assertThat(Search.in(registry).tag("db", "dropped15083").meters()).as("out of the registry a scrape reads").isEmpty();
+    assertThat(Search.in(Metrics.globalRegistry).tag("db", "dropped15083").meters()).isEmpty();
+    assertThat(TimeSeriesReadMetrics.cachedMeterSetCount()).as("and out of the cache").isEqualTo(1);
+    assertThat(Search.in(registry).tag("db", "kept15083").meters()).hasSize(12);
+    assertThat(blocks("kept15083", "skipped")).isEqualTo(1);
+
+    TimeSeriesReadMetrics.publish(metrics, "dropped15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    assertThat(blocks("dropped15083", "skipped")).as("a database created again under the name starts from zero").isEqualTo(1);
+
+    // The overflow tuple belongs to no database: a drop does not remove it
+    TimeSeriesReadMetrics.publish(metrics, "other", "other", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    DroppedDatabaseMetrics.remove("other");
+    assertThat(Search.in(registry).tag("db", "other").tag("type", "other")
+        .tag("surface", TimeSeriesReadMetrics.SURFACE_TS_QUERY).meters()).hasSize(12);
+
+    DroppedDatabaseMetrics.remove("dropped15083");
+    DroppedDatabaseMetrics.remove("kept15083");
+  }
+
+  /**
    * The surface tag separates the endpoints, so a slow Grafana panel and a slow label picker over the same type
    * are two different series rather than one.
    */

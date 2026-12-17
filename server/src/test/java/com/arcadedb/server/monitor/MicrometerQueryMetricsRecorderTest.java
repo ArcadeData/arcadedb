@@ -18,13 +18,20 @@
  */
 package com.arcadedb.server.monitor;
 
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.server.FakeArcadeDBServer;
+import com.arcadedb.server.ServerDatabase;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -144,5 +151,99 @@ class MicrometerQueryMetricsRecorderTest {
     // The collapsed tuple space is finite, so it is itself cacheable: a second overflowing name reuses it.
     assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "another-one-too-many", "sql", "query"))
         .isSameAs(overflowed);
+  }
+
+  /**
+   * Issue #15083: the timers of a dropped database leave the cache and the registries, and nobody else's do.
+   */
+  @Test
+  void aDroppedDatabaseTakesItsTimersWithIt() {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "dropped15083", "sql", "query");
+    MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "dropped15083", "sql", "command");
+    final Timer kept = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "kept15083", "sql", "query");
+    assertThat(queryTimersOf("dropped15083")).hasSize(2);
+
+    DroppedDatabaseMetrics.remove("dropped15083");
+
+    assertThat(queryTimersOf("dropped15083")).as("the series of the dropped database are out of the registry").isEmpty();
+    assertThat(MicrometerQueryMetricsRecorder.cachedTimerCount()).as("and out of the cache").isEqualTo(1);
+    assertThat(queryTimersOf("kept15083")).containsExactly(kept);
+    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "kept15083", "sql", "query")).isSameAs(kept);
+  }
+
+  /**
+   * The values of the tag that name no database are not removed by a drop, and it is one rule for the three caches: the
+   * recorder skipped "other" only, the HTTP timers "other", "unknown" and "none".
+   */
+  @Test
+  void aReservedTagValueIsNotTheNameOfADroppedDatabase() {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    for (final String reserved : new String[] { "other", "unknown", "none" }) {
+      assertThat(DroppedDatabaseMetrics.isReservedDbTag(reserved)).isTrue();
+      final Timer timer = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, reserved, "sql", "query");
+
+      DroppedDatabaseMetrics.remove(reserved);
+
+      assertThat(queryTimersOf(reserved)).as("db=%s", reserved).containsExactly(timer);
+      assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, reserved, "sql", "query")).isSameAs(timer);
+    }
+    assertThat(MicrometerQueryMetricsRecorder.cachedTimerCount()).isEqualTo(3);
+
+    // No name at all is refused the same way, not a NullPointerException in the middle of a drop
+    assertThat(DroppedDatabaseMetrics.isReservedDbTag(null)).isTrue();
+    DroppedDatabaseMetrics.remove(null);
+    assertThat(DroppedDatabaseMetrics.isReservedDbTag("graph")).isFalse();
+  }
+
+  /**
+   * The engine records a query in a finally, so one in flight while its database is dropped records after the removal. That
+   * sample must not register the series again: nothing would remove it a second time.
+   */
+  @Test
+  void aSampleThatArrivesAfterTheDropDoesNotRegisterTheSeriesAgain() {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "late15083", "sql", "query");
+    DroppedDatabaseMetrics.remove("late15083");
+
+    final Timer late = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "late15083", "sql", "query");
+
+    assertThat(late.getId().getTag("db")).as("the late sample is counted, under the overflow value").isEqualTo("other");
+    assertThat(queryTimersOf("late15083")).isEmpty();
+    // through the recorder too, which is the path the engine takes
+    new MicrometerQueryMetricsRecorder().record(OVERFLOW_PROTOCOL, "late15083", "sql", "command", 1_000L);
+    assertThat(queryTimersOf("late15083")).isEmpty();
+  }
+
+  /**
+   * A database created again under a dropped name is a database: the server says so, and its timers register again.
+   */
+  @Test
+  void aDatabaseCreatedAgainUnderADroppedNameRecordsAgain(@TempDir final Path root) {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "again15083", "sql", "query");
+    DroppedDatabaseMetrics.remove("again15083");
+
+    final DatabaseInternal created = (DatabaseInternal) new DatabaseFactory(root.resolve("again15083").toString()).create();
+    try {
+      final FakeArcadeDBServer withoutIt = FakeArcadeDBServer.create();
+      assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "again15083", "sql", "query", withoutIt).getId()
+          .getTag("db")).as("still dropped for a server that does not have it").isEqualTo("other");
+
+      final FakeArcadeDBServer withIt = FakeArcadeDBServer.create().database("again15083", new ServerDatabase(null, created));
+      final Timer again = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "again15083", "sql", "query", withIt);
+      assertThat(again.getId().getTag("db")).isEqualTo("again15083");
+      assertThat(again.count()).as("from zero").isZero();
+
+      // and the name is forgotten: another tuple of it needs no server to be believed
+      assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "again15083", "sql", "command").getId()
+          .getTag("db")).isEqualTo("again15083");
+    } finally {
+      created.drop();
+    }
+  }
+
+  private static Collection<Timer> queryTimersOf(final String database) {
+    return Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", OVERFLOW_PROTOCOL).tag("db", database).timers();
   }
 }

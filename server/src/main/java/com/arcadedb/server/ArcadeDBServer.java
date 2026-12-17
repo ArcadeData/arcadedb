@@ -55,6 +55,7 @@ import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.database.QueryTracer;
 import com.arcadedb.server.monitor.EngineMetricsBinder;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
 import com.arcadedb.server.monitor.MicrometerQueryTracer;
@@ -1298,7 +1299,7 @@ public class ArcadeDBServer {
     haReplicationMetrics.bindTo(Metrics.globalRegistry);
     // Columnar projection health (rebuilds, apply, flush, merge, block cache) per database; closed in stopMetrics() like the above.
     columnarMetrics = new ColumnarMetrics(this);
-    QueryMetricsRecorder.Holder.register(new MicrometerQueryMetricsRecorder());
+    QueryMetricsRecorder.Holder.register(new MicrometerQueryMetricsRecorder(this));
     // From here the TimeSeries read handlers hand the engine an AggregationMetrics and publish what it counted
     // (issue #7717). Off, it answers null and the reads take the allocation-free path they always did.
     TimeSeriesReadMetrics.setEnabled(true);
@@ -2246,6 +2247,19 @@ public class ArcadeDBServer {
   }
 
   /**
+   * {@link #removeDatabase(String)} for a database that was DROPPED: its files are gone, so the meters tagged with its name go
+   * too (issue #15083). They were never removed, and a server that creates and drops databases listed every one it ever had in
+   * each scrape. Not part of {@link #removeDatabase(String)}, which also deregisters a database that is still there: one the
+   * snapshot installer reopens under the same name a moment later, one a test or an operator takes out of the registry. Removing
+   * the series there would reset the histograms of a live database. The callers are the drops: {@link #dropLocalDatabase}, and
+   * the apply of a replicated drop.
+   */
+  public void removeDroppedDatabase(final String databaseName) {
+    removeDatabase(databaseName);
+    DroppedDatabaseMetrics.remove(databaseName);
+  }
+
+  /**
    * Drops the files of {@code databaseName} through its embedded instance, the drop of a database that is not replicated, and
    * deregisters it (issue #10388).
    * <p>
@@ -2281,7 +2295,7 @@ public class ArcadeDBServer {
 
     try {
       embedded.drop();
-      removeDatabase(databaseName);
+      removeDroppedDatabase(databaseName);
     } catch (final RuntimeException e) {
       // The instance is closed and its files may be partly deleted: say so where an operator looks, the next request reopens it
       LogManager.instance().log(this, Level.SEVERE,
@@ -2311,14 +2325,8 @@ public class ArcadeDBServer {
         closedByCommand.remove(databaseName);
     }
 
-    if (removed != null) {
-      // A database that left the registry for good, not one a close command closed: its series would otherwise stay in every scrape
-      if (!keepClosedByCommandMark) {
-        MicrometerQueryMetricsRecorder.removeDatabase(databaseName);
-        AbstractServerHttpHandler.removeDatabaseTimers(databaseName);
-      }
+    if (removed != null)
       notifyUnregistered(databaseName);
-    }
   }
 
   /**

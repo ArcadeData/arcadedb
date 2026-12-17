@@ -203,9 +203,10 @@ final class DropDatabaseApplier {
       // /exists kept answering true for a database the cluster had dropped. Idempotent, and it lists the directories again after
       // the rename. Not when the inline delete of stageForDeletion left the directory behind (issue #12611): the database is
       // then marked closed, whether a `close database` had marked it or it was open until this drop closed it, so no request
-      // reopens the copy the cluster dropped. Under the lock, like the deregistration it goes with.
+      // reopens the copy the cluster dropped. Under the lock, like the deregistration it goes with. As a dropped database, so
+      // the meters tagged with its name go with it (issue #15083); a copy left behind keeps them, like the copy itself.
       if (undeleted == null)
-        sm.server.removeDatabase(databaseName);
+        sm.server.removeDroppedDatabase(databaseName);
       else
         sm.server.markClosedByCommand(databaseName);
     }
@@ -314,8 +315,8 @@ final class DropDatabaseApplier {
         closeUnregisteredInstance(databaseDirectory);
         staged = deferredDatabaseDeleter.stageForDeletion(databaseDirectory);
       }
-      // Ends the close mark the failed drop left
-      sm.server.removeDatabase(databaseName);
+      // Ends the close mark the failed drop left, and removes the meters of the database the drop left with it (issue #15083)
+      sm.server.removeDroppedDatabase(databaseName);
     }
     if (staged != null)
       deferredDatabaseDeleter.deleteInBackground(staged);

@@ -18,7 +18,10 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.timeseries.AggregationMetrics;
+import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
@@ -75,6 +78,62 @@ class ServerMetricsDroppedDatabaseIT extends BaseGraphServerTest {
       drop(name);
     }
     assertThat(seriesOfTheTestDatabases()).isEqualTo(baseline);
+  }
+
+  /**
+   * Only a drop removes the series. {@code removeDatabase} also deregisters a database that is still there: the snapshot
+   * installer of the HA module closes one, swaps its files and opens it again under the same name, and removing the series there
+   * reset the histograms of a live database on every install.
+   */
+  @Test
+  void aDatabaseThatIsDeregisteredAndOpenedAgainKeepsItsSeries() throws Exception {
+    final String name = PREFIX + "reopened";
+    getServer(0).createDatabase(name, ComponentFile.MODE.READ_WRITE).query("sql", "select 1 as x").close();
+    httpQuery(name);
+    try {
+      final int before = seriesOfTheTestDatabases();
+      assertThat(before).isGreaterThanOrEqualTo(2);
+      final long queries = timerCount("arcadedb.query.duration", name);
+      final long requests = timerCount("arcadedb.http.requests", name);
+
+      // what SnapshotInstaller.closeAndDeregister does, without the swap of the files
+      getServer(0).getDatabaseForOperator(name).getEmbedded().closeForReopen();
+      getServer(0).removeDatabase(name);
+
+      assertThat(seriesOfTheTestDatabases()).as("a deregistration is not a drop").isEqualTo(before);
+
+      // the next request opens it again, and adds to the same series
+      httpQuery(name);
+      assertThat(timerCount("arcadedb.query.duration", name)).as("the histogram of the database was not reset").isGreaterThan(queries);
+      assertThat(timerCount("arcadedb.http.requests", name)).isEqualTo(requests + 1);
+    } finally {
+      drop(name);
+    }
+    assertThat(seriesOfTheTestDatabases()).isZero();
+  }
+
+  /**
+   * The engine records a query in a finally, by the name of its database: a query in flight while the database is dropped
+   * records after the series were removed. It must not register them again, nothing would remove them a second time. The
+   * TimeSeries read meters carry the name too, and go with the database like the two timers.
+   */
+  @Test
+  void aSampleRecordedAfterTheDropLeavesNoSeriesAndTheTimeSeriesMetersGoToo() {
+    final String name = PREFIX + "late";
+    getServer(0).createDatabase(name, ComponentFile.MODE.READ_WRITE).query("sql", "select 1 as x").close();
+    final AggregationMetrics read = TimeSeriesReadMetrics.start();
+    assertThat(read).as("the metrics of the server are on").isNotNull();
+    read.addSkippedBlock();
+    TimeSeriesReadMetrics.publish(read, name, "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    // the query timer and the twelve meters of the read
+    assertThat(seriesOfTheTestDatabases()).isGreaterThanOrEqualTo(1 + 12);
+
+    drop(name);
+    assertThat(seriesOfTheTestDatabases()).isZero();
+
+    // the sample of the query that was in flight
+    QueryMetricsRecorder.Holder.get().record("internal", name, "sql", "query", 1_000L);
+    assertThat(seriesOfTheTestDatabases()).as("a sample that arrives after the drop registers nothing").isZero();
   }
 
   private void drop(final String name) {
