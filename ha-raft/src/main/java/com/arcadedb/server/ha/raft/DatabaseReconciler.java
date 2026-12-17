@@ -241,9 +241,10 @@ public class DatabaseReconciler {
    * refreshing the ones already present and acquiring the ones this node has never seen (issue #4727).
    * <p>
    * Gated on {@link GlobalConfiguration#HA_AUTO_ACQUIRE_DATABASES}: when disabled, falls back to the legacy
-   * behavior of refreshing only databases already present on disk. When the leader's database list cannot be
-   * fetched (leader momentarily unreachable), it also falls back to the legacy refresh so the install never
-   * regresses; the missing databases are retried on the next install-snapshot / leader change.
+   * behavior of refreshing only databases already present on disk. When it is enabled and the leader's database names
+   * cannot be read, the install FAILS so Ratis re-drives it (issue #15526): finishing it on the databases already
+   * present left every database created while this node was away missing, reported as complete, with nothing to
+   * retry them.
    * <p>
    * <b>Additive only:</b> a database present locally but absent on the leader is never dropped (that keeps a real
    * {@code DROP_DATABASE_ENTRY} distinguishable from "the leader never had it"); it is flagged
@@ -264,10 +265,11 @@ public class DatabaseReconciler {
    *         refresh path, the databases closed on this node that could not be installed (issue #8558); the caller
    *         MUST treat those as not-at-the-snapshot-index (issue #6760), empty on every clean pass and on every path
    *         that fails the install outright - together with the leader's own latest Raft snapshot
-   *         {@link TermIndex}, fetched over the same bootstrap-state RPC call (issue #8360), or {@code null} on
-   *         every path that never reaches the leader (auto-acquire disabled, or the RPC failed).
+   *         {@link TermIndex}, fetched over the same bootstrap-state RPC call (issue #8360), or {@code null} from a
+   *         leader that predates that field.
    *
-   * @throws IOException if a database install fails while still inside its retry budget, or a registered database
+   * @throws IOException if the leader's databases cannot be listed (issue #15526), if a database install fails while
+   *                     still inside its retry budget, or a registered database
    *                     fails on the legacy refresh path - so the caller leaves the Ratis snapshot install incomplete
    *                     and Ratis re-triggers it (installs are idempotent) - or if the databases directory cannot be
    *                     listed for the databases closed on this node (issue #8464): the install cannot then tell which
@@ -289,43 +291,39 @@ public class DatabaseReconciler {
           leaderSnapshotTermIndex);
     }
 
-    // Enumerate the leader's databases via the existing bootstrap-state RPC. On failure, degrade to the legacy
-    // refresh-existing-only path rather than failing the whole install - UNLESS this node holds no databases at
-    // all, in which case ACKing the snapshot index would leave a fresh/empty follower believing it is caught up
-    // with zero data installed (issue #4799); fail the install instead so Ratis retries.
+    // Enumerate the leader's databases by NAME, with its snapshot marker, in one bootstrap-state call that hashes nothing
+    // (issue #15526). A listing that cannot be read FAILS the install, so Ratis re-drives it: there is no fallback to
+    // refreshing only the databases already present here. That fallback finished the install as complete without every
+    // database created while this node was away, nothing retried them, and the node went ready with lag 0 while missing
+    // them - and became a leader that answered "Database not found" for them. It existed because the listing used to
+    // fingerprint every database and timed out on a large leader where the marker read did not; the names cost what the
+    // marker costs, so a leader that cannot answer one cannot answer the other, which already failed the install
+    // (issue #8374). The empty follower of #4799 is the same case and needs no rule of its own.
     final LeaderDatabaseQuery.BootstrapState bootstrapState;
     try {
-      bootstrapState = fetchBootstrapState(leaderPeerId, leaderHttpAddr, leaderHttpsAddr, clusterToken);
+      bootstrapState = fetchLeaderDatabases(leaderPeerId, leaderHttpAddr, leaderHttpsAddr, clusterToken);
     } catch (final InterruptedException e) {
-      // Preserve the interrupt so the pool/executor can observe it and shut down cleanly. The marker cannot be
-      // fetched on an interrupted thread either, so the install fails rather than registering a guessed term.
+      // Preserve the interrupt so the pool/executor can observe it and shut down cleanly.
       Thread.currentThread().interrupt();
       throw new IOException("Interrupted while listing the leader's databases for auto-acquire", e);
     } catch (final LeaderDatabaseQuery.WrongPeerAnsweredException e) {
-      // Not degraded to the marker-only read (issue #8658): the address answers the same stranger for both, and the
-      // one thing this install must not do is enumerate or register a boundary from a node that is not the leader.
-      // Failing it makes Ratis retry, by which time the leader address may resolve again.
+      // The one thing this install must not do is enumerate or register a boundary from a node that is not the leader
+      // (issue #8658). Failing it makes Ratis retry, by which time the leader address may resolve again.
       throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.WARNING,
-          "Could not list the leader's databases for auto-acquire (%s); reading the leader's snapshot marker alone "
-              + "and refreshing only the databases already present locally. Missing databases will be retried on the "
-              + "next reconcile.", e.getMessage());
-      // The full listing fingerprints every database on the leader and can time out where the marker-only read does
-      // not; the install still needs the marker, so ask for it alone, and fail the install if even that fails.
-      // The #4799 refusal first: on an empty follower it fails the install whatever the marker read would answer.
-      failInstallWhenNoLocalDatabases();
-      final TermIndex leaderSnapshotTermIndex = fetchLeaderSnapshotMarkerOrFail(leaderPeerId, leaderHttpAddr, leaderHttpsAddr, clusterToken);
-      return refreshExistingDatabases(leaderHttpAddr, leaderHttpsAddr, clusterToken, installedBoundaryIndex,
-          leaderSnapshotTermIndex);
+      throw new IOException("Cannot list the leader's databases for auto-acquire (" + e.getMessage()
+          + "); failing the snapshot install so Ratis retries it, rather than finishing it without the databases this node "
+          + "has never seen (issue #15526). A leader on a build that predates the names-only listing fingerprints every "
+          + "database to answer: upgrade it, or raise " + GlobalConfiguration.HA_BOOTSTRAP_TIMEOUT_MS.getKey(), e);
     }
     final List<LeaderDatabaseQuery.DatabaseInfo> leaderDbs = bootstrapState.databases();
 
-    // Build the leader's database set. Skip entries the leader reported it could not open (lastTxId < 0): such a
-    // database is not a usable snapshot source, so trying to acquire it would only fail validation every pass.
+    // Build the leader's database set. Skip an entry an older leader's full listing reported it could not read: such a
+    // database is not a usable snapshot source, so trying to acquire it would only fail validation every pass. A name
+    // alone (the names-only answer) is never that.
     final Set<String> leaderDbNames = new HashSet<>();
     for (final LeaderDatabaseQuery.DatabaseInfo info : leaderDbs) {
-      if (info.lastTxId() < 0) {
+      if (info.unreadable()) {
         LogManager.instance().log(this, Level.WARNING,
             "Leader reported database '%s' as unreadable (no usable snapshot source); skipping it this reconcile.",
             info.name());
@@ -487,46 +485,19 @@ public class DatabaseReconciler {
   }
 
   /**
-   * Decides whether the failure-path fallback (the leader's database list could not be enumerated while
-   * auto-acquire is enabled) must fail the snapshot install instead of silently refreshing only what is already
-   * on disk. Returns {@code true} when this node has NO local user databases: a fresh/empty follower that cannot
-   * discover what the leader holds must not ACK the snapshot index with zero data installed, or later
-   * {@code AppendEntries} deltas would apply to databases that were never created and the gap-detector could not
-   * catch it (issue #4799). When the node already holds at least one user database, the legacy best-effort refresh
-   * is kept and the missing databases are retried on the next reconcile. Pure and package-private so the decision
-   * is unit-testable without a Raft cluster.
+   * The names-only bootstrap-state read of the leader's databases and snapshot marker
+   * ({@link LeaderDatabaseQuery#fetchDatabaseNames}, issue #15526), factored out so a test can substitute a canned
+   * response or a thrown failure without touching the network.
    */
-  static boolean mustFailInstallWhenLeaderListUnavailable(final Set<String> localUserDbNames) {
-    return localUserDbNames.isEmpty();
-  }
-
-  /**
-   * Failure-path guard for the auto-acquire flow when the leader's database list could not be enumerated. If this
-   * node holds no databases at all, throws so the caller leaves the Ratis snapshot install incomplete and Ratis
-   * re-triggers it once the leader's list is reachable again - rather than ACKing the snapshot index on an empty
-   * follower that received no data (issue #4799). Otherwise the caller keeps the legacy best-effort refresh.
-   */
-  private void failInstallWhenNoLocalDatabases() throws IOException {
-    if (mustFailInstallWhenLeaderListUnavailable(localUserDatabaseNames()))
-      throw new IOException(
-          "Cannot enumerate the leader's databases for auto-acquire and this node holds no databases locally; "
-              + "failing the snapshot install so Ratis retries rather than ACKing the snapshot index with no data "
-              + "installed (issue #4799)");
-  }
-
-  /**
-   * The full bootstrap-state RPC call ({@link LeaderDatabaseQuery#fetch}), factored out so a test can substitute a
-   * canned response or a thrown failure without touching the network.
-   */
-  LeaderDatabaseQuery.BootstrapState fetchBootstrapState(final String leaderPeerId, final String leaderHttpAddr,
+  LeaderDatabaseQuery.BootstrapState fetchLeaderDatabases(final String leaderPeerId, final String leaderHttpAddr,
       final String leaderHttpsAddr, final String clusterToken) throws IOException, InterruptedException {
     final long timeoutMs = server.getConfiguration().getValueAsLong(GlobalConfiguration.HA_BOOTSTRAP_TIMEOUT_MS);
-    return LeaderDatabaseQuery.fetch(leaderPeerId, leaderHttpAddr, leaderHttpsAddr, clusterToken, timeoutMs, server);
+    return LeaderDatabaseQuery.fetchDatabaseNames(leaderPeerId, leaderHttpAddr, leaderHttpsAddr, clusterToken, timeoutMs, server);
   }
 
   /**
-   * The marker-only bootstrap-state read ({@link LeaderDatabaseQuery#fetchSnapshotMarker}), which skips the
-   * per-database fingerprinting. Overridable for the same reason as {@link #fetchBootstrapState}.
+   * The marker-only bootstrap-state read ({@link LeaderDatabaseQuery#fetchSnapshotMarker}), which lists nothing, for the
+   * legacy refresh path. Overridable for the same reason as {@link #fetchLeaderDatabases}.
    */
   LeaderDatabaseQuery.BootstrapState fetchSnapshotMarker(final String leaderPeerId, final String leaderHttpAddr,
       final String leaderHttpsAddr, final String clusterToken) throws IOException, InterruptedException {
@@ -564,9 +535,9 @@ public class DatabaseReconciler {
   }
 
   /**
-   * Legacy behavior: refresh only the databases already present on this node from the leader. Used when
-   * {@link GlobalConfiguration#HA_AUTO_ACQUIRE_DATABASES} is disabled or the leader's database list is
-   * unavailable.
+   * Legacy behavior: refresh only the databases already present on this node from the leader. Used only when
+   * {@link GlobalConfiguration#HA_AUTO_ACQUIRE_DATABASES} is disabled; never as the fallback of a failed listing
+   * (issue #15526).
    * <p>
    * A registered database whose install fails fails the whole install, so Ratis re-drives it - unless the leader
    * answered 404 for it: the same leader answers the same on every retry, so it is kept, still registered and served,

@@ -31,6 +31,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
@@ -45,6 +46,7 @@ import com.arcadedb.network.binary.ChannelBinary;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ai.AiConfiguration;
 import com.arcadedb.server.backup.BackupCoordinator;
@@ -72,6 +74,7 @@ import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.support.SupportService;
 import com.arcadedb.utility.CodeUtils;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.LockException;
 import com.arcadedb.utility.ServerPathUtils;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -90,15 +93,22 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -299,6 +309,8 @@ public class ArcadeDBServer {
   // a request that resolved the name in that window opened the directory being deleted. Set before the drop starts and
   // cleared after the files are gone, by dropLocalDatabase, and refused to every caller by getDatabase under databasesLock.
   private final       Set<String>                           beingDropped                         = ConcurrentHashMap.newKeySet();
+  // The databases the last boot scan skipped because their files cannot be read: what loadDefaultDatabases() must not recreate
+  private final       Set<String>                           unreadableAtBoot                     = ConcurrentHashMap.newKeySet();
   // The databases on disk, open or not, for isDatabaseOfServer (issue #10567). Built at each start, for the database directory of
   // that lifecycle
   private volatile    DatabaseDirectoryNames                databaseDirectoryNames;
@@ -346,6 +358,8 @@ public class ArcadeDBServer {
    * until startup concludes that no HA plugin is coming and the node runs standalone.
    */
   private volatile    boolean                               awaitingHAWrapper;
+  // A wrapper is installed and the databases opened before it have not been re-wrapped yet (setDatabaseWrapper .. rewrapDatabases)
+  private volatile    boolean                               rewrapPending;
   // Micrometer's global composite registry, the meter binders and the per-tuple timer caches of
   // MicrometerQueryMetricsRecorder/AbstractServerHttpHandler are JVM-wide, while a start()/stop() pair is
   // not: a start that adds a backing registry and a stop that removes none grows the composite by one
@@ -1431,6 +1445,14 @@ public class ArcadeDBServer {
 
     status = STATUS.SHUTTING_DOWN;
 
+    // First, before any plugin is stopped (issue #15238): the plugins stop in the reverse of their discovery order, and a
+    // plugin ahead of the HA one in that order can wait for a long time in its stopService() (a running scheduled backup:
+    // up to 30 s), which a Kubernetes pod does not have. A leader hands its leadership off here, while it is still a full
+    // member of the cluster, so the followers do not wait out an election timeout for a leader that is going away.
+    final HAServerPlugin ha = haServer;
+    if (ha != null)
+      CodeUtils.executeIgnoringExceptions(ha::prepareForShutdown, "Error on preparing the HA service for shutdown", true);
+
     // Before the databases close: a check running now must not close one the shutdown is closing too
     CodeUtils.executeIgnoringExceptions(idleCloser::stop, "Error on stopping the idle database closer", false);
 
@@ -2188,6 +2210,25 @@ public class ArcadeDBServer {
   }
 
   /**
+   * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and one more refusal (issue #14612).
+   * <p>
+   * A {@code ?} is refused here and not in the shared check. The HTTP server decodes the path of a request before it matches the
+   * {@code /{database}} template, and the template ends its parameter at the first {@code ?} of the decoded path, so no request can
+   * name such a database, whatever its encoding: it is not found, or, worse, the request runs on the database named by what precedes
+   * the {@code ?}. The shared check is also the gate of every open, backup and drop, which a database that was created with such a
+   * name before this refusal still needs, so only the commands that create a database ask this one.
+   *
+   * @throws IllegalArgumentException if the name is refused by {@link #checkDatabaseNameIsValid} or holds a {@code ?}
+   */
+  public void checkNewDatabaseNameIsValid(final String databaseName) {
+    checkDatabaseNameIsValid(databaseName);
+
+    if (databaseName.indexOf('?') > -1)
+      throw new IllegalArgumentException("Database name '" + databaseName
+          + "' contains a '?', which no HTTP request can address: the path of a request ends at it");
+  }
+
+  /**
    * Registers a database the caller opened itself, and returns the handle the server serves it through.
    * <p>
    * The instance goes through the same step as every database the server opens or creates (issue #8281): on a node
@@ -2420,15 +2461,31 @@ public class ArcadeDBServer {
   }
 
   /**
+   * Whether this server is configured for high availability and its databases have not been wrapped by the HA plugin yet: they are
+   * plain, unreplicated instances that refuse writes but serve reads from whatever the crash recovery left on disk, before the
+   * Raft log has been replayed over it.
+   */
+  public boolean isAwaitingHAWrapper() {
+    // Read in this order: setDatabaseWrapper() sets rewrapPending before it clears awaitingHAWrapper, so a cleared flag read first
+    // guarantees the pending one is seen. The window between the two used to let a read through, answered unchecked
+    return awaitingHAWrapper || rewrapPending;
+  }
+
+  /**
    * Sets a custom database wrapper function used by HA plugins (e.g., Raft) to wrap
    * LocalDatabase instances with a replicated database implementation.
    */
   public void setDatabaseWrapper(final Function<LocalDatabase, DatabaseInternal> wrapper) {
     this.databaseWrapper = wrapper;
-    if (wrapper != null)
+    if (wrapper != null) {
+      // Until rewrapDatabases() has wrapped the databases opened before the wrapper existed they are still plain instances: a read
+      // that asks for LINEARIZABLE must keep being refused for that window too
+      rewrapPending = true;
       // From here on every database opened is wrapped at open time; the ones opened before are wrapped - and their
       // write refusal lifted - by rewrapDatabases().
       awaitingHAWrapper = false;
+    } else
+      rewrapPending = false;
   }
 
   /**
@@ -2513,6 +2570,9 @@ public class ArcadeDBServer {
         LogManager.instance().log(this, Level.INFO, "Re-wrapped database '%s' with HA wrapper", entry.getKey());
       }
     }
+    // Only once every database is wrapped: a rewrap that fails part way leaves plain instances behind, and a read that needs the Raft
+    // log to be answered correctly must go on being refused for them rather than be served from a copy it was never replayed over
+    rewrapPending = false;
   }
 
   public ServerSecurity getSecurity() {
@@ -2845,6 +2905,8 @@ public class ArcadeDBServer {
    *                              first it is the expected, self-healing state of a node that crashed mid-install.
    */
   private void loadDatabases(final boolean afterSnapshotRecovery) {
+    // each pass opens every directory again, so it says again which ones it could not read
+    unreadableAtBoot.clear();
     final File databaseDir = new File(configuration.getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
     if (!databaseDir.exists()) {
       databaseDir.mkdirs();
@@ -2903,10 +2965,144 @@ public class ArcadeDBServer {
                   f.getName());
               continue;
             }
-            getDatabaseForOperator(f.getName());
+            try {
+              getDatabaseForOperator(f.getName());
+            } catch (final RuntimeException e) {
+              // One database whose own files cannot be read (an empty or truncated configuration.json) is not a
+              // reason to keep every other database down: it stays closed, a request for it fails with the same error, and it can
+              // be dropped or restored over. Anything else (a database locked by another process, an I/O error) still aborts the boot
+              final JSONException unreadable = unreadableFilesCause(e);
+              if (unreadable == null)
+                throw e;
+              unreadableAtBoot.add(f.getName());
+              LogManager.instance().log(this, Level.SEVERE,
+                  "Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a "
+                      + "backup, or drop it with 'drop database %s'", null, f.getName(), unreadable.getMessage(), f.getName());
+            }
           }
       }
     }
+  }
+
+  // How far a cause chain is followed: an open failure is a handful of causes deep, and a chain that loops must not hang the boot
+  private static final int MAX_CAUSE_DEPTH = 32;
+
+  /**
+   * Whether {@code failure} comes from a JSON file of the database that cannot be parsed: its configuration.json (an unparseable
+   * schema.json does not fail the open: the schema load reports it and goes on). The only open failure the
+   * boot isolates and a drop works around: a lock held by another process, an I/O error or a WAL error is not one.
+   */
+  static boolean isUnreadableFilesFailure(final Throwable failure) {
+    return unreadableFilesCause(failure) != null;
+  }
+
+  /** The {@link JSONException} in the cause chain of {@code failure}, or null. Bounded, so a chain that loops ends. */
+  static JSONException unreadableFilesCause(final Throwable failure) {
+    Throwable t = failure;
+    for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++, t = t.getCause())
+      if (t instanceof JSONException jsonException)
+        return jsonException;
+    return null;
+  }
+
+  /**
+   * Drops a database whose files cannot be read, so it cannot be opened to be dropped: the twin of {@link #dropLocalDatabase}
+   * for a database that is not open. Its directory is deleted under the same hold, so no request opens it and no create builds
+   * a database in it while it is being emptied.
+   * <p>
+   * Unlike {@link #dropLocalDatabase}, the caller holds no open instance, so a load of the name can be in flight: the hold is
+   * taken under {@link #databasesLock}, the lock every load runs under, after checking that no open instance is registered. A
+   * load that won the race and opened the database (its files were repaired meanwhile) is not deleted behind its back.
+   * <p>
+   * {@code FileUtils.deleteRecursively} only logs what it cannot delete, so the directory is checked afterwards as
+   * {@code LocalDatabase.drop()} checks its own (issue #12865): a drop that left files behind fails instead of answering that
+   * the database is gone while the next request, or the next boot, finds it again.
+   * <p>
+   * Not for a replicated database, which is dropped through the replicated log: the caller checks.
+   *
+   * @throws ServerControlPlane.OperationInProgressException when the name is already being dropped
+   * @throws DatabaseOperationException                      when the database is open, or its files could not all be deleted
+   */
+  void dropUnreadableDatabase(final String databaseName) {
+    // The name becomes the directory deleted below
+    checkDatabaseNameIsValid(databaseName);
+    if (isReservedDatabaseName(databaseName))
+      throw new IllegalArgumentException("Database name '" + databaseName + "' is reserved");
+
+    synchronized (databasesLock) {
+      final ServerDatabase registered = databases.get(databaseName);
+      if (registered != null && registered.isOpen())
+        throw new DatabaseOperationException(
+            "Cannot drop database '" + databaseName + "' as unreadable: it has been opened in the meantime. Drop it again");
+      if (!beingDropped.add(databaseName))
+        throw new ServerControlPlane.OperationInProgressException(
+            "Cannot drop database '" + databaseName + "': it is already being dropped");
+    }
+
+    try {
+      final File directory = new File(databasePathOf(databaseName));
+      checkNoOtherProcessHoldsDatabase(databaseName, directory);
+      FileUtils.deleteRecursively(directory);
+      checkDatabaseDirectoryIsGone(databaseName, directory.toPath());
+      removeDatabase(databaseName);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Drop of unreadable database '%s' failed: its files may be partly deleted", e, databaseName);
+      throw e;
+    } finally {
+      // the files are gone, or what a failed delete left is still there: listed again either way (issue #10567)
+      invalidateDatabaseDirectoryNames();
+      beingDropped.remove(databaseName);
+    }
+  }
+
+  /**
+   * Throws when the exclusive lock of the database in {@code directory} is held: by another process, or by an instance of this
+   * JVM the server does not know. The open that a drop normally starts with refuses such a database, but an unparseable
+   * configuration.json fails that open before it reaches the lock, so the drop of an unreadable database asks here instead of
+   * deleting the files of a database somebody has open. No lock file means no owner: whoever opens a database to write creates
+   * it first. The lock is released before the delete, because a file held open cannot be deleted everywhere.
+   */
+  private static void checkNoOtherProcessHoldsDatabase(final String databaseName, final File directory) {
+    final File lockFile = new File(directory, NodeLocalFiles.DATABASE_LOCK_FILE_NAME);
+    if (!lockFile.exists())
+      return;
+
+    final String refusal = "Database '" + databaseName + "' is locked by another process (path=" + directory.getAbsolutePath()
+        + "): it is not dropped";
+    try (final RandomAccessFile file = new RandomAccessFile(lockFile, "rw"); final FileLock lock = file.getChannel().tryLock()) {
+      if (lock == null)
+        throw new LockException(refusal);
+    } catch (final OverlappingFileLockException e) {
+      throw new LockException(refusal, e);
+    } catch (final IOException e) {
+      throw new LockException(
+          "Cannot establish that database '" + databaseName + "' is not open elsewhere (path=" + directory.getAbsolutePath()
+              + "): it is not dropped", e);
+    }
+  }
+
+  /**
+   * Throws when {@code directory} is still there with any entry in it, or cannot be inspected: only a directory that is gone or
+   * empty holds no database. {@code File.exists()} is not asked, because it answers "absent" for a directory it is not allowed
+   * to look at, where the delete removed nothing either.
+   */
+  private static void checkDatabaseDirectoryIsGone(final String databaseName, final Path directory) {
+    final String leftOver;
+    try (final DirectoryStream<Path> entries = Files.newDirectoryStream(directory)) {
+      final Iterator<Path> iterator = entries.iterator();
+      if (!iterator.hasNext())
+        return;
+      leftOver = iterator.next().getFileName().toString();
+    } catch (final NoSuchFileException e) {
+      return;
+    } catch (final IOException | DirectoryIteratorException e) {
+      throw new DatabaseOperationException(
+          "Database '" + databaseName + "' could not be dropped: its directory cannot be inspected (" + e + ")", e);
+    }
+    throw new DatabaseOperationException(
+        "Database '" + databaseName + "' could not be dropped: its files could not all be deleted ('" + leftOver
+            + "' is still there)");
   }
 
   private void loadDefaultDatabases() {
@@ -2969,6 +3165,15 @@ public class ArcadeDBServer {
           LogManager.instance().log(this, Level.WARNING,
               "Default database '%s' holds a copy the last HA resync could not verify: not opened, and NOT recreated "
                   + "(issue #8589)", null, dbName);
+          continue;
+        }
+
+        // The boot scan left it closed and unregistered, so it reads as an absent database below, and creating one over
+        // its files fails and aborts the start the scan had just kept alive (issue #15058)
+        if (unreadableAtBoot.contains(dbName)) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Default database '%s' cannot be opened (its files cannot be read): not opened, and NOT recreated - its "
+                  + "startup commands are not executed", null, dbName);
           continue;
         }
 

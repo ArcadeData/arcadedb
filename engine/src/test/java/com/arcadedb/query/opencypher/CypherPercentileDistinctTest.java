@@ -43,7 +43,7 @@ class CypherPercentileDistinctTest extends TestHelper {
 
   @Test
   void percentileContOverDistinctValues() {
-    assertThat(single("UNWIND [1, 1, 2, 3, 4, 5] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(3.0);
+    assertThat(single("UNWIND [1, 1, 2, 3, 4, 5] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(3L);
     // distinct values 5.0e-324 (Double.MIN_VALUE), 1.0, 2.5, 3.0: halfway between the 2nd and the 3rd
     assertThat(single("UNWIND [3.0, 3.0, 2.5, 1.0, 5.0e-324] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(1.75);
   }
@@ -63,7 +63,7 @@ class CypherPercentileDistinctTest extends TestHelper {
       Object[] r = row(rs);
       assertThat(r[0]).isEqualTo(0L);
       assertThat(r[1]).isEqualTo(2L);
-      assertThat(r[2]).isEqualTo(2.0);
+      assertThat(r[2]).isEqualTo(2L);
       r = row(rs);
       assertThat(r[0]).isEqualTo(1L);
       assertThat(r[1]).isEqualTo(10L);
@@ -81,14 +81,14 @@ class CypherPercentileDistinctTest extends TestHelper {
   @Test
   void distinctOverNothingAndNulls() {
     assertThat(single("UNWIND [] AS x RETURN percentileDisc(DISTINCT x, 0.5) AS v")).isNull();
-    assertThat(single("UNWIND [null, null, 4, 4] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(4.0);
+    assertThat(single("UNWIND [null, null, 4, 4] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(4L);
   }
 
   /** DISTINCT is on the value, not on the (value, percentile) pair: a percentile that differs between rows does not make a repeated value new. */
   @Test
   void distinctDeduplicatesTheValueWhateverThePercentileOfTheRowIs() {
     assertThat(single("UNWIND [[1, 0.5], [1, 0.6], [2, 0.5], [3, 0.5]] AS row RETURN percentileDisc(DISTINCT row[0], row[1]) AS v")).isEqualTo(2L);
-    assertThat(single("UNWIND [[1, 0.5], [1, 0.6], [2, 0.5], [3, 0.5]] AS row RETURN percentileCont(DISTINCT row[0], row[1]) AS v")).isEqualTo(2.0);
+    assertThat(single("UNWIND [[1, 0.5], [1, 0.6], [2, 0.5], [3, 0.5]] AS row RETURN percentileCont(DISTINCT row[0], row[1]) AS v")).isEqualTo(2L);
   }
 
   private Object single(final String query) {

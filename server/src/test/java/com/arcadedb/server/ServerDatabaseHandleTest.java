@@ -391,6 +391,19 @@ class ServerDatabaseHandleTest {
       assertThat(count(newCalls, "isLeader")).isEqualTo(1);
     }
 
+    /** Issue #15589: engine code reads the manager through the interface, whatever wrapper it holds. */
+    @Test
+    void theColumnarManagerIsReachedThroughTheHandle() {
+      final DatabaseInternal staleHandle = new ServerDatabase(null, local());
+      assertThat(local().getColumnarIndexManager()).isNotNull();
+      assertThat(staleHandle.getColumnarIndexManager()).isSameAs(local().getColumnarIndexManager());
+
+      final Map<String, AtomicInteger> calls = new ConcurrentHashMap<>();
+      installWrapper(calls);
+      assertThat(staleHandle.getColumnarIndexManager()).isSameAs(local().getColumnarIndexManager());
+      assertThat(count(calls, "getColumnarIndexManager")).isEqualTo(1);
+    }
+
     @Test
     void aHandleOnAnUnwrappedDatabaseRunsLocally() {
       final ServerDatabase handle = new ServerDatabase(null, local());

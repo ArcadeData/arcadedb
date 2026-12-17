@@ -34,6 +34,7 @@ import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -187,12 +188,17 @@ final class HopEdgeTrackingAnalyzer {
    * patterns must be distinct from. The freshly-bound set alone cannot say so: it deliberately omits an
    * already-bound name, because {@code OPTIONAL MATCH} nulls what it lists and must not null a carried
    * binding.
+   * <p>
+   * A shortestPath() / allShortestPaths() pattern is left out: a shortest path takes part in no relationship uniqueness
+   * with the other patterns of its clause (issue #14996).
    */
   static Set<String> clauseRelationshipVariables(final MatchClause matchClause) {
     if (!matchClause.hasPathPatterns())
       return Set.of();
     Set<String> variables = null;
-    for (final PathPattern pathPattern : matchClause.getPathPatterns())
+    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      if (pathPattern instanceof ShortestPathPattern)
+        continue;
       for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
         final String variable = relationship.getVariable();
         if (variable != null && !variable.isEmpty()) {
@@ -209,6 +215,7 @@ final class HopEdgeTrackingAnalyzer {
           variables.addAll(quantified.getGroupVariables());
         }
       }
+    }
     return variables == null ? Set.of() : variables;
   }
 
