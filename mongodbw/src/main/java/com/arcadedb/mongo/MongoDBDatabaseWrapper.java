@@ -636,7 +636,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           final List<Document> stages = Aggregation.parse(branch.getValue());
           // a mutable list, as the library answers: its bytes are counted with the answer, the one document that holds it
           final List<Document> answered = new ArrayList<>();
-          runPipeline(held.stream(), stages, null, collection, oplog, heap).forEach(document -> {
+          // the library's $addFields writes a nested field into the sub-document it is given, which the branches share: such a
+          // branch reads copies, made one at a time as it consumes them, so that the next one reads what reached the stage
+          final Stream<Document> read = writesIntoDocuments(stages) ? held.stream().map(Document::cloneDeeply) : held.stream();
+          runPipeline(read, stages, null, collection, oplog, heap).forEach(document -> {
             answered.add(document);
             heap.check(answered.size());
           });
@@ -655,6 +658,18 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
     }
     return split || whole == null ? runSegment(segment, stream, collection, oplog) : whole.runStagesAsStream(stream);
+  }
+
+  /**
+   * Whether a stage of the branch of a {@code $facet} changes the documents it reads in place: {@code $addFields} is the one stage of
+   * the library that does (a nested field is put into the sub-document of the input, the others copy what they change). The branches
+   * of a {@code $facet} nested in this one are asked on their own, when that stage is run.
+   */
+  private static boolean writesIntoDocuments(final List<Document> stages) {
+    for (final Document stage : stages)
+      if (stage.containsKey("$addFields"))
+        return true;
+    return false;
   }
 
   /**

@@ -137,6 +137,20 @@ class MongoFacetBranchMatchTest extends BaseMongoServerTest {
     assertThat(answer).containsExactly(Document.parse("{all: [], f1: []}"));
   }
 
+  /**
+   * Every branch reads the documents as they reached the stage: the library's {@code $addFields} writes a nested field into the
+   * sub-document it is given, which the branches would share.
+   */
+  @Test
+  void aBranchDoesNotSeeWhatAnotherBranchWroteIntoADocument() {
+    final Document answer = collection.aggregate(List.of(Document.parse("{$match: {_id: 1}}"), Document.parse("{$facet: {" //
+        + "written: [{$addFields: {a: {x: 1}}}], read: [{$match: {a: {}}}], nested: [{$facet: {w: [{$addFields: {a: {y: 2}}}], r: []}}]}}"))).first();
+
+    assertThat(answer.get("written")).isEqualTo(List.of(Document.parse("{_id: 1, a: {x: 1}}")));
+    assertThat(answer.get("read")).isEqualTo(List.of(Document.parse("{_id: 1, a: {}}")));
+    assertThat(answer.get("nested")).isEqualTo(List.of(Document.parse("{w: [{_id: 1, a: {y: 2}}], r: [{_id: 1, a: {}}]}")));
+  }
+
   @Test
   void theStagesAfterAFacetReadItsAnswer() {
     final List<Document> answer = collection.aggregate(List.of(Document.parse("{$facet: {" //
