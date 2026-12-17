@@ -5059,6 +5059,9 @@ public class TransactionContext implements Transaction {
           + "began (" + begunUnderWriteRefusal + "). Retry it");
     }
 
+    // Issue #15582: before the before-commit callbacks, which read the changes a view's capture holds
+    reconcileMaterializedViewsRegisteredSinceBegin();
+
     // Issue #11937: still BEGUN, so a callback reads the records as the commit is about to write them
     fireBeforeCommitCallbacks();
 
@@ -7441,6 +7444,26 @@ public class TransactionContext implements Transaction {
       rollback();
       throw new TransactionException("Transaction error on commit", e);
     }
+  }
+
+  /**
+   * Hands the materialized views whose listeners were registered on a source type after this transaction wrote to it the pass that
+   * reads what it wrote (issue #15582).
+   * <p>
+   * A REFRESH INCREMENTAL view hears of a change through its listeners, which fire when the record is saved. A record saved before
+   * a {@code CREATE} or an {@code ALTER ... REFRESH INCREMENTAL} registered them was captured by no listener, and the full pass of
+   * that statement scanned the committed state, without it. Left alone, the commit published a change no view pass ever read, and
+   * the view said VALID without it.
+   * <p>
+   * Asked while the database read lock is held, which the statement's schema frame excludes: a registration is either seen here,
+   * or made after this commit is published, when its full pass reads it. Costs nothing to a transaction that wrote nothing, and one
+   * volatile read to the others when no index or view was registered since it began, which is nearly all of them.
+   */
+  private void reconcileMaterializedViewsRegisteredSinceBegin() {
+    if (bucketFirstWriteSequences == null
+        || database.getTransactionManager().getIndexRegistrationSequence() == indexRegistrationSequenceAtBegin)
+      return;
+    database.getSchema().getEmbedded().reconcileMaterializedViewsRegisteredSince(this, indexRegistrationSequenceAtBegin);
   }
 
   /**
