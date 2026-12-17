@@ -87,8 +87,10 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     final IndexCursor first;
     final int nextKey;
     try {
-      final IndexCursor consistent = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, keys);
-      first = consistent != null ? consistent : index.get(keys.getFirst());
+      // through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error
+      // otherwise (issue #14062)
+      final IndexCursor consistent = ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, keys);
+      first = consistent != null ? consistent : index.getForQuery(keys.getFirst());
       nextKey = consistent != null ? keys.size() : 1;
       if (!index.isUnchangedSince(subIndexes)) {
         first.close();
@@ -140,7 +142,9 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
         }
       } else {
         cursor.close();
-        cursor = nextKey < keys.size() ? index.get(keys.get(nextKey++)) : null;
+        // a key read after the first answers with no fallback to a scan, so a stale index surfaces as the StaleIndexException of the
+        // guarded reader rather than as keys that match nothing (issue #14062)
+        cursor = nextKey < keys.size() ? index.getForQuery(keys.get(nextKey++)) : null;
         if (cursor == null)
           releaseSeen();
       }

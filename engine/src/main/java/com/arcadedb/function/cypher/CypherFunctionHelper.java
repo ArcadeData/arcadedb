@@ -18,9 +18,15 @@
  */
 package com.arcadedb.function.cypher;
 
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.graph.Edge;
@@ -42,7 +48,11 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -54,14 +64,16 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -173,10 +185,24 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * The type a refused operand is named by in a type error: {@link #cypherTypeName}, except that a link is a LINK. Reading a link as the
+   * NODE or RELATIONSHIP it points to is right for valueType(), but a write or a label check that refuses the link would then report
+   * "expected Node but was NODE" (#15011): the error must say the value is a link, which is why it is refused.
+   */
+  public static String cypherTypeNameForError(final Object value) {
+    return value instanceof RID ? "LINK" : cypherTypeName(value);
+  }
+
+  /**
    * Returns the Cypher name of the runtime type of a value: INTEGER, FLOAT, STRING, BOOLEAN, LIST&lt;ANY&gt;, MAP,
    * NODE, RELATIONSHIP, PATH, DATE, LOCAL DATETIME, ZONED DATETIME, LOCAL TIME, ZONED TIME, DURATION, POINT or NULL. Used to
    * phrase type errors (and by valueType()) with the vocabulary of the language instead of Java class names. A map is
    * a POINT when it has the shape point() gives it: three key lookups, so classifying a map stays cheap.
+   * <p>
+   * The values ArcadeDB holds natively are named by what the language does with them (issue #15011): a DECIMAL or a big
+   * number is a FLOAT, as every operator computes it as a double; a document that is neither a vertex nor an edge (an
+   * EMBEDDED property) is a MAP, as {@code keys()} and {@code .x} read it; a LINK is the NODE or RELATIONSHIP it points to,
+   * as property access and equality read it. Any other class is ANY: a Java class name is never a Cypher type.
    */
   public static String cypherTypeName(final Object value) {
     return switch (value) {
@@ -191,6 +217,10 @@ public final class CypherFunctionHelper {
       case Boolean ignored -> "BOOLEAN";
       case Vertex ignored -> "NODE";
       case Edge ignored -> "RELATIONSHIP";
+      case Document ignored -> "MAP";
+      case RID rid -> linkedTypeName(rid);
+      case BigDecimal ignored -> "FLOAT";
+      case BigInteger ignored -> "FLOAT";
       case TraversalPath ignored -> "PATH";
       case List ignored -> "LIST<ANY>";
       // the temporal values by Neo4j's names, whether Cypher built them or the Java API stored them (#9709)
@@ -210,8 +240,24 @@ public final class CypherFunctionHelper {
       case Period ignored -> "DURATION";
       // a point is a map at runtime: point() builds one, and the storage returns one
       case Map<?, ?> map -> CypherValues.isPointShaped(map) ? "POINT" : "MAP";
-      default -> value.getClass().isArray() ? "LIST<ANY>" : value.getClass().getSimpleName().toUpperCase(Locale.ROOT);
+      default -> value.getClass().isArray() ? "LIST<ANY>" : "ANY";
     };
+  }
+
+  /**
+   * The type of the record a link points to. This names the operands of type errors too, so it never throws: a link whose
+   * record is gone, or that the user is not allowed to read, is ANY (both alike, so the answer tells nothing about a record the
+   * user cannot read).
+   */
+  private static String linkedTypeName(final RID rid) {
+    try {
+      return cypherTypeName(rid.getRecord());
+    } catch (final NeedRetryException e) {
+      // a concurrent write the read could not get past: the record exists, so the caller retries rather than reads ANY
+      throw e;
+    } catch (final ArcadeDBException | SecurityException e) {
+      return "ANY";
+    }
   }
 
   /**
@@ -220,14 +266,14 @@ public final class CypherFunctionHelper {
    * {@code LIST<INTEGER NOT NULL> NOT NULL} for {@code [1,2]}, {@code LIST<NOTHING> NOT NULL} for an empty list,
    * {@code LIST<INTEGER> NOT NULL} for {@code [1,null]} and {@code LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL}
    * for {@code [1,'a']} (issue #12395).
+   * <p>
+   * The union of the element types is normalized as Neo4j normalizes it (issue #14878): a member that another member
+   * encapsulates is absorbed, so {@code [[1,2],[]]} is a {@code LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL}.
    */
   public static String cypherValueType(final Object value) {
     if (value == null)
       return "NULL";
-    final List<?> list = listOrNull(value);
-    if (list != null)
-      return "LIST<" + listElementTypes(list).rendered + "> NOT NULL";
-    return cypherTypeName(value) + " NOT NULL";
+    return normalize(valueTypeOf(value)).description();
   }
 
   /**
@@ -242,119 +288,291 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * The types of the elements of a list, as Neo4j renders the union of them: the member types joined with
-   * {@code " | "}, each one carrying its own {@code " NOT NULL"} suffix unless the list holds a null element - a list
-   * holding one has a nullable element type, and so has every member of it.
-   * <p>
-   * The member types are rendered in the order Neo4j renders a union of them, which is not the order the elements
-   * come in: the union of the element types of {@code [1,'a']} is {@code "STRING NOT NULL | INTEGER NOT NULL"}, and
-   * the union of the element types of {@code [1,'a',true]} adds BOOLEAN before the other two.
+   * The type of a value before it is normalized: a list is the list of the union of the types of its elements, an empty
+   * list the list of NOTHING, as Neo4j's {@code CypherTypeValueMapper} maps a value.
    */
-  private static ElementTypes listElementTypes(final List<?> list) {
+  private static ValueType valueTypeOf(final Object value) {
+    if (value == null)
+      return ValueType.NULL;
+    final List<?> list = listOrNull(value);
+    if (list == null)
+      return ValueType.simple(cypherTypeName(value));
     if (list.isEmpty())
-      return new ElementTypes("NOTHING", List.of());
+      return ValueType.list(ValueType.NOTHING, false);
+    final Set<ValueType> members = new LinkedHashSet<>();
+    for (final Object element : list)
+      members.add(valueTypeOf(element));
+    return ValueType.list(ValueType.union(members), false);
+  }
 
-    final List<Member> members = new ArrayList<>();
-    boolean nullable = false;
-    for (final Object element : list) {
-      if (element == null) {
-        nullable = true;
+  /**
+   * Normalizes a type as Neo4j's {@code CypherType.normalizeTypes} does (CIP-100): the members of a union are normalized
+   * until they no longer change.
+   */
+  private static ValueType normalize(final ValueType type) {
+    final ValueType simplified = type.simplify();
+    if (simplified.isUnion()) {
+      List<ValueType> updated = simplified.members();
+      List<ValueType> previous;
+      do {
+        previous = updated;
+        updated = normalizeMembers(previous);
+      } while (!previous.equals(updated));
+      return ValueType.union(updated).simplify();
+    }
+    if (simplified.isList())
+      return ValueType.list(normalize(simplified.inner()), simplified.nullable());
+    return simplified;
+  }
+
+  /**
+   * One normalization step of the members of a union: each member is normalized, a member that a later one (in the order
+   * of the types) encapsulates is dropped, and when NOT NULL and nullable members are mixed every member becomes nullable.
+   */
+  private static List<ValueType> normalizeMembers(final List<ValueType> types) {
+    final List<ValueType> sorted = new ArrayList<>(types.size());
+    for (final ValueType type : types)
+      sorted.add(normalize(type));
+    sorted.sort(ValueType::compare);
+
+    final List<ValueType> combined = new ArrayList<>(sorted.size());
+    for (final ValueType current : sorted) {
+      // the order puts a supertype after its subtypes, except for ANY: a list of ANY sorts before a list of a union it encapsulates
+      if (isEncapsulatedByAnAny(current, combined))
         continue;
-      }
-      members.add(elementMember(element));
+      combined.removeIf(kept -> kept.isSubtypeOf(current));
+      combined.add(current);
     }
 
-    // A list of null elements only: the element type is the null type itself
-    if (members.isEmpty())
-      return new ElementTypes("NULL", List.of());
+    boolean anyNullable = false;
+    boolean anyNotNull = false;
+    for (final ValueType type : combined)
+      if (type.nullable())
+        anyNullable = true;
+      else
+        anyNotNull = true;
+    if (anyNullable && anyNotNull)
+      combined.replaceAll(type -> type.withNullable(true));
+    combined.sort(ValueType::compare);
+    return combined;
+  }
 
-    // The same type twice is one member of the union, and the members are the ones Neo4j renders, in its order
-    final Map<String, Member> distinct = new LinkedHashMap<>();
-    for (final Member member : members)
-      distinct.putIfAbsent(member.rendered, member);
-    final List<Member> ordered = new ArrayList<>(distinct.values());
-    // Two members can share a key and differ in what they render - [1] and [1,null] are both a list of INTEGER, one with a nullable
-    // element type - so the key alone leaves their order to the order the elements came in, and the union would depend on it. The
-    // rendered text breaks the tie: ' ' sorts before '>', so the member with the NOT NULL element comes first, as Neo4j renders
-    // [[[1]],[[1,null]]] and [[[1,null]],[[1]]] alike
-    ordered.sort((first, second) -> {
-      final int byKey = compareKeys(first.key, second.key);
-      return byKey != 0 ? byKey : first.rendered.compareTo(second.rendered);
-    });
-
-    final StringBuilder rendered = new StringBuilder();
-    final List<Integer> key = new ArrayList<>();
-    boolean first = true;
-    for (final Member member : ordered) {
-      if (!first)
-        rendered.append(" | ");
-      first = false;
-      rendered.append(member.rendered);
-      if (!nullable)
-        rendered.append(" NOT NULL");
-      key.addAll(member.key);
-    }
-    return new ElementTypes(rendered.toString(), key);
+  /** Whether {@code type} is a subtype of a member of {@code kept} that is ANY or a list of ANY, at any depth. */
+  private static boolean isEncapsulatedByAnAny(final ValueType type, final List<ValueType> kept) {
+    for (final ValueType member : kept)
+      if (member.endsInAny() && type.isSubtypeOf(member))
+        return true;
+    return false;
   }
 
   /**
-   * The member a list element contributes to the union of the element types: the type it is rendered as, and the key
-   * that orders it. A list element is ordered by the types it holds, so that the union of the element types of
-   * {@code [[1],['a']]} renders {@code "LIST<STRING NOT NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL"}.
+   * The place a type name takes in the order Neo4j sorts types: NOTHING, NULL, then BOOLEAN to PATH as
+   * {@link #TYPE_ORDER} lists them; a type the order does not name comes after them, and a union after every type.
    */
-  private static Member elementMember(final Object element) {
-    final List<?> nested = listOrNull(element);
-    if (nested != null) {
-      final ElementTypes inner = listElementTypes(nested);
-      final List<Integer> key = new ArrayList<>();
-      key.add(typeOrderIndex(CypherTypeName.LIST));
-      key.addAll(inner.key);
-      return new Member("LIST<" + inner.rendered + ">", key);
-    }
-    final String type = cypherTypeName(element);
-    return new Member(type, List.of(typeOrderIndex(type)));
-  }
-
-  /**
-   * Compares two type keys: the one whose first type comes first in the order wins, and a key that is a prefix of the
-   * other comes first.
-   */
-  private static int compareKeys(final List<Integer> first, final List<Integer> second) {
-    final int shared = Math.min(first.size(), second.size());
-    for (int i = 0; i < shared; i++) {
-      final int comparison = Integer.compare(first.get(i), second.get(i));
-      if (comparison != 0)
-        return comparison;
-    }
-    return Integer.compare(first.size(), second.size());
-  }
-
-  /**
-   * The place a type name takes in the order Neo4j renders a union of types: BOOLEAN, STRING, INTEGER, FLOAT, DATE,
-   * LOCAL TIME, ZONED TIME, LOCAL DATETIME, ZONED DATETIME, DURATION, POINT, NODE, RELATIONSHIP, MAP, LIST and PATH. A
-   * type the order does not name keeps its place at the end.
-   */
-  private static int typeOrderIndex(final String typeName) {
+  private static int typeOrder(final String typeName) {
     final Integer index = TYPE_ORDER_INDEX.get(typeName);
-    return index != null ? index : TYPE_ORDER.size();
+    return index != null ? index + 2 : TYPE_ORDER.size() + 2;
   }
 
   /**
-   * A member of the union of the element types of a list: the type it is rendered as, and the key that orders it.
+   * A type as valueType() sees it, a port of the part of Neo4j's type model a value can produce: NOTHING (the element type of
+   * an empty list), NULL, a simple type, a list of a type, or a union of types (kept sorted, without duplicates).
    *
-   * @param rendered the type, without the {@code " NOT NULL"} suffix the union adds to it
-   * @param key      the place the member takes in the order Neo4j renders a union of types
+   * @param order    the place of the type in the order Neo4j sorts types
+   * @param name     the name of a simple type, NULL or NOTHING; null for a list or a union
+   * @param nullable false when the type is rendered with " NOT NULL"
+   * @param inner    the element type of a list, null otherwise
+   * @param members  the members of a union, null otherwise
    */
-  private record Member(String rendered, List<Integer> key) {
-  }
+  private record ValueType(int order, String name, boolean nullable, ValueType inner, List<ValueType> members) {
+    private static final int       LIST_ORDER  = typeOrder(CypherTypeName.LIST);
+    private static final int       UNION_ORDER = TYPE_ORDER.size() + 3;
+    private static final ValueType NOTHING     = new ValueType(0, "NOTHING", false, null, null);
+    private static final ValueType NULL        = new ValueType(1, "NULL", true, null, null);
 
-  /**
-   * The types of the elements of a list, and the key that orders them in a union.
-   *
-   * @param rendered the types, joined the way Neo4j joins them
-   * @param key      the place the types take in the order Neo4j renders a union of types
-   */
-  private record ElementTypes(String rendered, List<Integer> key) {
+    /** One instance per type the order names, so that the elements of a long list do not allocate one type each. */
+    private static final Map<String, ValueType> SIMPLE_TYPES = TYPE_ORDER.stream()
+        .collect(Collectors.toUnmodifiableMap(name -> name, name -> new ValueType(typeOrder(name), name, false, null, null)));
+
+    /** The NOT NULL type of a value that is not a list, by its Cypher name. */
+    private static ValueType simple(final String name) {
+      final ValueType type = SIMPLE_TYPES.get(name);
+      return type != null ? type : new ValueType(typeOrder(name), name, false, null, null);
+    }
+
+    private static ValueType list(final ValueType inner, final boolean nullable) {
+      return new ValueType(LIST_ORDER, null, nullable, inner, null);
+    }
+
+    private static ValueType union(final Collection<ValueType> types) {
+      final List<ValueType> members = new ArrayList<>(new LinkedHashSet<>(types));
+      members.sort(ValueType::compare);
+      return new ValueType(UNION_ORDER, null, members.getFirst().nullable(), null, members);
+    }
+
+    private boolean isList() {
+      return inner != null;
+    }
+
+    private boolean isUnion() {
+      return members != null;
+    }
+
+    /** A union of one type is that type, and a union inside a union is flattened. */
+    private ValueType simplify() {
+      if (isUnion()) {
+        final Set<ValueType> flattened = new LinkedHashSet<>();
+        for (final ValueType member : members)
+          if (member.isUnion())
+            for (final ValueType nested : member.members)
+              flattened.add(nested.simplify());
+          else
+            flattened.add(member.simplify());
+        return flattened.size() == 1 ? flattened.iterator().next() : union(flattened);
+      }
+      if (isList() && (inner.isUnion() || inner.isList()))
+        return list(inner.simplify(), nullable);
+      return this;
+    }
+
+    private ValueType withNullable(final boolean value) {
+      if (isUnion()) {
+        final List<ValueType> updated = new ArrayList<>(members.size());
+        for (final ValueType member : members)
+          updated.add(member.withNullable(value));
+        return union(updated);
+      }
+      if (this == NOTHING || this == NULL || nullable == value)
+        return this;
+      return new ValueType(order, name, value, inner, null);
+    }
+
+    /**
+     * Whether this type is encapsulated by the other one, as Neo4j's {@code isSubtypeOf} answers it. A list of lists is
+     * compared with the whole other list rather than with its element type, as Neo4j does, so {@code [[[1]],[[1,null]]]}
+     * keeps both member types.
+     */
+    private boolean isSubtypeOf(final ValueType other) {
+      if (this == NOTHING)
+        return true;
+      if (this == NULL)
+        return other.nullable;
+      if (isUnion()) {
+        for (final ValueType member : members)
+          if (other.isUnion() ? !member.isSubtypeOfAnyOf(other.members) : !member.isSubtypeOf(other))
+            return false;
+        return true;
+      }
+      // ANY is the supertype of every type (CIP-100), so a union that holds it normalizes to it. A value takes it only when it is of a
+      // Java class the language has no type for (#15011)
+      if (other.isAny())
+        return nullableSubtypeOf(other);
+      if (isList()) {
+        if (other.isUnion())
+          return isSubtypeOfAnyOf(other.members);
+        if (!other.isList())
+          return false;
+        if (other.inner.endsInAny())
+          return inner.isSubtypeOf(other.inner) && nullableSubtypeOf(other);
+        if (inner.isUnion()) {
+          if (!other.inner.isUnion())
+            return false;
+          for (final ValueType member : inner.members)
+            if (!member.isSubtypeOfAnyOf(other.inner.members))
+              return false;
+          return true;
+        }
+        if (inner.isList())
+          return inner.isSubtypeOf(other);
+        if (inner == NOTHING || (inner == NULL && other.inner.nullable))
+          return true;
+        return inner.isSubtypeOf(other.inner) && nullableSubtypeOf(other);
+      }
+      if (other.isUnion()) {
+        for (final ValueType member : other.members)
+          if (isSubtypeOf(member) && nullableSubtypeOf(member))
+            return true;
+        return false;
+      }
+      return !other.isList() && name.equals(other.name) && nullableSubtypeOf(other);
+    }
+
+    private boolean isAny() {
+      return "ANY".equals(name);
+    }
+
+    /** ANY, or a list of ANY at any depth. */
+    private boolean endsInAny() {
+      return isList() ? inner.endsInAny() : isAny();
+    }
+
+    private boolean isSubtypeOfAnyOf(final List<ValueType> types) {
+      for (final ValueType type : types)
+        if (isSubtypeOf(type))
+          return true;
+      return false;
+    }
+
+    private boolean nullableSubtypeOf(final ValueType other) {
+      return !nullable || other.nullable;
+    }
+
+    /**
+     * The order Neo4j sorts types in: by type, NOT NULL before nullable; a list by its element type, so a list of one
+     * type comes before a list of a union; a union by its members, the one with fewer first.
+     * <p>
+     * It answers 0 only for equal types, at every depth: two types Neo4j does not name share one place in the order and
+     * are told apart by their names, inside a list or a union as well. A tie left between two different types would make
+     * the union depend on the order of the elements, and would break the contract of the sort.
+     */
+    private static int compare(final ValueType x, final ValueType y) {
+      if (x.isList() && y.isList())
+        return compareLists(x, y);
+      if (x.isUnion() && y.isUnion())
+        return compareMembers(x.members, y.members);
+      if (x.order != y.order)
+        return Integer.compare(x.order, y.order);
+      final int comparison = Boolean.compare(x.nullable, y.nullable);
+      return comparison != 0 || x.name == null || y.name == null ? comparison : x.name.compareTo(y.name);
+    }
+
+    /** Two lists, by their element types first, then NOT NULL before nullable. */
+    private static int compareLists(final ValueType x, final ValueType y) {
+      final int comparison = compare(x.inner, y.inner);
+      return comparison != 0 ? comparison : Boolean.compare(x.nullable, y.nullable);
+    }
+
+    /**
+     * Neo4j's {@code compareInnerLists}: the union with fewer members first, then the first pair of members that differ
+     * decides.
+     */
+    private static int compareMembers(final List<ValueType> x, final List<ValueType> y) {
+      if (x.size() != y.size())
+        return Integer.compare(x.size(), y.size());
+      for (int i = 0; i < x.size(); i++) {
+        final int comparison = compare(x.get(i), y.get(i));
+        if (comparison != 0)
+          return comparison;
+      }
+      return 0;
+    }
+
+    /** The type as Neo4j renders it: a union joins its members with " | " and carries no suffix of its own. */
+    private String description() {
+      if (isUnion()) {
+        final StringBuilder rendered = new StringBuilder();
+        for (final ValueType member : members) {
+          if (!rendered.isEmpty())
+            rendered.append(" | ");
+          rendered.append(member.description());
+        }
+        return rendered.toString();
+      }
+      if (this == NOTHING || this == NULL)
+        return name;
+      final String type = isList() ? "LIST<" + inner.description() + ">" : name;
+      return nullable ? type : type + " NOT NULL";
+    }
   }
 
   /**
@@ -367,7 +585,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a List, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a list
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a list
    */
   public static List<Object> requireListArgument(final Object value, final String functionName) {
     if (value == null)
@@ -410,6 +628,26 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * Answers a number read from the input as one of the two numeric types Cypher has: an INTEGER (a {@code Long}) for a
+   * {@code Long}, {@code Integer}, {@code Short} or {@code Byte}, a FLOAT (a {@code Double}) for anything else. A stored
+   * property keeps the Java type of its schema type ({@code Integer}, {@code Float}, {@code BigDecimal} ...), so an
+   * aggregation that answers one of its input values (a percentile, issue #13794) must not hand that type back as it is.
+   */
+  public static Number asCypherNumber(final Number value) {
+    if (value instanceof Long)
+      return value;
+    if (value instanceof Integer i)
+      return i.longValue();
+    if (value instanceof Short s)
+      return s.longValue();
+    if (value instanceof Byte b)
+      return b.longValue();
+    if (value instanceof Double)
+      return value;
+    return value.doubleValue();
+  }
+
+  /**
    * Resolves the argument of a numeric Cypher function - {@code abs()}, {@code sqrt()}, {@code sign()}, {@code round()},
    * the trigonometric and logarithmic ones - to a Number.
    * <p>
@@ -420,7 +658,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a Number, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a number
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a number
    */
   public static Number requireNumberArgument(final Object value, final String functionName) {
     if (value == null)
@@ -440,7 +678,7 @@ public final class CypherFunctionHelper {
    * INTEGER, so it is returned as it is: the caller decides what it means (past the end of a string or a list, usually).
    * The caller handles {@code null} first, as each one propagates it in its own way.
    *
-   * @throws CommandSemanticException when the argument is not a number, or not a whole one in the long range
+   * @throws TypeMismatchException when the argument is not a number; CommandSemanticException when it is not a whole one in the long range
    */
   public static long requireWholeNumberArgument(final Object value, final String functionName, final String argumentName) {
     // the same wording as requireNumberArgument, which the parse-time check of left()/right()/substring() shares (#6609)
@@ -514,7 +752,7 @@ public final class CypherFunctionHelper {
    *
    * @return the argument as a String, or {@code null} when the argument itself is {@code null}
    *
-   * @throws CommandSemanticException when the argument is neither {@code null} nor a String
+   * @throws TypeMismatchException when the argument is neither {@code null} nor a String
    */
   public static String requireStringArgument(final Object value, final String functionName) {
     if (value == null)
@@ -865,14 +1103,27 @@ public final class CypherFunctionHelper {
   /**
    * Builds the error raised when a function is handed an argument outside its input domain, e.g. {@code size(42)}
    * (issue #5477) or {@code head(42)} (issue #5476). Answering {@code null} instead would be indistinguishable from legal
-   * Cypher null propagation, so a wrong query would look like a successful one. A {@link CommandSemanticException} makes the
-   * HTTP layer report 400 Bad Request with this message rather than a 500.
+   * Cypher null propagation, so a wrong query would look like a successful one. A {@link TypeMismatchException} is a client
+   * error: the HTTP layer reports 400 Bad Request with this message rather than a 500, and Bolt reports Neo4j's
+   * {@code TypeError}, the code of a value of the wrong type found while the query runs (issue #13859).
    *
    * @param functionName  function name without parentheses, e.g. {@code "size"}
    * @param expectedTypes the input domain, phrased for the message, e.g. {@code "a STRING, a LIST<ANY> or a MAP"}
    * @param value         the offending argument (never {@code null}: null propagation is not a type error)
    */
-  public static CommandSemanticException typeMismatch(final String functionName, final String expectedTypes,
+  public static TypeMismatchException typeMismatch(final String functionName, final String expectedTypes,
+      final Object value) {
+    return new TypeMismatchException(
+        "Type mismatch: " + functionName + "() expects " + expectedTypes + " argument but got " + cypherTypeName(value));
+  }
+
+  /**
+   * {@link #typeMismatch} for an argument whose type is readable in the query text (a literal, a map or a list constructor): it is
+   * refused when the statement is parsed, before anything runs, so it is a {@link CommandSemanticException}, the nearest of Neo4j's
+   * compile-time refusal (a {@code SyntaxError}, issue #4999) that ArcadeDB has. A value only known at run time is a
+   * {@link TypeMismatchException} (issue #13859).
+   */
+  public static CommandSemanticException staticTypeMismatch(final String functionName, final String expectedTypes,
       final Object value) {
     return new CommandSemanticException(
         "Type mismatch: " + functionName + "() expects " + expectedTypes + " argument but got " + cypherTypeName(value));
@@ -1121,18 +1372,33 @@ public final class CypherFunctionHelper {
    */
   private static final class StatementClock {
     private Map<String, Object> values;
+    // Whether the statement is the first of its transaction, whose statement clock is the transaction's (issue #15389). Decided when the
+    // statement starts (see inheritStatementTime), never when its rows are read: a statement begun since must not change it
+    private boolean             firstOfTransaction;
+    // Whether the statement's transaction was looked for when its clock was first read (see getStatementTime)
+    private boolean             transactionAsked;
+
+    private StatementClock() {
+    }
+
+    /** A clock fixed at {@code instant}: the transaction clock, which is the instant the transaction began at (issue #15389). */
+    private StatementClock(final ZonedDateTime instant) {
+      values = freeze(instant);
+    }
 
     private Map<String, Object> values() {
-      if (values == null) {
-        // One clock reading, every entry derived from it.
-        final ZonedDateTime now = readWallClock();
-        final Map<String, Object> frozen = new HashMap<>();
-        frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
-        for (final String type : CLOCK_TYPES)
-          frozen.put(type, clockValue(now, type));
-        values = frozen;
-      }
+      if (values == null)
+        values = freeze(readWallClock());
       return values;
+    }
+
+    /** One clock reading, every entry derived from it. */
+    private static Map<String, Object> freeze(final ZonedDateTime now) {
+      final Map<String, Object> frozen = new HashMap<>();
+      frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
+      for (final String type : CLOCK_TYPES)
+        frozen.put(type, clockValue(now, type));
+      return frozen;
     }
   }
 
@@ -1144,9 +1410,14 @@ public final class CypherFunctionHelper {
    * {@code X.realtime()} at each evaluation. One source keeps the two clocks in the same zone, so
    * {@code localdatetime.realtime()} and {@code localdatetime()} never differ by a zone offset, and {@code datetime.realtime()}
    * carries the zone {@code datetime()} carries (issue #13853).
+   * <p>
+   * The reading is in UTC, not in the JVM's default zone: the reference implementation's clock answers UTC whatever the host's
+   * time zone is (its default statement time zone is {@code Z}), so {@code datetime()} renders {@code ...Z} with timezone
+   * {@code Z}, and {@code date()}, {@code localtime()} and {@code localdatetime()} answer the UTC calendar day and wall time
+   * (issue #13822).
    */
   private static ZonedDateTime readWallClock() {
-    return ZonedDateTime.now();
+    return ZonedDateTime.now(ZoneOffset.UTC);
   }
 
   /**
@@ -1191,7 +1462,20 @@ public final class CypherFunctionHelper {
    * always reported the time of day at UTC.
    */
   public static Map<String, Object> getStatementTime(final CommandContext context) {
-    return statementClock(context).values();
+    final StatementClock clock = statementClock(context);
+    // The first statement of a transaction answers the transaction clock as its own, as in Neo4j (issues #15230, #15389). Asked once
+    // per statement clock, so a row-by-row evaluation of datetime() pays for a flag and nothing else
+    if (!clock.transactionAsked) {
+      clock.transactionAsked = true;
+      if (clock.values == null) {
+        final TransactionContext transaction = outermostActiveTransaction(context);
+        // A transaction no statement has begun in is one this statement opened for itself (a write outside a transaction): its
+        // first statement too
+        if (transaction != null && (clock.firstOfTransaction || ((DatabaseInternal) context.getDatabase()).statementsBegunInTransaction() == 0))
+          clock.values = transactionClock(context, transaction).values();
+      }
+    }
+    return clock.values();
   }
 
   /**
@@ -1205,14 +1489,89 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
-   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()}, {@code X.statement()} and {@code X.transaction()},
-   * and the wall clock at this very evaluation for {@code X.realtime()}, which exists to move inside a statement
-   * (issue #13853).
+   * The three clocks of the temporal functions: {@code X()} and {@code X.statement()} answer the instant frozen for the statement,
+   * {@code X.transaction()} the one frozen for the whole transaction, and {@code X.realtime()} the wall clock at each evaluation.
    */
-  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final boolean realtime) {
+  public enum Clock {
+    STATEMENT, TRANSACTION, REALTIME
+  }
+
+  /**
+   * Name under which the transaction clock is attached to the transaction (see {@link #getTransactionTime(CommandContext)}).
+   */
+  private static final String TRANSACTION_CLOCK_ATTACHMENT = "cypher.transactionClock";
+
+  /**
+   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but fixed for the whole
+   * transaction: Neo4j answers the same {@code datetime.transaction()} in every statement of a transaction, where
+   * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
+   * <p>
+   * The instant is the one the transaction began at ({@link TransactionContext#getBeginInstant()}), as in Neo4j, and the first
+   * statement of the transaction answers it as its own statement clock, so that statement's {@code X()} and {@code X.transaction()}
+   * agree. Being taken before anything of the transaction runs, it is never later than any wall-clock reading of the transaction,
+   * whatever reads it: a statement clock, {@code X.realtime()}, {@code apoc.date.currentTimestamp()}, SQL {@code sysdate()} or the
+   * application through the Java API, so the rows any of them stamped are inside a later {@code WHERE e.at >= datetime.transaction()}
+   * (issues #15230, #15389). The values are built on first use and attached to the transaction until it ends, by commit or by
+   * rollback ({@code TransactionContext.reset()} releases them). Without a transaction the statement is its own: the statement clock
+   * answers.
+   * <p>
+   * The outermost active transaction holds it, the one the client sees begin and end, not a nested one a statement opened.
+   */
+  public static Map<String, Object> getTransactionTime(final CommandContext context) {
+    final TransactionContext transaction = outermostActiveTransaction(context);
+    return transaction != null ? transactionClock(context, transaction).values() : statementClock(context).values();
+  }
+
+  private static StatementClock transactionClock(final CommandContext context, final TransactionContext transaction) {
+    if (transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) instanceof StatementClock clock)
+      return clock;
+    // A statement that read its clock before it began the transaction it runs in (a write opening its own) read an instant before
+    // the begin: the transaction takes it, so it stays the earliest reading of the transaction and the statement's X() and
+    // X.transaction() agree. A transaction with no begin instant (never begun) has nothing else to give: the statement's clock is it
+    final Instant begin = transaction.getBeginInstant();
+    final StatementClock statementClock = statementClock(context);
+    final StatementClock clock;
+    if (begin == null || (statementClock.values != null
+        && ((CypherDateTime) statementClock.values.get("datetime")).getValue().toInstant().isBefore(begin)))
+      clock = statementClock;
+    else
+      clock = new StatementClock(begin.atZone(ZoneOffset.UTC));
+    // The instant is not state a statement can take back: a failed statement that read it leaves the same transaction clock behind,
+    // which is what the next statement of the transaction has to see
+    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
+    return clock;
+  }
+
+  private static TransactionContext outermostActiveTransaction(final CommandContext context) {
+    final DatabaseInternal database = context.getDatabase();
+    return database != null ? database.outermostActiveTransaction() : null;
+  }
+
+  /**
+   * What the no-argument constructor of the temporal {@code type} answers from {@code clock}: {@code X()} and
+   * {@code X.statement()}, {@code X.transaction()}, {@code X.realtime()}.
+   */
+  public static Object getClockValue(final CommandContext context, final String type, final Clock clock) {
+    return switch (clock) {
+      case REALTIME -> getRealtimeValue(type);
+      case TRANSACTION -> getTransactionTime(context).get(type);
+      case STATEMENT -> getStatementTime(context).get(type);
+    };
+  }
+
+  /**
+   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
+   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()} and {@code X.statement()}, the transaction's
+   * ({@link #getTransactionTime(CommandContext)}) for {@code X.transaction()}, and the wall clock at this very evaluation for
+   * {@code X.realtime()}, which exists to move inside a statement (issues #13853, #13852).
+   */
+  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final Clock clock) {
     // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
-    return realtime ? ZonedDateTime.now(zone) : getStatementTime(context, zone);
+    return switch (clock) {
+      case REALTIME -> ZonedDateTime.now(zone);
+      case TRANSACTION -> ((CypherDateTime) getTransactionTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
+      case STATEMENT -> getStatementTime(context, zone);
+    };
   }
 
   /**
@@ -1223,6 +1582,10 @@ public final class CypherFunctionHelper {
    * {@code CALL { RETURN timestamp() AS a } RETURN timestamp() AS b} could still report two values a tick apart -
    * the reported defect moved one level up (issue #7052). This is the same treatment the command deadline and
    * the label replacements already get in {@code CypherExecutionPlan}.
+   * <p>
+   * A plan with no enclosing statement is a statement starting: that is where it is decided whether it is the first statement of its
+   * transaction, whose statement clock is the transaction clock (issue #15389), so the answer does not depend on when its rows are
+   * read.
    *
    * @param context      the nested plan's context
    * @param outerContext the enclosing statement's context, or {@code null} when there is no enclosing statement
@@ -1230,6 +1593,13 @@ public final class CypherFunctionHelper {
   public static void inheritStatementTime(final CommandContext context, final CommandContext outerContext) {
     if (outerContext != null)
       context.setVariable(STATEMENT_CLOCK_VARIABLE, statementClock(outerContext));
+    else if (context.getDatabase() instanceof DatabaseInternal database && database.statementsBegunInTransaction() == 1) {
+      // The statement starting is the first of its transaction: decided now, so a statement begun before its rows are read does not
+      // make it a later one (issue #15389). Only the first statement of a transaction pays for a holder before reading a clock
+      final StatementClock clock = new StatementClock();
+      clock.firstOfTransaction = true;
+      context.setVariable(STATEMENT_CLOCK_VARIABLE, clock);
+    }
   }
 
   private static StatementClock statementClock(final CommandContext context) {
@@ -1257,11 +1627,16 @@ public final class CypherFunctionHelper {
    * as a selection on the truncated value applies them ({@link TemporalMapFields}). Only the calendar fields and
    * {@code dayOfWeek} used to apply, the rest were dropped (issue #12297).
    */
-  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> map) {
-    if (map == null || map.isEmpty())
+  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> adjustments) {
+    if (adjustments == null || adjustments.isEmpty())
       return date;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
-    return TemporalMapFields.resolveDate(map, date, false);
+    try {
+      return TemporalMapFields.resolveDate(map, date, false);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1269,11 +1644,16 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return time;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
-    return TemporalMapFields.adjustTruncatedTime(time, map);
+    try {
+      return TemporalMapFields.adjustTruncatedTime(time, map);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1281,12 +1661,25 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return dt;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);
-    return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
-        TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    try {
+      return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
+          TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
+  }
+
+  /**
+   * A field of the adjustment map outside its range (a month of 13, a second of 61) is the caller's error, as the temporal
+   * constructors answer it, not the bare {@code DateTimeException} every wire reports as an internal error (issue #14322).
+   */
+  private static CommandSemanticException outOfRangeAdjustment(final DateTimeException e) {
+    return new CommandSemanticException("truncate() " + e.getMessage());
   }
 
 }

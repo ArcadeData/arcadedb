@@ -107,25 +107,25 @@ class ProfiledQuotasSharedStatementTest {
 
   /** Root first, so the plan of the UPDATE's source (its target and WHERE) is cached before the capped user runs the text. */
   @Test
-  void aCachedSourcePlanDoesNotLiftTheCapOfTheNextUpdate() {
+  void aCachedSourcePlanServesTheUpdateOfACappedUserWhichWritesEveryRecord() {
     assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true WHERE id >= 0")).isEqualTo(RECORDS);
 
     bindUser(quotas(CAP, -1L));
     assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true WHERE id >= 0"))
-        .as("the source plan an uncapped user cached must not answer a capped one").isEqualTo(CAP);
+        .as("the quota caps the answer, not the records written (issue #12888)").isEqualTo(RECORDS);
 
     bindUser(null);
     assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true WHERE id >= 0")).isEqualTo(RECORDS);
   }
 
-  /** {@link #aCachedSourcePlanDoesNotLiftTheCapOfTheNextUpdate} for a DELETE. */
+  /** {@link #aCachedSourcePlanServesTheUpdateOfACappedUserWhichWritesEveryRecord} for a DELETE. */
   @Test
-  void aCachedSourcePlanDoesNotLiftTheCapOfTheNextDelete() {
+  void aCachedSourcePlanServesTheDeleteOfACappedUserWhichDeletesEveryRecord() {
     assertThat(affectedAndRolledBack("DELETE FROM Doc WHERE id >= 0")).isEqualTo(RECORDS);
 
     bindUser(quotas(CAP, -1L));
     assertThat(affectedAndRolledBack("DELETE FROM Doc WHERE id >= 0"))
-        .as("the source plan an uncapped user cached must not answer a capped one").isEqualTo(CAP);
+        .as("the quota caps the answer, not the records written (issue #12888)").isEqualTo(RECORDS);
 
     bindUser(null);
     assertThat(affectedAndRolledBack("DELETE FROM Doc WHERE id >= 0")).isEqualTo(RECORDS);
@@ -145,12 +145,12 @@ class ProfiledQuotasSharedStatementTest {
     assertThat(count("SELECT FROM Doc LIMIT ?", 10)).isEqualTo(CAP);
 
     assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true LIMIT :n", Map.<String, Object>of("n", 3))).isEqualTo(3);
-    assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true LIMIT :n", Map.<String, Object>of("n", 10))).isEqualTo(CAP);
+    assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true LIMIT :n", Map.<String, Object>of("n", 10))).isEqualTo(10);
     assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true LIMIT ?", 3)).isEqualTo(3);
-    assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true LIMIT ?", 10)).isEqualTo(CAP);
+    assertThat(affectedAndRolledBack("UPDATE Doc SET touched = true LIMIT ?", 10)).isEqualTo(10);
 
     assertThat(affectedAndRolledBack("DELETE FROM Doc LIMIT ?", 3)).isEqualTo(3);
-    assertThat(affectedAndRolledBack("DELETE FROM Doc LIMIT ?", 10)).isEqualTo(CAP);
+    assertThat(affectedAndRolledBack("DELETE FROM Doc LIMIT ?", 10)).isEqualTo(10);
 
     // AND THE SAME TEXTS, UNCAPPED, ANSWER WHAT THEIR PARAMETER SAYS
     bindUser(null);
@@ -194,9 +194,9 @@ class ProfiledQuotasSharedStatementTest {
   }
 
   @Test
-  void aCappedUserDoesNotTruncateTheUpdateOfTheNextUser() {
+  void theUpdateOfACappedUserAndOfTheNextUserWriteEveryRecord() {
     bindUser(quotas(CAP, -1L));
-    assertThat(affected("UPDATE Doc SET touched = true")).isEqualTo(CAP);
+    assertThat(affected("UPDATE Doc SET touched = true")).as("the quota caps the answer, not the records written").isEqualTo(RECORDS);
 
     bindUser(null);
     assertThat(affected("UPDATE Doc SET touched = true")).as("the cap belongs to the capped user, not to the text it ran")
@@ -204,13 +204,12 @@ class ProfiledQuotasSharedStatementTest {
   }
 
   @Test
-  void aCappedUserDoesNotTruncateTheDeleteOfTheNextUser() {
+  void theDeleteOfACappedUserLeavesNoRecordToTheNextUser() {
     bindUser(quotas(CAP, -1L));
-    assertThat(affected("DELETE FROM Doc")).isEqualTo(CAP);
+    assertThat(affected("DELETE FROM Doc")).as("the quota caps the answer, not the records written").isEqualTo(RECORDS);
 
     bindUser(null);
-    assertThat(affected("DELETE FROM Doc")).as("the cap belongs to the capped user, not to the text it ran")
-        .isEqualTo(RECORDS - CAP);
+    assertThat(affected("DELETE FROM Doc")).as("every record is gone for the next user too").isZero();
   }
 
   @Test

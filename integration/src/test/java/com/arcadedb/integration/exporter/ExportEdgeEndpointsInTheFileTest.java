@@ -36,7 +36,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The export reads the vertices and then the edges with no snapshot, so an edge written (with its new vertex) by a concurrent writer in
  * between is an edge whose endpoint the file does not hold: IMPORT DATABASE of the file failed with "In vertex not found" although the
- * export had reported OK. The same file is made here with includeRecords: a selected edge whose other endpoint is not selected.
+ * export had reported OK. That race is covered by {@link Issue14636ExportOfAGraphBeingWrittenToTest}. The same file was made with
+ * includeRecords, which named an edge whose other endpoint it did not name: the edge is now left out and counted too (issue #15117).
  */
 class ExportEdgeEndpointsInTheFileTest {
   private static final String SOURCE      = "target/databases/test-export-edge-endpoints-src";
@@ -103,6 +104,42 @@ class ExportEdgeEndpointsInTheFileTest {
 
     assertThat(report.<Long>getProperty("edges")).isEqualTo(1L);
     assertThat(report.<Object>getProperty("skippedEdges")).isNull();
+
+    try (final Database target = new DatabaseFactory(TARGET).create()) {
+      target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + EXPORT_FILE).getAbsolutePath()).close();
+      assertThat(target.countType("A", false)).isEqualTo(2L);
+      assertThat(target.countType("E", false)).isEqualTo(1L);
+    }
+  }
+
+  /** A lightweight edge lives in its source vertex: the walk of a named vertex finds it, and its other vertex must be named too. */
+  @Test
+  void aLightweightEdgeWhoseEndpointIsNotInTheFileIsLeftOutAndTheFileImports() {
+    source = new DatabaseFactory(SOURCE).create();
+    source.getSchema().createVertexType("A");
+    source.getSchema().createEdgeType("L");
+    source.transaction(() -> {
+      final MutableVertex v1 = source.newVertex("A").set("n", 1).save();
+      final MutableVertex v2 = source.newVertex("A").set("n", 2).save();
+      final MutableVertex v3 = source.newVertex("A").set("n", 3).save();
+      v1.newLightEdge("L", v2);
+      v1.newLightEdge("L", v3);
+      a1 = v1.getIdentity().toString();
+      a2 = v2.getIdentity().toString();
+    });
+
+    final Result report = exportRecords(a1 + "," + a2);
+
+    assertThat(report.<Long>getProperty("vertices")).isEqualTo(2L);
+    assertThat(report.<Long>getProperty("edges")).isEqualTo(1L);
+    assertThat(report.<Long>getProperty("skippedEdges")).isEqualTo(1L);
+
+    try (final Database target = new DatabaseFactory(TARGET).create()) {
+      target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + EXPORT_FILE).getAbsolutePath()).close();
+      assertThat(target.countType("A", false)).isEqualTo(2L);
+      final long edges = target.query("sql", "SELECT sum(out('L').size()) AS c FROM A").next().<Number>getProperty("c").longValue();
+      assertThat(edges).isEqualTo(1L);
+    }
   }
 
   /** No vertex line is written when the filter selects the edge alone: the edge is exported as it was, there is no endpoint to check. */
