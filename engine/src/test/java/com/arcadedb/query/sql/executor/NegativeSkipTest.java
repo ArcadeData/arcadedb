@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +33,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * A negative SKIP is refused, not read as "skip nothing". The planner already carried the message "Cannot execute a query with a
  * negative SKIP", but it threw it inside a try block that catches every exception (meant for a LIMIT or SKIP read from a
  * variable), so the statement ran as if there were no SKIP. openCypher refuses a negative SKIP too.
+ * <p>
+ * The refusal is an {@link InvalidArgumentException}: the statement is well-formed, its SKIP value is not, so the remote protocols
+ * answer it as the caller's error (HTTP 400) instead of the generic 500 of a plain execution exception (issue #14081). It is still
+ * a {@link CommandExecutionException}, so an embedded caller that catches that keeps catching it.
  */
 class NegativeSkipTest extends TestHelper {
 
@@ -53,25 +58,25 @@ class NegativeSkipTest extends TestHelper {
 
   @Test
   void negativeSkipLiteralIsRefused() {
-    assertThatThrownBy(() -> drain("SELECT id FROM NegSkip SKIP -1", Map.of())).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> drain("SELECT id FROM NegSkip SKIP -1", Map.of())).isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("negative SKIP");
   }
 
   @Test
   void negativeSkipWithOrderByIsRefused() {
     assertThatThrownBy(() -> drain("SELECT id FROM NegSkip ORDER BY id SKIP -1 LIMIT 2", Map.of())).isInstanceOf(
-        CommandExecutionException.class).hasMessageContaining("negative SKIP");
+        InvalidArgumentException.class).hasMessageContaining("negative SKIP");
   }
 
   @Test
   void negativeSkipParameterIsRefused() {
-    assertThatThrownBy(() -> drain("SELECT id FROM NegSkip SKIP :n", Map.of("n", -5))).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> drain("SELECT id FROM NegSkip SKIP :n", Map.of("n", -5))).isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("negative SKIP");
   }
 
   @Test
   void negativeSkipOnAnAggregateIsRefused() {
-    assertThatThrownBy(() -> drain("SELECT count(*) FROM NegSkip SKIP -1", Map.of())).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> drain("SELECT count(*) FROM NegSkip SKIP -1", Map.of())).isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("negative SKIP");
   }
 
@@ -86,7 +91,7 @@ class NegativeSkipTest extends TestHelper {
         while (rs.hasNext())
           rs.next();
       }
-    }).isInstanceOf(CommandExecutionException.class).hasMessageContaining("negative SKIP");
+    }).isInstanceOf(InvalidArgumentException.class).hasMessageContaining("negative SKIP");
   }
 
   @Test
@@ -98,7 +103,7 @@ class NegativeSkipTest extends TestHelper {
 
   @Test
   void negativeSkipFromAnExpressionIsRefused() {
-    assertThatThrownBy(() -> drain("SELECT id FROM NegSkip SKIP (1 - 2)", Map.of())).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> drain("SELECT id FROM NegSkip SKIP (1 - 2)", Map.of())).isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("negative SKIP");
   }
 
@@ -115,11 +120,11 @@ class NegativeSkipTest extends TestHelper {
     });
 
     assertThatThrownBy(() -> drain("MATCH {type: NegSkipV, as: a} RETURN a.id SKIP -1", Map.of())).isInstanceOf(
-        CommandExecutionException.class).hasMessageContaining("negative SKIP");
+        InvalidArgumentException.class).hasMessageContaining("negative SKIP");
     assertThatThrownBy(() -> drain("MATCH {type: NegSkipV, as: a} RETURN $elements SKIP -1", Map.of())).isInstanceOf(
-        CommandExecutionException.class).hasMessageContaining("negative SKIP");
+        InvalidArgumentException.class).hasMessageContaining("negative SKIP");
     assertThatThrownBy(() -> drain("MATCH {type: NegSkipV, as: a} RETURN $paths SKIP :n", Map.of("n", -2))).isInstanceOf(
-        CommandExecutionException.class).hasMessageContaining("negative SKIP");
+        InvalidArgumentException.class).hasMessageContaining("negative SKIP");
 
     try (final ResultSet rs = database.query("sql", "MATCH {type: NegSkipV, as: a} RETURN $elements SKIP 1")) {
       assertThat(rs.stream().count()).isEqualTo(2);
@@ -138,13 +143,13 @@ class NegativeSkipTest extends TestHelper {
     database.getSchema().createVertexType("NegSkipEmptyV");
 
     assertThatThrownBy(() -> drain("MATCH {type: NegSkipEmptyV, as: a} RETURN $elements SKIP -1", Map.of())).isInstanceOf(
-        CommandExecutionException.class).hasMessageContaining("negative SKIP");
+        InvalidArgumentException.class).hasMessageContaining("negative SKIP");
     assertThatThrownBy(() -> drain("MATCH {type: NegSkipEmptyV, as: a} RETURN a SKIP -1", Map.of())).isInstanceOf(
-        CommandExecutionException.class).hasMessageContaining("negative SKIP");
-    assertThatThrownBy(() -> drain("SELECT FROM NegSkipEmptyV SKIP -1", Map.of())).isInstanceOf(CommandExecutionException.class)
+        InvalidArgumentException.class).hasMessageContaining("negative SKIP");
+    assertThatThrownBy(() -> drain("SELECT FROM NegSkipEmptyV SKIP -1", Map.of())).isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining("negative SKIP");
     assertThatThrownBy(() -> drain("SELECT FROM NegSkip WHERE 1 = 2 SKIP -1", Map.of())).isInstanceOf(
-        CommandExecutionException.class).hasMessageContaining("negative SKIP");
+        InvalidArgumentException.class).hasMessageContaining("negative SKIP");
 
     try (final ResultSet rs = database.query("sql", "MATCH {type: NegSkipEmptyV, as: a} RETURN $elements SKIP 1")) {
       assertThat(rs.hasNext()).isFalse();

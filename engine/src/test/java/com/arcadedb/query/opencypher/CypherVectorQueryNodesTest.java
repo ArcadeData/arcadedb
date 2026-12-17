@@ -431,7 +431,9 @@ class CypherVectorQueryNodesTest {
   @Tag("vector")
   class Issue11829VectorQueryNodesSearchOptions extends TestHelper {
     private static final int DIMENSIONS = 32;
-    private static final int VECTORS    = 5000;
+    // Above LSMVectorIndex.EXACT_SCAN_MAX_VECTORS (5,000): an index that small completes the walk at the default beam with an exact
+    // scan (issue #14272), so the default beam would answer the exact top k and leave the wider beam nothing to raise
+    private static final int VECTORS    = 6000;
     private static final int QUERIES    = 10;
     private static final int K          = 50;
     private static final int EF_SEARCH  = 400;

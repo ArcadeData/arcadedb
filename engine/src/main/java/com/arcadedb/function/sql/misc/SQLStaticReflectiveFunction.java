@@ -115,7 +115,12 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
         .map(p -> p + " [ " + (p == null ? "null" : p.getClass().getName()) + " ]")
         .collect(Collectors.joining(", ", "(", ")"));
 
-    final Method method = pickMethod(params);
+    // AN INTEGER OR A LONG TAKES A DOUBLE OVERLOAD FIRST: A FLOAT KEEPS 24 BITS, AND THE FLOAT OVERLOADS SORT BEFORE THE DOUBLE
+    // ONES, SO math_round(123456789) READ round(float) AND ANSWERED 123456792 (#14586). A METHOD THAT ONLY TAKES A FLOAT (A
+    // CLASS REGISTERED THROUGH SQLFunctionReflectionFactory.register) IS STILL REACHED BY THE SECOND, LENIENT PASS
+    Method method = pickMethod(params, false);
+    if (method == null)
+      method = pickMethod(params, true);
 
     if (method == null) {
       // A null where the only overloads its other arguments fit want a primitive is SQL's NULL in, NULL out -
@@ -165,14 +170,21 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
     return this.getName();
   }
 
-  private Method pickMethod(final Object[] params) {
+  /**
+   * The first overload, in the sorted order, that takes every argument. With {@code integralIntoFloat} false an INTEGER or a
+   * LONG argument does not fit a {@code float} parameter, so it reaches the {@code double} overload when there is one.
+   */
+  private Method pickMethod(final Object[] params, final boolean integralIntoFloat) {
     for (final Method m : methods) {
       final Class<?>[] parameterTypes = m.getParameterTypes();
       if (params.length == parameterTypes.length) {
         boolean match = true;
         for (int i = 0; i < parameterTypes.length; i++) {
           // A NULL FITS ONLY A REFERENCE PARAMETER: Method.invoke CANNOT UNBOX IT INTO A PRIMITIVE
-          if (params[i] == null ? parameterTypes[i].isPrimitive() : !isAssignable(params[i].getClass(), parameterTypes[i])) {
+          final boolean fits = params[i] == null ?
+              !parameterTypes[i].isPrimitive() :
+              isAssignable(params[i].getClass(), parameterTypes[i], integralIntoFloat);
+          if (!fits) {
             match = false;
             break;
           }
@@ -196,7 +208,8 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
 
       boolean match = true;
       for (int i = 0; i < parameterTypes.length; i++)
-        if (params[i] != null && !isAssignable(params[i].getClass(), parameterTypes[i])) {
+        // THE LENIENT RULE: IT ACCEPTS WHATEVER EITHER PASS OF pickMethod ACCEPTS
+        if (params[i] != null && !isAssignable(params[i].getClass(), parameterTypes[i], true)) {
           match = false;
           break;
         }
@@ -214,7 +227,7 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
     return false;
   }
 
-  private static boolean isAssignable(final Class<?> iFromClass, final Class<?> iToClass) {
+  private static boolean isAssignable(final Class<?> iFromClass, final Class<?> iToClass, final boolean integralIntoFloat) {
     // handle autoboxing
     final BiFunction<Class<?>, Class<?>, Class<?>> autoboxer = (from, to) -> {
       if (from.isPrimitive() && !to.isPrimitive()) {
@@ -235,9 +248,13 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
       if (!iToClass.isPrimitive()) {
         return false;
       } else if (Integer.TYPE.equals(fromClass)) {
-        return Long.TYPE.equals(iToClass) || Float.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass);
+        // into a float only when asked: a float holds 24 bits, so math_round(123456789) read round(float) and answered 123456792.
+        // The double overload every such Math method has holds the whole int, and a Float argument still takes the float one
+        return Long.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass) || (integralIntoFloat && Float.TYPE.equals(iToClass));
       } else if (Long.TYPE.equals(fromClass)) {
-        return Float.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass);
+        // as the int above, and a long is rounded by a float to 24 bits: math_round(1700000000000) read round(float) too and
+        // answered Integer.MAX_VALUE, the saturated int that overload returns
+        return Double.TYPE.equals(iToClass) || (integralIntoFloat && Float.TYPE.equals(iToClass));
       } else if (Boolean.TYPE.equals(fromClass)) {
         return false;
       } else if (Double.TYPE.equals(fromClass)) {

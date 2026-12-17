@@ -135,4 +135,32 @@ class ConsoleCredentialsTest {
     final String masked = ConsoleCredentials.mask("connect remote:localhost/mydb root MySecret1!");
     assertThat(ConsoleCredentials.mask(masked)).isEqualTo(masked);
   }
+
+  /**
+   * The statements are found the way {@link TerminalParser} splits them, so a back-tick quoted name is a name here too (issue
+   * #14435): an apostrophe in it opened a string that ran to the end of the line and hid the `create user` that follows, whose
+   * password then reached the history file in the clear, and a semicolon in it split a statement where the parser does not.
+   */
+  @Test
+  void aBackTickQuotedNameDoesNotHideTheFollowingStatement() {
+    assertThat(ConsoleCredentials.mask("insert into T set `it's` = 1; create user bob identified by MySecret1!"))
+        .isEqualTo("insert into T set `it's` = 1; create user bob identified by ***");
+    assertThat(ConsoleCredentials.mask("insert into T set `a;b` = 1; connect remote:localhost/mydb root MySecret1!"))
+        .isEqualTo("insert into T set `a;b` = 1; connect remote:localhost/mydb root ***");
+    // SQL ESCAPES A BACK-TICK OF THE NAME WITH A BACKSLASH
+    assertThat(ConsoleCredentials.mask("insert into T set `a\\`;b` = 1; create user bob identified by MySecret1!"))
+        .isEqualTo("insert into T set `a\\`;b` = 1; create user bob identified by ***");
+  }
+
+  /**
+   * With Cypher a backslash in a back-tick quoted name is a plain character, so the back-tick after it closes the name exactly
+   * as {@link TerminalParser} reads it in that language: the `create user` after it is a statement of its own and is masked.
+   */
+  @Test
+  void aCypherNameEndingWithABackslashDoesNotHideTheFollowingStatement() {
+    assertThat(ConsoleCredentials.mask("MATCH (n:`C:\\`) RETURN n; create user bob identified by MySecret1!", false))
+        .isEqualTo("MATCH (n:`C:\\`) RETURN n; create user bob identified by ***");
+    assertThat(ConsoleCredentials.mask("MATCH (n:`it's`) RETURN n; create user bob identified by MySecret1!", false))
+        .isEqualTo("MATCH (n:`it's`) RETURN n; create user bob identified by ***");
+  }
 }

@@ -49,6 +49,8 @@ public class LSMTreeIndexUnderlyingCompactedSeriesCursor extends LSMTreeIndexUnd
   private final int                              lastPageNumber;
   private       LSMTreeIndexUnderlyingPageCursor pageCursor;
   private       boolean                          closed = false;
+  // True for the cursors of a compaction, which fail on a page that reads as blank instead of skipping it as an empty one (#14428)
+  private final boolean                          requireWrittenPages;
   // The key at the position of the cursor and all of its values, set by the first getKeys() or getValue() and dropped by next()
   private       Object[]                         groupKeys;
   private       RID[]                            groupValues;
@@ -64,8 +66,21 @@ public class LSMTreeIndexUnderlyingCompactedSeriesCursor extends LSMTreeIndexUnd
   public LSMTreeIndexUnderlyingCompactedSeriesCursor(final LSMTreeIndexCompacted index, final int firstPageNumber,
       final int lastPageNumber,
       final byte[] keyTypes, final boolean ascendingOrder, final int posInPage) {
+    this(index, firstPageNumber, lastPageNumber, keyTypes, ascendingOrder, posInPage, false);
+  }
+
+  /**
+   * @param requireWrittenPages true to fail on a page of the series that reads as blank (see
+   *                            {@link LSMTreeIndexCompactor#requireWrittenPage}), as a compaction does: it rewrites what the
+   *                            cursor returns and drops the series, so a page taken for an empty one loses its entries for good
+   *                            (issue #14428). A query keeps skipping it
+   */
+  LSMTreeIndexUnderlyingCompactedSeriesCursor(final LSMTreeIndexCompacted index, final int firstPageNumber,
+      final int lastPageNumber, final byte[] keyTypes, final boolean ascendingOrder, final int posInPage,
+      final boolean requireWrittenPages) {
     super(index, keyTypes, keyTypes.length, ascendingOrder);
     this.lastPageNumber = lastPageNumber;
+    this.requireWrittenPages = requireWrittenPages;
 
     // Series pages are loaded LAZILY as the scan advances: register with the file so a full
     // compaction cannot physically drop it while this cursor may still need to read from it.
@@ -98,6 +113,8 @@ public class LSMTreeIndexUnderlyingCompactedSeriesCursor extends LSMTreeIndexUnd
         final DatabaseInternal database = index.getDatabase();
         final BasePage page = database.getTransaction()
             .getPageForAbsoluteReads(new PageId(database, index.getFileId(), currentPageNumber), index.getPageSize());
+        if (requireWrittenPages)
+          LSMTreeIndexCompactor.requireWrittenPage(index, page);
         final int count = index.getCount(page);
 
         pageCursor = new LSMTreeIndexUnderlyingPageCursor(index, page, posInPage == -1 ? ascendingOrder ? -1 : count : posInPage,
@@ -184,6 +201,8 @@ public class LSMTreeIndexUnderlyingCompactedSeriesCursor extends LSMTreeIndexUnd
       try {
         final DatabaseInternal database = index.getDatabase();
         final BasePage page = database.getTransaction().getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageNumber), index.getPageSize());
+        if (requireWrittenPages)
+          LSMTreeIndexCompactor.requireWrittenPage(index, page);
         final int count = index.getCount(page);
         if (count > 0)
           return new LSMTreeIndexUnderlyingPageCursor(index, page, ascendingOrder ? -1 : count, index.getHeaderSize(pageNumber), keyTypes,
