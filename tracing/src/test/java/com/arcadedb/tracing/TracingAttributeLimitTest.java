@@ -23,10 +23,18 @@ import com.arcadedb.server.monitor.MicrometerQueryTracer;
 import io.micrometer.observation.ObservationRegistry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.exporter.internal.otlp.traces.TraceRequestMarshaler;
+import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.data.EventData;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SpanExporter;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -34,11 +42,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The statement of a query span is exported as the {@code db.statement} attribute. The spans of a few seconds travel in one OTLP
  * request, which a collector refuses as a whole above its receive limit (4 MiB by default), so an attribute with no limit let one
  * multi-megabyte statement drop every span exported with it (issue #15081). The status description of a failed span, which is the
- * message of its exception, is not an attribute and is bounded the same way.
+ * message of its exception, is not an attribute and is bounded the same way. And since the limit bounds one span, not a batch, a
+ * batch that still adds up past the collector's limit goes out as several requests.
  */
 class TracingAttributeLimitTest {
-  private static final int                 LIMIT     = 4096;
-  private static final AttributeKey<String> STATEMENT = AttributeKey.stringKey("db.statement");
+  private static final int                  LIMIT           = TracingPlugin.MAX_ATTRIBUTE_LENGTH;
+  // Default receive limit of the OpenTelemetry Collector's OTLP receiver and of a gRPC server
+  private static final int                  COLLECTOR_LIMIT = 4 * 1024 * 1024;
+  private static final AttributeKey<String> STATEMENT       = AttributeKey.stringKey("db.statement");
 
   @Test
   void aStatementLongerThanTheLimitIsCutToIt() {
@@ -90,6 +101,51 @@ class TracingAttributeLimitTest {
     assertThat(Character.isHighSurrogate(description.charAt(description.length() - 1))).isFalse();
   }
 
+  @Test
+  void aBurstOfFailedQueriesIsSplitIntoRequestsTheCollectorAccepts() {
+    // Every span is at the limit four times over: statement, exception message, stack trace and status description. One batch of
+    // them, as the BatchSpanProcessor sends it, is more than the collector takes, so in one request it would be refused as a whole
+    final List<SpanData> spans = exportedQuerySpans(400, "SELECT '" + "x".repeat(10_000) + "'", "m".repeat(10_000));
+    assertThat(encodedSize(spans)).isGreaterThan(COLLECTOR_LIMIT);
+
+    final RecordingExporter recorder = new RecordingExporter();
+    final CompletableResultCode result = new TracingPlugin.BoundedSpanExporter(recorder).export(spans);
+
+    assertThat(result.join(10, TimeUnit.SECONDS).isSuccess()).isTrue();
+    assertThat(recorder.requests).hasSizeGreaterThan(1);
+    final List<SpanData> exported = new ArrayList<>();
+    for (final Collection<SpanData> request : recorder.requests) {
+      assertThat(encodedSize(request)).isLessThanOrEqualTo(TracingPlugin.MAX_EXPORT_REQUEST_BYTES);
+      exported.addAll(request);
+    }
+    // Nothing is lost or reordered by the split
+    assertThat(exported).isEqualTo(spans);
+  }
+
+  @Test
+  void aBatchWithinTheBudgetIsPassedOnAsItIs() {
+    final List<SpanData> spans = exportedQuerySpans(50, "SELECT FROM Doc WHERE a = 1", "boom");
+
+    final RecordingExporter recorder = new RecordingExporter();
+    new TracingPlugin.BoundedSpanExporter(recorder).export(spans);
+
+    assertThat(recorder.requests).hasSize(1);
+    assertThat(recorder.requests.get(0)).isSameAs(spans);
+  }
+
+  @Test
+  void theEstimateIsNeverBelowTheEncodedSize() {
+    final List<SpanData> spans = new ArrayList<>();
+    spans.addAll(exportedQuerySpans(20, "SELECT '" + "é😀".repeat(3_000) + "'", "ü".repeat(5_000)));
+    spans.addAll(exportedQuerySpans(20, "SELECT FROM Doc", null));
+
+    final TracingPlugin.EncodedSizeEstimate estimate = new TracingPlugin.EncodedSizeEstimate();
+    for (final SpanData span : spans)
+      estimate.add(span);
+
+    assertThat(estimate.bytes).isGreaterThanOrEqualTo(encodedSize(spans));
+  }
+
   private static SpanData exportedQuerySpan(final String statement, final Throwable failure) {
     final ObservationRegistry registry = ObservationRegistry.create();
     final InMemorySpanExporter exporter = InMemorySpanExporter.create();
@@ -104,6 +160,56 @@ class TracingAttributeLimitTest {
       return exporter.getFinishedSpanItems().stream().filter(s -> s.getName().contains("arcadedb.query")).findFirst().orElseThrow();
     } finally {
       plugin.stopService();
+    }
+  }
+
+  /**
+   * {@code count} query spans as the plugin exports them, each failed with {@code errorMessage} unless it is null.
+   */
+  private static List<SpanData> exportedQuerySpans(final int count, final String statement, final String errorMessage) {
+    final ObservationRegistry registry = ObservationRegistry.create();
+    final InMemorySpanExporter exporter = InMemorySpanExporter.create();
+    final TracingPlugin plugin = new TracingPlugin();
+    plugin.attachForTest(registry, exporter);
+    try {
+      final MicrometerQueryTracer tracer = new MicrometerQueryTracer(registry);
+      for (int i = 0; i < count; i++)
+        try (final QueryTracer.Span span = tracer.beginQuery("http", "db", "sql", "query", statement)) {
+          if (errorMessage != null)
+            span.error(new IllegalStateException(errorMessage));
+        }
+      final List<SpanData> spans = exporter.getFinishedSpanItems();
+      assertThat(spans).hasSize(count);
+      return spans;
+    } finally {
+      plugin.stopService();
+    }
+  }
+
+  /**
+   * Size of the OTLP request the exporter would send for {@code spans}, measured with the encoder the OTLP exporter uses.
+   */
+  private static long encodedSize(final Collection<SpanData> spans) {
+    return TraceRequestMarshaler.create(spans).getBinarySerializedSize();
+  }
+
+  private static final class RecordingExporter implements SpanExporter {
+    private final List<Collection<SpanData>> requests = new ArrayList<>();
+
+    @Override
+    public CompletableResultCode export(final Collection<SpanData> spans) {
+      requests.add(spans);
+      return CompletableResultCode.ofSuccess();
+    }
+
+    @Override
+    public CompletableResultCode flush() {
+      return CompletableResultCode.ofSuccess();
+    }
+
+    @Override
+    public CompletableResultCode shutdown() {
+      return CompletableResultCode.ofSuccess();
     }
   }
 }

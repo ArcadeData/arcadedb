@@ -39,8 +39,11 @@ import io.micrometer.tracing.otel.bridge.OtelPropagator;
 import io.micrometer.tracing.otel.bridge.OtelTracer;
 import io.micrometer.tracing.propagation.Propagator;
 import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.api.common.Value;
+import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.exporter.otlp.trace.OtlpGrpcSpanExporter;
@@ -51,6 +54,8 @@ import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.SpanLimits;
 import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.data.DelegatingSpanData;
+import io.opentelemetry.sdk.trace.data.EventData;
+import io.opentelemetry.sdk.trace.data.LinkData;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.data.StatusData;
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
@@ -64,6 +69,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.logging.Level;
 
 /**
@@ -82,6 +88,12 @@ public class TracingPlugin implements ServerPlugin {
    * span exported with it (issue #15081).
    */
   static final int                      MAX_ATTRIBUTE_LENGTH = 4096;
+  /**
+   * Largest estimated encoded size of one OTLP export request, in bytes: a batch over it is split into several requests. It stays
+   * well below the 4 MiB a collector and gRPC accept by default, which leaves room for the resource and scope sent with every
+   * request and for the slack of the estimate.
+   */
+  static final long                     MAX_EXPORT_REQUEST_BYTES = 3L * 1024 * 1024;
   private static final SpanLimits       SPAN_LIMITS          = SpanLimits.builder().setMaxAttributeValueLength(MAX_ATTRIBUTE_LENGTH)
       .build();
   private boolean                       enabled;
@@ -122,7 +134,7 @@ public class TracingPlugin implements ServerPlugin {
       final SpanExporter exporter = OtlpGrpcSpanExporter.builder().setEndpoint(endpoint).build();
       final Map<String, String> resourceAttributes = OtelResourceAttributes.resolve(configuration);
       serviceName = resourceAttributes.get(OtelResourceAttributes.SERVICE_NAME);
-      attach(server.getObservationRegistry(), BatchSpanProcessor.builder(new BoundedStatusSpanExporter(exporter)).build(), samplingRate,
+      attach(server.getObservationRegistry(), BatchSpanProcessor.builder(new BoundedSpanExporter(exporter)).build(), samplingRate,
           resource(resourceAttributes), excludedPaths(configuration));
     } catch (final Exception e) {
       enabled = false;
@@ -231,7 +243,7 @@ public class TracingPlugin implements ServerPlugin {
    */
   void attachForTest(final ObservationRegistry registry, final SpanExporter exporter, final ContextConfiguration configuration,
       final Map<String, String> environment) {
-    attach(registry, SimpleSpanProcessor.create(new BoundedStatusSpanExporter(exporter)), 1.0,
+    attach(registry, SimpleSpanProcessor.create(new BoundedSpanExporter(exporter)), 1.0,
         resource(OtelResourceAttributes.resolve(configuration, environment)), excludedPaths(configuration));
   }
 
@@ -281,37 +293,66 @@ public class TracingPlugin implements ServerPlugin {
   }
 
   /**
-   * Bounds the status description of the exported spans to {@link #MAX_ATTRIBUTE_LENGTH} chars. The tracing bridge sets the
-   * message of the exception of a failed span as its status description, and {@link SpanLimits} reaches only the attributes, so a
-   * multi-megabyte message (one that quotes the statement, for instance) could still push the request over the collector's limit.
-   * A batch with no long description is passed on as it is, with no copy.
+   * Bounds what one export sends to the collector. The status description of a span is cut to {@link #MAX_ATTRIBUTE_LENGTH}
+   * chars: the tracing bridge sets the message of the exception of a failed span as its status description, and
+   * {@link SpanLimits} reaches only the attributes. And a batch whose estimated encoded size is over
+   * {@link #MAX_EXPORT_REQUEST_BYTES} goes out as several requests, each within it: the attribute limit bounds one span, not the
+   * batch, and a burst of failed queries, each carrying a statement, an exception message, a stack trace and a status description
+   * at the limit, could still add up past the collector's receive limit and lose the whole batch. A batch within the budget and
+   * with no long description is passed on as it is, with no copy.
    */
-  static final class BoundedStatusSpanExporter implements SpanExporter {
+  static final class BoundedSpanExporter implements SpanExporter {
     private final SpanExporter delegate;
+    private final long         maxRequestBytes;
 
-    BoundedStatusSpanExporter(final SpanExporter delegate) {
+    BoundedSpanExporter(final SpanExporter delegate) {
+      this(delegate, MAX_EXPORT_REQUEST_BYTES);
+    }
+
+    BoundedSpanExporter(final SpanExporter delegate, final long maxRequestBytes) {
       this.delegate = delegate;
+      this.maxRequestBytes = maxRequestBytes;
     }
 
     @Override
     public CompletableResultCode export(final Collection<SpanData> spans) {
-      boolean anyTooLong = false;
-      for (final SpanData span : spans)
-        if (isTooLong(span.getStatus())) {
-          anyTooLong = true;
-          break;
-        }
-      if (!anyTooLong)
+      final EncodedSizeEstimate estimate = new EncodedSizeEstimate();
+      final long[] sizes = new long[spans.size()];
+      boolean anyLongStatus = false;
+      int i = 0;
+      for (final SpanData span : spans) {
+        final long before = estimate.bytes;
+        estimate.add(span);
+        sizes[i++] = estimate.bytes - before;
+        if (isTooLong(span.getStatus()))
+          anyLongStatus = true;
+      }
+      if (estimate.bytes <= maxRequestBytes && !anyLongStatus)
         return delegate.export(spans);
 
-      final List<SpanData> bounded = new ArrayList<>(spans.size());
+      final List<CompletableResultCode> results = new ArrayList<>();
+      List<SpanData> request = new ArrayList<>();
+      long requestBytes = 0;
+      i = 0;
       for (final SpanData span : spans) {
-        final StatusData status = span.getStatus();
-        bounded.add(isTooLong(status) ?
-            new BoundedStatusSpanData(span, StatusData.create(status.getStatusCode(), limitLength(status.getDescription()))) :
-            span);
+        final long size = sizes[i++];
+        if (!request.isEmpty() && requestBytes + size > maxRequestBytes) {
+          results.add(delegate.export(request));
+          request = new ArrayList<>();
+          requestBytes = 0;
+        }
+        request.add(withBoundedStatus(span));
+        requestBytes += size;
       }
-      return delegate.export(bounded);
+      results.add(delegate.export(request));
+      return results.size() == 1 ? results.get(0) : CompletableResultCode.ofAll(results);
+    }
+
+    private static SpanData withBoundedStatus(final SpanData span) {
+      final StatusData status = span.getStatus();
+      return isTooLong(status) ?
+          new BoundedStatusSpanData(span, StatusData.create(status.getStatusCode(), limitLength(status.getDescription()))) :
+          span;
     }
 
     private static boolean isTooLong(final StatusData status) {
@@ -341,6 +382,83 @@ public class TracingPlugin implements ServerPlugin {
     @Override
     public StatusData getStatus() {
       return status;
+    }
+  }
+
+  /**
+   * Upper estimate of the OTLP protobuf encoding of spans, in bytes: the UTF-8 length of every string the span carries (its name,
+   * trace state, attribute keys and values, event and link attributes, and its status description as {@link BoundedSpanExporter}
+   * sends it) plus a fixed allowance for the ids, timestamps, field tags and lengths around them. Counting walks the strings once
+   * and allocates nothing for a span with no trace state.
+   */
+  static final class EncodedSizeEstimate implements BiConsumer<AttributeKey<?>, Object> {
+    // ids (16 + 8 + 8 bytes), kind, flags, two fixed64 timestamps, dropped counts, and the tags and lengths of all of them
+    private static final int SPAN_OVERHEAD_BYTES      = 128;
+    private static final int EVENT_OVERHEAD_BYTES     = 32;
+    private static final int LINK_OVERHEAD_BYTES      = 64;
+    private static final int ATTRIBUTE_OVERHEAD_BYTES = 16;
+    // a varint long takes at most 10 bytes, a double 8, a boolean 1, plus their tag
+    private static final int SCALAR_VALUE_BYTES       = 11;
+
+    long bytes;
+
+    void add(final SpanData span) {
+      bytes += SPAN_OVERHEAD_BYTES + utf8Length(span.getName(), Integer.MAX_VALUE)
+          + utf8Length(span.getStatus().getDescription(), MAX_ATTRIBUTE_LENGTH);
+      addTraceState(span.getSpanContext().getTraceState());
+      span.getAttributes().forEach(this);
+      for (final EventData event : span.getEvents()) {
+        bytes += EVENT_OVERHEAD_BYTES + utf8Length(event.getName(), Integer.MAX_VALUE);
+        event.getAttributes().forEach(this);
+      }
+      for (final LinkData link : span.getLinks()) {
+        bytes += LINK_OVERHEAD_BYTES;
+        addTraceState(link.getSpanContext().getTraceState());
+        link.getAttributes().forEach(this);
+      }
+    }
+
+    @Override
+    public void accept(final AttributeKey<?> key, final Object value) {
+      bytes += ATTRIBUTE_OVERHEAD_BYTES + utf8Length(key.getKey(), Integer.MAX_VALUE) + valueBytes(value);
+    }
+
+    private void addTraceState(final TraceState traceState) {
+      if (traceState.isEmpty())
+        return;
+      for (final Map.Entry<String, String> entry : traceState.asMap().entrySet())
+        bytes += 2 + utf8Length(entry.getKey(), Integer.MAX_VALUE) + utf8Length(entry.getValue(), Integer.MAX_VALUE);
+    }
+
+    private static long valueBytes(final Object value) {
+      if (value instanceof String string)
+        return utf8Length(string, Integer.MAX_VALUE);
+      if (value instanceof List<?> list) {
+        long total = 0;
+        for (final Object element : list)
+          total += 2 + valueBytes(element);
+        return total;
+      }
+      if (value instanceof Value<?> complex)
+        return utf8Length(complex.asString(), Integer.MAX_VALUE);
+      return SCALAR_VALUE_BYTES;
+    }
+
+    /**
+     * UTF-8 length of the first {@code maxChars} chars of {@code text}. A surrogate pair counts 4 bytes, and a lone surrogate,
+     * which the encoder replaces with one byte, counts 2.
+     */
+    static long utf8Length(final String text, final int maxChars) {
+      if (text == null)
+        return 0;
+      final int end = Math.min(text.length(), maxChars);
+      long length = end;
+      for (int i = 0; i < end; i++) {
+        final char c = text.charAt(i);
+        if (c >= 0x80)
+          length += c < 0x800 || Character.isSurrogate(c) ? 1 : 2;
+      }
+      return length;
     }
   }
 
