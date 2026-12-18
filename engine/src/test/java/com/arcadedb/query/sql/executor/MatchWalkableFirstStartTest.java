@@ -30,18 +30,22 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The schedule of a SQL MATCH starts at the first alias with no dependency. When a node has a {@code where:} that reads an alias through
  * {@code $matched} and that alias is reached only through the node, a start that has an edge of its own to walk left the alias for a later
  * pass, which started from a node no hop had bound: its hops left from nothing and the statement answered no rows. (A pass that schedules no
- * edge at all was already undone, #12943.) The same statement written with the aliases in another order answered the rows.
+ * edge at all was already undone, #12943.) The same statement written with the aliases in another order answered the rows. The planner now
+ * prefers a first start that reaches every node with the {@code $matched} dependencies honoured, and binds a hop that would still leave from
+ * an unbound alias with a joined root (#15140), so every shape answers its rows.
  */
 class MatchWalkableFirstStartTest extends TestHelper {
 
   @Override
   protected void beginTest() {
     database.getSchema().createVertexType("Node");
+    // n2 is the only Rare vertex: a node typed Rare is the cheapest root of a pattern
+    database.getSchema().createVertexType("Rare").addSuperType("Node");
     database.getSchema().createEdgeType("Parent");
     database.getSchema().createEdgeType("Owner");
     database.transaction(() -> {
       database.command("sql", "CREATE VERTEX Node SET name = 'z', k = 7");
-      database.command("sql", "CREATE VERTEX Node SET name = 'n2', k = 8");
+      database.command("sql", "CREATE VERTEX Rare SET name = 'n2', k = 8");
       database.command("sql", "CREATE VERTEX Node SET name = 'n1', k = 1");
       database.command("sql", "CREATE VERTEX Node SET name = 'n0', k = 1");
       database.command("sql", "CREATE VERTEX Node SET name = 'other', k = 2");
@@ -83,6 +87,13 @@ class MatchWalkableFirstStartTest extends TestHelper {
   @Test
   void anEdgeHopBetweenTheDependentNodeAndTheAliasAheadOfIt() {
     assertThat(rows("MATCH {as: n1, where: (k = $matched.n0.k)}.inE('Parent'){as: e}.outV(){as: n2}, {as: n0}.out('Owner'){as: n1}"
+        + " RETURN n0.name AS a, n1.name AS b, n2.name AS c", "a", "b", "c")).containsExactly("n0,n1,n2");
+  }
+
+  @Test
+  void theCheapestTypedRootIsAheadOfTheDependentNode() {
+    // n2 typed Rare estimates smaller than n0 typed Node, but n1 waits for n0: n2 must not leave n0 to a pass started from nothing
+    assertThat(rows("MATCH {type: Node, as: n0}.out('Owner'){as: n1, where: (k = $matched.n0.k)}, {as: n1}.inE('Parent'){as: e}.outV(){type: Rare, as: n2}"
         + " RETURN n0.name AS a, n1.name AS b, n2.name AS c", "a", "b", "c")).containsExactly("n0,n1,n2");
   }
 
