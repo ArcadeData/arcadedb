@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.LightEdgeRID;
+import com.arcadedb.query.sql.parser.MatchFilter;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -53,8 +54,10 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
 
   /** The walk of this hop: forward or backwards, a nested path {@code .(...)} or a field hop {@code .l} (issue #14869). */
   private final MatchEdgeTraverser     walk;
-  /** The other hops into the same optional node. */
+  /** The other hops into the same optional node, walked from their start. */
   private final EdgeTraversal[]        otherHops;
+  /** The hops from the optional node to itself: each is walked from a candidate, which it has to reach. */
+  private final EdgeTraversal[]        loops;
 
   /** The row is given on as it is, once: the node is set already, or another hop into it cannot be walked yet. */
   private       boolean                passThrough;
@@ -72,13 +75,16 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
   private       Map<Object, Integer>[] reachedByOtherHops;
 
   /**
-   * @param otherHops the other hops the planner walks to bind the same optional node, see
+   * @param otherHops the other hops the planner walks to bind the same optional node from another node, see
    *                  {@code MatchExecutionPlanner.otherHopsInto}
+   * @param loops     the hops from the optional node to itself, see {@code MatchExecutionPlanner.loopsOn}
    */
-  OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge, final EdgeTraversal[] otherHops) {
+  OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge, final EdgeTraversal[] otherHops,
+      final EdgeTraversal[] loops) {
     super(lastUpstreamRecord, edge);
     this.walk = MatchStep.traverserFor(lastUpstreamRecord, edge);
     this.otherHops = otherHops;
+    this.loops = loops;
   }
 
   @Override
@@ -177,6 +183,12 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     result.setProperty(getEndpointAlias(), reached.getElement().map(walk::toResult).orElse(null));
     if (scoringEndpoint() != null)
       MatchBindMatchedStep.copyScore(reached, result);
+    // THE DEPTH AND THE PATH THE WALK REACHED THE NODE WITH, AS A PLAIN MatchStep KEEPS THEM
+    final MatchFilter filter = item.getFilter();
+    if (filter.getDepthAlias() != null)
+      result.setProperty(filter.getDepthAlias(), reached.getMetadata("$depth"));
+    if (filter.getPathAlias() != null)
+      result.setProperty(filter.getPathAlias(), reached.getMetadata("$matchPath"));
     return result;
   }
 
@@ -185,10 +197,50 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
    * not. Each other hop is walked once per source row, on the first candidate, and only when this hop has one.
    */
   private long timesReachedByOtherHops(final Document vertex, final CommandContext context) {
-    if (otherHops.length == 0)
+    if (otherHops.length == 0 && loops.length == 0)
       return 1;
     if (vertex == null)
       return 0;
+    final long times = timesReachedByOtherHopsFromTheirStart(vertex, context);
+    return times == 0 || loops.length == 0 ? times : times * timesReachedByLoops(vertex, context);
+  }
+
+  /**
+   * How many times over the loops on the node reach {@code vertex} from {@code vertex} itself: the product of the times each does, 0
+   * when one does not. A loop starts at the node it binds, so it is not walked once per row as the other hops are, but once per
+   * candidate, with the node bound to it.
+   */
+  private long timesReachedByLoops(final Document vertex, final CommandContext context) {
+    final ResultInternal bound = new ResultInternal(context.getDatabase());
+    for (final String prop : sourceRecord.getPropertyNames())
+      bound.setProperty(prop, sourceRecord.getProperty(prop));
+    bound.setProperty(getEndpointAlias(), walk.toResult(vertex));
+    final Object key = keyOf(vertex);
+    long times = 1;
+    for (final EdgeTraversal loop : loops) {
+      long count = 0;
+      final MatchEdgeTraverser traverser = MatchStep.traverserFor(bound, loop);
+      try {
+        traverser.init(context);
+        while (traverser.downstream.hasNext()) {
+          final Document reached = traverser.downstream.next().getElement().orElse(null);
+          if (reached != null && key.equals(keyOf(reached)))
+            ++count;
+        }
+      } finally {
+        traverser.close();
+      }
+      if (count == 0)
+        return 0;
+      times *= count;
+    }
+    return times;
+  }
+
+  /** {@link #timesReachedByOtherHops} for the hops that start from another node. */
+  private long timesReachedByOtherHopsFromTheirStart(final Document vertex, final CommandContext context) {
+    if (otherHops.length == 0)
+      return 1;
     if (reachedByOtherHops == null && !walkOtherHops(context)) {
       // NO VERTEX IS REACHED BY EVERY HOP: THE NODE IS null, AND THIS HOP HAS NOTHING LEFT TO WALK (ITS WALK GIVES ITS HEAP BACK)
       close();

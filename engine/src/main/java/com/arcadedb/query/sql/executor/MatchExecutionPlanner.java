@@ -1431,7 +1431,7 @@ public class MatchExecutionPlanner {
             A nested path or a field hop cannot start from the optional node '%s': write it from the node it reaches, \
             into the optional node, as in {as: a}.(...){as: %s, optional: true}""".formatted(reached.alias, reached.alias));
       foundOptional = true;
-      plan.chain(new OptionalMatchStep(context, edge, otherHopsInto(edge, schedule)));
+      plan.chain(new OptionalMatchStep(context, edge, otherHopsInto(edge, schedule, false), otherHopsInto(edge, schedule, true)));
     } else {
       plan.chain(new MatchStep(context, edge));
     }
@@ -1440,14 +1440,17 @@ public class MatchExecutionPlanner {
   /**
    * The hops of {@code schedule} other than {@code edge} that bind the optional node {@code edge} binds, each walked as the plan walks
    * it: forward when it is written into the node, backwards when it is written from it. They are the same objects the plan walks, with
-   * the type, bucket, RID and {@code where:} the pattern gives both of their ends. A hop walked FROM the node is not one of them: it
-   * binds another node.
+   * the type, bucket, RID and {@code where:} the pattern gives both of their ends. A hop walked FROM the node to another one is not one
+   * of them: it binds another node.
+   *
+   * @param loops false for the hops that start from another node, true for the hops from the node to itself, which start from the
+   *              node they bind and so are walked from each candidate instead
    */
-  static EdgeTraversal[] otherHopsInto(final EdgeTraversal edge, final List<EdgeTraversal> schedule) {
+  static EdgeTraversal[] otherHopsInto(final EdgeTraversal edge, final List<EdgeTraversal> schedule, final boolean loops) {
     final PatternNode node = endpointNode(edge);
     List<EdgeTraversal> others = null;
     for (final EdgeTraversal other : schedule)
-      if (other != edge && endpointNode(other) == node) {
+      if (other != edge && endpointNode(other) == node && node.alias.equals(startAlias(other)) == loops) {
         if (others == null)
           others = new ArrayList<>();
         others.add(other);

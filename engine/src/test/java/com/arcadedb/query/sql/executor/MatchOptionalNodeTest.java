@@ -348,6 +348,31 @@ class MatchOptionalNodeTest {
       }
     }
 
+    /** A {@code maxDepth:} hop keeps the depth and the path it reached the optional node with, in both spellings. */
+    @Test
+    void depthAndPathAliases() {
+      final List<String> expected = List.of("ann:ann:0:0", "ann:bob:1:1", "bob:bob:0:0", "bob:dan:1:1", "cid:ann:1:1",
+          "cid:cid:0:0", "dan:dan:0:0", "eve:eve:0:0", "eve:x:1:1", "gus:gus:0:0", "gus:z:1:1");
+      assertThat(sortedRows(database, "MATCH {type: Person, as: p}.out('Colleague'){as: f, optional: true, maxDepth: 1, depthAlias: d, "
+          + "pathAlias: pth} RETURN p.name AS p, f.name AS f, d AS d, pth.size() AS pathLength", "p", "f", "d", "pathLength")).isEqualTo(expected);
+      assertThat(sortedRows(database, "MATCH {type: Person, as: p}, {as: f, optional: true}.in('Colleague'){as: p, maxDepth: 1, depthAlias: d, "
+          + "pathAlias: pth} RETURN p.name AS p, f.name AS f, d AS d, pth.size() AS pathLength", "p", "f", "d", "pathLength")).isEqualTo(expected);
+    }
+
+    /**
+     * A hop from the optional node to itself does not bind it from another node: it is checked on every vertex the other hops reach,
+     * which it has to reach from that vertex. Only bob, the friend of ann, is his own colleague.
+     */
+    @Test
+    void loopOnTheOptionalNode() {
+      database.transaction(() -> database.command("opencypher", "MATCH (bob:Person {name: 'bob'}) CREATE (bob)-[:Colleague]->(bob)"));
+      final List<String> expected = List.of("ann:bob", "bob:null", "cid:null", "dan:null", "eve:null", "gus:null");
+      assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, {as: f}.out('Colleague'){as: f} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(expected);
+      assertThat(rows("MATCH {type: Person, as: p}, {as: f, optional: true}.in('Friend'){as: p}, {as: f}.out('Colleague'){as: f} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(expected);
+    }
+
     /**
      * A nested path or a field hop has no backward walk: written from the optional node, it is refused rather than answered from
      * a walk that starts at the unbound node.
