@@ -509,7 +509,8 @@ public class ArcadeDBServer {
    * so goes through (HTTP and gRPC {@code SET SERVER SETTING} by way of the control plane, the MCP {@code set_server_setting}
    * tool): the server's own check and the plugins come first (issues #15046 and #9749), then the value is stored, then the
    * key is recorded as one the operator supplied (issue #9836), because the support diagnostics tell a chosen value from a
-   * computed one by that record and by nothing else. A surface that stores a setting without it leaves a customised server looking vanilla.
+   * computed one by that record and by nothing else. A surface that stores a setting without it leaves a customised server
+   * looking vanilla.
    * <p>
    * The check is not atomic with the store, and need not be: what a plugin refuses on is state fixed while it runs, and
    * plugins start before any admin surface listens.

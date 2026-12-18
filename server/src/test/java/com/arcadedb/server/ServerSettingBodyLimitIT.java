@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
@@ -55,6 +56,31 @@ class ServerSettingBodyLimitIT extends BaseGraphServerTest {
     } finally {
       // Written straight into the configuration: with the defect the HTTP API is the thing that no longer answers
       getServer(0).getConfiguration().setValue(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE, before);
+    }
+  }
+
+  /**
+   * Production mode conceals {@code detail}, where the refusal used to live: the operator was told "Cannot execute command"
+   * and neither the setting nor the smallest accepted value. The refusal is the label, which is never concealed.
+   */
+  @Test
+  void theRefusalNamesTheSettingAndTheSmallestLimitInProductionMode() throws Exception {
+    final ContextConfiguration configuration = getServer(0).getConfiguration();
+    final long before = limit();
+    final boolean hadMode = configuration.hasValue(GlobalConfiguration.SERVER_MODE.getKey());
+    final Object previousMode = configuration.getValue(GlobalConfiguration.SERVER_MODE);
+    try {
+      configuration.setValue(GlobalConfiguration.SERVER_MODE, "production");
+
+      final HttpResponse<String> response = executeServerCommand("set server setting " + KEY + " 1");
+
+      assertThat(response.statusCode()).isEqualTo(400);
+      final JSONObject body = new JSONObject(response.body());
+      assertThat(body.getString("error")).contains(KEY).contains(String.valueOf(SMALLEST_LIMIT));
+      assertThat(limit()).as("a refused value is not stored").isEqualTo(before);
+    } finally {
+      configuration.setValue(GlobalConfiguration.SERVER_MODE.getKey(), hadMode ? previousMode : null);
+      configuration.setValue(GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE, before);
     }
   }
 
