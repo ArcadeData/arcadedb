@@ -557,8 +557,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
       final Oplog oplog, final long quota) {
-    // a malformed $match is refused before any document is read, as mongod refuses it when it parses the pipeline
-    validateMatches(pipeline);
+    // a malformed $match or $sort is refused before any document is read, as mongod refuses it when it parses the pipeline
+    validateStages(pipeline);
 
     final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
     final Stream<Document> input = collection.queryAllAsStream();
@@ -588,10 +588,11 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * Refuses the malformed {@code $match} stages of {@code pipeline}, the ones of the branches of a {@code $facet} included: every
-   * {@code $match} that {@link #runPipeline} tests with the matcher of this plugin, before any of them reads a document.
+   * Refuses the malformed {@code $match} and {@code $sort} stages of {@code pipeline}, the ones of the branches of a {@code $facet}
+   * included: every stage that {@link #runPipeline} runs with the matcher and the sort order of this plugin, before any of them reads a
+   * document.
    */
-  private static void validateMatches(final List<Document> pipeline) {
+  private static void validateStages(final List<Document> pipeline) {
     for (final Document stage : pipeline) {
       if (stage.size() != 1)
         continue;
@@ -599,15 +600,21 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         new MongoQueryMatcher().validate(query);
       else if (stage.get("$facet") instanceof Document facets)
         for (final Object branch : facets.values())
-          validateMatches(Aggregation.parse(branch));
+          validateStages(Aggregation.parse(branch));
+      else {
+        final Document sort = sortOf(stage);
+        if (sort != null)
+          new MongoSortOrder(sort);
+      }
     }
   }
 
   /**
    * Runs the stages over {@code input}. A {@code $match} is run here, with the matcher of this plugin, as is the one of every branch of
    * a {@code $facet} (the library's {@code $match} stage answers as its own matcher does, not as mongod: {@code {a: {}}} selected every
-   * document); the other stages are run by the library, in the segments between them. The {@code $match} stages were validated by
-   * {@link #validateMatches} before the first document was read.
+   * document), and so is a {@code $sort}, in the order of {@code find().sort()} (issue #15099); the other stages are run by the library,
+   * in the segments between them. The {@code $match} and {@code $sort} stages were validated by {@link #validateStages} before the
+   * first document was read.
    *
    * @param whole the aggregation of the whole pipeline, which runs it as one when no stage is run here, or null for a branch
    */
@@ -647,14 +654,16 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         }
         stream = Stream.of(answer);
       } else {
-        if (stage.size() == 1 && stage.containsKey("$sort")) {
-          // the documents that reach the sort are all held until it has seen the last one
+        final Document sort = sortOf(stage);
+        if (sort != null) {
+          // the documents that reach the sort are all held until it has seen the last one. They are ordered as find().sort() orders
+          // them, which is as mongod does: the library's own sort stage compares an array, a missing value or mixed types differently
           stream = runSegment(segment, stream, collection, oplog);
           segment = new ArrayList<>();
           split = true;
-          stream = heldBy(stream, heap);
-        }
-        segment.add(stage);
+          stream = sortedBy(heldBy(stream, heap), new MongoSortOrder(sort));
+        } else
+          segment.add(stage);
       }
     }
     return split || whole == null ? runSegment(segment, stream, collection, oplog) : whole.runStagesAsStream(stream);
@@ -680,6 +689,26 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
     final long[] held = { 0L };
     return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));
+  }
+
+  /**
+   * The specification of a {@code $sort} stage that {@link MongoSortOrder} runs, at the top level or in a branch of a {@code $facet},
+   * or {@code null}: for another stage, and for a {@code $sort} whose value is not a document with at least one key, which is left to
+   * the library (it refuses it).
+   */
+  private static Document sortOf(final Document stage) {
+    return stage.size() == 1 && stage.get("$sort") instanceof Document sort && !sort.isEmpty() ? sort : null;
+  }
+
+  /**
+   * The documents in the order of {@code sortOrder}; equal keys keep the order the documents arrive in. The stream is read here, to
+   * its end: a sort holds every document it takes in, which the caller counts against the heap limit before they get here.
+   */
+  private static Stream<Document> sortedBy(final Stream<Document> stream, final MongoSortOrder sortOrder) {
+    final List<MongoSortOrder.Entry<Document>> entries = new ArrayList<>();
+    stream.forEachOrdered(document -> entries.add(new MongoSortOrder.Entry<>(sortOrder.keyOf(document), entries.size(), document)));
+    sortOrder.sort(entries);
+    return entries.stream().map(entry -> entry.value);
   }
 
   private Stream<Document> runSegment(final List<Document> segment, final Stream<Document> stream, final MongoCollection<?> collection,

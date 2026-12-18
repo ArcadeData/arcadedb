@@ -151,6 +151,28 @@ class MongoFacetBranchMatchTest extends BaseMongoServerTest {
     assertThat(answer.get("nested")).isEqualTo(List.of(Document.parse("{w: [{_id: 1, a: {y: 2}}], r: [{_id: 1, a: {}}]}")));
   }
 
+  /**
+   * The {@code $sort} of a branch orders as a top-level one does (issue #15099): an array by its smallest element, a missing value as
+   * null. A malformed one is refused when the pipeline is parsed, with the error of the stage.
+   */
+  @Test
+  void theSortOfABranchOrdersAsATopLevelSortDoes() {
+    final List<Object> top = new ArrayList<>();
+    for (final Document d : collection.aggregate(List.of(Document.parse("{$sort: {a: 1, _id: 1}}"))))
+      top.add(d.get("_id"));
+
+    final Document answer = collection.aggregate(List.of(Document.parse("{$facet: {s: [{$sort: {a: 1, _id: 1}}, {$project: {_id: 1}}]}}")))
+        .first();
+
+    assertThat(answer.getList("s", Document.class)).extracting(d -> d.get("_id")).isEqualTo(top).containsExactly(2, 4, 5, 3, 1);
+
+    final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class,
+        () -> collection.aggregate(List.of(Document.parse("{$facet: {f1: [], s: [{$limit: 2}, {$sort: {a: 0}}]}}"))).first());
+    assertThat(refused).isNotNull();
+    assertThat(refused.getErrorCode()).isEqualTo(15975);
+    assertThat(refused.getErrorMessage()).doesNotContain("PlanExecutor");
+  }
+
   @Test
   void theStagesAfterAFacetReadItsAnswer() {
     final List<Document> answer = collection.aggregate(List.of(Document.parse("{$facet: {" //
