@@ -137,10 +137,29 @@ test("leaving the editor disarms the release", () => {
 
 test("Escape that closes the autocomplete popup does not arm the release", () => {
   const ed = newEditor();
-  ed.cm.state.completionActive = {};
+  ed.cm.state.completionActive = { widget: {} };
   ed.press("Escape");
   ed.cm.state.completionActive = null; // show-hint's own Esc binding closed the popup
   assert.equal(ed.press("Tab"), "editor");
+  // the popup is gone: the next Escape arms the release
+  ed.press("Escape");
+  assert.equal(ed.press("Tab"), "browser");
+});
+
+test("a completion that matched nothing (no popup) is closed by Escape, which arms the release", () => {
+  // show-hint keeps completionActive set with no widget, and so with no Esc binding, when the prefix matches nothing
+  const ed = newEditor();
+  let closed = false;
+  ed.cm.state.completionActive = {
+    widget: null,
+    close: function () {
+      closed = true;
+      ed.cm.state.completionActive = null;
+    },
+  };
+  ed.press("Escape");
+  assert.equal(closed, true, "the popup-less completion was closed");
+  assert.equal(ed.press("Tab"), "browser");
 });
 
 test("a modified Tab after Escape is not taken as the release", () => {
@@ -206,13 +225,37 @@ for (const [selector, base] of RINGED) {
   test("focused " + base + " draws a visible outline ring", () => {
     const rule = lastRuleFor(selector);
     assert.ok(rule, "studio.css has a rule for " + selector);
-    assert.match(rule.body, /outline\s*:\s*2px solid var\(--color-brand\)/, selector + " draws a 2px brand outline");
+    assert.match(rule.body, /outline\s*:\s*2px solid var\(--color-brand-border\)/, selector + " draws a 2px outline");
     // the ring must come after every earlier rule that sets an outline on the same element (outline: none), since
     // those have the same specificity and the later one wins
     assert.equal(lastOutlineRuleIndex(base), rule.index, "no later rule overrides the outline of " + base);
   });
 }
 
-test("the ring colour follows the theme", () => {
-  assert.match(css, /\[data-theme="dark"\]\s*\{[^}]*--color-brand:/, "the dark theme redefines --color-brand");
+// WCAG 1.4.11 asks 3:1 for a focus indicator against what surrounds it: the ring colour against the page background
+function luminance(hex) {
+  const c = [1, 3, 5].map((i) => parseInt(hex.substr(i, 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)));
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+
+function contrast(a, b) {
+  const la = luminance(a);
+  const lb = luminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+function token(scope, name) {
+  const block = new RegExp(scope.replace(/[\[\]]/g, "\\$&") + "\\s*\\{([^}]*)\\}").exec(css);
+  assert.ok(block, "studio.css defines " + scope);
+  const m = new RegExp(name + ":\\s*(#[0-9a-fA-F]{6})").exec(block[1]);
+  assert.ok(m, scope + " defines " + name + " as a 6-digit colour");
+  return m[1];
+}
+
+test("the ring keeps 3:1 contrast against the card background in both themes", () => {
+  for (const scope of [":root", '[data-theme="dark"]']) {
+    const ring = token(scope, "--color-brand-border");
+    const background = scope === ":root" ? "#ffffff" : token(scope, "--bg-card");
+    assert.ok(contrast(ring, background) >= 3, scope + " ring " + ring + " on " + background + " is " + contrast(ring, background).toFixed(2) + ":1");
+  }
 });

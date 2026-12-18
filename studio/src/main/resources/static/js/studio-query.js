@@ -254,7 +254,17 @@ function editorFocusReleaseKeydown(cm, e) {
   // Registered as a CodeMirror "keydown" handler, which runs before the key maps (show-hint's included): setting
   // codemirrorIgnore makes CodeMirror skip the event and leaves the browser's default Tab focus move in place.
   if (e.key === "Escape") {
-    cm.state.focusReleaseArmed = !cm.state.completionActive;
+    // An open popup takes this Escape to close itself. A completion whose prefix matched nothing stays active with no
+    // popup, and so with no Escape binding of its own: close it here, or it would block the release until the next
+    // non-matching keystroke.
+    var completion = cm.state.completionActive;
+    if (completion && completion.widget) {
+      cm.state.focusReleaseArmed = false;
+      return;
+    }
+    if (completion)
+      completion.close();
+    cm.state.focusReleaseArmed = true;
     return;
   }
   if (e.key === "Shift")

@@ -5029,8 +5029,9 @@ body.col-resizing * {
    Kept last so it wins over the earlier rules of equal specificity that drop the outline. A Bootstrap .btn draws its
    focus ring from --bs-btn-focus-shadow-rgb, which only the variant classes (.btn-primary, ...) define, so a bare .btn
    (the .db-action-btn toolbar buttons) had none. The inputs below set outline: none and marked focus with a 1px border
-   colour change at most. The query editor is a CodeMirror whose focused input is an invisible textarea. The colour
-   follows the theme through --color-brand. */
+   colour change at most. The query editor is a CodeMirror whose focused input is an invisible textarea. The colour is
+   --color-brand-border rather than --color-brand: the light-theme brand cyan reaches only about 2.5:1 against white,
+   under the 3:1 a focus indicator needs, while #0e76bc reaches about 4.8:1; the dark theme maps it to its own brand. */
 .btn:focus-visible,
 .sidebar-filter-input:focus-visible,
 .history-search:focus-visible,
@@ -5038,7 +5039,7 @@ body.col-resizing * {
 .api-playground-body-editor:focus-visible,
 #globalModal .modal-body input:not([type="checkbox"]):not([type="radio"]):not(.form-check-input):focus-visible,
 #globalModal .modal-body textarea:focus-visible {
-  outline: 2px solid var(--color-brand);
+  outline: 2px solid var(--color-brand-border);
   outline-offset: 1px;
 }
 
@@ -5046,6 +5047,6 @@ body.col-resizing * {
    both of which would clip an outline drawn outside the box. */
 .searchable-db-select .db-search-input:focus-visible,
 .CodeMirror.CodeMirror-focused {
-  outline: 2px solid var(--color-brand);
+  outline: 2px solid var(--color-brand-border);
   outline-offset: -2px;
 }
