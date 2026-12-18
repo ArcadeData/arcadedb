@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.utility.CodeUtils;
 
 import java.util.List;
@@ -40,9 +41,14 @@ public class Rid extends SimpleNode {
   public Rid() {
   }
 
+  /**
+   * A literal RID of a target record. A record that is not saved yet has no RID ({@code null}): it is refused as the caller's mistake
+   * by the one check every target goes through ({@link SelectExecutionPlanner#savedIdentity(RID)}).
+   */
   public Rid(final RID rid) {
-    bucket = new PInteger().setValue(rid.getBucketId());
-    position = new PInteger().setValue(rid.getPosition());
+    final RID saved = SelectExecutionPlanner.savedIdentity(rid);
+    bucket = new PInteger().setValue(saved.getBucketId());
+    position = new PInteger().setValue(saved.getPosition());
     legacy = true;
   }
 

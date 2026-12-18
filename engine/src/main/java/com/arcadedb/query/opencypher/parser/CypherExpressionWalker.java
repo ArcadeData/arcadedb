@@ -166,6 +166,17 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called before the walk enters the body of a {@code CALL { ... }} clause, ahead of {@link #forNestedStatement} for the body (and
+     * for each branch of a {@code UNION} body). The three subquery expressions see the whole outer row, a {@code CALL} body sees only
+     * the names it imports - the list of its scope clause, or the importing {@code WITH} that opens it - so a check that reads
+     * variable kinds tells the two apart here (issue #14194). Returning {@code this} keeps the same check running inside the body;
+     * returning a different visitor re-binds it; returning {@code null} skips the body.
+     */
+    default Visitor forCallSubquery(final SubqueryClause clause) {
+      return this;
+    }
+
+    /**
      * Called once per clause of the ordered clause list, immediately before that clause's own expressions are
      * visited, with the chance to advance to a scope that includes what THIS clause itself declares - a
      * {@code MATCH}'s pattern variables, a {@code WITH}'s post-projection bindings, an {@code UNWIND}'s loop
@@ -373,7 +384,9 @@ public final class CypherExpressionWalker {
       // case in applyClauseToVarTypes). Seeding the body's own walk from "after" would seed it with itself.
       final SubqueryClause subqueryClause = entry.getTypedClause();
       walk(subqueryClause.getBatchSize(), before);
-      walkNested(subqueryClause.getInnerStatement(), before);
+      final Visitor body = before.forCallSubquery(subqueryClause);
+      if (body != null)
+        walkNested(subqueryClause.getInnerStatement(), body);
     }
     case LOAD_CSV -> walk(((LoadCSVClause) entry.getTypedClause()).getUrlExpression(), after);
     default -> {

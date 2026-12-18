@@ -161,7 +161,7 @@ public class MaterializeRecordsStep extends AbstractExecutionStep {
     }
   }
 
-  private static RID ridOf(final Result item) {
+  static RID ridOf(final Result item) {
     if (item.isElement())
       return item.getIdentity().orElse(null);
     final Object ridValue = item.getProperty("@rid");

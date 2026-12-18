@@ -419,6 +419,15 @@ public class SelectExecutor {
         staleSkipped[0]++;
         continue;
       }
+      // The record just read took the RID since the search scored the vector of the one it ranked: the distance is that of
+      // another record, so it is a candidate lost, as a deleted one (issue #15392). Asked after the read
+      if (LSMVectorIndex.followRankedRecord(neighbor) == null) {
+        staleSkipped[0]++;
+        // the record that is there has a vector of its own: a new pass ranks it by that one
+        if (LSMVectorIndex.canBeRankedAgain(neighbor))
+          saturated[0] = true;
+        continue;
+      }
 
       results.add(new SelectVectorResult<>(record, neighbor.getSecond()));
     }
