@@ -134,17 +134,21 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * never opening a row. The comment character is cleared too because the format detector reads it straight from the
    * format and would otherwise still leave '#' rows out of its sample.
    */
-  /**
-   * A quoted value keeps the line break it was written with (RFC 4180): univocity replaces every CRLF and CR inside quotes by its own
-   * normalized line separator ("\n") unless told not to, so a value written with CRLF came back different from the file.
-   */
-  private static void keepLineBreaksInQuotes(final CsvParserSettings parserSettings) {
-    parserSettings.setNormalizeLineEndingsWithinQuotes(false);
-  }
-
   private static void disableComments(final CommonParserSettings<?> parserSettings) {
     parserSettings.setCommentProcessingEnabled(false);
     parserSettings.getFormat().setComment('\0');
+  }
+
+  /**
+   * A quoted value keeps the line break it was written with (RFC 4180): univocity replaces every CRLF and CR inside
+   * quotes by its own normalized line separator ("\n") unless told not to, so a value written with CRLF came back
+   * different from the file (issue #15121). CSV only: the TSV format has no quoted values, hence no such switch.
+   * <p>
+   * The switch lives on the settings rather than on the format, so the {@code setFormat()} in
+   * {@link #createCSVParser} cannot undo it.
+   */
+  private static void keepLineBreaksInQuotes(final CsvParserSettings parserSettings) {
+    parserSettings.setNormalizeLineEndingsWithinQuotes(false);
   }
 
   /**

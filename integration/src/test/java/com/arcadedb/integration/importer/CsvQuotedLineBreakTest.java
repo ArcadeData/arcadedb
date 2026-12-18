@@ -56,9 +56,13 @@ class CsvQuotedLineBreakTest {
   }
 
   private List<String> notes(final String content) throws Exception {
+    return notes(content, ",");
+  }
+
+  private List<String> notes(final String content, final String delimiter) throws Exception {
     Files.write(FILE.toPath(), content.getBytes(StandardCharsets.UTF_8));
     new Importer(new String[] { "-documents", "file://" + FILE.getAbsolutePath(), "-database", DATABASE, "-forceDatabaseCreate", "true",
-        "-documentType", "Doc", "-delimiter", "," }).load();
+        "-documentType", "Doc", "-delimiter", delimiter }).load();
     final Database database = new DatabaseFactory(DATABASE).open();
     try (final ResultSet result = database.query("sql", "select note from Doc order by id")) {
       final List<String> values = new ArrayList<>();
@@ -73,5 +77,27 @@ class CsvQuotedLineBreakTest {
   @Test
   void aQuotedValueKeepsItsCrlfAndItsLoneCr() throws Exception {
     assertThat(notes("id,note\r\n1,\"line1\r\nline2\"\r\n2,\"a\rb\"\r\n3,\"c\nd\"\r\n")).containsExactly("line1\r\nline2", "a\rb", "c\nd");
+  }
+
+  /**
+   * A separator longer than one character skips the format detection, so the load pass configures its parser from the
+   * delimiter instead of from the detected format: the other branch of {@code createCSVParser}. That branch kept the
+   * line breaks before the fix too; this pins that both branches hand back the same value for the same file.
+   */
+  @Test
+  void aQuotedValueKeepsItsLineBreakWithAMultiCharacterDelimiter() throws Exception {
+    assertThat(notes("id;;note\r\n1;;\"line1\r\nline2\"\r\n2;;\"a\rb\"\r\n3;;\"c\nd\"\r\n", ";;"))
+        .containsExactly("line1\r\nline2", "a\rb", "c\nd");
+  }
+
+  /**
+   * The rows themselves still end where they did: a CRLF, a lone LF or a lone CR outside quotes separates two records
+   * and never lands in a value.
+   */
+  @Test
+  void aLineBreakOutsideQuotesStillEndsTheRow() throws Exception {
+    assertThat(notes("id,note\r\n1,\"x\r\ny\"\r\n2,plain\r\n3,last\r\n")).containsExactly("x\r\ny", "plain", "last");
+    cleanUp();
+    assertThat(notes("id,note\n1,\"x\r\ny\"\n2,plain\n3,last\n")).containsExactly("x\r\ny", "plain", "last");
   }
 }
