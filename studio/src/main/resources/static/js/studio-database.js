@@ -3219,6 +3219,7 @@ function browseType(typeName) {
     }
 
     $("#inputGraphSearch").val("");
+    graphFinderReset();
   }).fail(function(jqXHR) {
     $("#executeSpinner").hide();
     globalNotifyError(jqXHR.responseText);
@@ -3451,6 +3452,7 @@ function executeCommandGraph() {
 
       // FORCE RESET OF THE SEARCH FIELD
       $("#inputGraphSearch").val("");
+      graphFinderReset();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
       globalNotifyError(jqXHR.responseText);

@@ -5050,3 +5050,101 @@ body.col-resizing * {
   outline: 2px solid var(--color-brand-border);
   outline-offset: -2px;
 }
+
+/* Vertex finder: the list under the Graph search box */
+.graph-finder-panel {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: 440px;
+  max-width: 90vw;
+  margin-top: 4px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px var(--shadow-dropdown);
+  z-index: 1040;
+}
+
+.graph-finder-panel[hidden] {
+  display: none;
+}
+
+.graph-finder-rows {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.graph-finder-heading {
+  padding: 6px 12px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+  background-color: var(--bg-reference);
+}
+
+.graph-finder-empty {
+  padding: 8px 12px;
+  font-size: 0.85rem;
+}
+
+.graph-finder-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.graph-finder-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.graph-finder-label {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-finder-rid {
+  margin-left: auto;
+  font-family: monospace;
+  font-size: 0.8rem;
+}
+
+.graph-finder-snippet {
+  font-size: 0.8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-finder-reason {
+  font-size: 0.8rem;
+}
+
+.graph-finder-footer {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-main);
+}
+
+.graph-finder-controls {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.graph-finder-controls[hidden] {
+  display: none;
+}
+
+.graph-finder-notice:not(:empty) {
+  margin-top: 6px;
+}

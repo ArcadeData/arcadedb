@@ -125,6 +125,12 @@ function renderGraph() {
     style: { "border-width": 3, "border-style": "dashed", "border-color": "#555" },
   });
 
+  // THE VERTEX THE FINDER JUST CENTRED ON; BEFORE :selected SO SELECTION STILL WINS
+  styles.push({
+    selector: "node.finder-hit",
+    style: { "border-width": 6, "border-color": "#f0ad4e" },
+  });
+
   // ADD SELECTED STYLES TO GET PRIORITY OVER OTHER STYLES
   styles.push({
     selector: "node:selected",
@@ -169,8 +175,13 @@ function renderGraph() {
 /**
  * Appends new query results to the existing graph (cumulative mode).
  * Skips vertices/edges already present. Runs layout on new nodes only.
+ *
+ * @param options optional. position: { x, y } puts the added vertex exactly there and skips the layout, for a caller
+ *                that has to know where it landed (the vertex finder centres the canvas on the vertex it added; an
+ *                animated layout would still be moving it)
  */
-function appendToGraph(newResult) {
+function appendToGraph(newResult, options) {
+  var position = options != null ? options.position : null;
   if (globalCy == null || newResult == null) return;
 
   var added = [];
@@ -186,7 +197,9 @@ function appendToGraph(newResult) {
     globalResultset.vertices.push(vertex);
     globalRenderedVerticesRID[rid] = true;
 
-    var node = globalCy.add([{ group: "nodes", data: createVertex(vertex), classes: vertex["t"] }]);
+    var definition = { group: "nodes", data: createVertex(vertex), classes: vertex["t"] };
+    if (position != null) definition.position = { x: position.x, y: position.y };
+    var node = globalCy.add([definition]);
     added.push(node[0]);
   }
 
@@ -211,18 +224,20 @@ function appendToGraph(newResult) {
       globalResultset.records.push(newResult.records[i]);
 
   if (added.length > 0) {
-    // Run layout only on the new nodes so existing positions are preserved
-    var newCollection = globalCy.collection(added);
-    newCollection.layout({
-      name: "fcose",
-      animate: true,
-      animationDuration: 300,
-      nodeSeparation: globalGraphSettings.graphSpacing * 3,
-      idealEdgeLength: globalGraphSettings.graphSpacing * 3,
-      quality: "default",
-      randomize: true,
-      fit: false
-    }).run();
+    // Run layout only on the new nodes so existing positions are preserved, unless the caller placed them itself
+    if (position == null) {
+      var newCollection = globalCy.collection(added);
+      newCollection.layout({
+        name: "fcose",
+        animate: true,
+        animationDuration: 300,
+        nodeSeparation: globalGraphSettings.graphSpacing * 3,
+        idealEdgeLength: globalGraphSettings.graphSpacing * 3,
+        quality: "default",
+        randomize: true,
+        fit: false
+      }).run();
+    }
 
     setGraphStyles();
   }
