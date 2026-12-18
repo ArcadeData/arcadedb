@@ -41,7 +41,7 @@ var CHART_ISO_DATE = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]
 
 /** True for a number Studio kept as exact text (see studioParseJson in studio-utils.js): a long above 2^53 or a long decimal. */
 function chartIsExactNumber(value) {
-  return value !== null && typeof value === "object" && value.studioExactNumber === true;
+  return value !== null && typeof value === "object" && value[Symbol.for("arcadedb.studio.exactNumber")] === true;
 }
 
 /** True for the language dropdown value that runs a PromQL expression. */
@@ -59,7 +59,8 @@ function chartToMillis(value) {
 
 function chartCellKind(value) {
   if (value === null || value === undefined) return null;
-  if (chartIsExactNumber(value)) return "number";
+  // an exact number counts as its approximation, so a long epoch with decimals is still a time
+  if (chartIsExactNumber(value)) value = Number(value);
   if (typeof value === "number") return value >= CHART_MIN_EPOCH_MS && value <= CHART_MAX_EPOCH_MS ? "time" : "number";
   if (typeof value === "string") return CHART_ISO_DATE.test(value) && !isNaN(chartToMillis(value)) ? "time" : "text";
   if (typeof value === "boolean") return "text";

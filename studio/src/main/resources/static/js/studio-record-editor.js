@@ -219,7 +219,8 @@ function renderGraphAppearanceSection(type, rid) {
     html += "</div></div>";
 
     // Border
-    var borderSize = getOrCreateStyleTypeAttrib(type, "borderSize") || "1";
+    // the styles can come from an imported file: a number is the only thing that goes into the markup
+    var borderSize = parseInt(getOrCreateStyleTypeAttrib(type, "borderSize"), 10) || 1;
     var borderColor = getOrCreateStyleTypeAttrib(type, "borderColor") || "gray";
     html += "<div class='record-editor-appearance-row'>";
     html += "<label class='form-label'>Border</label>";
@@ -230,7 +231,7 @@ function renderGraphAppearanceSection(type, rid) {
     html += "</div></div>";
   } else {
     // Edge: line width + color
-    var shapeSize = getOrCreateStyleTypeAttrib(type, "shapeSize") || 1;
+    var shapeSize = parseInt(getOrCreateStyleTypeAttrib(type, "shapeSize"), 10) || 1;
     var shapeColor = getOrCreateStyleTypeAttrib(type, "shapeColor") || "gray";
     html += "<div class='record-editor-appearance-row'>";
     html += "<label class='form-label'>Line</label>";

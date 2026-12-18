@@ -62,7 +62,20 @@ const run = (expr) => vm.runInContext(expr, ctx);
 
 const BODY = '{"id":9007199254740993,"d":12345678901234567890.123456789,"l":-9223372036854775808,"f":0.1,"g":1.0,"h":0.30000000000000004,"s":12345,"big":1e300,"list":[18014398509481985]}';
 
-test("a long beyond 2^53 and a high-precision decimal keep the digits the server sent", () => {
+// Exact digits need what studioParseJson needs of the runtime: the source text of a number in a JSON.parse reviver and
+// JSON.rawJSON. The Node the Maven build pins (studio/pom.xml, v20) has neither, so the checks that read digits beyond 2^53
+// run where the runtime has them, and the fallback below runs everywhere.
+const EXACT = (() => {
+  let source = false;
+  JSON.parse("1", (key, value, context) => {
+    source = context != null && context.source === "1";
+    return value;
+  });
+  return source && typeof JSON.rawJSON === "function";
+})();
+const NEEDS_EXACT = EXACT ? false : "this runtime has no JSON.parse source text / JSON.rawJSON";
+
+test("a long beyond 2^53 and a high-precision decimal keep the digits the server sent", { skip: NEEDS_EXACT }, () => {
   ctx.body = BODY;
   assert.equal(run("String(studioParseJson(body).id)"), "9007199254740993");
   assert.equal(run("String(studioParseJson(body).d)"), "12345678901234567890.123456789");
@@ -81,10 +94,36 @@ test("every number a double holds exactly stays a plain number", () => {
   assert.equal(run("studioParseJson('[1, 2.5, \"1234567890123456789012\"]')[2]"), "1234567890123456789012");
 });
 
-test("an exact number still counts as a number for the charts and arithmetic", () => {
+test("an exact number still counts as a number for the charts and arithmetic", { skip: NEEDS_EXACT }, () => {
   ctx.body = BODY;
   assert.equal(run("chartCellKind(studioParseJson(body).id)"), "number");
   assert.equal(run("Number(studioParseJson(body).id)"), 9007199254740992);
+});
+
+test("an exact number that is an epoch in milliseconds is still a time for the charts", () => {
+  assert.equal(run("chartCellKind(studioExactNumber('1710000000000.123456'))"), "time");
+  assert.equal(run("chartToMillis(studioExactNumber('1710000000000.123456'))"), 1710000000000.1235);
+  assert.equal(run("chartCellKind(studioExactNumber('12345678901234567890.123456789'))"), "number");
+});
+
+// A property of a record is plain JSON, so one named studioExactNumber (or any other name) must stay what it is.
+test("a record that has a property called studioExactNumber is not taken for an exact number", () => {
+  ctx.body = '{"studioExactNumber":true,"amount":42}';
+  assert.equal(run("studioIsExactNumber(studioParseJson(body))"), false);
+  assert.equal(run("chartIsExactNumber(studioParseJson(body))"), false);
+  assert.equal(run("escapeHtml(studioParseJson(body))"), "{&quot;studioExactNumber&quot;:true,&quot;amount&quot;:42}");
+  assert.equal(run("studioIsExactNumber(studioExactNumber('9007199254740993'))"), true);
+  assert.equal(run("chartIsExactNumber(studioExactNumber('9007199254740993'))"), true);
+});
+
+// A browser with the source text of a number but no JSON.rawJSON could only print the digits back as a string, which the
+// record editor would write as text: it parses as before.
+test("without JSON.rawJSON every number stays a plain number", () => {
+  const limited = vm.createContext({ JSON: { parse: JSON.parse, stringify: JSON.stringify }, Number, isFinite, parseInt, String });
+  vm.runInContext(["studioExactNumber", "studioNumberForm", "studioParseJson"].map((n) => extractFn(utilsSrc, n)).join("\n"), limited);
+  limited.body = BODY;
+  assert.equal(vm.runInContext("typeof studioParseJson(body).id", limited), "number");
+  assert.equal(vm.runInContext("studioParseJson(body).id", limited), 9007199254740992);
 });
 
 test("a record with such a number saved without a change writes nothing", () => {

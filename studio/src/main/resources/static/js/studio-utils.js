@@ -159,8 +159,8 @@ function globalEraseCookie(key) {
 function escapeHtml(unsafe) {
   if (unsafe == null) return null;
 
-  if (typeof unsafe === "object" && unsafe.studioExactNumber === true) unsafe = unsafe.toString();
-  else if (typeof unsafe === "object") unsafe = JSON.stringify(unsafe);
+  // an exact number (studioParseJson) is an object whose toJSON gives its digits, so JSON.stringify prints it unquoted
+  if (typeof unsafe === "object") unsafe = JSON.stringify(unsafe);
   else unsafe = unsafe.toString();
 
   return unsafe.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
@@ -410,12 +410,14 @@ function globalFormatSpace(value) {
  * studioParseJson() is the parser of every Studio request (see the ajax converter below). A number whose double would not
  * print as the digits the server sent is kept as an exact number: an object that prints as the server's text (toString,
  * JSON.stringify through JSON.rawJSON, the table's escapeHtml) and still counts as its approximation in arithmetic (valueOf,
- * the charts). Every other number stays a plain number. A browser without the source text of a number (JSON.parse reviver
- * context) parses as before.
+ * the charts). Every other number stays a plain number. A browser that lacks the source text of a number (JSON.parse reviver
+ * context) or JSON.rawJSON, which prints it back unquoted, parses as before: a wrapper whose JSON form were a string would
+ * make the record editor write an untouched field as text.
+ *
+ * The wrapper is marked with a symbol key: a property of a record with the same name, which is plain JSON, cannot carry it.
  */
 function studioExactNumber(source) {
-  return {
-    studioExactNumber: true,
+  const wrapper = {
     toString: function () {
       return source;
     },
@@ -423,13 +425,15 @@ function studioExactNumber(source) {
       return Number(source);
     },
     toJSON: function () {
-      return typeof JSON.rawJSON === "function" ? JSON.rawJSON(source) : source;
+      return JSON.rawJSON(source);
     },
   };
+  wrapper[Symbol.for("arcadedb.studio.exactNumber")] = true;
+  return wrapper;
 }
 
 function studioIsExactNumber(value) {
-  return value !== null && typeof value === "object" && value.studioExactNumber === true;
+  return value !== null && typeof value === "object" && value[Symbol.for("arcadedb.studio.exactNumber")] === true;
 }
 
 // The digits and the decimal exponent of a number's text, without sign, leading or trailing zeros: two texts of the same
@@ -456,7 +460,7 @@ function studioParseJson(text) {
     withSource = context != null && context.source === "1";
     return value;
   });
-  if (!withSource) return JSON.parse(text);
+  if (!withSource || typeof JSON.rawJSON !== "function") return JSON.parse(text);
 
   return JSON.parse(text, function (key, value, context) {
     if (typeof value === "number" && (!isFinite(value) || studioNumberForm(context.source) !== studioNumberForm(String(value))))

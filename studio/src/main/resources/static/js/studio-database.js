@@ -2110,14 +2110,19 @@ function initSidebarPanels() {
   // With no saved choice, start collapsed on a narrow screen so the result pane gets the width (issue #15364).
   var savedCollapsed = globalStorageLoad("querySidebarCollapsed", null);
   var narrowScreen = window.matchMedia && window.matchMedia("(max-width: 768px)").matches;
-  if (savedCollapsed === null) {
+  if (savedCollapsed === null)
     // the default only, set in both cases: not saved, and a wide login after a narrow one (no reload) opens it again
-    $("#querySidebar").toggleClass("collapsed", !!narrowScreen);
-  } else if (savedCollapsed === "true")
+    applySidebarCollapsed(!!narrowScreen);
+  else if (savedCollapsed === "true")
     toggleSidebarCollapsed(true);
   else
     // a saved "false" opens the panel, also when an earlier narrow login left it collapsed by default
-    $("#querySidebar").removeClass("collapsed");
+    applySidebarCollapsed(false);
+}
+
+// A collapsed panel is only clipped to zero width: inert keeps its refresh button and filter field out of the tab order.
+function applySidebarCollapsed(collapsed) {
+  $("#querySidebar").toggleClass("collapsed", collapsed).prop("inert", collapsed);
 }
 
 function switchSidebarPanel(panelName) {
@@ -2164,10 +2169,7 @@ function toggleSidebarCollapsed(forceState) {
   var sidebar = $("#querySidebar");
   var collapsed = (forceState !== undefined) ? forceState : !sidebar.hasClass("collapsed");
 
-  if (collapsed)
-    sidebar.addClass("collapsed");
-  else
-    sidebar.removeClass("collapsed");
+  applySidebarCollapsed(collapsed);
 
   globalStorageSave("querySidebarCollapsed", collapsed);
 
