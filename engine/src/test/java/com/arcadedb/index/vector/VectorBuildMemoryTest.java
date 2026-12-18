@@ -684,7 +684,7 @@ class VectorBuildMemoryTest {
           // actually answered a query - which is the state a close-triggered rebuild finds them in.
           assertThat(index.findNeighborsFromVector(queryVector(), 5, 64)).hasSize(5);
           assertThat(index.getGraphIndex()).as("graph must be resident before the rebuild under test").isNotNull();
-          assertThat(index.vectorCacheHeld())
+          assertThat(index.searchCaches().vectorCacheHeld())
               .as("search cache must be resident before the rebuild under test").isNotNull();
 
           final AtomicReference<Boolean> graphReleasedOnFirstSample = new AtomicReference<>();
@@ -696,7 +696,7 @@ class VectorBuildMemoryTest {
               return; // only the first sample matters: it is chronologically the earliest observation point
             graphReleasedOnFirstSample.set(index.getGraphIndex() == null);
             pooledSearchersOnFirstSample.set(index.getStats().get("pooledGraphSearchers").intValue());
-            searchCacheOnFirstSample.set(index.vectorCacheHeld());
+            searchCacheOnFirstSample.set(index.searchCaches().vectorCacheHeld());
           });
 
           assertThat(graphReleasedOnFirstSample.get())
@@ -1750,7 +1750,7 @@ class VectorBuildMemoryTest {
        */
       long availableHeapJustBelow(final long estimate) {
         final long needed = (estimate * 100 + percent - 1) / percent;
-        return Math.max(1L, needed - Math.max(1L, needed / 100)) + index.searchCachesPlannedBytes();
+        return Math.max(1L, needed - Math.max(1L, needed / 100)) + index.searchCaches().searchCachesPlannedBytes();
       }
     }
 

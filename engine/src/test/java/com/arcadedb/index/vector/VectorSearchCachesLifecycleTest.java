@@ -43,24 +43,24 @@ class VectorSearchCachesLifecycleTest extends TestHelper {
   @Test
   void closingTheDatabaseEmptiesTheSearcherPool() {
     final LSMVectorIndex index = searchedIndex("NONE", 16);
-    assertThat(index.getSearcherPool().size()).as("precondition: searches pooled a searcher").isPositive();
+    assertThat(index.searchCaches().getSearcherPool().size()).as("precondition: searches pooled a searcher").isPositive();
 
     reopenDatabase();
 
-    assertThat(index.getSearcherPool().size()).as("the closed index keeps no searcher").isZero();
+    assertThat(index.searchCaches().getSearcherPool().size()).as("the closed index keeps no searcher").isZero();
   }
 
   @Test
   void droppingTheIndexReleasesTheSearchCachesAndThePool() {
     final LSMVectorIndex index = searchedIndex("NONE", 16);
-    assertThat(index.getSearcherPool().size()).as("precondition: searches pooled a searcher").isPositive();
-    assertThat(index.vectorCacheHeld()).as("precondition: searches made the vector cache resident").isNotNull();
+    assertThat(index.searchCaches().getSearcherPool().size()).as("precondition: searches pooled a searcher").isPositive();
+    assertThat(index.searchCaches().vectorCacheHeld()).as("precondition: searches made the vector cache resident").isNotNull();
 
     database.getSchema().dropIndex("V[emb]");
 
-    assertThat(index.getSearcherPool().size()).as("the dropped index keeps no searcher").isZero();
-    assertThat(index.vectorCacheHeld()).as("the dropped index keeps no vector cache").isNull();
-    assertThat(index.binaryCodesHeld()).as("the dropped index keeps no binary codes").isNull();
+    assertThat(index.searchCaches().getSearcherPool().size()).as("the dropped index keeps no searcher").isZero();
+    assertThat(index.searchCaches().vectorCacheHeld()).as("the dropped index keeps no vector cache").isNull();
+    assertThat(index.searchCaches().binaryCodesHeld()).as("the dropped index keeps no binary codes").isNull();
   }
 
   @Test
@@ -84,7 +84,7 @@ class VectorSearchCachesLifecycleTest extends TestHelper {
   void aDeletedVectorLeavesTheBinaryCodes() {
     final LSMVectorIndex index = searchedIndex("BINARY", 64);
     index.findNeighborsFromVector(vectors.get(42), 5);
-    final BinaryCodeCache codes = index.getSearchBinaryCodes();
+    final BinaryCodeCache codes = index.searchCaches().getSearchBinaryCodes();
     final int before = codes.size();
 
     database.transaction(() -> database.lookupByRID(rids.get(42), true).delete());
