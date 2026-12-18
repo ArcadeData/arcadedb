@@ -141,12 +141,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * The codes of a refusal mongod reports as an entry of {@code writeErrors} of an {@code insert} or {@code update}, going on with the
    * other statements (issue #11444): the statement's own documents or values are refused (BadValue, FailedToParse, TypeMismatch,
    * PathNotViable, ImmutableField, DocumentValidationFailure, NotImplemented, DuplicateKey, a malformed {@code $and}/{@code $or},
-   * ConflictingUpdateOperators, and NotSingleValueField of an upsert whose filter cannot infer the document it would insert, issue
-   * #12071).
+   * ConflictingUpdateOperators, EmptyFieldName and DollarPrefixedFieldName of an update path, and NotSingleValueField of an upsert whose
+   * filter cannot infer the document it would insert, issue #12071).
    */
   private static final Set<Integer> STATEMENT_ERROR_CODES           = Set.of(ErrorCode.BadValue.getValue(), ErrorCode.FailedToParse.getValue(),
       TYPE_MISMATCH, PATH_NOT_VIABLE, IMMUTABLE_FIELD, DOCUMENT_VALIDATION_FAILURE, NOT_IMPLEMENTED, ErrorCode.DuplicateKey.getValue(),
-      MALFORMED_LOGICAL_OPERATOR, CONFLICTING_UPDATE_OPERATORS, ErrorCode.NotSingleValueField.getValue());
+      MALFORMED_LOGICAL_OPERATOR, CONFLICTING_UPDATE_OPERATORS, MongoUpdatePaths.EMPTY_FIELD_NAME, MongoUpdatePaths.DOLLAR_PREFIXED_FIELD_NAME,
+      ErrorCode.NotSingleValueField.getValue());
 
   // THE INSTANCE THE SERVER SERVES UNDER THIS NAME: REPLACED BY bind() WHEN A RESTORE, A CLOSE + OPEN OR A DROP + CREATE SWAPS IT
   protected volatile Database                        database;
@@ -1788,8 +1789,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final String path = field.getKey();
         // first: nothing else reads a path that is deeper than the limit
         MongoUpdatePaths.checkDepth(path);
-        // a key property is the plugin's, not the client's (issue #12073)
+        // a key property is the plugin's, not the client's (issue #12073): checked before the field names, as its own name starts with a
+        // dollar sign
         MongoKeys.checkNotKey(path);
+        MongoUpdatePaths.checkFieldNames(path);
         if ("$inc".equals(op) && !(field.getValue() instanceof Number))
           throw new MongoServerError(TYPE_MISMATCH, "TypeMismatch", "Cannot increment with non-numeric argument: {" + path + ": " + field.getValue() + "}");
         paths.add(path);
@@ -1822,16 +1825,42 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * An operator may set the {@code _id} to the value it already has, but never change or remove it (error 66).
+   * An operator may set the {@code _id} to the value it already has, of the type it already has (1 is not 1L, nor 1.0: mongod compares
+   * the two BSON values bit by bit), but never change or remove it (error 66). A replacement is another rule, see
+   * {@link #replaceContent}.
+   * <p>
+   * The BSON type of the stored number is the one the translator answers it with, asked to the translator itself: a Short or a Byte is
+   * an int32, a Float a double, a DECIMAL a Decimal128 or, beyond its 34 digits, a double. A client that sends back the {@code _id} it
+   * read is therefore never refused.
+   *
+   * @return whether the update sets the {@code _id} the record has: the caller keeps the stored value, which the operand equals but
+   * may be narrower than (the int32 of a Short, the double of a wide DECIMAL)
    */
-  private static void checkIdUntouched(final MutableDocument record, final Document u) {
+  private static boolean checkIdUntouched(final MutableDocument record, final Document u) {
     final Object stored = record.get("_id");
+    boolean set = false;
     for (final Map.Entry<String, Object> op : u.entrySet()) {
       if (!(op.getValue() instanceof Document fields) || !fields.containsKey("_id"))
         continue;
-      if (!"$set".equals(op.getKey()) || (stored != null && !sameId(stored, idValue(fields.get("_id")))))
-        throw new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
+      // the operand of another operator is refused as it is, not converted: a value that cannot be converted would answer BadValue first
+      if (!"$set".equals(op.getKey()))
+        throw immutableId();
+      if (stored == null)
+        continue;
+      final Object given = fields.get("_id");
+      // converted first, as before: an operand that cannot be stored answers its own refusal
+      final Object value = idValue(given);
+      // a number is compared in the BSON form it is read as, type and value at once and exactly: two Longs beyond 2^53 that round to
+      // the same double are not the same _id, and a NaN is the NaN it already is
+      if (stored instanceof Number ? !MongoDBToSqlTranslator.convertIdToMongoDB(stored).equals(given) : !sameId(stored, value))
+        throw immutableId();
+      set = true;
     }
+    return set;
+  }
+
+  private static MongoServerError immutableId() {
+    return new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
   }
 
   private UpdateCount executeUpdateOnRecords(final String collectionName, final MongoFilter filter, final Document u, final boolean multi) {
@@ -1881,11 +1910,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         MongoKeys.setKeys(record, MongoDBToSqlTranslator.convertDocumentToMongoDB(record), unique);
         changed = !sameValue(before, record.propertiesAsMap());
       } else {
-        checkIdUntouched(record, u);
+        final Object storedId = checkIdUntouched(record, u) ? record.get("_id") : null;
         final Object[] before = new Object[touched.length];
         for (int i = 0; i < touched.length; i++)
           before[i] = record.getIfPresent(touched[i], ABSENT);
         applyOperatorsToDocument(record, u);
+        // an _id set to the value it has is not rewritten in the form the client sent it
+        if (storedId != null)
+          record.set("_id", storedId);
         boolean anyChanged = false;
         for (int i = 0; i < touched.length && !anyChanged; i++)
           anyChanged = !sameValue(before[i], record.getIfPresent(touched[i], ABSENT));
@@ -2327,11 +2359,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * MongoDB compares numbers by value, so an {@code _id} of 2 and one of 2L or 2.0 are the same.
+   * MongoDB compares numbers by value, so an {@code _id} of 2 and one of 2L or 2.0 are the same. Two integers are compared as
+   * integers: beyond 2^53 two of them round to the same double and are still two values.
    */
   private static boolean sameId(final Object stored, final Object replacement) {
     if (stored instanceof Number a && replacement instanceof Number b)
-      return a.doubleValue() == b.doubleValue();
+      return isIntegral(a) && isIntegral(b) ? a.longValue() == b.longValue() : a.doubleValue() == b.doubleValue();
     return Objects.equals(stored, replacement);
   }
 
