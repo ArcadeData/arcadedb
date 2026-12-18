@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -30,6 +31,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 
 import java.lang.reflect.Array;
+import java.time.Duration;
+import java.time.Period;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -185,6 +188,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     dirty = false;
     propertiesAssigned = false;
     assignedAfterSave = false;
+  }
+
+  @Override
+  protected boolean isAwaitingIdentity() {
+    return rid == null && !(this instanceof EmbeddedDocument);
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
@@ -644,12 +652,59 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
           result.append(Array.getLength(v));
           result.append(']');
         } else
-          result.append(v);
+          appendValue(result, v);
         i++;
       }
     }
     result.append(']');
     return result.toString();
+  }
+
+  /**
+   * Appends a property value to the text of the record. A record held in a property is a link and is named by its identity,
+   * also inside a list, a set or a map, which are written here in the format of the JDK collections because their own
+   * {@code toString()} would print the record whole: a record that refers to itself (SET n.z = n, SET n.z = [n]) recursed
+   * without end and ended in a StackOverflowError (issue #14031). A record not saved yet has no identity and is named by its
+   * type. An embedded document never has one: it is content of its owner and is printed whole.
+   */
+  private static void appendValue(final StringBuilder result, final Object value) {
+    if (value instanceof Document nested) {
+      final RID identity = nested.getIdentity();
+      if (identity != null)
+        result.append(identity);
+      else if (nested instanceof EmbeddedDocument)
+        result.append(nested);
+      else
+        result.append("<unsaved ").append(nested.getTypeName()).append('>');
+    } else if (value instanceof Collection<?> collection) {
+      result.append('[');
+      boolean first = true;
+      for (final Object element : collection) {
+        if (!first)
+          result.append(", ");
+        first = false;
+        if (element == collection)
+          result.append("(this Collection)");
+        else
+          appendValue(result, element);
+      }
+      result.append(']');
+    } else if (value instanceof Map<?, ?> nestedMap) {
+      result.append('{');
+      boolean first = true;
+      for (final Map.Entry<?, ?> entry : nestedMap.entrySet()) {
+        if (!first)
+          result.append(", ");
+        first = false;
+        result.append(entry.getKey() == nestedMap ? "(this Map)" : entry.getKey()).append('=');
+        if (entry.getValue() == nestedMap)
+          result.append("(this Map)");
+        else
+          appendValue(result, entry.getValue());
+      }
+      result.append('}');
+    } else
+      result.append(value);
   }
 
   /**
@@ -812,7 +867,39 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       }
     }
 
+    // An undeclared property stores a java.time.Duration or Period as the CypherDuration a declared DURATION property converts it
+    // to (issue #13935): converting it here, where the declared one is converted, keeps the record and the keys of an index on the
+    // property (a STRING key is the text of the value) what is stored, instead of "P12M" indexed for a record that reads "P1Y"
+    if (value instanceof Duration || value instanceof Period)
+      return Type.convert(database, value, CypherDuration.class);
+
     return value;
+  }
+
+  /**
+   * The value an element written in place into the {@code LIST OF} or {@code MAP OF} property {@code name} (SQL
+   * {@code SET l[0] = v}, {@code SET m.k = v}) is stored as. That write lands in the collection the record already holds and never
+   * reaches {@link #set}, so the element is converted here, through the same path as an element of a whole-value write: a
+   * LIST OF DATE element at its precision, a number widened or narrowed to the declared one, a map into an embedded document of the
+   * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
+   */
+  public Object convertCollectionElement(final String name, final Object element) {
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
+    if (element == null || property == null || property.getOfType() == null)
+      return element;
+
+    if (property.getType() == Type.LIST) {
+      final List<Object> wrapper = new ArrayList<>(1);
+      wrapper.add(Type.toRecordValue(element));
+      return ((List<?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).getFirst();
+    }
+    if (property.getType() == Type.MAP) {
+      // the key is a placeholder: only the value is converted, and "" cannot be read as the map's own "@type" entry
+      final Map<String, Object> wrapper = new LinkedHashMap<>(1);
+      wrapper.put("", Type.toRecordValue(element));
+      return ((Map<?, ?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).get("");
+    }
+    return element;
   }
 
   private Object setTransformValue(final Object value, final String propertyName) {
@@ -1008,7 +1095,9 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     final Object explicitType = CollectionUtils.getOrNullIfKeyRefused(map, TYPE_PROPERTY);
     final String embType = explicitType != null ? explicitType.toString() : ofType;
     requireEmbeddedTypeCompatible(embType, ofType, propertyName);
-    final MutableEmbeddedDocument embedded = newEmbeddedDocument(embType, propertyName);
+    // created, not attached: the caller places it in the collection it is building. newEmbeddedDocument() would also add it to
+    // the collection the property holds now, which an in-place SET l[0] = {...} writes into too (issue #14979)
+    final MutableEmbeddedDocument embedded = createEmbeddedDocument(embType, propertyName);
     embedded.fromMap(map);
     return embedded;
   }

@@ -68,6 +68,12 @@ public class AlgoLouvain extends AbstractAlgoProcedure {
   /** The keys the config map may hold: any other is refused, so a misspelt one cannot fall back to its default (issue #11145). */
   private static final Set<String> CONFIG_KEYS = Set.of("maxIterations", "tolerance", "weightProperty");
 
+  /**
+   * The most the weighted degrees may sum to (2m): the gain multiplies two of them, each at most 2m, before it divides by 2m, so
+   * 2m must stay below the square root of the largest double, with room left for the resolution factor (issue #13634).
+   */
+  private static final double DEGREE_SUM_LIMIT = Math.scalb(1.0, 500);
+
   @Override
   public String getName() {
     return NAME;
@@ -124,7 +130,13 @@ public class AlgoLouvain extends AbstractAlgoProcedure {
     graph.memory().reserve(saturatingProduct(n, 5 * DOUBLE_BYTES + 2 * INT_BYTES + BOOLEAN_BYTES), "the community working set",
         n + " nodes");
 
-    final Communities communities = detect(adjacency.neighbors(), adjacency.weights(), maxIterations, tolerance, guard);
+    // finite weights can still sum to more than a double holds, and the gain multiplies two degrees before it divides by 2m:
+    // brought to a scale where neither overflows, which changes no digit of the partition or the modularity (issue #13634).
+    // Unit weights sum to the entry count, far below the limit.
+    final double[][] weights = weightProperty != null ?
+        weightsSummingWithin(adjacency.weights(), DEGREE_SUM_LIMIT, graph.memory(), guard).weights() :
+        adjacency.weights();
+    final Communities communities = detect(adjacency.neighbors(), weights, maxIterations, tolerance, guard);
     final int[] communityId = communities.community();
     final double finalModularity = communities.modularity();
 

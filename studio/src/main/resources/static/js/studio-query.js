@@ -213,6 +213,8 @@ function renderCodeEditor() {
     }
   });
 
+  installEditorFocusRelease(editor);
+
   // HISTORY, SAVED QUERIES AND REPLAY SET THE EDITOR TEXT: THE INDEX SEARCH FORM FOLLOWS IT
   editor.on("change", function () {
     vecLoadFormFromEditor();
@@ -232,6 +234,44 @@ function renderCodeEditor() {
   });
 
   setTimeout(function () { editor.refresh(); }, 1);
+}
+
+// Keyboard exit from the query editor (issue #15381, WCAG 2.1.2 "No Keyboard Trap"). Tab indents inside the editor,
+// so on its own it can never move focus on. Escape arms a release instead: the next Tab or Shift-Tab is left to the
+// browser, which moves focus to the next or previous control in the page's own order. Any other key, or leaving the
+// editor, disarms it, so typing after an Escape keeps Tab indenting. An Escape that closes the autocomplete popup only
+// closes the popup. The input field is described by #queryEditorKeyboardHint, which tells screen reader users the key.
+function installEditorFocusRelease(cm) {
+  cm.state.focusReleaseArmed = false;
+  cm.on("keydown", editorFocusReleaseKeydown);
+  cm.on("blur", function (cm) {
+    cm.state.focusReleaseArmed = false;
+  });
+  cm.getInputField().setAttribute("aria-describedby", "queryEditorKeyboardHint");
+}
+
+function editorFocusReleaseKeydown(cm, e) {
+  // Registered as a CodeMirror "keydown" handler, which runs before the key maps (show-hint's included): setting
+  // codemirrorIgnore makes CodeMirror skip the event and leaves the browser's default Tab focus move in place.
+  if (e.key === "Escape") {
+    // An open popup takes this Escape to close itself. A completion whose prefix matched nothing stays active with no
+    // popup, and so with no Escape binding of its own: close it here, or it would block the release until the next
+    // non-matching keystroke.
+    var completion = cm.state.completionActive;
+    if (completion && completion.widget) {
+      cm.state.focusReleaseArmed = false;
+      return;
+    }
+    if (completion)
+      completion.close();
+    cm.state.focusReleaseArmed = true;
+    return;
+  }
+  if (e.key === "Shift")
+    return;
+  if (e.key === "Tab" && cm.state.focusReleaseArmed && !e.ctrlKey && !e.altKey && !e.metaKey)
+    e.codemirrorIgnore = true;
+  cm.state.focusReleaseArmed = false;
 }
 
 function getEditorMode() {
