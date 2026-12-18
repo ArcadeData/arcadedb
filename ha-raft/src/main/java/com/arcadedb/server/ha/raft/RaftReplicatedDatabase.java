@@ -89,6 +89,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.QuorumNotReachedException;
@@ -830,6 +831,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // schema session can wait for it before asking for the exclusive lock (issue #12098). A commit that passes this check
     // just before a compaction opens its session is ordered by the lock the compaction keeps on the files it creates until
     // its entry is accepted (issue #12236, keepLockedUntilCompactionIsPublished).
+    // The statements a nested transaction ran move to the one it is nested in before its after-commit callbacks run, as in
+    // LocalDatabase.commit(): a callback can begin this context again and end it, and pop it, itself (issue #15389)
+    final DatabaseContext.DatabaseContextTL statementsContext = DatabaseContext.INSTANCE.getContextIfExists(proxied.getDatabasePath());
+    if (statementsContext != null)
+      statementsContext.handStatementsToOuterTransaction();
+
     final boolean gated = leader && !Boolean.TRUE.equals(isSchemaCommitThread.get());
     if (gated)
       commitCountedAtTheRecordingSessionGate(leader);
@@ -2422,6 +2429,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   @Override
+  public ColumnarIndexManager getColumnarIndexManager() {
+    return proxied.getColumnarIndexManager();
+  }
+
+  @Override
   public void createRecord(final MutableDocument record) {
     proxied.createRecord(record);
   }
@@ -3588,7 +3600,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
       reconcileInstalmentFiles(instalmentState.shippedFiles, addFiles, removeFiles);
 
-      // Issue #9762: the files a type rename moved before opening this session. A follower moves the same files before it
+      // Issue #9762: the files a type rename moved inside this session. A follower moves the same files before it
       // loads the schema below, which names them by their new names.
       final Map<Integer, String> renameFiles = proxied.getFileManager().getRecordedRenames();
 
@@ -5331,12 +5343,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
-   * Issue #9762: a type rename moves its files before it opens the session that publishes them, so what that session would
-   * refuse is refused here, before anything moves. A replica cannot publish a schema change at all; and a peer that has
-   * not advertised {@link PeerCapabilities#SCHEMA_FILE_RENAMES} would receive a schema naming files it does not have,
-   * there being no form of the rename it could read instead. Asked of {@code peersMissingCapabilityNow}, not of the cache
-   * alone: the verdict has to be the same whichever node asks (see the module's CLAUDE.md), and a leader that has just
-   * started has not filled its cache yet.
+   * Issue #9762: what the session that publishes a type rename would refuse is refused here, before the rename drains the flush
+   * queue and opens it; the files move inside that session (issue #15037), so a refusal of the session finds nothing moved. A
+   * replica cannot publish a schema change at all; and a peer that has not advertised
+   * {@link PeerCapabilities#SCHEMA_FILE_RENAMES} would receive a schema naming files it does not have, there being no form of
+   * the rename it could read instead. Asked of {@code peersMissingCapabilityNow}, not of the cache alone: the verdict has to be
+   * the same whichever node asks (see the module's CLAUDE.md), and a leader that has just started has not filled its cache yet.
    */
   @Override
   public void checkFileRenamesCanBePublished() {

@@ -37,7 +37,9 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -160,6 +162,54 @@ final class FilterPushdown {
       result = result == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, result, conjunct);
     }
     return result;
+  }
+
+  /**
+   * The top-level conjuncts of a MATCH clause's WHERE that read only variables the clauses before it bound, so they answer the same
+   * on every row the clause's patterns produce from one input row: a filter applies them once per input row, before the patterns
+   * fan out, where the clause's filter evaluated them once per row produced (issues #15390, #15417). A correlated {@code EXISTS} or
+   * {@code COUNT} on the carried binding is the costly case. Never for an OPTIONAL MATCH, whose WHERE decides which rows the clause
+   * matches and not which input rows survive.
+   * <p>
+   * A conjunct is moved only when it answers the same on each of those evaluations: deterministic, and reading the graph (a pattern,
+   * a subquery) only in a statement that writes nothing. A conjunct whose names cannot all be resolved (a procedure CALL in a subquery
+   * body) stays where it is.
+   * <p>
+   * The names a subquery body binds for itself are collected with the ones it reads from outside ({@code x} in
+   * {@code EXISTS { MATCH (w)-[:L]->(x) }}): a body auto-correlates to the names in scope where it is written. The WHERE of a MATCH
+   * sees the variables bound before the clause and the ones the clause's patterns bind, nothing else, so a name that is neither is
+   * such a local name and keeps nothing in place; a name the patterns bind does, the body then reads the clause's binding.
+   *
+   * @param matchClause    the MATCH clause the WHERE belongs to
+   * @param boundVariables the variables the clauses before the MATCH bound
+   * @param readOnly       whether the statement writes nothing
+   *
+   * @return the conjuncts to apply before the patterns, empty when there is none
+   */
+  static List<BooleanExpression> extractInputConjuncts(final MatchClause matchClause, final Set<String> boundVariables,
+      final boolean readOnly) {
+    final WhereClause whereClause = matchClause.getWhereClause();
+    if (whereClause == null || whereClause.getConditionExpression() == null || boundVariables.isEmpty())
+      return List.of();
+    List<BooleanExpression> result = null;
+    Set<String> clauseVariables = null;
+    for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
+      final CypherReferencedVariables free = CypherReferencedVariables.freeOf(conjunct);
+      if (!free.isComplete())
+        continue;
+      if (!boundVariables.containsAll(free.getNames())) {
+        if (clauseVariables == null)
+          clauseVariables = patternVariables(matchClause);
+        if (readsAVariableBoundLater(free.getNames(), boundVariables, clauseVariables))
+          continue;
+      }
+      if (!RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct), readOnly))
+        continue;
+      if (result == null)
+        result = new ArrayList<>(2);
+      result.add(conjunct);
+    }
+    return result != null ? result : List.of();
   }
 
   private static boolean readsAVariableBoundLater(final Set<String> vars, final Set<String> available,

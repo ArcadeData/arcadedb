@@ -185,7 +185,7 @@ public final class IntegralKeyBound {
    * an equality on such a key matches no key. {@code keyTypes} are the binary key types of the index, null when not known.
    */
   public static boolean hasInexactItem(final byte[] keyTypes, final Object[] key) {
-    return firstInexactItem(keyTypes, key) >= 0;
+    return firstInexactItem(keyTypes, key, false) >= 0;
   }
 
   /**
@@ -206,7 +206,32 @@ public final class IntegralKeyBound {
    * the bounded side
    */
   public static RangeBound mapRangeBound(final byte[] keyTypes, final Object[] key, final boolean lower, final boolean inclusive) {
-    final int inexact = firstInexactItem(keyTypes, key);
+    return mapRangeBound(keyTypes, key, lower, inclusive, false);
+  }
+
+  /**
+   * True when an item of {@code key}, as given to an index lookup ({@code Index.get}, {@code Database.lookupByKey}), is a number no key
+   * of its BYTE, SHORT, INTEGER or LONG component equals ({@link #isInexact}): a fraction, NaN, an infinity or a number past the range
+   * of the component. The index converts such a number to its key type, which truncates it ({@code 5.9} read as {@code 5}), and found
+   * the records of another key, where the same predicate matches none (issue #14393). Only the numeric key types: a DATE or DATETIME
+   * key keeps the conversion it has, as {@link #mapRangeBound} maps it for the SQL lookups only.
+   */
+  public static boolean hasInexactNumberItem(final byte[] keyTypes, final Object[] key) {
+    return firstInexactItem(keyTypes, key, true) >= 0;
+  }
+
+  /**
+   * {@link #mapRangeBound} for a bound as given to an index range ({@code RangeIndex.range}, {@code RangeIndex.iterator}), on its BYTE,
+   * SHORT, INTEGER and LONG components only (see {@link #hasInexactNumberItem}). A fractional bound was truncated to the key type, so
+   * {@code >= 4.5} answered the 4 (issue #14393).
+   */
+  public static RangeBound mapNumberRangeBound(final byte[] keyTypes, final Object[] key, final boolean lower, final boolean inclusive) {
+    return mapRangeBound(keyTypes, key, lower, inclusive, true);
+  }
+
+  private static RangeBound mapRangeBound(final byte[] keyTypes, final Object[] key, final boolean lower, final boolean inclusive,
+      final boolean numbersOnly) {
+    final int inexact = firstInexactItem(keyTypes, key, numbersOnly);
     if (inexact < 0)
       return new RangeBound(key, inclusive);
 
@@ -223,15 +248,23 @@ public final class IntegralKeyBound {
 
   /**
    * The position of the first item of {@code key} that is a bound no key of its component equals ({@link #isInexact}), or -1 when
-   * there is none or the key types are not known.
+   * there is none or the key types are not known. With {@code numbersOnly} only the BYTE, SHORT, INTEGER and LONG components are
+   * asked about.
    */
-  private static int firstInexactItem(final byte[] keyTypes, final Object[] key) {
+  private static int firstInexactItem(final byte[] keyTypes, final Object[] key, final boolean numbersOnly) {
     if (keyTypes == null || key == null)
       return -1;
-    for (int i = 0; i < key.length && i < keyTypes.length; i++)
-      if (isInexact(boundTypeOf(keyTypes[i]), key[i]))
+    for (int i = 0; i < key.length && i < keyTypes.length; i++) {
+      final byte keyType = keyTypes[i];
+      if (numbersOnly ? isIntegralNumberType(keyType) && isInexact(keyType, key[i]) : isInexact(boundTypeOf(keyType), key[i]))
         return i;
+    }
     return -1;
+  }
+
+  private static boolean isIntegralNumberType(final byte keyType) {
+    return keyType == BinaryTypes.TYPE_BYTE || keyType == BinaryTypes.TYPE_SHORT || keyType == BinaryTypes.TYPE_INT
+        || keyType == BinaryTypes.TYPE_LONG;
   }
 
   /**

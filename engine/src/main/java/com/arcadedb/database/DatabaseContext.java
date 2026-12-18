@@ -679,10 +679,24 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
       if (transactions.isEmpty())
         return null;
 
-      if (transactions.size() > 1)
-        return transactions.removeLast();
+      if (transactions.size() > 1) {
+        final TransactionContext nested = transactions.removeLast();
+        // the statements the nested transaction ran are statements of the one it was nested in (issue #15389)
+        transactions.getLast().inheritStatementsBegun(nested);
+        return nested;
+      }
 
       return transactions.getFirst();
+    }
+
+    /**
+     * Moves the statements the innermost transaction ran to the one it is nested in, if any (issue #15389). Asked by a commit before
+     * it runs the after-commit callbacks, which can begin the same context again and end it, and pop it, themselves.
+     */
+    public void handStatementsToOuterTransaction() {
+      final int size = transactions.size();
+      if (size > 1)
+        transactions.get(size - 2).inheritStatementsBegun(transactions.getLast());
     }
 
     public int getMaxNested() {

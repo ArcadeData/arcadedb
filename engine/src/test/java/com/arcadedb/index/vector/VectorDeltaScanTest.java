@@ -896,14 +896,14 @@ class VectorDeltaScanTest {
           final long maxHeap = 16L * 1024 * 1024 * 1024;
 
           // 1. Roomy heap: 10% of the 16 GB ceiling, since 90% of 12 GB free is far more than that.
-          final long roomy = index.computeDeltaPayloadCapacity(maxHeap, 12L * 1024 * 1024 * 1024);
+          final long roomy = index.deltaBuffer().computeDeltaPayloadCapacity(maxHeap, 12L * 1024 * 1024 * 1024);
           assertThat(roomy)
               .as("the ceiling share binds while there is headroom")
               .isEqualTo((int) (maxHeap / 100 * 10 / bytesPerVector));
 
           // 2. A rebuild holding the old graph has left 512 MB. The available cap has to bind now, or the buffer
           // would keep growing into heap the rebuild is about to need.
-          final long tight = index.computeDeltaPayloadCapacity(maxHeap, 512L * 1024 * 1024);
+          final long tight = index.deltaBuffer().computeDeltaPayloadCapacity(maxHeap, 512L * 1024 * 1024);
           assertThat(tight)
               .as("90%% of what is actually free binds when the heap is tight, not the ceiling share")
               .isEqualTo((int) (512L * 1024 * 1024 / 100 * 90 / bytesPerVector));
@@ -962,7 +962,7 @@ class VectorDeltaScanTest {
           // 1% of this ceiling is the other bucket's payloads plus 30, and all of it is free
           final long maxHeap = (otherResident + 30) * bytesPerVector * 100;
 
-          assertThat(index.computeDeltaPayloadCapacity(maxHeap, maxHeap))
+          assertThat(index.deltaBuffer().computeDeltaPayloadCapacity(maxHeap, maxHeap))
               .as("the payloads of the other vector index are charged to the same budget").isEqualTo(30);
         } finally {
           db.drop();
@@ -989,7 +989,7 @@ class VectorDeltaScanTest {
           // 1% of this ceiling is one payload less than the other bucket already holds
           final long maxHeap = (otherResident - 1) * VectorHeapBudget.bytesPerCachedVector(DIMENSIONS) * 100;
 
-          assertThat(buckets[0].computeDeltaPayloadCapacity(maxHeap, maxHeap))
+          assertThat(buckets[0].deltaBuffer().computeDeltaPayloadCapacity(maxHeap, maxHeap))
               .as("the other vector index alone is past the budget they share").isZero();
         } finally {
           db.drop();
@@ -1014,7 +1014,7 @@ class VectorDeltaScanTest {
           final LSMVectorIndex[] buckets = bucketIndexes(db);
           // 1% of this ceiling is BUDGET payloads, and all of it is free
           for (final LSMVectorIndex bucket : buckets)
-            bucket.pinDeltaPayloadHeapForTest(BUDGET * bytesPerVector * 100, BUDGET * bytesPerVector * 100);
+            bucket.deltaBuffer().pinDeltaPayloadHeapForTest(BUDGET * bytesPerVector * 100, BUDGET * bytesPerVector * 100);
 
           insert(db, 0, RECORDS);
 

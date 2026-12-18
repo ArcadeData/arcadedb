@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.parser.MatchPathItem;
 import com.arcadedb.query.sql.parser.Rid;
@@ -106,6 +107,11 @@ public class MatchEdgeTraverser {
       paths.release();
   }
 
+  /**
+   * Whether {@code nextElement} is the element already bound to the alias this hop reaches. Two parallel lightweight edges of one
+   * type over the same ordered pair share their RID but are two relationships: a hop back to an edge alias matches the edge bound
+   * to it, not its twin too (issue #14858).
+   */
   protected boolean equals(Object prevValue, Identifiable nextElement) {
     if (prevValue instanceof Result result) {
       prevValue = result.getElement().orElse(null);
@@ -113,6 +119,9 @@ public class MatchEdgeTraverser {
     if (nextElement instanceof Result result) {
       nextElement = result.getElement().orElse(null);
     }
+    if (prevValue instanceof Identifiable prev && nextElement != null && prev.getIdentity() instanceof LightEdgeRID prevEdge
+        && nextElement.getIdentity() instanceof LightEdgeRID nextEdge)
+      return LightEdgeRID.isSameEdge(prevEdge, nextEdge);
     return prevValue != null && prevValue.equals(nextElement);
   }
 

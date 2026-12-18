@@ -25,6 +25,9 @@ import com.arcadedb.database.async.NewRecordCallback;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
@@ -66,8 +69,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class DatabaseLifecycleBackgroundThreadsTest {
-  private static final String DB_PATH            = "./target/databases/issue-5418-lifecycle";
-  private static final String TIMER_THREAD_PREFIX = "VectorIndex-InactivityTimer-";
+  private static final String DB_PATH = "./target/databases/issue-5418-lifecycle";
 
   @AfterEach
   void cleanUp() {
@@ -140,33 +142,33 @@ class DatabaseLifecycleBackgroundThreadsTest {
 
   @Test
   void vectorIndexInactivityTimerIsCancelledOnDatabaseClose() {
-    withArmedVectorInactivityTimer((database, timerThreadName) -> {
+    withArmedVectorInactivityTimer((database, index) -> {
       database.close();
 
-      assertThat(awaitTimerThreadDeath(timerThreadName))
+      assertThat(index.isInactivityRebuildArmed())
           .as("Database.close() must cancel the inactivity rebuild timers of its vector indexes, otherwise they fire on a closed database (issue #5418)")
-          .isEmpty();
+          .isFalse();
     });
   }
 
   @Test
   void vectorIndexInactivityTimerIsCancelledOnDatabaseDrop() {
-    withArmedVectorInactivityTimer((database, timerThreadName) -> {
+    withArmedVectorInactivityTimer((database, index) -> {
       database.drop();
 
-      assertThat(awaitTimerThreadDeath(timerThreadName))
+      assertThat(index.isInactivityRebuildArmed())
           .as("Database.drop() must cancel the inactivity rebuild timers of its vector indexes, otherwise they fire on a database whose files no longer exist (issue #5418)")
-          .isEmpty();
+          .isFalse();
     });
   }
 
   /**
    * Creates a database with an LSM_VECTOR index holding a handful of buffered mutations - too few to reach the
    * rebuild threshold, so the inactivity timer is armed and, with a 60s window, still armed (not yet fired) when
-   * the callback disposes of the database. The callback receives the name of THIS index's timer thread, so a
-   * timer leaked by an unrelated test class running in the same JVM cannot influence the outcome.
+   * the callback disposes of the database. The callback receives the index itself, so a
+   * timer left by an unrelated test class running in the same JVM cannot influence the outcome.
    */
-  private void withArmedVectorInactivityTimer(final BiConsumer<Database, String> callback) {
+  private void withArmedVectorInactivityTimer(final BiConsumer<Database, LSMVectorIndex> callback) {
     final int timeoutMs = GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS.getValueAsInteger();
     GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS.setValue(60_000);
     try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH)) {
@@ -181,40 +183,20 @@ class DatabaseLifecycleBackgroundThreadsTest {
           database.newDocument("Doc").set("id", i).set("vector", new float[] { i, i + 1f, i + 2f, i + 3f }).save();
         database.commit();
 
-        final List<Thread> armed = inactivityTimerThreads(TIMER_THREAD_PREFIX);
+        final List<LSMVectorIndex> armed = new ArrayList<>();
+        for (final Index index : ((TypeIndex) database.getSchema().getIndexByName("Doc[vector]")).getIndexesOnBuckets())
+          if (((LSMVectorIndex) index).isInactivityRebuildArmed())
+            armed.add((LSMVectorIndex) index);
         assertThat(armed).as("The vector index inactivity rebuild timer must be armed after a few buffered mutations")
             .hasSize(1);
 
-        callback.accept(database, armed.getFirst().getName());
+        callback.accept(database, armed.getFirst());
       } finally {
         if (database.isOpen())
           database.close();
         GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS.setValue(timeoutMs);
       }
     }
-  }
-
-  private static List<Thread> inactivityTimerThreads(final String namePrefix) {
-    final List<Thread> result = new ArrayList<>();
-    for (final Thread t : liveThreads())
-      if (t.isAlive() && t.getName().startsWith(namePrefix))
-        result.add(t);
-    return result;
-  }
-
-  /** A cancelled {@link java.util.Timer} thread exits asynchronously: give it a bounded window to die. */
-  private static List<Thread> awaitTimerThreadDeath(final String threadName) {
-    List<Thread> alive = inactivityTimerThreads(threadName);
-    for (int retry = 0; retry < 100 && !alive.isEmpty(); retry++) {
-      try {
-        Thread.sleep(20);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-        break;
-      }
-      alive = inactivityTimerThreads(threadName);
-    }
-    return alive;
   }
 
   private static Set<Thread> liveThreads() {
