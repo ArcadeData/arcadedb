@@ -272,6 +272,25 @@ a:visited {
   background-color: var(--bg-hover-alt) !important;
 }
 
+/* Bootstrap turns the label of an active/hovered/focused .btn white while the !important background above stays pale */
+#graphFilterBtn:hover,
+#graphFilterBtn:focus,
+#graphFilterBtn:focus-visible,
+#graphFilterBtn:active,
+#graphFilterBtn.active {
+  color: var(--text-primary);
+}
+
+#graphFilterBtn.active {
+  background-color: var(--bg-hover-alt) !important;
+  box-shadow: inset 0 0 0 1px var(--text-muted);
+}
+
+#graphFilterBadge {
+  background-color: var(--text-primary) !important;
+  color: var(--btn-secondary-bg) !important;
+}
+
 .btn-outline-primary {
   padding: 0rem 0.3rem;
 }
