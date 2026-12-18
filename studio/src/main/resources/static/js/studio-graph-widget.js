@@ -109,8 +109,9 @@ function renderGraph() {
         "target-arrow-shape": "triangle",
         "curve-style": "bezier",
         "edge-text-rotation": "autorotate",
-        "text-outline-color": "#F7F7F7",
-        "text-outline-width": 8,
+        "text-outline-color": graphBackgroundColor(),
+        "text-outline-width": 4,
+        "min-zoomed-font-size": 9,
         "z-index-compare": "manual",
         "z-index": 1,
       },
@@ -137,12 +138,18 @@ function renderGraph() {
     },
   });
 
+  // A BIG GRAPH SHOWS NO EDGE LABELS UNTIL THE EDGE IS SELECTED OR THE POINTER IS ON ONE OF ITS ENDS: A LABEL ON EVERY
+  // EDGE IS A WALL OF TEXT THAT HIDES THE NODES
+  styles.push({ selector: "edge." + GRAPH_EDGE_LABEL_HIDDEN_CLASS, style: { "text-opacity": 0 } });
+  styles.push({ selector: "edge." + GRAPH_EDGE_FOCUS_CLASS, style: { "text-opacity": 1, "z-index-compare": "manual", "z-index": 3 } });
+
   styles.push({
     selector: "edge:selected",
     style: {
       color: "red",
       "line-color": "red",
       width: 10,
+      "text-opacity": 1,
       "z-index-compare": "manual",
       "z-index": 3,
     },
@@ -301,6 +308,7 @@ function initGraph() {
   let tooltipEl = null;
   globalCy.on("mouseover", "node", function (event) {
     let node = event.target;
+    node.connectedEdges().addClass(GRAPH_EDGE_FOCUS_CLASS);
     let fullLabel = node.data("fullLabel");
     let label = node.data("label");
     if (fullLabel && fullLabel !== label) {
@@ -317,12 +325,61 @@ function initGraph() {
       tooltipEl.style.display = "block";
     }
   });
-  globalCy.on("mouseout", "node", function () {
+  globalCy.on("mouseout", "node", function (event) {
+    event.target.connectedEdges().removeClass(GRAPH_EDGE_FOCUS_CLASS);
     if (tooltipEl) tooltipEl.style.display = "none";
+  });
+
+  graphSyncEdgeLabels();
+  globalCy.on("add remove", "edge", function () {
+    let cy = globalCy;
+    setTimeout(function () {
+      if (cy === globalCy) graphSyncEdgeLabels();
+    }, 0);
   });
 
   physicsAttach();
   globalCy.layout(globalLayout).run();
+}
+
+/** Hides the edge labels of a graph that has more edges than GRAPH_EDGE_LABELS_MAX; a smaller one keeps them all. */
+function graphSyncEdgeLabels() {
+  if (globalCy == null) return;
+  let edges = globalCy.edges();
+  edges.toggleClass(GRAPH_EDGE_LABEL_HIDDEN_CLASS, edges.length > GRAPH_EDGE_LABELS_MAX);
+}
+
+/**
+ * The diameter of a node. It follows the node's degree (a hub is bigger than a leaf), never its label: the label is
+ * drawn next to the node (see graphDefaultLabelPosition), so a long label cannot inflate the circle, push its
+ * neighbours away and turn the graph into a heap of overlapping bubbles.
+ */
+function graphNodeSize(weight) {
+  let nodeSize = globalGraphSettings.nodeSize || 25;
+  let degree = Math.max(0, Number(weight) || 0);
+  return Math.round(nodeSize * (1 + Math.min(1.5, 0.3 * Math.log2(1 + degree))));
+}
+
+/** Where the label of a type sits when the type has no explicit setting: under a vertex, in the middle of an edge. */
+function graphDefaultLabelPosition(element) {
+  return element == "v" ? "bottom center" : "center center";
+}
+
+/** The first opaque background colour behind the graph, so labels and their halos follow the theme. */
+function graphBackgroundColor() {
+  for (let el = document.getElementById("graph"); el != null; el = el.parentElement) {
+    let color = getComputedStyle(el).backgroundColor;
+    if (color && color !== "transparent" && !/rgba\(.*,\s*0\)$/.test(color)) return color;
+  }
+  return "#ffffff";
+}
+
+/** A label colour that reads on the given background (rgb()/rgba() string). */
+function graphContrastColor(background) {
+  let m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(background);
+  if (m == null) return "#222222";
+  let luminance = (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) / 255;
+  return luminance < 0.5 ? "#e6e6e6" : "#222222";
 }
 
 function createVertex(vertex) {
@@ -333,9 +390,7 @@ function createVertex(vertex) {
   let label = resolveLabel(type, vertex["p"]);
   let fullLabel = resolveFullLabel(type, vertex["p"]);
 
-  let nodeSize = globalGraphSettings.nodeSize || 25;
-  let maxAutoSize = nodeSize * 8;
-  let size = label.length > 0 ? Math.min(nodeSize + 6 * label.length, maxAutoSize) : nodeSize;
+  let size = graphNodeSize(vertex["i"] + vertex["o"]);
 
   return { id: vertex["r"], label: label, fullLabel: fullLabel, size: size, type: type, weight: vertex["i"] + vertex["o"], properties: vertex["p"] };
 }
@@ -387,8 +442,6 @@ function resolveFullLabel(type, properties) {
 function updateLabelsForType(type) {
   if (globalCy == null) return;
 
-  let nodeSize = globalGraphSettings.nodeSize || 25;
-  let maxAutoSize = nodeSize * 8;
   let isEdge = getOrCreateStyleTypeAttrib(type, "element") === "e";
 
   globalCy.elements("." + type).forEach(function (ele) {
@@ -397,8 +450,7 @@ function updateLabelsForType(type) {
     let fullLabel = resolveFullLabel(type, props || {});
     ele.data("label", label);
     ele.data("fullLabel", fullLabel);
-    if (!isEdge)
-      ele.data("size", label.length > 0 ? Math.min(nodeSize + 6 * label.length, maxAutoSize) : nodeSize);
+    if (!isEdge) ele.data("size", graphNodeSize(ele.data("weight")));
   });
 }
 
@@ -471,6 +523,7 @@ function assignStyles(styles) {
 
     let labelPosition = getOrCreateStyleTypeAttrib(type, "labelPosition");
     let borderSize = getOrCreateStyleTypeAttrib(type, "borderSize");
+    let labelOutside = false;
 
     if (icon != null) {
       if (labelPosition == null) {
@@ -484,12 +537,26 @@ function assignStyles(styles) {
       style.style["background-opacity"] = 0;
       style.style["text-max-width"] = 200;
     } else {
-      if (labelPosition == null) labelPosition = "center center";
+      if (labelPosition == null) labelPosition = graphDefaultLabelPosition(element);
       labelPosition = labelPosition.split(" ");
+      labelOutside = element == "v" && labelPosition[0] != "center";
 
       if (borderSize == null) borderSize = 1;
 
-      style.style["text-max-width"] = "data(size)";
+      style.style["text-max-width"] = labelOutside ? 120 : "data(size)";
+    }
+
+    if (labelOutside) {
+      // THE LABEL IS ON THE BACKGROUND, NOT ON THE NODE: IT TAKES A COLOUR THAT READS ON THE BACKGROUND, AND A HALO
+      // KEEPS IT LEGIBLE WHERE AN EDGE RUNS UNDER IT
+      let background = graphBackgroundColor();
+      // THE AUTO-ASSIGNED LABEL COLOUR WAS PICKED FOR A LABEL INSIDE THE CIRCLE (WHITE ON THE FILL): ONLY A COLOUR THE
+      // USER CHOSE IN THE EDITOR SURVIVES THE MOVE OUTSIDE
+      if (getOrCreateStyleTypeAttrib(type, "labelColorChosen") !== true) style.style["color"] = graphContrastColor(background);
+      style.style["text-wrap"] = "ellipsis";
+      style.style["text-margin-y"] = labelPosition[0] == "top" ? -4 : 4;
+      style.style["text-outline-color"] = background;
+      style.style["text-outline-width"] = 2;
     }
 
     style.style["border-color"] = borderColor;

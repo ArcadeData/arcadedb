@@ -52,6 +52,12 @@ var PHYSICS_DEFAULT_EDGE_LENGTH = 10;
 var PHYSICS_DEFAULT_PADDING = 5;
 var PHYSICS_MAX_LEVEL = 20;
 var PHYSICS_PINNED_CLASS = "physics-pinned";
+var PHYSICS_LINK_GAP = 40; // free room between two linked nodes' padded circles: the edge and its label live there
+var PHYSICS_REFERENCE_RADIUS = 12.5; // the radius of a default-size node (25): nodes at or below it repel with the base strength
+var PHYSICS_FIT_EVERY_TICKS = 6; // while the viewport follows the graph, it is refitted every this many simulation steps
+var GRAPH_EDGE_LABELS_MAX = 30; // a graph with more edges than this shows an edge label only on hover or selection
+var GRAPH_EDGE_LABEL_HIDDEN_CLASS = "graph-edge-label-hidden";
+var GRAPH_EDGE_FOCUS_CLASS = "graph-edge-focus";
 
 var globalGraphSettings = {
   graphSpacing: 50,

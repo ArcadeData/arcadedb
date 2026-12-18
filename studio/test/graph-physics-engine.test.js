@@ -106,7 +106,7 @@ function buildPage(elements, settings, stored) {
       " physicsScheduleSync, physicsAttach, physicsSetEnabled, physicsUpdateControls, physicsReheat," +
       " physicsSettings, physicsLoadSettings, physicsRepulsionSetting, physicsGravitySetting, togglePhysics," +
       " physicsEdgeLengthSetting, physicsPaddingSetting, physicsUnpinAll," +
-      " physicsLinks, get globalPhysics() { return globalPhysics; } }; }"
+      " physicsLinks, physicsLinkDistance, physicsNodeCharge, physicsFit, physicsEnd, get globalPhysics() { return globalPhysics; } }; }"
   );
 
   const engine = factory(globals);
@@ -146,16 +146,17 @@ function positions(sandbox) {
   return out;
 }
 
-/** d3 keeps the charge strength as a function (it can be a different one per node), so the number is read through it. */
+/** The charge is a function of the node (a big node repels harder), so the base strength is read on a reference-size node. */
 function chargeStrength(sandbox) {
   const strength = sandbox.globalPhysics.sim.force("charge").strength();
-  return typeof strength === "function" ? strength() : strength;
+  return typeof strength === "function" ? strength({ r: constants.PHYSICS_REFERENCE_RADIUS }) : strength;
 }
 
-/** d3 keeps the link distance as a function too (it can be a different one per link), so the number is read through it. */
+/** The link distance is a function of the link (it grows with the two radii), so it is read on two reference-size nodes. */
 function linkDistance(sandbox) {
   const distance = sandbox.globalPhysics.sim.force("link").distance();
-  return typeof distance === "function" ? distance() : distance;
+  const node = { r: constants.PHYSICS_REFERENCE_RADIUS };
+  return typeof distance === "function" ? distance({ source: node, target: node }) : distance;
 }
 
 test("the simulation starts on the nodes of the graph and moves them", () => {
@@ -604,4 +605,92 @@ test("a layout that never announces its end still hands the nodes to the simulat
   // A TAB IN THE BACKGROUND NEVER FINISHES AN ANIMATION: THE FALLBACK TIMER HANDS THE NODES OVER
   await new Promise((resolve) => setTimeout(resolve, 1800));
   assert.ok(sandbox.globalPhysics != null, "the simulation took the nodes over");
+});
+
+/** Runs the simulation the way d3's timer does: a step, then the 'tick' handler. */
+function run(sandbox, ticks) {
+  for (let i = 0; i < ticks; i++) {
+    sandbox.globalPhysics.sim.tick();
+    sandbox.physicsTick();
+  }
+}
+
+test("a hub with big circles settles with its links at their length, not stretched by the collision force", () => {
+  // A hub of radius 120 and leaves of radius 60: the two radii alone are 180, more than the 150 ideal edge length.
+  // A spring that ignores the radii pulls each leaf in while the collision force pushes it out, and the link
+  // settles 1.37 times longer than the length the spring wants; with the radii in the length it settles at 1.1
+  const elements = [{ data: { id: "hub", size: 240 } }];
+  for (let i = 0; i < 8; i++) {
+    elements.push({ data: { id: "leaf" + i, size: 120 } });
+    elements.push({ data: { id: "e" + i, source: "hub", target: "leaf" + i } });
+  }
+  const { sandbox } = buildPage(elements);
+  sandbox.globalCy.nodes().forEach((n, i) => n.position({ x: Math.cos(i) * 40, y: Math.sin(i) * 40 }));
+
+  sandbox.physicsStart();
+  run(sandbox, 600);
+
+  const link = sandbox.globalPhysics.sim.force("link");
+  for (const l of link.links()) {
+    const strain = Math.hypot(l.source.x - l.target.x, l.source.y - l.target.y) / link.distance()(l);
+    assert.ok(strain <= 1.2, "a link settled " + strain.toFixed(2) + " times its length");
+  }
+});
+
+test("a big node repels harder than a small one, and none below the reference size repels less than the base", () => {
+  const parameters = { chargeStrength: -400 };
+  const ref = constants.PHYSICS_REFERENCE_RADIUS;
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }]);
+
+  assert.equal(sandbox.physicsNodeCharge(parameters, ref), -400, "the reference node keeps the base strength");
+  assert.equal(sandbox.physicsNodeCharge(parameters, ref / 4), -400, "a smaller node is not weaker than the base");
+  assert.equal(sandbox.physicsNodeCharge(parameters, ref * 4), -800, "four times the radius repels twice as hard");
+});
+
+test("a link is never shorter than what its two circles need", () => {
+  const { sandbox } = buildPage([
+    { data: { id: "a", size: 240 } },
+    { data: { id: "b", size: 240 } },
+    { data: { id: "e", source: "a", target: "b" } },
+  ]);
+
+  sandbox.physicsStart();
+  const link = sandbox.globalPhysics.sim.force("link").links()[0];
+  const distance = sandbox.globalPhysics.sim.force("link").distance()(link);
+
+  assert.ok(distance >= 240, "two circles of radius 120 need more than their touching distance, got " + distance);
+});
+
+test("the viewport follows the settling graph until the user takes it", () => {
+  const { sandbox } = buildPage([
+    { data: { id: "a", size: 25 } },
+    { data: { id: "b", size: 25 } },
+    { data: { id: "e", source: "a", target: "b" } },
+  ]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => fits++;
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 3, "the viewport was refitted every " + constants.PHYSICS_FIT_EVERY_TICKS + " steps");
+
+  sandbox.globalCy.emit("zoom");
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  sandbox.physicsEnd();
+  assert.equal(fits, 3, "a user's zoom ends the following, the final fit included");
+});
+
+test("physics' own fit is not taken for the user's", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }, { data: { id: "b", size: 25 } }]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => {
+    fits++;
+    sandbox.globalCy.emit("zoom"); // a real fit announces its zoom and pan
+  };
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 3, "the fits it made did not stop the following");
 });

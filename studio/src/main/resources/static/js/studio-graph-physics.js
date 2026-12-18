@@ -36,6 +36,19 @@ var globalPhysicsLayoutRunning = false;
 /** Timer that takes the simulation over when a layout never announces its end (see physicsAttach). */
 var globalPhysicsLayoutTimer = null;
 
+/**
+ * True while the viewport follows the graph as the simulation spreads it out. The layout fitted the graph to the
+ * viewport BEFORE the simulation moved the nodes, so without this the settled graph runs off the screen. The user
+ * taking the viewport (a pan, a zoom, a dragged node) ends it for that graph.
+ */
+var globalPhysicsFollow = false;
+
+/** True while physics itself moves the viewport, so its own pan/zoom events are not taken for the user's. */
+var globalPhysicsFitting = false;
+
+/** Simulation steps since the last time the viewport was fitted. */
+var globalPhysicsTicksSinceFit = 0;
+
 /** True when live physics is enabled: absent, or anything but false, means on. */
 function physicsEnabled() {
   return globalGraphSettings.physics !== false;
@@ -110,6 +123,23 @@ function physicsForceParameters(settings) {
   };
 }
 
+/**
+ * The length of one link. The ideal edge length is measured between the surfaces of the two nodes' neighbourhood, so
+ * it never drops below what the two circles and their padding need: a link shorter than that is a spring that
+ * pulls two nodes into the collision force, which pushes them apart again, and the pair never settles.
+ */
+function physicsLinkDistance(parameters, sourceRadius, targetRadius) {
+  return Math.max(parameters.linkDistance, sourceRadius + targetRadius + 2 * parameters.collidePadding + PHYSICS_LINK_GAP);
+}
+
+/**
+ * The repulsion of one node. A big node (a hub) pushes harder than a small one, in proportion to the square root of
+ * its radius, so its neighbours keep out of its label and its own circle without a hub flinging the whole graph away.
+ */
+function physicsNodeCharge(parameters, radius) {
+  return parameters.chargeStrength * Math.max(1, Math.sqrt(radius / PHYSICS_REFERENCE_RADIUS));
+}
+
 /** Pushes the current settings into the running simulation. */
 function physicsApplyForces() {
   if (globalPhysics == null) return;
@@ -117,8 +147,8 @@ function physicsApplyForces() {
   let parameters = physicsForceParameters(globalGraphSettings);
   let sim = globalPhysics.sim;
 
-  sim.force("link").distance(parameters.linkDistance);
-  sim.force("charge").strength(parameters.chargeStrength).distanceMax(parameters.chargeDistanceMax);
+  sim.force("link").distance(link => physicsLinkDistance(parameters, link.source.r, link.target.r));
+  sim.force("charge").strength(node => physicsNodeCharge(parameters, node.r)).distanceMax(parameters.chargeDistanceMax);
   sim.force("collide").radius(d => d.r + parameters.collidePadding);
   sim.force("x").strength(parameters.gravityStrength);
   sim.force("y").strength(parameters.gravityStrength);
@@ -205,9 +235,12 @@ function physicsStart() {
     .force("x", d3.forceX(cx))
     .force("y", d3.forceY(cy))
     .alpha(0.3)
-    .on("tick", physicsTick);
+    .on("tick", physicsTick)
+    .on("end", physicsEnd);
 
   globalPhysics = { cy: globalCy, sim: sim, nodes: nodes, eles: eles, byId: byId };
+  globalPhysicsFollow = true;
+  globalPhysicsTicksSinceFit = 0;
 
   // A NODE PINNED BEFORE THE SIMULATION RESTARTED STAYS WHERE IT WAS LEFT
   for (let i = 0; i < eles.length; i++) {
@@ -279,6 +312,25 @@ function physicsTick() {
   // THE POSITIONS ARE WRITTEN WITH THE EVENTS ON: THE RENDERER NEEDS THE NOTIFICATION TO REDRAW, AND THE HTML
   // LABELS OF THE GRAPH FOLLOW THE 'position' AND 'bounds' EVENTS OF THE NODES
   globalPhysics.eles.positions(physicsWritePosition);
+
+  if (++globalPhysicsTicksSinceFit >= PHYSICS_FIT_EVERY_TICKS) physicsFit();
+}
+
+/** Fits the viewport to the graph, if the user has not taken it over. */
+function physicsFit() {
+  if (!globalPhysicsFollow || globalCy == null || globalPhysics == null || globalCy.destroyed()) return;
+  globalPhysicsFitting = true;
+  try {
+    globalCy.fit(undefined, 30);
+  } finally {
+    globalPhysicsFitting = false;
+  }
+  globalPhysicsTicksSinceFit = 0;
+}
+
+/** The simulation has settled: one last fit, so the whole graph is on screen. */
+function physicsEnd() {
+  physicsFit();
 }
 
 /**
@@ -334,6 +386,10 @@ function physicsAttach() {
 
   let cy = globalCy;
 
+  cy.on("pan zoom", function () {
+    if (cy === globalCy && !globalPhysicsFitting) globalPhysicsFollow = false;
+  });
+
   cy.on("layoutstart", function (event) {
     if (cy !== globalCy) return;
     globalPhysicsLayoutRunning = true;
@@ -368,6 +424,7 @@ function physicsAttach() {
   });
 
   cy.on("grab", "node", function (event) {
+    globalPhysicsFollow = false; // THE USER IS WORKING ON THE GRAPH: THE VIEWPORT STAYS WHERE IT IS
     if (globalPhysics == null || globalPhysics.cy !== globalCy) return;
     let node = globalPhysics.byId[event.target.id()];
     if (node == null) return;
