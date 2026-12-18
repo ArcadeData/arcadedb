@@ -4369,8 +4369,8 @@ public class LocalSchema implements Schema {
    * Refuses, before anything changes, a statement that creates, moves or deletes files of a database open in read-only mode: that
    * handle owns nothing of its directory, and the schema it would then write is never saved (issue #14360). The one test of the mode
    * for every door a schema change takes: {@link #recordFileChanges}, {@link #executeDroppingFiles} and the rename of a type, which
-   * moves its files before it opens a frame. Never refuses while the schema is being loaded: that is no change of it, and
-   * {@link #recordFileChanges} does not frame it either.
+   * calls this before anything moves, ahead of the frame that moves and publishes its files. Never refuses while the schema is
+   * being loaded: that is no change of it, and {@link #recordFileChanges} does not frame it either.
    *
    * @param statement what the statement does, for the message: "drop the index 'T[p]'"
    *
