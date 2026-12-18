@@ -18,6 +18,7 @@
  */
 package com.arcadedb.engine;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.BucketPageLayoutTestSupport;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
@@ -26,8 +27,11 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -125,22 +129,72 @@ class CommittedRoomListedAfterPublicationTest extends BucketPageLayoutTestSuppor
   }
 
   /**
-   * A commit the replication layer publishes on another thread ends with {@code concludeCommitWithoutPublishing}: the room
-   * phase 1 measured is still listed, as it was before the statistics waited for the publication. The pages are not published
-   * on this single node, so the records are still there and only the entry is looked at.
+   * A commit the replication layer publishes ends with {@code concludeCommitWithoutPublishing}, after the apply thread wrote the
+   * entry's WAL bytes into the pages: the room phase 1 measured is listed, as the publication on the committing thread lists it.
    */
   @Test
-  void aCommitPublishedByTheReplicationLayerListsTheRoomItGivesBack() {
+  void aCommitPublishedByTheReplicationLayerListsTheRoomOnceTheEntryIsApplied() {
+    database.begin();
+    for (int i = 0; i < DELETED; i++)
+      rids.get(i).asDocument().delete();
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    final TransactionContext.TransactionPhase1 phase1 = tx.commit1stPhase(true);
+    assertThat(phase1).isNotNull();
+    assertThat(bucket.getFreeSpaceHintForPage(0)).as("nothing is listed before the publication").isEqualTo(-1);
+
+    // What the apply thread of a cluster does with the entry, while the committing thread still holds its file locks
+    final WALFile.WALTransaction entry = walTransactionOf(phase1.result.toByteArray());
+    final Map<Integer, Integer> recordDeltas = new HashMap<>(tx.getBucketRecordDelta());
+    inAnotherThread(() -> ((DatabaseInternal) database).getTransactionManager().applyChanges(entry, recordDeltas, false));
+
+    tx.concludeCommitWithoutPublishing();
+
+    final int room = committedRoomOfFirstPage();
+    assertThat(room).isGreaterThan(REQUEST_SIZE + 32);
+    assertThat(bucket.getFreeSpaceHintForPage(0)).as("the room the applied entry gave back").isEqualTo(room);
+    checkDatabase();
+  }
+
+  /**
+   * The same conclusion before the entry was applied locally (the wait for the local apply timed out): the pages still read as
+   * they were, so the room is not listed, or the first allocation that probed the page would drop it as an over-statement.
+   */
+  @Test
+  void aCommitConcludedBeforeTheLocalApplyListsNoRoom() {
     database.begin();
     for (int i = 0; i < DELETED; i++)
       rids.get(i).asDocument().delete();
     final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
     assertThat(tx.commit1stPhase(true)).isNotNull();
-    assertThat(bucket.getFreeSpaceHintForPage(0)).as("nothing is listed before the publication").isEqualTo(-1);
 
     tx.concludeCommitWithoutPublishing();
 
-    assertThat(bucket.getFreeSpaceHintForPage(0)).as("the room phase 1 measured").isGreaterThan(REQUEST_SIZE + 32);
+    assertThat(bucket.getFreeSpaceHintForPage(0)).as("page 0 still holds every record").isEqualTo(-1);
+  }
+
+  /** Decodes the WAL bytes of a phase 1 as the replication layer does before it applies them. */
+  private static WALFile.WALTransaction walTransactionOf(final byte[] data) {
+    final ByteBuffer buffer = ByteBuffer.wrap(data);
+    final WALFile.WALTransaction tx = new WALFile.WALTransaction();
+    tx.txId = buffer.getLong();
+    tx.timestamp = buffer.getLong();
+    final int pageCount = buffer.getInt();
+    buffer.getInt(); // segment size
+    tx.pages = new WALFile.WALPage[pageCount];
+    for (int i = 0; i < pageCount; i++) {
+      final WALFile.WALPage page = new WALFile.WALPage();
+      page.fileId = buffer.getInt();
+      page.pageNumber = buffer.getInt();
+      page.changesFrom = buffer.getInt();
+      page.changesTo = buffer.getInt();
+      page.currentPageVersion = buffer.getInt();
+      page.currentPageSize = buffer.getInt();
+      final byte[] content = new byte[page.changesTo - page.changesFrom + 1];
+      buffer.get(content);
+      page.currentContent = new Binary(content);
+      tx.pages[i] = page;
+    }
+    return tx;
   }
 
   /** The ordinary commit, both phases on the same thread with nothing in between: the room is listed as it always was. */

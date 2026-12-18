@@ -3775,11 +3775,21 @@ public class TransactionContext implements Transaction {
    * rebuilt is measured again after the image it replaced, and the last measurement wins). Runs once the pages are published,
    * while the file locks are still held, so no other commit has changed them since. Past the point of no return: a failure is
    * only logged, the statistics are a hint the next gather rebuilds.
+   *
+   * @param publishedElsewhere true when the pages were not published by this context but by the replication layer, from the
+   *                           entry's WAL bytes: a measurement is then stated only when the newest committed version of its page
+   *                           is the one this commit wrote (the WAL carries the image's version plus one). Not applied yet (the
+   *                           wait for the local apply timed out), or already replaced by a later entry, the page does not hold
+   *                           what was measured, and stating it would advertise room readers cannot see.
    */
-  private void accountFreeSpaceOfPublishedPages() {
+  private void accountFreeSpaceOfPublishedPages(final boolean publishedElsewhere) {
+    final PageManager pageManager = publishedElsewhere ? database.getPageManager() : null;
     for (int i = 0; i < measuredPageCount; i++)
       try {
-        measuredPageBuckets[i].accountPublishedPage(measuredPages[i], measuredPageFreeSpace[i]);
+        final MutablePage page = measuredPages[i];
+        if (pageManager == null
+            || pageManager.getMostRecentVersionOfPage(page.getPageId(), page.getPhysicalSize()) == page.getVersion() + 1)
+          measuredPageBuckets[i].accountPublishedPage(page, measuredPageFreeSpace[i]);
       } catch (final Exception e) {
         LogManager.instance()
             .log(this, Level.FINE, "Error on stating the free space of page %s after its publication", e, measuredPages[i].getPageId());
@@ -5618,7 +5628,7 @@ public class TransactionContext implements Transaction {
         countPublicationInEnclosingTransactions();
       }
       // #15287: the room the packed pages give back is listed now that every other transaction reads them as this commit left them
-      accountFreeSpaceOfPublishedPages();
+      accountFreeSpaceOfPublishedPages(false);
       FailPoints.hit(FailPoints.COMMIT_AFTER_PUBLISH);
 
       // #8986: AFTER the edges are published and while their targets' files are still locked, so a delete that did not
@@ -5873,9 +5883,10 @@ public class TransactionContext implements Transaction {
    * can tell them apart, and a second call would count the commit twice.
    */
   public void concludeCommitWithoutPublishing() {
-    // #15287: the pages are published by the replication layer, from the same images, so what phase 1 measured on them is
-    // what they hold. Stated before the reset releases the file locks, as the publication on this thread does
-    accountFreeSpaceOfPublishedPages();
+    // #15287: the pages are published by the replication layer, from the same images, so what phase 1 measured on a page is what
+    // it holds once this entry is applied locally: stated for the pages whose newest version is this commit's, before the reset
+    // releases the file locks, as the publication on this thread does
+    accountFreeSpaceOfPublishedPages(true);
     markModifiedRecordsClean();
     resetAndFireCallbacks();
   }
