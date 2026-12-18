@@ -1066,10 +1066,13 @@ class BenchMainTest {
         + "\"unit\":\"ms\",\"better\":\"lower\",\"median\":" + median + ",\"values\":[" + median + "," + median + "]}]}]}";
   }
 
+  /** A quiet night, then two worse ones in a row (one alone is not reported), the second at commit bbbbbbbbbb. */
   private Path nightlyPairWorse() throws Exception {
     final Path data = Files.createDirectories(tmp.resolve("data"));
     Files.writeString(data.resolve("2026-11-20T03-00-00Z-aaaaaaaaaa-jvm.json"),
         nightlyRun("2026-11-20T03-00-00Z-aaaaaaaaaa-jvm", "aaaaaaaaaa", "2026-11-20T03:00:00Z", 100));
+    Files.writeString(data.resolve("2026-11-20T15-00-00Z-abababab00-jvm.json"),
+        nightlyRun("2026-11-20T15-00-00Z-abababab00-jvm", "abababab00", "2026-11-20T15:00:00Z", 200));
     Files.writeString(data.resolve("2026-11-21T03-00-00Z-bbbbbbbbbb-jvm.json"),
         nightlyRun("2026-11-21T03-00-00Z-bbbbbbbbbb-jvm", "bbbbbbbbbb", "2026-11-21T03:00:00Z", 200));
     return data;
@@ -1173,7 +1176,9 @@ class BenchMainTest {
 
     assertThat(run(buf, "gate-pairs", "--data", data.toString())).isZero();
 
-    assertThat(buf.toString(StandardCharsets.UTF_8)).isEqualTo("bench-aaaaaaaaaa bench-bbbbbbbbbb" + System.lineSeparator());
+    // the metric's baseline is the run before the two worse ones, the status line's is the previous run
+    assertThat(buf.toString(StandardCharsets.UTF_8).lines()).containsExactly("bench-aaaaaaaaaa bench-bbbbbbbbbb",
+        "bench-abababab00 bench-bbbbbbbbbb");
   }
 
   @Test

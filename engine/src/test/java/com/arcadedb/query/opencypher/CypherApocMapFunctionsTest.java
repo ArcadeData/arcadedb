@@ -164,4 +164,36 @@ class CypherApocMapFunctionsTest {
       return out;
     }
   }
+
+  /**
+   * A key made only of the delimiter failed with an {@code ArrayIndexOutOfBoundsException}: every part of the key around a delimiter is a level, the
+   * empty ones included, as APOC splits it.
+   */
+  // Regression: #14396
+  @Nested
+  class UnflattenDelimiterKeys extends TestHelper {
+    @Test
+    void aKeyMadeOfTheDelimiterIsNestedUnderEmptyNames() {
+      assertThat(value("RETURN apoc.map.unflatten({`.`: 1}, '.') AS v")).isEqualTo(Map.of("", Map.of("", 1L)));
+      assertThat(value("RETURN apoc.map.unflatten({`..`: 1}, '.') AS v")).isEqualTo(Map.of("", Map.of("", Map.of("", 1L))));
+      assertThat(value("RETURN apoc.map.unflatten({a: 1}, 'a') AS v")).isEqualTo(Map.of("", Map.of("", 1L)));
+    }
+
+    @Test
+    void aTrailingDelimiterIsAnEmptyLastLevel() {
+      assertThat(value("RETURN apoc.map.unflatten({`a.`: 1}, '.') AS v")).isEqualTo(Map.of("a", Map.of("", 1L)));
+    }
+
+    @Test
+    void ordinaryKeysAreStillNested() {
+      assertThat(value("RETURN apoc.map.unflatten({`a.b`: 1, `a.c`: 2, d: 3}) AS v")).isEqualTo(Map.of("a", Map.of("b", 1L, "c", 2L), "d", 3L));
+      assertThat(value("RETURN apoc.map.unflatten({`a/b`: 1}, '/') AS v")).isEqualTo(Map.of("a", Map.of("b", 1L)));
+    }
+
+    private Object value(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return rs.next().getProperty("v");
+      }
+    }
+  }
 }

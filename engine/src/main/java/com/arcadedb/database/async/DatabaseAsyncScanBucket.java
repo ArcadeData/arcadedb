@@ -27,6 +27,7 @@ import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.log.LogManager;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
@@ -41,18 +42,32 @@ public class DatabaseAsyncScanBucket extends DatabaseAsyncAbstractTask {
   // rather than required, since scanning a single bucket in isolation needs nothing beyond what execute() itself
   // already reports through the worker's own rollback/logging/onError handling).
   public final AtomicReference<Throwable> firstError;
+  // #14456: shared by every DatabaseAsyncScanBucket task of one scanType() call. The callback answering false sets it, and
+  // every bucket then stops delivering records, not only the one that record came from. Null when the task scans its
+  // bucket in isolation: a false answer then ends that bucket's scan only, which is the whole scan.
+  public final AtomicBoolean              stopped;
 
   public DatabaseAsyncScanBucket(final CountDownLatch semaphore, final DocumentCallback userCallback, final ErrorRecordCallback errorRecordCallback,
       final Bucket bucket, final AtomicReference<Throwable> firstError) {
+    this(semaphore, userCallback, errorRecordCallback, bucket, firstError, null);
+  }
+
+  public DatabaseAsyncScanBucket(final CountDownLatch semaphore, final DocumentCallback userCallback, final ErrorRecordCallback errorRecordCallback,
+      final Bucket bucket, final AtomicReference<Throwable> firstError, final AtomicBoolean stopped) {
     this.semaphore = semaphore;
     this.userCallback = userCallback;
     this.errorRecordCallback = errorRecordCallback;
     this.bucket = bucket;
     this.firstError = firstError;
+    this.stopped = stopped;
   }
 
   @Override
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
+    // A bucket whose task runs after the callback asked to stop is not scanned at all: no page is loaded.
+    if (stopped != null && stopped.get())
+      return;
+
     try {
       bucket.scan((rid, view) -> {
         // isAborting(), not isShutdown() (issue #7004): a worker retired by a shrinking setParallelLevel() carries the
@@ -61,10 +76,20 @@ public class DatabaseAsyncScanBucket extends DatabaseAsyncAbstractTask {
         if (async.isAborting())
           return false;
 
+        // Checked before the record is built, so a scan told to stop by another bucket allocates nothing more. A record
+        // another worker is delivering at that moment is still delivered (documented on scanType()).
+        if (stopped != null && stopped.get())
+          return false;
+
         final Record record = database.getRecordFactory()
             .newImmutableRecord(database, database.getSchema().getType(database.getSchema().getTypeNameByBucketId(rid.getBucketId())), rid, view, null);
 
-        return userCallback.onRecord((Document) record);
+        if (userCallback.onRecord((Document) record))
+          return true;
+
+        if (stopped != null)
+          stopped.set(true);
+        return false;
       }, errorRecordCallback);
     } catch (final RuntimeException | Error e) {
       // #6467: a bucket-level failure (I/O, corruption) used to be swallowed here - routed only to the executor-wide
