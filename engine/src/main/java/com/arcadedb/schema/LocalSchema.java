@@ -53,7 +53,9 @@ import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
+import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -2281,8 +2283,10 @@ public class LocalSchema implements Schema {
   @Override
   public Component getFileById(final int id) {
     final Component p = lookupFile(id);
-    if (p == null)
+    if (p == null) {
+      checkOpenOnMiss();
       throw new SchemaException("File with id '" + id + "' was not found");
+    }
     return p;
   }
 
@@ -2403,8 +2407,10 @@ public class LocalSchema implements Schema {
   public Bucket getBucketByName(final String name) {
     // Same null guard as existsBucket, for the same reason.
     final Bucket p = lookupBucket(name);
-    if (p == null)
+    if (p == null) {
+      checkOpenOnMiss();
       throw new SchemaException("Bucket with name '" + name + "' was not found");
+    }
     return p;
   }
 
@@ -2438,8 +2444,10 @@ public class LocalSchema implements Schema {
     if (lookupFile(id) instanceof LocalBucket bucket)
       return bucket;
 
-    if (throwExceptionIfNotFound)
+    if (throwExceptionIfNotFound) {
+      checkOpenOnMiss();
       throw new SchemaException("Bucket with id '" + id + "' was not found");
+    }
     return null;
   }
 
@@ -3516,8 +3524,10 @@ public class LocalSchema implements Schema {
     // Same null guard as existsIndex: a null name must still surface as "not found", not as the NPE a
     // ConcurrentHashMap raises on a null key.
     final Index p = lookupIndex(indexName);
-    if (p == null)
+    if (p == null) {
+      checkOpenOnMiss();
       throw new SchemaException("Index with name '" + indexName + "' was not found");
+    }
     return p;
   }
 
@@ -3844,10 +3854,32 @@ public class LocalSchema implements Schema {
     return new ArrayList<>(new LinkedHashSet<>(typeMap().values()));
   }
 
+  /**
+   * The refusal of a call on a schema whose database is closed: the retryable {@link DatabaseIsReopeningException} when the
+   * database was closed to be reopened, as the rest of the API of such a handle answers.
+   */
+  DatabaseIsClosedException closedDatabaseException() {
+    return database.getEmbedded() instanceof LocalDatabase local && local.isClosedForReopen() ?
+        new DatabaseIsReopeningException(database.getName()) :
+        DatabaseIsClosedException.of(database.getName());
+  }
+
+  /**
+   * Called on the miss path of a lookup by name or id, so the lookup that finds what it asks for pays nothing (issue #14391). A
+   * close empties the schema, so a schema kept past the close of its database misses everything: that is refused as closed,
+   * as the rest of the API of a closed database is, instead of answering that the type, bucket or index was not found.
+   */
+  private void checkOpenOnMiss() {
+    if (!database.isOpen())
+      throw closedDatabaseException();
+  }
+
   public LocalDocumentType getType(final String typeName) {
     final LocalDocumentType t = typeMap().get(typeName);
-    if (t == null)
+    if (t == null) {
+      checkOpenOnMiss();
       throw new SchemaException("Type with name '" + typeName + "' was not found");
+    }
     return t;
   }
 
