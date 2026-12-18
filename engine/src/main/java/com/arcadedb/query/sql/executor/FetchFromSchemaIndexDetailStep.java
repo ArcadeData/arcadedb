@@ -117,12 +117,14 @@ public class FetchFromSchemaIndexDetailStep extends AbstractExecutionStep {
       FetchFromSchemaIndexesStep.setIndexMetadata(r, indexInternal);
 
       // Read-only: it never runs the drift check, so a drift can be looked at before a query repairs it
-      final Map<String, Object> bm25 = LSMTreeFullTextIndex.describeCorpusCounters(index);
+      // The counters and the figures count every record the index holds entries of, those a read rule hides included
+      final boolean countsWithheld = SecurityHelper.hasFineGrainedReadRules(context.getDatabase());
+      final Map<String, Object> bm25 = countsWithheld ? null : LSMTreeFullTextIndex.describeCorpusCounters(index);
       if (bm25 != null)
         r.setProperty("bm25", bm25);
 
       // The figures are counted over every record the index holds entries of
-      final Map<String, Long> stats = canReadEveryBucketOf(user, index) ? indexInternal.getStats() : null;
+      final Map<String, Long> stats = !countsWithheld && canReadEveryBucketOf(user, index) ? indexInternal.getStats() : null;
       if (stats != null)
         for (final Map.Entry<String, Long> entry : stats.entrySet())
           r.setProperty(entry.getKey(), entry.getValue());

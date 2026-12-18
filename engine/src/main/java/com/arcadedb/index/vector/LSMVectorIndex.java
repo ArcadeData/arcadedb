@@ -78,6 +78,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.IntHashSet;
@@ -2493,6 +2494,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * happens later, unlocked, in {@link #reuseStalePrefixGraph}.
    */
   private PersistedGraphCheck loadPersistedGraphOrDecidePrefix() {
+    // THE GRAPH IS SHARED BY EVERY READER: ITS VALIDATION READS THE STORED RECORDS, NOT WHAT THE READER THAT TRIGGERED IT MAY SEE
+    final boolean previous = SecurityHelper.suspendReadPolicy(getDatabase());
+    try {
+      return loadPersistedGraphOrDecidePrefixFromStoredRecords();
+    } finally {
+      SecurityHelper.restoreReadPolicy(getDatabase(), previous);
+    }
+  }
+
+  private PersistedGraphCheck loadPersistedGraphOrDecidePrefixFromStoredRecords() {
     // Try to load persisted graph from disk
     // IMPORTANT: If PRODUCT quantization is enabled but there is no PQ data to use, we need to rebuild
     // the graph from scratch so that ordinalToVectorId is consistent between graph and PQ.
@@ -3206,6 +3217,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param candidate the eligibility decision {@link #ensureGraphAvailable()} made under its write lock
    */
   private void reuseStalePrefixGraph(final ReuseCandidate candidate, final WorkGuard guard) {
+    // SHARED GRAPH: THE GAP IS READ FROM THE STORED RECORDS, WHOEVER'S SEARCH TRIGGERED IT
+    final boolean previous = SecurityHelper.suspendReadPolicy(getDatabase());
+    try {
+      reuseStalePrefixGraphFromStoredRecords(candidate, guard);
+    } finally {
+      SecurityHelper.restoreReadPolicy(getDatabase(), previous);
+    }
+  }
+
+  private void reuseStalePrefixGraphFromStoredRecords(final ReuseCandidate candidate, final WorkGuard guard) {
     final ImmutableGraphIndex loadedGraph = candidate.loadedGraph();
     final int[] rebuiltOrdinalToVectorId = candidate.ordinalToVectorId();
     final int graphSize = candidate.graphSize();
@@ -3870,6 +3891,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // validation reads, JVector's lazy reads during construction, and the inline vectors the persist writes.
       // The persist keeps opening a transaction of its own (issue #7058) - it now opens it on the suspended
       // thread's fresh context, so it cannot reach the caller's at all rather than merely promising not to.
+      // The graph is shared by every reader, so it is built from the stored records, not from what the user whose search
+      // triggered the build may read: a record a read rule hides from that user would otherwise be taken for deleted
+      final boolean previousReadPolicy = SecurityHelper.suspendReadPolicy(database);
       try (final CommittedReadScope ignored = CommittedReadScope.open(database)) {
         // A compaction reads the live set off the pages and then replaces the data file with a rewrite of it: whatever a
         // commit adds to the old file in between is in neither, and the old file is then dropped (issue #9071). The commits
@@ -3886,6 +3910,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           releaseGraphBuildCacheCharge();
           releaseCompactionFileLock();
         }
+      } finally {
+        SecurityHelper.restoreReadPolicy(database, previousReadPolicy);
       }
     } finally {
       // The scan work this build was meant to make unnecessary has been paid for; start the amortization window
@@ -13335,6 +13361,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * entries, or 0. Decides nothing, and takes no lock but the one that materialises the locations.
    */
   private int lengthOfAHeldVector() {
+    // THE DIMENSIONS OF THE INDEX ARE THOSE OF THE STORED VECTORS, NOT OF THE ONES THE CALLER MAY READ
+    final boolean previous = SecurityHelper.suspendReadPolicy(getDatabase());
+    try {
+      return lengthOfAHeldVectorInStoredRecords();
+    } finally {
+      SecurityHelper.restoreReadPolicy(getDatabase(), previous);
+    }
+  }
+
+  private int lengthOfAHeldVectorInStoredRecords() {
     final VectorLocationIndex locations = vectorIndex();
     final String vectorProperty = vectorPropertyName();
     final PrimitiveIterator.OfInt ids = locations.getAllVectorIds().filter(locations::isLive).iterator();

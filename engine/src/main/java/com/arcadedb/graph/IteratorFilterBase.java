@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 
 import java.util.logging.Level;
@@ -117,22 +118,59 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
             } catch (final ConcurrentModificationException e) {
               // A RECORD A CONCURRENT COMMIT DELETED AFTER THE WALK BEGAN IS NOT A CORRUPTION TO SKIP (ISSUE #11713)
               throw e;
+            } catch (final RecordNotFoundException e) {
+              if (!e.isHiddenByReadRule()) {
+                handleCorruption(e, nextEdge, nextVertex);
+                continue;
+              }
+              // HIDDEN BY A READ PRIVILEGE (THE EDGE, OR ONE OF ITS ENDPOINTS): THE ENTRY IS FINE, SO IT MUST NOT GO THROUGH
+              // handleCorruption(), WHICH PRUNES A DANGLING ENTRY OUT OF THE LIST FOR EVERY USER
+              next = null;
+              nextEdge = null;
+              nextVertex = null;
+              continue;
             } catch (final Exception e) {
               handleCorruption(e, nextEdge, nextVertex);
               continue;
             }
-          } else
+          } else {
             // LIGHTWEIGHT EDGE: NO RECORD. DO NOT KEEP THE PREVIOUS ENTRY'S RECORD REACHABLE
             validatedRecord = null;
+            if (readRules) {
+              // READABLE WHEN THE VERTEX AT ITS OTHER END IS
+              try {
+                database.lookupThroughGraph(nextVertex, walkMark);
+              } catch (final ConcurrentModificationException e) {
+                throw e;
+              } catch (final RecordNotFoundException e) {
+                next = null;
+                nextEdge = null;
+                nextVertex = null;
+                continue;
+              }
+            }
+          }
 
         } else {
           next = nextVertex;
 
           // VALIDATE RID
           try {
+            // A USER WITH A READ RULE FOLLOWS AN EDGE ONLY WHEN IT MAY READ IT: SEE VertexIterator
+            if (readRules && nextEdge.getPosition() > -1)
+              database.lookupThroughGraph(nextEdge, walkMark);
             validatedRecord = database.lookupThroughGraph(nextVertex, walkMark);
           } catch (final ConcurrentModificationException e) {
             throw e;
+          } catch (final RecordNotFoundException e) {
+            if (!e.isHiddenByReadRule()) {
+              handleCorruption(e, nextEdge, nextVertex);
+              continue;
+            }
+            next = null;
+            nextEdge = null;
+            nextVertex = null;
+            continue;
           } catch (final Exception e) {
             handleCorruption(e, nextEdge, nextVertex);
             continue;

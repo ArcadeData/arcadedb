@@ -37,6 +37,7 @@ import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.TypeAccessPolicy;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -1709,7 +1710,7 @@ public class ServerControlPlane {
     normalized.put("resultSetLimit", groupConfig.getLong("resultSetLimit", -1L));
     normalized.put("readTimeout", groupConfig.getLong("readTimeout", -1L));
     normalized.put("access", validateDatabaseAccess(groupConfig.has("access") ? groupConfig.getJSONArray("access") : new JSONArray()));
-    normalized.put("types", groupConfig.has("types") ? groupConfig.getJSONObject("types") : new JSONObject());
+    normalized.put("types", validateTypePrivileges(groupConfig.has("types") ? groupConfig.getJSONObject("types") : new JSONObject()));
 
     server.getSecurity().saveGroupClusterWide(database, name, normalized);
     refreshPermissionsOf(database);
@@ -1742,6 +1743,38 @@ public class ServerControlPlane {
             + ") belong under the 'types' key of the group");
     }
     return access;
+  }
+
+  /**
+   * Refuses a group whose {@code types.<T>.privileges} hold a malformed fine-grained privilege (unknown effect, action or
+   * operator, a missing or forbidden {@code properties} or {@code where}, a grant of a write action). A malformed privilege that
+   * reached the group file would make its type entry grant nothing, so it is refused here with a message naming it, the same
+   * way an unknown database access is.
+   *
+   * @return the same object, when every privilege is well formed
+   */
+  private static JSONObject validateTypePrivileges(final JSONObject types) {
+    for (final String typeName : types.keySet()) {
+      if (!(types.get(typeName) instanceof final JSONObject entry))
+        throw new IllegalArgumentException("'types." + typeName + "' must be a JSON object");
+      if (!entry.has("privileges") || entry.isNull("privileges"))
+        continue;
+      if (!(entry.get("privileges") instanceof final JSONArray privileges))
+        throw new IllegalArgumentException("'types." + typeName + ".privileges' must be a JSON array");
+
+      final List<JSONObject> list = new ArrayList<>(privileges.length());
+      for (int i = 0; i < privileges.length(); i++) {
+        if (!(privileges.get(i) instanceof final JSONObject privilege))
+          throw new IllegalArgumentException("'types." + typeName + ".privileges[" + i + "]' must be a JSON object");
+        list.add(privilege);
+      }
+      try {
+        TypeAccessPolicy.of(true, list);
+      } catch (final IllegalArgumentException e) {
+        throw new IllegalArgumentException("types." + typeName + ": " + e.getMessage(), e);
+      }
+    }
+    return types;
   }
 
   /**
@@ -1918,6 +1951,14 @@ public class ServerControlPlane {
                   + ". Valid values: " + RECORD_ACCESS_NAMES;
           }
         }
+
+        // an API token's permissions are its one group: its privileges are the ones of a group's type entry
+        if (typeObj.has("privileges") && !typeObj.isNull("privileges"))
+          try {
+            validateTypePrivileges(new JSONObject().put(typeName, typeObj));
+          } catch (final IllegalArgumentException e) {
+            return "Invalid privileges in permissions.types." + typeName + ": " + e.getMessage();
+          }
       }
     }
 

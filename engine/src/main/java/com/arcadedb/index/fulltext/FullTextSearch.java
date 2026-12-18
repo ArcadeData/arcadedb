@@ -20,6 +20,7 @@ package com.arcadedb.index.fulltext;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseRID;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
@@ -28,6 +29,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.FullTextPostingRID;
@@ -168,6 +170,34 @@ public class FullTextSearch {
     if (typeIndexes.size() == 1)
       return search(typeIndexes.getFirst(), queryText, limit, guard, restrictedFields, ridFilter, reuse);
 
+    final DatabaseInternal database = typeIndexes.getFirst().getDatabase();
+    for (final TypeIndex member : typeIndexes)
+      SecurityHelper.checkIndexKeysReadable(database, member);
+    if (!SecurityHelper.hasFineGrainedReadRules(database))
+      return searchMembers(typeIndexes, queryText, limit, guard, restrictedFields, ridFilter, reuse);
+    // a user with read rules: every match is tested before the limit keeps the best ones, so a hidden record neither shows up nor
+    // takes the place of a readable one
+    return readableOnly(database, searchMembers(typeIndexes, queryText, -1, guard, restrictedFields, ridFilter, null), limit);
+  }
+
+  /** Keeps the matches {@code database}'s user may read, the best {@code limit} of them when {@code limit} is not below 1. */
+  private static Map<RID, Float> readableOnly(final DatabaseInternal database, final Map<RID, Float> hits, final int limit) {
+    final Map<RID, Float> readable = new HashMap<>();
+    for (final Map.Entry<RID, Float> hit : hits.entrySet())
+      if (SecurityHelper.isRecordReadable(database, hit.getKey()))
+        readable.put(hit.getKey(), hit.getValue());
+    if (limit < 1 || readable.size() <= limit)
+      return readable;
+    final List<Map.Entry<RID, Float>> ranked = new ArrayList<>(readable.entrySet());
+    ranked.sort(Map.Entry.<RID, Float>comparingByValue().reversed().thenComparing(Map.Entry::getKey));
+    final Map<RID, Float> best = new HashMap<>(limit * 2);
+    for (int i = 0; i < limit; i++)
+      best.put(ranked.get(i).getKey(), ranked.get(i).getValue());
+    return best;
+  }
+
+  private static Map<RID, Float> searchMembers(final List<TypeIndex> typeIndexes, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
     final int effectiveLimit = limit < 1 ? -1 : limit;
     final List<List<LSMTreeFullTextIndex>> members = new ArrayList<>(typeIndexes.size());
     final List<LSMTreeFullTextIndex> allBuckets = new ArrayList<>();
@@ -270,6 +300,16 @@ public class FullTextSearch {
    * {@code reuse} when an earlier search of the same statement read them, and leaving them there when it reads them.
    */
   public static Map<RID, Float> search(final TypeIndex typeIndex, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
+    final DatabaseInternal database = typeIndex.getDatabase();
+    SecurityHelper.checkIndexKeysReadable(database, typeIndex);
+    if (!SecurityHelper.hasFineGrainedReadRules(database))
+      return searchBuckets(typeIndex, queryText, limit, guard, restrictedFields, ridFilter, reuse);
+    // see the search over several indexes
+    return readableOnly(database, searchBuckets(typeIndex, queryText, -1, guard, restrictedFields, ridFilter, null), limit);
+  }
+
+  private static Map<RID, Float> searchBuckets(final TypeIndex typeIndex, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
     final int effectiveLimit = limit < 1 ? -1 : limit;
     final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(typeIndex);
@@ -415,7 +455,21 @@ public class FullTextSearch {
    */
   public static IndexCursor searchMoreLikeThis(final TypeIndex typeIndex, final Set<RID> sourceRids, final MoreLikeThisConfig config,
       final WorkGuard guard) {
-    return LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard);
+    final DatabaseInternal database = typeIndex.getDatabase();
+    SecurityHelper.checkIndexKeysReadable(database, typeIndex);
+    final IndexCursor cursor = LSMTreeFullTextIndex.searchMoreLikeThis(getBucketIndexes(typeIndex), sourceRids, config, guard);
+    if (!SecurityHelper.hasFineGrainedReadRules(database))
+      return cursor;
+    // a user with read rules gets the matches it may read
+    final List<IndexCursorEntry> readable = new ArrayList<>();
+    try (cursor) {
+      while (cursor.hasNext()) {
+        final Identifiable match = cursor.next();
+        if (SecurityHelper.isRecordReadable(database, match.getIdentity()))
+          readable.add(new IndexCursorEntry(new Object[] {}, match, cursor.getScore()));
+      }
+    }
+    return new TempIndexCursor(readable);
   }
 
   /**

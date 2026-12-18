@@ -102,7 +102,7 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
   public MutableVertex modify() {
     final boolean readHere = readInCurrentTransaction();
     if (prepareForModify("vertex") instanceof MutableVertex fromCache)
-      return fromCache;
+      return maskHidden(fromCache);
 
     loadForModify(readHere);
     final Binary content = requireBuffer("modify");
@@ -112,7 +112,7 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
     // recorded on the transaction too, whether or not the copy is ever saved
     if (readFromOwnImage)
       copy.markReadFromOwnImage();
-    return markIfReadWentStale(copy);
+    return maskHidden(markIfReadWentStale(copy));
   }
 
   /**

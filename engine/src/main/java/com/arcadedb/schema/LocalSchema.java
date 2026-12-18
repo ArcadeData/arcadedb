@@ -96,6 +96,7 @@ import com.arcadedb.index.vector.LSMVectorIndexMutable;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.trigger.*;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONFactory;
@@ -2726,6 +2727,7 @@ public class LocalSchema implements Schema {
           else
             newRecord = db.newDocument(newTypeName);
 
+          SecurityHelper.requireFullyReadable(record, "copy a record");
           newRecord.fromMap(record.propertiesAsMap());
           newRecord.save();
 
@@ -7801,6 +7803,11 @@ public class LocalSchema implements Schema {
         .withCallback(callback)
         .withIndexName(indexName)
         .withMetadata(metadata);
+
+    // AN INLINE BUILD SCANS THE BUCKET THROUGH THE CALLER'S READ RULES (ALTER TYPE ... SUPERTYPE, A BUCKET ATTACHED TO AN INDEXED
+    // TYPE): REFUSED BEFORE ANYTHING IS REGISTERED WHEN THE BUCKET HOLDS RECORDS A RULE COULD LEAVE OUT. AN EMPTY BUCKET IS FINE
+    if (build && SecurityHelper.hasFineGrainedReadRules(database) && bucket.count() > 0)
+      SecurityHelper.requireUnfilteredIndexBuild(database);
 
     final IndexInternal index = indexFactory.createIndex(builder);
 

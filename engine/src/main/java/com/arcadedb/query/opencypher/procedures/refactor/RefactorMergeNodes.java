@@ -44,6 +44,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -219,6 +220,11 @@ public class RefactorMergeNodes implements CypherProcedure {
     for (int i = 1; i < nodes.size(); i++) {
       // Same for the absorbed node, whose edge list rewireEdges below enumerates.
       final Vertex absorbed = CypherVertexReload.latest(database, nodes.get(i));
+
+      // THE ABSORBED NODE IS DELETED WITH ALL ITS RELATIONSHIPS AFTER THE ONES THE USER READS WERE MOVED: A HIDDEN PROPERTY OR
+      // RELATIONSHIP WOULD BE LOST
+      SecurityHelper.requireFullyReadable(absorbed, "merge nodes");
+      ((DatabaseInternal) database).getGraphEngine().requireEveryEdgeReadable(absorbed, "merge nodes");
 
       collectMissingLabels(labelsToAdd, survivorType, absorbed);
       mergeProperties(survivorMutable, absorbed, nodePolicy, singleElementAsArray);
@@ -574,6 +580,14 @@ public class RefactorMergeNodes implements CypherProcedure {
       } else if (existing != null)
         ((List<Edge>) existing).add(edge);
     }
+
+    // EVERY RELATIONSHIP A COLLAPSE MERGES OR DELETES, THE ONE THAT STAYS INCLUDED, IS CHECKED BEFORE ANYTHING IS CHANGED: A PROPERTY
+    // THE USER MAY NOT READ WOULD BE LOST WITH THE EDGE THAT HELD IT, OR MERGED INTO ONE IT CANNOT SEE
+    if (anyGroupOfTwo)
+      for (final Object group : groups.values())
+        if (group instanceof List<?> members)
+          for (final Object member : members)
+            SecurityHelper.requireFullyReadable((Edge) member, "merge relationships");
 
     if (loopsToDrop != null)
       for (int i = loopsToDrop.size() - 1; i >= 0; i--)

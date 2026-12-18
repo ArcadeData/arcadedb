@@ -1454,9 +1454,63 @@ public class GraphEngine {
     }
   }
 
+  /**
+   * Refuses an operation that rebuilds {@code vertex} as another record (a move to another type or bucket, a label write, a merge of
+   * nodes) when the user may not read every relationship of it: the copy is made from what the user reads, and the original goes with
+   * all its relationships, the hidden ones included, so the hidden relationships would be lost. Compares what the user's read path
+   * walks with what the stored lists hold, the incoming edges of a unidirectional type (stored on their source) among them. Free
+   * for a user with no read rule.
+   *
+   * @throws SecurityException when a relationship of {@code vertex} is hidden from the user
+   */
+  public void requireEveryEdgeReadable(final Vertex vertex, final String action) {
+    if (!SecurityHelper.hasFineGrainedReadRules(database))
+      return;
+
+    final long visible = edgesOf(vertex);
+    final boolean previousPolicy = SecurityHelper.suspendReadPolicy(database);
+    final long stored;
+    try {
+      stored = edgesOf(vertex);
+    } finally {
+      SecurityHelper.restoreReadPolicy(database, previousPolicy);
+    }
+    if (visible != stored)
+      throw new SecurityException(
+          "Cannot " + action + ": vertex " + vertex.getIdentity() + " has relationships the current user may not read");
+  }
+
+  /** The relationships {@code vertex} owns or ends, as the delete of the vertex disconnects them, counted through the current read path. */
+  private long edgesOf(final Vertex vertex) {
+    long total = 0L;
+    for (final Edge ignored : vertex.getEdges(Vertex.DIRECTION.BOTH))
+      ++total;
+    return total + IncomingEdgeLookup.getIncomingUnidirectionalEdges(database, vertex.getIdentity()).size();
+  }
+
+  /** The edges of {@code vertex} the bound user may read, counted by walking them through the read path. */
+  private long countVisibleEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final boolean skipSelfLoopsOnIn,
+      final String... edgeTypes) {
+    long total = 0L;
+    if (direction == Vertex.DIRECTION.OUT || direction == Vertex.DIRECTION.BOTH)
+      for (final Edge ignored : getEdges(vertex, Vertex.DIRECTION.OUT, edgeTypes))
+        ++total;
+    if (direction == Vertex.DIRECTION.IN || direction == Vertex.DIRECTION.BOTH)
+      for (final Edge edge : getEdges(vertex, Vertex.DIRECTION.IN, edgeTypes)) {
+        if (skipSelfLoopsOnIn && vertex.getIdentity().equals(edge.getOut()))
+          continue;
+        ++total;
+      }
+    return total;
+  }
+
   public long countEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final String... edgeTypes) {
     if (direction == null)
       throw new IllegalArgumentException("Direction is null");
+
+    // THE EDGE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, SO IT WOULD COUNT THE EDGES A READ RULE HIDES
+    if (SecurityHelper.hasFineGrainedReadRules(database))
+      return countVisibleEdges(vertex, direction, false, edgeTypes);
 
     long total = 0;
 
@@ -1497,6 +1551,9 @@ public class GraphEngine {
    * one telling the self loops apart on the far-end position its entries carry.
    */
   public long countUndirectedEdges(final VertexInternal vertex, final String... edgeTypes) {
+    // see countEdges()
+    if (SecurityHelper.hasFineGrainedReadRules(database))
+      return countVisibleEdges(vertex, Vertex.DIRECTION.BOTH, true, edgeTypes);
     // THE HEADS ARE READ FROM THE TRANSACTION'S INSTANCE: A HANDLE TAKEN BEFORE AN APPEND WOULD HIDE THE NEWEST EDGES
     final VertexInternal source = getMostUpdatedVertex(vertex);
     final EdgeBucketMask mask;
@@ -1569,6 +1626,16 @@ public class GraphEngine {
    * @param skipDirection the one list of {@code skipEndpoint} to leave alone, or {@code null} for both of them
    */
   public void deleteEdge(final Edge edge, final RID skipEndpoint, final Vertex.DIRECTION skipDirection) {
+    // THE DISCONNECTION WORKS ON THE STORED GRAPH, NOT ON WHAT THE USER MAY READ: SEE SecurityHelper.suspendReadPolicy
+    final boolean previousPolicy = SecurityHelper.suspendReadPolicy(this.database);
+    try {
+      deleteEdgeOnStoredGraph(edge, skipEndpoint, skipDirection);
+    } finally {
+      SecurityHelper.restoreReadPolicy(this.database, previousPolicy);
+    }
+  }
+
+  private void deleteEdgeOnStoredGraph(final Edge edge, final RID skipEndpoint, final Vertex.DIRECTION skipDirection) {
     final Database database = edge.getDatabase();
     if (edge.getType() instanceof EdgeType edgeType && !edgeType.isBidirectional()
         && this.database.getTransactionIfExists() instanceof TransactionContext tx
@@ -2025,17 +2092,12 @@ public class GraphEngine {
       throw new IllegalArgumentException("Unsupported direction for moveEdge: " + direction);
 
     final String typeName = edge.getTypeName();
+    SecurityHelper.requireFullyReadable(edge, "move an edge");
     final Map<String, Object> properties = edge.propertiesAsMap();
     final RID newOut = direction == Vertex.DIRECTION.OUT ? newVertexRID : edge.getOut();
     final RID newIn = direction == Vertex.DIRECTION.IN ? newVertexRID : edge.getIn();
 
-    cleanUpBeforePhysicalDelete(edge);
-    deleteEdge(edge);
-
     final EdgeType edgeType = (EdgeType) database.getSchema().getType(typeName);
-    final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
-    final Identifiable toVertex = database.lookupByRID(newIn, false);
-
     final MutableEdge newEdge = new MutableEdge(database, edgeType, newOut, newIn);
     if (!properties.isEmpty())
       // Every property, an `@special` one included, which set(Map) would skip as metadata. Only a reserved name is
@@ -2044,6 +2106,22 @@ public class GraphEngine {
       for (final Map.Entry<String, Object> entry : properties.entrySet())
         if (!MutableDocument.isReservedName(entry.getKey()))
           newEdge.set(entry.getKey(), entry.getValue());
+
+    // EVERYTHING THE USER'S RULES COULD REFUSE IS ASKED BEFORE THE ORIGINAL IS TOUCHED: a caller that handles the refusal inside its own
+    // transaction and goes on must still have the edge, with its adjacency and its index entries. The destination is read as the user
+    // reads (a vertex a read rule hides is not found), and the replacement is judged as a record the user creates
+    if (SecurityHelper.hasFineGrainedReadRules(database)) {
+      database.lookupByRID(newOut, true);
+      database.lookupByRID(newIn, true);
+    }
+    SecurityHelper.checkAccessOnType(database, edgeType, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    SecurityHelper.requireCreatable(database, newEdge, null);
+
+    cleanUpBeforePhysicalDelete(edge);
+    deleteEdge(edge);
+
+    final VertexInternal fromVertex = (VertexInternal) database.lookupByRID(newOut, false);
+    final Identifiable toVertex = database.lookupByRID(newIn, false);
     newEdge.save();
 
     connectOutgoingEdge(fromVertex, toVertex, newEdge);
@@ -2236,6 +2314,16 @@ public class GraphEngine {
    * #5670/#5680.
    */
   public void deleteVertex(final VertexInternal vertex, final boolean force) {
+    // EVERY EDGE OF THE VERTEX IS DISCONNECTED AND DELETED, THE ONES THE USER MAY NOT READ INCLUDED: SEE SecurityHelper.suspendReadPolicy
+    final boolean previousPolicy = SecurityHelper.suspendReadPolicy(this.database);
+    try {
+      deleteVertexOnStoredGraph(vertex, force);
+    } finally {
+      SecurityHelper.restoreReadPolicy(this.database, previousPolicy);
+    }
+  }
+
+  private void deleteVertexOnStoredGraph(final VertexInternal vertex, final boolean force) {
     // #5660: the edge-list heads are pointers INSIDE the vertex record, so they must be read from the instance this
     // transaction holds - a handle obtained before an append in the same transaction still names the previous head
     // and would hide the newest edges, which is the same "see nothing, delete anyway" defect by another route.
@@ -2968,6 +3056,9 @@ public class GraphEngine {
     final MultiIterator<Edge> result = new MultiIterator<>() {
       @Override
       public long countEntries() {
+        // THE EDGE LIST COUNTS ITS ENTRIES WITHOUT READING THEM: THE ONES A READ RULE HIDES WOULD BE COUNTED
+        if (SecurityHelper.hasFineGrainedReadRules(database))
+          return super.countEntries();
         // Efficient: count entries directly from edge segments without materializing Edge objects
         return (outEdges != null ? outEdges.count() : 0L) + (inEdges != null ? inEdges.count() : 0L);
       }
@@ -2991,6 +3082,9 @@ public class GraphEngine {
         final MultiIterator<Edge> result = new MultiIterator<>() {
           @Override
           public long countEntries() {
+            // SEE getEdges(VertexInternal)
+            if (SecurityHelper.hasFineGrainedReadRules(database))
+              return super.countEntries();
             // Efficient: count entries directly from edge segments without materializing Edge objects
             return (outEdges != null ? outEdges.count(edgeTypes) : 0L) +
                 (inEdges != null ? inEdges.count(edgeTypes) : 0L);
@@ -3014,6 +3108,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               // Efficient: count entries directly from edge segments without materializing Edge objects
               return (int) outEdges.count(edgeTypes);
             }
@@ -3037,6 +3134,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               // Efficient: count entries directly from edge segments without materializing Edge objects
               return (int) inEdges.count(edgeTypes);
             }
@@ -3316,7 +3416,7 @@ public class GraphEngine {
         final EdgeLinkedList edges = getEdgeHeadChunk(vertex, d);
         if (edges != null) {
           for (final EdgeLinkedList chain : edges.chainsForNeighbourProbe(neighbour))
-            entries.addIterator(chain.entryRidIterator());
+            entries.addIterator(chain.rawEntryRidIterator());
         } else if (!hasNoEdgeList(vertex, d))
           return null;
       }
@@ -3404,6 +3504,9 @@ public class GraphEngine {
     final MultiIterator<Vertex> result = new MultiIterator<>() {
       @Override
       public long countEntries() {
+        // SEE getEdges(VertexInternal)
+        if (SecurityHelper.hasFineGrainedReadRules(database))
+          return super.countEntries();
         return (outEdges != null ? outEdges.count() : 0L) + (inEdges != null ? inEdges.count() : 0L);
       }
     };
@@ -3433,6 +3536,9 @@ public class GraphEngine {
         final MultiIterator<Vertex> result = new MultiIterator<>() {
           @Override
           public long countEntries() {
+            // SEE getEdges(VertexInternal)
+            if (SecurityHelper.hasFineGrainedReadRules(database))
+              return super.countEntries();
             return (outEdges != null ? outEdges.count(edgeTypes) : 0L) +
                 (inEdges != null ? inEdges.count(edgeTypes) : 0L);
           }
@@ -3455,6 +3561,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               return (int) outEdges.count(edgeTypes);
             }
 
@@ -3477,6 +3586,9 @@ public class GraphEngine {
 
             @Override
             public int size() {
+              // SEE getEdges(VertexInternal): THE LIST COUNTS ITS ENTRIES WITHOUT READING THEM, THE HIDDEN ONES INCLUDED
+              if (SecurityHelper.hasFineGrainedReadRules(database))
+                return IterableGraph.super.size();
               return (int) inEdges.count(edgeTypes);
             }
 
@@ -3692,6 +3804,11 @@ public class GraphEngine {
    */
   private boolean isConnectedOnShorterEnd(final VertexInternal vertex, final Identifiable toVertex,
       final Vertex.DIRECTION direction, final String[] edgeTypes, final int[] bucketFilter) {
+    // THE PROBE ANSWERS FROM THE POINTERS OF THE EDGE SEGMENTS, WITHOUT READING A RECORD: A USER WITH A READ RULE WOULD LEARN OF
+    // THE EDGES AND NEIGHBOURS IT HIDES. THE EDGES THE USER MAY READ BETWEEN THE TWO ANSWER, THROUGH THE READ PATH
+    if (SecurityHelper.hasFineGrainedReadRules(database))
+      return getEdgesConnectedTo(vertex, direction, toVertex, edgeTypes).hasNext();
+
     final VertexInternal source = getMostUpdatedVertex(vertex);
     final RID targetRID = toVertex.getIdentity();
     if (canReadOffEitherEnd(source, targetRID, edgeTypes)) {
@@ -4060,6 +4177,9 @@ public class GraphEngine {
 
       // SAVE OLD VERTEX PROPERTIES AND EDGES
       final RID oldIdentity = vertex.getIdentity();
+      SecurityHelper.requireFullyReadable(vertex, "move a vertex");
+      // THE DELETE OF THE ORIGINAL TAKES EVERY RELATIONSHIP WITH IT, THE ONES THE USER MAY NOT READ INCLUDED
+      requireEveryEdgeReadable(vertex, "move a vertex");
       final Map<String, Object> properties = replacement == null ? vertex.propertiesAsMap() : null;
       final List<Edge> outEdges = new ArrayList<>();
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
@@ -4072,6 +4192,14 @@ public class GraphEngine {
       for (final Edge edge : IncomingEdgeLookup.getIncomingUnidirectionalEdges((DatabaseInternal) db, oldIdentity))
         if (!oldIdentity.equals(edge.getOut()))
           inEdges.add(edge.asEdge(true));
+      // EVERY COPIED RELATIONSHIP IS CHECKED BEFORE THE ORIGINAL IS DELETED: IN A TRANSACTION OF THE CALLER A LATER REFUSAL ROLLS
+      // NOTHING BACK, AND A CALLER THAT CATCHES IT AND COMMITS WOULD LOSE THE VERTEX AND ITS EDGES
+      for (final Edge edge : outEdges)
+        if (!(edge instanceof LightEdge))
+          SecurityHelper.requireFullyReadable(edge, "move an edge");
+      for (final Edge edge : inEdges)
+        if (!(edge instanceof LightEdge))
+          SecurityHelper.requireFullyReadable(edge, "move an edge");
 
       final MutableVertex newVertex = replacement != null ? replacement : (MutableVertex) db.newVertex(typeName).set(properties);
       if (bucketName != null) {

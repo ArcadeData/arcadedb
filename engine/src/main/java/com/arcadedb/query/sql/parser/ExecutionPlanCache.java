@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -79,8 +80,13 @@ public class ExecutionPlanCache {
    *
    * @return true if the corresponding executor is present in the cache
    */
-  public synchronized boolean contains(final String statement) {
-    return map.containsKey(statement);
+  public boolean contains(final String statement) {
+    // THE KEY IS COMPUTED BEFORE THE MONITOR IS TAKEN: IT READS THE PERMISSIONS OF THE USER, WHICH MAY REBUILD THEM FROM THE LIVE SCHEMA
+    // UNDER THE DATABASE LOCK A DDL HOLDS WHILE IT WAITS FOR THIS MONITOR IN invalidate()
+    final String key = SecurityHelper.planCacheKey(db, statement);
+    synchronized (this) {
+      return map.containsKey(key);
+    }
   }
 
   /**
@@ -101,11 +107,14 @@ public class ExecutionPlanCache {
   public ExecutionPlan get(final String statement, final CommandContext context) {
     final InternalExecutionPlan cached;
     InternalExecutionPlan result = null;
+    // A PLAN DECIDES, AT PLANNING TIME, WHETHER A SHORTCUT THAT NEVER READS THE RECORDS IS TAKEN, WHICH A USER WITH A READ RULE MUST
+    // NOT GET: THE PLANS OF SUCH A USER ARE CACHED APART
+    final String key = SecurityHelper.planCacheKey(db, statement);
     synchronized (this) {
       //LRU
-      cached = map.remove(statement);
+      cached = map.remove(key);
       if (cached != null) {
-        map.put(statement, cached);
+        map.put(key, cached);
         result = cached.copy(context);
         hits++;
       }
@@ -118,7 +127,7 @@ public class ExecutionPlanCache {
     if (result != null && !result.isStillValid(context)) {
       synchronized (this) {
         hits--;
-        map.remove(statement, cached);
+        map.remove(key, cached);
       }
       return null;
     }
@@ -139,15 +148,19 @@ public class ExecutionPlanCache {
    *                      of cached if a concurrent DDL invalidated the cache since, as the plan may have been built
    *                      against stale schema/index state
    */
-  public synchronized void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
-    if (invalidationEpoch != planningEpoch)
-      // a DDL invalidated the cache after planning started: the plan may reference a dropped/renamed bucket or
-      // index (or be missing a new one), so it must not be cached
-      return;
-    InternalExecutionPlan internal = (InternalExecutionPlan) plan;
-    internal = internal.copy(null);
-    map.put(statement, internal);
-    puts++;
+  public void put(final String statement, final ExecutionPlan plan, final long planningEpoch) {
+    // the key first, outside the monitor: see contains()
+    final String key = SecurityHelper.planCacheKey(db, statement);
+    synchronized (this) {
+      if (invalidationEpoch != planningEpoch)
+        // a DDL invalidated the cache after planning started: the plan may reference a dropped/renamed bucket or
+        // index (or be missing a new one), so it must not be cached
+        return;
+      InternalExecutionPlan internal = (InternalExecutionPlan) plan;
+      internal = internal.copy(null);
+      map.put(key, internal);
+      puts++;
+    }
   }
 
   /** How many times a plan was taken from the cache since it was created. */

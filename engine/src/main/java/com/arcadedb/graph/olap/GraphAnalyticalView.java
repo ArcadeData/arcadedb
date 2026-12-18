@@ -1325,6 +1325,10 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
   public boolean isReadableBy(final SecurityDatabaseUser user) {
     if (user == null)
       return true;
+    // THE VIEW HOLDS EVERY RECORD OF THE TYPES IT COVERS: A USER WITH A READ RULE (A RECORD OR PROPERTY THAT CAN BE HIDDEN) READS
+    // THEM THROUGH THE RECORD PATH, WHICH APPLIES THE RULE
+    if (user.hasRecordReadPolicies())
+      return false;
     final int[] bucketIds = coveredBucketIds();
     for (int i = 0; i < bucketIds.length; i++)
       if (!user.requestAccessOnFile(bucketIds[i], SecurityDatabaseUser.ACCESS.READ_RECORD))

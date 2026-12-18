@@ -114,7 +114,7 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
       return emptyResultSet();
 
     // A user who may not read the label is refused whatever the pattern is, as the walk of its buckets does (issue #11904)
-    requireReadable(context, label);
+    requireReadable(context, label, List.of(propertyName));
 
     final Object resolved = RowIndependentValues.resolve(pattern, context);
     // CONTAINS of a pattern that is not a string is null, which no row satisfies

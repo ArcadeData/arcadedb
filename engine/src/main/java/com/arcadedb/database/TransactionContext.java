@@ -7475,6 +7475,11 @@ public class TransactionContext implements Transaction {
       for (final Record rec : updatedRecords.values())
         if (rec instanceof MutableDocument document && document.isAssignedAfterSave()) {
           if (document.isDirty()) {
+            // what the save judged against the property privileges of the user is judged again for what was assigned since: a refused
+            // property is as refused when the assignment comes after the save. No user is bound to the thread of a replicated apply,
+            // which the leader already judged
+            if (embedded != null)
+              embedded.enforcePropertyRulesOnUpdate(document);
             // validate() loads the properties of a record whose content is not decoded yet, which tells whether it is complete
             document.validate();
             document.checkContentIsComplete();
@@ -7490,8 +7495,8 @@ public class TransactionContext implements Transaction {
           }
           indexer.updateDocumentAssignedAfterSave(this, document);
         }
-    } catch (final ArcadeDBException e) {
-      // a UNIQUE key another record holds (DuplicatedKeyException), a retryable conflict, a refusal of the index
+    } catch (final ArcadeDBException | SecurityException e) {
+      // a UNIQUE key another record holds (DuplicatedKeyException), a retryable conflict, a refusal of the index or of a privilege
       rollback();
       throw e;
     } catch (final Exception e) {

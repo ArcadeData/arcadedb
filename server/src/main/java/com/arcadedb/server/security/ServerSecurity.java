@@ -1328,8 +1328,8 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
         // A TOKEN'S PERMISSIONS ARE ITS ONE GROUP, WITH NO DEFAULT GROUP BEHIND IT: A NAME IT DOES NOT DECIDE GETS NO ACCESS
         final JSONObject permissions = token.getJSONObject("permissions", null);
         final JSONObject types = permissions != null ? permissions.getJSONObject("types", null) : null;
-        final Set<String> firstAccess = typeAccessOrNone(types, first);
-        if (!firstAccess.equals(typeAccessOrNone(types, second)))
+        if (!typeAccessOrNone(types, first).equals(typeAccessOrNone(types, second))
+            || !typePrivileges(types, first).equals(typePrivileges(types, second)))
           return "the API token '" + token.getString("name", "") + "'";
       }
     return null;
@@ -1342,10 +1342,28 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   private static boolean sameTypeAccess(final JSONObject types, final String first, final String second) {
     if (first == null || second == null) {
       // NO TYPE IS EVERY ACCESS: THE GROUP MUST GRANT THE OTHER NAME EVERYTHING, OR LEAVE IT TO A DEFAULT THAT IS COMPARED TOO
-      final Set<String> other = typeAccess(types, first == null ? second : first);
-      return other == null || other.equals(ALL_RECORD_ACCESS);
+      // A RULE THE TYPE CARRIES GOES WITH IT: A BUCKET OF NO TYPE HAS NONE
+      final String named = first == null ? second : first;
+      final Set<String> other = typeAccess(types, named);
+      return other == null || other.equals(ALL_RECORD_ACCESS) && typePrivileges(types, named).isEmpty();
     }
-    return Objects.equals(typeAccess(types, first), typeAccess(types, second));
+    // THE RULES (conditional record reads, property reads) COUNT AS MUCH AS THE ACCESS: A NAME WITH THE SAME ACCESS AND NO RULES WOULD LIFT THEM
+    return Objects.equals(typeAccess(types, first), typeAccess(types, second))
+        && typePrivileges(types, first).equals(typePrivileges(types, second));
+  }
+
+  /**
+   * The fine-grained {@code privileges} {@code types} attaches to {@code typeName} (its own entry, else the {@code "*"} entry), in a
+   * form two of them compare by, or the empty string when there are none.
+   */
+  private static String typePrivileges(final JSONObject types, final String typeName) {
+    if (types == null || typeName == null)
+      return "";
+    final JSONObject entry = types.has(typeName) ?
+        types.getJSONObject(typeName) :
+        types.has(SecurityManager.ANY) ? types.getJSONObject(SecurityManager.ANY) : null;
+    final JSONArray privileges = entry != null ? entry.getJSONArray("privileges", null) : null;
+    return privileges == null || privileges.length() == 0 ? "" : privileges.toString();
   }
 
   private static Set<String> typeAccessOrNone(final JSONObject types, final String typeName) {

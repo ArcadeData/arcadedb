@@ -50,6 +50,7 @@ import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -81,6 +82,8 @@ public class RebuildIndexStatement extends DDLStatement {
     // reaches the guard transitively via schema.dropIndex, but the statsOnly path (recomputeStatistics) does not, so
     // enforce it up front to cover both uniformly. No-op with no bound user (embedded, schema load, HA replication apply).
     context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    // statsOnly, wildcard and in-place rebuilds alike, before any index is dropped or rewritten
+    SecurityHelper.requireUnfilteredIndexBuild(context.getDatabase());
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "rebuild index");
