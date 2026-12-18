@@ -63,31 +63,41 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
   }
 
   @Override
+  protected boolean isEmbeddedContent() {
+    return true;
+  }
+
+  @Override
   public boolean equals(final Object o) {
     return equals(this, o);
   }
 
   @Override
   public int hashCode() {
-    return hashCode(this);
+    return contentHashCode(this);
   }
 
   static boolean equals(final EmbeddedDocument me, final Object o) {
     if (me == o)
       return true;
-    if (!(o instanceof Document))
+    // ONLY ANOTHER EMBEDDED DOCUMENT, OR A COPY OF ONE, IS COMPARED BY CONTENT (ISSUE #15280): ANY OTHER RECORD IS EQUAL BY IDENTITY, SO
+    // COMPARING ITS CONTENT HERE WOULD MAKE THE EQUALITY ONE-WAY (A NEW RECORD, #14363, OR A DETACHED COPY OF A RECORD NEVER SAVED)
+    if (!(o instanceof BaseRecord record) || !record.isEmbeddedContent())
       return false;
-    // A NEW RECORD IS EQUAL TO ITSELF ONLY (ISSUE #14363): COMPARING IT BY CONTENT WOULD MAKE THE EQUALITY ONE-WAY
-    if (o instanceof BaseRecord record && record.isAwaitingIdentity())
-      return false;
-    final Document that = (Document) o;
-
-    final Map<String, Object> propsMap = me.toMap();
-    final Map<String, Object> thatMap = that.toMap();
-    return propsMap.equals(thatMap);
+    return sameContent(me, (Document) record);
   }
 
-  static int hashCode(final EmbeddedDocument me) {
+  /**
+   * The content equality of two documents with no identity: same type, same properties.
+   */
+  static boolean sameContent(final Document me, final Document that) {
+    return me.toMap().equals(that.toMap());
+  }
+
+  /**
+   * The hash code that goes with {@link #sameContent(Document, Document)}.
+   */
+  static int contentHashCode(final Document me) {
     int hash = 0;
     for (final Map.Entry<String, Object> prop : me.toMap().entrySet()) {
       hash += prop.getValue() != null ? prop.getValue().hashCode() : 0;
