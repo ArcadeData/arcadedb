@@ -41,8 +41,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
-  private static final JSONObject  NO_ACCESS_GROUP   = new JSONObject().put("types",
-      new JSONObject().put(SecurityManager.ANY, new JSONObject().put("access", new JSONArray())));
+  // SHARED, NEVER WRITTEN: a type entry that grants nothing, and the types of a group that grants nothing
+  private static final JSONObject  NO_ACCESS_TYPE    = new JSONObject().put("access", new JSONArray());
+  private static final JSONObject  NO_ACCESS_TYPES   = new JSONObject().put(SecurityManager.ANY, NO_ACCESS_TYPE);
   // SHARED, NEVER WRITTEN: the answer for a principal no group configuration restricts
   private static final boolean[]   ALL_ACCESS        = { true, true, true, true };
   private final        String      databaseName;
@@ -58,6 +59,9 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   // #5269: fileIds already reported as "not yet in security configuration", to log that line at most once per file
   // instead of on every access (which used to flood the logs at thousands of lines/sec under write load).
   private final        Set<Integer> warnedNotRegisteredFiles = ConcurrentHashMap.newKeySet();
+  // Issue #14594: the unreadable type entries already reported, as "group/type". The per-type maps are rebuilt at every
+  // schema change and once per bucket, so the line is logged once per entry and not once per rebuild.
+  private final        Set<String>  warnedUnreadableTypes    = ConcurrentHashMap.newKeySet();
 
   /**
    * The whole permission state of this (user, database) pair, published as ONE immutable value.
@@ -407,7 +411,7 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     final boolean[][] newFileAccessMap = new boolean[files.size()][];
 
     final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
-    final JSONObject defaultType = defaultGroupTypes.getJSONObject(SecurityManager.ANY);
+    final JSONObject defaultType = defaultTypeOf(defaultGroupTypes);
 
     for (int i = 0; i < newFileAccessMap.length; ++i) {
       final DocumentType type = schema.getInvolvedTypeByBucketId(i);
@@ -440,17 +444,27 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         current.readTimeout(), schemaRef, configuredGroups, typesSerial);
   }
 
-  /** The {@code "types"} of the configuration's default group, or of a group granting nothing when it has none. */
+  /**
+   * The {@code "types"} of the configuration's default group, or of a group granting nothing when it has none: no default
+   * group, or a default group whose {@code types} is missing or is not an object (issue #14594).
+   */
   private static JSONObject defaultGroupTypes(final JSONObject configuredGroups) {
-    final JSONObject defaultGroup = configuredGroups.has(SecurityManager.ANY) ?
-        configuredGroups.getJSONObject(SecurityManager.ANY) :
-        NO_ACCESS_GROUP;
-    return defaultGroup.getJSONObject("types");
+    return configuredGroups.opt(SecurityManager.ANY) instanceof final JSONObject defaultGroup
+        && defaultGroup.opt("types") instanceof final JSONObject types ? types : NO_ACCESS_TYPES;
+  }
+
+  /**
+   * The default type of the default group, or a type granting nothing when the group has none. A default group that names
+   * only some types, or no type at all, is a group that grants nothing on the others: reading the missing entry used to
+   * fail every request of every user of the database (issue #14594).
+   */
+  private static JSONObject defaultTypeOf(final JSONObject defaultGroupTypes) {
+    return defaultGroupTypes.opt(SecurityManager.ANY) instanceof final JSONObject defaultType ? defaultType : NO_ACCESS_TYPE;
   }
 
   private boolean[] fileAccessOfType(final DocumentType type, final int fileId, final JSONObject configuredGroups) {
     final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
-    return fileAccessOfType(type, fileId, configuredGroups, defaultGroupTypes, defaultGroupTypes.getJSONObject(SecurityManager.ANY));
+    return fileAccessOfType(type, fileId, configuredGroups, defaultGroupTypes, defaultTypeOf(defaultGroupTypes));
   }
 
   /** The access array of the file {@code fileId} that {@code type} owns or involves. */
@@ -481,14 +495,17 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       if (!group.has("types"))
         continue;
 
-      final JSONObject types = group.getJSONObject("types");
+      if (!(group.get("types") instanceof final JSONObject types)) {
+        // NOT A SET OF TYPES AT ALL: THE GROUP DEFINES NONE
+        warnUnreadableType(groupName, SecurityManager.ANY, "its 'types' is not a JSON object");
+        continue;
+      }
 
-      JSONObject groupType = types.has(typeName) ? types.getJSONObject(typeName) : null;
-      if (groupType == null)
-        // GET DEFAULT TYPE FOR THE GROUP IF ANY
-        groupType = types.has(SecurityManager.ANY) ? types.getJSONObject(SecurityManager.ANY) : null;
-
-      if (groupType == null)
+      // THE TYPE, OR THE DEFAULT TYPE FOR THE GROUP IF ANY. Chosen by the key and not by what it holds: an entry that
+      // cannot be read is still the group's word on the type, so it grants nothing instead of handing the type to the
+      // group's default entry, which may grant more
+      final String entryName = types.has(typeName) ? typeName : types.has(SecurityManager.ANY) ? SecurityManager.ANY : null;
+      if (entryName == null)
         continue;
 
       if (access == null)
@@ -496,22 +513,19 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         access = new boolean[] { false, false, false, false };
 
       // APPLY THE FOUND TYPE FROM THE FOUND GROUP
-      updateAccessArray(access, groupType.getJSONArray("access"));
+      updateAccessArray(access, types.get(entryName), groupName, entryName);
     }
 
     if (access == null) {
       // NO GROUP+TYPE FOUND, APPLY SETTINGS FROM DEFAULT GROUP/TYPE
       access = new boolean[] { false, false, false, false };
 
-      final JSONObject t;
-      if (defaultGroupTypes.has(typeName)) {
+      if (defaultGroupTypes.has(typeName))
         // APPLY THE FOUND TYPE FROM DEFAULT GROUP
-        t = defaultGroupTypes.getJSONObject(typeName);
-      } else
+        updateAccessArray(access, defaultGroupTypes.get(typeName), SecurityManager.ANY, typeName);
+      else
         // APPLY DEFAULT TYPE FROM DEFAULT GROUP
-        t = defaultType;
-
-      updateAccessArray(access, t.getJSONArray("access"));
+        updateAccessArray(access, defaultType, SecurityManager.ANY, SecurityManager.ANY);
     }
 
     return access;
@@ -537,9 +551,32 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     return access;
   }
 
-  private static boolean[] updateAccessArray(final boolean[] array, final JSONArray access) {
+  /**
+   * Grants in {@code array} the record-level accesses the type entry {@code typeEntry} of the group {@code groupName} lists.
+   * <p>
+   * WHAT CANNOT BE READ GRANTS NOTHING (issue #14594): an entry that is not an object, an entry with no {@code access} list
+   * or with one that is not a list, an element that is not one of the four names. The routes that store a group or an API
+   * token refuse all of them (see {@link SecurityDefinitionCheck}), but the document also comes from a hand-edited
+   * {@code server-groups.json}, from a release that did not check it and from replication, and reading it with the
+   * throwing getters failed every request of every member of the group - on every type, not only on the one the entry
+   * names. Denying is the safe direction, and it is said in the log because a group that silently grants nothing is hard
+   * to diagnose. The database-level list is read the same way (issue #14077).
+   */
+  private void updateAccessArray(final boolean[] array, final Object typeEntry, final String groupName, final String typeName) {
+    if (!(typeEntry instanceof final JSONObject type)) {
+      warnUnreadableType(groupName, typeName, "it is not a JSON object");
+      return;
+    }
+
+    if (!(type.opt("access") instanceof final JSONArray access)) {
+      warnUnreadableType(groupName, typeName, "it has no 'access' list");
+      return;
+    }
+
     for (int i = 0; i < access.length(); i++) {
-      switch (access.getString(i)) {
+      // NOT getString(): it refuses a JSON object or a null with an exception
+      final Object name = access.get(i);
+      switch (name instanceof final String string ? string : "") {
       case "createRecord":
         array[0] = true;
         break;
@@ -552,8 +589,16 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       case "deleteRecord":
         array[3] = true;
         break;
+      default:
+        warnUnreadableType(groupName, typeName, "its 'access' list holds '" + name + "', which is not a record access");
       }
     }
-    return array;
+  }
+
+  private void warnUnreadableType(final String groupName, final String typeName, final String reason) {
+    if (warnedUnreadableTypes.add(groupName + "/" + typeName))
+      LogManager.instance().log(this, Level.WARNING,
+          "Ignoring the type '%s' of group '%s' for user '%s' on database '%s': %s. It grants nothing", typeName, groupName,
+          userName, databaseName, reason);
   }
 }
