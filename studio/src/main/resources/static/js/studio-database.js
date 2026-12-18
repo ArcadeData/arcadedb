@@ -2110,10 +2110,10 @@ function initSidebarPanels() {
   // With no saved choice, start collapsed on a narrow screen so the result pane gets the width (issue #15364).
   var savedCollapsed = globalStorageLoad("querySidebarCollapsed", null);
   var narrowScreen = window.matchMedia && window.matchMedia("(max-width: 768px)").matches;
-  if (savedCollapsed == null) {
+  if (savedCollapsed === null) {
     // the default only, set in both cases: not saved, and a wide login after a narrow one (no reload) opens it again
     $("#querySidebar").toggleClass("collapsed", !!narrowScreen);
-  } else if (savedCollapsed == "true")
+  } else if (savedCollapsed === "true")
     toggleSidebarCollapsed(true);
 }
 
