@@ -177,8 +177,9 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
    * list of such values, and to {@code projected} every name it binds, from the names tracked here. A star keeps every tracked name
    * the projection does not bind again.
    */
-  private void project(final List<ReturnClause.ReturnItem> items, boolean star, final Set<String> projectedValues,
+  private void project(final List<ReturnClause.ReturnItem> items, final boolean letBinding, final Set<String> projectedValues,
       final Set<String> projectedLists, final Set<String> projected) {
+    boolean star = letBinding;
     final Set<String> rebound = new HashSet<>();
     for (final ReturnClause.ReturnItem item : items) {
       if (item.isStar()) {
@@ -251,8 +252,11 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
     RunTimeTypedInOperands scope = (RunTimeTypedInOperands) entered;
     final List<ClauseEntry> clauses = branch.getClausesInOrder();
     if (clauses != null)
-      for (final ClauseEntry entry : clauses)
-        scope = (RunTimeTypedInOperands) scope.forClauseEntry(entry);
+      for (final ClauseEntry entry : clauses) {
+        if (!(scope.forClauseEntry(entry) instanceof RunTimeTypedInOperands advanced))
+          return;
+        scope = advanced;
+      }
     scope.project(returnClause.getReturnItems(), false, returnedValues, returnedLists, returned);
   }
 
