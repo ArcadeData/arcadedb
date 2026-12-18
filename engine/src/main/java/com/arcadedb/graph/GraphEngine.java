@@ -38,6 +38,7 @@ import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.MutablePage;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
@@ -2041,16 +2042,22 @@ public class GraphEngine {
     final RID newOut = direction == Vertex.DIRECTION.OUT ? newVertexRID : edge.getOut();
     final RID newIn = direction == Vertex.DIRECTION.IN ? newVertexRID : edge.getIn();
 
+    final RID edgeRID = edge.getIdentity();
+    final boolean recordBacked = edgeRID != null && !(edge instanceof LightEdge) && edgeRID.getPosition() >= 0;
+    if (recordBacked)
+      // A HANDLE TO AN EDGE ANOTHER TRANSACTION DELETED (issue #13190): refused before the cleanup writes anything, as the delete
+      // of one is (LocalDatabase.storedImageForCleanup)
+      refuseMoveOfMissingEdge(edgeRID);
+
     cleanUpBeforePhysicalDelete(edge);
     if (!deleteEdge(edge))
-      // A HANDLE TO AN EDGE ANOTHER TRANSACTION DELETED (issue #13190): the replacement would bring the deleted edge back
-      throw new RecordNotFoundException("Cannot move edge " + edge.getIdentity() + ": the edge no longer exists", edge.getIdentity());
+      // THE BACKSTOP OF THE CHECK ABOVE: the replacement would bring the deleted edge back
+      throw missingEdgeOnMove(edgeRID);
 
     // The replacement folds its own +1 when it is created, so without this the move inflates the cached record count of the
     // type by one for every edge ever moved. Only once the record is known to be removed: a -1 for a record that was not
     // there drifts the counter behind the bucket (issue #13190)
-    final RID edgeRID = edge.getIdentity();
-    if (edgeRID != null && !(edge instanceof LightEdge) && edgeRID.getPosition() >= 0)
+    if (recordBacked)
       database.getTransaction().updateBucketRecordDelta(database.getSchema().getBucketById(edgeRID.getBucketId()).getFileId(), -1);
 
     final EdgeType edgeType = (EdgeType) database.getSchema().getType(typeName);
@@ -2077,6 +2084,27 @@ public class GraphEngine {
     ((LocalDocumentType) edge.getType()).fireAfterDelete(edge);
 
     edge.updateIdentity(newEdge.getIdentity(), newOut, newIn, newEdge.getBuffer());
+  }
+
+  /**
+   * Refuses the move of an edge whose record is no longer there (issue #13190), before {@link #cleanUpBeforePhysicalDelete}
+   * removes the index entries and the EXTERNAL values the caller's image names: a caller that catches the not-found and commits
+   * keeps none of those writes. Pins the page the physical delete takes anyway.
+   */
+  private void refuseMoveOfMissingEdge(final RID edgeRID) {
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(edgeRID.getBucketId());
+    final MutablePage page;
+    try {
+      page = bucket.pinRecordForDelete(edgeRID);
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Error on moving the edge " + edgeRID, e);
+    }
+    if (page != null && bucket.holdsNoRecordAt(edgeRID, page))
+      throw missingEdgeOnMove(edgeRID);
+  }
+
+  private static RecordNotFoundException missingEdgeOnMove(final RID edgeRID) {
+    return new RecordNotFoundException("Cannot move edge " + edgeRID + ": the edge no longer exists", edgeRID);
   }
 
   /**

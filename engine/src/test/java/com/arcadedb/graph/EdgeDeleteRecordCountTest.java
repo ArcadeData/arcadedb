@@ -19,12 +19,16 @@
 package com.arcadedb.graph;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -244,6 +248,40 @@ class EdgeDeleteRecordCountTest extends TestHelper {
 
     database.transaction(
         () -> assertThatThrownBy(() -> handle[0].set("@in", rids[1])).isInstanceOf(RecordNotFoundException.class));
+
+    assertCountsMatch(OTHER_EDGES);
+    assertThat(rids[1].asVertex().countEdges(Vertex.DIRECTION.OUT, "F")).isZero();
+    assertThat(rids[1].asVertex().countEdges(Vertex.DIRECTION.IN, "F")).isZero();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #13190
+  // The refusal comes before anything is written: neither the delete nor the move cleans up the index entries of the image the
+  // stale handle carries, so a caller that catches the not-found and commits keeps no write of the refused operation
+  @Test
+  void staleEdgeHandleIsRefusedBeforeAnyWrite() {
+    final RID[] rids = createGraph(1);
+    database.getSchema().getType("F").createProperty("k", Type.STRING);
+    database.getSchema().getType("F").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "k");
+    database.transaction(() -> rids[0].asEdge(true).modify().set("k", "x").save());
+
+    final Edge[] deleteHandle = new Edge[1];
+    final MutableEdge[] moveHandle = new MutableEdge[1];
+    database.transaction(() -> {
+      deleteHandle[0] = rids[0].asEdge(true);
+      moveHandle[0] = rids[0].asEdge(true).modify();
+    });
+    database.transaction(() -> rids[0].asEdge(true).delete());
+
+    database.transaction(() -> {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+
+      assertThatThrownBy(deleteHandle[0]::delete).isInstanceOf(RecordNotFoundException.class);
+      assertThat(tx.getIndexChanges().isEmpty()).as("index changes left by the refused delete").isTrue();
+
+      assertThatThrownBy(() -> moveHandle[0].set("@in", rids[1])).isInstanceOf(RecordNotFoundException.class);
+      assertThat(tx.getIndexChanges().isEmpty()).as("index changes left by the refused move").isTrue();
+    });
 
     assertCountsMatch(OTHER_EDGES);
     assertThat(rids[1].asVertex().countEdges(Vertex.DIRECTION.OUT, "F")).isZero();
