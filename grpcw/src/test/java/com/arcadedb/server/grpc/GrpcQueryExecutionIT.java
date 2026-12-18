@@ -750,4 +750,72 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
       return new JSONObject(value.getBytesValue().toString(StandardCharsets.UTF_8));
     }
   }
+
+  // Regression: #14528
+  /**
+   * Issue #14528: ExecuteCommand described a failed openCypher statement with the query engine's wrapper, "Error executing Cypher
+   * command: &lt;statement&gt;", which only repeats the statement. The status code and the exception-class trailer already came
+   * from the failure under it; the description is that failure's too, as the HTTP {@code detail} and a Bolt FAILURE are.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class FailedStatementDescription {
+    private static final String DOCUMENT = "Doc14528";
+    private static final String VERTEX   = "U14528";
+    private static final String WRAPPER  = "Error executing Cypher command";
+
+    private ManagedChannel                                  channel;
+    private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub stub;
+
+    @BeforeEach
+    void schemaAndClient() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + DOCUMENT + " IF NOT EXISTS");
+      database.command("sql", "CREATE VERTEX TYPE " + VERTEX + " IF NOT EXISTS");
+      database.command("sql", "CREATE PROPERTY " + VERTEX + ".k IF NOT EXISTS STRING");
+      database.command("sql", "CREATE INDEX IF NOT EXISTS ON " + VERTEX + " (k) NOTUNIQUE");
+
+      channel = ManagedChannelBuilder.forAddress("localhost", getServerGrpcPort()).usePlaintext().build();
+      final Metadata headers = new Metadata();
+      headers.put(Metadata.Key.of("x-arcade-user", Metadata.ASCII_STRING_MARSHALLER), "root");
+      headers.put(Metadata.Key.of("x-arcade-password", Metadata.ASCII_STRING_MARSHALLER), DEFAULT_PASSWORD_FOR_TESTS);
+      headers.put(Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER), getDatabaseName());
+      stub = ArcadeDbServiceGrpc.newBlockingStub(channel).withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+    }
+
+    @AfterEach
+    void closeChannel() throws InterruptedException {
+      if (channel != null) {
+        channel.shutdown();
+        channel.awaitTermination(5, TimeUnit.SECONDS);
+      }
+    }
+
+    @Test
+    void aVertexOfADocumentTypeIsRefusedWithTheReason() {
+      final Status status = failureOf("CREATE (n:" + DOCUMENT + " {i: 1})");
+      assertThat(status.getCode()).isEqualTo(Status.Code.NOT_FOUND);
+      assertThat(status.getDescription()).contains("'" + DOCUMENT + "' is not a vertex type").doesNotContain(WRAPPER);
+    }
+
+    @Test
+    void anIndexThatExistsIsRefusedWithTheReason() {
+      final Status status = failureOf("CREATE INDEX FOR (n:" + VERTEX + ") ON (n.k)");
+      assertThat(status.getCode()).isEqualTo(Status.Code.ALREADY_EXISTS);
+      assertThat(status.getDescription()).contains(VERTEX + "[k]").doesNotContain(WRAPPER);
+    }
+
+    private Status failureOf(final String statement) {
+      final ExecuteCommandRequest request = ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName())
+          .setCredentials(DatabaseCredentials.newBuilder().setUsername("root").setPassword(DEFAULT_PASSWORD_FOR_TESTS).build())
+          .setLanguage("opencypher").setCommand(statement).build();
+      try {
+        stub.executeCommand(request);
+      } catch (final StatusRuntimeException e) {
+        return e.getStatus();
+      }
+      throw new AssertionError("the statement did not fail: " + statement);
+    }
+  }
 }

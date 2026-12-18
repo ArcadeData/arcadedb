@@ -194,7 +194,7 @@ class VectorReplicatedCompactionTest {
       ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEARCH_CACHE_SIZE, -1);
       final float[] query = createIndexAndRecords("BINARY", false);
       final LSMVectorIndex subIndex = subIndex();
-      assertThat(subIndex.getSearchBinaryCodes()).as("the index has no code cache").isNull();
+      assertThat(subIndex.searchCaches().getSearchBinaryCodes()).as("the index has no code cache").isNull();
       assertThat(rowsOf(subIndex, "exact", query)).as("the index is warm and answers every row of its bucket")
           .isEqualTo(RECORDS / BUCKETS);
 
