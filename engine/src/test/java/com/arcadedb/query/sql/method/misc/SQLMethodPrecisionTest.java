@@ -24,10 +24,15 @@ import com.arcadedb.utility.NanoClock;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Time;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.Calendar;
 import java.util.Date;
+import java.util.TimeZone;
 import java.util.concurrent.Callable;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -85,6 +90,42 @@ class SQLMethodPrecisionTest {
     Object result = method.execute(now, null, null, new String[] { "millisecond" });
     assertThat(result).isInstanceOf(Date.class);
     assertThat(result).isEqualTo(now);
+  }
+
+  @Test
+  void dateToADayOrLonger() {
+    // issue #14882: a java.util.Date truncated to a day or longer, read in UTC as the finer units always were
+    final Date date = Date.from(Instant.parse("2021-02-03T12:34:56.789Z"));
+    assertThat(method.execute(date, null, null, new String[] { "hour" })).isEqualTo(LocalDateTime.of(2021, 2, 3, 12, 0));
+    assertThat(method.execute(date, null, null, new String[] { "day" })).isEqualTo(LocalDateTime.of(2021, 2, 3, 0, 0));
+    assertThat(method.execute(date, null, null, new String[] { "week" })).isEqualTo(LocalDateTime.of(2021, 2, 1, 0, 0));
+    assertThat(method.execute(Instant.parse("2021-02-03T12:34:56Z"), null, null, new String[] { "year" })).isEqualTo(
+        Instant.parse("2021-01-01T00:00:00Z"));
+  }
+
+  @Test
+  void sqlDateTimeAndCalendarReceivers() {
+    // java.sql.Date and java.sql.Time throw UnsupportedOperationException from toInstant(): the truncation must read
+    // their epoch milliseconds instead, as it did before issue #14882
+    final long epochMillis = Instant.parse("2021-02-03T12:34:56.789Z").toEpochMilli();
+    // java.sql.Date clashes with the java.util.Date import
+    final java.sql.Date sqlDate = new java.sql.Date(epochMillis);
+    assertThat(method.execute(sqlDate, null, null, new String[] { "second" })).isEqualTo(LocalDateTime.of(2021, 2, 3, 12, 34, 56));
+    assertThat(method.execute(sqlDate, null, null, new String[] { "month" })).isEqualTo(LocalDateTime.of(2021, 2, 1, 0, 0));
+
+    final Time sqlTime = new Time(epochMillis);
+    assertThat(method.execute(sqlTime, null, null, new String[] { "minute" })).isEqualTo(LocalDateTime.of(2021, 2, 3, 12, 34));
+
+    final Calendar calendar = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+    calendar.setTimeInMillis(epochMillis);
+    assertThat(method.execute(calendar, null, null, new String[] { "year" })).isEqualTo(LocalDateTime.of(2021, 1, 1, 0, 0));
+  }
+
+  @Test
+  void zonedDateTimeToAMonthKeepsItsZone() {
+    final ZonedDateTime value = ZonedDateTime.of(2021, 2, 3, 12, 34, 56, 0, ZoneId.of("Europe/Rome"));
+    assertThat(method.execute(value, null, null, new String[] { "month" })).isEqualTo(
+        ZonedDateTime.of(2021, 2, 1, 0, 0, 0, 0, ZoneId.of("Europe/Rome")));
   }
 
   private void testPrecision(final String precisionAsString, final Callable<Object> getNow) throws Exception {

@@ -87,6 +87,19 @@ class RaftReplicatedDatabaseTest {
       assertThat(database.getDeclaredMethod("saveConfiguration", String.class).getDeclaringClass()).isEqualTo(database);
   }
 
+  /** Issue #15589: engine code reads the manager through the interface, whatever wrapper it holds. */
+  @Test
+  void theColumnarManagerIsReachedThroughTheWrapper(@TempDir final Path directory) {
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("columnar").toString());
+        final LocalDatabase local = (LocalDatabase) factory.create()) {
+      final DatabaseInternal replicated = new RaftReplicatedDatabase(null, local, null);
+
+      assertThat(local.getColumnarIndexManager()).isNotNull();
+      assertThat(replicated.getColumnarIndexManager()).isSameAs(local.getColumnarIndexManager());
+      assertThat(new ServerDatabase(null, replicated).getColumnarIndexManager()).isSameAs(local.getColumnarIndexManager());
+    }
+  }
+
   @Test
   void parseResultSetFromJsonWithRecords() {
     final String json = "{\"result\":[{\"name\":\"Alice\",\"age\":30},{\"name\":\"Bob\",\"age\":25}]}";
