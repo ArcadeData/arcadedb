@@ -55,6 +55,7 @@ All modules are loaded via `<script>` tags in `index.html` (no ES modules, no im
 9. `studio-graph-widget.js` - Graph interactions
 10. `studio-graph-physics.js` - Live physics of the graph view (d3-force simulation)
 11. `studio-graph-functions.js` - Graph utilities
+12. `studio-split-view.js` - Split view of the query result: Table and Graph side by side, linked through the record id
 
 ## Server API Integration
 

@@ -5025,6 +5025,43 @@ body.col-resizing * {
   cursor: pointer;
 }
 
+/* ===== Split view: the result Table and Graph side by side, linked through the record id ===== */
+#queryResultPanes.split-view-on {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+#queryResultPanes.split-view-on > #tab-table,
+#queryResultPanes.split-view-on > #tab-graph {
+  display: block;
+  opacity: 1;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+#split-view-toggle.split-on {
+  color: var(--color-brand-border);
+  border-bottom: 2px solid var(--color-brand);
+}
+
+.split-view-status {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+#queryResultPanes.split-view-on #result tbody tr {
+  cursor: pointer;
+}
+
+/* The rows that match the selected graph element(s), or the row that was clicked */
+#result tbody tr.split-view-row {
+  --bs-table-bg-state: var(--table-hover);
+  outline: 2px solid var(--color-brand);
+  outline-offset: -2px;
+}
+
 /* ===== Keyboard focus ring (issue #15381, WCAG 2.4.7 "Focus Visible") =====
    Kept last so it wins over the earlier rules of equal specificity that drop the outline. A Bootstrap .btn draws its
    focus ring from --bs-btn-focus-shadow-rgb, which only the variant classes (.btn-primary, ...) define, so a bare .btn

@@ -33,6 +33,8 @@ function renderTable() {
       $("#result").empty();
     } catch (e) {}
 
+  splitViewTableRendered();
+
   var tableColumns = [];
   var tableRecords = [];
   var metadataColumns = ["@rid", "@type", "@cat", "@props", "@in", "@out"];
