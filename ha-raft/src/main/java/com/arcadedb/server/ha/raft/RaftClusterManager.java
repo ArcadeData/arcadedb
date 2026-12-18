@@ -85,6 +85,15 @@ class RaftClusterManager {
   private static final int  COMMITTED_PEERS_WAIT_ATTEMPTS = 50;
   private static final long COMMITTED_PEERS_WAIT_MS       = 100L;
 
+  /** The longest a targeted transfer waits for its target to answer this leader before it is refused (issue #15637). */
+  private static final long TARGET_CONTACT_WAIT_MS = 3_000L;
+
+  /**
+   * The longest a targeted transfer waits for its target to be proven reachable: {@link #TARGET_CONTACT_WAIT_MS}.
+   * Package-private and mutable only so unit tests can exercise the refusal without sleeping through the real wait.
+   */
+  long targetContactWaitMs = TARGET_CONTACT_WAIT_MS;
+
   /**
    * The peers of the COMMITTED Raft configuration, and nothing else (issue #10769).
    * <p>
@@ -748,15 +757,6 @@ class RaftClusterManager {
           raftHAServer.getLeaderId());
     transferLeadership(targetPeerId, Math.max(timeoutMs - awaitTargetContact(targetPeerId, timeoutMs), 1));
   }
-
-  /** The longest a targeted transfer waits for its target to answer this leader before it is refused (issue #15637). */
-  private static final long TARGET_CONTACT_WAIT_MS = 3_000L;
-
-  /**
-   * The longest a targeted transfer waits for its target to be proven reachable: {@link #TARGET_CONTACT_WAIT_MS}.
-   * Package-private and mutable only so unit tests can exercise the refusal without sleeping through the real wait.
-   */
-  long targetContactWaitMs = TARGET_CONTACT_WAIT_MS;
 
   /**
    * Returns once {@code targetPeerId} is a follower this leader has proof it reaches
