@@ -23,9 +23,11 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.PeerRequest;
+import org.apache.ratis.protocol.RaftPeerId;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -36,6 +38,7 @@ import java.util.Base64;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #15630: every request one node sends another about a database names it in the URL path, and the name went there as it is
@@ -127,6 +130,15 @@ class Issue15630PeerUrlDatabaseNameIT extends BaseRaftHATest {
       for (final String decoy : DECOYS)
         assertThat(getServerDatabase(follower, decoy).countType(TYPE, true)).as("decoy '%s' on the follower", decoy)
             .isEqualTo(seededRecords(decoy));
+
+      // The leader's order to resync a database names it exactly. A name the follower's endpoint does not serve is refused
+      // there: ' a' must not be trimmed into the decoy 'a', whose copy would be replaced with the order reported as done
+      final RaftHAServer leaderRaft = getRaftPlugin(leader).getRaftHAServer();
+      final String followerHttpAddr = leaderRaft.getPeerHttpAddress(RaftPeerId.valueOf(peerIdForIndex(follower)));
+      assertThat(followerHttpAddr).as("the leader must resolve the follower's HTTP address").isNotNull();
+      for (final String name : new String[] { " a", "a ", "a b" })
+        assertThatThrownBy(() -> leaderRaft.requestRemoteResync(followerHttpAddr, name, leaderRaft.getClusterToken(), false))
+            .as("resync order for '%s'", name).isInstanceOf(IOException.class).hasMessageContaining("400");
 
       // The copies installed keep replicating: a write on the leader reaches them
       for (final String name : NAMES) {
