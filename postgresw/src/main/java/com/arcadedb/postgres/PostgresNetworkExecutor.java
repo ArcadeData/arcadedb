@@ -5104,6 +5104,8 @@ public class PostgresNetworkExecutor extends Thread {
       return refusal.sqlState; // feature_not_supported: a language marker this protocol does not honour
     if (error instanceof PostgresType.UnsupportedTypeException)
       return PostgresType.UnsupportedTypeException.SQLSTATE; // feature_not_supported: a parameter type this protocol does not decode
+    if (error instanceof PostgresType.MalformedValueException malformed)
+      return malformed.sqlState; // invalid_text_representation, invalid_binary_representation: the client's value is no value of its type
     return switch (ErrorCategory.of(error)) {
       // serialization_failure - the code drivers auto-retry on. Also a follower's refusal naming the leader (issue
       // #9845): the wire has no redirect code, so the leader is named in the message instead (see withLeaderRedirect)
@@ -5236,10 +5238,12 @@ public class PostgresNetworkExecutor extends Thread {
     // client is owed; it is also a client mistake, never a server fault (issue #9327). A refused catalog query is the same: text
     // this server wrote, with at most the relation the client named in it (issue #10371). So is a refused language marker,
     // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312) and, for
-    // the row type of a relation the user may read, the name pg_type answers that user with (issue #13978)
+    // the row type of a relation the user may read, the name pg_type answers that user with (issue #13978). So is a parameter value
+    // that is no value of its type, with at most the value the client sent itself (issue #14424): no stored data, and a client
+    // mistake that must not be logged as a server fault with its stack trace once per malformed Bind
     if (!server.isProductionMode() || cause instanceof PostgresSessionSettings.SettingException
         || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal
-        || cause instanceof PostgresType.UnsupportedTypeException)
+        || cause instanceof PostgresType.UnsupportedTypeException || cause instanceof PostgresType.MalformedValueException)
       return message;
     // The client no longer sees the text, so the server log is the only copy the operator has. A routine, client-driven
     // failure (syntax error, duplicated key, ...) is not an incident: the message alone, no stack trace. Anything the
@@ -5251,7 +5255,10 @@ public class PostgresNetworkExecutor extends Thread {
     return ArcadeDBServer.CONCEALED_ERROR_MESSAGE;
   }
 
-  private void writeError(final ERROR_SEVERITY severity, final String errorMessage, final String errorCode) {
+  private void writeError(final ERROR_SEVERITY severity, final String message, final String errorCode) {
+    // Every field of an ErrorResponse ends at its first NUL, and a NUL where a field should start ends the response: a message
+    // that echoes one the client sent (a parameter value, a statement) would cut the severity and the SQLSTATE off (issue #14424)
+    final String errorMessage = message.indexOf('\0') < 0 ? message : message.replace("\0", "\\0");
     try {
       final String sev = severity.toString();
 
