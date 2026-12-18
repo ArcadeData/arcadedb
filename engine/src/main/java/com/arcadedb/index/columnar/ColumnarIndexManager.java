@@ -767,13 +767,13 @@ public final class ColumnarIndexManager {
         switch (event.kind()) {
         case DROP_PROJECTION -> {
           // a bucket the schema still projects and this node has no projection of (its open failed): retried, not dropped
-          if (fromSchema.containsKey(event.bucketFileId()))
-            deferred.add(event.bucketFileId());
-          else {
+          if (!fromSchema.containsKey(event.bucketFileId())) {
             final Slot slot = dropProjection(event.bucketFileId());
             if (slot != null)
               dropped.add(slot);
           }
+          else
+            deferred.add(event.bucketFileId());
         }
         case DROP_COLUMN, RENAME -> redefined.add(event.bucketFileId());
         case RETYPE_COLUMN -> {
