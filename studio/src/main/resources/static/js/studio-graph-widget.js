@@ -119,6 +119,9 @@ function renderGraph() {
 
   assignStyles(styles);
 
+  // HIDDEN BY THE GRAPH FILTER: AFTER THE TYPE STYLES SO NOTHING OVERRIDES IT (js/studio-graph-filter.js)
+  styles.push(graphFilterStyleRule());
+
   // PINNED BY LIVE PHYSICS (dragged nodes stay where released); BEFORE :selected SO SELECTION STILL WINS
   styles.push({
     selector: "node." + PHYSICS_PINNED_CLASS,
@@ -156,6 +159,7 @@ function renderGraph() {
   });
 
   initGraph();
+  graphFilterReset();
 
   let warning = null;
   if (reachedMax) {
@@ -204,6 +208,8 @@ function appendToGraph(newResult) {
     globalCy.add([{ group: "edges", data: createEdge(edge), classes: edge["t"] }]);
     ++globalTotalEdges;
   }
+
+  graphFilterRun();
 
   // Merge records
   if (newResult.records)
@@ -751,6 +757,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
       }
 
       setGraphStyles();
+      graphFilterRun();
 
       globalCy.makeLayout(globalLayout).run();
 
