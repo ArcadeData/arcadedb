@@ -71,7 +71,6 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -2873,14 +2872,11 @@ class ProductQuantizationTest {
           new PqFileAtomicRewrite.FailingPQVectors(pq, liveCodes.count(), 64) :
           new PqFileAtomicRewrite.FailingPQVectors(pq, liveCodes.count(), 64, failure);
 
-      final Method persist = LSMVectorIndex.class.getDeclaredMethod("persistProductQuantization", ProductQuantization.class,
-          PQVectors.class, int[].class, Long.class, LSMVectorIndexPQFile.CodebookStats.class);
-      persist.setAccessible(true);
       Throwable escaped = null;
       try {
-        persist.invoke(index, pq, failing, index.getOrdinalToVectorIdForTest(), null, index.pqCodesForTest().stats());
-      } catch (final InvocationTargetException e) {
-        escaped = e.getCause();
+        index.persistProductQuantization(pq, failing, index.getOrdinalToVectorIdForTest(), null, index.pqCodesForTest().stats());
+      } catch (final Throwable e) {
+        escaped = e;
       }
 
       assertThat(pqPath)

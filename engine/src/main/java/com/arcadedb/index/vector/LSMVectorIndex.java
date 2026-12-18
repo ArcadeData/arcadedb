@@ -891,7 +891,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     final long graphFileBytes = safeFileSize(
         gf != null && gf.getComponentFile() != null ?
             Path.of(gf.getComponentFile().getFilePath()) : null);
-    final long pqFileBytes = safeFileSize(pqFile != null ? pqFile.getFilePath() : null);
+    final long pqFileBytes = safeFileSize(pqFile() != null ? pqFile().getFilePath() : null);
     final long compactedFileBytes = safeFileSize(
         compactedSubIndex != null && compactedSubIndex.getComponentFile() != null ?
             Path.of(compactedSubIndex.getComponentFile().getFilePath()) :
@@ -1151,8 +1151,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // this build holds serializes every PQ write, so no write races the move. Not moved while the schema on disk still
         // names the old data file (issue #15351): an open finds the PQ under the old name then, and under the new one the PQ
         // is only missing, which a rebuild retrains
-        if (pqFile != null && !swapNotPersisted)
-          pqFile.relocate(newMutable.getOSFile().getPath());
+        if (pqFile() != null && !swapNotPersisted)
+          pqFile().relocate(newMutable.getOSFile().getPath());
 
         LogManager.instance().log(this, Level.INFO,
             "Compacted vector index '%s': %d live vectors in %d pages (was file %d, now file %d)",
@@ -1309,15 +1309,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       ordinalToVectorId = renumbered;
       // Every ordinal keeps its vector, only the id naming it changes: codes laid out by the old map are the new one's
       // (issue #10786)
-      final PQCodes held = pqCodes;
-      if (held != null && held.ordinalMap() == oldOrdinalMap)
-        pqCodes = held.boundTo(renumbered);
+      carryCodesOverRenumbering(oldOrdinalMap, renumbered);
     }
     // Codes bound to any other map name their vectors by ids that were just reissued to other vectors: unbound, so neither a
     // search nor the next build, which carries codes over by vector id (issue #10847), reads them by the new ids
-    final PQCodes stale = pqCodes;
-    if (stale != null && stale.ordinalMap() != null && stale.ordinalMap() != ordinalToVectorId)
-      pqCodes = stale.boundTo(null);
+    unbindCodesNotLaidOutBy(ordinalToVectorId);
 
     final List<DeltaVectorEntry> renumberedDelta = new ArrayList<>(deltaVectors.size());
     for (final DeltaVectorEntry entry : deltaVectors) {
@@ -1689,7 +1685,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       // Create PQ file handler for Product Quantization (zero-disk-I/O search)
       // Note: PQ file uses direct I/O (not ArcadeDB pages) since it's loaded entirely into memory
-      this.pqFile = createPQFileWithFallback(mutable.getFilePath());
+      initProductQuantization(mutable.getFilePath());
 
       LogManager.instance()
           .log(this, Level.FINE, "Created LSMVectorIndex: indexName=%s, vectorFileId=%d, graphFileId=%d", indexName,
@@ -1733,7 +1729,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
     // Create PQ file handler (for zero-disk-I/O search)
     // PQ data will be loaded after schema loads metadata (see loadVectorsAfterSchemaLoad)
-    this.pqFile = createPQFileWithFallback(mutable.getFilePath());
+    initProductQuantization(mutable.getFilePath());
 
     // Initialize compaction fields
     this.currentMutablePages = new AtomicInteger(mutable.getTotalPages());
@@ -1841,7 +1837,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // An index that takes its dimensions from its first vector and has none yet (issue #10915) needs them too: it derives them
     // from the vectors its records hold, through the locations, when the schema was saved before the decision (issue #13214)
     if ((metadata.dimensions > 0 || metadata.sizeOnFirstVector) && mutable.getTotalPages() > 0) {
-      this.deferredPQLoad = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null;
+      this.deferredPQLoad = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile() != null;
       this.locationsMaterialized = false;
       LogManager.instance()
           .log(this, Level.FINE,
@@ -1932,17 +1928,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // #9892) - the index answers approximate searches exactly instead.
         if (deferredPQLoad)
           try {
-            if (pqFile.loadPQ()) {
-              final PQVectors loaded = pqFile.getPQVectors();
-              // Bound to no map yet: no graph is chosen, and the reopen route that chooses one adopts them only for the
-              // graph their recorded fingerprint names (issues #10698, #10786)
-              this.pqCodes = loaded != null ?
-                  new PQCodes(pqFile.getProductQuantization(), loaded, null, pqFile.codebookStatsOf(loaded)) :
-                  null;
-              LogManager.instance().log(this, Level.INFO,
-                  "PQ data loaded for index %s: %d vectors ready for zero-disk-I/O search",
-                  indexName, loaded != null ? loaded.count() : 0);
-            }
+            loadPersistedCodes();
           } catch (final Exception e) {
             if (LSMVectorIndexPageParser.isInterruption(e))
               throw e;
@@ -2506,10 +2492,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // with the locations (see materializeLocations). ensureGraphAvailable() has done that by the time it gets here, but
     // the async rebuild path has not: so the locations are materialised first, here, rather than assuming the caller did.
     // Only for a PRODUCT-quantized index, and the walk below needs them anyway.
-    final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null;
+    final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile() != null;
     if (productQuantized)
       vectorIndex();
-    final boolean needsGraphRebuildForPQ = productQuantized && !pqFile.hasUsableData() && !isDatabaseReadOnly();
+    final boolean needsGraphRebuildForPQ = productQuantized && !pqFile().hasUsableData() && !isDatabaseReadOnly();
     if (needsGraphRebuildForPQ) {
       LogManager.instance().log(this, Level.INFO,
           """
@@ -2758,7 +2744,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final long graphFingerprint = productQuantized ?
           persistedManifest != null ? persistedManifest.fingerprint() :
               LSMVectorIndexGraphManifest.fingerprintOf(rebuiltOrdinalToVectorId, validationLocations::getRid) : 0L;
-      final PQCodes checkedCodes = pqCodes;
+      final PQCodes checkedCodes = heldCodes();
       final String pqMismatch = productQuantized ?
           pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, rebuiltOrdinalToVectorId.length,
               graphFingerprint) : null;
@@ -2908,9 +2894,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // (a rebuild publishing new codes) leaves these checks answering for the old codes, never for a mixture of old and
     // new, and a wrong answer in either direction is safe - the only outcome a stale snapshot can reach is "no reuse"
     // (the count or the identity no longer matches what the manifest and the map say), and the caller's walk decides.
-    final PQCodes checkedCodes = pqCodes;
+    final PQCodes checkedCodes = heldCodes();
     final PQVectors codes = checkedCodes != null ? checkedCodes.codes() : null;
-    if (productQuantized && (pqFile == null || !pqFile.isPQReady() || codes == null))
+    if (productQuantized && (pqFile() == null || !pqFile().isPQReady() || codes == null))
       return null;
 
     final LSMVectorIndexGraphManifest.Content manifest = gf.getManifest().read();
@@ -2939,7 +2925,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // old assignment would then be paired with the new graph's vectors without anything failing. The fingerprint of
       // the ordinal -> (vector id, RID) map the codes were built for is recorded with them, and it has to be the one
       // the manifest certifies for this graph. A file written before it was recorded carries none and takes the walk.
-      final Long codesBuiltFor = pqFile.graphFingerprintOf(codes);
+      final Long codesBuiltFor = pqFile().graphFingerprintOf(codes);
       if (codesBuiltFor == null || codesBuiltFor != manifest.fingerprint()) {
         LogManager.instance().log(this, Level.INFO,
             "PQ codes of index %s %s, so the ordinal map is not used to reopen it", indexName,
@@ -3280,8 +3266,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // loadPersistedGraphOrDecidePrefix() adopts them for its own: only if they are one per ordinal of the prefix and
       // record the graph the manifest certifies for it. Otherwise they are dropped in the publish below and rebuilt
       // for the prefix right after it.
-      final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null;
-      final PQCodes checkedCodes = pqCodes;
+      final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile() != null;
+      final PQCodes checkedCodes = heldCodes();
       final String pqMismatch = productQuantized ?
           pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, graphSize, candidate.graphFingerprint()) : null;
       final int[] graphOrdinalToVectorId = Arrays.copyOf(rebuiltOrdinalToVectorId, graphSize);
@@ -3702,7 +3688,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * latency-sensitive index that must not feel a rebuild at all - set
    * {@link GlobalConfiguration#VECTOR_INDEX_GRAPH_BUILD_PARALLELISM} explicitly.
    */
-  private synchronized ForkJoinPool getOrCreateGraphBuildPool() {
+  synchronized ForkJoinPool getOrCreateGraphBuildPool() {
     final int wanted = computeGraphBuildParallelism();
 
     ForkJoinPool pool = graphBuildPool;
@@ -5349,7 +5335,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           }
 
           // Persist Product Quantization if PRODUCT quantization is enabled
-          if (metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null) {
+          if (metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile() != null) {
             if (earlyPq != null && earlyPqVectors != null) {
               // PQ was already computed for accelerated graph build — just persist it
               LogManager.instance().log(this, Level.INFO,
@@ -5774,6 +5760,63 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         getDatabase().getWrappedDatabaseInstance().getReplicationConfiguration()),
         GlobalConfiguration.MAX_REPLICATED_UNCOMPRESSED_ENTRY_BYTES);
     return Math.min(chunkSizeBytes, entryCap / REPLICATED_CHUNK_SHARE_OF_ENTRY_CAP);
+  }
+
+  /** The PQ file of this index: never {@code null} once the index is constructed. */
+  LSMVectorIndexPQFile pqFile() {
+    return pqFile;
+  }
+
+  /** Creates the PQ file handler of this index, named after its data file {@code filePath}. For the constructors. */
+  void initProductQuantization(final String filePath) {
+    this.pqFile = createPQFileWithFallback(filePath);
+  }
+
+  /**
+   * The PQ codes in hand, whatever map they are bound to, in one volatile read: the snapshot a reopen route checks against
+   * the graph it publishes. Never for scoring a graph, which is {@link #pqCodesFor(int[])}.
+   */
+  PQCodes heldCodes() {
+    return pqCodes;
+  }
+
+  /**
+   * Every ordinal keeps its vector, only the id naming it changes: codes laid out by the old map are the new one's (issue
+   * #10786). For the renumbering of a compaction, under the index write lock.
+   */
+  void carryCodesOverRenumbering(final int[] oldOrdinalMap, final int[] renumbered) {
+    final PQCodes held = pqCodes;
+    if (held != null && held.ordinalMap() == oldOrdinalMap)
+      pqCodes = held.boundTo(renumbered);
+  }
+
+  /**
+   * Codes bound to any other map than {@code ordinalMap} name their vectors by ids that were just reissued to other vectors:
+   * unbound, so neither a search nor the next build, which carries codes over by vector id (issue #10847), reads them by the
+   * new ids. For the renumbering of a compaction, under the index write lock.
+   */
+  void unbindCodesNotLaidOutBy(final int[] ordinalMap) {
+    final PQCodes stale = pqCodes;
+    if (stale != null && stale.ordinalMap() != null && stale.ordinalMap() != ordinalMap)
+      pqCodes = stale.boundTo(null);
+  }
+
+  /**
+   * Loads the PQ file into memory with the locations, when there is one. Throws what the load throws: the caller decides
+   * what a failure means for the index.
+   */
+  void loadPersistedCodes() {
+    if (pqFile.loadPQ()) {
+      final PQVectors loaded = pqFile.getPQVectors();
+      // Bound to no map yet: no graph is chosen, and the reopen route that chooses one adopts them only for the
+      // graph their recorded fingerprint names (issues #10698, #10786)
+      this.pqCodes = loaded != null ?
+          new PQCodes(pqFile.getProductQuantization(), loaded, null, pqFile.codebookStatsOf(loaded)) :
+          null;
+      LogManager.instance().log(this, Level.INFO,
+          "PQ data loaded for index %s: %d vectors ready for zero-disk-I/O search",
+          indexName, loaded != null ? loaded.count() : 0);
+    }
   }
 
   /**
@@ -6298,7 +6341,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param graphFingerprint the fingerprint certified for the ordinal map the codes were built with, or {@code null}
    * @param stats            what the codebook was trained on, which the next build judges it by (issue #10847)
    */
-  private void persistProductQuantization(final ProductQuantization pq, final PQVectors codes, final int[] ordinalMap,
+  void persistProductQuantization(final ProductQuantization pq, final PQVectors codes, final int[] ordinalMap,
       final Long graphFingerprint, final LSMVectorIndexPQFile.CodebookStats stats) {
     // One code per ordinal, or the codes are not that map's: anything else is published bound to no map
     final int[] boundTo = ordinalMap != null && ordinalMap.length == codes.count() ? ordinalMap : null;
@@ -12383,7 +12426,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   public boolean isPQSearchAvailable() {
     vectorIndex(); // the PQ codebooks are loaded with the locations (issue #6722)
-    final PQCodes held = pqCodes;
+    final PQCodes held = heldCodes();
     return held != null && held.quantization() != null;
   }
 
