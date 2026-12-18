@@ -1891,13 +1891,20 @@ public class ArcadeDBServer {
     // A directory mid-snapshot-install can look "absent" to factory.exists() precisely because the swap took
     // its schema away, and creating a fresh database on top of it would destroy the one state snapshot
     // recovery reads to decide between completing the swap and rolling it back (issue #7129).
-    if (isAwaitingSnapshotRecovery(new File(databasePath)))
+    final File databaseDirectory = new File(databasePath);
+    if (isAwaitingSnapshotRecovery(databaseDirectory))
       throw new DatabaseNotAvailableException("Cannot create database '" + databaseName + "': an interrupted "
           + "HA snapshot install left '" + SNAPSHOT_PENDING_FILE + "' in its directory. Snapshot recovery must "
           + "reconcile it first", Reason.RECOVERING);
 
     if (new DatabaseFactory(databasePath).exists())
       throw new DatabaseAlreadyExistsException("Database '" + databaseName + "' already exists");
+
+    // A file of that name in the database directory (not a directory, so not a database and not something to create one in): a
+    // conflict the caller can see, not an "Error on creating new database instance -> Not a directory" answered as a 500
+    if (databaseDirectory.exists() && !databaseDirectory.isDirectory())
+      throw new DatabaseAlreadyExistsException(
+          "Cannot create database '" + databaseName + "': the database directory holds a file of that name");
   }
 
   public ServerDatabase createDatabase(final String databaseName, final ComponentFile.MODE mode) {
