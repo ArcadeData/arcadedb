@@ -347,7 +347,7 @@ function exportSettings() {
   $("#popup").on("shown.bs.modal", function () {
     $("#exportContent").focus();
   });
-  $("#popup").modal();
+  $("#popup").modal("show");
 }
 
 function updateGraphStatus(warning) {
