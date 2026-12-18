@@ -151,6 +151,10 @@ public class BoltBeginImplicitTypeIT extends BaseBoltServerTest {
   /** Only the type IMPLICIT, a string, opens the auto-commit transaction: anything else is the client's own, as with no type. */
   @Test
   void anyOtherTransactionTypeIsAnOrdinaryTransaction() throws Exception {
+    // The refusal comes when a row reaches the CALL (issue #13872): the statement needs nodes to match
+    try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
+      createProbes(bolt, 3);
+    }
     for (final Object type : new Object[] { "EXPLICIT", "", 1L, true })
       try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
         beginImplicit(bolt, type);
@@ -158,6 +162,7 @@ public class BoltBeginImplicitTypeIT extends BaseBoltServerTest {
         assertThat(refused.signature()).as("tx_type %s", type).isEqualTo(BoltMessage.FAILURE);
         assertThat(refused.message()).as("tx_type %s", type).contains("implicit transaction");
       }
+    assertThat(doneProbes()).isZero();
   }
 
   /**

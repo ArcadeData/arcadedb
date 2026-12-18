@@ -68,6 +68,36 @@ final class DynamicNodeLabels {
     return node.withResolvedLabels(labels);
   }
 
+  /**
+   * The labels a node of a MATCH pattern is scanned and matched by: its static labels followed by what its dynamic labels
+   * evaluate to against {@code row}. A dynamic label of a read pattern is a filter over the bound pattern, which the parser also
+   * adds to the node as a predicate, so it may read a variable the same MATCH binds later, or the node's own variable. When
+   * {@code row} does not carry every variable it reads, it cannot narrow anything before the node is bound (it used to be
+   * evaluated anyway, against a variable that was not there: a NullPointerException, issue #14099), and the predicate decides
+   * alone: the static labels of a conjunction still narrow, a disjunction with an operand not known yet admits every node.
+   *
+   * @param node      the node pattern, with at least one dynamic label
+   * @param row       the input row of the node, null when there is none
+   * @param evaluator the evaluator of the step
+   * @param context   the command context
+   */
+  static List<String> resolveForMatch(final NodePattern node, final Result row, final ExpressionEvaluator evaluator,
+      final CommandContext context) {
+    final List<String> staticLabels = node.getLabels();
+    if (!node.areDynamicLabelsBoundIn(row))
+      return node.isLabelDisjunction() ? List.of() : staticLabels;
+
+    final List<String> labels = new ArrayList<>(staticLabels.size() + node.getDynamicLabels().size());
+    labels.addAll(staticLabels);
+    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
+    // is not a label is the same type error whatever the order of the operands
+    boolean emptyDisjunct = false;
+    for (final Expression dynamicLabel : node.getDynamicLabels())
+      if (!Labels.appendDynamicMatchLabels(labels, evaluator.evaluate(dynamicLabel, row, context)))
+        emptyDisjunct = true;
+    return emptyDisjunct && node.isLabelDisjunction() ? List.of() : labels;
+  }
+
   /** {@link #resolve} for every node of a path; the path itself when none has a dynamic label. */
   static PathPattern resolve(final PathPattern path, final Result row, final ExpressionEvaluator evaluator,
       final CommandContext context, final String clause) {
