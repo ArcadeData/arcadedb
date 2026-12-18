@@ -30,9 +30,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The schedule of a SQL MATCH starts at the first alias with no dependency. When a node has a {@code where:} that reads an alias through
  * {@code $matched} and that alias is reached only through the node, a start that has an edge of its own to walk left the alias for a later
  * pass, which started from a node no hop had bound: its hops left from nothing and the statement answered no rows. (A pass that schedules no
- * edge at all was already undone, #12943.) The same statement written with the aliases in another order answered the rows. The planner now
- * prefers a first start that reaches every node with the {@code $matched} dependencies honoured, and binds a hop that would still leave from
- * an unbound alias with a joined root (#15140), so every shape answers its rows.
+ * edge at all was already undone, #12943.) The same statement written with the aliases in another order answered the rows (#15111). The
+ * planner fix is the start selection of {@code MatchExecutionPlanner.getTopologicalSortedSchedule}, already on main with #15140 (PR #15160):
+ * the first start is one that reaches every node with the {@code $matched} dependencies honoured, and a hop that would still leave from an
+ * unbound alias is bound with a joined root. This test pins the shapes of #15111 against it.
  */
 class MatchWalkableFirstStartTest extends TestHelper {
 
@@ -80,6 +81,7 @@ class MatchWalkableFirstStartTest extends TestHelper {
 
   @Test
   void theSameStatementWithTheDependentNodeWalkedBackwardsFromTheLastAlias() {
+    // z is reached by out('Parent') from n2, and the only Parent edge leaving n2 goes back to n1: z is n1 again
     assertThat(rows("MATCH {as: n1, where: (k = $matched.n0.k)}.in('Parent'){as: n2}.out('Parent'){as: z}, {as: n0}.out('Owner'){as: n1}"
         + " RETURN n0.name AS a, n1.name AS b, n2.name AS c, z.name AS d", "a", "b", "c", "d")).containsExactly("n0,n1,n2,n1");
   }
