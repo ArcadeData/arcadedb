@@ -56,7 +56,7 @@ public class TextFormat extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String format = asString(args[0]);
+    final String format = requireString(args[0]);
     if (format == null)
       return null;
 
@@ -68,7 +68,7 @@ public class TextFormat extends AbstractTextFunction {
     final Object[] values = params != null ? params.toArray() : new Object[] { args[1] };
 
     // APOC fails on a null language; it is the default one here
-    final String language = args.length > 2 && args[2] != null ? args[2].toString() : DEFAULT_LANGUAGE;
+    final String language = args.length > 2 && args[2] != null ? requireString(args[2]) : DEFAULT_LANGUAGE;
     return StringUtils.format(getName(), Locale.of(language), format, values);
   }
 }

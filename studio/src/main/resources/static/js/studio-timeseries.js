@@ -883,8 +883,8 @@ function tsRenderTypeSchema(row) {
   // Header
   html += "<div class='d-flex align-items-center gap-3 mb-3'>";
   html += "<h4 style='margin:0;'>" + escapeHtml(row.name) + "</h4>";
-  html += "<span class='db-type-category-badge' style='background-color:#ec4899;'>TimeSeries</span>";
-  html += "<span style='color:#888; font-size:0.9rem;'>" + (row.records || 0).toLocaleString() + " records</span>";
+  html += "<span class='db-type-category-badge' style='background-color:#be185d;'>TimeSeries</span>";
+  html += "<span style='color:var(--text-muted); font-size:0.9rem;'>" + (row.records || 0).toLocaleString() + " records</span>";
   html += "</div>";
 
   // TimeSeries Columns

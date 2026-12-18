@@ -116,6 +116,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
               + "': " + e.getMessage(), e);
     }
 
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(convertedValue))
+      throw SchemaValueNesting.refusal("the default value of property '" + owner.getName() + "." + name + "'");
+
     if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
       checkTimeSeriesAttributeHonoured("DEFAULT", "no write path of a TIMESERIES type fills in an absent column: the line protocol, "
           + "gRPC and Prometheus remote write store an absent value as null, and so does INSERT");
@@ -125,6 +129,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // by an earlier release is loaded without validation, so re-setting one to the same invalid text is the one case
     // where new == old and the caller still has to be told it is invalid.
     final Expression compiled = compileDefaultValue(convertedValue, database);
+    final DefaultValue candidate = new DefaultValue(convertedValue, compiled);
+    // fails fast, before the write lock is taken and whether or not the value changed; the check that counts is repeated under it
+    requireDefaultWithin(candidate, min, max, usableRegexp());
 
     if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
       // The property's own default and the owner type's default-property cache are two views of one fact, and the
@@ -147,14 +154,27 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
           ownerType.checkNoLightweightEdgeTypeBelow(this, "default-valued");
 
+        // and again under the write lock, against the bounds and the pattern as they are now: a concurrent ALTER PROPERTY of
+        // one of them checked itself against the default this one replaces (#9976, #14482)
+        requireDefaultWithin(candidate, min, max, usableRegexp());
+
         // One publication, so no reader can see the new value with the old (or no) compiled expression.
-        this.defaultValue = new DefaultValue(convertedValue, compiled);
+        this.defaultValue = candidate;
         ownerType.setPropertyHasDefault(name, convertedValue != DEFAULT_NOT_SET);
         return null;
       });
     }
     forgetUnrestoredAttribute("default");
     return this;
+  }
+
+  /**
+   * The REGEXP a default can be checked against: none when the stored schema carries a pattern that does not compile, which
+   * every write of the property reports already.
+   */
+  private String usableRegexp() {
+    final Regexp current = regexp;
+    return current != null && current.compiled() != null ? current.source() : null;
   }
 
   @Override
@@ -377,9 +397,14 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.max, max);
     if (changed) {
       checkBound(max, "Maximum");
+      // only the bound being set is asked: clearing it asks nothing, and a MIN an older release let disagree with the default
+      // does not stand in the way of changing the MAX (#14482)
+      requireDefaultWithin(defaultValue, null, max, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(max, "Maximum");
+        requireDefaultWithin(defaultValue, null, max, null);
         this.max = max;
       });
     }
@@ -393,9 +418,13 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.min, min);
     if (changed) {
       checkBound(min, "Minimum");
+      // only the bound being set is asked, as in setMax
+      requireDefaultWithin(defaultValue, min, null, null);
       publish(() -> {
-        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976), or of
+        // the default it is checked against
         checkBound(min, "Minimum");
+        requireDefaultWithin(defaultValue, min, null, null);
         this.min = min;
       });
     }
@@ -448,10 +477,16 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       final Class<?> heldWhenChecked = type.getJavaImplementation(database);
       checkRegexp(regexp);
       final Regexp compiled = Regexp.of(regexp);
+      // only the pattern being set is asked, as in setMax, and only one that compiles: an invalid one is refused above, or
+      // warned about when it comes from the stored schema
+      final String usable = compiled != null && compiled.compiled() != null ? regexp : null;
+      requireDefaultWithin(defaultValue, null, null, usable);
       publish(() -> {
         // a concurrent ALTER DATABASE may have changed that class meanwhile, and only takes effect under this lock (#9976)
         if (type.getJavaImplementation(database) != heldWhenChecked)
           checkRegexp(regexp);
+        // and so may the default the pattern is checked against
+        requireDefaultWithin(defaultValue, null, null, usable);
         this.regexp = compiled;
       });
     }
@@ -558,6 +593,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
     checkTimeSeriesRoleNotCustomised(key, value);
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
 
     // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
     // trip) for nothing

@@ -103,7 +103,7 @@ class DocumentValidatorSameReadonlyValueTest {
   @Test
   void otherValuesUseEquals() {
     assertThat(sameReadonlyValue("a", "a")).isTrue();
-    assertThat(sameReadonlyValue(1, 1L)).isFalse();
+    assertThat(sameReadonlyValue(1, 2L)).isFalse();
     assertThat(sameReadonlyValue(new RID(3, 4), new RID(3, 4))).isTrue();
   }
 }

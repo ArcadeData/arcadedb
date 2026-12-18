@@ -262,7 +262,10 @@ class CypherInRowWorkBoundsTest {
 
   @Test
   void aMergeScanningTheTypesOfSeveralLabelsStopsWhenTheStatementIsTerminated() {
-    final String type = database.query("sql", "SELECT @type AS t FROM Alpha LIMIT 1").next().getProperty("t");
+    // The type is named, not looked up with a query: a scan of Alpha runs on the parallel scan producers, which keep reading
+    // records of the type ahead of the consumer after the first row, and even after close() (#15276)
+    final String type = Labels.getCompositeTypeName(List.of("Alpha", "Beta"));
+    assertThat(database.getSchema().existsType(type)).as("the composite type the MERGE scans").isTrue();
     assertStopsAfterTheNthRead(type, "MERGE (n:Alpha:Beta {v: -1}) RETURN n.v AS v");
   }
 
@@ -443,8 +446,12 @@ class CypherInRowWorkBoundsTest {
   /** Runs a statement that the tenth read of a record of {@code type} terminates, as a registered one. */
   private void assertStopsAfterTheNthRead(final String type, final String query) {
     final Counter counter = new Counter(STOP_AT);
+    // Only the reads of the statement are counted: a read of the type on any other thread (a background scan left over by
+    // another query) could otherwise take the tenth call before the statement is even assigned, and nothing would stop it (#15276)
+    final Thread statementThread = Thread.currentThread();
     final AfterRecordReadListener listener = record -> {
-      counter.count();
+      if (Thread.currentThread() == statementThread)
+        counter.count();
       return record;
     };
 
