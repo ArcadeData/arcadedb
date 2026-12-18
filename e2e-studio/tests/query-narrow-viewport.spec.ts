@@ -56,6 +56,44 @@ test.describe('Query tab on a narrow screen (#15364)', () => {
   });
 });
 
+// The viewport meta tag makes a phone use its real width, so two other views have to fit 360 px as well.
+test.describe('API tab and record editor on a narrow screen (#15364)', () => {
+  test.use({ viewport: { width: 360, height: 740 } });
+
+  test('the API tab shows the endpoint list and, after selecting an endpoint, a detail pane that has room', async ({ page }) => {
+    const studioHelper = new ArcadeStudioTestHelper(page);
+    await studioHelper.login('Beer');
+    await page.locator('#tab-api-sel').click();
+
+    await expect(page.locator('.docs-sidebar-api')).toBeVisible();
+    expect(await width(page, '.docs-sidebar-api')).toBeGreaterThan(200);
+
+    await page.locator('#tab-api .api-endpoint').first().click();
+    await expect(page.locator('#apiDetailPanel')).toBeVisible();
+    // The fixed 360 px list left the detail 0 px wide here, so selecting an endpoint showed nothing.
+    expect(await width(page, '#apiDetailPanel')).toBeGreaterThan(200);
+  });
+
+  test('the record editor opens fully inside the window', async ({ page }) => {
+    const studioHelper = new ArcadeStudioTestHelper(page);
+    await studioHelper.login('Beer');
+    await studioHelper.executeQuery('SELECT FROM Beer LIMIT 5', false);
+    await page.locator('a[href="#tab-table"]').click();
+    await expect(page.locator('#result')).toBeVisible();
+
+    await page.locator('#result a.link').first().click();
+    const overlay = page.locator('#tableRecordEditorOverlay');
+    await expect(overlay).toHaveClass(/open/);
+    // The overlay slides in, so retry until it has settled. It was a fixed 400 px, 40 px off the left edge here.
+    await expect
+      .poll(async () => {
+        const box = await overlay.boundingBox();
+        return box !== null && box.x >= 0 && box.x + box.width <= 360;
+      })
+      .toBe(true);
+  });
+});
+
 test.describe('Query tab on a wide screen (#15364)', () => {
   test.use({ viewport: { width: 1280, height: 800 } });
 
