@@ -112,9 +112,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   private static final int          DOCUMENT_VALIDATION_FAILURE     = 121;
   private static final int          NOT_IMPLEMENTED                 = 238;
   private static final int          COMMAND_NOT_FOUND               = 59;
-  private static final int          TYPE_MISMATCH                   = 14;
+  /** What mongod answers a field of the wrong BSON type: the handlers here and {@link MongoCommandFields} answer the same one. */
+  static final int                  TYPE_MISMATCH                   = 14;
   /** What mongod answers a command that lacks a field it requires. */
-  private static final int          MISSING_FIELD                   = 40414;
+  static final int                  MISSING_FIELD                   = 40414;
   private static final int          PATH_NOT_VIABLE                 = 28;
   private static final int          IMMUTABLE_FIELD                 = 66;
   private static final int          CONFLICTING_UPDATE_OPERATORS    = 40;
@@ -1869,8 +1870,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return new MongoServerError(CONFLICTING_UPDATE_OPERATORS, "ConflictingUpdateOperators", "Updating the path '" + path + "' would create a conflict at '" + at + "'");
   }
 
-  /** The BSON type name of a value, for an error message. */
-  private static String typeName(final Object value) {
+  /** The BSON type name of a value, for an error message: the one name every refusal of a type uses ({@link MongoCommandFields} too). */
+  static String typeName(final Object value) {
     return switch (value) {
       case null -> "null";
       case String ignored -> "string";
