@@ -861,8 +861,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final CypherExecutionPlan plan;
     // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
     // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
-    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
-    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
+    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not.
+    // And for a statement planned without the key indexes (issue #15397): a cached plan may read one, a plan built now reads none
+    if (!explain && !profile && queryString != null && !WithoutKeyIndexes.isActive() && !GraphTraversalProviderRegistry.isWithheld(execDb)
         && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
       // Only use plan cache for normal execution (not explain/profile)
       final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);

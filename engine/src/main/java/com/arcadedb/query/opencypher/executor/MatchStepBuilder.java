@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
@@ -1173,7 +1174,7 @@ final class MatchStepBuilder {
       return false;
     final Set<String> inline = node.hasProperties() ? node.getProperties().keySet() : Set.of();
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
       if (keys == null)
         continue;
       int listedOnly = 0;
@@ -1204,7 +1205,7 @@ final class MatchStepBuilder {
     if (!schema.existsType(node.getLabels().getFirst()))
       return null;
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
       if (keys != null && node.getProperties().keySet().containsAll(keys))
         return index;
     }
@@ -1224,7 +1225,7 @@ final class MatchStepBuilder {
     // a document or an edge type holding the key is no vertex: the label walk matches nothing there, as a node pattern must
     if (index != null && !(database.getSchema().getType(node.getLabels().getFirst()) instanceof VertexType))
       return null;
-    final List<String> keys = index != null ? index.getPropertyNamesIfExactKeyLookup() : null;
+    final List<String> keys = index != null ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
     if (keys == null)
       return null;
     final Object[] key = new Object[keys.size()];
@@ -1537,7 +1538,7 @@ final class MatchStepBuilder {
     boolean unique = false;
     boolean seekable = false;
     for (final TypeIndex index : lastType.getAllIndexes(true)) {
-      final List<String> keys = index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
       if (keys != null && pinned.containsAll(keys) && keys.stream().noneMatch(listed::contains)) {
         seekable = true;
         unique |= index.isUnique();
@@ -1621,7 +1622,7 @@ final class MatchStepBuilder {
     if (pinned.isEmpty())
       return false;
     for (final TypeIndex index : database.getSchema().getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
       if (keys != null && pinned.containsAll(keys))
         return true;
     }
