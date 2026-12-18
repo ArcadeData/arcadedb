@@ -180,12 +180,12 @@ class LSMVectorIndexBuildCacheSizingTest extends TestHelper {
     final long available = 1L << 30;
 
     final int uncharged = index.computeGraphBuildCacheCapacity(50_000_000, maxHeap, available);
-    assertThat(index.searchCachesPlannedBytes()).as("no search cache planned yet").isZero();
+    assertThat(index.searchCaches().searchCachesPlannedBytes()).as("no search cache planned yet").isZero();
 
-    final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+    final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> available);
     assertThat(cache).isNotNull();
     final long planned = cache.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS);
-    assertThat(index.searchCachesPlannedBytes()).as("a search cache that holds nothing yet plans on its whole capacity")
+    assertThat(index.searchCaches().searchCachesPlannedBytes()).as("a search cache that holds nothing yet plans on its whole capacity")
         .isEqualTo(planned);
 
     final int charged = index.computeGraphBuildCacheCapacity(50_000_000, maxHeap, available);
@@ -204,14 +204,14 @@ class LSMVectorIndexBuildCacheSizingTest extends TestHelper {
     final long maxHeap = 1L << 40;
     final long available = 1L << 30;
 
-    final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+    final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> available);
     assertThat(cache).isNotNull();
     final long planned = cache.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS);
     final float[] components = new float[DIMENSIONS];
     for (int id = 0; id < cache.capacity(); id++)
       cache.put(id, VectorApiSupport.jvectorProvider().getVectorTypeSupport().createFloatVector(components));
 
-    assertThat(index.searchCachesPlannedBytes()).isEqualTo(planned);
+    assertThat(index.searchCaches().searchCachesPlannedBytes()).isEqualTo(planned);
     assertThat(index.computeGraphBuildCacheCapacity(50_000_000, maxHeap, available))
         .isEqualTo(chargedCapacity(maxHeap, available - planned));
   }
@@ -225,8 +225,8 @@ class LSMVectorIndexBuildCacheSizingTest extends TestHelper {
     final long maxHeap = 1L << 30;
     final long available = 1L << 40;
 
-    index.getSearchVectorCache(() -> available);
-    assertThat(index.searchCachesPlannedBytes()).isPositive();
+    index.searchCaches().getSearchVectorCache(() -> available);
+    assertThat(index.searchCaches().searchCachesPlannedBytes()).isPositive();
     assertThat(index.computeGraphBuildCacheCapacity(50_000_000, maxHeap, available))
         .isEqualTo(chargedCapacity(maxHeap, available));
   }
@@ -253,13 +253,13 @@ class LSMVectorIndexBuildCacheSizingTest extends TestHelper {
         low = mid + 1;
     }
     final long fitting = low;
-    assertThat(index.availableHeapNetOfSearchCaches(fitting)).isEqualTo(fitting);
+    assertThat(index.searchCaches().availableHeapNetOfSearchCaches(fitting)).isEqualTo(fitting);
     assertThat(index.fitSearchBuildToHeap(NUM_VECTORS, fitting, 0L)).as("the whole build fits").isZero();
 
-    index.getSearchVectorCache(() -> 1L << 30);
-    final long planned = index.searchCachesPlannedBytes();
+    index.searchCaches().getSearchVectorCache(() -> 1L << 30);
+    final long planned = index.searchCaches().searchCachesPlannedBytes();
     assertThat(planned).isPositive();
-    assertThat(index.availableHeapNetOfSearchCaches(fitting)).isEqualTo(Math.max(0L, fitting - planned));
+    assertThat(index.searchCaches().availableHeapNetOfSearchCaches(fitting)).isEqualTo(Math.max(0L, fitting - planned));
 
     final int[] cap = { 0 };
     final Throwable refused = catchThrowable(() -> cap[0] = index.fitSearchBuildToHeap(NUM_VECTORS, fitting, 0L));

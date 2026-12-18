@@ -132,7 +132,7 @@ class VectorSearchCacheTest {
             final float[] query = unitVector(random);
 
             // Cold: nothing resident, so every node the walk visits is read from its page, cached and scored
-            final FlatVectorCache cache = index.getSearchVectorCache();
+            final FlatVectorCache cache = index.searchCaches().getSearchVectorCache();
             cache.clear();
             final List<Pair<RID, Float>> cold = index.findNeighborsFromVector(query, K, EF_SEARCH);
             assertThat(cold).hasSize(K);
@@ -189,7 +189,7 @@ class VectorSearchCacheTest {
           // Querying with a stored vector finds that row first, and leaves its vector resident
           final List<Pair<RID, Float>> before = index.findNeighborsFromVector(vectors[42], K, EF_SEARCH);
           assertThat(before.getFirst().getFirst()).isEqualTo(rids[42]);
-          final FlatVectorCache cache = index.getSearchVectorCache();
+          final FlatVectorCache cache = index.searchCaches().getSearchVectorCache();
           final int residentBefore = cache.size();
           assertThat(residentBefore).isPositive();
 
@@ -271,37 +271,37 @@ class VectorSearchCacheTest {
       final long affordable = 750_000_000L / FlatVectorCache.bytesPerVector(1536);
       assertThat(affordable).isBetween(100_000L, 131_071L);
 
-      final int capacity = LSMVectorIndex.searchCacheCapacity(100_000, affordable, 0);
+      final int capacity = VectorSearchCaches.searchCacheCapacity(100_000, affordable, 0);
       assertThat(capacity).isGreaterThanOrEqualTo(100_000);
       assertThat((long) capacity).isLessThanOrEqualTo(affordable);
     }
 
     @Test
     void aBudgetThatCoversTheRoundUpTakesItForGrowth() {
-      assertThat(LSMVectorIndex.searchCacheCapacity(100_000, 1_000_000, 0)).isEqualTo(131_072);
-      assertThat(LSMVectorIndex.searchCacheCapacity(131_072, 1_000_000, 0)).isEqualTo(131_072);
+      assertThat(VectorSearchCaches.searchCacheCapacity(100_000, 1_000_000, 0)).isEqualTo(131_072);
+      assertThat(VectorSearchCaches.searchCacheCapacity(131_072, 1_000_000, 0)).isEqualTo(131_072);
       // The cache that covered 65,536 ids doubles when the range passes it
-      assertThat(LSMVectorIndex.searchCacheCapacity(70_000, 1_000_000, 65_536)).isEqualTo(131_072);
+      assertThat(VectorSearchCaches.searchCacheCapacity(70_000, 1_000_000, 65_536)).isEqualTo(131_072);
     }
 
     @Test
     void aBudgetSmallerThanTheIdRangeIsUsedWholeNotHalved() {
       // Was 65,536: the power of two at or below the budget
-      assertThat(LSMVectorIndex.searchCacheCapacity(200_000, 122_000, 0)).isEqualTo(122_000);
+      assertThat(VectorSearchCaches.searchCacheCapacity(200_000, 122_000, 0)).isEqualTo(122_000);
     }
 
     @Test
     void theCapacityNeverShrinksAndDoesNotGrowByAFewSlotsAtATime() {
       // A heap reading that moved by a few hundred entries does not start a cut cache over
-      assertThat(LSMVectorIndex.searchCacheCapacity(200_000, 122_500, 122_000)).isEqualTo(122_000);
+      assertThat(VectorSearchCaches.searchCacheCapacity(200_000, 122_500, 122_000)).isEqualTo(122_000);
       // ... unless the growth makes the cache cover every id
-      assertThat(LSMVectorIndex.searchCacheCapacity(122_300, 122_500, 122_000)).isEqualTo(122_500);
+      assertThat(VectorSearchCaches.searchCacheCapacity(122_300, 122_500, 122_000)).isEqualTo(122_500);
       // ... or is worth it: an eighth or more
-      assertThat(LSMVectorIndex.searchCacheCapacity(300_000, 140_000, 122_000)).isEqualTo(140_000);
+      assertThat(VectorSearchCaches.searchCacheCapacity(300_000, 140_000, 122_000)).isEqualTo(140_000);
       // A budget that shrank keeps the cache as it is
-      assertThat(LSMVectorIndex.searchCacheCapacity(300_000, 50_000, 122_000)).isEqualTo(122_000);
+      assertThat(VectorSearchCaches.searchCacheCapacity(300_000, 50_000, 122_000)).isEqualTo(122_000);
       // A cache that covers the range is answered as it is
-      assertThat(LSMVectorIndex.searchCacheCapacity(100_000, 50_000, 122_000)).isEqualTo(122_000);
+      assertThat(VectorSearchCaches.searchCacheCapacity(100_000, 50_000, 122_000)).isEqualTo(122_000);
     }
 
     /**
@@ -313,9 +313,9 @@ class VectorSearchCacheTest {
       final int max = BinaryCodeCache.maxCapacity(1536);
       final long idRange = 4L * max;
 
-      final int first = LSMVectorIndex.searchCacheCapacity(idRange, max, 0);
+      final int first = VectorSearchCaches.searchCacheCapacity(idRange, max, 0);
       assertThat(first).isEqualTo(max);
-      assertThat(LSMVectorIndex.searchCacheCapacity(idRange, max, first)).isEqualTo(first);
+      assertThat(VectorSearchCaches.searchCacheCapacity(idRange, max, first)).isEqualTo(first);
     }
 
     @Test
@@ -461,11 +461,11 @@ class VectorSearchCacheTest {
   @Nested
   class SearchCacheSharedBudget extends TestHelper {
     private static final int DIMENSIONS = 32;
-    /** The room the budget grants the first cache (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
+    /** The room the budget grants the first cache (VectorSearchCaches.MIN_SEARCH_CACHE_SIZE). */
     private static final int FLOOR      = 8_192;
     /**
      * What an index holding no vector plans on, the smallest search cache, and the smallest remainder worth handing to a cache
-     * past the first (LSMVectorIndex.MIN_SEARCH_CACHE_SLOTS, issue #13260).
+     * past the first (VectorSearchCaches.MIN_SEARCH_CACHE_SLOTS, issue #13260).
      */
     private static final int SLOTS      = 1_024;
 
@@ -477,22 +477,22 @@ class VectorSearchCacheTest {
       final LSMVectorIndex sibling = buckets[1];
       final long bytesPerEntry = FlatVectorCache.bytesPerVector(DIMENSIONS);
 
-      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, 0L, false))
+      assertThat(index.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, 0L, false))
           .as("the database's first cache keeps the floor, even with nothing free").isEqualTo(FLOOR);
 
-      final FlatVectorCache siblingCache = sibling.getSearchVectorCache();
+      final FlatVectorCache siblingCache = sibling.searchCaches().getSearchVectorCache();
       assertThat(siblingCache).as("precondition: the other bucket's index has a search cache").isNotNull();
       final long siblingPlans = siblingCache.capacity() * bytesPerEntry;
 
       // 1% of what is free is what the sibling plans on, plus a useful cache
       final long available = (siblingPlans + (FLOOR + 30) * bytesPerEntry) * 100;
-      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, available, false))
+      assertThat(index.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, available, false))
           .as("what the other index's cache plans on is charged to the same budget").isEqualTo(FLOOR + 30);
 
-      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, (siblingPlans + 30 * bytesPerEntry) * 100, false))
+      assertThat(index.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, (siblingPlans + 30 * bytesPerEntry) * 100, false))
           .as("a remainder under the smallest useful cache is no cache: it would only churn its slots").isZero();
 
-      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, siblingPlans * 100, false))
+      assertThat(index.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, siblingPlans * 100, false))
           .as("a budget the other caches have taken leaves this one none, not the floor").isZero();
 
       // The heap reading is the one of the last collection: a sibling that fills its cache after it is in no figure the budget
@@ -504,7 +504,7 @@ class VectorSearchCacheTest {
         siblingCache.put(id, vts.createFloatVector(vector.clone()));
       }
       assertThat(siblingCache.allocatedBytes()).as("precondition: the sibling's cache holds vectors now").isPositive();
-      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, available, false))
+      assertThat(index.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, available, false))
           .as("filling the sibling's cache under the same heap reading does not grow this one's share").isEqualTo(FLOOR + 30);
     }
 
@@ -516,15 +516,15 @@ class VectorSearchCacheTest {
     @Test
     void aBinaryIndexChargesItsOtherCacheToTheSameBudget() {
       final LSMVectorIndex index = createBucketIndexes(database, "Bin", 1, "BINARY")[0];
-      final FlatVectorCache vectors = index.getSearchVectorCache();
+      final FlatVectorCache vectors = index.searchCaches().getSearchVectorCache();
       assertThat(vectors).as("precondition: the index has a vector cache").isNotNull();
       final long vectorsPlan = vectors.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS);
       final long bytesPerCode = BinaryCodeCache.bytesPerCode(DIMENSIONS);
 
       final long available = (vectorsPlan + (FLOOR + 30) * bytesPerCode) * 100;
-      assertThat(index.affordableSearchCacheEntries(1, bytesPerCode, available, true))
+      assertThat(index.searchCaches().affordableSearchCacheEntries(1, bytesPerCode, available, true))
           .as("the codes are charged the vector cache of the same index").isEqualTo(FLOOR + 30);
-      assertThat(index.affordableSearchCacheEntries(1, FlatVectorCache.bytesPerVector(DIMENSIONS), 0L, false))
+      assertThat(index.searchCaches().affordableSearchCacheEntries(1, FlatVectorCache.bytesPerVector(DIMENSIONS), 0L, false))
           .as("the vector cache being sized is not charged to itself: alone in the database, it keeps the floor")
           .isEqualTo(FLOOR);
     }
@@ -543,16 +543,16 @@ class VectorSearchCacheTest {
       final long budget = (3L * SLOTS - 1) * bytesPerEntry;
       final long available = availableFor(budget);
 
-      final FlatVectorCache first = buckets[0].getSearchVectorCache(() -> available);
-      final FlatVectorCache second = buckets[1].getSearchVectorCache(() -> available);
+      final FlatVectorCache first = buckets[0].searchCaches().getSearchVectorCache(() -> available);
+      final FlatVectorCache second = buckets[1].searchCaches().getSearchVectorCache(() -> available);
       assertThat(first).as("the first cache is handed out").isNotNull();
       assertThat(first.capacity()).as("an empty index plans on the smallest cache, not on the floor").isEqualTo(SLOTS);
       assertThat(second).as("the remainder is a useful cache").isNotNull();
       assertThat(second.capacity()).isEqualTo(SLOTS);
 
-      assertThat(buckets[2].getSearchVectorCache(() -> available))
+      assertThat(buckets[2].searchCaches().getSearchVectorCache(() -> available))
           .as("what is left is under the smallest useful cache: none, not the floor and not a sliver").isNull();
-      assertThat(buckets[3].getSearchVectorCache(() -> available)).as("and nothing for the one after").isNull();
+      assertThat(buckets[3].searchCaches().getSearchVectorCache(() -> available)).as("and nothing for the one after").isNull();
 
       long planned = 0L;
       for (final LSMVectorIndex bucket : buckets)
@@ -582,7 +582,7 @@ class VectorSearchCacheTest {
           grown.add(pool.submit(() -> {
             ready.countDown();
             go.await();
-            return bucket.getSearchVectorCache(() -> available);
+            return bucket.searchCaches().getSearchVectorCache(() -> available);
           }));
         assertThat(ready.await(30, TimeUnit.SECONDS)).isTrue();
         go.countDown();
@@ -612,12 +612,12 @@ class VectorSearchCacheTest {
       final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", 2, null);
       // a budget of one smallest cache: the first index takes it whole and leaves the second less than the smallest cache
       final long available = availableFor(SLOTS * FlatVectorCache.bytesPerVector(DIMENSIONS));
-      assertThat(buckets[0].getSearchVectorCache(() -> available)).as("precondition: the first index takes the budget").isNotNull();
+      assertThat(buckets[0].searchCaches().getSearchVectorCache(() -> available)).as("precondition: the first index takes the budget").isNotNull();
 
       final AtomicInteger readings = new AtomicInteger();
       final int searches = 1_000;
       for (int i = 0; i < searches; i++)
-        assertThat(buckets[1].getSearchVectorCache(() -> {
+        assertThat(buckets[1].searchCaches().getSearchVectorCache(() -> {
           readings.incrementAndGet();
           return available;
         })).as("the budget is taken").isNull();
@@ -634,13 +634,13 @@ class VectorSearchCacheTest {
     @Test
     void twoDatabasesDoNotChargeEachOther() {
       final LSMVectorIndex[] mine = createBucketIndexes(database, "Doc", 2, null);
-      assertThat(mine[0].getSearchVectorCache(() -> 0L)).as("the first cache of this database is granted").isNotNull();
-      assertThat(mine[1].getSearchVectorCache(() -> 0L)).as("nothing is left for the second").isNull();
+      assertThat(mine[0].searchCaches().getSearchVectorCache(() -> 0L)).as("the first cache of this database is granted").isNotNull();
+      assertThat(mine[1].searchCaches().getSearchVectorCache(() -> 0L)).as("nothing is left for the second").isNull();
 
       final Database other = createDatabase("target/databases/Issue12391SearchCacheSharedBudgetTestOther");
       try {
         final LSMVectorIndex first = createBucketIndexes(other, "Doc", 1, null)[0];
-        final FlatVectorCache cache = first.getSearchVectorCache(() -> 0L);
+        final FlatVectorCache cache = first.searchCaches().getSearchVectorCache(() -> 0L);
         assertThat(cache).as("the first cache of the other database is granted too, whatever this one holds").isNotNull();
         assertThat(cache.capacity()).as("an empty index plans on the smallest cache").isEqualTo(SLOTS);
       } finally {
@@ -664,7 +664,7 @@ class VectorSearchCacheTest {
 
       long planned = 0L;
       for (final LSMVectorIndex index : indexes) {
-        final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+        final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> available);
         assertThat(cache).as("a cache for %s", index.getName()).isNotNull();
         assertThat(cache.capacity()).isEqualTo(SLOTS);
         planned += cache.capacity() * bytesPerEntry;
@@ -703,15 +703,15 @@ class VectorSearchCacheTest {
       final LSMVectorIndex index = createBucketIndexes(database, "Doc", 1, null)[0];
       final long available = availableFor(100L * FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
 
-      final FlatVectorCache smallest = index.getSearchVectorCache(() -> available);
+      final FlatVectorCache smallest = index.searchCaches().getSearchVectorCache(() -> available);
       assertThat(smallest).isNotNull();
       assertThat(smallest.capacity()).as("an empty index starts on the smallest cache").isEqualTo(SLOTS);
 
       insertVectors(SLOTS);
-      assertThat(index.getSearchVectorCache(() -> available)).as("a cache that covers the range is kept").isSameAs(smallest);
+      assertThat(index.searchCaches().getSearchVectorCache(() -> available)).as("a cache that covers the range is kept").isSameAs(smallest);
 
       insertVectors(1);
-      final FlatVectorCache grown = index.getSearchVectorCache(() -> available);
+      final FlatVectorCache grown = index.searchCaches().getSearchVectorCache(() -> available);
       assertThat(grown).as("one id past the range replaces the cache").isNotSameAs(smallest);
       assertThat(grown.capacity()).isEqualTo(2 * SLOTS);
     }
@@ -722,7 +722,7 @@ class VectorSearchCacheTest {
       insertVectors(ids);
       final long available = availableFor(100L * FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
 
-      final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+      final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> available);
       assertThat(cache).isNotNull();
       return cache.capacity();
     }
@@ -764,7 +764,7 @@ class VectorSearchCacheTest {
     }
 
     private static long plannedBytes(final LSMVectorIndex index) {
-      final FlatVectorCache cache = index.getSearchVectorCache(() -> 0L);
+      final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> 0L);
       return cache != null ? cache.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS) : 0L;
     }
   }
@@ -781,11 +781,11 @@ class VectorSearchCacheTest {
   class BuildCacheChargedToSearchCaches extends TestHelper {
     private static final int DIMENSIONS = 32;
     private static final int VECTORS    = 500;
-    /** The floor of the first cache (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
+    /** The floor of the first cache (VectorSearchCaches.MIN_SEARCH_CACHE_SIZE). */
     private static final int FLOOR      = 8_192;
     /**
      * The smallest plan of an index, which the index of the build, holding vectors and no search cache yet, is owed
-     * (LSMVectorIndex.MIN_SEARCH_CACHE_SLOTS, issue #13260).
+     * (VectorSearchCaches.MIN_SEARCH_CACHE_SLOTS, issue #13260).
      */
     private static final int SLOTS      = 1_024;
 
@@ -804,14 +804,14 @@ class VectorSearchCacheTest {
       final long tight = buildPlan * 100;
 
       assertThat(searched.graphBuildCachesPlannedBytes(true)).as("no build runs yet").isZero();
-      final long withNoBuild = searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false);
+      final long withNoBuild = searched.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, available, false);
       final long percentEntries = available / 100 / bytesPerEntry;
       // The 10% of slack in the lower bounds is the room for the share of the heap reading's fall that the first cache keeps back
       // for the plans owed (1% of the budget here): the bound says "most of what is left", not the reserve formula
       assertThat(withNoBuild)
           .as("with no build running, the percent is the first cache's, less the smallest plan the building index is owed")
           .isLessThanOrEqualTo(percentEntries - SLOTS).isGreaterThan((percentEntries - SLOTS) * 9 / 10);
-      assertThat(searched.affordableSearchCacheEntries(1, bytesPerEntry, tight, false))
+      assertThat(searched.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, tight, false))
           .as("with no build running, the first cache keeps at least the floor").isGreaterThanOrEqualTo(FLOOR);
 
       final AtomicBoolean observed = new AtomicBoolean();
@@ -825,10 +825,10 @@ class VectorSearchCacheTest {
         if (observed.getAndSet(true))
           return;
         plannedDuringBuild.set(searched.graphBuildCachesPlannedBytes(true));
-        entriesDuringBuild.set(searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false));
-        entriesWhenTight.set(searched.affordableSearchCacheEntries(1, bytesPerEntry, tight, false));
-        searchedHeapForABuild.set(searched.availableHeapNetOfSearchCaches(available));
-        buildingHeapForItsBuild.set(building.availableHeapNetOfSearchCaches(available));
+        entriesDuringBuild.set(searched.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, available, false));
+        entriesWhenTight.set(searched.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, tight, false));
+        searchedHeapForABuild.set(searched.searchCaches().availableHeapNetOfSearchCaches(available));
+        buildingHeapForItsBuild.set(building.searchCaches().availableHeapNetOfSearchCaches(available));
         buildingHeapForDeltas.set(building.availableHeapNetOfVectorCaches(available));
       });
 
@@ -847,7 +847,7 @@ class VectorSearchCacheTest {
 
       assertThat(searched.graphBuildCachesPlannedBytes(true)).as("the build's cache is no longer charged once the build ended")
           .isZero();
-      assertThat(searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false))
+      assertThat(searched.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, available, false))
           .as("and the search cache gets back the budget it had before the build").isEqualTo(withNoBuild);
     }
 
