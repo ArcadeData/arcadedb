@@ -18,6 +18,7 @@
  */
 package com.arcadedb.integration.importer;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
@@ -73,10 +74,15 @@ class JsonlImportSchemaMembersPermissionTest {
             .put("actionType", "SQL")
             .put("actionCode", "SELECT 1"))));
     Files.writeString(source.toPath(), schemaLine + "\n", StandardCharsets.UTF_8);
+
+    // A user that is not the server administrator reads the local file of the import from a listed directory: without it the
+    // import is refused before the schema permission is asked, and the first test below would pass for the wrong reason
+    GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS.setValue(source.getAbsoluteFile().getParent());
   }
 
   @AfterEach
   void dropDatabase() {
+    GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS.reset();
     DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(null);
     database.drop();
     FileUtils.deleteRecursively(new File(DATABASE_PATH));

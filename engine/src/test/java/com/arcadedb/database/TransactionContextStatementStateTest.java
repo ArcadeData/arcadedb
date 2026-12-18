@@ -84,6 +84,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("immutableRecordsCache", REBUILT);
     CLASSIFICATION.put("newRecordRIDs", REBUILT);
     CLASSIFICATION.put("unidirectionalEdgeChanges", REBUILT);
+    // Issue #13490: where the removal walks found the entries of long edge lists, a cache checked at every use. It is dropped when
+    // a statement is taken back: a chunk it names may be one the statement created, whose RID can be handed out again
+    CLASSIFICATION.put("edgeEntryLocator", REBUILT);
     CLASSIFICATION.put("edgeAppendsBySegment", POISONED);
     CLASSIFICATION.put("edgeAppendPoisonedPages", POISONED);
     CLASSIFICATION.put("slotRebaseByPage", POISONED);
@@ -111,13 +114,24 @@ class TransactionContextStatementStateTest {
     // which run in the worker's transaction and in no statement. A note a taken-back statement left could only exempt from the delete
     // refusal a record whose slot the page restore put back as it was
     CLASSIFICATION.put("immediateWrites", NOT_STATEMENT_STATE);
+    // Issue #15389: the instant the transaction began, its openCypher transaction clock. Set by begin() only, never by a statement, so a
+    // statement taken back has nothing of it to put back
+    CLASSIFICATION.put("beginInstant", NOT_STATEMENT_STATE);
     // Issue #12483: the type of the last new relationship asked whether it has an exact-key index, a cache of that answer. The commit
     // reads the relationships it marks from newRecords, which a statement taken back truncates
     CLASSIFICATION.put("lastNewEdgeType", NOT_STATEMENT_STATE);
+    // Issue #13490: where the removal walks of long edge lists found the entries, a cache of candidate chunks. Nothing in it is trusted:
+    // the caller reads the chunk it names and checks it holds the entry before taking it out, and walks as before otherwise, so what a
+    // statement taken back did to a list cannot make an answer wrong
+    CLASSIFICATION.put("edgeEntryLocator", NOT_STATEMENT_STATE);
     // Issue #12612: the values the second write of a record a restore creates gave its READONLY properties, filled only inside a
     // readonly deferral, which the restore opens around its own saves and no statement opens. A value a write taken back left could only
     // allow the value that write completed the record with, never a value nobody was allowed to write
     CLASSIFICATION.put("readonlyValuesOfDeferredWrites", NOT_STATEMENT_STATE);
+    // Issue #14558: the pages an index lookup pinned during the attempt that may have to release them, journaled only while that lookup
+    // runs (opened and closed in a finally around its attempt) and gone with the last recording. It holds no state of a statement: a
+    // statement taken back finds it empty or null, and a page it lists that was released already is a no-op to release again
+    CLASSIFICATION.put("pinJournal", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("attachments", DELEGATED);
     // Issue #10687: work owed by a change made BESIDE the transaction (a TIMESERIES write commits its own), which a statement taken
     // back does not undo either: the callback has to stay, as it stays through a rollback of the whole transaction
@@ -141,7 +155,6 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("snapshotBucketCounts", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("lockedFiles", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("explicitLockedFiles", NOT_STATEMENT_STATE);
-    CLASSIFICATION.put("explicitLock", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("requester", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("statement", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);

@@ -95,17 +95,20 @@ public interface DocumentType {
    * {@code true}, because filling what is null is exactly what that statement asks for.
    */
   default void applyDefaultValues(final MutableDocument document, final boolean fillExplicitNulls) {
-    for (final String propertyName : getPolymorphicPropertiesWithDefaultDefined()) {
-      if (fillExplicitNulls ? document.get(propertyName) == null : !document.has(propertyName)) {
-        // Issue #6799: on the plan-step path (ApplyDefaultsStep), which holds no database lock, the name set is read
-        // and the lookup that follows is a separate step, so a DROP PROPERTY committing in between leaves a name here
-        // with nothing behind it. getPolymorphicProperty() would raise "Cannot find property" and fail the record
-        // create over a property the schema no longer has - exactly the outcome the drop asked us to avoid - so a
-        // name that has already gone is skipped instead.
-        final Property property = getPolymorphicPropertyIfExists(propertyName);
-        if (property == null)
-          continue;
+    final Set<String> withDefault = getPolymorphicPropertiesWithDefaultDefined();
+    if (withDefault.isEmpty())
+      return;
 
+    // Issue #14766: two super types can both declare a name, and the records of this type are held to both declarations (a
+    // MANDATORY on the second one included), so the default is the first one, in lineage order, among the declarations that
+    // govern the name, not the default of the first declaration only. Iterating the declarations rather than looking each name
+    // up also keeps issue #6799 closed: on the plan-step path (ApplyDefaultsStep), which holds no database lock, a DROP PROPERTY
+    // committing between the read of the names and a lookup would leave a name with nothing behind it.
+    for (final Property property : getPolymorphicProperties()) {
+      final String propertyName = property.getName();
+      if (!withDefault.contains(propertyName))
+        continue;
+      if (fillExplicitNulls ? document.get(propertyName) == null : !document.has(propertyName)) {
         final Object defaultValue = property.getDefaultValue();
         if (defaultValue != null)
           document.set(propertyName, defaultValue);

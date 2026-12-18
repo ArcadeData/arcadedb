@@ -26,11 +26,13 @@ import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.index.IndexException;
 
 import java.io.IOException;
+import java.util.List;
 
 /**
  * Append-only log of the postings a sparse vector index committed and has not sealed into a segment yet (issue #11239).
@@ -70,7 +72,7 @@ import java.io.IOException;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class SparsePostingLog extends PaginatedComponent {
+public class SparsePostingLog extends PaginatedComponent implements PageApplyListener {
   public static final String FILE_EXT        = "sparselog";
   public static final int    CURRENT_VERSION = 0;
 
@@ -133,6 +135,17 @@ public class SparsePostingLog extends PaginatedComponent {
     this.engine = engine;
   }
 
+  @Override
+  public PageApplyListener getPageApplyListener() {
+    return this;
+  }
+
+  /** Decoded once the whole entry is applied, so a commit's postings reach the memtables together (issue #11257). */
+  @Override
+  public void entryApplied(final List<MutablePage> pages, final boolean recovery) {
+    onPagesApplied();
+  }
+
   /**
    * Called once the pages of a replicated entry, or of a replayed one, are applied to this log, whichever node wrote it (issue
    * #11257): the engine decodes what they added into its memtables.
@@ -192,9 +205,12 @@ public class SparsePostingLog extends PaginatedComponent {
    * Decodes the committed entries past the cursor into {@code target}, in the order they were committed, and moves the cursor
    * after them. Nothing when no generation is being decoded.
    *
+   * @param removedSlots receives the slot of every RID a tombstone decoded names ({@link SparseRemovalStamps#add}), stamped by the
+   *                     caller once {@code target} is visible to the searches (issue #15430)
+   *
    * @return the entries decoded
    */
-  long decodeInto(final Memtable target) throws IOException {
+  long decodeInto(final Memtable target, final long[] removedSlots) throws IOException {
     if (decodedGeneration == 0L)
       return 0L;
     long decoded = 0L;
@@ -216,9 +232,10 @@ public class SparsePostingLog extends PaginatedComponent {
         offset += Binary.FLOAT_SERIALIZED_SIZE;
 
         final RID rid = new RID(bucketId, position);
-        if (Float.isNaN(weight))
+        if (Float.isNaN(weight)) {
           target.remove(dim, rid);
-        else
+          SparseRemovalStamps.add(removedSlots, rid);
+        } else
           target.put(dim, rid, weight);
         ++decoded;
       }
