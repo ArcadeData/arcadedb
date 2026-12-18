@@ -42,6 +42,15 @@ import java.util.Set;
  * answer</li>
  * <li>a field of a document is left out of the document, by {@link #withoutMissing} as well</li>
  * </ul>
+ * Two limits, both on purpose:
+ * <ul>
+ * <li>{@link #nullWhereAnArrayTakesMissing} reads the pipeline by the names of its keys, not by their position: a key named
+ * {@code $project} or {@code $map} is taken for the stage or the operator at any depth, outside a {@code $match} and a
+ * {@code $literal}. No field of a document can have such a name in an expression, so nothing else is rewritten</li>
+ * <li>only the documents an aggregation answers are cleaned. A pipeline that starts with {@code $changeStream} is handed to the
+ * oplog, which this server never enables: its cursor answers no document, so there is nothing to clean there. Should the oplog be
+ * enabled one day, the documents of that cursor need {@link #withoutMissing} too</li>
+ * </ul>
  */
 final class MongoMissingValues {
   /** The stages that answer the documents they read as they are: no value of theirs is computed, so none can be missing. */
