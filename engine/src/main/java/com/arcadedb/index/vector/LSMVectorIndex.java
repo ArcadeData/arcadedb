@@ -2158,7 +2158,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * purpose: {@link #buildGraphFromScratchWithRetry} raises the flag before it clears the latch, so a read that finds
    * the latch cleared is guaranteed to find the flag raised (or the build finished and the flag lowered).
    */
-  private boolean graphNotYetMaterialised() {
+  boolean graphNotYetMaterialised() {
     return graphState == GraphState.LOADING || (persistedGraphUnresolved && graphIndex == null) || firstGraphBuildRunning;
   }
 
@@ -3705,7 +3705,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // effect is bounded by the queries in flight at this instant and biases the next rebuild marginally early -
       // never late - which is the same tolerance graphWalkVisited is documented to have. Closing it would mean
       // holding a lock across the whole build to bracket a counter that only feeds a heuristic.
-      deltaScanWorkSinceRebuild.set(0L);
+      resetDeltaScanWork();
       // Before the unlock, so a search queued behind this build finds the flag clear and the graph published (or the build failed)
       if (ownsFirstGraphBuildFlag)
         firstGraphBuildRunning = false;
@@ -4937,8 +4937,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         metrics.incrementGraphRebuildCount();
         // A build got through, so whatever heap shortage deferred the last online attempt is no longer in the
         // way: clear the cooldown rather than let a stale deferral keep gating triggers (issue #6503).
-        lastRebuildDeferralMs = 0L;
-        rebuildDeferralStreak.set(0);
+        clearRebuildDeferral();
         // Reset page tracking since we rebuilt from persisted pages
         currentInsertPageNum = -1;
 
@@ -5602,7 +5601,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * database alone never triggers it, only {@link #ensureGraphAvailable()}/{@link #rebuildGraphBeforeSearch()}
    * do, and that deferred rebuild is itself still synchronous on whichever search first reaches it, not async.
    */
-  private static final int ASYNC_REBUILD_MIN_GRAPH_SIZE = 1000;
+  static final int ASYNC_REBUILD_MIN_GRAPH_SIZE = 1000;
 
   /**
    * How many vectors' worth of PERMIT-EXEMPT graph building may be in flight across the JVM at once (issue #7930).
@@ -6551,7 +6550,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     final PageManager pageManager = getDatabase().getPageManager();
     return admitOnlineRebuild(VectorHeapBudget.availableHeapBytes(),
         pageManager != null ? pageManager.getReadCacheRAM() : 0L,
-        VectorHeapBudget.lastCollectionEndMillis() >= graphPublishedAtMs);
+        VectorHeapBudget.lastCollectionEndMillis() >= graphPublishedAtMs());
   }
 
   /**
@@ -6672,7 +6671,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private boolean admitByDemotingResidentGraph(final ImmutableGraphIndex resident, final long nodes,
       final long buildCacheCapacity, final long availableHeap, final long reclaimableCacheBytes, final int percent,
       final boolean heapReadingCountsResident) {
-    if (!(resident instanceof OnHeapGraphIndex) || resident != persistedGraphSource)
+    if (!(resident instanceof OnHeapGraphIndex) || !isPersistedGraphSource(resident))
       return false;
 
     final LSMVectorIndexGraphFile gf = graphFile;
@@ -6710,26 +6709,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           return false;
       }
 
-      lock.writeLock().lock();
-      try {
-        if (graphIndex != resident)
-          return false; // a build published another graph meanwhile: this decision was about the one it replaced
-        // Nothing mutates a published graph in place (graphIndex is only ever assigned a whole new graph, and
-        // deletes are answered by LiveVectorBitsFilter and the orphan set, not by editing the graph), so the twin
-        // is the same graph and ordinalToVectorId and graphUnreachableOrdinals stay valid untouched. Searchers
-        // already checked out keep the old graph until they return and are then dropped by the pool's identity
-        // check, exactly as when a build publishes.
-        // The twin is never closed on replacement, like every OnDiskGraphIndex this index has published (a
-        // reopened session, the storeVectorsInGraph reload): it reads through the page manager and holds no file
-        // handle or other resource that outlives the garbage collector's reach.
-        graphIndex = twin;
-        persistedGraphSource = null;
-        demotionFailureLogged = false;
-        rebuildDeferralStreak.set(0); // admitted: a later deferral is a new problem, worth its own WARNING
-        searchCaches.releasePooledSearchers();
-      } finally {
-        lock.writeLock().unlock();
-      }
+      if (!demoteResidentGraph(resident, twin))
+        return false; // a build published another graph meanwhile: this decision was about the one it replaced
       twin = null; // published: owned by the index now
 
       metrics.incrementResidentGraphDemotions();
@@ -14068,20 +14049,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         (long) unreachableOrdinals.length :
         manifestContent != null ? (long) manifestContent.unreachableOrdinals().length : 0L);
 
-    // The size-independent bound on that scan and the measured walk cost it is derived from (issue #6797).
-    // deltaScanBudget is Long.MAX_VALUE when the policy is off or no search has walked this graph yet, which is
-    // the same thing the engine means by it: nothing here will trigger a rebuild.
-    stats.put("graphWalkVisitedAvg", (long) graphWalkVisited);
-    final int scanBudget = deltaScanBudget();
-    stats.put("deltaScanBudget", scanBudget == Integer.MAX_VALUE ? Long.MAX_VALUE : (long) scanBudget);
-    // The amortization half of the same trigger: how much brute-force work the scans have cost since the last
-    // build, and what the next build is estimated to cost. The trigger needs BOTH the budget above to be
-    // exceeded and the first of these to have reached the second.
-    stats.put("deltaScanWorkSinceRebuild", deltaScanWorkSinceRebuild.get());
-    final ImmutableGraphIndex statsGraph = graphIndex;
-    stats.put("estimatedRebuildWork", statsGraph != null ? estimateRebuildWork(statsGraph.size()) : 0L);
-    stats.put("deltaScanWorkTarget",
-        statsGraph != null ? deltaScanWorkTarget(statsGraph.size(), maxDeltaScanRatio()) : 0L);
+    populateRebuildPolicyStats(stats);
 
     // Populate metrics from LSMVectorIndexMetrics
     metrics.populateStats(stats);
@@ -14862,6 +14830,60 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   /** Whether the current thread holds this index's write lock. */
   boolean isWriteLockedByCurrentThread() {
     return lock.isWriteLockedByCurrentThread();
+  }
+
+  /**
+   * The drop half of the demotion of the resident graph (#15592, spec note 4): swaps the on-heap graph for its persisted
+   * twin under the write lock, unless a build published another graph meanwhile. The caller has decided and holds no lock.
+   *
+   * @return false when the resident graph is no longer {@code resident}, and nothing was changed
+   */
+  boolean demoteResidentGraph(final ImmutableGraphIndex resident, final OnDiskGraphIndex twin) {
+    lock.writeLock().lock();
+    try {
+      if (graphIndex != resident)
+        return false; // a build published another graph meanwhile: this decision was about the one it replaced
+      // Nothing mutates a published graph in place (graphIndex is only ever assigned a whole new graph, and
+      // deletes are answered by LiveVectorBitsFilter and the orphan set, not by editing the graph), so the twin
+      // is the same graph and ordinalToVectorId and graphUnreachableOrdinals stay valid untouched. Searchers
+      // already checked out keep the old graph until they return and are then dropped by the pool's identity
+      // check, exactly as when a build publishes.
+      // The twin is never closed on replacement, like every OnDiskGraphIndex this index has published (a
+      // reopened session, the storeVectorsInGraph reload): it reads through the page manager and holds no file
+      // handle or other resource that outlives the garbage collector's reach.
+      graphIndex = twin;
+      persistedGraphSource = null;
+      onResidentGraphDemoted();
+      searchCaches.releasePooledSearchers();
+      return true;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /** The counters of this index. */
+  LSMVectorIndexMetrics metrics() {
+    return metrics;
+  }
+
+  /** The mutations since the graph was last built or serialized. */
+  int mutationsSinceSerializeValue() {
+    return mutationsSinceSerialize.get();
+  }
+
+  /** The state of the graph: whether it is being built, needs a build, or is published. */
+  GraphState graphState() {
+    return graphState;
+  }
+
+  /** Whether {@code graph} is the graph whose persisted copy is certified to be the same graph. */
+  boolean isPersistedGraphSource(final ImmutableGraphIndex graph) {
+    return graph == persistedGraphSource;
+  }
+
+  /** When the resident graph was published, in milliseconds. */
+  long graphPublishedAtMs() {
+    return graphPublishedAtMs;
   }
 
   /** The delta buffer, the count of its resident payloads and their share of the heap (#15592). */
@@ -15666,6 +15688,41 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   long deltaScanWorkForTest() {
     return deltaScanWorkSinceRebuild.get();
+  }
+
+  /** Starts the amortization window of the delta scan again: called by every build, in its {@code finally}. */
+  void resetDeltaScanWork() {
+    deltaScanWorkSinceRebuild.set(0L);
+  }
+
+  /** Clears the cooldown and the streak of a deferred online rebuild: called when a build publishes its graph. */
+  void clearRebuildDeferral() {
+    lastRebuildDeferralMs = 0L;
+    rebuildDeferralStreak.set(0);
+  }
+
+  /** Called by the index under its write lock, when the resident graph has just been swapped for its on-disk twin. */
+  void onResidentGraphDemoted() {
+    demotionFailureLogged = false;
+    rebuildDeferralStreak.set(0); // admitted: a later deferral is a new problem, worth its own WARNING
+  }
+
+  /** Adds the delta-scan budget, the walk cost it is derived from and the amortization figures to {@code stats}. */
+  void populateRebuildPolicyStats(final Map<String, Long> stats) {
+    // The size-independent bound on that scan and the measured walk cost it is derived from (issue #6797).
+    // deltaScanBudget is Long.MAX_VALUE when the policy is off or no search has walked this graph yet, which is
+    // the same thing the engine means by it: nothing here will trigger a rebuild.
+    stats.put("graphWalkVisitedAvg", (long) graphWalkVisited);
+    final int scanBudget = deltaScanBudget();
+    stats.put("deltaScanBudget", scanBudget == Integer.MAX_VALUE ? Long.MAX_VALUE : (long) scanBudget);
+    // The amortization half of the same trigger: how much brute-force work the scans have cost since the last
+    // build, and what the next build is estimated to cost. The trigger needs BOTH the budget above to be
+    // exceeded and the first of these to have reached the second.
+    stats.put("deltaScanWorkSinceRebuild", deltaScanWorkSinceRebuild.get());
+    final ImmutableGraphIndex statsGraph = graphIndex;
+    stats.put("estimatedRebuildWork", statsGraph != null ? estimateRebuildWork(statsGraph.size()) : 0L);
+    stats.put("deltaScanWorkTarget",
+        statsGraph != null ? deltaScanWorkTarget(statsGraph.size(), maxDeltaScanRatio()) : 0L);
   }
 
   /**
