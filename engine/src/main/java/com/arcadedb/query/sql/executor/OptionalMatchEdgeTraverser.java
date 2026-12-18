@@ -77,7 +77,7 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
   /**
    * @param otherHops the other hops the planner walks to bind the same optional node from another node, see
    *                  {@code MatchExecutionPlanner.otherHopsInto}
-   * @param loops     the hops from the optional node to itself, see {@code MatchExecutionPlanner.loopsOn}
+   * @param loops     the hops from the optional node to itself, {@code MatchExecutionPlanner.otherHopsInto} with {@code loops} true
    */
   OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge, final EdgeTraversal[] otherHops,
       final EdgeTraversal[] loops) {
