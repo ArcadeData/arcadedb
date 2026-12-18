@@ -340,8 +340,9 @@ public class InExpression implements BooleanExpression {
   /**
    * Whether the right side is a value whose type Neo4j does not know before the run, given the variables bound to one: a read out of
    * a record, a map or a list, one of those variables, or {@code coalesce}, {@code head}, {@code last}, {@code max}, {@code min}, a
-   * CASE or a {@code +} over such a value (issues #14912, #15406). An allow-list: anything else (a literal, a parameter, a variable bound to either, a function whose
-   * result has one type such as {@code toInteger}) keeps the refusal of a value that is no list, as Neo4j refuses it.
+   * CASE or a {@code +} over such a value (issues #14912, #15406). An allow-list: anything else (a literal, a parameter, a variable
+   * bound to either, a function whose result has one type such as {@code toInteger}) keeps the refusal of a value that is no list, as
+   * Neo4j refuses it.
    *
    * @param values the variables in scope bound to a value whose type is only known at run time
    * @param lists  the variables in scope bound to a list of such values (see {@link #holdsTypedAtRunTime})
