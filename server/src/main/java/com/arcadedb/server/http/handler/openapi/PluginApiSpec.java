@@ -614,9 +614,9 @@ public class PluginApiSpec implements OpenApiContributor {
     peer.addProperty("lagging", SpecBuilders.bool(
         "True when the lag exceeds the configured warning threshold. Absent for the leader's own entry and "
             + "until a health sample exists."));
-    peer.addProperty("replicationRttMs", SpecBuilders.integer(
+    peer.addProperty("replicationRttMs", SpecBuilders.number(
         "Mean replication round-trip time. Absent when no sample exists."));
-    peer.addProperty("replicationRttP99Ms", SpecBuilders.integer(
+    peer.addProperty("replicationRttP99Ms", SpecBuilders.number(
         "99th percentile replication round-trip time. Absent when no sample exists."));
     peer.addProperty("capabilities", SpecBuilders.arrayOf(SpecBuilders.string("Capability token"),
         "Optional wire-format sections this peer can decode, as last observed by the answering node (issue "

@@ -104,7 +104,7 @@ class PqCodesStaleForRebuiltGraphTest extends TestHelper {
         .as("the approximate path must work normally when the pair agrees").isNotEmpty();
 
     // The codes as they stand for THIS graph - the snapshot a rebuild is about to make stale.
-    final LSMVectorIndex.PQCodes staleCodes = index.pqCodesForTest();
+    final VectorProductQuantization.PQCodes staleCodes = index.pqCodesForTest();
     assertThat(staleCodes).as("the fixture must actually have PQ codes to go stale").isNotNull();
     final int staleCount = staleCodes.codes().count();
 
