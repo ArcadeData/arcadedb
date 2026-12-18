@@ -2115,6 +2115,9 @@ function initSidebarPanels() {
     $("#querySidebar").toggleClass("collapsed", !!narrowScreen);
   } else if (savedCollapsed === "true")
     toggleSidebarCollapsed(true);
+  else
+    // a saved "false" opens the panel, also when an earlier narrow login left it collapsed by default
+    $("#querySidebar").removeClass("collapsed");
 }
 
 function switchSidebarPanel(panelName) {

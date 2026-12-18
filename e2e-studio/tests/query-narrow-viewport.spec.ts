@@ -50,7 +50,8 @@ test.describe('Query tab on a narrow screen (#15364)', () => {
     const before = await width(page, '#queryWorkArea');
     await page.locator('#queryIconSidebar .icon-sidebar-btn.active').click();
     await expect(page.locator('#querySidebar')).not.toHaveClass(/collapsed/);
-    expect(await width(page, '#querySidebar')).toBeGreaterThan(100);
+    // the panel opens with a 0.2 s width transition, so retry until it has its width
+    await expect.poll(() => width(page, '#querySidebar')).toBeGreaterThan(100);
     expect(await width(page, '#queryWorkArea')).toBe(before);
   });
 });
