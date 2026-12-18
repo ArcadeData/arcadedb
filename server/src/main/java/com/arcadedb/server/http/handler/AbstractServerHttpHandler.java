@@ -60,6 +60,7 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -1764,8 +1765,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // A value a declared constraint refuses - NOT NULL, a MAX, a REGEXP - or that a listener vetoed (RecordVetoedException):
     // the request is refused, the server is fine. It answered 500 "Internal error" with a stack trace in the log, since no arm
     // named the type (issue #11314). The constraint goes in exceptionArgs, so the Java client rebuilds the kind, and in the
-    // label, which survives production mode where 'detail' is concealed
-    final ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    // label, which survives production mode where 'detail' is concealed. Searched down the whole chain when the classifier finds one
+    // there, as the duplicated key above is: a CREATE INDEX over a stored value too big for an index page fails with it under the
+    // index builder's IndexException and the commit wrapper, and answered 500 while gRPC answered INVALID_ARGUMENT (issue #14927)
+    ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    if (invalid == null && ErrorCategory.of(e) == ErrorCategory.VALIDATION)
+      invalid = CauseChain.find(e, ValidationException.class);
     if (invalid != null) {
       final ValidationException.Kind kind = invalid.getKind();
       return new ErrorClassification(400, kind != null ? "Constraint violated (" + kind.name() + ")" : "Validation error", invalid,
@@ -2155,6 +2160,28 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Removes the {@code arcadedb.http.requests} timers of a dropped database, from the cache and from the registries: nothing else
+   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. A
+   * database created again under the name registers its timers again.
+   * <p>
+   * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
+   * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
+   * {@link #UNKNOWN_DB_TAG}: {@link #databaseTag} asks whether the database is there right before the timer is resolved, and
+   * {@link #httpRequestTimer} refuses, on a miss, the name of a request that asked a moment before the drop and resolves its
+   * timer a moment after, by the rule the two other caches follow ({@link DroppedDatabaseMetrics#isDropped}).
+   */
+  public static void removeDatabaseTimers(final String database) {
+    if (DroppedDatabaseMetrics.isReservedDbTag(database))
+      return;
+    HTTP_REQUEST_TIMERS.values().removeIf(timer -> {
+      if (!database.equals(timer.getId().getTag("db")))
+        return false;
+      Metrics.globalRegistry.remove(timer);
+      return true;
+    });
+  }
+
+  /**
    * Returns the bounded {@code method} tag for a request: the method itself when it is one of the standard HTTP
    * methods, {@link #OTHER_METHOD_TAG} for any other token. Idempotent. Package-private for direct unit testing.
    */
@@ -2185,6 +2212,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (cached != null)
       return cached;
 
+    // The late sample of a request that was tagged with its database right before the database was dropped (issue #15083): it
+    // is counted as databaseTag would have tagged it a moment later. The reserved values are never dropped names, so this
+    // recurses once.
+    if (DroppedDatabaseMetrics.isDropped(db, null))
+      return httpRequestTimer(method, path, status, UNKNOWN_DB_TAG);
+
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
     if (HTTP_REQUEST_TIMERS.size() >= MAX_HTTP_REQUEST_TIMERS && !OVERFLOW_DB_TAG.equals(db))
       return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
@@ -2205,8 +2238,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * (e.g. {@code /command/{database}}) resolved by the Undertow routing handler, never the raw URI
    * carrying the concrete database name. All {@code /api/v1/*} routes (including fixed ones such as
    * {@code /ready} and {@code /server}) are registered through a {@code RoutingHandler}, which always
-   * attaches a {@link PathTemplateMatch}; only prefix/fallback traffic (the Studio {@code /} static
-   * handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
+   * attaches a {@link PathTemplateMatch}. A route a plugin declares through {@code PluginRoutes} is reached
+   * through the outer path handler instead, so its {@code MethodRestrictedHandler} attaches the path the route
+   * was declared at, never the requested one (issue #15089). Only prefix/fallback traffic (the Studio {@code /}
+   * static handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
    * is collapsed to the constant {@link #UNMATCHED_PATH_TAG} to keep the meter cardinality bounded and
    * avoid a heap-growth DoS driven by arbitrary URIs (issue #5025). Package-private for direct unit testing.
    */

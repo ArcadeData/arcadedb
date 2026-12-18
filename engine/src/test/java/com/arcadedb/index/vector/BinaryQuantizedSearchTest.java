@@ -261,8 +261,8 @@ class BinaryQuantizedSearchTest {
         assertThat(hits.getFirst().getSecond()).isCloseTo(0f, within(1e-5f));
       }
 
-      assertThat(index.getSearchBinaryCodes().size()).isGreaterThan(0);
-      assertThat(index.getSearchVectorCache().size()).isZero();
+      assertThat(index.searchCaches().getSearchBinaryCodes().size()).isGreaterThan(0);
+      assertThat(index.searchCaches().getSearchVectorCache().size()).isZero();
     }
 
     /**
