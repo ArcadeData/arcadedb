@@ -54,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -1717,6 +1718,31 @@ class VectorBuildMemoryTest {
             .as("with no certified twin there is nothing to swap in, and guessing one would serve wrong ordinals")
             .isFalse();
         assertThat(index.getGraphIndex()).isInstanceOf(OnHeapGraphIndex.class);
+      });
+    }
+
+    @Test
+    void aDemotionDropsTheCertifiedTwinAndThePooledSearchers() {
+      withIndex(index -> {
+        final Sizes sizes = sizesOf(index);
+        assertThat(index.persistedGraphSourceForTest()).as("precondition").isSameAs(index.getGraphIndex());
+        assertThat(index.getStats().get("pooledGraphSearchers")).as("precondition: the fixture's search left a searcher").isPositive();
+        assertThat(index.admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true)).isTrue();
+        assertThat(index.persistedGraphSourceForTest()).as("nothing keeps the on-heap graph reachable (#12380)").isNull();
+        assertThat(index.getStats().get("pooledGraphSearchers")).as("no searcher holds the old graph").isZero();
+      });
+    }
+
+    @Test
+    void aDemotionStartsANewDeferralStreak() {
+      withIndex(index -> {
+        final Sizes sizes = sizesOf(index);
+        try (final VectorRebuildPolicyTest.IndexLogCapture log = new VectorRebuildPolicyTest.IndexLogCapture()) {
+          assertThat(index.admitOnlineRebuild(0L, 0L, true)).isFalse();
+          assertThat(index.admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true)).isTrue();
+          assertThat(index.admitOnlineRebuild(0L, 0L, true)).isFalse();
+          assertThat(log.levelsOf("Deferring the graph rebuild")).containsExactly(Level.WARNING, Level.WARNING);
+        }
       });
     }
 
