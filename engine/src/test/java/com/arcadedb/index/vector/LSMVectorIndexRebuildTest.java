@@ -752,7 +752,7 @@ class LSMVectorIndexRebuildTest extends TestHelper {
     stuckThread.setDaemon(true);
     stuckThread.start();
 
-    lsmIndex.installAsyncRebuildThreadForTest(stuckThread);
+    lsmIndex.rebuildScheduler().installAsyncRebuildThreadForTest(stuckThread);
 
     final String expectedIndexName = indexName(lsmIndex);
 

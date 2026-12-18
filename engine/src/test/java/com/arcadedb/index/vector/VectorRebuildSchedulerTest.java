@@ -118,11 +118,11 @@ class VectorRebuildSchedulerTest extends TestHelper {
     final long builds = stat(index, "graphRebuildCount");
     try (final IndexLogCapture log = new IndexLogCapture(); final PausedBuild build = new PausedBuild(true)) {
       index.setAfterBuildPoolTakenForTest(build);
-      index.startAsyncGraphRebuild();
+      index.rebuildScheduler().startAsyncGraphRebuild();
       assertThat(build.awaitReached(BUILDS)).as("the async rebuild reaches the build").isTrue();
 
       for (int i = 0; i < 3; i++)
-        index.startAsyncGraphRebuild();
+        index.rebuildScheduler().startAsyncGraphRebuild();
 
       assertThat(liveThreads("VectorIndex-AsyncRebuild-" + index.getName())).hasSize(1);
       assertThat(log.levelsOf("Starting async graph rebuild")).hasSize(1);
@@ -209,7 +209,7 @@ class VectorRebuildSchedulerTest extends TestHelper {
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 3_000);
     try (final IndexLogCapture log = new IndexLogCapture()) {
       insert(database, 1);
-      assertThat(index.armedInactivityTaskForTest()).as("precondition: the first write arms the timer").isNotNull();
+      assertThat(index.rebuildScheduler().armedInactivityTaskForTest()).as("precondition: the first write arms the timer").isNotNull();
       // Arranges the order only: the second write lands half way through the window, so the task fires early
       Thread.sleep(1_500);
       insert(database, 1);
