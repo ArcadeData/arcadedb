@@ -588,11 +588,20 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    * Every value is checked before the first one is set. A value that is refused is handed to {@code onRefused} with its key and
    * the refusal, and the others are set unless the handler throws; without a handler the refusal is thrown. A refusal that is
    * thrown leaves the custom values as they were.
+   * <p>
+   * A refusal of the whole change (the schema permission, the schema frame that publishes it) is handed to {@code onRefused} for
+   * every key it takes, as {@link #setCustomValue} called on each entry would have refused each of them: the schema load restores
+   * every other attribute of the property and keeps these values as read (issue #11301), instead of losing the property.
    *
    * @param onRefused takes each refused value, or {@code null} to have the first refusal thrown
    */
   public void setCustomValues(final Map<String, Object> values, final BiConsumer<String, RuntimeException> onRefused) {
-    checkForSchemaMutation();
+    try {
+      checkForSchemaMutation();
+    } catch (final RuntimeException e) {
+      refuseAll(values.keySet(), e, onRefused);
+      return;
+    }
     // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
     final boolean checkNesting = !owner.getSchema().getEmbedded().isReadingFromFile();
 
@@ -633,11 +642,25 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       }
 
     if (changed)
-      owner.getSchema().getEmbedded().recordFileChanges(() -> {
-        replaceCustomValues(accepted);
-        return null;
-      });
+      try {
+        owner.getSchema().getEmbedded().recordFileChanges(() -> {
+          replaceCustomValues(accepted);
+          return null;
+        });
+      } catch (final RuntimeException e) {
+        refuseAll(accepted.keySet(), e, onRefused);
+        return;
+      }
     forgetUnrestoredCustomValues(accepted.keySet());
+  }
+
+  /** Throws {@code refusal} without a handler, otherwise hands it to {@code onRefused} once per key of {@code keys}. */
+  private static void refuseAll(final Set<String> keys, final RuntimeException refusal,
+      final BiConsumer<String, RuntimeException> onRefused) {
+    if (onRefused == null)
+      throw refusal;
+    for (final String key : keys)
+      onRefused.accept(key, refusal);
   }
 
   /**

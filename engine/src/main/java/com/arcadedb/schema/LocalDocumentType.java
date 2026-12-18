@@ -4169,14 +4169,7 @@ public class LocalDocumentType implements DocumentType {
     if (values.isEmpty())
       return;
     recordFileChanges(() -> {
-      final Map<String, Object> copy = HashMap.newHashMap(custom.size() + values.size());
-      copy.putAll(custom);
-      for (final Map.Entry<String, Object> entry : values.entrySet())
-        if (entry.getValue() == null)
-          copy.remove(entry.getKey());
-        else
-          copy.put(entry.getKey(), entry.getValue());
-      custom = Collections.unmodifiableMap(copy);
+      custom = AbstractProperty.withCustomValues(custom, values);
       return null;
     });
   }

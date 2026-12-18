@@ -180,7 +180,8 @@ public interface DocumentType {
    * <p>
    * The custom values are one step: all of them are checked, each refused one handed to {@code onRefusedAttribute}, before the
    * accepted ones are set together ({@link LocalProperty#setCustomValues}, issue #14831). A handler therefore sees the property
-   * without any of the custom values of {@code prop}, and one that throws leaves the property without them.
+   * without any of the custom values of {@code prop}, and one that throws leaves the property without them. A refusal of the whole
+   * step (the schema permission, the schema frame) is handed to it once per custom value, as {@code "custom.<key>"}.
    */
   default Property createProperty(final String propName, final JSONObject prop,
       final BiConsumer<String, RuntimeException> onRefusedAttribute) {

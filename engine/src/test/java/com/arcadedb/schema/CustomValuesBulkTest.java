@@ -21,6 +21,7 @@ package com.arcadedb.schema;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.StallAwareStopwatch;
 
 import org.junit.jupiter.api.Test;
@@ -96,6 +97,73 @@ class CustomValuesBulkTest extends TestHelper {
     assertThat(property.getCustomKeys()).hasSize(LARGE);
     for (int i = 0; i < LARGE; i++)
       assertThat(property.getCustomValue("k" + i)).isEqualTo(i);
+  }
+
+  @Test
+  void alterTypeCostsTheNumberOfItsCustomItems() {
+    database.getSchema().createDocumentType("Warm0");
+    database.getSchema().createDocumentType("Warm1");
+    database.getSchema().createDocumentType("Small");
+    database.getSchema().createDocumentType("Large");
+    database.command("sql", alterType("Warm0", SMALL)).close();
+    database.command("sql", alterType("Warm1", SMALL)).close();
+
+    final String small = alterType("Small", SMALL);
+    final String large = alterType("Large", LARGE);
+
+    final StallAwareStopwatch smallWatch = StallAwareStopwatch.start();
+    database.command("sql", small).close();
+    final long smallMs = smallWatch.effectiveMs();
+
+    final StallAwareStopwatch largeWatch = StallAwareStopwatch.start();
+    database.command("sql", large).close();
+    largeWatch.assertStayedUnder(GROWTH_BOUND * Math.max(smallMs, FLOOR_MS), CLAIM);
+
+    final DocumentType type = database.getSchema().getType("Large");
+    assertThat(type.getCustomKeys()).hasSize(LARGE);
+    for (int i = 0; i < LARGE; i++)
+      assertThat(type.getCustomValue("k" + i)).isEqualTo(i);
+  }
+
+  @Test
+  void alterTypeAppliesItsCustomItemsInTheOrderWrittenAroundTheOtherItems() {
+    database.getSchema().createDocumentType("T").setCustomValue("removed", "r");
+
+    database.command("sql",
+        "ALTER TYPE T CUSTOM a = 1, CUSTOM b = 2, CUSTOM a = 3, NAME T2, CUSTOM removed = null, CUSTOM c = 4, CUSTOM c = null, CUSTOM d = 5")
+        .close();
+
+    final DocumentType type = database.getSchema().getType("T2");
+    assertThat(customOf(type)).containsOnly(Map.entry("a", 3), Map.entry("b", 2), Map.entry("d", 5));
+
+    reopenDatabase();
+    assertThat(database.getSchema().getType("T2").getCustomKeys()).containsExactlyInAnyOrder("a", "b", "d");
+  }
+
+  @Test
+  void aRefusedCustomItemOfAlterTypeLeavesTheCustomItemsBesideItUnset() {
+    database.getSchema().createDocumentType("T");
+
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE T CUSTOM a = 1, CUSTOM nested = :deep, CUSTOM b = 2",
+        Map.of("deep", tooDeep()))).isInstanceOf(SchemaException.class).hasMessageContaining("nested");
+    assertThat(database.getSchema().getType("T").getCustomKeys()).isEmpty();
+  }
+
+  /**
+   * The schema load creates a property from its JSON definition with a handler that keeps what cannot be restored (#11301): each
+   * refused custom value still reaches it by its key, and the others are set.
+   */
+  @Test
+  void createPropertyFromJsonHandsEachRefusedCustomValueToItsHandler() {
+    final DocumentType type = database.getSchema().createDocumentType("T");
+    final JSONObject definition = new JSONObject().put("type", "STRING")
+        .put("custom", new JSONObject().put("a", 1).put("nested", tooDeep()).put("b", 2));
+
+    final List<String> reported = new ArrayList<>();
+    final Property property = type.createProperty("p", definition, (attribute, refusal) -> reported.add(attribute));
+
+    assertThat(reported).containsExactly("custom.nested");
+    assertThat(property.getCustomKeys()).containsExactlyInAnyOrder("a", "b");
   }
 
   @Test
@@ -221,6 +289,16 @@ class CustomValuesBulkTest extends TestHelper {
 
   private static String createProperty(final String name, final int values) {
     return custom(new StringBuilder("CREATE PROPERTY T.").append(name).append(" STRING"), values);
+  }
+
+  private static String alterType(final String name, final int values) {
+    final StringBuilder statement = new StringBuilder("ALTER TYPE ").append(name).append(' ');
+    for (int i = 0; i < values; i++) {
+      if (i > 0)
+        statement.append(", ");
+      statement.append("CUSTOM k").append(i).append(" = ").append(i);
+    }
+    return statement.toString();
   }
 
   private static String custom(final StringBuilder statement, final int values) {
