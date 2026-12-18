@@ -49,9 +49,7 @@ import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.ConcurrentModificationException;
-import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
-import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.QueryTerminatedException;
@@ -436,6 +434,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
   // The search caches, the pool of graph searchers and their share of the heap (#15592).
   private final VectorSearchCaches searchCaches;
+  private final VectorDeltaBuffer  deltaBuffer;
 
   // Async graph rebuild support (issue #3679): when mutations reach the configured threshold,
   // the graph is rebuilt in a background daemon thread and hot-swapped when ready.
@@ -512,8 +511,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   /** {@link ForkJoinPool} rejects anything above this, so a configured graph-build width is clamped to it. */
   private static final int MAX_GRAPH_BUILD_PARALLELISM = 0x7fff;
 
-  // Delta vectors inserted since last graph build, cached in RAM for brute-force scan during search.
-  // Writers (put/remove/rebuild) hold write lock; readers (search) take a volatile snapshot.
   /**
    * Package-private rather than private so {@link VectorIndexReplayUndo} can hold the entries a rolled back
    * replay's deletes dropped from the buffer (issue #7931).
@@ -546,8 +543,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       this.vector = vector;
     }
   }
-
-  private volatile List<DeltaVectorEntry> deltaVectors = new ArrayList<>();
 
   // Run by a full rebuild between reading the live set from the pages and publishing it, so a test can commit in between
   private volatile Runnable afterLiveSetReadForTest;
@@ -589,12 +584,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private boolean removedDuringRebuildOverflowed;
 
   /**
-   * How many entries of {@link #deltaVectors} are currently holding their payload, i.e. what the buffer costs the
-   * heap. Not derivable from the buffer size, which counts entries whose payload was declined too.
-   */
-  private final AtomicInteger deltaResidentPayloads = new AtomicInteger();
-
-  /**
    * The replicated entries being applied on this node that carry pages of this index (issue #13369): from before the first page
    * of the entry is written until the last one is published, see {@link #hasReplicatedApplyInFlight()}.
    */
@@ -623,30 +612,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * serves every page instead of an allocation per page on the replication path.
    */
   private final IntHashSet replicatedPageSeenIds = new IntHashSet();
-
-  /**
-   * What {@link #deltaResidentPayloads} costs the heap, as charged to the ledger the vector indexes of the database
-   * share (issue #12379). Moves with the counter, under the same write lock, until the index stops being the
-   * schema's: {@link #releaseBackgroundResources()} and {@link #onSuperseded()} close it.
-   */
-  private final VectorDeltaPayloadLedger.Account deltaPayloadAccount = new VectorDeltaPayloadLedger.Account();
-
-  /**
-   * The two terms a buffered payload is admitted against, and when they were computed.
-   *
-   * @param ownLimit    payloads this index may hold itself: an explicit {@code deltaCacheSize}, or
-   *                    {@link Integer#MAX_VALUE} when only the heap share bounds it
-   * @param sharedBytes heap the vector indexes of the database may hold in payloads together, or
-   *                    {@link VectorDeltaPayloadLedger#NO_SHARED_BUDGET} when the size is explicit
-   */
-  private record DeltaPayloadBudget(int ownLimit, long sharedBytes, long computedAtMs) {
-  }
-
-  /** Cached answer of {@link #computeDeltaPayloadBudget}. */
-  private volatile DeltaPayloadBudget deltaPayloadBudget;
-
-  /** How long a computed delta payload budget is reused before the heap is measured again. */
-  private static final long DELTA_PAYLOAD_CAPACITY_TTL_MS = 1_000L;
 
   /**
    * Ordinals of the RESIDENT graph that no path from its entry node reaches (issue #5615), or {@code null} when
@@ -1251,14 +1216,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // search nor the next build, which carries codes over by vector id (issue #10847), reads them by the new ids
     productQuantization.unbindCodesNotLaidOutBy(ordinalToVectorId);
 
-    final List<DeltaVectorEntry> renumberedDelta = new ArrayList<>(deltaVectors.size());
-    for (final DeltaVectorEntry entry : deltaVectors) {
-      final int newId = Arrays.binarySearch(oldVectorIds, entry.vectorId);
-      if (newId >= 0)
-        renumberedDelta.add(new DeltaVectorEntry(newId, entry.rid, entry.vector));
-    }
-    deltaVectors = renumberedDelta;
-    recountDeltaResidentPayloads();
+    deltaBuffer.renumberDeltaEntries(oldVectorIds);
   }
 
   /**
@@ -1582,6 +1540,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   public LSMVectorIndex(final DatabaseInternal database, final String name, final String filePath,
       final ComponentFile.MODE mode, final int pageSize, final LSMVectorIndexMetadata metadata) {
     this.searchCaches = new VectorSearchCaches(this);
+    this.deltaBuffer = new VectorDeltaBuffer(this);
     try {
       this.indexName = name;
 
@@ -1635,6 +1594,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   protected LSMVectorIndex(final DatabaseInternal database, final String name, final String filePath, final int id,
       final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
     this.searchCaches = new VectorSearchCaches(this);
+    this.deltaBuffer = new VectorDeltaBuffer(this);
     this.indexName = name;
 
     this.metadata = new LSMVectorIndexMetadata(null, new String[0], -1);
@@ -2678,7 +2638,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         this.graphUnreachableOrdinals = unreachableOrdinals;
         this.ordinalToVectorId = rebuiltOrdinalToVectorId;
         // Appended, never counted as mutations and never promoting graphState - see readUnreachableEntries().
-        queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
+        queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
         if (graphState == GraphState.LOADING)
           this.graphState = GraphState.IMMUTABLE;
         // else: a concurrent put()/putBatch()/remove() already advanced graphState to MUTABLE while
@@ -2950,7 +2910,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       this.persistedGraphSource = null;
       this.graphUnreachableOrdinals = unreachableOrdinals;
       this.ordinalToVectorId = mapVectorIds;
-      queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
+      queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
       if (deadOrdinals > 0) {
         // What the graph owes, made visible to the policies that already decide when to pay it - which all read
         // mutationsSinceSerialize, and all of which rebuildGraphBeforeSearch() gates on MUTABLE. IMMUTABLE here
@@ -3074,13 +3034,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * not to protect the read.
    * <p>
    * The vectors past {@code graphSize} are not yet in the graph, and for a session that is only now discovering
-   * them on reopen they are not in {@link #deltaVectors} either: that buffer is in-memory only (issue #3722).
+   * them on reopen they are not in {@link VectorDeltaBuffer#deltaVectors} either: that buffer is in-memory only (issue #3722).
    * Queuing them here - the same re-queue {@link #buildGraphFromScratch()} performs for a node its own build left
    * unreachable - is what keeps every live vector searchable immediately through the ordinary delta scan, rather
    * than trading this fix's latency win for a window where they silently do not come back.
    * <p>
    * A session that WROTE before it searched (issue #6772) reaches this method with some of that gap already in
-   * {@link #deltaVectors} - its own writes, which went into the location index as well - so the gap is filtered
+   * {@link VectorDeltaBuffer#deltaVectors} - its own writes, which went into the location index as well - so the gap is filtered
    * against the buffer twice: once before the read, to avoid fetching back from disk what is already in memory,
    * and once under the publish lock, to catch anything a concurrent writer queued while the read ran unlocked.
    *
@@ -3119,11 +3079,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final IntHashSet alreadyQueued;
       lock.readLock().lock();
       try {
-        // Sized in TABLE SLOTS, not elements: IntHashSet resizes at a 0.75 load factor, so handing it the
-        // element count alone would guarantee one rehash of the whole table on the way in.
-        alreadyQueued = new IntHashSet(deltaVectors.size() * 4 / 3 + 1);
-        for (final DeltaVectorEntry entry : deltaVectors)
-          alreadyQueued.add(entry.vectorId);
+        alreadyQueued = deltaBuffer.queuedDeltaVectorIds();
       } finally {
         lock.readLock().unlock();
       }
@@ -3184,8 +3140,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         this.persistedGraphSource = null;
         this.graphUnreachableOrdinals = candidate.unreachableOrdinals();
         this.ordinalToVectorId = graphOrdinalToVectorId;
-        queuedIntoDelta = appendToDeltaBuffer(gapEntries);
-        queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
+        queuedIntoDelta = deltaBuffer.appendToDeltaBuffer(gapEntries);
+        queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
         this.graphState = GraphState.MUTABLE;
         // Only the gap counts as pending work. A node the persisted graph leaves unreachable is not a mutation -
         // it is already in that graph, a rebuild does not remove it, and counting it would let an index whose last
@@ -3262,7 +3218,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * WITHOUT {@link #lock}'s write lock, exactly like the gap read it was extracted from - holding it here would
    * stall every reader and writer of this index for the duration. The entries are returned rather than appended for
    * the same reason: the append is the only part that needs the lock, and it is
-   * {@link #appendToDeltaBuffer(List)}'s job.
+   * {@link VectorDeltaBuffer#appendToDeltaBuffer(List)}'s job.
    *
    * @param vectorIdsAscending vector ids to read, ascending - the order {@link #snapshotOf} assumes
    * @param vectorProp         the vector property name, for the document-read fallback
@@ -3298,34 +3254,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
-   * Appends the entries the buffer does not already hold. <b>The caller must hold {@link #lock}'s write lock.</b>
-   * <p>
-   * The membership test is made against the buffer as it stands NOW, not only against a snapshot taken before the
-   * unlocked read that produced {@code entries}: a concurrent {@code put()} could have queued one of these ids
-   * meanwhile, and queuing it twice would score the same vector twice in every delta scan (issue #6772).
-   *
-   * @return how many entries were actually added
-   */
-  private int appendToDeltaBuffer(final List<DeltaVectorEntry> entries) {
-    if (entries.isEmpty())
-      return 0;
-
-    // Sized in TABLE SLOTS, not elements: IntHashSet resizes at a 0.75 load factor, so handing it the element
-    // count alone would guarantee one rehash of the whole table on the way in.
-    final IntHashSet queued = new IntHashSet((deltaVectors.size() + entries.size()) * 4 / 3 + 1);
-    for (final DeltaVectorEntry entry : deltaVectors)
-      queued.add(entry.vectorId);
-
-    int added = 0;
-    for (final DeltaVectorEntry entry : entries)
-      if (queued.add(entry.vectorId)) {
-        queueDeltaEntry(entry);
-        added++;
-      }
-    return added;
-  }
-
-  /**
    * Reads the vectors of a loaded graph's unreachable ordinals, ready to be queued into the delta buffer so this
    * session serves them exactly the way the session that built the graph did (issue #7190).
    * <p>
@@ -3333,7 +3261,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * part that needs {@link #lock}'s write lock, and doing it in the same write lock that publishes the graph is what
    * keeps a search from ever seeing that graph without the entries which complete it.
    * <p>
-   * The caller must append these with {@link #appendToDeltaBuffer(List)} and touch neither
+   * The caller must append these with {@link VectorDeltaBuffer#appendToDeltaBuffer(List)} and touch neither
    * {@code mutationsSinceSerialize} nor {@link #graphState} on their account: those nodes are not pending work. They
    * are already in the graph on disk, a rebuild does not remove them - a Vamana build orphans a fresh set - and
    * treating them as mutations would make an index whose last build orphaned one node rebuild itself on every open,
@@ -3360,9 +3288,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     final IntHashSet alreadyQueued;
     lock.readLock().lock();
     try {
-      alreadyQueued = new IntHashSet(deltaVectors.size() * 4 / 3 + 1);
-      for (final DeltaVectorEntry entry : deltaVectors)
-        alreadyQueued.add(entry.vectorId);
+      alreadyQueued = deltaBuffer.queuedDeltaVectorIds();
     } finally {
       lock.readLock().unlock();
     }
@@ -4430,13 +4356,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // sections can append an entry this map misses, and the validation then reads that vector back instead of
         // finding it here; it can delete one, and the validation finds the id tombstoned and skips it. Neither
         // changes what the build produces - only how it got there.
-        deltaSnapshotById = new HashMap<>(deltaVectors.size() * 4 / 3 + 1);
+        deltaSnapshotById = new HashMap<>(deltaBuffer.deltaSize() * 4 / 3 + 1);
         lock.readLock().lock();
         try {
           // Only the entries that still carry a payload: this map exists to save the validation below a record read
           // it can perform perfectly well itself, so reading a declined payload back from the pages here would move
           // the read rather than avoid it, and would do it for every buffered vector instead of on demand.
-          for (final DeltaVectorEntry e : deltaVectors)
+          for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
             if (e.vector != null)
               deltaSnapshotById.put(e.vectorId, e.vector);
         } finally {
@@ -4640,7 +4566,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // keep its last full graph resident for the life of the index object.
           searchCaches.releasePooledSearchers();
           mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
-          this.graphState = deltaVectors.isEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
+          this.graphState = deltaBuffer.isDeltaEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
         } finally {
           lock.writeLock().unlock();
         }
@@ -5026,7 +4952,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // not kept: the delta scan would score it as NaN, which is why the graph leaves it out in the first place.
         final VectorLocationIndex liveLocations = vectorIndex();
         final List<DeltaVectorEntry> remaining = new ArrayList<>();
-        for (final DeltaVectorEntry e : deltaVectors)
+        for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
           if (e.vectorId >= deltaSnapshotId || (e.vector != null && Arrays.binarySearch(finalActiveVectorIds, e.vectorId) < 0
               && liveLocations.isLive(e.vectorId) && e.vector.length() == metadata.dimensions && !isUnscorable(e.vector)))
             remaining.add(e);
@@ -5047,10 +4973,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // stale-prefix gap. It is also the worst of the three to leave uncapped: a Vamana build orphans a FRESH
         // set every time, so this count does not converge downwards (issue #7190), and on a corpus that keeps
         // re-triggering rebuilds it would keep adding full payloads to a buffer nothing else was allowed to grow.
-        this.deltaVectors = remaining;
-        recountDeltaResidentPayloads();
+        deltaBuffer.replaceDeltaEntries(remaining);
         for (final DeltaVectorEntry unreachable : unreachableEntries)
-          queueDeltaEntry(unreachable);
+          deltaBuffer.queueDeltaEntry(unreachable);
 
         // Subtract only mutations present at build start, preserving concurrent ones
         mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
@@ -5212,7 +5137,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
                   // holds it as firmly as the field did (issue #12380): hand it back now, as the publication does for the
                   // generation before it
                   searchCaches.releasePooledSearchers();
-                  if (deltaVectors.isEmpty())
+                  if (deltaBuffer.isDeltaEmpty())
                     this.graphState = GraphState.IMMUTABLE;
                 } finally {
                   lock.writeLock().unlock();
@@ -6371,7 +6296,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // each vector twice and the heap gate refused, or cut the cache of, a build that fits (issue #14514).
     // The buffer is read FIRST: what it held then is located by the time the located count is read, so a batch landing between
     // the two reads is counted. A delete in that window only lowers the count, as it lowers what the build walks.
-    final long delta = Math.max(deltaVectors.size(), 0);
+    final long delta = Math.max(deltaBuffer.deltaSize(), 0);
     final long scope = Math.max(Math.max(vectorIndex().size(), 0), delta);
     return (int) Math.min(scope, Integer.MAX_VALUE);
   }
@@ -7239,248 +7164,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
   // ========== QUANTIZATION HELPER METHODS ==========
 
-  /**
-   * Appends one entry to the delta buffer, dropping its payload when the buffer's heap budget cannot afford to
-   * keep it (issue #7357), and charging the accounting for what it actually kept.
-   * <b>The caller must hold {@link #lock}'s write lock</b>, which is what makes the read-then-increment below
-   * safe: every path that queues an entry already holds it, and every path that drains the buffer takes it too.
-   * <p>
-   * The single door in, and the single place the budget is applied. It was briefly two - a {@code
-   * retainDeltaPayload()} consulted by {@code put()}/{@code putBatch()} before constructing the entry, plus this
-   * counting the result - and the split had a hole in it (PR #7360 review): {@link #readDeltaEntriesFor} builds
-   * entries with full payloads for the two paths that RE-QUEUE vectors rather than write them, the stale prefix's
-   * gap ({@link #reuseStalePrefixGraph}) and the unreachable-ordinal re-queue, and neither went past the gate. The
-   * gap is "everything written since the persisted graph was built", which on a session reopened after an
-   * interrupted load is the whole load - so the one arrival that most needed the bound was the one exempt from it.
-   * A budget enforced at the door cannot be walked around by a producer added later.
-   * <p>
-   * Declining is always safe and never loses a vector: every entry reaching here has its vector on disk already -
-   * {@code put()} persists before it queues, and a re-queued entry was read off the pages to begin with - so
-   * {@link #deltaVectorOf} can read it again. The cost of declining is a page read per scored entry per query,
-   * which is why the budget is heap-relative rather than a flat count: an index whose whole buffer fits keeps
-   * behaving exactly as it did before this existed.
-   *
-   * @param entry the entry to append
-   */
-  private void queueDeltaEntry(final DeltaVectorEntry entry) {
-    // Asserted rather than merely documented: the invariant is invisible from the call site, and a future caller
-    // that appends without the lock would not fail here - it would corrupt the accounting quietly, which is the
-    // kind of bug this counter exists to prevent (PR #7360 review).
-    //
-    // An assertion and not a hard check because this runs once per written record, and because the audience for it
-    // is the test suite rather than production: Surefire sets enableAssertions by default, so every `mvn test` run
-    // of this repository executes with -ea and a caller added without the lock trips here before it can ship. A
-    // production JVM without -ea would not, which is the accepted trade - the alternative is a lock-state read on
-    // the hot path of every insert, to guard against a mistake that only a code change can introduce.
-    assert lock.isWriteLockedByCurrentThread() : "queueDeltaEntry() without the write lock";
-
-    // A vector this index cannot score stays out of the buffer as the graph build leaves it out of the graph (issue #11635): the
-    // float cosine scores a squared norm below 2^-63 as -Infinity, so the vector would be the nearest to every query
-    if (entry.vector != null && isUnscorable(entry.vector))
-      return;
-
-    DeltaVectorEntry queued = entry;
-    if (entry.vector != null && !admitDeltaPayload())
-      // Re-wrapped rather than mutated, so the entry stays immutable and safe to publish to the lock-free readers
-      // of the buffer. Allocated only on the over-budget path, where it replaces a `dimensions * 4` byte retention
-      // with a 32-byte object - the trade is decisively in its favour exactly when it is made.
-      queued = new DeltaVectorEntry(entry.vectorId, entry.rid, null);
-
-    deltaVectors.add(queued);
-    if (queued.vector != null)
-      // Already charged to the ledger by admitDeltaPayload()
-      deltaResidentPayloads.incrementAndGet();
-  }
-
-  /**
-   * Whether one more buffered payload may stay on the heap: this index is under its own limit, and the room is
-   * reserved in the ledger the vector indexes of the database share (issue #12379). Reserving, rather than comparing
-   * against a figure computed a moment ago, is what makes the heap share a bound on all of them together: the room
-   * that is left is handed out once, however many indexes are filling at the same time.
-   * <b>The caller must hold {@link #lock}'s write lock.</b>
-   */
-  private boolean admitDeltaPayload() {
-    final DeltaPayloadBudget budget = deltaPayloadBudget();
-    if (deltaResidentPayloads.get() >= budget.ownLimit)
-      return false;
-    return deltaPayloadAccount.tryCharge(deltaPayloadLedger(), VectorHeapBudget.bytesPerCachedVector(metadata.dimensions),
-        budget.sharedBytes);
-  }
-
-  /**
-   * Records that {@code payloads} buffered payloads were added (positive) or left (negative) without going through
-   * {@link #queueDeltaEntry}, and charges the shared ledger accordingly. Unconditional: an entry put back was
-   * admitted before, and one that left frees its room. <b>The caller must hold {@link #lock}'s write lock.</b>
-   */
-  private void deltaResidentPayloadsChanged(final int payloads) {
-    chargeDeltaResidentPayloads(deltaResidentPayloads.addAndGet(payloads));
-  }
-
-  /**
-   * Recomputes {@link #deltaResidentPayloads} from the buffer, after a rebuild has replaced it wholesale.
-   * <b>The caller must hold {@link #lock}'s write lock.</b>
-   */
-  private void recountDeltaResidentPayloads() {
-    assert lock.isWriteLockedByCurrentThread() : "recountDeltaResidentPayloads() without the write lock";
-    int resident = 0;
-    for (final DeltaVectorEntry e : deltaVectors)
-      if (e.vector != null)
-        resident++;
-    deltaResidentPayloads.set(resident);
-    chargeDeltaResidentPayloads(resident);
-  }
-
-  private void chargeDeltaResidentPayloads(final int resident) {
-    deltaPayloadAccount.set(deltaPayloadLedger(), resident * VectorHeapBudget.bytesPerCachedVector(metadata.dimensions));
-  }
-
-  /** The ledger the vector indexes of this index's database charge their buffered payloads to (issue #12379). */
-  private VectorDeltaPayloadLedger deltaPayloadLedger() {
-    // Not through getSchema(), which refuses a closed or fenced database: a rebuild that finishes while the database
-    // closes still recounts its buffer, and the statistics are read after the close
-    return ((LocalDatabase) mutable.getDatabase().getEmbedded()).getVectorDeltaPayloadLedger();
-  }
-
-  /**
-   * The terms a buffered payload is admitted against, cached for {@value #DELTA_PAYLOAD_CAPACITY_TTL_MS} ms.
-   * <p>
-   * Re-measuring the heap on every insert is not affordable on a path that runs once per written record, and
-   * caching it forever is not correct either - the budget has to fall when a rebuild starts holding the old
-   * graph alongside the new one, which is precisely when the buffer must stop growing. A one-second window is
-   * short next to how long it takes an ingest to fill a budget and long next to the cost of measuring it.
-   * <p>
-   * Only the BUDGET is cached. What the indexes already hold of it is read from the ledger at every admission, so the
-   * window delays noticing that the heap shrank and nothing else (issue #12379).
-   */
-  private DeltaPayloadBudget deltaPayloadBudget() {
-    final long now = System.currentTimeMillis();
-    final DeltaPayloadBudget cached = deltaPayloadBudget;
-    if (cached != null && now - cached.computedAtMs < DELTA_PAYLOAD_CAPACITY_TTL_MS)
-      return cached;
-
-    final DeltaPayloadBudget computed = computeDeltaPayloadBudget(VectorHeapBudget.maxHeapBytes(),
-        availableHeapNetOfVectorCaches(VectorHeapBudget.availableHeapBytes()), now);
-    deltaPayloadBudget = computed;
-    return computed;
-  }
-
-  /**
-   * The available-heap reading less what the database's search caches and the caches of its running graph builds, this
-   * index's own included, plan on (issue #12544): the heap the delta payloads may size their budget against. Both kinds of
-   * cache take their room at once and show in the reading only after a collection of the old generation, so a budget taken
-   * of the raw reading planned on bytes they had just taken. A database that is closed or fenced refuses the walk over its
-   * schema: the statistics still read this budget there, and are answered the raw reading, as before.
-   *
-   * @param availableHeap the heap available now, as {@link VectorHeapBudget#availableHeapBytes()} reads it
-   *
-   * @return the bytes, never negative
-   */
-  long availableHeapNetOfVectorCaches(final long availableHeap) {
-    try {
-      return Math.max(0L, availableHeap - searchCaches.searchCachesPlannedBytes() - graphBuildCachesPlannedBytes(true));
-    } catch (final DatabaseIsClosedException | DatabaseOperationException e) {
-      return availableHeap;
-    }
-  }
-
-  /**
-   * Computes what bounds the payloads this index's delta buffer keeps on the heap.
-   * <p>
-   * An explicit {@code arcadedb.vectorIndex.deltaCacheSize} wins, with a negative value meaning "keep every
-   * payload" - the behaviour before issue #7357, kept reachable because an index whose ingest is bounded by
-   * something else pays a page read per scored entry for a bound it does not need. An explicit size is a number of
-   * vectors PER INDEX, as it is documented, and no heap share applies to it. Otherwise the budget is the
-   * configured share of the heap ceiling, capped at what is currently available: the same arithmetic and the same
-   * denominator {@link #computeGraphBuildCacheCapacity} uses.
-   * <p>
-   * Sharing the denominator with the build cache is NOT a reservation, and nothing here should be read as one (PR
-   * #7360 review): this cache and the build cache each take their percent of the same {@code availableHeapBytes()}
-   * reading, so within one TTL window both can size themselves against heap the other is about to take. What makes
-   * it converge is that a payload kept here becomes live heap, which lowers the next reading for both. The percents
-   * are a margin against that lag, not a partition of the heap - which is why the default is a modest 10 and why the
-   * ceiling that matters is the one an operator sets when they know what else is running. What the search caches and a
-   * running build's cache PLAN on, though, is known, and {@link #deltaPayloadBudget()} takes it off the reading it passes
-   * here (issue #12544, {@link #availableHeapNetOfVectorCaches(long)}): those caches take their room in one go, and the
-   * reading shows it only after a collection of the old generation.
-   * <p>
-   * <b>The heap share is the database's, not the index's (issue #12379).</b> A type has one vector index per bucket,
-   * so a schema with a few vector properties on bucketed types has dozens of them, and each one used to plan on the
-   * whole percent for itself: 66 indexes of a 3 GB heap could keep payloads worth several times the heap, and an
-   * ingest that outran the serialized rebuilds filled it. Among the vector indexes of one database it IS a
-   * reservation: each payload is admitted by {@link #admitDeltaPayload()} against the bytes they hold together
-   * ({@link VectorDeltaPayloadLedger}), so the percent bounds them all whatever their number. Two databases of one JVM
-   * still take their share each.
-   *
-   * @param maxHeap       the heap ceiling to size against
-   * @param availableHeap the heap currently free, which caps the heap share
-   */
-  private DeltaPayloadBudget computeDeltaPayloadBudget(final long maxHeap, final long availableHeap, final long now) {
-    final ContextConfiguration configuration = mutable.getDatabase().getConfiguration();
-
-    final int configured = configuration.getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_DELTA_CACHE_SIZE);
-    if (configured < 0)
-      return new DeltaPayloadBudget(Integer.MAX_VALUE, VectorDeltaPayloadLedger.NO_SHARED_BUDGET, now);
-    if (configured > 0)
-      return new DeltaPayloadBudget(configured, VectorDeltaPayloadLedger.NO_SHARED_BUDGET, now);
-
-    final int heapPercent = configuration.getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_DELTA_CACHE_MAX_HEAP_PERCENT);
-    if (heapPercent <= 0)
-      return new DeltaPayloadBudget(0, 0L, now);
-
-    return new DeltaPayloadBudget(Integer.MAX_VALUE, VectorHeapBudget.buildCacheBudgetBytes(heapPercent, maxHeap, availableHeap),
-        now);
-  }
-
-  /**
-   * How many payloads this index's buffer may hold as things stand: its explicit size, or what it holds plus the
-   * room the vector indexes of the database have left in their shared heap budget (issue #12379). A reading for the
-   * statistics and for the budget of a transaction's overlay; a payload is admitted by {@link #admitDeltaPayload()},
-   * which reserves the room rather than comparing against this.
-   *
-   * @return the capacity, {@code 0} when nothing may be cached, {@link Integer#MAX_VALUE} when caching is unbounded
-   */
-  private int deltaPayloadCapacity() {
-    return deltaPayloadCapacity(deltaPayloadBudget());
-  }
-
-  /**
-   * Same answer as {@link #deltaPayloadCapacity()}, with the heap figures supplied so a test can pin the
-   * auto-sizing branch instead of relying on whatever the live JVM happens to have free (PR #7360 review).
-   * <p>
-   * The auto-sized branch is what an installation that never touches either new setting gets, so it is the one
-   * that most needs pinning - and it is the only one of the three whose answer a test cannot otherwise predict.
-   * Package-private and mirroring
-   * {@link VectorHeapBudget#buildCacheBudgetBytes(int, long, long)}'s existing seam rather than inventing a new
-   * shape for it.
-   *
-   * @param maxHeap       the heap ceiling to size against
-   * @param availableHeap the heap currently free, which caps the answer
-   *
-   * @return the capacity, never negative
-   */
-  int computeDeltaPayloadCapacity(final long maxHeap, final long availableHeap) {
-    return deltaPayloadCapacity(computeDeltaPayloadBudget(maxHeap, availableHeap, 0L));
-  }
-
-  /**
-   * Pins the heap figures the delta payload budget is sized against, until the index is closed, so a test can fill a
-   * budget of a few vectors through the write path instead of one sized by the JVM it happens to run in.
-   */
-  void pinDeltaPayloadHeapForTest(final long maxHeap, final long availableHeap) {
-    // Stamped at the end of time, so the cached answer never ages out
-    deltaPayloadBudget = computeDeltaPayloadBudget(maxHeap, availableHeap, Long.MAX_VALUE);
-  }
-
-  private int deltaPayloadCapacity(final DeltaPayloadBudget budget) {
-    if (budget.sharedBytes == VectorDeltaPayloadLedger.NO_SHARED_BUDGET)
-      return budget.ownLimit;
-
-    // What the OTHER vector indexes of the database hold is charged first: the rest is this index's to fill
-    final long heldByOthers = Math.max(0L, deltaPayloadLedger().bytes() - deltaPayloadAccount.charged());
-    final long affordable = Math.max(0L, budget.sharedBytes - heldByOthers)
-        / VectorHeapBudget.bytesPerCachedVector(metadata.dimensions);
-    return (int) Math.min(affordable, Math.min(budget.ownLimit, Integer.MAX_VALUE / 2));
-  }
 
   /**
    * The vector of a buffered entry: the payload it carries, or a read of the pages it was persisted to when the
@@ -8688,7 +8371,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         final VectorFloat<?> vector = values.getVector(ordinal);
         if (vector == null)
           return -1;
-        queueDeltaEntry(new DeltaVectorEntry(vectorId, rid, vector));
+        deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(vectorId, rid, vector));
         return ordinal;
       }
       return -1;
@@ -9620,7 +9303,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // A budget that already covers every vector of the index cannot be widened into more candidates. Evaluated only
       // once the answer is known to be short. searchNeighbors sizes its beam to max(k, efSearch), so a wider budget
       // is always searched with at least that beam.
-      if (candidatesToFetch >= vectorIndex().size() + deltaVectors.size())
+      if (candidatesToFetch >= vectorIndex().size() + deltaBuffer.deltaSize())
         break;
       // Short of k because candidates were dropped (record gone). A commit removes the records before their index
       // entries, so the stale stretch is as wide as the commit's deletes: the budget grows geometrically to step over it.
@@ -9835,7 +9518,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * answer (issue #13262).
    */
   private int addressableRows(final int requested, final TransactionVectorOverlay overlay) {
-    return Math.min(requested, Math.max(vectorIndex().size(), 0) + deltaVectors.size() + pendingCount(overlay));
+    return Math.min(requested, Math.max(vectorIndex().size(), 0) + deltaBuffer.deltaSize() + pendingCount(overlay));
   }
 
   private List<Pair<RID, Float>> searchNeighbors(final float[] queryVector, final int requestedK, final int efSearch,
@@ -9926,7 +9609,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // No graph yet — still return delta-only results if available, and the calling transaction's own
           // uncommitted rows are such results too (issue #7378): an empty index written to inside one transaction
           // has nothing anywhere else.
-          if (!deltaVectors.isEmpty() || pendingCount(overlay) > 0) {
+          if (!deltaBuffer.isDeltaEmpty() || pendingCount(overlay) > 0) {
             final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
             mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
@@ -10438,7 +10121,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (groups.isFull() || !candidates.truncated || !dropped || oversample > Integer.MAX_VALUE / BINARY_RERANK_OVERSAMPLE)
         break;
       // Caps that already cover every vector of the index cannot be widened into more candidates, as in findNeighborsFromVector
-      if ((long) candidateGroups * candidateGroupSize >= (long) vectorIndex().size() + deltaVectors.size())
+      if ((long) candidateGroups * candidateGroupSize >= (long) vectorIndex().size() + deltaBuffer.deltaSize())
         break;
       oversample *= BINARY_RERANK_OVERSAMPLE;
     }
@@ -10532,7 +10215,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final TransactionVectorOverlay overlay = transactionOverlay();
 
       final int maxRows = (int) Math.min((long) limit * groupSize,
-          Math.max(vectorIndex().size(), 0) + (long) deltaVectors.size() + pendingCount(overlay));
+          Math.max(vectorIndex().size(), 0) + (long) deltaBuffer.deltaSize() + pendingCount(overlay));
       // The members of the allow-list in this bucket (issue #11765); see searchNeighbors
       final Set<RID> allowedRIDs = allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
           guard);
@@ -10545,7 +10228,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // place under the write lock. Every candidate the cursor built below points back into it by position.
         // The buffer as this transaction sees it, taken once and used by every plan below: the cursors the
         // GroupedSearchState builds point back into it by position, so the two must be the same list.
-        final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaVectors : overlay.augment(deltaVectors);
+        final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaBuffer.deltaEntries() : overlay.augment(deltaBuffer.deltaEntries());
 
         if (scansWithoutGraph()) {
           // The read-only database has no writes, so no delta row or overlay is left out of the ordinal map the scan reads
@@ -11414,7 +11097,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // is no graph here, so every row in this answer comes from the buffer and is already on one scale. The
           // reason to quantize a delta row is to make it comparable to a PQ-scored graph row, and there are none to
           // be comparable to - degrading these scores would lose accuracy to buy a consistency that already holds.
-          if (!deltaVectors.isEmpty() || pendingCount(overlay) > 0) {
+          if (!deltaBuffer.isDeltaEmpty() || pendingCount(overlay) > 0) {
             final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
             mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
@@ -11687,7 +11370,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     try {
       // Perform scored search via findNeighborsFromVector (includes delta scan)
       final List<RID> resultRIDs;
-      if (graphIndex == null && deltaVectors.isEmpty() && !scansWithoutGraph()) {
+      if (graphIndex == null && deltaBuffer.isDeltaEmpty() && !scansWithoutGraph()) {
         resultRIDs = Collections.emptyList();
       } else {
         final List<Pair<RID, Float>> scoredResults = findNeighborsFromVector(queryVector, k, -1, null, guard);
@@ -11771,7 +11454,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // heap, and a pending row is one more resident `dimensions * 4` byte copy exactly like a buffered one. Whole,
     // not halved: the two populations are charged separately and an overlay is bounded by the transaction's write
     // set, while the buffer is bounded by nothing - so the buffer is where the pressure actually comes from.
-    return TransactionVectorOverlay.open(getDatabase(), this, vts, deltaPayloadCapacity());
+    return TransactionVectorOverlay.open(getDatabase(), this, vts, deltaBuffer.deltaPayloadCapacity());
   }
 
   /**
@@ -11925,7 +11608,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * The result is read-only to the caller - see {@code TransactionVectorOverlay.augment}.
    */
   private List<DeltaVectorEntry> mergedDelta(final TransactionVectorOverlay overlay) {
-    final List<DeltaVectorEntry> committed = deltaVectors; // volatile snapshot
+    final List<DeltaVectorEntry> committed = deltaBuffer.deltaEntries(); // volatile snapshot
     return overlay == null ? committed : overlay.augment(committed);
   }
 
@@ -12213,7 +11896,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // Skipping expensive O(log n) HNSW graph inserts during commit replay (issue #3864):
           // the inactivity rebuild timer will incorporate delta vectors into the graph.
           // The already-converted VectorFloat is reused so the search path never re-converts (issue #5391).
-          queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
+          deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
 
           if (graphState == GraphState.IMMUTABLE || graphState == GraphState.LOADING) {
             if (undo != null)
@@ -12525,7 +12208,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * lives in another class: were it to break, forgetting an allocated id and then restoring its tombstoned
    * location would publish an offset into a page the rollback has just discarded. (Assertions are on under
    * Surefire, whose {@code enableAssertions} defaults to true and which this build does not turn off, so the
-   * tripwire is live in every {@code mvn test} run - the same basis {@link #queueDeltaEntry} relies on.)
+   * tripwire is live in every {@code mvn test} run - the same basis {@link VectorDeltaBuffer#queueDeltaEntry} relies on.)
    * <p>
    * The second implicit dependency is in {@link #remove}: it resolves the ids to tombstone purely by RID through
    * {@code getVectorIdsForRid}, and {@code markDeleted} clears the id's presence bit before returning, so a RID
@@ -12587,10 +12270,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           searchCaches.evictFromSearchCaches(id);
         }
 
-        if (!deltaVectors.isEmpty()) {
+        if (!deltaBuffer.isDeltaEmpty()) {
           // Counted inside the predicate rather than by a recount afterwards, for the reason given in remove().
           final int[] releasedPayloads = new int[1];
-          deltaVectors.removeIf(entry -> {
+          deltaBuffer.removeDeltaEntriesIf(entry -> {
             if (!allocated.contains(entry.vectorId))
               return false;
             if (entry.vector != null)
@@ -12598,7 +12281,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             return true;
           });
           if (releasedPayloads[0] > 0)
-            deltaResidentPayloadsChanged(-releasedPayloads[0]);
+            deltaBuffer.deltaResidentPayloadsChanged(-releasedPayloads[0]);
         }
       }
 
@@ -12639,14 +12322,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         for (final DeltaVectorEntry entry : undo.droppedDeltaEntries) {
           if (!locations.isLocationOf(entry.vectorId, entry.rid))
             continue;
-          deltaVectors.add(entry);
+          deltaBuffer.addDeltaEntryAsIs(entry);
           if (entry.vector != null)
             ++restoredPayloads;
           if (lifted != null)
             buffered.add(entry.vectorId);
         }
         if (restoredPayloads > 0)
-          deltaResidentPayloadsChanged(restoredPayloads);
+          deltaBuffer.deltaResidentPayloadsChanged(restoredPayloads);
       }
 
       // A full rebuild that published since the replay built its graph without the ids it read as deleted, so a lifted id
@@ -12656,7 +12339,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         for (int i = 0; i < undo.tombstonedCount; i++) {
           final int id = undo.tombstonedIds[i];
           if (lifted.contains(id) && !buffered.contains(id) && !graphHolds(id)) {
-            deltaVectors.add(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
+            deltaBuffer.addDeltaEntryAsIs(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
             buffered.add(id);
           }
         }
@@ -12810,7 +12493,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       // Add to delta buffer for search visibility via mergeWithDeltaScan, reusing the already-converted
       // VectorFloat so the search path never re-converts the whole buffer per query (issue #5391).
-      queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
+      deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
 
       mutationsSinceSerialize.incrementAndGet();
       if (undo != null)
@@ -12953,7 +12636,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           persistDeletionTombstones(deletedIds, rid);
 
           // Remove matching entries from delta buffer
-          if (!deltaVectors.isEmpty()) {
+          if (!deltaBuffer.isDeltaEmpty()) {
             // The payloads those entries held are gone with them, so the heap accounting has to give them back:
             // leaving it high would keep declining payloads for writes the buffer now has room for (issue #7357).
             // Counted inside the predicate rather than by a recount afterwards, because this runs on every delete
@@ -12961,7 +12644,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             // removeIf() has already walked it (PR #7360 review). The holder array is what a lambda needs to
             // accumulate; the write lock is held throughout, so nothing else is reading the counter meanwhile.
             final int[] releasedPayloads = new int[1];
-            deltaVectors.removeIf(entry -> {
+            deltaBuffer.removeDeltaEntriesIf(entry -> {
               if (!entry.rid.equals(rid))
                 return false;
               if (entry.vector != null)
@@ -12971,7 +12654,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               return true;
             });
             if (releasedPayloads[0] > 0)
-              deltaResidentPayloadsChanged(-releasedPayloads[0]);
+              deltaBuffer.deltaResidentPayloadsChanged(-releasedPayloads[0]);
           }
 
           // Phase 5+: Periodic rebuild strategy (amortizes cost over many operations)
@@ -14070,7 +13753,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     cancelInactivityRebuildTimer();
     // The buffer goes with this instance once the queries still holding it are done, and its successor charges its
     // own: left open, the payloads of every retired instance would be counted against the database for good (#12379)
-    deltaPayloadAccount.close();
+    deltaBuffer.closeDeltaPayloadAccount();
   }
 
   /**
@@ -14087,7 +13770,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
     // This instance is no longer the schema's (a close, a drop, a simulated crash): whatever its buffer still holds
     // stops counting against the heap share the vector indexes of the database have together (issue #12379)
-    deltaPayloadAccount.close();
+    deltaBuffer.closeDeltaPayloadAccount();
 
     // Shut down the dedicated graph build pool to cancel any in-progress build operations.
     // This interrupts ForkJoinPool workers inside jvector's GraphIndexBuilder.build(),
@@ -14366,12 +14049,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // index is not fully rebuilt for a trickle of inserts (issue #5391).
     stats.put("effectiveMutationsThreshold", (long) getEffectiveMutationsBeforeRebuild());
 
-    // Delta vectors cached in RAM for brute-force scan between rebuilds
-    stats.put("deltaVectorsCount", (long) deltaVectors.size());
-    // What the buffer costs the heap, as opposed to how many entries it holds: the two diverge once ingest
-    // outruns the rebuilds and the payload budget starts declining vectors (issue #7357).
-    stats.put("deltaResidentVectors", (long) deltaResidentPayloads.get());
-    stats.put("deltaResidentVectorsCapacity", (long) deltaPayloadCapacity());
+    deltaBuffer.populateDeltaStats(stats);
     // Bulk loads currently holding this index's speculative rebuild off (issue #7357). Exposed because a
     // suspension that is never lifted is otherwise invisible: the index simply stops rebuilding, with nothing in
     // the logs and no gauge moving, until the database is reopened.
@@ -15181,6 +14859,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return locationsMaterialized;
   }
 
+  /** Whether the current thread holds this index's write lock. */
+  boolean isWriteLockedByCurrentThread() {
+    return lock.isWriteLockedByCurrentThread();
+  }
+
+  /** The delta buffer, the count of its resident payloads and their share of the heap (#15592). */
+  VectorDeltaBuffer deltaBuffer() {
+    return deltaBuffer;
+  }
+
   /** The search caches, the pool of graph searchers and their share of the heap (#15592). */
   VectorSearchCaches searchCaches() {
     return searchCaches;
@@ -15261,14 +14949,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   DeltaVectorEntry takeDeltaEntryForTest(final int vectorId) {
     lock.writeLock().lock();
     try {
-      for (final DeltaVectorEntry entry : deltaVectors)
-        if (entry.vectorId == vectorId) {
-          deltaVectors.remove(entry);
-          if (entry.vector != null)
-            deltaResidentPayloadsChanged(-1);
-          return entry;
-        }
-      return null;
+      return deltaBuffer.takeDeltaEntry(vectorId);
     } finally {
       lock.writeLock().unlock();
     }
@@ -15528,7 +15209,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               if (queued.add(id)) {
                 // No payload: deltaVectorOf() reads the vector back when a search scores the entry, and skips the entry
                 // when it cannot - the record this transaction carries may not be applied yet, or already deleted
-                queueDeltaEntry(new DeltaVectorEntry(id, rid, null));
+                deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, null));
                 ++inserted;
               }
             }
@@ -15543,13 +15224,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         }
 
         final int removed = tombstoned == null ? 0 : tombstoned.size();
-        if (removed > 0 && !deltaVectors.isEmpty()) {
+        if (removed > 0 && !deltaBuffer.isDeltaEmpty()) {
           // The delta entries of the ids this page tombstoned leave the buffer, as remove() drops them: otherwise every
           // search scans and skips them, and they hold their payload until the next rebuild (issue #7357). One pass for
           // the whole page, where remove() makes one per deleted record; the buffer it walks is bounded by the rebuilds.
           final IntHashSet dropped = tombstoned;
           final int[] releasedPayloads = new int[1];
-          deltaVectors.removeIf(entry -> {
+          deltaBuffer.removeDeltaEntriesIf(entry -> {
             if (!dropped.contains(entry.vectorId))
               return false;
             if (entry.vector != null)
@@ -15557,7 +15238,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             return true;
           });
           if (releasedPayloads[0] > 0)
-            deltaResidentPayloadsChanged(-releasedPayloads[0]);
+            deltaBuffer.deltaResidentPayloadsChanged(-releasedPayloads[0]);
         }
 
         if (inserted + removed > 0) {
@@ -15907,7 +15588,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // Buffer size first, before the setting is read: this runs on the search path of every query whose pending
     // mutations have not reached the count threshold, and an empty buffer - the state an index spends most of its
     // life in - can be answered with one field read and no configuration lookup at all.
-    final int buffered = deltaVectors.size();
+    final int buffered = deltaBuffer.deltaSize();
     if (buffered <= 0)
       return false;
 
