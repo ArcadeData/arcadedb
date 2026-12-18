@@ -56,6 +56,7 @@ import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.database.QueryTracer;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.monitor.EngineMetricsBinder;
 import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
@@ -1312,6 +1313,10 @@ public class ArcadeDBServer {
     haReplicationMetrics.bindTo(Metrics.globalRegistry);
     // Columnar projection health (rebuilds, apply, flush, merge, block cache) per database; closed in stopMetrics() like the above.
     columnarMetrics = new ColumnarMetrics(this);
+    // Who says whether the name a late query, read or request publishes under is a database again or the one that was dropped
+    // (issue #15083). This server among those of the JVM, until stopMetrics(): the recorder and the caches below are shared by
+    // all of them, and a reference of theirs to one server outlived it when a sibling kept running.
+    DroppedDatabaseMetrics.serverStarted(this);
     QueryMetricsRecorder.Holder.register(new MicrometerQueryMetricsRecorder());
     // From here the TimeSeries read handlers hand the engine an AggregationMetrics and publish what it counted
     // (issue #7717). Off, it answers null and the reads take the allocation-free path they always did.
@@ -1375,6 +1380,9 @@ public class ArcadeDBServer {
     }
 
     LogManager.instance().log(this, Level.INFO, "- Stop metrics collection");
+
+    // Regardless of the last-one-out teardown below, like the rows above: a stopped server has no database to answer for
+    DroppedDatabaseMetrics.serverStopped(this);
 
     if (metricsJvmGc != null) {
       CodeUtils.executeIgnoringExceptions(metricsJvmGc::close, "Error on closing the JVM GC metrics", false);
@@ -2287,6 +2295,21 @@ public class ArcadeDBServer {
   }
 
   /**
+   * {@link #removeDatabase(String)} for a database that was DROPPED: its files are gone, so the meters tagged with its name go
+   * too (issue #15083). They were never removed, and a server that creates and drops databases listed every one it ever had in
+   * each scrape. Not part of {@link #removeDatabase(String)}, which also deregisters a database that is still there: one the
+   * snapshot installer reopens under the same name a moment later, one a test or an operator takes out of the registry. Removing
+   * the series there would reset the histograms of a live database. The callers are the drops: {@link #dropLocalDatabase},
+   * {@link #dropUnreadableDatabase}, and a snapshot acquired for a new database that does not open. The apply of a replicated
+   * drop deregisters under {@link #getDatabasesLock()} and calls {@link DroppedDatabaseMetrics#remove} itself once it has left
+   * the lock, which the removal of the meters must not lengthen.
+   */
+  public void removeDroppedDatabase(final String databaseName) {
+    removeDatabase(databaseName);
+    DroppedDatabaseMetrics.remove(databaseName);
+  }
+
+  /**
    * Drops the files of {@code databaseName} through its embedded instance, the drop of a database that is not replicated, and
    * deregisters it (issue #10388).
    * <p>
@@ -2322,7 +2345,7 @@ public class ArcadeDBServer {
 
     try {
       embedded.drop();
-      removeDatabase(databaseName);
+      removeDroppedDatabase(databaseName);
     } catch (final RuntimeException e) {
       // The instance is closed and its files may be partly deleted: say so where an operator looks, the next request reopens it
       LogManager.instance().log(this, Level.SEVERE,
@@ -3030,7 +3053,8 @@ public class ArcadeDBServer {
       checkNoOtherProcessHoldsDatabase(databaseName, directory);
       FileUtils.deleteRecursively(directory);
       checkDatabaseDirectoryIsGone(databaseName, directory.toPath());
-      removeDatabase(databaseName);
+      // As a dropped database: the requests that failed on it were tagged with its name, and those series go with it (issue #15083)
+      removeDroppedDatabase(databaseName);
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.SEVERE,
           "Drop of unreadable database '%s' failed: its files may be partly deleted", e, databaseName);
