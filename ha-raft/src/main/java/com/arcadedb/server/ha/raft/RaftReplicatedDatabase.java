@@ -3521,6 +3521,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       throw schemaChangesNeedTheLeader();
     }
 
+    // Issue #15256, asked again once the session is held: a session that failed while this caller waited for it quarantines
+    // before it releases the recording session, so the check above, made before the wait, did not see it
+    if (schemaChangeIsUnpublished()) {
+      proxied.getFileManager().stopRecordingChanges();
+      throw unpublishedSchemaChangeRefusal();
+    }
+
     final long schemaVersionBefore = proxied.getSchema().getEmbedded().getVersion();
 
     // Capture schema changes, then send via Raft after releasing the write lock

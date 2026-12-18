@@ -259,6 +259,62 @@ class LeaderDdlAfterUnpublishedChangeTest {
   }
 
   /**
+   * Issue #15256: a session that waits for the recording session of another one, which then fails, is admitted before the
+   * quarantine exists. It must not run once it holds the recording session: its entry would carry the failed change.
+   */
+  @Test
+  @Timeout(120)
+  void aSessionQueuedBehindOneThatFailsIsRefusedOnceItHoldsTheRecordingSession() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      throw new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down");
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).as("the first session reached the log").isTrue();
+
+      final AtomicReference<Thread> queuedThread = new AtomicReference<>();
+      final Future<?> queued = pool.submit(() -> {
+        queuedThread.set(Thread.currentThread());
+        return replicated.getSchema().createDocumentType("Queued15256");
+      });
+      awaitWaitingForTheRecordingSession(queuedThread);
+      assertThat(stateMachine.quarantineCause(db.getName())).as("admitted before the first session failed").isNull();
+
+      release.countDown();
+      assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("stepping down");
+      assertThatThrownBy(() -> queued.get(60, TimeUnit.SECONDS)).hasRootCauseInstanceOf(NeedRetryException.class)
+          .hasStackTraceContaining(REFUSAL);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(broker.calls("replicateSchema")).as("only the first session reached the log").hasSize(1);
+    assertThat(db.getSchema().existsType("Queued15256")).isFalse();
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+  }
+
+  /** Until the thread is parked waiting for the recording session another session holds. */
+  private static void awaitWaitingForTheRecordingSession(final AtomicReference<Thread> thread) throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    while (true) {
+      final Thread t = thread.get();
+      if (t != null)
+        for (final StackTraceElement frame : t.getStackTrace())
+          if ("acquireRecordingSession".equals(frame.getMethodName()))
+            return;
+      assertThat(System.nanoTime() < deadline).as("the session reached its wait for the recording session").isTrue();
+      Thread.sleep(5);
+    }
+  }
+
+  /**
    * Issue #15256, openCypher: a {@code CREATE} of a label whose type exists only as the refused change is not a DDL to the analyzer
    * and creates no type, it writes into the type's buckets. Refused at commit. A label with no type at all opens a schema session,
    * refused before it changes anything.
