@@ -60,6 +60,8 @@ public class BasicCommandContext implements CommandContext {
    * every record they hold (issue #12565). False, the safe answer, unless the command's planner sets it.
    */
   protected          boolean              currentRecordsOnly      = false;
+  /** Whether the statement runs for a query, which only reads. See {@link #isReadOnly()}. */
+  protected          boolean              readOnly                = false;
   /**
    * {@link Long#MIN_VALUE} means "not resolved yet" for the two fields below.
    * <p>
@@ -92,6 +94,8 @@ public class BasicCommandContext implements CommandContext {
   private volatile   IncomingEdgeLookup   incomingEdgeLookup;
   /** Set by the statement that opens a scope. See {@link #getGraphViewPins()}. */
   private volatile   GraphViewPins        graphViewPins;
+  /** Set on the root context of a SQL script. See {@link #getScriptCallerTransactionLevels()}. */
+  private            int                  scriptCallerTransactionLevels = -1;
   /**
    * The registry entry of the statement, captured from the thread that builds the context (issue #9680). Captured at
    * construction rather than resolved on first use: a root context can be read first by a parallel worker, on a thread
@@ -337,7 +341,7 @@ public class BasicCommandContext implements CommandContext {
           final long timeout = getCommandTimeout();
           if (timeout > 0) {
             commandDeadlineDescription = GlobalConfiguration.COMMAND_TIMEOUT.getKey() + " of " + timeout + "ms";
-            commandDeadline = System.currentTimeMillis() + timeout;
+            commandDeadline = StatementTimeouts.deadlineIn(timeout);
           } else
             commandDeadline = Long.MAX_VALUE;
         } else
@@ -345,8 +349,9 @@ public class BasicCommandContext implements CommandContext {
       } else {
         final long timeout = getCommandTimeout();
         // The clock is read here and never again: everything downstream compares against this one instant, so
-        // a statement cannot buy itself more time by nesting.
-        commandDeadline = timeout > 0 ? System.currentTimeMillis() + timeout : Long.MAX_VALUE;
+        // a statement cannot buy itself more time by nesting. The sum saturates: a timeout of Long.MAX_VALUE is a
+        // deadline that never comes, not one already past (issue #15056).
+        commandDeadline = timeout > 0 ? StatementTimeouts.deadlineIn(timeout) : Long.MAX_VALUE;
       }
     }
     return commandDeadline;
@@ -519,6 +524,19 @@ public class BasicCommandContext implements CommandContext {
     this.graphViewPins = pins;
   }
 
+  /** Makes this context the root of a SQL script run under {@code levels} transaction levels of its caller (issue #14961). */
+  public void setScriptCallerTransactionLevels(final int levels) {
+    this.scriptCallerTransactionLevels = levels;
+  }
+
+  /** This context's own when it is the root of a script, otherwise the one of the context it derives from. */
+  @Override
+  public int getScriptCallerTransactionLevels() {
+    if (scriptCallerTransactionLevels >= 0)
+      return scriptCallerTransactionLevels;
+    return parent != null ? parent.getScriptCallerTransactionLevels() : -1;
+  }
+
   /** This context's scope, or the one of the context it derives from; null when no statement opened one. */
   @Override
   public GraphViewPins getGraphViewPins() {
@@ -566,13 +584,22 @@ public class BasicCommandContext implements CommandContext {
    * A bare row (no record, no value, no property) does not count: it is the row a SELECT without a target runs its projection on,
    * so {@code SELECT expand(vector.neighbors(..., { filter: (SELECT ...) }))} would otherwise scan its filter on one thread
    * though there is nothing a worker could read concurrently (issue #12537). A real row further up the chain still counts.
+   * <p>
+   * A partial MATCH row bound as {@code $matched}, on this context or above it, counts too: the root of a node that reads another alias
+   * of the pattern is fetched for every row (a correlated level of a {@link CartesianProductStep}, a {@link MatchJoinRootStep}), and the
+   * workers of a parallel scan read the records of that row concurrently with each other and with the thread that holds it, which
+   * answered rows of other candidates or none (issue #13415).
    */
   @Override
   public boolean isUnderEnclosingRow() {
+    if (variables != null && variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
+      return true;
     for (CommandContext ancestor = parent; ancestor != null; ancestor = ancestor.getParent())
       if (ancestor instanceof BasicCommandContext basic && basic.variables != null) {
         final Object current = basic.variables.get("current");
         if (current != null && !(current instanceof ResultInternal row && row.isBare()))
+          return true;
+        if (basic.variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
           return true;
       }
     return false;
@@ -668,6 +695,17 @@ public class BasicCommandContext implements CommandContext {
   }
 
   @Override
+  public boolean isReadOnly() {
+    return readOnly || (parent != null && parent.isReadOnly());
+  }
+
+  /** Marks the statement that runs in this context as one of a query. A context nested in this one is marked by it. */
+  public BasicCommandContext setReadOnly(final boolean readOnly) {
+    this.readOnly = readOnly;
+    return this;
+  }
+
+  @Override
   public CommandContext copy() {
     return copyInto(new BasicCommandContext());
   }
@@ -688,6 +726,7 @@ public class BasicCommandContext implements CommandContext {
     copy.child = child;
     copy.profiling = profiling;
     copy.currentRecordsOnly = currentRecordsOnly;
+    copy.readOnly = readOnly;
     // The deadline is the command's, not the context's: a parallel bucket-scan worker that gets its own copy
     // must share the budget rather than restart it. Resolved here rather than copied as-is, because copying an
     // unresolved deadline is the same thing as not copying one - every worker would then read the clock for
@@ -709,6 +748,8 @@ public class BasicCommandContext implements CommandContext {
     copy.incomingEdgeLookup = getIncomingEdgeLookup();
     // And for the graph views, so the workers read the snapshots the statement pinned (issue #10415)
     copy.graphViewPins = getGraphViewPins();
+    // And for the script's caller levels, so a COMMIT run on a copy still knows which transactions are not the script's (#14961)
+    copy.scriptCallerTransactionLevels = getScriptCallerTransactionLevels();
     // And for the termination switch, so a worker stops with the statement it works for (issue #9680)
     copy.runningQuery = getRunningQuery();
     return copy;
