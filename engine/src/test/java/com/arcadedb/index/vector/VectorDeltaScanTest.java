@@ -107,26 +107,26 @@ class VectorDeltaScanTest {
       final float ratio = 0.2f;
       final int maxPending = 50_000;
 
-      assertThat(LSMVectorIndex.computeRebuildThreshold(absolute, 10_000, ratio, maxPending))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(absolute, 10_000, ratio, maxPending))
           .as("below the ceiling the threshold tracks the graph").isEqualTo(2_000);
-      assertThat(LSMVectorIndex.computeRebuildThreshold(absolute, 100_000, ratio, maxPending))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(absolute, 100_000, ratio, maxPending))
           .isEqualTo(20_000);
-      assertThat(LSMVectorIndex.computeRebuildThreshold(absolute, 250_000, ratio, maxPending))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(absolute, 250_000, ratio, maxPending))
           .as("the ceiling binds exactly here").isEqualTo(50_000);
 
       // From here on the graph grows by 40x and the permitted buffer does not move at all.
-      assertThat(LSMVectorIndex.computeRebuildThreshold(absolute, 1_000_000, ratio, maxPending))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(absolute, 1_000_000, ratio, maxPending))
           .isEqualTo(50_000);
-      assertThat(LSMVectorIndex.computeRebuildThreshold(absolute, 10_000_000, ratio, maxPending))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(absolute, 10_000_000, ratio, maxPending))
           .as("issue #6797: 0.2 x 10M is 2,000,000, but the fixed ceiling pins it at the same 50,000 a 250,000"
               + "-vector index gets").isEqualTo(50_000);
 
       // The two escape hatches the arithmetic already had, pinned so the extraction cannot have changed them.
-      assertThat(LSMVectorIndex.computeRebuildThreshold(absolute, 10_000_000, 0f, maxPending))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(absolute, 10_000_000, 0f, maxPending))
           .as("ratio 0 disables scaling and leaves the absolute floor").isEqualTo(absolute);
-      assertThat(LSMVectorIndex.computeRebuildThreshold(absolute, 10_000_000, ratio, 0))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(absolute, 10_000_000, ratio, 0))
           .as("maxPending 0 removes the ceiling").isEqualTo(2_000_000);
-      assertThat(LSMVectorIndex.computeRebuildThreshold(120_000, 250_000, ratio, maxPending))
+      assertThat(VectorRebuildPolicy.computeRebuildThreshold(120_000, 250_000, ratio, maxPending))
           .as("the absolute floor is applied last, so an explicit value above the ceiling still wins")
           .isEqualTo(120_000);
     }
@@ -142,18 +142,18 @@ class VectorDeltaScanTest {
     void aRebuildIsOnlyWorthTriggeringOnceTheScansHavePaidForIt() {
       final long rebuildWork = 1_000_000L;
 
-      assertThat(LSMVectorIndex.deltaScanPaysForARebuild(0L, rebuildWork))
+      assertThat(VectorRebuildPolicy.deltaScanPaysForARebuild(0L, rebuildWork))
           .as("no query has scanned anything - nothing has been lost to the buffer yet").isFalse();
-      assertThat(LSMVectorIndex.deltaScanPaysForARebuild(rebuildWork - 1, rebuildWork))
+      assertThat(VectorRebuildPolicy.deltaScanPaysForARebuild(rebuildWork - 1, rebuildWork))
           .as("still cheaper to keep scanning than to rebuild").isFalse();
-      assertThat(LSMVectorIndex.deltaScanPaysForARebuild(rebuildWork, rebuildWork))
+      assertThat(VectorRebuildPolicy.deltaScanPaysForARebuild(rebuildWork, rebuildWork))
           .as("the scans have now cost what the rebuild will, which is the 2-competitive bound this gives: the "
               + "extra rebuild CPU the policy adds can never exceed the query CPU it removes").isTrue();
-      assertThat(LSMVectorIndex.deltaScanPaysForARebuild(rebuildWork * 100, rebuildWork)).isTrue();
+      assertThat(VectorRebuildPolicy.deltaScanPaysForARebuild(rebuildWork * 100, rebuildWork)).isTrue();
 
       // A graph that costs nothing to rebuild is always worth rebuilding; the caller keeps the "is there a graph
       // at all" question to itself, because a rebuild that has no graph to walk is not this policy's decision.
-      assertThat(LSMVectorIndex.deltaScanPaysForARebuild(5L, 0L)).isTrue();
+      assertThat(VectorRebuildPolicy.deltaScanPaysForARebuild(5L, 0L)).isTrue();
     }
 
     /**
@@ -252,10 +252,10 @@ class VectorDeltaScanTest {
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_MAX_DELTA_SCAN_RATIO, 0f);
 
       insertVectors(random, (int) Math.min(budget + 50, 5_000));
-      for (int i = 0; i < 100_000 && index.deltaScanWorkForTest() < rebuildWork; i++)
+      for (int i = 0; i < 100_000 && index.rebuildPolicy().deltaScanWorkForTest() < rebuildWork; i++)
         index.findNeighborsFromVector(randomUnitVector(random), 10);
 
-      assertThat(index.deltaScanWorkForTest())
+      assertThat(index.rebuildPolicy().deltaScanWorkForTest())
           .as("the scans must have paid for a rebuild, or there is nothing for the timer to decide")
           .isGreaterThanOrEqualTo(rebuildWork);
       assertThat(index.getStats().get("deltaVectorsCount"))
@@ -268,12 +268,12 @@ class VectorDeltaScanTest {
               + "left to explain a true answer")
           .isLessThan(Math.max(countThreshold / 10, 1));
 
-      assertThat(index.inactivityRebuildIsWorthIt())
+      assertThat(index.rebuildPolicy().inactivityRebuildIsWorthIt())
           .as("policy off: the timer sees the pre-#6797 picture and declines, exactly as before").isFalse();
 
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_MAX_DELTA_SCAN_RATIO, 1.0f);
 
-      assertThat(index.inactivityRebuildIsWorthIt())
+      assertThat(index.rebuildPolicy().inactivityRebuildIsWorthIt())
           .as("policy on: the same buffer, on an idle machine, is worth the rebuild the search path would also "
               + "have asked for (issue #6797)").isTrue();
     }

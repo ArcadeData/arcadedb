@@ -18,7 +18,9 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -66,6 +68,22 @@ class PostgresMessageStringBoundsIT extends PostgresWireProtocolTestBase {
   /** What the server reads a name or a statement text into, terminator included. */
   private static final int    READ_BUFFER_LENGTH = 32 * 1024;
   private static final String SQLSTATE_PROTOCOL  = "08P01";
+  /** The longest statement text the server of this test accepts: a statement is not bounded by the read buffer (issue #14305). */
+  private static final int    STATEMENT_LIMIT    = 200_000;
+
+  @Override
+  public void setTestConfiguration() {
+    super.setTestConfiguration();
+    // Read when the server starts, so it has to be in place before it comes up
+    GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE.setValue(STATEMENT_LIMIT);
+  }
+
+  @AfterEach
+  @Override
+  public void endTest() {
+    GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE.reset();
+    super.endTest();
+  }
 
   @BeforeEach
   void createType() {
@@ -74,7 +92,8 @@ class PostgresMessageStringBoundsIT extends PostgresWireProtocolTestBase {
 
   /** The message behind the unterminated one is answered as itself, rather than read as the tail of the first text. */
   @ParameterizedTest(name = "{0}")
-  @ValueSource(strings = { "a short text", "no text at all", "a text longer than the read buffer" })
+  @ValueSource(strings = { "a short text", "no text at all", "a text longer than the read buffer",
+      "a text longer than a statement may be" })
   void aQueryThatIsNotTerminatedInsideItsMessageDoesNotTakeTheNextMessage(final String shape) throws Exception {
     try (final Socket socket = connectedSocket()) {
       final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
@@ -84,8 +103,14 @@ class PostgresMessageStringBoundsIT extends PostgresWireProtocolTestBase {
       final byte[] text = switch (shape) {
         case "a short text" -> "SELECT 1".getBytes(StandardCharsets.UTF_8);
         case "no text at all" -> new byte[0];
-        default -> {
+        case "a text longer than the read buffer" -> {
           final byte[] blanks = new byte[READ_BUFFER_LENGTH + 100];
+          Arrays.fill(blanks, (byte) ' ');
+          yield blanks;
+        }
+        default -> {
+          // Unterminated comes first: a text past the maximum whose message ends before its terminator is not a too long one
+          final byte[] blanks = new byte[STATEMENT_LIMIT + 100];
           Arrays.fill(blanks, (byte) ' ');
           yield blanks;
         }
@@ -179,23 +204,74 @@ class PostgresMessageStringBoundsIT extends PostgresWireProtocolTestBase {
     assertNothingWasInserted();
   }
 
-  /** A well-formed text the read buffer cannot hold is an error of that statement, and the connection goes on. */
+  /** A well-formed text the read buffer cannot hold is a statement as any other (issue #14305), read within its message. */
   @Test
-  void aWellFormedQueryLongerThanTheReadBufferFailsAndTheConnectionStaysInStep() throws Exception {
+  void aWellFormedQueryLongerThanTheReadBufferIsRunAndTheConnectionStaysInStep() throws Exception {
     try (final Socket socket = connectedSocket()) {
       final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
       final DataInputStream in = new DataInputStream(socket.getInputStream());
       authenticate(out, in);
 
-      sendSimpleQuery(out, "SELECT 1" + " ".repeat(READ_BUFFER_LENGTH));
+      // Both messages in one write, so the second is on the wire when the first is read
+      final ByteArrayOutputStream wire = new ByteArrayOutputStream();
+      wire.writeBytes(framed('Q', cString("SELECT 41 AS answer" + " ".repeat(READ_BUFFER_LENGTH))));
+      wire.writeBytes(framed('Q', cString("SELECT 42 AS answer")));
+      out.write(wire.toByteArray());
+      out.flush();
+
+      final List<WireMessage> first = readUntilReadyForQuery(in);
+      assertThat(messageTypesOf(first)).doesNotContain('E');
+      assertThat(firstDataRowValue(first)).isEqualTo("41");
+
+      final List<WireMessage> second = readUntilReadyForQuery(in);
+      assertThat(messageTypesOf(second)).doesNotContain('E');
+      assertThat(firstDataRowValue(second)).isEqualTo("42");
+    }
+  }
+
+  /**
+   * A well-formed text longer than a statement may be is an error of that statement, told apart from a malformed one, and the
+   * message behind it is answered as itself.
+   */
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(ints = { 1, 100_000 })
+  void aWellFormedQueryLongerThanAStatementMayBeFailsAndTheConnectionStaysInStep(final int excess) throws Exception {
+    try (final Socket socket = connectedSocket()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      authenticate(out, in);
+
+      final String query = "SELECT 1";
+      final ByteArrayOutputStream wire = new ByteArrayOutputStream();
+      wire.writeBytes(framed('Q', cString(query + " ".repeat(STATEMENT_LIMIT + excess - query.length()))));
+      wire.writeBytes(framed('Q', cString("SELECT 42 AS answer")));
+      out.write(wire.toByteArray());
+      out.flush();
+
       final List<WireMessage> answers = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(answers)).containsExactly('E', 'Z');
-      assertThat(errorFields(answers.get(0)).get('M')).contains("too long");
+      assertThat(sqlStateOf(answers)).isEqualTo("54000");
+      assertThat(errorFields(answers.get(0)).get('S')).isEqualTo("ERROR");
 
-      sendSimpleQuery(out, "SELECT 42 AS answer");
       final List<WireMessage> next = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(next)).doesNotContain('E');
       assertThat(firstDataRowValue(next)).isEqualTo("42");
+    }
+  }
+
+  /** The longest text a statement may be is still run. */
+  @Test
+  void aQueryOfExactlyTheLongestStatementIsRun() throws Exception {
+    try (final Socket socket = connectedSocket()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      authenticate(out, in);
+
+      final String query = "SELECT 42 AS answer";
+      sendSimpleQuery(out, query + " ".repeat(STATEMENT_LIMIT - query.length()));
+      final List<WireMessage> answers = readUntilReadyForQuery(in);
+      assertThat(messageTypesOf(answers)).doesNotContain('E');
+      assertThat(firstDataRowValue(answers)).isEqualTo("42");
     }
   }
 
