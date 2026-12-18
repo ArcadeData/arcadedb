@@ -305,7 +305,8 @@ public class MCPToolUtils {
    * a combination, a {@link JSONException} for a member of the wrong shape - is a statement about the request and not engine
    * text. The wrapper sits at the one place that calls them, so the shared code does not have to know about MCP. Do NOT wrap
    * a call that reads the schema or runs a query: the text that raises is the engine's, which production mode conceals (issue
-   * #8749).
+   * #8749). The one check that reads the schema and is wrapped all the same, {@code VectorLeg.validateQueryAgainstIndex}, is
+   * written for it: it raises a single refusal, which names no schema object (issue #15496).
    */
   public static void validateArguments(final Runnable validator) {
     try {

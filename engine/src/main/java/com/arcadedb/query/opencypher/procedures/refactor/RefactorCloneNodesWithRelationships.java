@@ -23,7 +23,6 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.IncomingEdgeLookup;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
@@ -183,7 +182,7 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
    * edge-list head while the map still holds the instance as it was when the clone was saved. Neither end is
    * re-read here all the same, and deliberately: the APPEND path already substitutes the transaction's own
    * written copy of a vertex by RID ({@code GraphEngine.getOrCreateEdgeList}), so a stale handle self-heals
-   * there. Verified both ways by the two single-call tests in {@code CypherRefactorProceduresStaleVertexIssue7177Test}
+   * there. Verified both ways by the two single-call tests in {@code RefactorProceduresStaleVertexTest}
    * - many edges out of one clone, and many edges into one clone - which stay green with no reload on either end.
    * <p>
    * What has no such safety net is READING a vertex's edge list, which is why the caller re-reads the node whose
@@ -197,11 +196,8 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
     final Vertex newOutVertex = cloneOf.containsKey(originalOut) ? cloneOf.get(originalOut) : originalOut.asVertex(true);
     final Identifiable newInTarget = cloneOf.containsKey(originalIn) ? cloneOf.get(originalIn) : originalIn;
 
-    final MutableEdge newEdge = newOutVertex.newEdge(edge.getTypeName(), newInTarget);
-    final Map<String, Object> properties = edge.propertiesAsMap();
-    if (!properties.isEmpty())
-      newEdge.set(properties);
-    newEdge.save();
+    // CREATED WITH ITS PROPERTIES IN ONE SAVE: A SAVE WITHOUT THEM REFUSED A MANDATORY ONE (issue #15443)
+    newOutVertex.newEdge(edge.getTypeName(), newInTarget, edge.propertiesAsMap());
   }
 
   private Result row(final Vertex input, final Vertex output, final String error) {

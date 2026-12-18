@@ -38,9 +38,74 @@ public class MatchBindMatchedStep extends AbstractExecutionStep {
    */
   public static final String MATCHED_VARIABLE = "matched";
 
+  /**
+   * The {@code $score} of a row, kept in its metadata by the step that binds the scoring alias (issue #14935). The variable alone
+   * cannot carry it: a prefetch evaluates every candidate before the pattern runs, the root of an edge pattern evaluates its
+   * {@code where:} in a child context, and a hop evaluates the next candidate before the row it emitted is projected.
+   */
+  static final String SCORE_VARIABLE = "$score";
 
-  public MatchBindMatchedStep(final CommandContext context) {
+  /**
+   * The {@code $similarity} of a row, which the more-like-this functions set beside {@code $score}, kept in its metadata the same
+   * way by the step that binds the alias it comes from (issue #15398). That alias can differ from the scoring one: a
+   * {@code SEARCH_INDEX} written after a {@code SEARCH_INDEX_MORE} gives {@code $score} and leaves {@code $similarity} alone.
+   */
+  static final String SIMILARITY_VARIABLE = "$similarity";
+
+  // the alias whose where: gives $score, null when none of the pattern's sets it
+  private final String scoreAlias;
+  // the alias whose where: gives $similarity, null when none of the pattern's sets it
+  private final String similarityAlias;
+
+  /**
+   * @param scoreAlias      the alias whose {@code where:} gives the rows their {@code $score}: of the aliases whose {@code where:}
+   *                        sets it, the last one the pattern writes, as the last scoring operand of an AND gives it in SELECT.
+   *                        Null when none does
+   * @param similarityAlias the alias whose {@code where:} gives the rows their {@code $similarity}, by the same rule. Null when
+   *                        none does. With both null the step binds only {@code $matched}
+   */
+  public MatchBindMatchedStep(final CommandContext context, final String scoreAlias, final String similarityAlias) {
     super(context);
+    this.scoreAlias = scoreAlias;
+    this.similarityAlias = similarityAlias;
+  }
+
+  /**
+   * Keeps in {@code row} the {@code $score} and {@code $similarity} that {@code node}, just bound, gives the rows, which
+   * {@code context} holds.
+   */
+  static void keepScore(final ResultInternal row, final CommandContext context, final PatternNode node) {
+    keepScore(row, context, node.bindsScore, node.bindsSimilarity);
+  }
+
+  /**
+   * Keeps in {@code row} the {@code $score} (when {@code score}) and the {@code $similarity} (when {@code similarity}) its alias was
+   * just bound with, which {@code context} holds. Nothing is written for a variable that has no value: a metadata key is read
+   * before the context variable of the same name, so a null-valued one would shadow it.
+   */
+  static void keepScore(final ResultInternal row, final CommandContext context, final boolean score, final boolean similarity) {
+    if (score)
+      keep(row, context, SCORE_VARIABLE);
+    if (similarity)
+      keep(row, context, SIMILARITY_VARIABLE);
+  }
+
+  /** Carries the {@code $score} and {@code $similarity} kept in {@code from}, if any, to the row {@code to} that extends it. */
+  static void copyScore(final Result from, final ResultInternal to) {
+    copy(from, to, SCORE_VARIABLE);
+    copy(from, to, SIMILARITY_VARIABLE);
+  }
+
+  private static void keep(final ResultInternal row, final CommandContext context, final String variable) {
+    final Object value = context.getVariable(variable);
+    if (value != null)
+      row.setMetadata(variable, value);
+  }
+
+  private static void copy(final Result from, final ResultInternal to, final String variable) {
+    final Object value = from.getMetadata(variable);
+    if (value != null)
+      to.setMetadata(variable, value);
   }
 
   @Override
@@ -60,6 +125,10 @@ public class MatchBindMatchedStep extends AbstractExecutionStep {
         final long begin = context.isProfiling() ? System.nanoTime() : 0;
         try {
           context.setVariable(MATCHED_VARIABLE, row);
+          if (scoreAlias != null)
+            context.setVariable(SCORE_VARIABLE, row.getMetadata(SCORE_VARIABLE));
+          if (similarityAlias != null)
+            context.setVariable(SIMILARITY_VARIABLE, row.getMetadata(SIMILARITY_VARIABLE));
           return row;
         } finally {
           if (context.isProfiling())
