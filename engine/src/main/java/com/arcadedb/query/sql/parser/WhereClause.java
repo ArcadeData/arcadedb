@@ -305,6 +305,25 @@ public class WhereClause extends SimpleNode {
     flattened = null;
   }
 
+  /**
+   * Whether the condition reads an aggregate outside of a subquery, as {@code (count(*) = 3)} in a projection does (issue #14846).
+   */
+  public boolean isAggregate(final CommandContext context) {
+    return baseExpression != null && baseExpression.isAggregate(context);
+  }
+
+  /**
+   * The condition evaluated after the aggregation, with every aggregate it reads replaced by the alias the aggregation step
+   * computes it under. This clause is left untouched.
+   */
+  public WhereClause splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (!isAggregate(context))
+      return this;
+    final WhereClause result = new WhereClause();
+    result.baseExpression = baseExpression.splitForAggregation(aggregateSplit, context);
+    return result;
+  }
+
   public BooleanExpression getBaseExpression() {
     return baseExpression;
   }

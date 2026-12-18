@@ -468,7 +468,7 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
   @Test
   void asSparseConvertsDenseDroppingZeros() {
     final SQLMethodAsSparse m = new SQLMethodAsSparse();
-    final SparseVector sv = (SparseVector) m.execute(new float[] { 0.5f, 0.0f, 0.3f }, null, ctx(), new Object[0]);
+    final SparseVector sv = SparseVector.of(m.execute(new float[] { 0.5f, 0.0f, 0.3f }, null, ctx(), new Object[0]));
     assertThat(sv.getDimensions()).isEqualTo(3);
     assertThat(sv.getNonZeroCount()).isEqualTo(2);
     assertThat(sv.get(0)).isEqualTo(0.5f);
@@ -479,12 +479,12 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
   @Test
   void asSparseHonoursThresholdAndWorksInSql() {
     final SQLMethodAsSparse m = new SQLMethodAsSparse();
-    final SparseVector sv = (SparseVector) m.execute(new float[] { 0.5f, 0.05f, 0.3f }, null, ctx(), new Object[] { 0.1f });
+    final SparseVector sv = SparseVector.of(m.execute(new float[] { 0.5f, 0.05f, 0.3f }, null, ctx(), new Object[] { 0.1f }));
     assertThat(sv.getNonZeroCount()).isEqualTo(2); // 0.05 dropped by the 0.1 threshold
 
     try (final ResultSet rs = database.query("sql", "SELECT [0.5, 0.0, 0.3].asSparse() as r")) {
       assertThat(rs.hasNext()).isTrue();
-      final SparseVector fromSql = (SparseVector) rs.next().getProperty("r");
+      final SparseVector fromSql = SparseVector.of(rs.next().getProperty("r"));
       assertThat(fromSql.getDimensions()).isEqualTo(3);
       assertThat(fromSql.getNonZeroCount()).isEqualTo(2);
       assertThat(fromSql.get(0)).isEqualTo(0.5f);
@@ -613,7 +613,7 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
   @Test
   void approxDistanceExplicitBinaryWithInt8ResultsGivesParsingError() {
     // The BINARY path is reached for (int8, int8, 'BINARY') and (int8, binary, 'BINARY'). It must surface a
-    // CommandSQLParsingException naming BinaryQuantizationResult, never a raw ClassCastException. The asserted
+    // CommandSQLParsingException naming the vector.quantizeBinary() result, never a raw ClassCastException. The asserted
     // message text is owned by SQLFunctionVectorApproxDistance.computeBinaryDistance() - keep them in sync.
     final SQLFunctionVectorQuantizeInt8 qi = new SQLFunctionVectorQuantizeInt8();
     final SQLFunctionVectorQuantizeBinary qb = new SQLFunctionVectorQuantizeBinary();
@@ -625,10 +625,10 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
 
     assertThatThrownBy(() -> ad.execute(null, null, null, new Object[] { int8a, int8b, "BINARY" }, ctx()))
         .isInstanceOf(CommandSQLParsingException.class)
-        .hasMessageContaining("Expected BinaryQuantizationResult");
+        .hasMessageContaining("expects a vector.quantizeBinary() result, found: a vector.quantizeInt8() result");
     assertThatThrownBy(() -> ad.execute(null, null, null, new Object[] { int8a, binary, "BINARY" }, ctx()))
         .isInstanceOf(CommandSQLParsingException.class)
-        .hasMessageContaining("Expected BinaryQuantizationResult");
+        .hasMessageContaining("expects a vector.quantizeBinary() result, found: a vector.quantizeInt8() result");
   }
 
   /*

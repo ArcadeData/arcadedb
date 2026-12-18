@@ -33,6 +33,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -136,6 +137,31 @@ class SchemaDeltaApplyTest {
     assertThat(follower.getSchema().existsType("Seed_11")).isFalse();
     assertThat(follower.getSchema().existsType("Seed_10")).isTrue();
     assertThat(follower.getSchema().existsType("Seed_12")).isTrue();
+  }
+
+  // A value nested as deep as the reader of the schema document allows sits one level deeper in a delta, which is read with one more
+  @Test
+  void aValueAtTheLimitOfTheSchemaReaderArrivesInADelta() throws Exception {
+    final JSONObject base = leader.getSchema().getEmbedded().toJSON();
+
+    // the levels the schema document puts around a value of a type: its root, "types", the type and its "custom"
+    final int levels = LocalSchema.SCHEMA_JSON_NESTING_LIMIT - 4;
+    JSONObject value = new JSONObject().put("leaf", 1);
+    for (int i = 1; i < levels; i++)
+      value = new JSONObject().put("a", value);
+    final JSONObject updated = base.copy();
+    updated.getJSONObject("types").getJSONObject("Seed_3").getJSONObject("custom").put("k", value);
+
+    applyOnFollower(new SchemaDelta.Payload(base.getLong("schemaVersion"), SchemaDelta.compute(base, updated).toString()));
+
+    int depth = 0;
+    Object current = follower.getSchema().getType("Seed_3").getCustomValue("k");
+    while (current instanceof Map<?, ?> map) {
+      ++depth;
+      current = map.get("a");
+    }
+    assertThat(depth).isEqualTo(levels);
+    assertThat(follower.getSchema().existsType("Seed_4")).isTrue();
   }
 
   /**

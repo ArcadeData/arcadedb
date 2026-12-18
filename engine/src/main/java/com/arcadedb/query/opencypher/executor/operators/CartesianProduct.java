@@ -45,6 +45,9 @@ import java.util.function.BiPredicate;
  * replay the right side without re-executing it. Both children are closed once - on exhaustion, or on
  * {@code close()}, whichever comes first (issue #7010).
  * <p>
+ * The first row asks the side estimated cheaper for a row before the other side is even opened, so an empty side ends
+ * the product without the other side paying for a row of its own (issue #15455).
+ * <p>
  * The buffer is a {@link RowBuffer}: past a few thousand rows it holds the records of a read-only statement by RID
  * instead of in full (issue #8583), and the rows it holds count against
  * {@link com.arcadedb.GlobalConfiguration#QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP}, past which the query fails
@@ -89,6 +92,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
     // A cartesian product emits |right| rows per left row without touching a source, so guarding the scans
     // below it bounds nothing here: the check has to be on the row this operator itself produces (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    final boolean rightFirst = asksRightSideFirst();
 
     return new ResultSet() {
       private ResultSet leftResults = null;
@@ -151,11 +155,9 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           } else
             currentLeft = null;
         }
-        finished = true;
         // Nothing more will be pulled from either side: release both cursors now rather than waiting
         // for a close() the consumer may never call. Same for the heap of the right rows (issue #8591).
-        closeChildren();
-        rightBuffer.clear();
+        finish();
         return false;
       }
 
@@ -198,6 +200,15 @@ public class CartesianProduct extends AbstractPhysicalOperator {
         return null;
       }
 
+      /**
+       * Issue #15455: the product is empty as soon as either side is, so its first row asks both sides for one, and the
+       * order of the two questions decides what an empty side costs. Asked second, an empty side is found only after the
+       * other side paid for its first row, which for a filtered scan can be the whole scan. Neither order is free in
+       * every case, so the side the planner estimates cheaper is asked first: the work thrown away when the other side
+       * turns out empty is then at most that cheaper side's. A side is opened only once it is needed, so a product whose
+       * first side is empty never opens the other one. The right row is not drained, only the first one is buffered
+       * (issue #7010), and it is the one the first left row crosses first anyway.
+       */
       private void ensureInitialized(final CommandContext ctx, final int n) {
         // "finished" covers close(): a closed result set must never execute its children again, or a
         // close() before the first pull would open two cursors that nothing then closes.
@@ -205,19 +216,34 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           return;
         initialized = true;
 
-        // Execute left and right operators. The right side is NOT drained here (issue #7010).
-        leftResults = child.execute(ctx, n);
-        rightResults = right.execute(ctx, n);
         rightBuffer = new RowBuffer(compactAfterRows > 0 ? ctx.getDatabase() : null,
             OperationHeapLimit.of(ctx, "Cartesian product"), compactAfterRows);
 
-        // Get first left row
-        if (leftResults.hasNext())
-          currentLeft = leftResults.next();
-        else {
-          finished = true;
-          closeChildren();
+        if (rightFirst) {
+          rightResults = right.execute(ctx, n);
+          if (nextRight() == null) {
+            finish();
+            return;
+          }
+          // The probed row stays in the buffer: the first left row crosses it first
+          rightIndex = 0;
         }
+
+        leftResults = child.execute(ctx, n);
+        if (!leftResults.hasNext()) {
+          finish();
+          return;
+        }
+        currentLeft = leftResults.next();
+
+        if (!rightFirst)
+          rightResults = right.execute(ctx, n);
+      }
+
+      private void finish() {
+        finished = true;
+        closeChildren();
+        rightBuffer.clear();
       }
 
       private void closeRight() {
@@ -250,6 +276,15 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           rightBuffer.clear();
       }
     };
+  }
+
+  /**
+   * Whether the first row asks the right side before the left one (issue #15455): the side estimated cheaper is asked
+   * first, the right one on a tie because its first row is buffered for the first left row anyway. An estimate that is
+   * not a number keeps the left-first order.
+   */
+  private boolean asksRightSideFirst() {
+    return right.getEstimatedCost() <= child.getEstimatedCost();
   }
 
   @Override

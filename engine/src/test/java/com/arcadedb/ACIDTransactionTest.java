@@ -197,6 +197,10 @@ class ACIDTransactionTest extends TestHelper {
 
   private void iOExceptionAfterWALIsWritten(final boolean dictionaryPageLost) throws IOException {
     final Database db = database;
+    // The injected failure has to reach the commit as the WALException of an inline WAL write. With the group commit the write is
+    // deferred past the publication of the pages and its failure fences the database instead. The fixture's txWalFlush=2 reaches
+    // the threads that already committed since issue #15265, and that turns the group commit on
+    db.getConfiguration().setValue(GlobalConfiguration.TX_WAL_GROUP_COMMIT, false);
     db.begin();
 
     final Callable<Void> callback = () -> {
