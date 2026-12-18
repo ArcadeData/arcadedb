@@ -46,6 +46,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -68,6 +69,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
 
@@ -501,7 +503,7 @@ public final class ColumnarIndexManager {
   }
 
   /**
-   * Asks for the projections to be reconciled with the COLUMNAR indexes of the schema (spec 6.4, see {@link #reconcile(Map, Map)}): the
+   * Asks for the projections to be reconciled with the COLUMNAR indexes of the schema (spec 6.4, see {@link #reconcile(Map, Map, Set)}): the
    * next apply pass does it, before it applies. Called by the schema after every change it publishes or persists (V-B5).
    */
   public void requestReconcile() {
@@ -679,7 +681,9 @@ public final class ColumnarIndexManager {
     if (requested == reconciledRequests)
       return;
     ColumnarTestHooks.reach(RECONCILE);
-    final boolean complete = reconcile(schemaDefinitions(), schemaFingerprints());
+    // read before the schema: an index registered after it is missing from the schema snapshot because it is newer, and stays
+    final Set<Integer> registeredBefore = registeredFileIds();
+    final boolean complete = reconcile(schemaDefinitions(), schemaFingerprints(), registeredBefore);
     // only now, and not after a reconcile that threw (the next tick retries it): a reconcile is due (awaitCaughtUp waits) until its
     // events reached the listeners
     reconciledRequests = requested;
@@ -687,9 +691,23 @@ public final class ColumnarIndexManager {
       reconcileRequests.incrementAndGet();
   }
 
-  /** {@link #reconcile(Map, Map)} with the definitions given and the hierarchy fingerprints of the schema. */
+  /** {@link #reconcile(Map, Map, Set)} with the definitions given and the hierarchy fingerprints of the schema. */
   void reconcile(final Map<Integer, ColumnDefinition[]> fromSchema) {
-    reconcile(fromSchema, schemaFingerprints());
+    reconcile(fromSchema, schemaFingerprints(), null);
+  }
+
+  /** The file ids of the registered indexes and of the failed opens, taken under {@link #registryLock}. */
+  private Set<Integer> registeredFileIds() {
+    registryLock.lock();
+    try {
+      final Set<Integer> fileIds = new HashSet<>(indexes.keySet());
+      for (final List<ColumnDefinition> failed : failedOpens.values())
+        for (final ColumnDefinition column : failed)
+          fileIds.add(column.indexFileId());
+      return fileIds;
+    } finally {
+      registryLock.unlock();
+    }
   }
 
   /**
@@ -713,7 +731,8 @@ public final class ColumnarIndexManager {
    * @return false when a projection could not take its new columns (its maintenance slot was busy): its events are reported by the
    * reconcile that applies them
    */
-  private boolean reconcile(final Map<Integer, ColumnDefinition[]> fromSchema, final Map<String, String> fingerprints) {
+  boolean reconcile(final Map<Integer, ColumnDefinition[]> fromSchema, final Map<String, String> fingerprints,
+      final Set<Integer> registeredBefore) {
     final List<ColumnarSchemaEvent> delivered = new ArrayList<>();
     final List<Slot> dropped = new ArrayList<>();
     boolean complete = true;
@@ -779,7 +798,7 @@ public final class ColumnarIndexManager {
       }
 
       renameProjections(delivered);
-      forgetIndexesNotIn(fromSchema);
+      forgetIndexesNotIn(fromSchema, registeredBefore);
       publishRegistry();
 
       delivered.addAll(ColumnarReconciler.hierarchyDiff(lastFingerprints, fingerprints));
@@ -840,16 +859,21 @@ public final class ColumnarIndexManager {
     }
   }
 
-  /** Under {@link #registryLock}: forgets the registered indexes, and the failed opens, of columns the schema does not have. */
-  private void forgetIndexesNotIn(final Map<Integer, ColumnDefinition[]> fromSchema) {
+  /**
+   * Under {@link #registryLock}: forgets the registered indexes, and the failed opens, of columns the schema does not have. Only those
+   * in {@code registeredBefore} (null: every one): the schema was read after that set was, so an index registered since is missing
+   * from {@code fromSchema} because it is newer, not because it is gone, and the next reconcile sees it.
+   */
+  private void forgetIndexesNotIn(final Map<Integer, ColumnDefinition[]> fromSchema, final Set<Integer> registeredBefore) {
     final IntHashSet known = new IntHashSet();
     for (final ColumnDefinition[] columns : fromSchema.values())
       for (final ColumnDefinition column : columns)
         known.add(column.indexFileId());
-    indexes.keySet().removeIf(fileId -> !known.contains(fileId));
+    final IntPredicate gone = fileId -> !known.contains(fileId) && (registeredBefore == null || registeredBefore.contains(fileId));
+    indexes.keySet().removeIf(gone::test);
     for (final Iterator<List<ColumnDefinition>> it = failedOpens.values().iterator(); it.hasNext(); ) {
       final List<ColumnDefinition> failed = it.next();
-      failed.removeIf(column -> !known.contains(column.indexFileId()));
+      failed.removeIf(column -> gone.test(column.indexFileId()));
       if (failed.isEmpty())
         it.remove();
     }

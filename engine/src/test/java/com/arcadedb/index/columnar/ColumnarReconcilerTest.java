@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -223,6 +224,29 @@ class ColumnarReconcilerTest extends TestHelper {
       assertThat(manager().projection(bucketId)).isNull();
     }
     awaitCaughtUp();
+  }
+
+  @Test
+  void aReconcileWithAnOlderSchemaSnapshotKeepsAnIndexRegisteredSince() throws Exception {
+    createAssetType(1);
+    insertAssets(2_000);
+    database.command("sql", "CREATE INDEX ON Asset (brand) COLUMNAR");
+    awaitCaughtUp();
+    final int bucketId = bucketIds()[0];
+    final int brandFileId = columnarIndex("brand").getFileId();
+    // what a pass reads: the registered indexes, then the schema; the color index is created after both, before the pass takes the lock
+    final Map<Integer, ColumnDefinition[]> snapshot = Map.of(bucketId, new ColumnDefinition[] { column(brandFileId, "brand", Type.STRING) });
+    final Set<Integer> registeredBefore = Set.of(brandFileId);
+    try (final AutoCloseable ignored = manager().suspendApply()) {
+      database.command("sql", "CREATE INDEX ON Asset (color) COLUMNAR");
+      assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
+
+      manager().reconcile(snapshot, Map.of(), registeredBefore);
+
+      assertThat(manager().extractor("Asset").hasColumn("color")).as("the index registered after the snapshot is still registered")
+          .isTrue();
+      assertThat(manager().extractor("Asset").hasColumn("brand")).isTrue();
+    }
   }
 
   @Test
