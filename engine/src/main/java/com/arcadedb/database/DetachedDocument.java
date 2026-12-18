@@ -89,34 +89,24 @@ public class DetachedDocument extends BaseDocument {
   }
 
   /**
-   * The list with its embedded documents detached, in a copy: the list may be the source's own (a {@link MutableDocument} hands out its
-   * values), which used to be left holding the detached copies instead of its embedded documents (found with issue #15280). A list
-   * with no embedded document is kept as it is, as before.
+   * A copy of the list with its embedded documents detached. The list may be the source's own (a {@link MutableDocument} hands out its
+   * values): detaching into it left the source holding the detached copies instead of its embedded documents, and sharing it let a later
+   * change of the source change the copy, and so the content hash code of a detached embedded document (found with issue #15280). The
+   * copy is one level deep, as {@link DocumentIndexer}'s snapshot is.
    */
-  private static List<?> detachEmbeddedItems(final List<?> list) {
-    List<Object> copy = null;
-    for (int i = 0; i < list.size(); i++) {
-      final Object item = list.get(i);
-      if (item instanceof EmbeddedDocument document) {
-        if (copy == null)
-          copy = new ArrayList<>(list);
-        copy.set(i, document.detach());
-      }
-    }
-    return copy != null ? copy : list;
+  private static List<Object> detachEmbeddedItems(final List<?> list) {
+    final List<Object> copy = new ArrayList<>(list.size());
+    for (final Object item : list)
+      copy.add(item instanceof EmbeddedDocument document ? document.detach() : item);
+    return copy;
   }
 
   /** The map counterpart of {@link #detachEmbeddedItems(List)}. */
-  private static Map<?, ?> detachEmbeddedValues(final Map<?, ?> map) {
-    Map<Object, Object> copy = null;
-    for (final Map.Entry<?, ?> entry : map.entrySet()) {
-      if (entry.getValue() instanceof EmbeddedDocument document) {
-        if (copy == null)
-          copy = new LinkedHashMap<>(map);
-        copy.put(entry.getKey(), document.detach());
-      }
-    }
-    return copy != null ? copy : map;
+  private static Map<Object, Object> detachEmbeddedValues(final Map<?, ?> map) {
+    final Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+    for (final Map.Entry<?, ?> entry : map.entrySet())
+      copy.put(entry.getKey(), entry.getValue() instanceof EmbeddedDocument document ? document.detach() : entry.getValue());
+    return copy;
   }
 
   @Override

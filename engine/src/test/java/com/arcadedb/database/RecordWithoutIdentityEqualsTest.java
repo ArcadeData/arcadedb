@@ -152,6 +152,58 @@ class RecordWithoutIdentityEqualsTest extends TestHelper {
   }
 
   @Test
+  void binaryValuesOfEmbeddedDocumentsAreComparedByTheirBytes() {
+    final RID[] rid = new RID[1];
+    database.transaction(() -> {
+      final MutableDocument host = database.newDocument("Note");
+      final MutableEmbeddedDocument embedded = host.newEmbeddedDocument("Note", "emb");
+      embedded.set("bytes", new byte[] { 1, 2, 3 });
+      embedded.set("list", new ArrayList<>(List.of(new byte[] { 4 })));
+      embedded.set("map", new HashMap<>(Map.of("k", new byte[] { 5 })));
+      rid[0] = host.save().getIdentity();
+    });
+
+    database.transaction(() -> {
+      final EmbeddedDocument first = (EmbeddedDocument) database.lookupByRID(rid[0], true).asDocument().get("emb");
+      final EmbeddedDocument second = (EmbeddedDocument) database.lookupByRID(rid[0], true).asDocument().get("emb");
+      // EVERY READ DESERIALIZES ITS OWN ARRAYS
+      assertThat(first.get("bytes")).isNotSameAs(second.get("bytes"));
+
+      assertThat(first).isEqualTo(second).hasSameHashCodeAs(second);
+      final DetachedDocument a = first.detach();
+      final DetachedDocument b = second.detach();
+      assertThat(a).isEqualTo(b).hasSameHashCodeAs(b).isEqualTo(second);
+      assertThat(second).isEqualTo(a);
+
+      final MutableEmbeddedDocument changed = database.newDocument("Note").newEmbeddedDocument("Note", "emb");
+      changed.set("bytes", new byte[] { 1, 2, 4 });
+      changed.set("list", List.of(new byte[] { 4 }));
+      changed.set("map", Map.of("k", new byte[] { 5 }));
+      assertThat(changed).isNotEqualTo(first);
+      assertThat(a).isNotEqualTo(changed.detach());
+    });
+  }
+
+  @Test
+  void aDetachedEmbeddedDocumentDoesNotChangeWithItsSource() {
+    final MutableDocument host = database.newDocument("Note");
+    final MutableEmbeddedDocument embedded = host.newEmbeddedDocument("Note", "emb");
+    final List<Object> tags = new ArrayList<>(List.of("a"));
+    embedded.set("tags", tags);
+
+    final DetachedDocument detached = embedded.detach();
+    final int hashCode = detached.hashCode();
+    final Set<DetachedDocument> set = new HashSet<>(List.of(detached));
+
+    embedded.getList("tags").add("b");
+
+    assertThat(detached.getList("tags")).containsExactly("a");
+    assertThat(detached.hashCode()).isEqualTo(hashCode);
+    assertThat(set.contains(detached)).isTrue();
+    assertThat(detached).isNotEqualTo(embedded);
+  }
+
+  @Test
   void detachingADocumentLeavesItsEmbeddedDocumentsInPlace() {
     final MutableDocument host = database.newDocument("Note");
     host.set("list", new ArrayList<>());

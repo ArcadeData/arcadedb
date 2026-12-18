@@ -21,7 +21,10 @@ package com.arcadedb.database;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.DocumentType;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 public class ImmutableEmbeddedDocument extends ImmutableDocument implements EmbeddedDocument {
   private final EmbeddedModifier modifier;
@@ -88,10 +91,11 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
   }
 
   /**
-   * The content equality of two documents with no identity: same type, same properties.
+   * The content equality of two documents with no identity: same type, same properties. An array value (a BINARY property is a
+   * {@code byte[]}) is compared by its items, in a list or a map too: two reads of one embedded document hold two arrays.
    */
   static boolean sameContent(final Document me, final Document that) {
-    return me.toMap().equals(that.toMap());
+    return sameValue(me.toMap(), that.toMap());
   }
 
   /**
@@ -99,9 +103,57 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
    */
   static int contentHashCode(final Document me) {
     int hash = 0;
-    for (final Map.Entry<String, Object> prop : me.toMap().entrySet()) {
-      hash += prop.getValue() != null ? prop.getValue().hashCode() : 0;
-    }
+    for (final Object value : me.toMap().values())
+      hash += valueHashCode(value);
     return hash;
+  }
+
+  private static boolean sameValue(final Object a, final Object b) {
+    if (a == b)
+      return true;
+    if (a instanceof List<?> listA && b instanceof List<?> listB) {
+      final int size = listA.size();
+      if (size != listB.size())
+        return false;
+      for (int i = 0; i < size; i++)
+        if (!sameValue(listA.get(i), listB.get(i)))
+          return false;
+      return true;
+    }
+    if (a instanceof Map<?, ?> mapA && b instanceof Map<?, ?> mapB) {
+      if (mapA.size() != mapB.size())
+        return false;
+      for (final Map.Entry<?, ?> entry : mapA.entrySet()) {
+        final Object other = mapB.get(entry.getKey());
+        if (other == null && !mapB.containsKey(entry.getKey()))
+          return false;
+        if (!sameValue(entry.getValue(), other))
+          return false;
+      }
+      return true;
+    }
+    // Objects.deepEquals: equals() for a scalar, item by item for an array
+    return Objects.deepEquals(a, b);
+  }
+
+  private static int valueHashCode(final Object value) {
+    if (value == null)
+      return 0;
+    if (value instanceof List<?> list) {
+      int hash = 1;
+      for (final Object item : list)
+        hash = 31 * hash + valueHashCode(item);
+      return hash;
+    }
+    if (value instanceof Map<?, ?> map) {
+      int hash = 0;
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        hash += Objects.hashCode(entry.getKey()) ^ valueHashCode(entry.getValue());
+      return hash;
+    }
+    if (value.getClass().isArray())
+      // THE ITEMS OF THE ARRAY, AS Objects.deepEquals() COMPARES THEM
+      return Arrays.deepHashCode(new Object[] { value });
+    return value.hashCode();
   }
 }
