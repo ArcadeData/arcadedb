@@ -2205,8 +2205,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * (e.g. {@code /command/{database}}) resolved by the Undertow routing handler, never the raw URI
    * carrying the concrete database name. All {@code /api/v1/*} routes (including fixed ones such as
    * {@code /ready} and {@code /server}) are registered through a {@code RoutingHandler}, which always
-   * attaches a {@link PathTemplateMatch}; only prefix/fallback traffic (the Studio {@code /} static
-   * handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
+   * attaches a {@link PathTemplateMatch}. A route a plugin declares through {@code PluginRoutes} is reached
+   * through the outer path handler instead, so its {@code MethodRestrictedHandler} attaches the path the route
+   * was declared at, never the requested one (issue #15089). Only prefix/fallback traffic (the Studio {@code /}
+   * static handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
    * is collapsed to the constant {@link #UNMATCHED_PATH_TAG} to keep the meter cardinality bounded and
    * avoid a heap-growth DoS driven by arbitrary URIs (issue #5025). Package-private for direct unit testing.
    */
