@@ -20,19 +20,13 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.LightEdgeRID;
-import com.arcadedb.query.sql.parser.FieldMatchPathItem;
-import com.arcadedb.query.sql.parser.MultiMatchPathItem;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Set;
 
 /**
  * Walks a hop into an {@code optional: true} node. An optional node never removes a row: the hop gives the row once per vertex
@@ -49,16 +43,16 @@ import java.util.Set;
  * node set (to a vertex or to {@code null}) by the deciding hop, which walked it already. So the planner does not have to order
  * these hops, and a later hop never turns the rows of the deciding one into duplicate {@code null} rows.
  * <p>
- * Only the hops into the node from its {@code in} side take part, the ones the planner gives an {@link OptionalMatchStep}: a
- * hop that reaches the optional node backwards, from a node it points to, is a plain {@link MatchStep}.
+ * A hop into the node is any hop the planner walks to bind it, the ones it gives an {@link OptionalMatchStep}: a hop written into the
+ * node ({@code {as: p}.out('A'){as: f, optional: true}}) is walked forward, and a hop written from it ({@code {as: f, optional:
+ * true}.in('A'){as: p}}) is walked backwards from the node it points to, since an optional node is never a root (issue #15446). The
+ * walk itself is the traverser {@link MatchStep} picks for the hop, so the two spellings of a pattern answer the same rows.
  */
 public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
   public static final Result EMPTY_OPTIONAL = new ResultInternal((Database) null);
 
-  private static final EdgeTraversal[] NO_HOPS = new EdgeTraversal[0];
-
-  // A NESTED PATH .(...) OR A FIELD HOP .l HAS NO METHOD: ITS CANDIDATES COME FROM THE TRAVERSER MatchStep PICKS FOR IT (ISSUE #14869)
-  private final MatchEdgeTraverser     pathTraverser;
+  /** The walk of this hop: forward or backwards, a nested path {@code .(...)} or a field hop {@code .l} (issue #14869). */
+  private final MatchEdgeTraverser     walk;
   /** The other hops into the same optional node. */
   private final EdgeTraversal[]        otherHops;
 
@@ -77,46 +71,24 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
    */
   private       Map<Object, Integer>[] reachedByOtherHops;
 
-  public OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge) {
-    this(lastUpstreamRecord, edge, otherHopsInto(edge));
-  }
-
+  /**
+   * @param otherHops the other hops the planner walks to bind the same optional node, see
+   *                  {@code MatchExecutionPlanner.otherHopsInto}
+   */
   OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge, final EdgeTraversal[] otherHops) {
     super(lastUpstreamRecord, edge);
-    if (item instanceof MultiMatchPathItem)
-      pathTraverser = new MatchMultiEdgeTraverser(lastUpstreamRecord, edge);
-    else if (item instanceof FieldMatchPathItem)
-      pathTraverser = new MatchFieldTraverser(lastUpstreamRecord, edge);
-    else
-      pathTraverser = null;
+    this.walk = MatchStep.traverserFor(lastUpstreamRecord, edge);
     this.otherHops = otherHops;
   }
 
-  /**
-   * The other hops into the optional node {@code edge} reaches, walked forward as the planner walks them. They are built once per
-   * step, not per row, with the type, bucket and RID the pattern gives the node, which are the same for every hop into it.
-   */
-  static EdgeTraversal[] otherHopsInto(final EdgeTraversal edge) {
-    final Set<PatternEdge> into = edge.edge.in.in;
-    if (into.size() < 2)
-      return NO_HOPS;
-    final List<EdgeTraversal> others = new ArrayList<>(into.size() - 1);
-    for (final PatternEdge other : into)
-      if (other != edge.edge) {
-        final EdgeTraversal traversal = new EdgeTraversal(other, true);
-        traversal.setRightClass(edge.getRightClass());
-        traversal.setRightCluster(edge.getRightCluster());
-        traversal.setRightRid(edge.getRightRid());
-        others.add(traversal);
-      }
-    return others.toArray(NO_HOPS);
+  @Override
+  protected String getEndpointAlias() {
+    return walk.getEndpointAlias();
   }
 
   @Override
-  protected Iterable<ResultInternal> traversePatternEdge(final Identifiable startingPoint, final CommandContext iCommandContext) {
-    if (pathTraverser != null)
-      return pathTraverser.traversePatternEdge(startingPoint, iCommandContext);
-    return super.traversePatternEdge(startingPoint, iCommandContext);
+  protected PatternNode scoringEndpoint() {
+    return walk.scoringEndpoint();
   }
 
   @Override
@@ -126,14 +98,21 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     passThrough = sourceRecord.hasProperty(getEndpointAlias()) || !otherHopStartsAreBound();
     if (passThrough)
       downstream = Collections.emptyIterator();
-    else
-      super.init(context);
+    else {
+      walk.init(context);
+      downstream = walk.downstream;
+    }
+  }
+
+  @Override
+  public void close() {
+    walk.close();
   }
 
   /** Whether the start of every other hop into the node is bound (to a vertex or to {@code null}), so that they can be walked. */
   private boolean otherHopStartsAreBound() {
     for (final EdgeTraversal other : otherHops)
-      if (!sourceRecord.hasProperty(other.edge.out.alias))
+      if (!sourceRecord.hasProperty(MatchExecutionPlanner.startAlias(other)))
         return false;
     return true;
   }
@@ -195,7 +174,7 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
       result.setProperty(getEndpointAlias(), null);
       return result;
     }
-    result.setProperty(getEndpointAlias(), reached.getElement().map(this::toResult).orElse(null));
+    result.setProperty(getEndpointAlias(), reached.getElement().map(walk::toResult).orElse(null));
     if (scoringEndpoint() != null)
       MatchBindMatchedStep.copyScore(reached, result);
     return result;
@@ -237,7 +216,7 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     final Map<Object, Integer>[] reachedByEach = new Map[otherHops.length];
     for (int i = 0; i < otherHops.length; i++) {
       // A HOP FROM AN OPTIONAL NODE BOUND TO null REACHES NOTHING
-      if (sourceRecord.getProperty(otherHops[i].edge.out.alias) == null)
+      if (sourceRecord.getProperty(MatchExecutionPlanner.startAlias(otherHops[i])) == null)
         return false;
       final Map<Object, Integer> reached = new HashMap<>();
       final MatchEdgeTraverser traverser = MatchStep.traverserFor(sourceRecord, otherHops[i]);
