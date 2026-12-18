@@ -725,6 +725,9 @@ public final class ColumnarIndexManager {
    * </ul>
    * A projection whose bucket or type was renamed takes the new names ({@code RENAME} with no index file id). The registered indexes
    * the schema no longer has are forgotten, and the extractor cache is dropped (a supertype change changes the columns of a type).
+   * A bucket that got an index, or a failed open, after {@code registeredBefore} was taken (the schema was read after it) is newer than the
+   * schema it is compared with: none of its events is applied, its previous definitions are kept, and the reconcile is incomplete, so the next
+   * one, which takes the larger {@code registeredBefore}, handles the bucket. A bucket with no previous definitions is not deferred.
    * A bucket the schema projects and this node did not open yet is left out of the recorded definitions, so a later reconcile sees it
    * as new.
    *
@@ -745,6 +748,17 @@ public final class ColumnarIndexManager {
         if (slotsByBucket.containsKey(entry.getKey()))
           applied.put(entry.getKey(), entry.getValue().clone());
 
+      // a bucket that got an index (or a failed open) after the schema was read is newer than the snapshot: whatever the snapshot says
+      // about it (no index, a column less) is stale, so none of its events is applied. Its previous definitions stay, it counts as
+      // incomplete, and the next reconcile, which reads the schema with that index, handles the bucket. A bucket with no previous
+      // definitions (its first index) has nothing to defer. A bucket with no slot (its open failed) is deferred too, so its failed open is
+      // kept for the retry. registeredBefore of the next pass includes the index, so a bucket is deferred once per registration.
+      for (final Map.Entry<Integer, ColumnDefinition[]> previous : lastDefinitions.entrySet())
+        if (isRegisteredSince(previous.getKey(), registeredBefore)) {
+          applied.put(previous.getKey(), previous.getValue());
+          complete = false;
+        }
+
       final List<ColumnarSchemaEvent> events = ColumnarReconciler.diff(lastDefinitions, applied, this::isBucketEmpty);
       final Set<Integer> redefined = new TreeSet<>();
       final Set<Integer> retyped = new TreeSet<>();
@@ -753,13 +767,13 @@ public final class ColumnarIndexManager {
         switch (event.kind()) {
         case DROP_PROJECTION -> {
           // a bucket the schema still projects and this node has no projection of (its open failed): retried, not dropped
-          if (!fromSchema.containsKey(event.bucketFileId())) {
+          if (fromSchema.containsKey(event.bucketFileId()))
+            deferred.add(event.bucketFileId());
+          else {
             final Slot slot = dropProjection(event.bucketFileId());
             if (slot != null)
               dropped.add(slot);
           }
-          else
-            deferred.add(event.bucketFileId());
         }
         case DROP_COLUMN, RENAME -> redefined.add(event.bucketFileId());
         case RETYPE_COLUMN -> {
@@ -831,6 +845,19 @@ public final class ColumnarIndexManager {
       if (result.stream().noneMatch(c -> c.indexFileId() == defined.indexFileId()))
         result.add(defined);
     return result.toArray(new ColumnDefinition[0]);
+  }
+
+  /** Under {@link #registryLock}: the bucket has an index, or a failed open, that is not in {@code registeredBefore} (null: none has). */
+  private boolean isRegisteredSince(final int bucketId, final Set<Integer> registeredBefore) {
+    if (registeredBefore == null)
+      return false;
+    for (final ColumnarIndex index : indexes.values())
+      if (index.getAssociatedBucketId() == bucketId && !registeredBefore.contains(index.getFileId()))
+        return true;
+    for (final ColumnDefinition column : failedOpens.getOrDefault(bucketId, List.of()))
+      if (!registeredBefore.contains(column.indexFileId()))
+        return true;
+    return false;
   }
 
   /**

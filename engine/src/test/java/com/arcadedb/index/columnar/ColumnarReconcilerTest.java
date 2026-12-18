@@ -49,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Schema events and the reconcile of the projections with the COLUMNAR indexes of the schema (spec 6.4). */
@@ -247,6 +248,79 @@ class ColumnarReconcilerTest extends TestHelper {
           .isTrue();
       assertThat(manager().extractor("Asset").hasColumn("brand")).isTrue();
     }
+  }
+
+  @Test
+  void aReconcileWithAnOlderSchemaSnapshotKeepsAnIndexRecreatedOnTheBucket() throws Exception {
+    createAssetType(1);
+    insertAssets(2_000);
+    database.command("sql", "CREATE INDEX ON Asset (brand) COLUMNAR");
+    awaitCaughtUp();
+    final int bucketId = bucketIds()[0];
+    final String brandIndex = database.getSchema().getType("Asset").getIndexesByProperties("brand").iterator().next().getName();
+    try (final AutoCloseable ignored = manager().suspendApply()) {
+      database.command("sql", "DROP INDEX `" + brandIndex + "`");
+      // what a pass reads now: no registered index and no COLUMNAR index in the schema; the color index is created before it takes the lock
+      database.command("sql", "CREATE INDEX ON Asset (color) COLUMNAR");
+      assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
+
+      manager().reconcile(Map.of(), Map.of(), Set.of());
+
+      assertThat(manager().extractor("Asset")).as("the index created on the bucket after the snapshot is still registered").isNotNull();
+      assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
+      assertThat(manager().projection(bucketId)).as("its projection is not dropped").isNotNull();
+    }
+    awaitCaughtUp();
+    assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
+    assertThat(manager().extractor("Asset").hasColumn("brand")).isFalse();
+    assertThat(manager().isUsable(columnarIndex("color"))).as("the next reconcile leaves it usable").isTrue();
+  }
+
+  @Test
+  void aReconcileWithAnOlderSchemaSnapshotKeepsTheColumnOfAnIndexRegisteredSince() throws Exception {
+    createAssetType(1);
+    insertAssets(500);
+    database.command("sql", "CREATE INDEX ON Asset (brand) COLUMNAR");
+    database.command("sql", "CREATE INDEX ON Asset (color) COLUMNAR");
+    awaitCaughtUp();
+    final int bucketId = bucketIds()[0];
+    final int brandFileId = columnarIndex("brand").getFileId();
+    // what a pass reads: the registered indexes, then a schema without the color index, which was created, and registered, in between
+    final Map<Integer, ColumnDefinition[]> snapshot = Map.of(bucketId, new ColumnDefinition[] { column(brandFileId, "brand", Type.STRING) });
+    final Set<Integer> registeredBefore = Set.of(brandFileId);
+    try (final AutoCloseable ignored = manager().suspendApply()) {
+      assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
+
+      final boolean complete = manager().reconcile(snapshot, Map.of(), registeredBefore);
+
+      // what a write does with a record that holds the property: the index is registered, so its column must be there
+      final MutableDocument record = database.newDocument("Asset").set("brand", "b").set("color", "c");
+      database.transaction(record::save);
+      final ValueSink sink = new ValueSink() {
+        public void ordinal(final int o) {
+        }
+
+        public void ordinals(final int[] sorted, final int count) {
+        }
+
+        public void longValue(final long v) {
+        }
+
+        public void doubleValue(final double v) {
+        }
+
+        public void missing() {
+        }
+
+        public void unknownValue(final Object normalized) {
+        }
+      };
+      assertThatCode(() -> manager().extractor("Asset").extract(record, "color", sink)).doesNotThrowAnyException();
+      assertThat(complete).as("the bucket is left for the next reconcile").isFalse();
+    }
+    awaitCaughtUp();
+    assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
+    assertThat(manager().isUsable(columnarIndex("color"))).as("the next reconcile leaves it usable").isTrue();
   }
 
   @Test
