@@ -30,7 +30,6 @@ import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
-import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -423,7 +422,16 @@ public class TransactionIndexContext {
     earlyUniqueCheck = true;
   }
 
-  /** Whether {@link #armEarlyUniqueCheck()} was called since the transaction began. */
+  /**
+   * Takes {@link #armEarlyUniqueCheck()} back, for a caller that armed the check for one statement of a transaction that is not its
+   * own (the dry run of a gRPC insert inside a client transaction, issue #14734): the statements after it are answered as the
+   * owner of the transaction asked.
+   */
+  public void disarmEarlyUniqueCheck() {
+    earlyUniqueCheck = false;
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} is in force: called since the transaction began, and not taken back. */
   public boolean isEarlyUniqueCheckArmed() {
     return earlyUniqueCheck;
   }
@@ -738,16 +746,16 @@ public class TransactionIndexContext {
     // The RIDs whose vectors a dense vector index retires, replayed together with that index's ADDs below, in one exclusive
     // section (issue #13229): replayed here, apart from them, a search running between the two passes found neither the old vector
     // of an updated record nor its new one, and dropped a record that is in the index before and after the commit.
-    Map<LSMVectorIndex, List<RID>> vectorRemovals = null;
+    Map<IndexInternal, List<RID>> vectorRemovals = null;
 
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> entry : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(entry.getKey());
       final Map<ComparableKey, Map<IndexKey, IndexKey>> keys = entry.getValue();
 
-      if (index instanceof LSMVectorIndex vectorIndex) {
+      if (index.isReplayedAsBatch()) {
         if (vectorRemovals == null)
           vectorRemovals = new IdentityHashMap<>();
-        final List<RID> removed = vectorRemovals.computeIfAbsent(vectorIndex, i -> new ArrayList<>());
+        final List<RID> removed = vectorRemovals.computeIfAbsent(index, i -> new ArrayList<>());
         for (final Map<IndexKey, IndexKey> keyValueEntries : keys.values())
           for (final IndexKey key : keyValueEntries.values()) {
             if (key.operation == IndexKey.IndexKeyOperation.REMOVE) {
@@ -788,7 +796,7 @@ public class TransactionIndexContext {
     //
     // Per dense vector index, the winning entry per RID across ALL of that index's lanes. Identity-keyed for the
     // same reason the lane map is: which index a batch belongs to is a question about the object.
-    final Map<LSMVectorIndex, Map<RID, IndexKey>> vectorBatches = new IdentityHashMap<>();
+    final Map<IndexInternal, Map<RID, IndexKey>> vectorBatches = new IdentityHashMap<>();
 
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> entry : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(entry.getKey());
@@ -802,9 +810,9 @@ public class TransactionIndexContext {
       // the next write opens a lane under the new name (issue #6105) - so a record rewritten either side of that
       // rename has an entry in each. Deduplicating per lane would then hand putBatch one winner from each, which is
       // the very thing this dedup exists to prevent: the record indexed under two of the embeddings it held.
-      if (index instanceof LSMVectorIndex vectorIndex) {
+      if (index.isReplayedAsBatch()) {
         // merge, not putAll: a later lane's entry only wins if it was written later, which is the whole point.
-        final Map<RID, IndexKey> batch = vectorBatches.computeIfAbsent(vectorIndex, i -> new LinkedHashMap<>());
+        final Map<RID, IndexKey> batch = vectorBatches.computeIfAbsent(index, i -> new LinkedHashMap<>());
         for (final Map.Entry<RID, IndexKey> winner : lastWritePerRidOf(keys).entrySet())
           batch.merge(winner.getKey(), winner.getValue(),
               (previous, current) -> current.sequence > previous.sequence ? current : previous);
@@ -854,7 +862,7 @@ public class TransactionIndexContext {
     // (PR #8001 review asked for it): 20k single-row transactions against a 128-dimension index run in 684 ms
     // through putBatch and 685 ms through a putReplay fast path, i.e. the two ArrayLists and the map entry cost
     // nothing measurable next to the page write and WAL append each row already pays for.
-    for (final Map.Entry<LSMVectorIndex, Map<RID, IndexKey>> batch : vectorBatches.entrySet()) {
+    for (final Map.Entry<IndexInternal, Map<RID, IndexKey>> batch : vectorBatches.entrySet()) {
       final Map<RID, IndexKey> winners = batch.getValue();
       final List<RID> removed = vectorRemovals != null ? vectorRemovals.get(batch.getKey()) : null;
 
