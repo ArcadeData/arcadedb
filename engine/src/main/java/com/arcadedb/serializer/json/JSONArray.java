@@ -202,12 +202,49 @@ public class JSONArray implements Iterable<Object> {
     return toList().stream().map(Object::toString).toList();
   }
 
+  /**
+   * The elements as integers, a fraction truncated toward zero.
+   *
+   * @throws JSONException if an element is a number outside the {@code int} range: {@code Number.intValue()} would keep its low 32
+   *                       bits (issue #15573)
+   */
   public List<Integer> toListOfIntegers() {
-    return toList().stream().map(o -> ((Number) o).intValue()).toList();
+    final List<Object> list = toList();
+    final int size = list.size();
+    final List<Integer> result = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      final Number number = (Number) list.get(i);
+      try {
+        final long value = JSONObject.toLong(number);
+        if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE)
+          throw new NumberFormatException("The number is outside the int range");
+        result.add((int) value);
+      } catch (final NumberFormatException e) {
+        throw typeError(i, "int", array.get(i), e);
+      }
+    }
+    return Collections.unmodifiableList(result);
   }
 
+  /**
+   * The elements as longs, a fraction truncated toward zero.
+   *
+   * @throws JSONException if an element is a number outside the {@code long} range: {@code Number.longValue()} would keep its low
+   *                       64 bits (issue #15573)
+   */
   public List<Long> toListOfLongs() {
-    return toList().stream().map(o -> ((Number) o).longValue()).toList();
+    final List<Object> list = toList();
+    final int size = list.size();
+    final List<Long> result = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      final Number number = (Number) list.get(i);
+      try {
+        result.add(JSONObject.toLong(number));
+      } catch (final NumberFormatException e) {
+        throw typeError(i, "long", array.get(i), e);
+      }
+    }
+    return Collections.unmodifiableList(result);
   }
 
   public List<Float> toListOfFloats() {
@@ -261,11 +298,15 @@ public class JSONArray implements Iterable<Object> {
   /**
    * Returns the long value at the given position.
    *
-   * @throws JSONException if the position is out of range, the value is null or it is not a number.
+   * @throws JSONException if the position is out of range, the value is null, it is not a number or it is a number outside the
+   *                       {@code long} range.
    */
   public long getLong(final int i) {
     final JsonElement value = getNotNullElement(i);
     try {
+      // A number outside the long range is refused rather than read as its low 64 bits, as JSONObject.getLong() does (issue #15573)
+      if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber())
+        return JSONObject.toLong(value.getAsNumber());
       return value.getAsLong();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(i, "long", value, e);
