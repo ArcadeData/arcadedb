@@ -25,6 +25,7 @@ import com.arcadedb.engine.timeseries.promql.PromQLEvaluator;
 import com.arcadedb.engine.timeseries.promql.PromQLParser;
 import com.arcadedb.engine.timeseries.promql.PromQLResult;
 import com.arcadedb.engine.timeseries.promql.ast.PromQLExpr;
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
@@ -116,7 +117,8 @@ public class GetPromQLQueryRangeHandler extends AbstractObservabilityHandler {
             TimeSeriesReadMetrics.SURFACE_PROM_QUERY_RANGE);
       }
       return new ExecutionResponse(200, PromQLResponseFormatter.formatSuccess(result));
-    } catch (final IllegalArgumentException e) {
+    } catch (final IllegalArgumentException | HeapLimitExceededException e) {
+      // a range, or a selector, that would hold more than the evaluation may is the request's to narrow, as a step count past the maximum is
       return new ExecutionResponse(400, PromQLResponseFormatter.formatError("bad_data", e.getMessage()));
     }
   }
