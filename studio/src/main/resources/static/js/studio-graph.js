@@ -67,6 +67,15 @@ var globalGraphSettings = {
   types: {},
 };
 
+// renderGraph() reloads the saved styles over globalGraphSettings, so imported settings have to be saved first or the
+// attributes saved earlier win over the imported ones.
+function applyImportedGraphSettings(settings) {
+  if (settings.types == null) settings.types = {};
+  globalGraphSettings = settings;
+  saveGraphTypeStyles();
+  saveGraphGlobalSettings();
+}
+
 function importGraph(format) {
   var html = "<center><h5>Copy below the " + format.toUpperCase() + " of the graph to import or upload a file</h5>";
   html += "<input id='uploadFile' type='file' accept='.json, .txt, .js' />";
@@ -82,7 +91,7 @@ function importGraph(format) {
         globalResultset = JSON.parse($("#importContent").val());
 
         if (globalResultset.settings) {
-          globalGraphSettings = globalResultset.settings;
+          applyImportedGraphSettings(globalResultset.settings);
           delete globalResultset.settings;
         }
 
@@ -276,11 +285,7 @@ function importSettings() {
 
   $("#importSettings").on("click", function () {
     let imported = JSON.parse($("#importContent").val());
-    globalGraphSettings = imported;
-    // renderGraph() reloads the saved styles over globalGraphSettings, so the imported ones have to be saved first or the
-    // previously saved attributes win over the file.
-    saveGraphTypeStyles();
-    saveGraphGlobalSettings();
+    applyImportedGraphSettings(imported);
     renderGraph();
     $("#popup").modal("hide");
   });

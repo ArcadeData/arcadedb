@@ -93,12 +93,16 @@ test("Export > Settings shows the #popup modal", () => {
 });
 
 // renderGraph() starts with loadGraphTypeStyles(), which copies every saved attribute over globalGraphSettings. Import >
-// Settings replaced globalGraphSettings without saving it, so the styles saved before the import won back, attribute by
-// attribute, and only the attributes the saved style lacked survived: Record came back half the file, half the old style.
-test("Import > Settings wins over the styles saved before the import", () => {
+// Settings and Import > Graph (JSON) replaced globalGraphSettings without saving it, so the styles saved before the import
+// won back, attribute by attribute, and only the attributes the saved style lacked survived: Record came back half the file,
+// half the old style.
+//
+// Returns the import dialog opener (importSettings / importGraph), the click handlers it registers and the state renderGraph
+// leaves behind.
+function newImportHarness(importText) {
   const store = {};
   const clickHandlers = {};
-  const imported = { graphSpacing: 50, nodeSize: 25, types: { Record: { element: "v", shapeColor: "#d1c9c0", borderSize: 4 } } };
+  const state = { settings: { types: {} }, rendered: null };
 
   const factory = new Function(
     "$",
@@ -111,17 +115,19 @@ test("Import > Settings wins over the styles saved before the import", () => {
     "state",
     [
       "var globalGraphSettings = state.settings;",
+      "var globalResultset = null;",
+      extractFn(graphSrc, "applyImportedGraphSettings"),
       extractFn(graphSrc, "importSettings"),
+      extractFn(graphSrc, "importGraph"),
       extractFn(widgetSrc, "saveGraphTypeStyles"),
       extractFn(widgetSrc, "saveGraphGlobalSettings"),
       extractFn(widgetSrc, "loadGraphTypeStyles"),
       "function renderGraph() { loadGraphTypeStyles(); state.rendered = globalGraphSettings; }",
-      "return importSettings;",
+      "return { importSettings, importGraph };",
     ].join("\n"),
   );
-  const state = { settings: { types: {} }, rendered: null };
-  const importSettings = factory(
-    newJQuery([], clickHandlers, JSON.stringify(imported)),
+  const dialogs = factory(
+    newJQuery([], clickHandlers, importText),
     { getElementById: () => ({ addEventListener() {} }) },
     function () {},
     (key, value) => (store[key] = value),
@@ -131,14 +137,41 @@ test("Import > Settings wins over the styles saved before the import", () => {
     state,
   );
 
-  // What the user customised before: the old orange, which the file replaces.
+  // What the user customised before: the old orange, which the imported file replaces.
   store.graphTypeStyles = JSON.stringify({ Record: { element: "v", shapeColor: "orange", labelText: "name" } });
+  return { dialogs, clickHandlers, state };
+}
 
-  importSettings();
+test("Import > Settings wins over the styles saved before the import", () => {
+  const imported = { graphSpacing: 50, nodeSize: 25, types: { Record: { element: "v", shapeColor: "#d1c9c0", borderSize: 4 } } };
+  const { dialogs, clickHandlers, state } = newImportHarness(JSON.stringify(imported));
+
+  dialogs.importSettings();
   clickHandlers["#importSettings"]();
 
   assert.equal(state.rendered.types.Record.shapeColor, "#d1c9c0");
   assert.equal(state.rendered.types.Record.borderSize, 4);
   // The file replaces the saved styles, it is not merged into them.
   assert.equal(state.rendered.types.Record.labelText, undefined);
+});
+
+test("Import > Graph (JSON) settings win over the styles saved before the import", () => {
+  const exported = { vertices: [], edges: [], settings: { graphSpacing: 50, types: { Record: { element: "v", shapeColor: "#d1c9c0" } } } };
+  const { dialogs, clickHandlers, state } = newImportHarness(JSON.stringify(exported));
+
+  dialogs.importGraph("json");
+  clickHandlers["#importGraph"]();
+
+  assert.equal(state.rendered.types.Record.shapeColor, "#d1c9c0");
+  assert.equal(state.rendered.types.Record.labelText, undefined);
+});
+
+test("Import > Settings accepts a file without types", () => {
+  const { dialogs, clickHandlers, state } = newImportHarness(JSON.stringify({ graphSpacing: 50 }));
+
+  dialogs.importSettings();
+  clickHandlers["#importSettings"]();
+
+  // Saving the types of such a file as undefined would leave getOrCreateStyleTypeAttrib() without a types map.
+  assert.deepEqual(state.rendered.types, {});
 });
