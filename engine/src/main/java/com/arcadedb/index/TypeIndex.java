@@ -617,7 +617,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     } finally {
       // When a sub-index throws, the ones after it were reserved by scheduleCompaction() and are never reached: hand them back,
       // or each stays COMPACTION_SCHEDULED for good and refuses every later compaction and drop (issue #14504). The one that
-      // threw is included: a compaction that started has already moved it on, which the release leaves alone
+      // threw is included: a compaction that started has already moved it on, which the release leaves alone, and an
+      // implementation that does not hand its own reservation back when it throws would otherwise keep it for good
       releaseCompactionReservations(subIndexes, next, subIndexes.length);
     }
     return result;
