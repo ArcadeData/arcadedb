@@ -30,6 +30,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -74,7 +75,10 @@ class MongoNegativeSkipTest extends BaseMongoServerTest {
 
   @Test
   void aNegativeSkipIsRefused() {
-    for (final String command : new String[] { "{find: 'doc', skip: -1}", "{find: 'doc', skip: {$numberLong: '-3'}}", "{count: 'doc', skip: -1}" }) {
+    // -4294967296 and -4294967295 are 0 and 1 once narrowed to an int: the check is on the int64 the client sent
+    for (final String command : new String[] { "{find: 'doc', skip: -1}", "{find: 'doc', skip: {$numberLong: '-3'}}", "{count: 'doc', skip: -1}",
+        "{find: 'doc', skip: {$numberLong: '-4294967296'}}", "{find: 'doc', skip: {$numberLong: '-4294967295'}}",
+        "{count: 'doc', skip: {$numberLong: '-4294967296'}}" }) {
       final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class, () -> database.runCommand(Document.parse(command)));
 
       assertThat(refused).as(command).isNotNull();
@@ -84,8 +88,29 @@ class MongoNegativeSkipTest extends BaseMongoServerTest {
 
   @Test
   void aSkipOfZeroOrMoreStillSkips() {
-    assertThat(database.getCollection("doc").find().sort(new Document("_id", 1)).skip(2).into(new java.util.ArrayList<>())).extracting(d -> d.get("_id"))
+    assertThat(database.getCollection("doc").find().sort(new Document("_id", 1)).skip(2).into(new ArrayList<>())).extracting(d -> d.get("_id"))
         .containsExactly(3);
     assertThat(database.runCommand(Document.parse("{count: 'doc', skip: 1}")).get("n")).isEqualTo(2);
+  }
+
+  @Test
+  void aSkipPastTheIntRangeSkipsEveryDocument() {
+    // 2147483648 is negative once narrowed to an int: it is a valid skip, past the last document, and not a refusal
+    for (final String skip : new String[] { "{$numberLong: '2147483648'}", "{$numberLong: '4294967297'}" }) {
+      final Document found = database.runCommand(Document.parse("{find: 'doc', sort: {_id: 1}, skip: " + skip + "}"));
+
+      assertThat(found.get("cursor", Document.class).getList("firstBatch", Document.class)).as(skip).isEmpty();
+      assertThat(database.runCommand(Document.parse("{count: 'doc', skip: " + skip + "}")).get("n")).as(skip).isEqualTo(0);
+    }
+  }
+
+  @Test
+  void aSkipThatIsNotANumberIsATypeMismatch() {
+    for (final String command : new String[] { "{find: 'doc', skip: 'a'}", "{count: 'doc', skip: 'a'}" }) {
+      final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class, () -> database.runCommand(Document.parse(command)));
+
+      assertThat(refused).as(command).isNotNull();
+      assertThat(refused.getErrorCode()).as(command).isEqualTo(14);
+    }
   }
 }
