@@ -36,10 +36,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A directory that holds no schema is no database: {@code open()} answers it as it answers a path with no directory
- * ({@link DatabaseNotFoundException}), as {@code DatabaseFactory.exists()} does, and writes nothing into it. It used to open an empty
- * database: a read-write open left a lock file, a WAL and the dictionary in whatever directory the path named (an empty one, the
- * directory that holds the databases, an unrelated one), and a read-only open left the dictionary, the last transaction id and the
- * statistics.
+ * ({@link DatabaseNotFoundException}), as {@code DatabaseFactory.exists()} does, and writes nothing into it. A read-write open used to
+ * open an empty database there, leaving a lock file, a WAL and the dictionary in whatever directory the path named (an empty one, the
+ * directory that holds the databases, an unrelated one), and a read-only open failed on the missing dictionary with a
+ * {@code DatabaseMetadataException} instead of saying that no database is there.
  */
 class OpenOfADirectoryWithNoDatabaseTest {
   private final Path directory = Path.of("target", "databases", "OpenOfADirectoryWithNoDatabaseTest");

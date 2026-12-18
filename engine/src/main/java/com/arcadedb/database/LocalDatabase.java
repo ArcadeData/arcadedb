@@ -438,9 +438,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   protected void open() {
-    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE RULE DatabaseFactory.exists() AND create() APPLY TOO (ISSUE #14365): OPENING IT USED TO SUCCEED
-    // AND WRITE A DICTIONARY, A WAL AND A LOCK FILE (A READ_ONLY OPEN: THE DICTIONARY, THE LAST TRANSACTION ID AND THE STATISTICS) INTO
-    // WHATEVER DIRECTORY THE PATH NAMED, AN EMPTY ONE, A DIRECTORY OF DATABASES OR AN UNRELATED ONE
+    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE RULE DatabaseFactory.exists() AND create() APPLY TOO (ISSUE #14365): A
+    // READ-WRITE OPEN OF IT USED TO SUCCEED AND WRITE A DICTIONARY, A WAL AND A LOCK FILE INTO WHATEVER DIRECTORY THE PATH NAMED, AN
+    // EMPTY ONE, A DIRECTORY OF DATABASES OR AN UNRELATED ONE, AND A READ_ONLY OPEN FAILED ON THE MISSING DICTIONARY WITH A
+    // DatabaseMetadataException INSTEAD OF SAYING THAT NO DATABASE IS THERE
     final File databaseDirectory = new File(databasePath);
     if (!DatabaseFactory.holdsDatabase(databaseDirectory))
       // The narrower type, not the generic DatabaseOperationException: "you named a database that is not here" is
