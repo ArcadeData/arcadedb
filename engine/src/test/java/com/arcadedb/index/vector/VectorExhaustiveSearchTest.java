@@ -687,10 +687,10 @@ class VectorExhaustiveSearchTest extends TestHelper {
   /**
    * The index of the two controls: one whose graph walk leaves members out on every run (issue #15652). A BINARY hierarchical
    * graph usually does, but not always: the graph is built by several threads at once, so which nodes the walk reaches changed
-   * from run to run, and a rare build (one run in 26 in the report) let the walk reach every member. The scan then never ran, and
-   * the control failed on a complete answer. Built by one thread, the graph is the same on every run, and with 8 connections per node instead of
-   * 16 its walk leaves hundreds of the 1,100 members out rather than a handful, so the premise holds by a wide margin on every
-   * platform, whatever the float arithmetic does to the graph.
+   * from run to run, and a rare build (one run in 26 in the report) let the walk reach every member. The scan then never ran,
+   * and the control failed on a complete answer. Built by one thread, the graph is the same on every run, and with 8
+   * connections per node instead of 16 its walk leaves hundreds of the 1,100 members out rather than a handful, so the premise
+   * holds by a wide margin on every platform, whatever the float arithmetic does to the graph.
    */
   private void createTypeWithMembersTheWalkDoesNotReach() {
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM, 1);
