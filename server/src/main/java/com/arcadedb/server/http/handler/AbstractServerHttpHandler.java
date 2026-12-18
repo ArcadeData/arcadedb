@@ -2162,9 +2162,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * <p>
    * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
    * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
-   * {@link #UNKNOWN_DB_TAG}: {@link #databaseTag} asks whether the database is there right before the timer is resolved. What is
-   * left is a request that asked a moment before the drop and resolves its timer a moment after: one series, until the name is
-   * dropped again.
+   * {@link #UNKNOWN_DB_TAG}: {@link #databaseTag} asks whether the database is there right before the timer is resolved, and
+   * {@link #httpRequestTimer} refuses, on a miss, the name of a request that asked a moment before the drop and resolves its
+   * timer a moment after, by the rule the two other caches follow ({@link DroppedDatabaseMetrics#isDropped}).
    */
   public static void removeDatabaseTimers(final String database) {
     if (DroppedDatabaseMetrics.isReservedDbTag(database))
@@ -2207,6 +2207,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final Timer cached = HTTP_REQUEST_TIMERS.get(key);
     if (cached != null)
       return cached;
+
+    // The late sample of a request that was tagged with its database right before the database was dropped (issue #15083): it
+    // is counted as databaseTag would have tagged it a moment later. The reserved values are never dropped names, so this
+    // recurses once.
+    if (DroppedDatabaseMetrics.isDropped(db, null))
+      return httpRequestTimer(method, path, status, UNKNOWN_DB_TAG);
 
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
     if (HTTP_REQUEST_TIMERS.size() >= MAX_HTTP_REQUEST_TIMERS && !OVERFLOW_DB_TAG.equals(db))

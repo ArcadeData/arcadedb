@@ -23,6 +23,7 @@ import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Removes the meters that carry the name of a database as their {@code db} tag once that database is dropped (issue #15083).
@@ -57,6 +58,12 @@ public final class DroppedDatabaseMetrics {
   // set starts over at the ceiling. Starting over forgets the names it held, which costs one late series for a request that
   // stayed in flight through a thousand drops; evicting the oldest instead would need an order this set has no other use for.
   private static final Set<String> DROPPED           = ConcurrentHashMap.newKeySet();
+  // The servers of this JVM that publish metrics now: who is asked whether a dropped name is a database again. Every one of
+  // them, and only while it runs: the caches are JVM-wide, so a single reference to "the" server was the last one started, and
+  // once that one stopped beside a sibling it answered "not available" for every name, which kept a database created again on
+  // the sibling under the overflow value, and kept the stopped server reachable. Written at a server's start and stop, read on
+  // a cache miss for a dropped name only.
+  private static final CopyOnWriteArrayList<ArcadeDBServer> SERVERS = new CopyOnWriteArrayList<>();
 
   private DroppedDatabaseMetrics() {
   }
@@ -66,9 +73,20 @@ public final class DroppedDatabaseMetrics {
     return database == null || RESERVED_DB_TAGS.contains(database);
   }
 
+  /** {@code server} publishes metrics from now on: it is asked whether a dropped name is a database again. */
+  public static void serverStarted(final ArcadeDBServer server) {
+    SERVERS.addIfAbsent(server);
+  }
+
+  /** {@code server} stopped publishing metrics: it is not asked any more, and nothing here keeps it reachable. */
+  public static void serverStopped(final ArcadeDBServer server) {
+    SERVERS.remove(server);
+  }
+
   /**
    * Removes every meter tagged with {@code database} from the three caches and from the registries. Runs once per dropped
-   * database and walks the caches (10,000 entries each at their ceiling); the paths that record are not touched.
+   * database and walks the caches (10,000 entries each at their ceiling); the paths that record are not touched. Each removal
+   * takes the lock of the registry, so a caller that holds the lock of the databases calls this after leaving it.
    */
   public static void remove(final String database) {
     if (isReservedDbTag(database))
@@ -90,17 +108,24 @@ public final class DroppedDatabaseMetrics {
    * an empty set on a server that dropped nothing. A name that is available again is forgotten here, so {@code server} is asked
    * once per re-created database and not once per sample.
    *
-   * @param server the server asked whether the name is a database again; with {@code null} (a cache that belongs to no server, as
-   *               in a direct test) a dropped name stays dropped
+   * @param server the server asked whether the name is a database again; with {@code null} every server that publishes
+   *               metrics now is asked ({@link #serverStarted}), and with none of them a dropped name stays dropped
    */
-  static boolean isDropped(final String database, final ArcadeDBServer server) {
+  public static boolean isDropped(final String database, final ArcadeDBServer server) {
     if (DROPPED.isEmpty() || database == null || !DROPPED.contains(database))
       return false;
-    if (server != null && server.isDatabaseAvailable(database)) {
+    if (server != null ? server.isDatabaseAvailable(database) : isAvailableOnARunningServer(database)) {
       DROPPED.remove(database);
       return false;
     }
     return true;
+  }
+
+  private static boolean isAvailableOnARunningServer(final String database) {
+    for (final ArcadeDBServer server : SERVERS)
+      if (server.isDatabaseAvailable(database))
+        return true;
+    return false;
   }
 
   /** Forgets every dropped name: the server dismantles its metrics, and the next generation starts with no meter at all. */

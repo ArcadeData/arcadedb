@@ -76,8 +76,8 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   // MAX_QUERY_TIMERS ceiling for the churn case.
   private static final ConcurrentHashMap<String, Timer> QUERY_TIMERS = new ConcurrentHashMap<>();
 
-  // Asked whether a dropped name is a database again. Null for a recorder that belongs to no server (a direct test): a dropped
-  // name then stays dropped.
+  // Asked whether a dropped name is a database again. Null for the recorder the engine publishes through, which is one for the
+  // JVM and so belongs to no server: every server that publishes metrics is asked then (DroppedDatabaseMetrics.isDropped).
   private final ArcadeDBServer server;
 
   public MicrometerQueryMetricsRecorder() {

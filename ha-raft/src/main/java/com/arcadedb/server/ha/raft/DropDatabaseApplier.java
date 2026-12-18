@@ -26,6 +26,7 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.backup.BackupCoordinator;
 import com.arcadedb.server.ha.raft.ArcadeStateMachine.InstallApplyGate;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -206,13 +207,18 @@ final class DropDatabaseApplier {
       // /exists kept answering true for a database the cluster had dropped. Idempotent, and it lists the directories again after
       // the rename. Not when the inline delete of stageForDeletion left the directory behind (issue #12611): the database is
       // then marked closed, whether a `close database` had marked it or it was open until this drop closed it, so no request
-      // reopens the copy the cluster dropped. Under the lock, like the deregistration it goes with. As a dropped database, so
-      // the meters tagged with its name go with it (issue #15083); a copy left behind keeps them, like the copy itself.
+      // reopens the copy the cluster dropped. Under the lock, like the deregistration it goes with.
       if (undeleted == null)
-        sm.server.removeDroppedDatabase(databaseName);
+        sm.server.removeDatabase(databaseName);
       else
         sm.server.markClosedByCommand(databaseName);
     }
+    // The meters tagged with the name go with a dropped database (issue #15083); a copy left behind keeps them, like the copy
+    // itself. Outside the lock: the removal walks the meter caches and takes the lock of the registry for each meter, and this
+    // is the apply thread, holding the lock every open of every database of the node takes. Nothing can create the name in
+    // between: a create is an entry this thread applies after this one.
+    if (undeleted == null)
+      DroppedDatabaseMetrics.remove(databaseName);
     if (undeleted != null)
       // Before the baseline is evicted and the quarantine retired below: this database was not dropped here
       throw holdUndeletedDrop(databaseName, index, undeleted);
@@ -318,9 +324,11 @@ final class DropDatabaseApplier {
         closeUnregisteredInstance(databaseDirectory);
         staged = deferredDatabaseDeleter.stageForDeletion(databaseDirectory);
       }
-      // Ends the close mark the failed drop left, and removes the meters of the database the drop left with it (issue #15083)
-      sm.server.removeDroppedDatabase(databaseName);
+      // Ends the close mark the failed drop left
+      sm.server.removeDatabase(databaseName);
     }
+    // The meters of the database the failed drop left with it (issue #15083), outside the lock like those of the apply
+    DroppedDatabaseMetrics.remove(databaseName);
     if (staged != null)
       deferredDatabaseDeleter.deleteInBackground(staged);
 

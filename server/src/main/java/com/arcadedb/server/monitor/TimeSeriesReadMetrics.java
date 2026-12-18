@@ -19,7 +19,6 @@
 package com.arcadedb.server.monitor;
 
 import com.arcadedb.engine.timeseries.AggregationMetrics;
-import com.arcadedb.server.ArcadeDBServer;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Metrics;
@@ -117,9 +116,6 @@ public final class TimeSeriesReadMetrics {
   // Read on every TimeSeries request, written twice in the life of a server. Volatile rather than synchronized
   // for exactly that ratio.
   private static volatile boolean enabled;
-  // Asked, on a cache miss and only for a name a drop left behind, whether that name is a database again (issue #15083). Null
-  // until a server installs its metrics and for a direct test: a dropped name then stays dropped.
-  private static volatile ArcadeDBServer server;
 
   private TimeSeriesReadMetrics() {
   }
@@ -186,20 +182,8 @@ public final class TimeSeriesReadMetrics {
    */
   public static void setEnabled(final boolean value) {
     enabled = value;
-    if (!value) {
+    if (!value)
       METER_SETS.clear();
-      server = null;
-    }
-  }
-
-  /**
-   * The server whose databases the reads run against. A read in flight while its database is dropped publishes after the drop
-   * removed the meters of the database, and this is who says whether the name it publishes under is a database again or the
-   * one that was dropped (issue #15083). Called by {@code ArcadeDBServer} next to {@link #setEnabled(boolean)}, which forgets it
-   * again when it turns publishing off.
-   */
-  public static void setServer(final ArcadeDBServer value) {
-    server = value;
   }
 
   /**
@@ -268,8 +252,9 @@ public final class TimeSeriesReadMetrics {
     if (METER_SETS.size() >= MAX_METER_SETS && !(OVERFLOW_TAG.equals(database) && OVERFLOW_TAG.equals(type)))
       return meterSet(OVERFLOW_TAG, OVERFLOW_TAG, surface);
 
-    // The overflow value is never a dropped name (it is reserved), so this recurses once
-    if (DroppedDatabaseMetrics.isDropped(database, server))
+    // The overflow value is never a dropped name (it is reserved), so this recurses once. The servers that publish metrics say
+    // whether the name is a database again
+    if (DroppedDatabaseMetrics.isDropped(database, null))
       return meterSet(OVERFLOW_TAG, OVERFLOW_TAG, surface);
 
     return METER_SETS.computeIfAbsent(key, k -> new MeterSet(database, type, surface));

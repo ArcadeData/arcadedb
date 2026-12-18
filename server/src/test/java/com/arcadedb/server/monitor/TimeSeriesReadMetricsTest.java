@@ -252,23 +252,26 @@ class TimeSeriesReadMetricsTest {
     DroppedDatabaseMetrics.remove("again15083");
 
     final DatabaseInternal created = (DatabaseInternal) new DatabaseFactory(root.resolve("again15083").toString()).create();
+    final FakeArcadeDBServer withoutIt = FakeArcadeDBServer.create();
+    final FakeArcadeDBServer withIt = FakeArcadeDBServer.create().database("again15083", new ServerDatabase(null, created));
     try {
-      TimeSeriesReadMetrics.setServer(FakeArcadeDBServer.create());
+      DroppedDatabaseMetrics.serverStarted(withoutIt);
       TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
       assertThat(Search.in(registry).tag("db", "again15083").meters()).as("still dropped for a server that does not have it")
           .isEmpty();
 
-      TimeSeriesReadMetrics.setServer(FakeArcadeDBServer.create().database("again15083", new ServerDatabase(null, created)));
+      DroppedDatabaseMetrics.serverStarted(withIt);
       TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
       assertThat(Search.in(registry).tag("db", "again15083").meters()).hasSize(12);
       assertThat(blocks("again15083", "skipped")).as("from zero").isEqualTo(1);
 
       // and the name is forgotten: another tuple of it needs no server to be believed
-      TimeSeriesReadMetrics.setServer(null);
+      DroppedDatabaseMetrics.serverStopped(withIt);
       TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_GRAFANA);
       assertThat(Search.in(registry).tag("db", "again15083").meters()).hasSize(2 * 12);
     } finally {
-      TimeSeriesReadMetrics.setServer(null);
+      DroppedDatabaseMetrics.serverStopped(withoutIt);
+      DroppedDatabaseMetrics.serverStopped(withIt);
       DroppedDatabaseMetrics.remove("again15083");
       created.drop();
     }

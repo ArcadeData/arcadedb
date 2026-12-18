@@ -244,6 +244,42 @@ class MicrometerQueryMetricsRecorderTest {
   }
 
   /**
+   * The caches are one for the JVM, and so is the recorder the engine publishes through: with several servers in it, a dropped
+   * name is a database again when ANY server that still runs has it. The reference these caches kept was to the last server
+   * started, so once that one stopped beside a sibling, a database created again on the sibling stayed under the overflow value.
+   */
+  @Test
+  void aDatabaseCreatedAgainOnASiblingOfAStoppedServerRecordsAgain(@TempDir final Path root) {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "sibling15083", "sql", "query");
+    DroppedDatabaseMetrics.remove("sibling15083");
+
+    final DatabaseInternal created = (DatabaseInternal) new DatabaseFactory(root.resolve("sibling15083").toString()).create();
+    // the sibling has the database created again; the server started last does not, and stops
+    final FakeArcadeDBServer sibling = FakeArcadeDBServer.create().database("sibling15083", new ServerDatabase(null, created));
+    final FakeArcadeDBServer startedLast = FakeArcadeDBServer.create();
+    try {
+      DroppedDatabaseMetrics.serverStarted(sibling);
+      DroppedDatabaseMetrics.serverStarted(startedLast);
+      DroppedDatabaseMetrics.serverStopped(startedLast);
+
+      final MicrometerQueryMetricsRecorder recorder = new MicrometerQueryMetricsRecorder();
+      recorder.record(OVERFLOW_PROTOCOL, "sibling15083", "sql", "query", 1_000L);
+      assertThat(queryTimersOf("sibling15083")).as("the sibling that runs says the name is a database again").hasSize(1);
+
+      // a server that stopped is not asked any more: a name only it had stays dropped
+      DroppedDatabaseMetrics.remove("sibling15083");
+      DroppedDatabaseMetrics.serverStopped(sibling);
+      recorder.record(OVERFLOW_PROTOCOL, "sibling15083", "sql", "query", 1_000L);
+      assertThat(queryTimersOf("sibling15083")).isEmpty();
+    } finally {
+      DroppedDatabaseMetrics.serverStopped(sibling);
+      DroppedDatabaseMetrics.serverStopped(startedLast);
+      created.drop();
+    }
+  }
+
+  /**
    * The dropped names are remembered up to a ceiling and start over there: a server that drops databases for the life of its
    * JVM keeps a bounded set, not every name it ever dropped.
    */

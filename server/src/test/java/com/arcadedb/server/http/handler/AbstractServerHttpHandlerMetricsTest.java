@@ -154,6 +154,30 @@ class AbstractServerHttpHandlerMetricsTest {
     }
   }
 
+  /**
+   * Issue #15083: a request is tagged with its database right before its timer is resolved, so one that was tagged a moment
+   * before the drop resolves the timer a moment after. It registered a series under the dropped name again, which nothing
+   * removed until the name was dropped once more. It is counted as a request tagged after the drop is: under "unknown".
+   */
+  @Test
+  void aRequestTimedAfterTheDropDoesNotRegisterTheSeriesAgain() {
+    AbstractServerHttpHandler.invalidateTimerCache();
+    try {
+      AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "lateHttp15083");
+      DroppedDatabaseMetrics.remove("lateHttp15083");
+
+      final Timer late = AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "lateHttp15083");
+
+      assertThat(late.getId().getTag("db")).as("the late request is counted, as one of no known database").isEqualTo("unknown");
+      assertThat(httpTimersOf("lateHttp15083")).isEmpty();
+      assertThat(AbstractServerHttpHandler.httpRequestTimerCacheSize()).isEqualTo(1);
+    } finally {
+      AbstractServerHttpHandler.invalidateTimerCache();
+      new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").meters())
+          .forEach(Metrics.globalRegistry::remove);
+    }
+  }
+
   private static Collection<Timer> httpTimersOf(final String database) {
     return Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").tag("db", database).timers();
   }
