@@ -22,6 +22,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.integration.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -96,8 +99,9 @@ class ImportFailureLeavesNoTransactionTest {
   }
 
   /**
-   * A failure BEFORE the importer opened the database (an option that does not parse) must not roll back the transaction the caller
-   * had open on entry: the state of the caller's transaction is taken before anything in the import can throw.
+   * A failure BEFORE the importer opened the database must not roll back the transaction the caller had open on entry: the state of
+   * the caller's transaction is taken before anything in load() can throw. A value that does not parse is refused by setSettings()
+   * since #15123, so it is planted past that check to fail inside load().
    */
   @Test
   void aCallerTransactionSurvivesAnImportThatFailsBeforeOpeningTheDatabase() throws Exception {
@@ -107,8 +111,33 @@ class ImportFailureLeavesNoTransactionTest {
     database.begin();
     database.newDocument("Pending").set("k", 1).save();
 
-    assertThatThrownBy(() -> database.command("sql", graphImport(EDGES.getAbsolutePath(), "src") + ", maxValueSampling = 'abc'"))
-        .isInstanceOf(CommandExecutionException.class).rootCause().hasMessageContaining("abc");
+    final Importer importer = new Importer(database, null);
+    importer.setSettings(Map.of("vertices", "file://" + VERTICES.getAbsolutePath(), "vertexType", "P"));
+    importer.settings.options.put("maxValueSampling", "abc");
+
+    assertThatThrownBy(importer::load).isInstanceOf(ImportException.class).rootCause().hasMessageContaining("abc");
+
+    assertThat(database.isTransactionActive()).isTrue();
+    assertThat(database.getNestedTransactions()).isEqualTo(1);
+    database.commit();
+    assertThat(database.countType("Pending", false)).isEqualTo(1L);
+  }
+
+  /** A setting refused before the import starts is reported in the result, and the caller's transaction is not touched. */
+  @Test
+  void aCallerTransactionSurvivesAnImportRefusedForASettingValue() throws Exception {
+    writeSources("src,dst\n1,2\n");
+    database.getSchema().createDocumentType("Pending");
+
+    database.begin();
+    database.newDocument("Pending").set("k", 1).save();
+
+    try (final ResultSet resultSet = database.command("sql",
+        graphImport(EDGES.getAbsolutePath(), "src") + ", maxValueSampling = 'abc'")) {
+      final Result result = resultSet.next();
+      assertThat(result.<String>getProperty("result")).isEqualTo("FAIL");
+      assertThat(result.<String>getProperty("reason")).contains("maxValueSampling", "abc");
+    }
 
     assertThat(database.isTransactionActive()).isTrue();
     assertThat(database.getNestedTransactions()).isEqualTo(1);

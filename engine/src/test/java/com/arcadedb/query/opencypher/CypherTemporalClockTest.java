@@ -18,8 +18,13 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -311,18 +316,230 @@ class CypherTemporalClockTest extends TestHelper {
     }
   }
 
-  // Regression: #15230
+  // Regression: #15230, #15389
+  /**
+   * The transaction clock is the instant the transaction began at, as in Neo4j, not the one of the first statement that read a clock:
+   * a later statement's own clock is later than it. Only the FIRST statement of the transaction answers it as its statement clock.
+   */
   @Test
-  void aStatementThatReadNoClockDoesNotPinTheTransactionClock() throws InterruptedException {
+  void aLaterStatementReadsItsOwnClockAfterTheTransactionClock() throws InterruptedException {
     database.begin();
     database.command("opencypher", "CREATE (:Plain {n: 1})").close();
     waitForTheClockToMove();
-    final Object second = row("RETURN datetime() AS v").getProperty("v");
+    final Result second = row("RETURN datetime() AS v, datetime.transaction() < datetime() AS later");
     waitForTheClockToMove();
     final Object transaction = row("RETURN datetime.transaction() AS v").getProperty("v");
     database.rollback();
 
-    assertThat(transaction).isEqualTo(second);
+    assertThat(second.<Boolean>getProperty("later")).isTrue();
+    assertThat(transaction).isNotEqualTo(second.getProperty("v"));
+  }
+
+  // Regression: #15389
+  /**
+   * Every wall-clock reading of the transaction is inside the window of the transaction clock, whatever reads it: an openCypher
+   * function that does not go through the statement clock ({@code apoc.date.currentTimestamp()}), SQL {@code sysdate()} run in the same
+   * transaction, and the application writing {@code System.currentTimeMillis()} through the Java API.
+   */
+  @Test
+  void aRowStampedByAnyWallClockOfTheTransactionIsInsideTheWindowOfTheTransactionClock() throws InterruptedException {
+    database.command("sql", "CREATE VERTEX TYPE Stamp").close();
+    final String inside = "MATCH (e:Stamp) RETURN count(e) AS total, sum(CASE WHEN e.ms >= datetime.transaction().epochMillis THEN 1 ELSE 0 END) AS c";
+
+    database.begin();
+    database.command("opencypher", "CREATE (e:Stamp {ms: apoc.date.currentTimestamp()})").close();
+    waitForTheClockToMove();
+    final Result apoc = row(inside);
+    database.rollback();
+
+    database.begin();
+    database.command("sql", "INSERT INTO Stamp SET ms = sysdate().asLong()").close();
+    waitForTheClockToMove();
+    final Result sql = row(inside);
+    database.rollback();
+
+    database.begin();
+    database.newVertex("Stamp").set("ms", System.currentTimeMillis()).save();
+    waitForTheClockToMove();
+    final Result api = row(inside);
+    database.rollback();
+
+    for (final Result result : new Result[] { apoc, sql, api }) {
+      assertThat(result.<Number>getProperty("total").longValue()).isEqualTo(1L);
+      assertThat(result.<Number>getProperty("c").longValue()).isEqualTo(1L);
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * The first statement of a transaction is decided when it starts: a statement begun in the same transaction before its rows are
+   * read does not turn it into a later one, so its {@code datetime()} still answers the transaction clock.
+   */
+  @Test
+  void theFirstStatementStaysFirstWhenItsRowsAreReadAfterAnotherStatementBegan() throws InterruptedException {
+    database.begin();
+    try (final ResultSet first = database.query("opencypher", "RETURN datetime() = datetime.transaction() AS same")) {
+      waitForTheClockToMove();
+      database.query("opencypher", "RETURN 1 AS one").close();
+      assertThat(first.next().<Boolean>getProperty("same")).isTrue();
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * A statement run by another one (a query a function runs) is not one more statement of the transaction, whether or not statement
+   * savepoints are enabled: disabling them must not change what a clock answers.
+   */
+  @Test
+  void aNestedStatementDoesNotEndTheFirstStatementWithoutSavepoints() {
+    CypherFunctionRegistry.registerOrReplace(new StatelessFunction() {
+      @Override
+      public String getName() {
+        return "issue15389.nestedClock";
+      }
+
+      @Override
+      public Object execute(final Object[] args, final CommandContext context) {
+        try (final ResultSet nested = context.getDatabase().query("opencypher", "RETURN datetime() = datetime.transaction() AS same")) {
+          return nested.next().getProperty("same");
+        }
+      }
+    });
+    final Object limit = database.getConfiguration().getValue(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES);
+    for (final int savepointEntries : new int[] { 0, 1000 }) {
+      database.getConfiguration().setValue(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES, savepointEntries);
+      database.begin();
+      try {
+        // a write runs while its command does, so the function's query runs inside the statement
+        final Result row = row("CREATE (n:ClockProbe {inner: issue15389.nestedClock(), outer: datetime() = datetime.transaction()}) "
+            + "RETURN n.inner AS inner, n.outer AS outer");
+        assertThat(row.<Boolean>getProperty("inner")).as("savepoint entries " + savepointEntries).isTrue();
+        assertThat(row.<Boolean>getProperty("outer")).as("savepoint entries " + savepointEntries).isTrue();
+      } finally {
+        database.rollback();
+        database.getConfiguration().setValue(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES, limit);
+      }
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * A statement run in a transaction nested in another is a statement of the outermost one, whose clock is the transaction clock:
+   * the second statement reads its own clock even though the nested transaction counted it.
+   */
+  @Test
+  void aSecondStatementInANestedTransactionReadsItsOwnClock() throws InterruptedException {
+    database.begin();
+    database.begin();
+    try {
+      final Object first = row("RETURN datetime() AS v").getProperty("v");
+      waitForTheClockToMove();
+      final Result second = row("RETURN datetime() AS v, datetime.transaction() < datetime() AS later, datetime.transaction() AS tx");
+      assertThat(second.<Object>getProperty("v")).isNotEqualTo(first);
+      assertThat(second.<Boolean>getProperty("later")).isTrue();
+      assertThat(second.<Object>getProperty("tx")).isEqualTo(first);
+    } finally {
+      database.rollback();
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * A user-defined function's query belongs to the statement that called the function: the function runs while the command does,
+   * so the first statement's function body still answers the transaction clock when the rows are read later.
+   */
+  @Test
+  void aFunctionBodyReadLazilyBelongsToTheStatementThatCalledIt() throws InterruptedException {
+    database.command("sql", "DEFINE FUNCTION issue15389.lazyClock 'RETURN datetime() = datetime.transaction() AS same' LANGUAGE cypher");
+    database.begin();
+    try (final ResultSet result = database.command("opencypher", "RETURN issue15389.lazyClock() AS same")) {
+      waitForTheClockToMove();
+      assertThat(result.next().<Boolean>getProperty("same")).isTrue();
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /** The statements a nested transaction ran stay statements of the outer one once it ends: the next one reads its own clock. */
+  @Test
+  void theStatementsOfAnEndedNestedTransactionStillCount() throws InterruptedException {
+    database.begin();
+    try {
+      database.begin();
+      final Object first = row("RETURN datetime() AS v").getProperty("v");
+      database.rollback();
+      waitForTheClockToMove();
+      final Result second = row("RETURN datetime() AS v, datetime.transaction() AS tx");
+      assertThat(second.<Object>getProperty("tx")).isEqualTo(first);
+      assertThat(second.<Object>getProperty("v")).isNotEqualTo(first);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /**
+   * A transaction an after-commit callback of the nested transaction opens and ends does not take the nested transaction's statements
+   * away from the outer one.
+   */
+  @Test
+  void anAfterCommitCallbackTransactionDoesNotResetTheStatementsOfTheNestedOne() throws InterruptedException {
+    database.begin();
+    try {
+      database.begin();
+      final Object first = row("RETURN datetime() AS v").getProperty("v");
+      ((DatabaseInternal) database).getTransaction().addAfterCommitCallback(() -> {
+        database.begin();
+        database.commit();
+      });
+      database.commit();
+      waitForTheClockToMove();
+      final Result second = row("RETURN datetime() AS v, datetime.transaction() AS tx");
+      assertThat(second.<Object>getProperty("tx")).isEqualTo(first);
+      assertThat(second.<Object>getProperty("v")).isNotEqualTo(first);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /** A statement of the outer transaction counts for a transaction nested in it: the nested one's first statement is not the first. */
+  @Test
+  void aNestedTransactionAfterAStatementOfTheOuterOneReadsItsOwnClock() throws InterruptedException {
+    database.begin();
+    try {
+      final Object outer = row("RETURN datetime() AS v").getProperty("v");
+      waitForTheClockToMove();
+      database.begin();
+      try {
+        final Result nested = row("RETURN datetime() AS v, datetime.transaction() AS tx");
+        assertThat(nested.<Object>getProperty("tx")).isEqualTo(outer);
+        assertThat(nested.<Object>getProperty("v")).isNotEqualTo(outer);
+      } finally {
+        database.rollback();
+      }
+    } finally {
+      database.rollback();
+    }
+  }
+
+  // Regression: #15389
+  /** The transaction clock is fixed when the transaction begins, so a statement run later in it never moves it. */
+  @Test
+  void theTransactionClockIsTheBeginOfTheTransaction() throws InterruptedException {
+    final long before = System.currentTimeMillis();
+    database.begin();
+    waitForTheClockToMove();
+    final long first = row("RETURN datetime.transaction().epochMillis AS v").<Number>getProperty("v").longValue();
+    final long statement = row("RETURN datetime().epochMillis AS v").<Number>getProperty("v").longValue();
+    database.rollback();
+
+    assertThat(first).isGreaterThanOrEqualTo(before);
+    assertThat(statement).isGreaterThan(first);
   }
 
   // Regression: #15230

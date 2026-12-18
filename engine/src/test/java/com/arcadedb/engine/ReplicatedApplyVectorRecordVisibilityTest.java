@@ -187,6 +187,27 @@ class ReplicatedApplyVectorRecordVisibilityTest {
     assertThat(followerIndex.hasReplicatedApplyInFlight()).as("a failed apply is no longer in flight").isFalse();
   }
 
+  /** The other half: an entry that applies ends the mark too, and its vectors are in the index by then (issue #15587). */
+  @Test
+  @Timeout(value = 2, unit = TimeUnit.MINUTES)
+  void anApplyThatSucceedsIsNoLongerInFlight() throws Exception {
+    final WALFile.WALTransaction entry = insertEntry();
+    putPagesInOrder(entry, true);
+    final AtomicReference<Boolean> inFlightDuring = new AtomicReference<>();
+    final AtomicReference<Long> entriesDuring = new AtomicReference<>();
+    TransactionManager.applyChangesHookForTesting = () -> {
+      inFlightDuring.set(followerIndex.hasReplicatedApplyInFlight());
+      entriesDuring.set(followerIndex.countEntries());
+    };
+
+    ((DatabaseInternal) follower).getTransactionManager().applyChanges(entry, Collections.emptyMap(), false);
+
+    assertThat(inFlightDuring.get()).as("in flight while its pages are applied").isTrue();
+    assertThat(entriesDuring.get()).as("the vector page is decoded with the whole entry, not as it is written").isEqualTo(BASE);
+    assertThat(followerIndex.hasReplicatedApplyInFlight()).as("an applied entry is no longer in flight").isFalse();
+    assertThat(followerIndex.countEntries()).isEqualTo(BASE + BATCH);
+  }
+
   private WALFile.WALTransaction insertEntry() throws Exception {
     leader.transaction(() -> {
       for (int i = 0; i < BATCH; i++)

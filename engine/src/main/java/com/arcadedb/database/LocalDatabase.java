@@ -614,6 +614,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * What an operation on this closed handle is refused with: the retryable {@link DatabaseIsReopeningException} when it was closed
+   * for a reopen, the permanent one otherwise.
+   */
+  private DatabaseIsClosedException closedException() {
+    return closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+  }
+
+  /**
    * Test only API. Simulates a forced kill of the JVM leaving the database with the .lck file on the file system.
    * <p>
    * NOTE (#4927): kill() deliberately does NOT release this instance's PageManager lifecycle reference -
@@ -798,7 +806,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     ReadOnlyScope.checkWrite("use the asynchronous executor");
     final DatabaseAsyncExecutorImpl executor = getAsyncUnlessClosing();
     if (executor == null)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     return executor;
   }
 
@@ -1027,6 +1035,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
       final TransactionContext committing = current.getLastTransaction();
+      // before the commit runs its after-commit callbacks, which can begin and end this context again (issue #15389)
+      current.handStatementsToOuterTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
         final Binary result = committing.commit();
@@ -1113,7 +1123,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public long countBucket(final String bucketName) {
     stats.countBucket.incrementAndGet();
-    return (Long) executeInReadLock((Callable<Object>) () -> schema.getBucketByName(bucketName).count());
+    return (Long) executeInReadLock((Callable<Object>) () -> {
+      // Under the read lock (issue #14391): a close flips the flag and empties the schema under the write lock, so a closed
+      // database is refused as closed instead of answering that the bucket was not found
+      if (!open)
+        throw closedException();
+      return schema.getBucketByName(bucketName).count();
+    });
   }
 
   @Override
@@ -1121,6 +1137,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     stats.countType.incrementAndGet();
 
     final Object counted = executeInReadLock((Callable<Object>) () -> {
+      // Under the read lock (issue #14391): a close flips the flag and empties the schema under the write lock, so a closed
+      // database is refused as closed instead of answering that the type was not found
+      if (!open)
+        throw closedException();
       final DocumentType type = schema.getType(typeName);
 
       // TimeSeries types store data in their own engine, not in regular buckets
@@ -1363,7 +1383,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
     final SecurityDatabaseUser user = dbContext != null ? dbContext.getCurrentUser() : null;
     if (user == null && !open)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     return user;
   }
 
@@ -1573,7 +1593,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return transactionManager;
   }
 
-  /** The owner of this database's columnar projections, one per database. */
+  @Override
   public ColumnarIndexManager getColumnarIndexManager() {
     return columnarIndexManager;
   }
@@ -3932,6 +3952,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // awaitCommitsInFlight() that took the lock first and returned, so the check above is all that would have stood between
       // this schema change and a restore that has already stopped waiting for writers
       checkWritesAccepted();
+      // A schema change that waited for the lock while a close took it finds the schema emptied (issue #14391): refused as closed
+      // instead of failing on what the close released, the dictionary among them
+      if (!open)
+        throw closedException();
       return callback.call();
     });
   }
@@ -4849,6 +4873,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   private boolean closeSteps(final boolean drop, final boolean keepRegistration) {
+    try {
+      executeCallbacks(CALLBACK_EVENT.DB_CLOSING);
+    } catch (final Throwable e) {
+      LogManager.instance().log(this, Level.WARNING, "Error on executing the closing callbacks of database '%s'", e, name);
+    }
+
     // Graceful async drain FIRST, with the caller's interrupt flag INTACT so an interrupted caller bails
     // this wait fast; the warning distinguishes an interrupt from a real timeout.
     if (async != null) {
@@ -5385,6 +5415,20 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
   }
 
+  /**
+   * Removes the staging files ({@code <name>.<random>.tmp}) of the writes of {@code schema.json}, {@code schema.prev.json} and
+   * {@code configuration.json} that a process death or a power loss interrupted before their rename (#14337). Nothing else ever
+   * deletes them, so they piled up, one per interrupted write. Safe only here: the open holds the exclusive lock on
+   * {@code database.lck}, and no writer of these files of this instance exists before the open completes.
+   */
+  private void deleteInterruptedAtomicWrites() {
+    final int deleted = FileUtils.deleteAtomicWriteLeftovers(new File(databasePath), LocalSchema.SCHEMA_FILE_NAME,
+        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME);
+    if (deleted > 0)
+      LogManager.instance().log(this, Level.INFO, "Deleted %d temporary file(s) of interrupted writes from database '%s'", null,
+          deleted, name);
+  }
+
   /** Removes any {@code .pshadow} scratch file left behind by a snapshot window that a crash interrupted (#6075). */
   private void deleteOrphanSnapshotShadows() {
     final File[] orphans = new File(databasePath).listFiles(
@@ -5428,6 +5472,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // ORPHAN. ONLY A READ_WRITE OPEN DELETES IT: THAT IS THE ONE THAT NOW HOLDS THE EXCLUSIVE LOCK ON database.lck
         if (mode == ComponentFile.MODE.READ_WRITE)
           deleteOrphanCompactionTemporaries();
+
+        // #14337: THE STAGING FILES OF schema.json, schema.prev.json AND configuration.json WRITES A KILL INTERRUPTED. HERE, ONCE
+        // PER OPEN, AND NOT IN THE SCHEMA LOAD: A LOAD ALSO RUNS ON A LIVE DATABASE (HA FULL RELOAD), WHERE A WRITE CAN BE IN FLIGHT
+        if (mode == ComponentFile.MODE.READ_WRITE)
+          deleteInterruptedAtomicWrites();
 
         if (fileManager.getFiles().isEmpty())
           schema.create(mode);
@@ -5847,7 +5896,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   private void checkOpenAndNotFenced() {
     if (!open)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     if (fenceReason != null)
       // #5053: a commit failed AFTER its WAL append - the WAL holds a record whose pages were never
       // published, so the live in-memory state diverges from what recovery will reconstruct. Every further

@@ -21,7 +21,6 @@ package com.arcadedb.function.sql.facet;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.InvalidArgumentException;
@@ -202,7 +201,7 @@ public class SQLFunctionFacetSearchValues extends SQLFunctionAbstract {
     final Search search = new Search(n, prefix, batch, shape(batch));
     Counter counter = null;
     try {
-      search.acquire(((LocalDatabase) db.getEmbedded()).getColumnarIndexManager(), bucketIds, bucketNames, column.property(), limit);
+      search.acquire(db.getColumnarIndexManager(), bucketIds, bucketNames, column.property(), limit);
       counter = new Counter(db, type, column.property(), Arrays.copyOf(readable, readableCount), search.shape, context);
       final List<String> candidates = new ArrayList<>(search.batch);
       for (int round = 0; round < MAX_BATCHES && rows.size() < limit; round++) {

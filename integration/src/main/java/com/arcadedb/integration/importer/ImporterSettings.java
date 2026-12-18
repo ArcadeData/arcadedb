@@ -259,12 +259,20 @@ public class ImporterSettings {
 
   protected void parseParameters(final String[] args) {
     if (args != null)
-      for (int i = 0; i < args.length - 1; i += 2) {
-        final char begin = args[i].charAt(0);
-        if (begin != '-')
-          throw new IllegalArgumentException("Arguments must begin with '-'");
+      for (int i = 0; i < args.length; i += 2) {
+        if (args[i].isEmpty() || args[i].charAt(0) != '-')
+          throw new IllegalArgumentException("Arguments must begin with '-', found '" + args[i] + "'");
+        // A LAST OPTION WITHOUT A VALUE, OR A VALUE THAT IS ITSELF AN OPTION ('-documents -database x'), IS REFUSED RATHER THAN
+        // DROPPED OR TAKEN AS THE VALUE (issue #15125). A VALUE THAT MERELY BEGINS WITH '-' IS STILL A VALUE
+        if (i + 1 >= args.length || isOption(args[i + 1]))
+          throw new IllegalArgumentException("Missing value for " + args[i]);
         parseParameter(args[i].substring(1), args[i + 1]);
       }
+  }
+
+  /** Whether {@code arg} is a command-line option {@link #parseParameters} recognizes. */
+  private static boolean isOption(final String arg) {
+    return arg.length() > 1 && arg.charAt(0) == '-' && SETTINGS.contains(arg.substring(1));
   }
 
   /**
@@ -291,34 +299,84 @@ public class ImporterSettings {
     return "Unknown importer setting '" + name + "'. Supported settings: " + new TreeSet<>(SETTINGS);
   }
 
+  /** A whole number within {@code [min, max]}, refused naming the setting, the value and the range. */
+  private static long parseNumber(final String name, final String value, final long min, final long max) {
+    final long parsed;
+    try {
+      parsed = Long.parseLong(value.trim());
+    } catch (final NumberFormatException e) {
+      throw new IllegalArgumentException("Invalid value '" + value + "' for -" + name + ": it must be a whole number");
+    }
+    if (parsed < min || parsed > max)
+      throw new IllegalArgumentException(
+          "Invalid value '" + value + "' for -" + name + ": it must be " + (min > Long.MIN_VALUE / 2 ? "at least " + min : "a whole number")
+              + (max < Long.MAX_VALUE / 2 ? " and at most " + max : ""));
+    return parsed;
+  }
+
+  /** A size ({@code 100KB}, {@code 2MB} or a plain number of bytes), refused naming the setting and the value. */
+  private static long parseSize(final String name, final String value) {
+    final long parsed;
+    try {
+      parsed = FileUtils.getSizeAsNumber(value.trim());
+    } catch (final RuntimeException e) {
+      throw new IllegalArgumentException("Invalid value '" + value + "' for -" + name + ": it must be a size such as 100000, 64KB or 2MB");
+    }
+    // the sign is read before the conversion to whole bytes drops it: -0.5B is 0 bytes there, and 0 is no limit
+    if (parsed < 0 || isNegative(value))
+      throw new IllegalArgumentException("Invalid value '" + value + "' for -" + name + ": it cannot be negative");
+    return parsed;
+  }
+
+  /** Whether a size is below zero as written: a minus sign and a digit that is not zero, so "-0" stays the zero it is. */
+  private static boolean isNegative(final String size) {
+    final String trimmed = size.trim();
+    if (!trimmed.startsWith("-"))
+      return false;
+    for (int i = 1; i < trimmed.length(); i++) {
+      final char c = trimmed.charAt(i);
+      if (c >= '1' && c <= '9')
+        return true;
+      if (!Character.isDigit(c) && c != '.')
+        return false;
+    }
+    return false;
+  }
+
   public void parseParameter(final String name, String value) {
     if (!SETTINGS.contains(name))
       throw new IllegalArgumentException(unknownSettingMessage(name));
 
     value = FileUtils.getStringContent(value);
 
+    // WHAT THE OPTIONS KEEP: THE TEXT AS WRITTEN, BUT THE CHECKED NUMBER FOR THE SETTINGS THAT ARE ONLY READ LATER, BY NAME (getIntValue)
+    String optionValue = value;
+
     switch (name) {
     case "database" -> database = value;
     case "url" -> url = value;
     case "forceDatabaseCreate" -> forceDatabaseCreate = parseStrictBoolean(name, value);
     case "wal" -> wal = parseStrictBoolean(name, value);
-    case "commitEvery" -> commitEvery = Integer.parseInt(value);
-    case "parallel" -> {
-      // IT IS THE NUMBER OF BUCKETS OF EVERY TYPE THE IMPORT CREATES AND THE SIZE OF THE ASYNC POOL: 0 OR LESS CREATED A TYPE WITH NO
-      // BUCKET AND THEN FAILED ON THE FIRST RECORD, "Cannot retrieve a bucket for type"
-      final int parsed = Integer.parseInt(value);
-      if (parsed < 1)
-        throw new IllegalArgumentException("Invalid value '" + value + "' for -parallel. It must be at least 1");
-      parallel = parsed;
-    }
+    case "commitEvery" -> commitEvery = (int) parseNumber(name, value, Integer.MIN_VALUE, Integer.MAX_VALUE);
+    // IT IS THE NUMBER OF BUCKETS OF EVERY TYPE THE IMPORT CREATES AND THE SIZE OF THE ASYNC POOL: 0 OR LESS CREATED A TYPE WITH NO
+    // BUCKET AND THEN FAILED ON THE FIRST RECORD, "Cannot retrieve a bucket for type"
+    case "parallel" -> parallel = (int) parseNumber(name, value, 1, Integer.MAX_VALUE);
+    // THESE HAVE NO FIELD: THEY ARE READ LATER BY NAME (getIntValue), SO A VALUE THAT IS NOT A NUMBER ONLY FAILED THERE, AS AN UNNAMED
+    // NumberFormatException OR A NegativeArraySizeException FROM THE PARSER, OR WAS NEVER READ AT ALL. What is read later is the number
+    // that was checked here, not the text it was written as (" 10 " is 10)
+    case "maxProperties", "maxValueSampling", "objectNestLevel", "m", "beamWidth" ->
+        optionValue = Long.toString(parseNumber(name, value, 0, Integer.MAX_VALUE));
+    // -1 IS THE PARSER'S OWN "NO LIMIT" (setMaxCharsPerColumn), WHICH IMPORTS A VALUE OF ANY LENGTH: IT STAYS ACCEPTED
+    case "maxPropertySize" -> optionValue = Long.toString(parseNumber(name, value, -1, Integer.MAX_VALUE));
+    case "analyzingLimitEntries" -> optionValue = Long.toString(parseNumber(name, value, 0, Long.MAX_VALUE));
     case "typeIdProperty" -> typeIdProperty = value;
     case "typeIdUnique" -> typeIdPropertyIsUnique = parseStrictBoolean(name, value);
     case "typeIdType" -> typeIdType = value;
     case "trimText" -> trimText = parseStrictBoolean(name, value);
-    case "analysisLimitBytes" -> analysisLimitBytes = FileUtils.getSizeAsNumber(value);
-    case "analysisLimitEntries" -> analysisLimitEntries = Long.parseLong(value);
-    case "parsingLimitBytes" -> parsingLimitBytes = FileUtils.getSizeAsNumber(value);
-    case "parsingLimitEntries" -> parsingLimitEntries = Long.parseLong(value);
+    case "analysisLimitBytes" -> analysisLimitBytes = parseSize(name, value);
+    case "analysisLimitEntries" -> analysisLimitEntries = parseNumber(name, value, 0, Long.MAX_VALUE);
+    case "parsingLimitBytes" -> parsingLimitBytes = parseSize(name, value);
+    case "parsingLimitEntries" -> parsingLimitEntries = parseNumber(name, value, 0, Long.MAX_VALUE);
     case "mapping" -> mapping = value;
     case "probeOnly" -> probeOnly = parseStrictBoolean(name, value);
     case "onRowError" -> {
@@ -331,7 +389,7 @@ public class ImporterSettings {
     case "documentsFileType" -> documentsFileType = value;
     case "documentsDelimiter" -> documentsDelimiter = value;
     case "documentsHeader" -> documentsHeader = value;
-    case "documentsSkipEntries" -> documentsSkipEntries = Long.parseLong(value);
+    case "documentsSkipEntries" -> documentsSkipEntries = parseNumber(name, value, 0, Long.MAX_VALUE);
     case "documentPropertiesInclude" -> documentPropertiesInclude = value;
     case "documentType" -> documentTypeName = value;
     // VERTICES SETTINGS
@@ -339,8 +397,8 @@ public class ImporterSettings {
     case "verticesFileType" -> verticesFileType = value;
     case "verticesDelimiter" -> verticesDelimiter = value;
     case "verticesHeader" -> verticesHeader = value;
-    case "verticesSkipEntries" -> verticesSkipEntries = Long.parseLong(value);
-    case "expectedVertices" -> expectedVertices = Integer.parseInt(value);
+    case "verticesSkipEntries" -> verticesSkipEntries = parseNumber(name, value, 0, Long.MAX_VALUE);
+    case "expectedVertices" -> expectedVertices = parseNumber(name, value, 0, Long.MAX_VALUE);
     case "vertexType" -> vertexTypeName = value;
     case "vertexPropertiesInclude" -> vertexPropertiesInclude = value;
     // EDGES SETTINGS
@@ -348,9 +406,9 @@ public class ImporterSettings {
     case "edgesFileType" -> edgesFileType = value;
     case "edgesDelimiter" -> edgesDelimiter = value;
     case "edgesHeader" -> edgesHeader = value;
-    case "edgesSkipEntries" -> edgesSkipEntries = Long.parseLong(value);
-    case "expectedEdges" -> expectedEdges = Integer.parseInt(value);
-    case "maxRAMIncomingEdges" -> maxRAMIncomingEdges = Long.parseLong(value);
+    case "edgesSkipEntries" -> edgesSkipEntries = parseNumber(name, value, 0, Long.MAX_VALUE);
+    case "expectedEdges" -> expectedEdges = parseNumber(name, value, 0, Long.MAX_VALUE);
+    case "maxRAMIncomingEdges" -> maxRAMIncomingEdges = parseNumber(name, value, 0, Long.MAX_VALUE);
     case "edgeType" -> edgeTypeName = value;
     case "edgePropertiesInclude" -> edgePropertiesInclude = value;
     case "edgeFromField" -> edgeFromField = value;
@@ -359,6 +417,6 @@ public class ImporterSettings {
     }
 
     // SAVE THE SETTING IN THE OPTIONS
-    options.put(name, value);
+    options.put(name, optionValue);
   }
 }

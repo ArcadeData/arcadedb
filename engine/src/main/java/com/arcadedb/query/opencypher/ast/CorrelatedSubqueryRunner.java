@@ -101,6 +101,15 @@ public final class CorrelatedSubqueryRunner {
   }
 
   /**
+   * {@link #run}, reading the body {@code batchSize} rows at a time. {@code EXISTS { }} asks for one: its answer is decided by
+   * the first row, and a batch of a hundred drained a first {@code UNION ALL} branch with fewer rows than that and ran the next
+   * one, after the witness was already found (issue #15425).
+   */
+  public static ResultSet run(final CypherStatement body, final Result outerRow, final CommandContext context, final int batchSize) {
+    return planFor(body, context).executeWithSeedRow(seedRow(outerRow), context, batchSize);
+  }
+
+  /**
    * How many rows {@code body} produces against {@code outerRow}, which is all {@code COUNT { }} wants.
    * <p>
    * Asking for the number rather than for the rows is what lets a body whose row count is its match count be
