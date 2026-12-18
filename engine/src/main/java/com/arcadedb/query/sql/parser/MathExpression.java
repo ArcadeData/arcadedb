@@ -24,10 +24,13 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
+import com.arcadedb.utility.NumberUtils;
 
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -245,6 +248,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
 
         BigDecimal quotient;
         try {
@@ -305,6 +309,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
         return left.remainder(right);
       }
 
@@ -346,6 +351,7 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.add(right);
       }
 
@@ -402,7 +408,8 @@ public class MathExpression extends SimpleNode {
           }
           return mapLeft;
         }
-        return String.valueOf(left) + right;
+        // A BINARY or ARRAY_OF_* operand is its text as asString() reads it, never the JVM identity "[B@..." (issue #14950)
+        return SQLMethodAsString.toText(left) + SQLMethodAsString.toText(right);
       }
     },
 
@@ -434,6 +441,7 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.subtract(right);
       }
 
@@ -917,6 +925,20 @@ public class MathExpression extends SimpleNode {
     }
 
     /**
+     * {@code +}, {@code -}, {@code %} and {@code /} of two decimals bring them to a common scale, so the work of the operator
+     * grows with the gap between the two scales. Decimals read from text, a JSON number or a gRPC message are held to a bound on
+     * their own scale ({@link NumberUtils#MAX_DECIMAL_SCALE}); this holds the operands that reach the operator another way (a
+     * stored value, a binary parameter, the result of a product) to the matching bound on the gap, whatever their origin.
+     * {@code *} adds the scales and is not asked.
+     */
+    private static void checkScalesCanBeAligned(final Operator op, final BigDecimal left, final BigDecimal right) {
+      if (!NumberUtils.hasAlignableScales(left, right))
+        throw new ArithmeticErrorException(
+            "Decimal operands out of range for " + (op == REM ? "%" : op == SLASH ? "/" : op == PLUS ? "+" : "-") + ": the scales "
+                + left.scale() + " and " + right.scale() + " are more than " + NumberUtils.MAX_DECIMAL_SCALE_SPREAD + " apart");
+    }
+
+    /**
      * 64-bit {@code +}, {@code -}, {@code *} and {@code /} that fail on overflow instead of wrapping around with
      * two's-complement semantics (issue #5647), mirroring what the Cypher engine has done since #5164.
      * <p>
@@ -1268,11 +1290,21 @@ public class MathExpression extends SimpleNode {
     return false;
   }
 
+  /**
+   * @see Expression#isPlainMemberRead()
+   */
+  public boolean isPlainMemberRead() {
+    if (this.childExpressions != null && childExpressions.size() == 1)
+      return childExpressions.getFirst().isPlainMemberRead();
+
+    return false;
+  }
+
   public boolean isExpand() {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {
         if (this.childExpressions.size() > 1) {
-          throw new CommandExecutionException("Cannot calculate expand() with other expressions");
+          throw new CommandSemanticException("Cannot calculate expand() with other expressions");
         }
         return true;
       }
@@ -1286,6 +1318,17 @@ public class MathExpression extends SimpleNode {
   public boolean isEarlyCalculated(final CommandContext context) {
     for (final MathExpression exp : childExpressions) {
       if (!exp.isEarlyCalculated(context))
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    for (final MathExpression exp : childExpressions) {
+      if (!exp.isIndexKeyResolvable(context))
         return false;
     }
     return true;
@@ -1342,10 +1385,12 @@ public class MathExpression extends SimpleNode {
 
         final SimpleNode splitResult = expr.splitForAggregation(aggregateProj, context);
         if (splitResult instanceof MathExpression res) {
-          if (res.isEarlyCalculated(context) || res.isAggregate(context)) {
+          // an operand that was split read an aggregate and now reads its alias, even when the alias is read through a
+          // CASE or a condition that does not count as early calculated: CASE WHEN count(*) = 2 THEN 1 ELSE 0 END + 1 (#14846)
+          if (res != expr || res.isEarlyCalculated(context) || res.isAggregate(context)) {
             result.childExpressions.add(res);
           } else {
-            throw new CommandExecutionException("Cannot mix aggregate and single record attribute values in the same projection");
+            throw new CommandSemanticException("Cannot mix aggregate and single record attribute values in the same projection");
           }
         } else if (splitResult instanceof Expression expression) {
           result.childExpressions.add(expression.mathExpression);//this comes from a splitted aggregate function
@@ -1406,7 +1451,7 @@ public class MathExpression extends SimpleNode {
 
   public void applyRemove(final ResultInternal result, final CommandContext context) {
     if (childExpressions.size() != 1)
-      throw new CommandExecutionException("cannot apply REMOVE " + this);
+      throw new CommandSemanticException("cannot apply REMOVE " + this);
 
     childExpressions.getFirst().applyRemove(result, context);
   }

@@ -130,9 +130,11 @@ final class PostgresCatalogRowSets {
    *
    * @param separators string_agg's delimiter of each value's row, null for every other aggregate
    * @param budget     the work budget of the statement, charged nothing for each value read whole, as {@link #keyOf} does
+   * @param resolver   the resolver of the row the aggregate is evaluated for, which the text {@code string_agg} joins is charged to
+   *                   as it is joined
    */
   static Object aggregateOf(final String name, final List<Object> values, final List<Object> separators,
-      final PostgresCatalogJoin.Budget budget) {
+      final PostgresCatalogJoin.Budget budget, final PostgresCatalogExpression.Resolver resolver) {
     return switch (name) {
       case "count" -> (long) values.size();
       case "sum", "avg" -> sum(name, values);
@@ -161,9 +163,13 @@ final class PostgresCatalogRowSets {
         final StringBuilder buffer = new StringBuilder();
         for (int i = 0; i < values.size(); i++) {
           budget.charge(0);
-          if (i > 0 && separators.get(i) != null)
-            buffer.append(PostgresCatalogExpression.asString(separators.get(i)));
-          buffer.append(PostgresCatalogExpression.asString(values.get(i)));
+          final String separator = i > 0 && separators.get(i) != null ? PostgresCatalogExpression.asString(separators.get(i)) : null;
+          final String text = PostgresCatalogExpression.asString(values.get(i));
+          // each value is charged before it is joined, so the one that takes the result past what is allowed is never copied
+          resolver.building((separator == null ? 0L : separator.length()) + (long) text.length());
+          if (separator != null)
+            buffer.append(separator);
+          buffer.append(text);
         }
         yield buffer.toString();
       }

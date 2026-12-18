@@ -309,6 +309,7 @@ public class CartesianProductStep extends AbstractExecutionStep {
       for (final String s : res.getPropertyNames())
         if (aliases == null || contains(aliases, s))
           partial.setProperty(s, res.getProperty(s));
+      MatchBindMatchedStep.copyScore(res, partial);
     }
     return partial;
   }

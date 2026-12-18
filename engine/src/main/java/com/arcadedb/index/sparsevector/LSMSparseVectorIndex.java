@@ -223,12 +223,14 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       return;
     }
 
+    // Every check of the caller's data, the conversions of the two properties included, refuses it as the dense index does,
+    // with an IllegalArgumentException that the server answers as the caller's mistake (issue #14526), not as an internal error
     final int[]   indices = dimensionsToIndex(keys[0], rids);
     final float[] values  = toFloatArray(keys[1]);
     if (indices == null || values == null)
       return;
     if (indices.length != values.length)
-      throw new IndexException(
+      throw new IllegalArgumentException(
           "Sparse vector indices and weights must have the same length (got " + indices.length + " and " + values.length + ")");
 
     // dimensions=0 leaves the index open ended (informational metadata only).
@@ -237,9 +239,9 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     for (int i = 0; i < indices.length; i++) {
       final int dim = indices[i];
       if (dim < 0)
-        throw new IndexException("Sparse vector dimension must be >= 0, found: " + dim);
+        throw new IllegalArgumentException("Sparse vector dimension must be >= 0, found: " + dim);
       if (declaredDimensions > 0 && dim >= declaredDimensions)
-        throw new IndexException(
+        throw new IllegalArgumentException(
             "Sparse vector dimension " + dim + " is out of range for index '" + getName()
                 + "' with declared dimensions=" + declaredDimensions);
       final float w = values[i];
@@ -249,7 +251,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       // bound is the maximum stored weight, used as a pruning ceiling). Reject anything else at
       // write time so a misconfigured client cannot silently corrupt scoring.
       if (w < 0.0f || Float.isNaN(w) || Float.isInfinite(w))
-        throw new IndexException(
+        throw new IllegalArgumentException(
             "Sparse vector weight must be a non-negative finite number, found: " + w + " at dimension " + dim);
 
       for (final RID rid : rids)
@@ -686,6 +688,24 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * What {@link #removedSince} compares with, taken before a search scores (issue #15430). A search scores the postings of a RID
+   * and reads its record afterwards: a commit in between can delete the record and give its RID to an inserted one, or give the
+   * record another vector, and the record read is then not the one scored.
+   */
+  public long removalMark() {
+    return engine.removalStamps().mark();
+  }
+
+  /**
+   * Whether a commit may have taken the postings of {@code rid} out of this index after {@code mark} ({@link #removalMark()}) was
+   * taken: the record read under {@code rid} may then not be the one a search that took the mark scored. "No" is exact, "yes" can
+   * be the removal of another RID, and is answered by searching again (issue #15430).
+   */
+  public boolean removedSince(final RID rid, final long mark) {
+    return engine.removalStamps().removedSince(rid, mark);
+  }
+
+  /**
    * What the transaction bound to THIS thread has queued for this index, or {@code null} when it has queued nothing
    * - which is every read-only query, and costs one map lookup (issue #7966).
    * <p>
@@ -1114,14 +1134,20 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
 
   /**
    * The query weights actually scored: the caller's, times each dim's IDF when the index was created with
-   * {@code modifier = "IDF"}. The IDF is a property of the TYPE (its document frequency over every bucket index, against
-   * its record count), so it is the same whichever bucket index resolves it, and a caller searching several bucket indexes
-   * resolves it once and passes the result to the {@code *Weighted} searches instead of letting each one count again.
+   * {@code modifier = "IDF"}. The IDF is a property of the TYPE INDEX (its document frequency over every bucket index, against
+   * the record count of the buckets of those indexes, the buckets of a sub-type included), so it is the same whichever bucket
+   * index resolves it, and a caller searching several bucket indexes resolves it once and passes the result to the
+   * {@code *Weighted} searches instead of letting each one count again. As it is made of what every one of those buckets
+   * holds, the record count asks the read permission of each of them, the super type's buckets included when a sub-type is
+   * searched.
    * <p>
    * Every bucket index of the type counts its own postings, concurrently on the {@link SparseVectorScoringPool} as the
    * per-bucket searches of a fan-out are, so the counting takes about what counting one bucket's postings does. It runs on
    * the calling thread alone when the caller holds uncommitted changes (a worker could not see a segment its transaction
    * flushed) or is itself a pool worker.
+   * <p>
+   * Inside a transaction both counts are the transaction's view: {@code N} counts its pending rows, so {@code df} counts the
+   * vectors its overlay leaves the touched rows with instead of their committed postings (issue #14709).
    */
   public float[] effectiveWeights(final int[] queryIndices, final float[] queryValues) {
     return effectiveWeights(queryIndices, queryValues, WorkGuard.forCommandDeadline(null));
@@ -1143,8 +1169,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     final WorkGuard countGuard = guard.withoutInterrupt();
     final List<LSMSparseVectorIndex> typeIndexes = bucketIndexesOfType();
     final List<Callable<long[]>> counts = new ArrayList<>(typeIndexes.size());
-    for (final LSMSparseVectorIndex bucketIndex : typeIndexes)
-      counts.add(() -> bucketIndex.countPostings(queryIndices, queryValues, countGuard));
+    for (final LSMSparseVectorIndex bucketIndex : typeIndexes) {
+      // Resolved here, on the caller's thread, for the reason the searches resolve theirs here: a pool worker sees no transaction.
+      // N counts the transaction's rows, so df has to count them too (issue #14709)
+      final SparseTransactionOverlay overlay = bucketIndex.transactionOverlay();
+      counts.add(() -> bucketIndex.countPostings(queryIndices, queryValues, overlay, countGuard));
+    }
     final DatabaseInternal database = underlyingIndex.getMutableIndex().getDatabase();
     final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(database.getDatabasePath());
 
@@ -1153,7 +1183,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       for (int i = 0; i < documentFrequency.length; i++)
         documentFrequency[i] += partial[i];
 
-    final long n = totalDocuments();
+    final long n = totalDocuments(typeIndexes);
     final float[] effectiveWeights = new float[queryValues.length];
     for (int i = 0; i < queryValues.length; i++)
       if (queryValues[i] != 0.0f)
@@ -1162,8 +1192,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Every bucket index of the type this index belongs to, itself included: the population an IDF document frequency is
-   * counted over, as {@code N} counts every record of the type. Just this index when it is not part of a type's indexes.
+   * Every bucket index of the type index this index belongs to, itself included (the buckets of a sub-type too): the
+   * population an IDF document frequency and {@code N} are counted over. Just this index when it is not part of a type's indexes.
    */
   private List<LSMSparseVectorIndex> bucketIndexesOfType() {
     final IndexInternal[] bucketIndexes = typeIndex != null ? typeIndex.getIndexesOnBuckets() : null;
@@ -1176,9 +1206,11 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   /**
    * The live postings of THIS bucket index under each query dim, aligned with {@code queryIndices}: the part of a document
    * frequency one bucket index holds. A dim with a zero weight is not scored and is not counted (0), and a dim repeated in
-   * the query is counted once. O(df) per distinct dim.
+   * the query is counted once. O(df) per distinct dim. With an {@code overlay}, the count is the transaction's view: the rows
+   * it touched are counted by the vector it leaves them with rather than by their committed postings.
    */
-  private long[] countPostings(final int[] queryIndices, final float[] queryValues, final WorkGuard guard) {
+  private long[] countPostings(final int[] queryIndices, final float[] queryValues, final SparseTransactionOverlay overlay,
+      final WorkGuard guard) {
     final long[] counts = new long[queryIndices.length];
     final HashMap<Integer, Long> dfCache = new HashMap<>();
     for (int i = 0; i < queryIndices.length; i++) {
@@ -1191,6 +1223,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       if (df == null) {
         guard.check();
         df = countPostings(qDim, guard);
+        if (overlay != null)
+          df += overlay.countWithDim(qDim) - countLivePostings(qDim, overlay.touchedRIDsInPostingOrder(), guard);
         dfCache.put(qDim, df);
       }
       counts[i] = df;
@@ -1202,6 +1236,15 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   private long countPostings(final int dim, final WorkGuard guard) {
     try {
       return engine.countDim(dim, guard);
+    } catch (final IOException e) {
+      throw new IndexException("Failed to count postings for dim " + dim, e);
+    }
+  }
+
+  /** How many of {@code sortedRids} hold a committed live posting under one dimension. */
+  private long countLivePostings(final int dim, final RID[] sortedRids, final WorkGuard guard) {
+    try {
+      return engine.countLive(dim, sortedRids, guard);
     } catch (final IOException e) {
       throw new IndexException("Failed to count postings for dim " + dim, e);
     }
@@ -1219,13 +1262,16 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Total number of documents in the indexed type, used as {@code N} in the IDF formula.
+   * {@code N} of the IDF formula: the records of the buckets whose postings the document frequency is counted over, so both
+   * count one population. The type's own record count left out the records of a sub-type, whose postings a parent index
+   * holds, and the weight of a dim the sub-type holds more often than the parent has records went negative (issue #14525).
    */
-  private long totalDocuments() {
-    final String typeName = getTypeName();
-    if (typeName == null)
-      return 0;
-    return underlyingIndex.getMutableIndex().getDatabase().countType(typeName, false);
+  private long totalDocuments(final List<LSMSparseVectorIndex> typeIndexes) {
+    final DatabaseInternal database = underlyingIndex.getMutableIndex().getDatabase();
+    long total = 0;
+    for (final LSMSparseVectorIndex bucketIndex : typeIndexes)
+      total += database.getSchema().getBucketById(bucketIndex.getAssociatedBucketId()).count();
+    return total;
   }
 
   /**
@@ -1815,7 +1861,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     try {
       return toIntArray(value, true);
     } catch (final ArithmeticException e) {
-      throw new IndexException(
+      throw new IllegalArgumentException(
           "Sparse vector index '" + getName() + "' cannot index record " + (rids.length == 1 ? rids[0] : Arrays.toString(rids))
               + ": property '" + getPropertyNames().getFirst() + "' holds " + e.getMessage()
               + ", but a dimension must be a whole number in the int range");
@@ -1823,6 +1869,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * A value that is not a list of numbers is the caller's data, refused with an {@link IllegalArgumentException} (issue #14526).
+   *
    * @param exact true to refuse with an {@link ArithmeticException} an element that is not a whole number in the int range;
    *              false to truncate it as {@link Number#intValue()} does, which is how every record stored before issue
    *              #10789 was indexed, and therefore how its postings are found again
@@ -1836,7 +1884,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       final int[] out = new int[arr.length];
       for (int i = 0; i < arr.length; i++) {
         if (arr[i] == null)
-          throw new IndexException("Sparse vector indices must be numbers, found: null");
+          throw new IllegalArgumentException("Sparse vector indices must be numbers, found: null");
         out[i] = arr[i];
       }
       return out;
@@ -1852,12 +1900,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       for (int i = 0; i < out.length; i++) {
         final Object e = list.get(i);
         if (!(e instanceof Number n))
-          throw new IndexException("Sparse vector indices must be numbers, found: " + e);
+          throw new IllegalArgumentException("Sparse vector indices must be numbers, found: " + e);
         out[i] = exact ? toDimension(n) : n.intValue();
       }
       return out;
     }
-    throw new IndexException(
+    throw new IllegalArgumentException(
         "Sparse vector indices must be int[], Integer[], long[] or List<Number>, found: " + o.getClass().getName());
   }
 
@@ -1870,6 +1918,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     }
   }
 
+  /** A value that is not a list of numbers is the caller's data, refused with an {@link IllegalArgumentException} (issue #14526). */
   private static float[] toFloatArray(final Object o) {
     if (o == null)
       return null;
@@ -1877,8 +1926,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       return arr;
     if (o instanceof Float[] arr) {
       final float[] out = new float[arr.length];
-      for (int i = 0; i < arr.length; i++)
+      for (int i = 0; i < arr.length; i++) {
+        // Unboxed blindly, a null element was a NullPointerException
+        if (arr[i] == null)
+          throw new IllegalArgumentException("Sparse vector weights must be numbers, found: null");
         out[i] = arr[i];
+      }
       return out;
     }
     if (o instanceof List<?> list) {
@@ -1886,11 +1939,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       for (int i = 0; i < out.length; i++) {
         final Object e = list.get(i);
         if (!(e instanceof Number n))
-          throw new IndexException("Sparse vector weights must be numbers, found: " + e);
+          throw new IllegalArgumentException("Sparse vector weights must be numbers, found: " + e);
         out[i] = n.floatValue();
       }
       return out;
     }
-    throw new IndexException("Sparse vector weights must be float[], Float[] or List<Number>, found: " + o.getClass().getName());
+    throw new IllegalArgumentException(
+        "Sparse vector weights must be float[], Float[] or List<Number>, found: " + o.getClass().getName());
   }
 }
