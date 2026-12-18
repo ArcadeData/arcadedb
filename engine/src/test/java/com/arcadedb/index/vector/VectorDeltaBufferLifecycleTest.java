@@ -27,9 +27,6 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.Pair;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +36,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Pins what the delta buffer of a vector index is: one list changed in place by writes and replaced, not cleared, by a build
@@ -59,25 +57,25 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
   }
 
   @Test
-  void aWriteChangesTheBufferInPlace() throws Exception {
+  void aWriteChangesTheBufferInPlace() {
     final LSMVectorIndex index = bufferedIndex(20);
-    final List<?> before = deltaList(index);
+    final List<?> before = index.deltaEntries();
     assertThat(before).hasSize(20);
 
     insert(1);
 
-    assertThat(deltaList(index)).as("a write appends to the same list").isSameAs(before).hasSize(21);
+    assertThat(index.deltaEntries()).as("a write appends to the same list").isSameAs(before).hasSize(21);
   }
 
   @Test
-  void aBuildReplacesTheBufferAndLeavesTheOldOneAlone() throws Exception {
+  void aBuildReplacesTheBufferAndLeavesTheOldOneAlone() {
     final LSMVectorIndex index = bufferedIndex(300);
-    final List<?> before = deltaList(index);
+    final List<?> before = index.deltaEntries();
     assertThat(before).hasSize(300);
 
     index.buildVectorGraphNow();
 
-    assertThat(deltaList(index)).as("the build publishes a new list").isNotSameAs(before);
+    assertThat(index.deltaEntries()).as("the build publishes a new list").isNotSameAs(before);
     assertThat(before).as("a search still holding the old list sees it unchanged").hasSize(300);
   }
 
@@ -127,25 +125,19 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
   }
 
   @Test
-  void queuingWithoutTheWriteLockTripsTheAssertion() throws Exception {
+  void queuingWithoutTheWriteLockTripsTheAssertion() {
     final LSMVectorIndex index = bufferedIndex(1);
-    final Method queue = LSMVectorIndex.class.getDeclaredMethod("queueDeltaEntry", LSMVectorIndex.DeltaVectorEntry.class);
-    queue.setAccessible(true);
+    final LSMVectorIndex.DeltaVectorEntry entry = new LSMVectorIndex.DeltaVectorEntry(0, rids.get(0), null);
 
-    final Throwable thrown = invokeAndCatch(queue, index, new LSMVectorIndex.DeltaVectorEntry(0, rids.get(0), null));
-
-    assertThat(thrown).isInstanceOf(AssertionError.class).hasMessage("queueDeltaEntry() without the write lock");
+    assertThatThrownBy(() -> index.queueDeltaEntry(entry)).isInstanceOf(AssertionError.class)
+        .hasMessage("queueDeltaEntry() without the write lock");
   }
 
   @Test
-  void recountingWithoutTheWriteLockTripsTheAssertion() throws Exception {
+  void recountingWithoutTheWriteLockTripsTheAssertion() {
     final LSMVectorIndex index = bufferedIndex(1);
-    final Method recount = LSMVectorIndex.class.getDeclaredMethod("recountDeltaResidentPayloads");
-    recount.setAccessible(true);
-
-    final Throwable thrown = invokeAndCatch(recount, index);
-
-    assertThat(thrown).isInstanceOf(AssertionError.class).hasMessage("recountDeltaResidentPayloads() without the write lock");
+    assertThatThrownBy(index::recountDeltaResidentPayloads).isInstanceOf(AssertionError.class)
+        .hasMessage("recountDeltaResidentPayloads() without the write lock");
   }
 
   private LSMVectorIndex bufferedIndex(final int records) {
@@ -182,20 +174,5 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
 
   private long ledgerBytes() {
     return ((LocalDatabase) ((DatabaseInternal) database).getEmbedded()).getVectorDeltaPayloadLedger().bytes();
-  }
-
-  private static List<?> deltaList(final LSMVectorIndex index) throws Exception {
-    final Field field = LSMVectorIndex.class.getDeclaredField("deltaVectors");
-    field.setAccessible(true);
-    return (List<?>) field.get(index);
-  }
-
-  private static Throwable invokeAndCatch(final Method method, final Object target, final Object... args) throws Exception {
-    try {
-      method.invoke(target, args);
-      return null;
-    } catch (final InvocationTargetException e) {
-      return e.getCause();
-    }
   }
 }
