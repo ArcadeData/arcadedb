@@ -95,8 +95,8 @@ class VectorRebuildSchedulerTest extends TestHelper {
     try (final IndexLogCapture log = new IndexLogCapture()) {
       synchronized (index) {
         searcher.start();
-        awaitState(searcher, Thread.State.BLOCKED);
-        assertThat(framesOf(searcher)).as("the search waits for the index monitor to start the rebuild").contains("startAsyncGraphRebuild");
+        // The search waits for the index monitor to start the rebuild
+        awaitBlockedIn(searcher, "startAsyncGraphRebuild");
         assertThat(liveThreads("VectorIndex-AsyncRebuild-" + index.getName())).isEmpty();
         assertThat(stat(index, "asyncRebuildInProgress")).isZero();
       }
@@ -146,8 +146,7 @@ class VectorRebuildSchedulerTest extends TestHelper {
     final Thread writer = new Thread(() -> insert(database, 1), "test-writer");
     synchronized (index) {
       writer.start();
-      awaitState(writer, Thread.State.BLOCKED);
-      assertThat(framesOf(writer)).contains("armInactivityRebuild");
+      awaitBlockedIn(writer, "armInactivityRebuild");
       assertThat(index.isInactivityRebuildArmed()).isFalse();
     }
     writer.join(BUILDS.toMillis());
@@ -166,8 +165,7 @@ class VectorRebuildSchedulerTest extends TestHelper {
       final Thread releaser = new Thread(index::releaseBackgroundResources, "test-releaser");
       synchronized (index) {
         releaser.start();
-        awaitState(releaser, Thread.State.BLOCKED);
-        assertThat(framesOf(releaser)).contains("cancelInactivityRebuildTimer");
+        awaitBlockedIn(releaser, "cancelInactivityRebuildTimer");
         assertThat(index.isInactivityRebuildArmed()).isTrue();
       }
       releaser.join(BUILDS.toMillis());
@@ -206,15 +204,16 @@ class VectorRebuildSchedulerTest extends TestHelper {
   void aTaskThatFiresEarlyReArmsForTheRestOfTheWindow() throws Exception {
     final LSMVectorIndex index = index(database, 200);
     final long builds = stat(index, "graphRebuildCount");
-    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 3_000);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 10_000);
     try (final IndexLogCapture log = new IndexLogCapture()) {
       insert(database, 1);
       assertThat(index.rebuildScheduler().armedInactivityTaskForTest()).as("precondition: the first write arms the timer").isNotNull();
-      // Arranges the order only: the second write lands half way through the window, so the task fires early
-      Thread.sleep(1_500);
+      // Arranges the order only: the second write lands a second into a ten-second window, so the task fires early. Only a
+      // stall of nine seconds between the two writes would let the first window end on its own
+      Thread.sleep(1_000);
       insert(database, 1);
 
-      Awaitility.await("the task re-armed for the rest of the window rebuilds").atMost(CONVERGES).untilAsserted(() -> {
+      Awaitility.await("the task re-armed for the rest of the window rebuilds").atMost(BUILDS).untilAsserted(() -> {
         assertThat(stat(index, "graphRebuildCount")).isEqualTo(builds + 1);
         assertThat(stat(index, "deltaVectorsCount")).isZero();
       });
@@ -275,13 +274,14 @@ class VectorRebuildSchedulerTest extends TestHelper {
     return Thread.getAllStackTraces().keySet().stream().filter(t -> t.isAlive() && name.equals(t.getName())).collect(Collectors.toSet());
   }
 
-  private static void awaitState(final Thread thread, final Thread.State state) {
-    Awaitility.await(thread.getName() + " is " + state).atMost(CONVERGES).pollInterval(Duration.ofMillis(10))
-        .until(() -> thread.getState() == state);
-  }
-
-  private static List<String> framesOf(final Thread thread) {
-    return Arrays.stream(thread.getStackTrace()).map(StackTraceElement::getMethodName).toList();
+  /**
+   * Waits until {@code thread} is blocked on a monitor inside {@code method}. One condition, so a thread that passes through BLOCKED
+   * on some other monitor on its way there does not satisfy it.
+   */
+  private static void awaitBlockedIn(final Thread thread, final String method) {
+    Awaitility.await(thread.getName() + " is blocked in " + method).atMost(CONVERGES).pollInterval(Duration.ofMillis(10))
+        .until(() -> thread.getState() == Thread.State.BLOCKED && Arrays.stream(thread.getStackTrace())
+            .anyMatch(frame -> frame.getMethodName().equals(method)));
   }
 
   private interface DatabaseBody {

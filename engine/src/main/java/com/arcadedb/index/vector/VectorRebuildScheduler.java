@@ -248,7 +248,7 @@ final class VectorRebuildScheduler {
           // (rebuildGraphBeforeSearch()) retries, so nothing is permanently lost, only delayed.
           LogManager.instance().log(index, Level.WARNING,
               "Timed out after %dms waiting for a vector index rebuild permit for index %s; skipping this rebuild "
-                  + "cycle. Another vector index has been holding the sole JVM-wide LSMVectorIndex.REBUILD_SEMAPHORE permit for at "
+                  + "cycle. Another vector index has been holding the sole JVM-wide REBUILD_SEMAPHORE permit for at "
                   + "least that long - if this recurs, that other index's rebuild is likely stuck",
               GlobalConfiguration.VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS.getValueAsLong(), index.getName());
           asyncRebuildInProgress = false;
@@ -602,7 +602,7 @@ final class VectorRebuildScheduler {
         // later as an unrelated rebuild-permit timeout on a completely different index.
         LogManager.instance().log(index, Level.WARNING,
             "Async graph rebuild thread for index %s did not terminate within 5s of close(); it may keep "
-                + "running in the background and hold the JVM-wide LSMVectorIndex.REBUILD_SEMAPHORE permit until it finishes",
+                + "running in the background and hold the JVM-wide REBUILD_SEMAPHORE permit until it finishes",
             index.getName());
       asyncRebuildThread = null;
       asyncRebuildInProgress = false;

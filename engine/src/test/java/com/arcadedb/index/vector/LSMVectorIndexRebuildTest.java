@@ -698,7 +698,8 @@ class LSMVectorIndexRebuildTest extends TestHelper {
                     .isEqualTo(0L);
                 assertThat(handler.snapshot())
                     .as("The timeout must be logged so a starved rebuild elsewhere is diagnosable")
-                    .anyMatch(m -> m.contains("Timed out") && m.contains(expectedIndexName));
+                    .anyMatch(m -> m.contains("Timed out") && m.contains(expectedIndexName)
+                        && m.contains("holding the sole JVM-wide REBUILD_SEMAPHORE permit"));
               });
         } finally {
           logger.removeHandler(handler);
@@ -768,7 +769,8 @@ class LSMVectorIndexRebuildTest extends TestHelper {
       assertThat(handler.snapshot())
           .as("close() must surface that the background rebuild thread outlived the shutdown timeout, since it "
               + "may still hold the JVM-wide REBUILD_SEMAPHORE permit")
-          .anyMatch(m -> m.contains("did not terminate") && m.contains(expectedIndexName));
+          .anyMatch(m -> m.contains("did not terminate") && m.contains(expectedIndexName)
+              && m.contains("hold the JVM-wide REBUILD_SEMAPHORE permit until it finishes"));
     } finally {
       logger.removeHandler(handler);
       logger.setLevel(prevLevel);
