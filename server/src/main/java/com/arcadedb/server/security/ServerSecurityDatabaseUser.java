@@ -301,15 +301,21 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       return new AccessSnapshot(newDatabaseAccessMap, current.fileAccess(), current.typeAccess(), -1, -1, current.schema(),
           current.configuredGroups(), current.typesSerial());
 
-    JSONArray access = null;
+    // TRUE AS SOON AS ONE GROUP OF THE USER SAYS WHAT IT GRANTS, EVEN NOTHING ("access": []): THE DEFAULT GROUP IS THEN LEFT OUT
+    boolean anyGroupDefinesAccess = false;
     for (final String groupName : groups) {
       if (!configuredGroups.has(groupName))
         // GROUP NOT DEFINED
         continue;
 
       final JSONObject group = configuredGroups.getJSONObject(groupName);
-      if (group.has("access"))
-        access = group.getJSONArray("access");
+      if (group.has("access")) {
+        // THE DATABASE-LEVEL ACCESS OF ALL THE GROUPS OF THE USER ADDS UP, AS THE PER-TYPE ACCESS DOES, WHATEVER THE ORDER
+        // OF THE GROUPS: KEEPING ONLY THE LAST GROUP'S ARRAY TOOK UPDATESCHEMA AWAY FROM A USER IN ["admin", "readonly"]
+        // AND NOT FROM ONE IN ["readonly", "admin"] (ISSUE #14437)
+        anyGroupDefinesAccess = true;
+        grantDatabaseAccess(newDatabaseAccessMap, group.getJSONArray("access"));
+      }
 
       if (group.has("resultSetLimit")) {
         final long value = group.getLong("resultSetLimit");
@@ -326,11 +332,11 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       }
     }
 
-    if (access == null && configuredGroups.has(SecurityManager.ANY)) {
+    if (!anyGroupDefinesAccess && configuredGroups.has(SecurityManager.ANY)) {
       // NOT FOUND, GET DEFAULT GROUP ACCESS
       final JSONObject defaultGroup = configuredGroups.getJSONObject(SecurityManager.ANY);
       if (defaultGroup.has("access"))
-        access = defaultGroup.getJSONArray("access");
+        grantDatabaseAccess(newDatabaseAccessMap, defaultGroup.getJSONArray("access"));
 
       if (defaultGroup.has("resultSetLimit")) {
         final long value = defaultGroup.getLong("resultSetLimit");
@@ -347,29 +353,32 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       }
     }
 
-    if (access != null) {
-      // UPDATE THE ARRAY WITH LATEST CONFIGURATION
-      for (int i = 0; i < access.length(); i++) {
-        // A NAME THE ENGINE DOES NOT KNOW GRANTS NOTHING: the group can also come from a hand-edited
-        // server-groups.json, so the lookup here has no answer for a name that is not one of ours, and the
-        // request that asked for the access used to die with a NullPointerException instead of being denied
-        // (issue #14077). The same holds for an element that is not a string at all, which getString() refuses with
-        // an exception. The route that creates a group refuses both before they are stored; here the safe direction
-        // is to deny, and to say so in the log, because a group that silently grants nothing is hard to diagnose.
-        final Object name = access.get(i);
-        final DATABASE_ACCESS value = name instanceof final String string ? DATABASE_ACCESS.getByName(string) : null;
-        if (value == null) {
-          LogManager.instance().log(this, Level.WARNING,
-              "Ignoring unknown database access '%s' in the groups of user '%s' on database '%s': it grants nothing", name,
-              userName, databaseName);
-          continue;
-        }
-        newDatabaseAccessMap[value.ordinal()] = true;
-      }
-    }
-
     return new AccessSnapshot(newDatabaseAccessMap, current.fileAccess(), current.typeAccess(), resultSetLimit,
         readTimeout, current.schema(), current.configuredGroups(), current.typesSerial());
+  }
+
+  /**
+   * Turns on, in {@code databaseAccessMap}, every database-level access {@code access} names. It only ever adds, so
+   * calling it once per group of the user yields the union of what the groups grant, whatever their order.
+   */
+  private void grantDatabaseAccess(final boolean[] databaseAccessMap, final JSONArray access) {
+    for (int i = 0; i < access.length(); i++) {
+      // A NAME THE ENGINE DOES NOT KNOW GRANTS NOTHING: the group can also come from a hand-edited
+      // server-groups.json, so the lookup here has no answer for a name that is not one of ours, and the
+      // request that asked for the access used to die with a NullPointerException instead of being denied
+      // (issue #14077). The same holds for an element that is not a string at all, which getString() refuses with
+      // an exception. The route that creates a group refuses both before they are stored; here the safe direction
+      // is to deny, and to say so in the log, because a group that silently grants nothing is hard to diagnose.
+      final Object name = access.get(i);
+      final DATABASE_ACCESS value = name instanceof final String string ? DATABASE_ACCESS.getByName(string) : null;
+      if (value == null) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Ignoring unknown database access '%s' in the groups of user '%s' on database '%s': it grants nothing", name,
+            userName, databaseName);
+        continue;
+      }
+      databaseAccessMap[value.ordinal()] = true;
+    }
   }
 
   public synchronized void updateFileAccess(final DatabaseInternal database, final JSONObject configuredGroups) {
