@@ -82,6 +82,7 @@ for (const name of [
   "graphFinderBuildSearch",
   "graphFinderCapacityReason",
   "graphFinderFreePosition",
+  "graphFinderIsCurrent",
 ])
   eval(extractFn(functions, name));
 
@@ -331,4 +332,34 @@ test("what is typed is searched as typed: every Lucene operator character is esc
 test("the request carries the escaped text, never the raw one", () => {
   const request = graphFinderBuildSearch("St. Cloud (FL)", "index:Entity[name]", null);
   assert.equal(request.request.body.queryText, "St. Cloud \\(FL\\)");
+});
+
+test("the Lucene word operators typed as part of a name are not operators", () => {
+  assert.equal(graphFinderEscapeQuery("Tom AND Jerry"), "Tom and Jerry");
+  assert.equal(graphFinderEscapeQuery("NOT"), "not");
+  assert.equal(graphFinderEscapeQuery("Android"), "Android", "only whole words");
+});
+
+test("an answer is current only for the text, database, canvas and request it was asked for", () => {
+  var globalCy = {};
+  var graphFinder = { seq: 5 };
+  var text = "Kissimmee";
+  var database = "db";
+  var getCurrentDatabase = () => database;
+  var graphFinderText = () => text;
+  eval(extractFn(functions, "graphFinderIsCurrent"));
+  const token = { seq: 5, cy: globalCy, database: "db", text: "Kissimmee" };
+
+  assert.equal(graphFinderIsCurrent(token), true);
+  text = "Kissimme";
+  assert.equal(graphFinderIsCurrent(token), false, "the text was edited");
+  text = "Kissimmee";
+  database = "other";
+  assert.equal(graphFinderIsCurrent(token), false, "another database");
+  database = "db";
+  graphFinder.seq = 6;
+  assert.equal(graphFinderIsCurrent(token), false, "a newer request or a reset");
+  graphFinder.seq = 5;
+  globalCy = {};
+  assert.equal(graphFinderIsCurrent(token), false, "another canvas");
 });

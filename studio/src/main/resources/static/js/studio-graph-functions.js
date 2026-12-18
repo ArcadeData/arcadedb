@@ -237,7 +237,12 @@ function graphFinderMergeRows(localRows, databaseRows, isOnCanvas) {
  * parse or search for something else. A finder box is for names, so every one of them is escaped.
  */
 function graphFinderEscapeQuery(text) {
-  return String(text).replace(/[\\+\-!(){}\[\]^"~*?:/&|]/g, "\\$&");
+  // The words AND, OR and NOT are operators too, but only in capitals: typed as a name they are lowercased
+  return String(text)
+    .replace(/\b(AND|OR|NOT)\b/g, function (word) {
+      return word.toLowerCase();
+    })
+    .replace(/[\\+\-!(){}\[\]^"~*?:/&|]/g, "\\$&");
 }
 
 /**
