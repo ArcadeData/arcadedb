@@ -752,12 +752,7 @@ class LSMVectorIndexRebuildTest extends TestHelper {
     stuckThread.setDaemon(true);
     stuckThread.start();
 
-    final Field threadField = LSMVectorIndex.class.getDeclaredField("asyncRebuildThread");
-    threadField.setAccessible(true);
-    threadField.set(lsmIndex, stuckThread);
-    final Field inProgressField = LSMVectorIndex.class.getDeclaredField("asyncRebuildInProgress");
-    inProgressField.setAccessible(true);
-    inProgressField.setBoolean(lsmIndex, true);
+    lsmIndex.installAsyncRebuildThreadForTest(stuckThread);
 
     final String expectedIndexName = indexName(lsmIndex);
 

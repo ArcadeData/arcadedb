@@ -177,9 +177,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   // first query to reach each of them after a reopen: see buildGraphFromScratchUnderRebuildPermit(). It is always
   // acquired BEFORE graphBuildLock, never after, because startAsyncGraphRebuild()'s thread holds it while waiting
   // for that lock.
-  private static final int       MAX_CONCURRENT_REBUILDS = GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS
+  static final int               MAX_CONCURRENT_REBUILDS = GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS
       .getValueAsInteger();
-  private static final Semaphore REBUILD_SEMAPHORE       = new Semaphore(MAX_CONCURRENT_REBUILDS);
+  static final Semaphore         REBUILD_SEMAPHORE       = new Semaphore(MAX_CONCURRENT_REBUILDS);
 
   /** Test access to {@link #REBUILD_SEMAPHORE}: a columnar test holds its permits to prove the columnar rebuild never waits on them. */
   static Semaphore rebuildSemaphoreForTesting() {
@@ -3523,7 +3523,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Build graph from scratch by reading all active vectors and constructing the graph index.
    * After building, persists the graph to disk and transitions to IMMUTABLE state.
    */
-  private void buildGraphFromScratch() {
+  void buildGraphFromScratch() {
     buildGraphFromScratch(null, false);
   }
 
@@ -3599,7 +3599,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param buildCacheCapacityCap the most vectors the build cache may hold, or 0 (or less) for no cap: the cache is then
    *                              sized by {@link #computeGraphBuildCacheCapacity(int)} alone
    */
-  private void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
+  void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
     if (isDatabaseReadOnly())
       throw new DatabaseIsReadOnlyException("Cannot build the vector graph of index '" + indexName
@@ -5717,7 +5717,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * falling through to {@code buildGraphFromScratch()} in this same invocation, folds the gap in exactly once,
    * on this rebuild's own dime, the same way an async rebuild always has.
    */
-  private void buildOrReuseGraphForAsyncRebuild() {
+  void buildOrReuseGraphForAsyncRebuild() {
     // Deliberately does NOT consult searchRebuildPending, although it can reach the same "never loaded this
     // session" state a search thread may already have claimed (issue #6798). This method runs holding the
     // JVM-wide permit, and a search that claimed the build is at that moment waiting FOR that permit - so waiting
@@ -5764,11 +5764,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * A JVM-wide semaphore limits the number of concurrent rebuilds to prevent OOM kills
    * when multiple indexes trigger rebuilds simultaneously (issue #3868).
    */
-  private synchronized void startAsyncGraphRebuild() {
+  synchronized void startAsyncGraphRebuild() {
     if (asyncRebuildInProgress || isDatabaseReadOnly())
       return; // Another rebuild is already running, or the database never builds a graph
 
-    if (superseded)
+    if (isSuperseded())
       return; // Retired by a schema reload: its successor does this work (issue #8310)
 
     // Still cooling down from a rebuild that did not fit the heap (issue #6503). Checked HERE, before the thread
@@ -5881,7 +5881,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * build it waited out has usually removed it - which is the same recheck the owner performs once its permit is
    * in hand.
    */
-  private void buildGraphFromScratchAsSoleOwner(final WorkGuard guard) {
+  void buildGraphFromScratchAsSoleOwner(final WorkGuard guard) {
     lockGraphBuild(guard);
     try {
       awaitPendingSearchRebuild(rebuildPolicy::smallGraphRebuildIsDue, guard);
@@ -5930,7 +5930,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param alsoClearPersistedGraphLatch for {@link #ensureGraphAvailable(WorkGuard)}, which owns
    *                                     {@link #persistedGraphUnresolved} across the same span
    */
-  private void endSearchRebuildOwnership(final boolean alsoClearPersistedGraphLatch) {
+  void endSearchRebuildOwnership(final boolean alsoClearPersistedGraphLatch) {
     graphBuildLock.lock();
     try {
       searchRebuildPending = false;
@@ -6108,7 +6108,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Checks {@code guard}, then answers how long the next park of a guarded wait may last: {@link #GUARDED_WAIT_SLICE_MS},
    * cut to what is left of the deadline so it is never slept through.
    */
-  private static long guardedWaitSliceNanos(final WorkGuard guard) {
+  static long guardedWaitSliceNanos(final WorkGuard guard) {
     guard.check();
     return TimeUnit.MILLISECONDS.toNanos(Math.max(1L, Math.min(GUARDED_WAIT_SLICE_MS, guard.millisToDeadline())));
   }
@@ -12952,7 +12952,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
   }
 
-  private boolean isDatabaseReadOnly() {
+  boolean isDatabaseReadOnly() {
     return getDatabase().getMode() == ComponentFile.MODE.READ_ONLY;
   }
 
@@ -13263,45 +13263,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       }
     }
 
-    // Cancel any in-progress async graph rebuild
-    final Thread rebuildThread = asyncRebuildThread;
-    if (rebuildThread != null && rebuildThread.isAlive()) {
-      rebuildThread.interrupt();
-      try {
-        rebuildThread.join(5000); // Wait up to 5 seconds for clean shutdown
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      if (rebuildThread.isAlive())
-        // The pool shutdownNow() above and this interrupt() are best-effort: if JVector's build code was in a
-        // stretch that does not check interruption, the thread outlives this close() call. It still holds its
-        // REBUILD_SEMAPHORE permit - only released in startAsyncGraphRebuild()'s own finally block once
-        // buildGraphFromScratch() actually returns - so surface that here rather than let it show up minutes
-        // later as an unrelated rebuild-permit timeout on a completely different index.
-        LogManager.instance().log(this, Level.WARNING,
-            "Async graph rebuild thread for index %s did not terminate within 5s of close(); it may keep "
-                + "running in the background and hold the JVM-wide REBUILD_SEMAPHORE permit until it finishes",
-            indexName);
-      asyncRebuildThread = null;
-      asyncRebuildInProgress = false;
-    }
+    stopAsyncRebuildThread();
 
-    // The same for a build a search handed off (issue #9896): it may be queued for a rebuild permit, which an interrupt
-    // ends, or building on the pool shut down above. Ending it hands the ownership back and fails the search still
-    // waiting for it, if any, with the build's own error.
-    final Thread searchBuilder = searchBuildThread;
-    if (searchBuilder != null && searchBuilder.isAlive()) {
-      searchBuilder.interrupt();
-      try {
-        searchBuilder.join(5000);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      if (searchBuilder.isAlive())
-        LogManager.instance().log(this, Level.WARNING,
-            "Graph build thread started by a search on index %s did not terminate within 5s of close(); it may keep "
-                + "running in the background and hold a JVM-wide rebuild permit until it finishes", indexName);
-    }
+    stopSearchBuildThread();
 
     // Release the pooled graph searchers (and the graph views they hold) - issue #5413.
     searchCaches.releasePooledSearchers();
@@ -13462,7 +13426,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     stats.put("graphState", (long) graphState.ordinal()); // LOADING=0, IMMUTABLE=1, MUTABLE=2
     stats.put("graphNodeCount", graphIndex != null ? (long) graphIndex.getIdUpperBound() : 0L);
     stats.put("mutationsSinceRebuild", (long) mutationsSinceSerialize.get());
-    stats.put("asyncRebuildInProgress", asyncRebuildInProgress ? 1L : 0L);
+    populateSchedulerStats(stats);
     stats.put("rebuildSnapshotGeneration", rebuildSnapshotGeneration);
     // The build cache the last graph build of this session ran with, in vectors, 0 before the first one. Below the corpus
     // size a build read the rest of its vectors back from pages; below what the configuration asks for, the heap gate of a
@@ -13499,7 +13463,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // Bulk loads currently holding this index's speculative rebuild off (issue #7357). Exposed because a
     // suspension that is never lifted is otherwise invisible: the index simply stops rebuilding, with nothing in
     // the logs and no gauge moving, until the database is reopened.
-    stats.put("backgroundMaintenanceSuspensions", (long) backgroundMaintenanceSuspensions.get());
 
     // Nodes the build that produced the current graph could not link, which no beam search can return at any
     // efSearch and which the delta scan therefore has to serve (issues #5615, #7190). Answered from the field
@@ -14351,6 +14314,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return graphPublishedAtMs;
   }
 
+  /** Whether a schema reload retired this instance (issue #8310). */
+  boolean isSuperseded() {
+    return superseded;
+  }
+
   /** The rebuild thresholds, the delta-scan budget and the heap admission of the builds (#15592). */
   VectorRebuildPolicy rebuildPolicy() {
     return rebuildPolicy;
@@ -15014,6 +14982,64 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       scheduleInactivityRebuild();
   }
 
+  /** The async rebuild step of {@link #releaseBackgroundResources()}: ends the thread and clears its flags. */
+  void stopAsyncRebuildThread() {
+    // Cancel any in-progress async graph rebuild
+    final Thread rebuildThread = asyncRebuildThread;
+    if (rebuildThread != null && rebuildThread.isAlive()) {
+      rebuildThread.interrupt();
+      try {
+        rebuildThread.join(5000); // Wait up to 5 seconds for clean shutdown
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      if (rebuildThread.isAlive())
+        // The pool shutdownNow() above and this interrupt() are best-effort: if JVector's build code was in a
+        // stretch that does not check interruption, the thread outlives this close() call. It still holds its
+        // REBUILD_SEMAPHORE permit - only released in startAsyncGraphRebuild()'s own finally block once
+        // buildGraphFromScratch() actually returns - so surface that here rather than let it show up minutes
+        // later as an unrelated rebuild-permit timeout on a completely different index.
+        LogManager.instance().log(this, Level.WARNING,
+            "Async graph rebuild thread for index %s did not terminate within 5s of close(); it may keep "
+                + "running in the background and hold the JVM-wide REBUILD_SEMAPHORE permit until it finishes",
+            indexName);
+      asyncRebuildThread = null;
+      asyncRebuildInProgress = false;
+    }
+  }
+
+  /** The search build step of {@link #releaseBackgroundResources()}, which runs right after {@link #stopAsyncRebuildThread()}. */
+  void stopSearchBuildThread() {
+    // The same for a build a search handed off (issue #9896): it may be queued for a rebuild permit, which an interrupt
+    // ends, or building on the pool shut down above. Ending it hands the ownership back and fails the search still
+    // waiting for it, if any, with the build's own error.
+    final Thread searchBuilder = searchBuildThread;
+    if (searchBuilder != null && searchBuilder.isAlive()) {
+      searchBuilder.interrupt();
+      try {
+        searchBuilder.join(5000);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      if (searchBuilder.isAlive())
+        LogManager.instance().log(this, Level.WARNING,
+            "Graph build thread started by a search on index %s did not terminate within 5s of close(); it may keep "
+                + "running in the background and hold a JVM-wide rebuild permit until it finishes", indexName);
+    }
+  }
+
+  /** The keys of {@link #getStats()} the scheduling writes. */
+  void populateSchedulerStats(final Map<String, Long> stats) {
+    stats.put("asyncRebuildInProgress", asyncRebuildInProgress ? 1L : 0L);
+    stats.put("backgroundMaintenanceSuspensions", (long) backgroundMaintenanceSuspensions.get());
+  }
+
+  /** Test-only: an async rebuild thread that is running, as {@link #startAsyncGraphRebuild()} leaves it. */
+  void installAsyncRebuildThreadForTest(final Thread thread) {
+    asyncRebuildThread = thread;
+    asyncRebuildInProgress = true;
+  }
+
   /**
    * Records a mutation against the inactivity rebuild window (issue #3737), arming the timer if it is not already.
    * Called after each mutation.
@@ -15048,7 +15074,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (!isValid())
       return; // Index closed or dropped - no point scheduling
 
-    if (superseded)
+    if (isSuperseded())
       return; // Retired by a schema reload: a write landing here after the swap must not arm it again (issue #8310)
 
     if (delayMs <= 0)
@@ -15109,7 +15135,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (timeoutMs <= 0)
       return; // Disabled since this task was armed
 
-    if (superseded)
+    if (isSuperseded())
       return; // Retired by a schema reload while this task was already running: cancel() cannot stop it (issue #8310)
 
     // The deadline is read here, not enforced by the scheduling: a write that landed after this task was armed
@@ -15235,7 +15261,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // otherwise still pay for one full build on the retired instance (issue #8310). What is left after this
       // read is the same case as a build already running when the retirement arrives - bounded and finished. The
       // same for a close or a drop, whose files are about to go away.
-      if (!superseded && isValid())
+      if (!isSuperseded() && isValid())
         buildGraphFromScratch();
     } catch (final Throwable e) {
       // Throwable, not just Exception|AssertionError: an OutOfMemoryError from a rebuild that no longer fits (issue #6503)

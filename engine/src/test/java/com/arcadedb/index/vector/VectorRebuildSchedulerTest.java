@@ -34,7 +34,6 @@ import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.File;
-import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -119,11 +118,11 @@ class VectorRebuildSchedulerTest extends TestHelper {
     final long builds = stat(index, "graphRebuildCount");
     try (final IndexLogCapture log = new IndexLogCapture(); final PausedBuild build = new PausedBuild(true)) {
       index.setAfterBuildPoolTakenForTest(build);
-      startAsyncRebuild(index);
+      index.startAsyncGraphRebuild();
       assertThat(build.awaitReached(BUILDS)).as("the async rebuild reaches the build").isTrue();
 
       for (int i = 0; i < 3; i++)
-        startAsyncRebuild(index);
+        index.startAsyncGraphRebuild();
 
       assertThat(liveThreads("VectorIndex-AsyncRebuild-" + index.getName())).hasSize(1);
       assertThat(log.levelsOf("Starting async graph rebuild")).hasSize(1);
@@ -274,13 +273,6 @@ class VectorRebuildSchedulerTest extends TestHelper {
   /** The live threads named {@code name}. */
   static Set<Thread> liveThreads(final String name) {
     return Thread.getAllStackTraces().keySet().stream().filter(t -> t.isAlive() && name.equals(t.getName())).collect(Collectors.toSet());
-  }
-
-  /** Starts the async rebuild the way a search or the inactivity timer does. */
-  static void startAsyncRebuild(final LSMVectorIndex index) throws Exception {
-    final Method start = LSMVectorIndex.class.getDeclaredMethod("startAsyncGraphRebuild");
-    start.setAccessible(true);
-    start.invoke(index);
   }
 
   private static void awaitState(final Thread thread, final Thread.State state) {

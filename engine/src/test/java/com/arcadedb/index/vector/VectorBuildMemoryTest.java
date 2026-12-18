@@ -45,7 +45,6 @@ import org.junit.jupiter.api.TestInfo;
 
 import java.io.File;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.List;
 import java.util.Random;
@@ -319,13 +318,7 @@ class VectorBuildMemoryTest {
         GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_CACHE_SIZE.setValue(UNAFFORDABLE_BUILD_CACHE_SIZE);
 
         final long rebuildsBefore = index.getStats().get("graphRebuildCount");
-        try {
-          final Method start = LSMVectorIndex.class.getDeclaredMethod("startAsyncGraphRebuild");
-          start.setAccessible(true);
-          start.invoke(index);
-        } catch (final ReflectiveOperationException e) {
-          throw new RuntimeException(e);
-        }
+        index.startAsyncGraphRebuild();
 
         // The rebuild thread is a daemon; poll rather than sleep a fixed amount. Both conditions, not just the
         // counter: the counter is incremented inside the gate and the flag is cleared by the thread's finally block
@@ -429,13 +422,7 @@ class VectorBuildMemoryTest {
      * assertions above read a stable state rather than racing the daemon.
      */
     private static void triggerAsyncRebuildAndSettle(final LSMVectorIndex index) {
-      try {
-        final Method start = LSMVectorIndex.class.getDeclaredMethod("startAsyncGraphRebuild");
-        start.setAccessible(true);
-        start.invoke(index);
-      } catch (final ReflectiveOperationException e) {
-        throw new RuntimeException(e);
-      }
+      index.startAsyncGraphRebuild();
 
       final long deadline = System.currentTimeMillis() + 30_000;
       while (index.getStats().get("asyncRebuildInProgress") != 0 && System.currentTimeMillis() < deadline)
@@ -1638,13 +1625,7 @@ class VectorBuildMemoryTest {
         assertThat(demoted).isInstanceOf(OnDiskGraphIndex.class);
 
         // A real trigger, against the real heap: the demoted graph is cheap to keep, so it is admitted and runs.
-        try {
-          final Method start = LSMVectorIndex.class.getDeclaredMethod("startAsyncGraphRebuild");
-          start.setAccessible(true);
-          start.invoke(index);
-        } catch (final ReflectiveOperationException e) {
-          throw new RuntimeException(e);
-        }
+        index.startAsyncGraphRebuild();
         final long deadline = System.currentTimeMillis() + 30_000;
         while (index.getStats().get("asyncRebuildInProgress") != 0 && System.currentTimeMillis() < deadline)
           sleepQuietly();
@@ -2416,7 +2397,7 @@ class VectorBuildMemoryTest {
         try {
           final LSMVectorIndex index = vectorIndex(db);
           index.setAfterBuildPoolTakenForTest(build);
-          VectorRebuildSchedulerTest.startAsyncRebuild(index);
+          index.startAsyncGraphRebuild();
           assertThat(build.awaitReached(COMPLETES_THE_BUILD)).as("the async rebuild reaches the build").isTrue();
 
           final AtomicReference<List<Pair<RID, Float>>> results = new AtomicReference<>();
