@@ -1453,12 +1453,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // different record: a surviving entry would score graph nodes against the vector of whichever record held that
     // id before (issue #8957). Cleared in the same critical section that publishes the new ids. Every publish clears, not only the
     // renumbering one: rebuilds are rare and heavy, and a single rule is easier to keep correct than a per-caller flag.
-    final FlatVectorCache staleCache = searchVectorCache;
-    if (staleCache != null)
-      staleCache.clear();
-    final BinaryCodeCache staleCodes = searchBinaryCodes;
-    if (staleCodes != null)
-      staleCodes.clear();
+    clearSearchCaches();
     // The replacement is the complete live set, read from the pages by the caller that built it, so it satisfies
     // the deferred load of issue #6722 outright - materialising afterwards would parse the same pages a second
     // time and then overwrite this instance with the result. Ordered after the swap: a reader that sees the flag
@@ -1798,7 +1793,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    *
    * @return the location index, fully populated
    */
-  private VectorLocationIndex vectorIndex() {
+  VectorLocationIndex vectorIndex() {
     if (!locationsMaterialized)
       materializeLocations();
     return residentLocations;
@@ -1969,7 +1964,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * tombstone, where this one is the conservative direction: it says yes, and the build it lets through finds
    * nothing to do.
    */
-  private boolean hasAnyVectors() {
+  boolean hasAnyVectors() {
     if (locationsMaterialized)
       return residentLocations.size() > 0;
     return mutable.getTotalPages() > 0 || (compactedSubIndex != null && compactedSubIndex.getTotalPages() > 0);
@@ -4050,9 +4045,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // released, and a build that then fails would leave getStats() reporting them against no resident graph.
         // The set on disk is untouched, so a later load reads it back from the manifest.
         this.graphUnreachableOrdinals = EMPTY_ORDINALS;
-        this.searchVectorCache = null;
-        this.searchBinaryCodes = null;
-        releasePooledSearchers();
+        releaseSearchCaches();
       } finally {
         lock.writeLock().unlock();
       }
@@ -14221,9 +14214,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
 
     // Release the pooled graph searchers (and the graph views they hold) - issue #5413.
-    final GraphSearcherPool searchers = searcherPool;
-    if (searchers != null)
-      searchers.clear();
+    releasePooledSearchers();
 
     // Issue #6657, closing a false-negative gap in the deferral flag above: flush() runs BEFORE this method, so
     // an async rebuild that flush() found already holding graphBuildLock - and therefore skipped marking, trusting
@@ -14275,11 +14266,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // file rather than produce anything useful.
       residentLocations.clear();
       locationsMaterialized = true;
-      searchVectorCache = null; // Release the shared search cache (issue #5412)
-      searchBinaryCodes = null;
-      final GraphSearcherPool searchers = searcherPool;
-      if (searchers != null)
-        searchers.clear(); // Release the pooled graph searchers (issue #5413)
+      releaseSearchCaches(); // Release the shared search caches (issue #5412) and the pooled graph searchers (issue #5413)
       ordinalToVectorId = new int[0];
       currentInsertPageNum = -1;
 
@@ -14460,19 +14447,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // Populate metrics from LSMVectorIndexMetrics
     metrics.populateStats(stats);
 
-    // Index-scoped search cache shared by every query (issue #5412), and the only authority on the vector cache
-    // counters. A hit ratio well below 1 on a steady workload means the working set does not fit: raise
-    // arcadedb.vectorIndex.searchCacheSize. The counters are striped per thread and so are approximate under
-    // concurrency - see VectorCache for why they cannot be atomic (issue #5577).
-    final FlatVectorCache searchCache = searchVectorCache;
-    stats.put("searchVectorCacheCapacity", searchCache != null ? (long) searchCache.capacity() : 0L);
-    // The one-bit codes a BINARY index scores its searches on (issue #10968): 0 for every other quantization
-    final BinaryCodeCache searchCodes = searchBinaryCodes;
-    stats.put("searchBinaryCodeCacheCapacity", searchCodes != null ? (long) searchCodes.capacity() : 0L);
-    final GraphSearcherPool searchers = searcherPool;
-    stats.put("pooledGraphSearchers", searchers != null ? (long) searchers.size() : 0L);
-    stats.put("vectorCacheHits", searchCache != null ? searchCache.getHits() : 0L);
-    stats.put("vectorCacheMisses", searchCache != null ? searchCache.getMisses() : 0L);
+    populateSearchCacheStats(stats);
 
     // Width of the pool that builds the graph (issue #5577). Report the width the next build would use, not the
     // one of the live pool, so the effect of changing the setting is visible before a rebuild rather than after.
@@ -15240,6 +15215,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return locationsMaterialized;
   }
 
+  /** Whether the deferred location load of issue #6722 has already happened. */
+  boolean areLocationsMaterialized() {
+    return locationsMaterialized;
+  }
+
+  /** The next vector id this index hands out: one past the highest id ever assigned. */
+  int nextIdValue() {
+    return nextId.get();
+  }
+
   /** The location index as it stands, WITHOUT materialising it - the one raw read a test needs (issue #6722). */
   VectorLocationIndex residentLocationsForTest() {
     return residentLocations;
@@ -15758,6 +15743,50 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return (int) Math.min(Math.min(affordable, wanted), Integer.MAX_VALUE / 2);
   }
 
+  /** The cache of materialized vectors as it stands, WITHOUT sizing or creating it: one volatile read. */
+  FlatVectorCache vectorCacheHeld() {
+    return searchVectorCache;
+  }
+
+  /** The one-bit codes of a BINARY index as they stand, WITHOUT sizing or creating them: one volatile read. */
+  BinaryCodeCache binaryCodesHeld() {
+    return searchBinaryCodes;
+  }
+
+  /** Empties both search caches, keeping them allocated. Called when the vector ids are published again. */
+  void clearSearchCaches() {
+    final FlatVectorCache staleCache = searchVectorCache;
+    if (staleCache != null)
+      staleCache.clear();
+    final BinaryCodeCache staleCodes = searchBinaryCodes;
+    if (staleCodes != null)
+      staleCodes.clear();
+  }
+
+  /** Drops both search caches and the pooled graph searchers, so none of them pins the heap. */
+  void releaseSearchCaches() {
+    searchVectorCache = null;
+    searchBinaryCodes = null;
+    releasePooledSearchers();
+  }
+
+  /** Puts the search caches' and the searcher pool's entries of {@link #getStats()}. */
+  void populateSearchCacheStats(final Map<String, Long> stats) {
+    // Index-scoped search cache shared by every query (issue #5412), and the only authority on the vector cache
+    // counters. A hit ratio well below 1 on a steady workload means the working set does not fit: raise
+    // arcadedb.vectorIndex.searchCacheSize. The counters are striped per thread and so are approximate under
+    // concurrency - see VectorCache for why they cannot be atomic (issue #5577).
+    final FlatVectorCache searchCache = searchVectorCache;
+    stats.put("searchVectorCacheCapacity", searchCache != null ? (long) searchCache.capacity() : 0L);
+    // The one-bit codes a BINARY index scores its searches on (issue #10968): 0 for every other quantization
+    final BinaryCodeCache searchCodes = searchBinaryCodes;
+    stats.put("searchBinaryCodeCacheCapacity", searchCodes != null ? (long) searchCodes.capacity() : 0L);
+    final GraphSearcherPool searchers = searcherPool;
+    stats.put("pooledGraphSearchers", searchers != null ? (long) searchers.size() : 0L);
+    stats.put("vectorCacheHits", searchCache != null ? searchCache.getHits() : 0L);
+    stats.put("vectorCacheMisses", searchCache != null ? searchCache.getMisses() : 0L);
+  }
+
   /**
    * Returns the cache of materialized vectors shared by every search on this index (issue #5412), growing it
    * when the corpus has outgrown the current capacity. Capacity only ever moves in powers of two, so a growing
@@ -15804,7 +15833,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Drops {@code vectorId} from both search caches: the materialized vectors and the BINARY codes (issue #10968). Called
    * wherever a vector stops existing, so neither cache pins it.
    */
-  private void evictFromSearchCaches(final int vectorId) {
+  void evictFromSearchCaches(final int vectorId) {
     final FlatVectorCache cache = searchVectorCache;
     if (cache != null)
       cache.remove(vectorId);
@@ -16256,7 +16285,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Cheap enough to call under the write lock: the pool is bounded at a small multiple of the core count, and
    * closing an on-heap searcher's view is a documented no-op.
    */
-  private void releasePooledSearchers() {
+  void releasePooledSearchers() {
     final GraphSearcherPool searchers = searcherPool;
     if (searchers != null)
       searchers.clear();

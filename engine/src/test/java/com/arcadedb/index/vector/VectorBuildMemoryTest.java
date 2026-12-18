@@ -684,7 +684,7 @@ class VectorBuildMemoryTest {
           // actually answered a query - which is the state a close-triggered rebuild finds them in.
           assertThat(index.findNeighborsFromVector(queryVector(), 5, 64)).hasSize(5);
           assertThat(index.getGraphIndex()).as("graph must be resident before the rebuild under test").isNotNull();
-          assertThat(searchVectorCacheField(index))
+          assertThat(index.vectorCacheHeld())
               .as("search cache must be resident before the rebuild under test").isNotNull();
 
           final AtomicReference<Boolean> graphReleasedOnFirstSample = new AtomicReference<>();
@@ -696,11 +696,7 @@ class VectorBuildMemoryTest {
               return; // only the first sample matters: it is chronologically the earliest observation point
             graphReleasedOnFirstSample.set(index.getGraphIndex() == null);
             pooledSearchersOnFirstSample.set(index.getStats().get("pooledGraphSearchers").intValue());
-            try {
-              searchCacheOnFirstSample.set(searchVectorCacheField(index));
-            } catch (final Exception e) {
-              throw new RuntimeException(e);
-            }
+            searchCacheOnFirstSample.set(index.vectorCacheHeld());
           });
 
           assertThat(graphReleasedOnFirstSample.get())
@@ -794,12 +790,6 @@ class VectorBuildMemoryTest {
       } finally {
         FileUtils.deleteRecursively(new File(dbPath));
       }
-    }
-
-    private static FlatVectorCache searchVectorCacheField(final LSMVectorIndex index) throws Exception {
-      final Field field = LSMVectorIndex.class.getDeclaredField("searchVectorCache");
-      field.setAccessible(true);
-      return (FlatVectorCache) field.get(index);
     }
 
     private static void populate(final Database db) {

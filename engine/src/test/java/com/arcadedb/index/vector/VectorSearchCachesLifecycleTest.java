@@ -54,10 +54,13 @@ class VectorSearchCachesLifecycleTest extends TestHelper {
   void droppingTheIndexReleasesTheSearchCachesAndThePool() {
     final LSMVectorIndex index = searchedIndex("NONE", 16);
     assertThat(index.getSearcherPool().size()).as("precondition: searches pooled a searcher").isPositive();
+    assertThat(index.vectorCacheHeld()).as("precondition: searches made the vector cache resident").isNotNull();
 
     database.getSchema().dropIndex("V[emb]");
 
     assertThat(index.getSearcherPool().size()).as("the dropped index keeps no searcher").isZero();
+    assertThat(index.vectorCacheHeld()).as("the dropped index keeps no vector cache").isNull();
+    assertThat(index.binaryCodesHeld()).as("the dropped index keeps no binary codes").isNull();
   }
 
   @Test
