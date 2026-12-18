@@ -156,10 +156,11 @@ final class MongoArrayLiterals {
 
   /**
    * {@code {$sum: [[e1, e2]]}}: the library evaluates the elements of that one list itself, as the arguments of the {@code $sum}, so the
-   * list stays a list (a literal would have its elements evaluated a second time) and only the literals it holds are rewritten.
+   * list stays a list (a literal would have its elements evaluated a second time) and only the literals it holds are rewritten. A list
+   * of one list is unwrapped by the library again ({@code [[[e1, e2]]]}), down to the list whose elements it evaluates.
    */
   private static List<?> sumOfOneList(final List<?> arguments, final List<?> values) {
-    final Object converted = operand(values);
+    final Object converted = values.size() == 1 && values.getFirst() instanceof List<?> inner ? sumOfOneList(values, inner) : operand(values);
     if (same(converted, values))
       return arguments;
     final List<Object> result = new ArrayList<>(1);

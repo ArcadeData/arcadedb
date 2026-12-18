@@ -100,6 +100,19 @@ class MongoArrayLiteralsTest {
   }
 
   @Test
+  void theListsOfOneListOfASumStayLists() {
+    // the library unwraps a list of one list again and again, and evaluates the elements of the innermost one itself
+    final List<Document> pipeline = List.of(
+        new Document("$project", new Document("n", new Document("$sum", List.of(List.of(List.of("$a")))))),
+        new Document("$project", new Document("n", new Document("$sum", List.of(List.of(List.of("$a", 1)))))));
+
+    assertThat(MongoArrayLiterals.evaluated(pipeline)).isSameAs(pipeline);
+    assertThat(MongoArrayLiterals.evaluated(
+        List.of(new Document("$project", new Document("n", new Document("$sum", List.of(List.of(List.of("$a", List.of("$b")))))))))).containsExactly(
+        new Document("$project", new Document("n", new Document("$sum", List.of(List.of(List.of("$a", literal("$b"))))))));
+  }
+
+  @Test
   void theSubPipelinesAndTheVariablesOfALookupAreEvaluated() {
     final Document addFields = new Document("$addFields", new Document("w", List.of("$t")));
     final Document evaluatedAddFields = new Document("$addFields", new Document("w", literal("$t")));

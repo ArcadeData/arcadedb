@@ -169,6 +169,9 @@ class Issue15556MongoArrayLiteralTest extends BaseMongoServerTest {
 
     assertThat(run("{$match: {_id: 4}}", "{$addFields: {w: ['$s'], c: {$concatArrays: [['$s']]}, n: {$sum: [['$s', '$t']]}}}",
         "{$project: {_id: 0, w: 1, c: 1, n: 1}}")).containsExactly(Document.parse("{w: ['$t'], c: ['$t'], n: 9}"));
+    // the library unwraps every list of one list of a $sum down to the list whose elements it evaluates: none of them is a literal
+    assertThat(run("{$match: {_id: 4}}", "{$project: {_id: 0, a: {$sum: [[['$s']]]}, b: {$sum: [[['$s', 1]]]}}}")).containsExactly(
+        Document.parse("{a: 0, b: 1}"));
   }
 
   @Test
