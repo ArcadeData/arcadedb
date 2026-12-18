@@ -357,8 +357,8 @@ function queryErrorMarkEditor(failure, origin) {
   var from = Math.min(ch, Math.max(text.length - 1, 0));
   var to = Math.min(from + failure.length, text.length);
   if (to > from) queryErrorMark = editor.markText({ line: line, ch: from }, { line: line, ch: to }, { className: "query-error-mark" });
-  editor.addLineClass(line, "background", "query-error-line");
-  queryErrorLine = line;
+  // The handle follows the line when text above it is deleted, and the change handler clears it after the edit is applied
+  queryErrorLine = editor.addLineClass(line, "background", "query-error-line");
 }
 
 function queryErrorShow(responseText, command, origin) {
