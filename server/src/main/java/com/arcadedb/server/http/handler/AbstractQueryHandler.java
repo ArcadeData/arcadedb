@@ -741,9 +741,6 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         if (value == null)
           continue;
 
-        if (limit > 0 && vertices.length() + edges.length() >= limit)
-          return true;
-
         if (RID_PROPERTY.equals(prop) && RID.is(value)) {
           if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
               database.newRID(value.toString()), limit, heap))
@@ -779,15 +776,25 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       }
 
       if (type instanceof LocalVertexType) {
+        final RID rid = identifiable.getIdentity();
+        if (!includedVertices.contains(rid)) {
+          if (elementCapReached(vertices, edges, limit))
+            return true;
+          includedVertices.add(rid);
+          putElement(vertices, serializerImpl.serializeGraphElement(identifiable.asVertex(true)), heap);
+        }
         // A vertex the query surfaced through a property is a result vertex, so the studio edge-completion
         // pass may connect it to the other result vertices (ops #738).
-        if (resultVertices.add(((Identifiable) value).getIdentity()))
+        if (resultVertices.add(rid))
           heap.addIdentity();
-        if (includedVertices.add(((Identifiable) value).getIdentity()))
-          putElement(vertices, serializerImpl.serializeGraphElement(((Identifiable) value).asVertex(true)), heap);
       } else if (type instanceof LocalEdgeType) {
-        final Edge edge = ((Identifiable) value).asEdge(true);
-        if (addEdge(serializerImpl, includedEdges, edges, edge, heap)) {
+        final Edge edge = identifiable.asEdge(true);
+        // The key addEdge() files the edge under: a lightweight edge is not found by its RID (issue #14915)
+        final Object key = edgeKey(edge);
+        if (!includedEdges.contains(key)) {
+          if (elementCapReached(vertices, edges, limit))
+            return true;
+          addEdge(serializerImpl, includedEdges, edges, edge, key, heap);
           try {
             if (includedVertices.add(edge.getIn())) {
               final Vertex inV = edge.getInVertex();
@@ -812,14 +819,11 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       return analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
           path.toAlternatingList(), limit, heap);
     } else if (value instanceof Collection<?> collection) {
+      // The cap is tested for each element of the collection (in the branches above), not only between rows. One row
+      // can refer to arbitrarily many graph elements through a single property - `SELECT collect(...)` returns exactly
+      // one row whose value is the whole set - and a check that runs only between rows lets that one row expand whole,
+      // past the cap, with nothing left in the result set to make the overshoot detectable (issue #5719).
       for (final Iterator<?> it = collection.iterator(); it.hasNext(); ) {
-        // The cap is tested INSIDE the collection, not only between rows and between properties. One row can
-        // refer to arbitrarily many graph elements through a single property - `SELECT collect(...)` returns
-        // exactly one row whose value is the whole set - and a check that runs only outside this loop lets that
-        // one row expand whole, past the cap, with nothing left in the result set to make the overshoot
-        // detectable (issue #5719).
-        if (limit > 0 && vertices.length() + edges.length() >= limit)
-          return true;
         try {
           if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
               it.next(), limit, heap))
@@ -836,19 +840,41 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   }
 
   /**
-   * Appends {@code edge} to {@code edges} unless it is already there, and answers whether it did. A lightweight edge is
-   * keyed and sent under its element id ({@link LightEdgeRID#toElementId()}), not its RID: that is the {@code #bucket:-1}
-   * marker every lightweight edge of the type shares, so keyed by it parallel twins collapsed into one, and Studio, which
-   * keys its graph by {@code r}, drew one lightweight edge per type (issue #14915).
+   * Whether the response already holds {@code limit} graph elements, so a NEW element does not fit. Asked only before an element
+   * that is not in the response yet: an element already in it adds nothing, so meeting it again cuts nothing (issue #14682).
+   */
+  private static boolean elementCapReached(final JSONArray vertices, final JSONArray edges, final int limit) {
+    return limit > 0 && vertices.length() + edges.length() >= limit;
+  }
+
+  /**
+   * The key an edge is filed under in {@code includedEdges}. A lightweight edge is keyed and sent under its element id
+   * ({@link LightEdgeRID#toElementId()}), not its RID: that is the {@code #bucket:-1} marker every lightweight edge of the type
+   * shares, so keyed by it parallel twins collapsed into one, and Studio, which keys its graph by {@code r}, drew one
+   * lightweight edge per type (issue #14915).
+   */
+  private static Object edgeKey(final Edge edge) {
+    final RID rid = edge.getIdentity();
+    return rid instanceof LightEdgeRID light ? light.toElementId() : rid;
+  }
+
+  /**
+   * Appends {@code edge} to {@code edges} unless it is already there, and answers whether it did.
    */
   private static boolean addEdge(final JsonGraphSerializer serializerImpl, final Set<Object> includedEdges, final JSONArray edges,
       final Edge edge, final ResponseHeap heap) {
-    final RID rid = edge.getIdentity();
-    final String elementId = rid instanceof LightEdgeRID light ? light.toElementId() : null;
-    if (!includedEdges.add(elementId != null ? elementId : rid))
+    return addEdge(serializerImpl, includedEdges, edges, edge, edgeKey(edge), heap);
+  }
+
+  /**
+   * @param key the {@link #edgeKey} of {@code edge}, for a caller that already computed it
+   */
+  private static boolean addEdge(final JsonGraphSerializer serializerImpl, final Set<Object> includedEdges, final JSONArray edges,
+      final Edge edge, final Object key, final ResponseHeap heap) {
+    if (!includedEdges.add(key))
       return false;
     final JSONObject json = serializerImpl.serializeGraphElement(edge);
-    if (elementId != null)
+    if (key instanceof String elementId)
       json.put("r", elementId);
     putElement(edges, json, heap);
     return true;
