@@ -255,12 +255,14 @@ public class PluginApiSpec implements OpenApiContributor {
             Transfers Raft leadership, to the named peer when 'peerId' is given and to whichever peer \
             Raft selects otherwise. Unknown fields in the body are rejected. Only the leader can transfer \
             leadership: a server that is not the leader answers 409 naming the leader to reissue against, \
-            rather than routing the request there and forcing an election nobody asked for. """ + RAFT_REQUIRED);
+            rather than routing the request there and forcing an election nobody asked for. A named peer \
+            the leader has no recent contact with is refused 503 with nothing sent: the leader is unchanged \
+            and the request can be retried. """ + RAFT_REQUIRED);
     post.setRequestBody(SpecBuilders.jsonBody(
         "Transfer target", "TransferLeaderRequest", true));
     post.setResponses(SpecBuilders.standardResponses("200",
         SpecBuilders.jsonResponse("Leadership transferred", "ClusterActionResponse"),
-        "400", "401", "403", "409", "500"));
+        "400", "401", "403", "409", "500", "503"));
 
     final PathItem pathItem = new PathItem();
     pathItem.setPost(post);
